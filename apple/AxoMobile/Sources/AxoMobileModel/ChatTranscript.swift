@@ -205,6 +205,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     /// What Pi reasoned before answering; shown quietly.
     case thinking
     case tool
+    case notice
+    case warning
   }
 
   /// Stable across reloads: the record that made it.
@@ -437,6 +439,10 @@ public struct ChatTranscript: Equatable, Sendable {
       }
       return
     }
+    if case .compaction(let id) = entry {
+      messages.append(ChatMessage(id: id, role: .notice, text: "Context compacted.", blocks: [], timestamp: nil, tool: nil))
+      return
+    }
     guard case .message(let id, let message) = entry, let role = message["role"]?.stringValue else {
       return
     }
@@ -466,7 +472,11 @@ public struct ChatTranscript: Equatable, Sendable {
         for index in queued.indices where queued[index].at == nil { queued[index].at = messages.count }
       }
     }
-    for (index, piece) in Self.pieces(of: message, role: role).enumerated() {
+    var recorded = Self.pieces(of: message, role: role)
+    if role == "assistant", let warning = Self.limitWarning(of: message) {
+      recorded.append(Piece(role: .warning, text: warning, tool: nil))
+    }
+    for (index, piece) in recorded.enumerated() {
       var tool = piece.tool
       if let callID = tool?.callID {
         if let result = results[callID] { tool?.fill(result) } else if let output = toolOutput[callID] { tool?.output = output }
@@ -485,7 +495,7 @@ public struct ChatTranscript: Equatable, Sendable {
   /// shows nothing (a model change, say).
   private static func mayFollowReceipt(_ entry: Entry) -> Bool {
     switch entry {
-    case .other: true
+    case .other, .compaction: true
     case .message(_, let message): ["user", "system"].contains(message["role"]?.stringValue)
     case .receipt, .queued: false
     }
@@ -501,6 +511,7 @@ public struct ChatTranscript: Equatable, Sendable {
     case message(id: String, JSONValue)
     case receipt(commandId: String)
     case queued(QueuedPrompt)
+    case compaction(id: String)
     case other
   }
 
@@ -508,6 +519,9 @@ public struct ChatTranscript: Equatable, Sendable {
   private static func entry(of record: ClientRecord) -> Entry {
     guard record.format == "pi/3", let value = try? JSONDecoder().decode(JSONValue.self, from: Data(record.line.utf8))
     else { return .other }
+    if value["type"]?.stringValue == "compaction" {
+      return .compaction(id: value["id"]?.stringValue ?? "#\(record.cursor)")
+    }
     if value["type"]?.stringValue == "custom", value["customType"]?.stringValue == receiptEntry {
       guard let commandId = value["data"]?["commandId"]?.stringValue else { return .other }
       return .receipt(commandId: commandId)
@@ -585,6 +599,19 @@ public struct ChatTranscript: Equatable, Sendable {
     default:
       return []
     }
+  }
+
+  /// Only recognized provider failures get specific copy. Never render the raw provider error.
+  private static func limitWarning(of message: JSONValue) -> String? {
+    guard message["stopReason"]?.stringValue == "error", let raw = message["errorMessage"]?.stringValue else { return nil }
+    let error = raw.prefix(4096).lowercased()
+    if error.contains(/context_length_exceeded|context_window_exceeded|(?:prompt|input) is too long|maximum context length|context window (?:is full|exceeded)|exceeds (?:the )?context window/) {
+      return "Context limit reached. Compact the conversation or start a new session."
+    }
+    if error.contains(/insufficient_quota|usage_limit_reached|credit balance is too low|insufficient credits|out of credits|exceeded your current quota|spending limit reached/) {
+      return "Provider quota exhausted. Switch models or check your provider account."
+    }
+    return nil
   }
 
   /// The reply in the order Pi wrote it: reasoning, words, then the tools it reached for.

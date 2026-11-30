@@ -230,6 +230,9 @@ export const MessageView = memo(function MessageView({ message, working, live = 
           {text(true)}
         </div>
       );
+    case "notice":
+    case "warning":
+      return <div className={`message transcript-notice${message.role === "warning" ? " transcript-warning" : ""}${entering}`}>{message.text}</div>;
     case "tool":
       return message.tool ? <ToolCard tool={message.tool} working={working} enter={enter} group={group} /> : null;
   }

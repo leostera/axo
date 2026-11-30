@@ -54,7 +54,7 @@ export interface ChatFile {
   readonly hex: string;
 }
 
-export type ChatRole = "user" | "assistant" | "thinking" | "tool";
+export type ChatRole = "user" | "assistant" | "thinking" | "tool" | "notice" | "warning";
 
 export interface ChatMessage {
   /** Stable across reloads: the event that made it. */
@@ -146,6 +146,7 @@ type Entry =
   | { kind: "message"; id: string; message: Record<string, unknown> }
   | { kind: "receipt"; commandId: string }
   | { kind: "queued"; prompt: QueuedPrompt }
+  | { kind: "compaction"; id: string }
   | { kind: "other" };
 
 /** The format adapter for `pi/3`: Pi's session file entries. */
@@ -158,6 +159,7 @@ export function entryOf(record: TranscriptRecord): Entry {
     return { kind: "other" };
   }
   const entry = asObject(value);
+  if (entry?.type === "compaction") return { kind: "compaction", id: typeof entry.id === "string" ? entry.id : `#${record.cursor}` };
   if (entry?.type === "custom" && entry.customType === RECEIPT_ENTRY) {
     const commandId = asObject(entry.data)?.commandId;
     return typeof commandId === "string" ? { kind: "receipt", commandId } : { kind: "other" };
@@ -321,6 +323,10 @@ export class ChatTranscript {
       }
       return;
     }
+    if (entry.kind === "compaction") {
+      this.messages.push({ id: entry.id, key: entry.id, role: "notice", text: "Context compacted.", blocks: [], timestamp: null, tool: null, images: [] });
+      return;
+    }
     if (entry.kind !== "message") return;
     const { id, message } = entry;
     const role = message.role;
@@ -339,7 +345,10 @@ export class ChatTranscript {
       this.live = [];
       if (timestamp !== null) this.recordedReplies.add(timestamp);
     }
-    pieces(message, role).forEach((piece, index) => {
+    const recorded = pieces(message, role);
+    const warning = role === "assistant" ? limitWarning(message) : null;
+    if (warning) recorded.push({ role: "warning", text: warning, tool: null, images: [] });
+    recorded.forEach((piece, index) => {
       const callId = piece.tool?.callId;
       const result = callId ? this.results.get(callId) : undefined;
       const output = callId ? this.toolOutput.get(callId) : undefined;
@@ -379,7 +388,7 @@ export class ChatTranscript {
 }
 
 function isUserOrSystem(entry: Entry): boolean {
-  if (entry.kind === "other") return true;
+  if (entry.kind === "other" || entry.kind === "compaction") return true;
   return entry.kind === "message" && (entry.message.role === "user" || entry.message.role === "system");
 }
 
@@ -440,6 +449,19 @@ function pieces(message: Record<string, unknown>, role: string): Piece[] {
     if (tool) found.push({ role: "tool", text: "", tool, images: [] });
   }
   return found;
+}
+
+/** Only recognized provider failures get specific copy. Never render the raw provider error. */
+function limitWarning(message: Record<string, unknown>): string | null {
+  if (message.stopReason !== "error" || typeof message.errorMessage !== "string") return null;
+  const error = message.errorMessage.slice(0, 4096).toLowerCase();
+  if (/context_length_exceeded|context_window_exceeded|(?:prompt|input) is too long|maximum context length|context window (?:is full|exceeded)|exceeds (?:the )?context window/.test(error)) {
+    return "Context limit reached. Compact the conversation or start a new session.";
+  }
+  if (/insufficient_quota|usage_limit_reached|credit balance is too low|insufficient credits|out of credits|exceeded your current quota|spending limit reached/.test(error)) {
+    return "Provider quota exhausted. Switch models or check your provider account.";
+  }
+  return null;
 }
 
 /** The reply in the order Pi wrote it: reasoning, words, then the tools it reached for. */

@@ -60,6 +60,26 @@ function transcriptOf(records: ClientRecord[]): ChatTranscript {
   return transcript;
 }
 
+test("transcript notices survive reconstruction without exposing raw errors or summaries", () => {
+  const records = [
+    said(1, "user", "Keep my conversation"),
+    { ...other(2), line: JSON.stringify({ type: "compaction", id: "e2", summary: "private summary" }) },
+    said(3, "assistant", [], { stopReason: "error", errorMessage: "429 insufficient_quota: private provider detail" }),
+    said(4, "assistant", "Partial reply", { stopReason: "error", errorMessage: "context_length_exceeded" }),
+    said(5, "assistant", [], { stopReason: "error", errorMessage: "429 rate_limit_exceeded" }),
+    said(6, "assistant", [], { stopReason: "aborted", errorMessage: "insufficient_quota" }),
+  ];
+  const transcript = transcriptOf(records);
+  transcript.append(records);
+  assert.deepEqual(transcript.messages.map(({ role, text }) => [role, text]), [
+    ["user", "Keep my conversation"],
+    ["notice", "Context compacted."],
+    ["warning", "Provider quota exhausted. Switch models or check your provider account."],
+    ["assistant", "Partial reply"],
+    ["warning", "Context limit reached. Compact the conversation or start a new session."],
+  ]);
+});
+
 // MARK: - Markdown
 
 test("markdown splits a reply where its look changes", () => {

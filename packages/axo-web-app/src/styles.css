@@ -216,6 +216,8 @@ button:disabled { cursor: default; }
 .assistant-message { align-items: stretch; }
 .message-actions { display: flex; align-items: center; gap: 14px; color: var(--secondary); }
 .message-actions .plain-icon-button { margin-left: -4px; }
+.transcript-notice { color: var(--secondary); font-size: 0.875rem; border-inline-start: 2px solid currentColor; padding-inline-start: 0.75rem; }
+.transcript-warning { color: var(--text); }
 .pending .user-bubble { opacity: 0.7; background: color-mix(in srgb, var(--blue) 14%, transparent); }
 .pending-sending .user-bubble { opacity: 0.55; }
 .pending-label { display: flex; align-items: center; gap: 4px; color: var(--secondary); font-size: 11px; }

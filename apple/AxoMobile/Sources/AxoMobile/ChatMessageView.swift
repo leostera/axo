@@ -86,6 +86,11 @@ struct ChatMessageView: View {
       prose(isThinking: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("thinkingBlock")
+    case .notice, .warning:
+      Label(message.text, systemImage: message.role == .notice ? "text.alignleft" : "exclamationmark.circle")
+        .font(.footnote)
+        .foregroundStyle(message.role == .notice ? .secondary : .primary)
+        .frame(maxWidth: .infinity, alignment: .leading)
     case .tool:
       if let tool = message.tool { ToolTranscriptView(tool: tool, piIsWorking: piIsWorking, group: group, opened: toolOpened) }
     }

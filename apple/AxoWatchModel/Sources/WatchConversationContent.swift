@@ -16,7 +16,7 @@ public enum WatchConversationContent: Equatable {
       switch message.role {
       case .user: self = .user(text: text, status: nil)
       case .assistant: self = .assistant(text)
-      case .thinking, .tool: return nil
+      case .thinking, .tool, .notice, .warning: return nil
       }
     case .pending(let prompt):
       let status: String

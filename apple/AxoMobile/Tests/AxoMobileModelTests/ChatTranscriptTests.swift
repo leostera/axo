@@ -23,6 +23,25 @@ final class ChatTranscriptTests: XCTestCase {
     XCTAssertEqual(command?.text, #"Get-Content C:\work\file.rs"#)
   }
 
+  func testRecordedCompactionAndProviderLimitsDoNotExposeRawDetails() {
+    let transcript = ChatTranscript(records: [
+      piRecord(1, message: #"{"role":"user","content":"Keep my conversation"}"#),
+      ClientRecord(cursor: 2, id: "e2", line: #"{"type":"compaction","id":"e2","summary":"private summary"}"#),
+      piRecord(3, message: #"{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 insufficient_quota: private provider detail"}"#),
+      piRecord(4, message: #"{"role":"assistant","content":"Partial reply","stopReason":"error","errorMessage":"context_length_exceeded"}"#),
+      piRecord(5, message: #"{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate_limit_exceeded"}"#),
+      piRecord(6, message: #"{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"insufficient_quota"}"#),
+    ])
+    XCTAssertEqual(transcript.messages.map(\.role), [.user, .notice, .warning, .assistant, .warning])
+    XCTAssertEqual(transcript.messages.map(\.text), [
+      "Keep my conversation",
+      "Context compacted.",
+      "Provider quota exhausted. Switch models or check your provider account.",
+      "Partial reply",
+      "Context limit reached. Compact the conversation or start a new session.",
+    ])
+  }
+
   func testHiddenRecoveryNoticeNeverBecomesAHumanMessage() {
     let notice = ClientRecord(cursor: 2, id: "wake", line: #"{"type":"custom_message","id":"wake","customType":"axo_restart_continuation","display":false,"content":"runtime recovery notice"}"#)
     let transcript = ChatTranscript(records: [
