@@ -10,6 +10,10 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## Unreleased
 
+## 0.96 (web)
+
+- Markdown tables wrap to fit when possible. Wide tables scroll within the message with a visible scrollbar.
+
 ## 0.95 (web and mobile build 93)
 
 - Web and iOS chats show when the agent compacts context, hits the context limit, or runs out of provider quota, without hiding earlier messages.

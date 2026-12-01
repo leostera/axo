@@ -94,7 +94,7 @@ export const Markdown = memo(function Markdown({ blocks, thinking = false }: { b
           case "code": return <CodeBlock key={index} language={block.language} text={block.text} />;
           case "table":
             return (
-              <div key={index} className="md-table">
+              <div key={index} className="md-table" tabIndex={0} role="region" aria-label="Table">
                 <table>
                   <thead><tr>{block.header.map((cell, at) => <th key={at}><Inline text={cell} /></th>)}</tr></thead>
                   <tbody>{block.rows.map((row, at) => <tr key={at}>{row.map((cell, column) => <td key={column}><Inline text={cell} /></td>)}</tr>)}</tbody>

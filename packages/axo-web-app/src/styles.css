@@ -230,7 +230,6 @@ button:disabled { cursor: default; }
 .user-bubble .markdown { gap: 9px; font-size: inherit; line-height: inherit; }
 .user-bubble .markdown a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .user-bubble .md-code { min-width: 0; max-width: 100%; }
-.user-bubble .md-table { max-width: 100%; overflow-x: auto; }
 .markdown p, .markdown h2, .markdown h3, .markdown h4 { margin: 0; }
 .markdown h2 { font-size: 1.35em; font-weight: 600; }
 .markdown h3 { font-size: 1.15em; font-weight: 600; }
@@ -273,7 +272,7 @@ button:disabled { cursor: default; }
 .tok-meta { color: var(--secondary); }
 .md-table table { border-collapse: collapse; font-size: 15px; }
 .md-table th { font-weight: 600; text-align: left; }
-.md-table th, .md-table td { padding: 6px 18px 6px 0; white-space: nowrap; }
+.md-table th, .md-table td { min-width: 5em; padding: 6px 18px 6px 0; white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
 .md-table tr + tr td, .md-table tbody tr:first-child td { border-top: 0.5px solid var(--separator); }
 
 .tool-card {
@@ -650,7 +649,12 @@ button.host-picker-button:hover { background-color: var(--fill-strong); color: v
 .question-skip { padding: 0; border: 0; color: var(--blue); background: none; font-size: 15px; }
 .question-skip:disabled { opacity: 0.4; }
 
-.md-table { overflow-x: auto; padding: 14px; border-radius: 16px; background: var(--surface); scrollbar-width: none; }
+.md-table { min-width: 0; overflow-x: auto; padding: 14px; border-radius: 16px; background: var(--surface); }
+.md-table:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+/* Use a non-overlay bar in Blink/WebKit so wide tables are discoverable before scrolling. */
+.md-table::-webkit-scrollbar { height: 8px; }
+.md-table::-webkit-scrollbar-track { background: var(--fill); border-radius: 4px; }
+.md-table::-webkit-scrollbar-thumb { background: var(--secondary); border-radius: 4px; }
 
 /* A question to answer before going on, as the phone's alerts ask it. */
 .alert-backdrop { position: fixed; z-index: 30; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(0, 0, 0, 0.3); animation: fade .15s; }

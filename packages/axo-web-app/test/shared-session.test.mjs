@@ -17,6 +17,9 @@ const bash = (id, command, output, status = "completed") => ({
   id, role: "tool", text: "", timestamp: 1_760_616_100_000, images: [],
   tool: { callId: id, name: "bash", kind: "shell", subtitle: null, command, status, output, outputTruncated: false },
 });
+const narrowTable = "| Item | Value |\n| --- | --- |\n| Long ID | " + "a".repeat(150) + " |";
+const wideRow = "| " + Array.from({ length: 16 }, (_, index) => `Column ${index + 1}`).join(" | ") + " |";
+const wideTable = wideRow + "\n| " + Array(16).fill("---").join(" | ") + " |\n" + wideRow;
 const snapshot = {
   version: 1,
   title: "axo: share sessions",
@@ -32,7 +35,7 @@ const snapshot = {
     bash("a2#1", "false", "", "failed"),
     bash("a2#2", "true", ""),
     bash("a2#3", "echo [redacted:local-filesystem-path]", "ok"),
-    { id: "a3#0", role: "assistant", text: "All four ran.", timestamp: 1_760_616_600_000, tool: null, images: [] },
+    { id: "a3#0", role: "assistant", text: ["All four ran.", narrowTable, wideTable].join("\n\n"), timestamp: 1_760_616_600_000, tool: null, images: [] },
   ],
 };
 
@@ -75,7 +78,7 @@ test("a shared session renders read-only from its published snapshot", { timeout
     logLevel: "error",
   });
   await vite.listen();
-  const browser = await chromium.launch({ executablePath: chromePath, headless: true, args: ["--no-sandbox"] });
+  const browser = await chromium.launch({ executablePath: chromePath, headless: true, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox"] });
   try {
     const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
     const errors = [];
@@ -95,6 +98,20 @@ test("a shared session renders read-only from its published snapshot", { timeout
     assert.equal(await page.locator(".md-code code").textContent(), "const answer: number = 42; // the answer");
     // The title tool is the header, not a step.
     assert.equal(await page.getByText("axo_set_title").count(), 0);
+
+    // Ordinary tables wrap even long unbroken values. Wide tables scroll within their own frame.
+    await page.setViewportSize({ width: 390, height: 800 });
+    const tables = page.getByRole("region", { name: "Table", exact: true });
+    assert.equal(await tables.count(), 2);
+    assert.equal(await tables.first().evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    const wide = tables.last();
+    assert.equal(await wide.evaluate(el => el.scrollWidth > el.clientWidth), true);
+    assert.equal(await wide.evaluate(el => el.offsetHeight - el.clientHeight), 8, "the scroll bar takes up visible space");
+    await wide.focus();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => document.activeElement?.scrollLeft > 0);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), "the page itself does not scroll sideways");
+    await page.setViewportSize({ width: 1000, height: 800 });
 
     // One call: a quiet line, folded, with its output a click away.
     const first = page.locator("details.share-tool").first();
