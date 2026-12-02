@@ -1,0 +1,442 @@
+// RFD0024: Studio Pi is the only writer. MacBook Pi displays the returned
+// copy, not the text it submitted. Every prompt says "yes"; IDs differ.
+// The copy pipeline coalesces intermediate full snapshots (not individual lines).
+// Time is logical: a lost packet enables the 10-second deadline, an unknown
+// reply enables retry, and the 50-minute peer renewal can happen once.
+// Separate finite envelopes allow a packet loss plus one socket disturbance,
+// two concurrent equal-text prompts on stable sockets, and one transcript cut.
+const COMMAND_RECEIPTS: Bool;
+const DEDUPE_COMMANDS: Bool;
+const RETRY_UNKNOWN: Bool;
+const UNKNOWN_STAYS_UNKNOWN: Bool;
+const OWN_QUEUE: Bool;
+const STOP_NAMES_TURN: Bool;
+const RESTART_ON_CUT: Bool;
+const PROMPTS: Int;
+type Disruption = | StudioSleep | PeerRenewal | StableSockets
+const DISRUPTION: Disruption;
+const ALLOW_CUT: Bool;
+const FAULTS: Int;
+
+type Pending = | Sending | Uncertain | Accepted
+type Command = | Prompt(Int) | Stop(Int)
+type Outcome = | Ack | Offline | Unknown | Ignored
+// Each lane follows a command across the peer socket, ClientDO, HostDO and
+// Studio axod. A bridge handed to Pi can outlive either socket.
+type Stage = | Peer | Client(Int) | Host(Int) | Remote(Int, Int) | Bridged(Int, Int)
+    | StudioReply(Int, Int, Outcome) | Waiting(Int) | HostReply(Int, Outcome)
+    | ClientReply(Int, Outcome) | PaneReply(Outcome)
+type Entry = | User(Int, Int) | Reply(Int) | Stopped(Int)
+struct Copy { epoch: Int, entries: Seq<Entry> }
+
+struct State {
+    pending: Map<Int, Pending>,
+    delivered: Set<Int>,
+    returned: Set<Int>,
+    prompts: Int,
+    stop_sent: Bool,
+    matched: Int,
+    commands: Map<Command, Stage>,
+    late_bridges: Set<Command>,
+    peer_open: Bool,
+    peer_socket: Int,
+    studio_online: Bool,
+    studio_socket: Int,
+    host_online: Bool,
+    host_socket: Int,
+    slept: Bool,
+    faults: Int,
+
+    running: Int,
+    turns: Int,
+    local_used: Bool,
+    held: Seq<Int>,
+    steering: Seq<Int>,
+    editor: Seq<Int>,
+    seen: Set<Int>,
+    landed: Map<Int, Int>,
+    stops: Set<(Int, Int)>,
+    history: Seq<Copy>,
+    rewritten: Bool,
+    studio_file: Int,
+    cloud: Int,
+    follower: Int,
+    pane_version: Int,
+    pane: Copy,
+}
+
+fn user_ids(entries: Seq<Entry>) -> Set<Int> {
+    if entries.len() == 0 { {} } else {
+        let rest = user_ids(entries.tail());
+        match entries.head() { User(_, id) => rest | {id}, _ => rest }
+    }
+}
+fn user_count(entries: Seq<Entry>) -> Int {
+    {i for i in 0..entries.len() if match entries[i] { User(_, _) => true, _ => false }}.len()
+}
+fn suffix(entries: Seq<Entry>, skip: Int) -> Seq<Entry> {
+    if skip == 0 || entries.len() == 0 { entries } else { suffix(entries.tail(), skip - 1) }
+}
+fn without_last(entries: Seq<Entry>) -> Seq<Entry> {
+    if entries.len() <= 1 { [] } else { [entries.head()] ++ without_last(entries.tail()) }
+}
+fn running_turn(entries: Seq<Entry>) -> Int {
+    if entries.len() == 0 { 0 } else {
+        match entries[entries.len() - 1] { User(turn, _) => turn, _ => 0 }
+    }
+}
+fn match_text(pending: Set<Int>, count: Int) -> Set<Int> {
+    if count <= 0 || pending.len() == 0 { {} } else {
+        let oldest = pending.min();
+        {oldest} | match_text(pending - {oldest}, count - 1)
+    }
+}
+
+impl State {
+    action init() -> State {
+        let empty = Copy { epoch: 1, entries: [] };
+        State { pending: {}, delivered: {}, returned: {}, prompts: 0, stop_sent: false, matched: 0,
+            commands: {}, late_bridges: {}, peer_open: true, peer_socket: 1,
+            studio_online: true, studio_socket: 1, host_online: true, host_socket: 1,
+            slept: false, faults: FAULTS, running: 0, turns: 0, local_used: false,
+            held: [], steering: [], editor: [], seen: {}, landed: {}, stops: {}, history: [empty],
+            rewritten: false, studio_file: 0, cloud: 0, follower: 0, pane_version: 0, pane: empty }
+    }
+
+    action prompt(self) -> State {
+        require self.prompts < PROMPTS;
+        let id = self.prompts + 1;
+        Self { ..self, prompts: id, pending: self.pending.update(id, Sending), commands: self.commands.update(Prompt(id), Peer) }
+    }
+    action stop(self) -> State {
+        require !self.stop_sent;
+        let turn = running_turn(self.pane.entries);
+        require turn > 0;
+        Self { ..self, stop_sent: true, commands: self.commands.update(Stop(turn), Peer) }
+    }
+    action retry(self) -> State {
+        require RETRY_UNKNOWN;
+        let id = one_of(self.pending.keys());
+        require self.pending[id] == Uncertain && !(Prompt(id) in self.commands.keys());
+        Self { ..self, commands: self.commands.update(Prompt(id), Peer) }
+    }
+    action peer_command(self) -> State {
+        let command = one_of(self.commands.keys());
+        require self.commands[command] == Peer;
+        let stage = if self.peer_open { Client(self.peer_socket) } else { PaneReply(Offline) };
+        Self { ..self, commands: self.commands.update(command, stage) }
+    }
+    action client_command(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let Client(socket) = self.commands[command];
+        Self { ..self, commands: self.commands.update(command, Host(socket)) }
+    }
+    action host_command(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let Host(peer) = self.commands[command];
+        let stage = if self.host_online { Remote(peer, self.host_socket) } else { HostReply(peer, Offline) };
+        Self { ..self, commands: self.commands.update(command, stage) }
+    }
+    action studio_axod_command(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let Remote(peer, studio) = self.commands[command];
+        let stage = if self.studio_online && studio == self.studio_socket { Bridged(peer, studio) } else { Waiting(peer) };
+        Self { ..self, commands: self.commands.update(command, stage) }
+    }
+
+    fn latest(self) -> Copy { self.history[self.history.len() - 1] }
+    fn write(self, entries: Seq<Entry>, epoch: Int) -> State {
+        Self { ..self, history: self.history.push(Copy { epoch, entries }) }
+    }
+    fn count_landing(self, id: Int) -> Map<Int, Int> {
+        if id == 0 { self.landed }
+        else { self.landed.update(id, if id in self.landed.keys() { self.landed[id] + 1 } else { 1 }) }
+    }
+    fn start_turn(self, id: Int, entries: Seq<Entry>) -> State {
+        let turn = self.turns + 1;
+        let writer = Self { ..self, turns: turn, running: turn, landed: self.count_landing(id) };
+        writer.write(entries.push(User(turn, id)), self.latest().epoch)
+    }
+    fn finish_turn(self, terminal: Entry) -> State {
+        let entries = self.latest().entries.push(terminal);
+        let idle = Self { ..self, running: 0 };
+        if self.held.len() == 0 { idle.write(entries, self.latest().epoch) } else {
+            let dequeue = Self { ..idle, held: self.held.tail() };
+            dequeue.start_turn(self.held.head(), entries)
+        }
+    }
+    fn take_prompt(self, id: Int) -> State {
+        if DEDUPE_COMMANDS && id in self.seen { self } else {
+            let studio = Self { ..self, seen: self.seen | {id} };
+            if studio.running == 0 { studio.start_turn(id, studio.latest().entries) }
+            else if OWN_QUEUE { Self { ..studio, held: studio.held.push(id) } }
+            else { Self { ..studio, steering: studio.steering.push(id) } }
+        }
+    }
+    fn can_stop(self, turn: Int) -> Bool {
+        self.running > 0 && (!STOP_NAMES_TURN || self.running == turn)
+    }
+    fn apply(self, command: Command) -> State {
+        match command {
+            Prompt(id) => self.take_prompt(id),
+            Stop(turn) => if self.can_stop(turn) {
+                let studio = Self { ..self, stops: self.stops | {(turn, self.running)},
+                    editor: self.editor ++ self.steering, steering: [] };
+                studio.finish_turn(Stopped(self.running))
+            } else { self },
+        }
+    }
+    action bridge(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let Bridged(peer, studio) = self.commands[command];
+        let answer = match command { Stop(turn) => if self.can_stop(turn) { Ack } else { Ignored }, _ => Ack };
+        let s = self.apply(command);
+        Self { ..s, commands: s.commands.update(command, StudioReply(peer, studio, answer)) }
+    }
+    action late_bridge(self) -> State {
+        let command = one_of(self.late_bridges);
+        let s = self.apply(command);
+        Self { ..s, late_bridges: s.late_bridges - {command} }
+    }
+    action host_reply(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let StudioReply(peer, studio, answer) = self.commands[command];
+        let stage = if self.studio_online && self.host_online && studio == self.host_socket { HostReply(peer, answer) }
+            else { Waiting(peer) };
+        Self { ..self, commands: self.commands.update(command, stage) }
+    }
+    action client_reply(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let HostReply(peer, answer) = self.commands[command];
+        Self { ..self, commands: self.commands.update(command, ClientReply(peer, answer)) }
+    }
+    action peer_reply(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let ClientReply(peer, answer) = self.commands[command];
+        let outcome = if self.peer_open && self.peer_socket == peer { answer } else { Unknown };
+        Self { ..self, commands: self.commands.update(command, PaneReply(outcome)) }
+    }
+    action answered(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let PaneReply(answer) = self.commands[command];
+        let s = Self { ..self, commands: self.commands.remove(command) };
+        match command {
+            Stop(_) => s,
+            Prompt(id) => if !(id in s.pending.keys()) { s } else if answer == Ack {
+                Self { ..s, pending: s.pending.update(id, Accepted) }
+            } else if answer == Offline && (s.pending[id] != Uncertain || !UNKNOWN_STAYS_UNKNOWN) {
+                Self { ..s, pending: s.pending.remove(id), returned: s.returned | {id} }
+            } else { Self { ..s, pending: s.pending.update(id, Uncertain) } },
+        }
+    }
+
+    action lose_packet(self) -> State {
+        require self.faults > 0;
+        let command = one_of(self.commands.keys());
+        let lost = match self.commands[command] {
+            Host(peer) => Some(HostReply(peer, Unknown)),
+            Remote(peer, _) => Some(Waiting(peer)),
+            StudioReply(peer, _, _) => Some(Waiting(peer)),
+            _ => None,
+        };
+        require let Some(stage) = lost;
+        Self { ..self, faults: self.faults - 1, commands: self.commands.update(command, stage) }
+    }
+    action deadline(self) -> State {
+        let command = one_of(self.commands.keys());
+        require let Waiting(peer) = self.commands[command];
+        Self { ..self, commands: self.commands.update(command, HostReply(peer, Unknown)) }
+    }
+    action renew(self) -> State {
+        require DISRUPTION == PeerRenewal && self.peer_open && self.peer_socket == 1;
+        let detached = {c for c in self.commands.keys() if match self.commands[c] { Bridged(_, _) => true, _ => false }};
+        let commands = {c -> (match self.commands[c] {
+            Peer => Peer,
+            PaneReply(answer) => PaneReply(answer),
+            _ => PaneReply(Unknown),
+        }) for c in self.commands.keys()};
+        Self { ..self, peer_open: false, commands, late_bridges: self.late_bridges | detached }
+    }
+    action reconnect(self) -> State {
+        require !self.peer_open;
+        Self { ..self, peer_open: true, peer_socket: 2 }
+    }
+    action sleep(self) -> State {
+        require DISRUPTION == StudioSleep && !self.slept;
+        Self { ..self, studio_online: false, slept: true }
+    }
+    action offline(self) -> State {
+        require self.host_online && !self.studio_online;
+        let detached = {c for c in self.commands.keys() if match self.commands[c] { Bridged(_, _) => true, _ => false }};
+        let commands = {c -> (match self.commands[c] {
+            Remote(peer, _) => HostReply(peer, Unknown),
+            Bridged(peer, _) => HostReply(peer, Unknown),
+            StudioReply(peer, _, _) => HostReply(peer, Unknown),
+            Waiting(peer) => HostReply(peer, Unknown),
+            _ => self.commands[c],
+        }) for c in self.commands.keys()};
+        Self { ..self, host_online: false, commands, late_bridges: self.late_bridges | detached }
+    }
+    action wake(self) -> State {
+        require !self.host_online && !self.studio_online;
+        Self { ..self, studio_online: true, studio_socket: 2 }
+    }
+    action online(self) -> State {
+        require self.studio_online && !self.host_online;
+        Self { ..self, host_online: true, host_socket: self.studio_socket }
+    }
+
+    action local_prompt(self) -> State {
+        require !self.local_used && self.running == 0;
+        let s = Self { ..self, local_used: true };
+        s.start_turn(0, self.latest().entries)
+    }
+    action finish(self) -> State {
+        require self.running > 0;
+        self.finish_turn(Reply(self.running))
+    }
+    action steer(self) -> State {
+        require self.running > 0 && self.steering.len() > 0;
+        let id = self.steering.head();
+        let s = Self { ..self, steering: self.steering.tail(), landed: self.count_landing(id) };
+        s.write(self.latest().entries.push(User(self.running, id)), self.latest().epoch)
+    }
+    action rewrite(self) -> State {
+        require ALLOW_CUT && self.running == 0 && !self.rewritten && self.latest().entries.len() > 0;
+        let s = Self { ..self, rewritten: true };
+        s.write(without_last(self.latest().entries), self.latest().epoch + 1)
+    }
+    action written(self) -> State {
+        require self.studio_file < self.history.len() - 1;
+        Self { ..self, studio_file: self.history.len() - 1 }
+    }
+    action upload(self) -> State {
+        require self.studio_online && self.cloud < self.studio_file;
+        Self { ..self, cloud: self.studio_file }
+    }
+    action records(self) -> State {
+        require self.follower < self.cloud;
+        Self { ..self, follower: self.cloud }
+    }
+    action shown(self) -> State {
+        require self.pane_version < self.follower;
+        let copy = self.history[self.follower];
+        let cut = copy.epoch != self.pane.epoch;
+        let entries = if cut && !RESTART_ON_CUT { self.pane.entries ++ suffix(copy.entries, self.pane.entries.len()) }
+            else { copy.entries };
+        let users = user_count(entries);
+        let matched = if cut && self.matched > entries.len() { entries.len() } else { self.matched };
+        let landed = if COMMAND_RECEIPTS { user_ids(entries) & self.pending.keys() }
+            else { match_text(self.pending.keys(), users - matched) };
+        let pending = {id -> self.pending[id] for id in self.pending.keys() - landed};
+        Self { ..self, pane_version: self.follower, pane: Copy { epoch: copy.epoch, entries },
+            matched: if !COMMAND_RECEIPTS && users > matched { users } else { matched },
+            pending, delivered: self.delivered | landed }
+    }
+
+    action command_progress(self) -> State {
+        any { self.peer_command(), self.client_command(), self.host_command(), self.studio_axod_command(),
+            self.bridge(), self.late_bridge(), self.host_reply(), self.client_reply(), self.peer_reply(),
+            self.answered(), self.deadline() }
+    }
+    action copy_progress(self) -> State {
+        any { self.written(), self.upload(), self.records(), self.shown() }
+    }
+    action next(self) -> State {
+        any { self.prompt(), self.stop(), self.retry(), self.command_progress(), self.copy_progress(),
+            self.lose_packet(), self.renew(), self.reconnect(), self.sleep(), self.offline(), self.wake(), self.online(),
+            self.local_prompt(), self.finish(), self.steer(), self.rewrite() }
+    }
+
+    fn prompt_lands_once(self) -> Bool { all id in self.landed.keys() { self.landed[id] <= 1 } }
+    fn delivered_means_landed(self) -> Bool { self.delivered <= self.landed.keys() }
+    fn returned_never_lands(self) -> Bool { (self.returned & self.landed.keys()).len() == 0 }
+    fn remote_prompts_stay_remote(self) -> Bool { self.editor.len() == 0 }
+    fn stop_ends_the_turn_shown(self) -> Bool { all pair in self.stops { pair.0 == pair.1 } }
+    fn pane_shows_the_log(self) -> Bool {
+        // Once every snapshot stage catches up, the pane must actually match,
+        // even if a prompt/stop is still in flight on the other path.
+        (self.studio_online && self.pane_version == self.history.len() - 1) ==> self.pane == self.latest()
+    }
+    fn pane_catches_up() -> Temporal {
+        leads_to(|s: State| s.studio_online && s.pane_version < s.history.len() - 1,
+            |s: State| s.pane_version == s.history.len() - 1)
+    }
+    fn prompts_resolve() -> Temporal {
+        leads_to(|s: State| s.pending.len() > 0, |s: State| s.pending.len() == 0)
+    }
+}
+
+model remote_sessions {
+    const COMMAND_RECEIPTS = true;
+    const DEDUPE_COMMANDS = true;
+    const RETRY_UNKNOWN = true;
+    const UNKNOWN_STAYS_UNKNOWN = true;
+    const OWN_QUEUE = true;
+    const STOP_NAMES_TURN = true;
+    const RESTART_ON_CUT = true;
+    const PROMPTS = 1;
+    const DISRUPTION = StudioSleep;
+    const ALLOW_CUT = false;
+    const FAULTS = 1;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::prompt_lands_once, State::delivered_means_landed, State::returned_never_lands,
+        State::remote_prompts_stay_remote, State::stop_ends_the_turn_shown, State::pane_shows_the_log];
+    fairness = [weakly_fair(State::command_progress), weakly_fair(State::copy_progress), weakly_fair(State::retry),
+        weakly_fair(State::offline), weakly_fair(State::wake), weakly_fair(State::online),
+        weakly_fair(State::reconnect), weakly_fair(State::finish)];
+    properties = [State::prompts_resolve, State::pane_catches_up];
+}
+model peer_renewal {
+    ..remote_sessions;
+    const DISRUPTION = PeerRenewal;
+}
+model same_text_prompts {
+    ..remote_sessions;
+    const PROMPTS = 2;
+    const DISRUPTION = StableSockets;
+    const FAULTS = 0;
+}
+model resnapshot_after_cut {
+    ..remote_sessions;
+    const DISRUPTION = StableSockets;
+    const ALLOW_CUT = true;
+    const FAULTS = 0;
+}
+model matches_receipts_by_text {
+    ..remote_sessions;
+    const COMMAND_RECEIPTS = false;
+    expect = invariant(State::delivered_means_landed);
+}
+model executes_duplicate_prompt {
+    ..remote_sessions;
+    const DEDUPE_COMMANDS = false;
+    expect = invariant(State::prompt_lands_once);
+}
+model never_retries_unknown {
+    ..remote_sessions;
+    const RETRY_UNKNOWN = false;
+    expect = property(State::prompts_resolve);
+}
+model returns_unknown_prompt {
+    ..remote_sessions;
+    const UNKNOWN_STAYS_UNKNOWN = false;
+    expect = invariant(State::returned_never_lands);
+}
+model steers_pi_queue {
+    ..remote_sessions;
+    const OWN_QUEUE = false;
+    expect = invariant(State::remote_prompts_stay_remote);
+}
+model stops_current_turn {
+    ..remote_sessions;
+    const STOP_NAMES_TURN = false;
+    expect = invariant(State::stop_ends_the_turn_shown);
+}
+model tails_across_cut {
+    ..resnapshot_after_cut;
+    const RESTART_ON_CUT = false;
+    expect = invariant(State::pane_shows_the_log);
+}

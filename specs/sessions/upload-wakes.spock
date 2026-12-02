@@ -1,0 +1,144 @@
+// RFD0037: the uploader waits for Pi, kqueue, or a commit, never for a tick.
+// Two message ends; Pi can append and report in either order. The first append
+// wakes a directory watch; subsequent appends wake a file watch.
+const WATCH_TRANSCRIPT: Bool;
+const WATCH_DIRECTORY: Bool;
+const WATCH_BEFORE_READ: Bool;
+
+struct State {
+    ended: 0..=2,
+    to_write: 0..=2,
+    to_report: 0..=2,
+    lines: 0..=2,
+    watch_file: Bool,
+    watch_directory: Bool,
+    pi_events: 0..=2,
+    vnode_events: 0..=2,
+    woken: Bool,
+    late_registration: Bool,
+    append: Option<Int>,
+    committed_reply: Option<Int>,
+    committed: 0..=2,
+    cloud: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            ended: 0, to_write: 0, to_report: 0, lines: 0,
+            watch_file: false, watch_directory: false, pi_events: 0, vnode_events: 0,
+            woken: true, late_registration: false, append: None,
+            committed_reply: None, committed: 0, cloud: 0,
+        }
+    }
+
+    action end_message(self) -> State {
+        require self.ended < 2;
+        Self { ..self, ended: self.ended + 1, to_write: self.to_write + 1,
+            to_report: self.to_report + 1 }
+    }
+
+    action append_line(self) -> State {
+        require self.to_write > 0;
+        let creates_file = self.lines == 0;
+        let notifies = (creates_file && self.watch_directory) || (!creates_file && self.watch_file);
+        Self { ..self, to_write: self.to_write - 1, lines: self.lines + 1,
+            vnode_events: self.vnode_events + (if notifies { 1 } else { 0 }) }
+    }
+
+    action report_event(self) -> State {
+        require self.to_report > 0;
+        Self { ..self, to_report: self.to_report - 1, pi_events: self.pi_events + 1 }
+    }
+
+    action pi_event(self) -> State {
+        require self.pi_events > 0;
+        Self { ..self, pi_events: self.pi_events - 1, woken: true }
+    }
+
+    action vnode(self) -> State {
+        require self.vnode_events > 0;
+        Self { ..self, vnode_events: self.vnode_events - 1, woken: true }
+    }
+
+    fn register_watches(self) -> State {
+        Self { ..self, watch_file: WATCH_TRANSCRIPT && self.lines > 0,
+            watch_directory: WATCH_DIRECTORY && self.lines == 0, late_registration: false }
+    }
+
+    action turn(self) -> State {
+        require self.woken && self.append == None && self.committed_reply == None;
+        let s = if WATCH_BEFORE_READ { self.register_watches() }
+                else { Self { ..self, late_registration: true } };
+        let append: Option<Int> = if self.lines > self.committed { Some(self.lines) } else { None };
+        Self { ..s, woken: false, append }
+    }
+
+    action register_late(self) -> State {
+        require self.late_registration;
+        self.register_watches()
+    }
+
+    action commit(self) -> State {
+        require let Some(count) = self.append;
+        let cloud = {self.cloud, count}.max();
+        Self { ..self, cloud, append: None, committed_reply: Some(cloud) }
+    }
+
+    action committed(self) -> State {
+        require let Some(count) = self.committed_reply;
+        Self { ..self, committed: count, committed_reply: None, woken: true }
+    }
+
+    action next(self) -> State {
+        any { self.end_message(), self.append_line(), self.report_event(), self.pi_event(),
+            self.vnode(), self.turn(), self.register_late(), self.commit(), self.committed() }
+    }
+
+    fn fairness() -> Fairness {
+        [weakly_fair(State::append_line), weakly_fair(State::report_event),
+         weakly_fair(State::pi_event), weakly_fair(State::vnode), weakly_fair(State::turn),
+         weakly_fair(State::register_late), weakly_fair(State::commit), weakly_fair(State::committed)]
+    }
+
+    fn every_line_reaches_the_cloud() -> Temporal {
+        leads_to(|s: State| s.lines > s.cloud, |s: State| s.lines == s.cloud)
+    }
+
+    fn never_ahead_of_the_file(self) -> Bool { self.cloud <= self.lines }
+
+    fn settles_asleep() -> Temporal {
+        leads_to(|s: State| s.to_write == 0 && s.to_report == 0 && s.cloud == s.lines,
+                 |s: State| !s.woken && s.append == None && s.committed_reply == None)
+    }
+}
+
+model upload_wakes {
+    const WATCH_TRANSCRIPT = true;
+    const WATCH_DIRECTORY = true;
+    const WATCH_BEFORE_READ = true;
+    init = State::init;
+    next = State::next;
+    fairness = State::fairness;
+    invariants = [State::never_ahead_of_the_file];
+    properties = [State::every_line_reaches_the_cloud, State::settles_asleep];
+    deadlock = false;
+}
+
+model no_file_watch {
+    ..upload_wakes;
+    const WATCH_TRANSCRIPT = false;
+    expect = property(State::every_line_reaches_the_cloud);
+}
+
+model no_directory_watch {
+    ..upload_wakes;
+    const WATCH_DIRECTORY = false;
+    expect = property(State::every_line_reaches_the_cloud);
+}
+
+model read_before_watching {
+    ..upload_wakes;
+    const WATCH_BEFORE_READ = false;
+    expect = property(State::every_line_reaches_the_cloud);
+}

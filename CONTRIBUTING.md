@@ -28,6 +28,8 @@ bazel test //...
 
 `bazel test //...` runs every test that needs no desktop, phone or browser of its own. Narrow it to the area you changed, for example `bazel test //crates/...` or `bazel test //packages/pi-axo/...`.
 
+Protocol models and scenario traces run with `bazel test //specs:spock_test //specs:conformance_test`. See [Checking Axo's protocols](specs/README.md) for focused gates, bounds and how to investigate a counterexample.
+
 The iPhone UI tests compare screenshots with reviewed baselines (see `apple/AxoMobile/Snapshots/README.md`):
 
 ```sh

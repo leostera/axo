@@ -1,0 +1,55 @@
+// Consent and commit admission, not a model of the filesystem or download transport.
+// Two opt-in/opt-out pairs and two attempts: re-consent must invalidate the first ticket.
+const CHECK_TICKET: Bool;
+struct State {
+    enabled: Bool, generation: Int, ticket: Int, pending: Bool,
+    committed: Bool, restarted: Bool, unauthorized: Bool,
+    downloads: Int, commits: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { enabled: false, generation: 0, ticket: -1, pending: false,
+            committed: false, restarted: false, unauthorized: false, downloads: 0, commits: 0 }
+    }
+    action enable(self) -> State {
+        require !self.enabled && self.generation < 4;
+        Self { ..self, enabled: true, generation: self.generation + 1 }
+    }
+    action disable(self) -> State {
+        require self.enabled && self.generation < 4;
+        Self { ..self, enabled: false, generation: self.generation + 1 }
+    }
+    action download(self) -> State {
+        require self.enabled && !self.pending && !self.committed && self.downloads < 2;
+        Self { ..self, pending: true, ticket: self.generation, downloads: self.downloads + 1 }
+    }
+    action commit(self) -> State {
+        require self.pending && self.enabled && self.commits < 2;
+        require !CHECK_TICKET || self.ticket == self.generation;
+        Self { ..self, committed: true, commits: self.commits + 1,
+            unauthorized: self.unauthorized || self.ticket != self.generation }
+    }
+    action finish(self) -> State {
+        require self.pending;
+        Self { ..self, pending: false, restarted: self.restarted || self.committed }
+    }
+    action next(self) -> State { any { self.enable(), self.disable(), self.download(), self.commit(), self.finish() } }
+    fn authorizedAtCommit(self) -> Bool { !self.unauthorized }
+    fn retiredCommitHasHandover(self) -> Bool { (self.committed && !self.pending) ==> self.restarted }
+    fn restartRequiresCommit(self) -> Bool { self.restarted ==> self.committed }
+}
+
+model consent {
+    const CHECK_TICKET = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::authorizedAtCommit, State::retiredCommitHasHandover, State::restartRequiresCommit];
+    deadlock = false;
+}
+
+model stale_download_commits {
+    ..consent;
+    const CHECK_TICKET = false;
+    expect = invariant(State::authorizedAtCommit);
+}

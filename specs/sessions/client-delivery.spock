@@ -1,0 +1,634 @@
+// RFD0018/RFD0031: one tab, one Session, one-record live batches and a
+// two-record opening window. A dropped frame closes the socket. No actor
+// renews itself on a timer: an RPC failure wakes the caller for one retry.
+const WINDOW: Int = 2;
+const MAX_RECORDS: Int = 3;
+const INITIAL_HEAD: Int;
+const CACHED_PREFIX: Int;
+const INITIAL_ONLINE: Bool;
+const SOCKETS: Int;
+const MUTATIONS: Int;
+const STREAMS: Int;
+const PROMPTS: Int;
+const STALLS: Int;
+const ALLOW_CUT: Bool;
+const ALLOW_SCROLL: Bool;
+const ALLOW_OFFLINE: Bool;
+const FAULTS: Int;
+const RETRY_AT_ONCE: Bool;
+const WAIT_FOR_ACK: Bool;
+const CLEAR_PROGRESS: Bool;
+const TIME_OUT_COMMANDS: Bool;
+const CUTBACK: Cutback;
+
+type Cutback = | LegacyClamp | ProposedReplay
+
+struct Record { cursor: Int, written_epoch: Int }
+struct Snapshot { cursor: Int, more: Bool }
+struct Notice { epoch: Int, head: Int, progress: Option<Snapshot> }
+type Socket = | Closed | Hello | Welcome | Connected
+type Rpc = | Idle | Request | Reply(Notice) | Failed
+type Mutation = | NoMutation | Append | Cut | Committed | CutDone | HeadRequest | HeadReply
+type ReadKind = | Opening | Live | Older
+struct Read { kind: ReadKind, epoch: Int, cursor: Int }
+type ReadRpc = | NoRead | ReadRequest(Read) | ReadResult(Read, Seq<Record>, Int) | ReadReset(Read, Int) | ReadFailed(Read)
+type Frame = | Opened(Int, Seq<Record>) | Records(Int, Seq<Record>) | OlderPage(Int, Seq<Record>) | Reset(Int)
+type Prompt = | NoPrompt | Sending | Accepted | Offline | Unknown
+type Command = | NoCommand | ToClient | ToHost | FromHost(Prompt) | ToTab(Prompt)
+
+struct Tab {
+    epoch: Int,
+    records: Seq<Record>,
+    acked: Int,
+    needs_ack: Bool,
+    older: Int,
+    opened: Bool,
+    stalled: Bool,
+    progress: Option<Snapshot>,
+    dropped: Bool,
+    prompt: Prompt,
+}
+struct View { epoch: Int, sent: Int, acked: Int, outstanding: Int, opening: Bool }
+struct State {
+    db: Seq<Record>,
+    epoch: Int,
+    host: Notice,
+    online: Bool,
+    subscriber: Bool,
+    watching: Bool,
+    mutation: Mutation,
+    dirty_notice: Bool,
+    notice: Rpc,
+    subscribe: Rpc,
+    watch: Rpc,
+    socket: Socket,
+    sockets: Int,
+    client: Notice,
+    view: Option<View>,
+    read: ReadRpc,
+    older: ReadRpc,
+    frame: Option<Frame>,
+    progress_frame: Bool,
+    ack: Option<Int>,
+    tab: Tab,
+    command: Command,
+    mutations: Int,
+    streams: Int,
+    prompts: Int,
+    stalls: Int,
+    scrolled: Bool,
+    went_offline: Bool,
+    faults: Int,
+}
+
+fn last(records: Seq<Record>) -> Int {
+    if records.len() == 0 { 0 } else { records[records.len() - 1].cursor }
+}
+fn window_after(head: Int) -> Int { if head > WINDOW { head - WINDOW } else { 0 } }
+fn same_epoch_max(a: Int, b: Int) -> Int { if a >= b { a } else { b } }
+fn clamp_to_cut(cursor: Int) -> Int { if cursor > 1 { 1 } else { cursor } }
+fn older_cursor(records: Seq<Record>) -> Int { if records.len() == 0 { 0 } else { records.head().cursor - 1 } }
+fn has_first(records: Seq<Record>) -> Bool { records.len() > 0 && records.head().cursor == 1 }
+fn initial_records(n: Int) -> Seq<Record> {
+    if n == 0 { [] } else { initial_records(n - 1).push(Record { cursor: n, written_epoch: 1 }) }
+}
+// Preserve cursor order in a response; never discard the epoch of the bytes
+// at a retained cursor. Both reads and resets operate on immutable snapshots.
+fn page(records: Seq<Record>, first: Int, end: Int) -> Seq<Record> {
+    if first >= end || first > records.len() { [] }
+    else { [records[first - 1]] ++ page(records, first + 1, end) }
+}
+fn append_missing(held: Seq<Record>, incoming: Seq<Record>) -> Seq<Record> {
+    if incoming.len() == 0 { held }
+    else {
+        let r = incoming.head();
+        let next = if any i in (0..held.len()) { held[i].cursor == r.cursor } { held } else { held.push(r) };
+        append_missing(next, incoming.tail())
+    }
+}
+
+impl State {
+    action init() -> State {
+        let host = Notice { epoch: 1, head: INITIAL_HEAD, progress: None };
+        State { db: initial_records(INITIAL_HEAD), epoch: 1, host, online: INITIAL_ONLINE,
+            subscriber: false, watching: false, mutation: NoMutation, dirty_notice: false,
+            notice: Idle, subscribe: Idle, watch: Idle, socket: Closed, sockets: 0,
+            client: Notice { epoch: 1, head: 0, progress: None }, view: None, read: NoRead,
+            older: NoRead, frame: None, progress_frame: false, ack: None,
+            tab: Tab { epoch: if CACHED_PREFIX > 0 { 1 } else { 0 }, records: initial_records(CACHED_PREFIX),
+                acked: CACHED_PREFIX, needs_ack: false, older: 0, opened: false, stalled: false, progress: None, dropped: false, prompt: NoPrompt },
+            command: NoCommand, mutations: 0, streams: 0, prompts: 0, stalls: 0,
+            scrolled: false, went_offline: false, faults: FAULTS }
+    }
+
+    fn new_socket(self) -> State {
+        Self { ..self, socket: Hello, sockets: self.sockets + 1, tab: Tab { ..self.tab, dropped: false } }
+    }
+
+    action connect(self) -> State {
+        require self.socket == Closed && !self.tab.dropped && self.sockets < SOCKETS;
+        self.new_socket()
+    }
+
+    action reconnect(self) -> State {
+        require self.socket == Closed && self.tab.dropped && self.sockets < SOCKETS;
+        self.new_socket()
+    }
+
+    action hello(self) -> State {
+        require self.socket == Hello;
+        Self { ..self, socket: Welcome, subscribe: Request }
+    }
+
+    action welcome(self) -> State {
+        require self.socket == Welcome;
+        Self { ..self, socket: Connected }
+    }
+
+    fn disconnect(self, dropped: Bool) -> State {
+        let prompt = if self.tab.prompt == Sending { Unknown } else { self.tab.prompt };
+        Self { ..self, socket: Closed, subscriber: false, watching: false, view: None, read: NoRead,
+            older: NoRead, frame: None, progress_frame: false, ack: None, command: NoCommand,
+            subscribe: Idle, watch: Idle, notice: Idle, dirty_notice: false,
+            tab: Tab { ..self.tab, opened: false, needs_ack: false, dropped, prompt } }
+    }
+
+    action close(self) -> State {
+        require self.socket != Closed;
+        self.disconnect(false)
+    }
+
+    action lose_frame(self) -> State {
+        require self.faults > 0;
+        require self.socket == Hello || self.socket == Welcome || self.frame != None || self.ack != None ||
+            self.progress_frame || self.command == ToClient || match self.command { ToTab(_) => true, _ => false };
+        let next = self.disconnect(true);
+        Self { ..next, faults: self.faults - 1 }
+    }
+
+    fn enqueue_notice(self) -> State {
+        Self { ..self, dirty_notice: self.subscriber || self.dirty_notice }
+    }
+
+    fn host_notice(self) -> Notice {
+        if self.watching { self.host } else { Notice { ..self.host, progress: None } }
+    }
+
+    fn learn(self, notice: Notice) -> State {
+        if notice.epoch < self.client.epoch { self }
+        else {
+            let head = if notice.epoch > self.client.epoch { notice.head }
+                else { same_epoch_max(self.client.head, notice.head) };
+            let client = Notice { ..notice, head };
+            Self { ..self, client, progress_frame: self.progress_frame ||
+                (self.tab.opened && notice.progress != self.client.progress) }
+        }
+    }
+
+    action subscribe(self) -> State {
+        match self.subscribe {
+            Request => Self { ..self, subscriber: true, subscribe: Reply(self.host_notice()) },
+            Reply(notice) => { let next = self.learn(notice); Self { ..next, subscribe: Idle } },
+            Failed => Self { ..self, subscribe: if RETRY_AT_ONCE { Request } else { Idle } },
+            _ => { require false; self },
+        }
+    }
+
+    action watch(self) -> State {
+        match self.watch {
+            Request => Self { ..self, watching: true, watch: Reply(self.host) },
+            Reply(notice) => Self { ..self, watch: Idle,
+                client: Notice { ..self.client, progress: notice.progress },
+                progress_frame: self.progress_frame || (self.tab.opened && self.client.progress != notice.progress) },
+            Failed => Self { ..self, watch: if RETRY_AT_ONCE { Request } else { Idle } },
+            _ => { require false; self },
+        }
+    }
+
+    action send_notice(self) -> State {
+        require self.dirty_notice && self.notice == Idle;
+        Self { ..self, dirty_notice: false, notice: Reply(self.host_notice()) }
+    }
+
+    action receive_notice(self) -> State {
+        require let Reply(notice) = self.notice;
+        let next = self.learn(notice);
+        Self { ..next, notice: Request }
+    }
+
+    action finish_notice(self) -> State {
+        require self.notice == Request || self.notice == Failed;
+        let retry = self.notice == Failed && RETRY_AT_ONCE && self.subscriber;
+        Self { ..self, notice: Idle, dirty_notice: self.dirty_notice || retry }
+    }
+
+    action lose_rpc(self) -> State {
+        require self.faults > 0;
+        let next = Self { ..self, faults: self.faults - 1 };
+        any {
+            { require self.subscribe != Idle && self.subscribe != Failed;
+                Self { ..next, subscribe: Failed } },
+            { require self.watch != Idle && self.watch != Failed;
+                Self { ..next, watch: Failed } },
+            { require self.notice != Idle && self.notice != Failed;
+                Self { ..next, notice: Failed } },
+        }
+    }
+
+    action open(self) -> State {
+        require self.socket == Connected && self.view == None;
+        let after = if self.tab.epoch == self.client.epoch && self.tab.records.len() > 0 {
+            last(self.tab.records)
+        } else { window_after(self.client.head) };
+        Self { ..self, view: Some(View { epoch: self.client.epoch, sent: after, acked: after,
+                outstanding: 0, opening: true }), watch: Request,
+            read: ReadRequest(Read { kind: Opening, epoch: self.client.epoch, cursor: after }) }
+    }
+
+    action live_read(self) -> State {
+        require let Some(view) = self.view;
+        require !view.opening && self.read == NoRead && self.frame == None;
+        let moved = self.client.epoch > view.epoch;
+        require moved || (view.sent < self.client.head && (!WAIT_FOR_ACK || view.sent == view.acked));
+        Self { ..self, read: ReadRequest(Read { kind: Live, epoch: view.epoch, cursor: view.sent }) }
+    }
+
+    action scroll_up(self) -> State {
+        require ALLOW_SCROLL && !self.scrolled && self.tab.opened && self.tab.older > 0;
+        let before = self.tab.older + 1;
+        Self { ..self, scrolled: true,
+            older: ReadRequest(Read { kind: Older, epoch: self.tab.epoch, cursor: before }) }
+    }
+
+    fn query(self, read: Read) -> ReadRpc {
+        if read.epoch != self.epoch { ReadReset(read, self.epoch) }
+        else {
+            let records = match read.kind {
+                Opening => page(self.db, read.cursor + 1, self.db.len() + 1),
+                Live => page(self.db, read.cursor + 1, read.cursor + 2),
+                Older => page(self.db, window_after(read.cursor - 1) + 1, read.cursor),
+            };
+            ReadResult(read, records, self.db.len())
+        }
+    }
+
+    action query_records(self) -> State {
+        require let ReadRequest(read) = self.read;
+        Self { ..self, read: self.query(read) }
+    }
+
+    action query_older(self) -> State {
+        require let ReadRequest(read) = self.older;
+        Self { ..self, older: self.query(read) }
+    }
+
+    action read_reply(self) -> State {
+        require let Some(view) = self.view;
+        require self.frame == None;
+        let next = Self { ..self, read: NoRead };
+        match self.read {
+            ReadResult(read, records, head) => {
+                let client = if read.epoch == self.client.epoch {
+                    Notice { ..self.client, head: same_epoch_max(head, self.client.head) }
+                } else { self.client };
+                let sent = if records.len() > 0 { last(records) } else { view.sent };
+                if read.kind == Opening {
+                    Self { ..next, client, view: Some(View { ..view, opening: false, sent, acked: sent }),
+                        frame: Some(Opened(read.epoch, records)) }
+                } else if records.len() > 0 {
+                    Self { ..next, client, view: Some(View { ..view, sent, outstanding: view.outstanding + 1 }),
+                        frame: Some(Records(read.epoch, records)) }
+                } else { Self { ..next, client } }
+            },
+            ReadReset(read, epoch) => {
+                let client = if epoch > self.client.epoch { Notice { epoch, head: 1, progress: None } } else { self.client };
+                // Feynman's reset clamps sent and acked separately. The real
+                // ClientDO/DirectHostClients clamp both from acked; both
+                // rules give 1 after an acknowledged tail-only open.
+                let sent = if CUTBACK == LegacyClamp { clamp_to_cut(view.sent) } else { 0 };
+                let acked = if CUTBACK == LegacyClamp { clamp_to_cut(view.acked) } else { 0 };
+                let reset = Self { ..next, client, ack: None,
+                    view: Some(View { ..view, epoch, sent, acked, outstanding: 0 }) };
+                if read.kind == Opening {
+                    Self { ..reset, read: ReadRequest(Read { kind: Opening, epoch, cursor: sent }) }
+                } else {
+                    // ProposedReplay does not assume the tab held cursor 1.
+                    // Existing copies deduplicate the replay and still ACK it.
+                    Self { ..reset, frame: Some(Reset(epoch)) }
+                }
+            },
+            ReadFailed(read) => {
+                // Only an RPC failure triggers this retry: no periodic poll.
+                Self { ..self, read: if RETRY_AT_ONCE { ReadRequest(read) } else { ReadFailed(read) } }
+            },
+            _ => { require false; self },
+        }
+    }
+
+    action older_reply(self) -> State {
+        require self.frame == None;
+        match self.older {
+            ReadResult(read, records, _) => Self { ..self, older: NoRead, frame: Some(OlderPage(read.epoch, records)) },
+            ReadReset(_, _) => Self { ..self, older: NoRead },
+            _ => { require false; self },
+        }
+    }
+
+    fn failed_read(rpc: ReadRpc) -> ReadRpc {
+        match rpc {
+            ReadRequest(read) => ReadFailed(read), ReadResult(read, _, _) => ReadFailed(read),
+            ReadReset(read, _) => ReadFailed(read), _ => NoRead,
+        }
+    }
+
+    action lose_read(self, older: Bool) -> State {
+        require self.faults > 0;
+        let failed = State::failed_read(if older { self.older } else { self.read });
+        require failed != NoRead;
+        if older { Self { ..self, faults: self.faults - 1, older: NoRead, scrolled: false } }
+        else { Self { ..self, faults: self.faults - 1, read: failed } }
+    }
+
+    action deliver_frame(self) -> State {
+        require let Some(frame) = self.frame;
+        let tab = self.tab;
+        let next = Self { ..self, frame: None };
+        match frame {
+            Opened(epoch, records) => {
+                let held = if tab.epoch == epoch { tab.records } else { [] };
+                let merged = append_missing(held, records);
+                Self { ..next, tab: Tab { ..tab, opened: true, epoch, records: merged,
+                    acked: last(merged), older: older_cursor(merged), needs_ack: false, progress: self.client.progress } }
+            },
+            Records(epoch, records) => if tab.opened && tab.epoch == epoch {
+                let merged = append_missing(tab.records, records);
+                let older = if CUTBACK == ProposedReplay { older_cursor(merged) } else { tab.older };
+                Self { ..next, tab: Tab { ..tab, records: merged, older, needs_ack: true } }
+            } else { next },
+            OlderPage(epoch, records) => if tab.opened && tab.epoch == epoch {
+                let merged = append_missing(records, tab.records);
+                Self { ..next, tab: Tab { ..tab, records: merged, older: older_cursor(merged) } }
+            } else { next },
+            Reset(epoch) => {
+                let kept = if has_first(tab.records) { [tab.records.head()] } else { [] };
+                let acked = if CUTBACK == LegacyClamp { clamp_to_cut(tab.acked) } else { last(kept) };
+                let older = if kept.len() > 0 { older_cursor(kept) } else { clamp_to_cut(tab.older) };
+                Self { ..next, tab: Tab { ..tab, epoch, records: kept, acked, older, needs_ack: false } }
+            },
+        }
+    }
+
+    action deliver_progress(self) -> State {
+        require self.progress_frame;
+        Self { ..self, progress_frame: false, tab: Tab { ..self.tab, progress: self.client.progress } }
+    }
+
+    action send_ack(self) -> State {
+        require self.tab.opened && !self.tab.stalled && self.ack == None && self.tab.needs_ack;
+        require let Some(view) = self.view;
+        require self.tab.epoch == view.epoch;
+        let cursor = last(self.tab.records);
+        Self { ..self, ack: Some(cursor), tab: Tab { ..self.tab, acked: cursor, needs_ack: false } }
+    }
+
+    action receive_ack(self) -> State {
+        require let Some(cursor) = self.ack;
+        require let Some(view) = self.view;
+        let next = Self { ..self, ack: None };
+        if cursor < view.acked || cursor > view.sent { next }
+        else { Self { ..next, view: Some(View { ..view, acked: cursor,
+            outstanding: if cursor == view.sent { 0 } else { view.outstanding } }) } }
+    }
+
+    action stall(self) -> State {
+        require self.tab.opened && !self.tab.stalled && self.stalls < STALLS;
+        Self { ..self, stalls: self.stalls + 1, tab: Tab { ..self.tab, stalled: true } }
+    }
+
+    action resume(self) -> State {
+        require self.tab.stalled;
+        Self { ..self, tab: Tab { ..self.tab, stalled: false } }
+    }
+
+    action append(self) -> State {
+        require self.online && self.mutation == NoMutation && self.db.len() < MAX_RECORDS && self.mutations < MUTATIONS;
+        Self { ..self, mutation: Append, mutations: self.mutations + 1 }
+    }
+
+    action truncate(self) -> State {
+        require ALLOW_CUT && self.online && self.mutation == NoMutation && self.db.len() >= 2 &&
+            self.epoch == 1 && self.mutations < MUTATIONS;
+        Self { ..self, mutation: Cut, mutations: self.mutations + 1 }
+    }
+
+    fn report_head(self, was_cut: Bool) -> State {
+        let done = was_cut || (CLEAR_PROGRESS && match self.host.progress { Some(p) => p.cursor <= self.db.len(), None => false });
+        let next = Self { ..self, mutation: NoMutation, host: Notice { epoch: self.epoch, head: self.db.len(),
+            progress: if done { None } else { self.host.progress } } };
+        next.enqueue_notice()
+    }
+
+    action advance_mutation(self) -> State {
+        match self.mutation {
+            Append => Self { ..self, mutation: Committed,
+                db: self.db.push(Record { cursor: self.db.len() + 1, written_epoch: self.epoch }) },
+            Cut => Self { ..self, mutation: CutDone, epoch: 2, db: [self.db.head()] },
+            Committed => self.report_head(false),
+            CutDone => self.report_head(true),
+            HeadRequest => Self { ..self, mutation: HeadReply },
+            HeadReply => self.report_head(self.host.epoch != self.epoch),
+            NoMutation => { require false; self },
+        }
+    }
+
+    action lose_mutation(self) -> State {
+        require self.faults > 0 && self.mutation != NoMutation;
+        // A failed append/cut may have committed: the next sync handshake
+        // gets the authoritative head before another write is admitted.
+        Self { ..self, mutation: HeadRequest, faults: self.faults - 1 }
+    }
+
+    action stream(self) -> State {
+        require self.online && self.host.head < MAX_RECORDS && self.streams < STREAMS;
+        let progress = Some(Snapshot { cursor: self.host.head + 1, more: self.host.progress != None });
+        let next = Self { ..self, streams: self.streams + 1, host: Notice { ..self.host, progress } };
+        if self.watching { next.enqueue_notice() } else { next }
+    }
+
+    action go_offline(self) -> State {
+        require ALLOW_OFFLINE && self.online && !self.went_offline;
+        Self { ..self, online: false, went_offline: true, host: Notice { ..self.host, progress: None } }
+    }
+
+    action go_online(self) -> State {
+        require !self.online && self.went_offline;
+        Self { ..self, online: true }
+    }
+
+    action prompt(self) -> State {
+        require self.tab.opened && self.tab.prompt != Sending && self.command == NoCommand && self.prompts < PROMPTS;
+        Self { ..self, command: ToClient, prompts: self.prompts + 1, tab: Tab { ..self.tab, prompt: Sending } }
+    }
+
+    action advance_command(self) -> State {
+        match self.command {
+            ToClient => Self { ..self, command: ToHost },
+            ToHost => Self { ..self, command: FromHost(if self.online { Accepted } else { Offline }) },
+            FromHost(result) => Self { ..self, command: ToTab(result) },
+            ToTab(result) => Self { ..self, command: NoCommand,
+                tab: Tab { ..self.tab, prompt: if self.tab.prompt == Sending { result } else { self.tab.prompt } } },
+            _ => { require false; self },
+        }
+    }
+
+    action lose_command(self) -> State {
+        require self.faults > 0;
+        let next = Self { ..self, faults: self.faults - 1 };
+        match self.command {
+            ToHost => Self { ..next, command: ToTab(Unknown) },
+            FromHost(_) => Self { ..next, command: NoCommand },
+            _ => { require false; self },
+        }
+    }
+
+    action command_timeout(self) -> State {
+        require TIME_OUT_COMMANDS && self.tab.prompt == Sending;
+        Self { ..self, tab: Tab { ..self.tab, prompt: Unknown } }
+    }
+
+    action network(self) -> State {
+        any { self.hello(), self.welcome(), self.subscribe(), self.watch(), self.send_notice(), self.receive_notice(),
+            self.finish_notice(), self.live_read(), self.query_records(), self.query_older(), self.read_reply(),
+            self.older_reply(), self.deliver_frame(), self.deliver_progress(), self.send_ack(), self.receive_ack(),
+            self.advance_mutation(), self.advance_command(), self.command_timeout(), self.reconnect() }
+    }
+
+    action next(self) -> State {
+        any { self.network(), self.connect(), self.open(), self.close(), self.scroll_up(), self.stall(), self.resume(),
+            self.append(), self.truncate(), self.stream(), self.go_offline(), self.go_online(), self.prompt(),
+            self.lose_frame(), self.lose_rpc(), self.lose_read(false), self.lose_read(true), self.lose_mutation(), self.lose_command() }
+    }
+
+    fn no_gaps_no_duplicates(self) -> Bool {
+        all i in (1..self.tab.records.len()) { self.tab.records[i].cursor == self.tab.records[i - 1].cursor + 1 }
+    }
+    fn holds_what_the_cloud_holds(self) -> Bool {
+        self.tab.epoch != self.epoch || all i in (0..self.tab.records.len()) {
+            let record = self.tab.records[i];
+            record.cursor >= 1 && record.cursor <= self.db.len() && self.db[record.cursor - 1] == record
+        }
+    }
+    fn one_batch_outstanding(self) -> Bool {
+        match self.view { Some(view) => view.outstanding <= 1, None => true }
+    }
+    fn progress_ends_with_its_record(self) -> Bool {
+        match self.host.progress { Some(p) => p.cursor > self.host.head, None => true }
+    }
+    fn prompts_are_answered() -> Temporal {
+        leads_to(|s: State| s.tab.prompt == Sending, |s: State| s.tab.prompt != Sending)
+    }
+    fn behind(self) -> Bool {
+        self.tab.opened && !self.tab.stalled && last(self.tab.records) < self.db.len()
+    }
+    fn caught_up_or_paused(self) -> Bool {
+        !self.tab.opened || self.tab.stalled || (self.tab.epoch == self.epoch && last(self.tab.records) == self.db.len())
+    }
+    fn catches_up() -> Temporal { leads_to(State::behind, State::caught_up_or_paused) }
+}
+
+model live_delivery {
+    const INITIAL_HEAD = 1;
+    const CACHED_PREFIX = 0;
+    const INITIAL_ONLINE = true;
+    const SOCKETS = 1;
+    const MUTATIONS = 2;
+    const STREAMS = 0;
+    const PROMPTS = 0;
+    const STALLS = 1;
+    const ALLOW_CUT = false;
+    const ALLOW_SCROLL = false;
+    const ALLOW_OFFLINE = false;
+    const FAULTS = 1;
+    const RETRY_AT_ONCE = true;
+    const WAIT_FOR_ACK = true;
+    const CLEAR_PROGRESS = true;
+    const TIME_OUT_COMMANDS = true;
+    const CUTBACK = LegacyClamp;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_gaps_no_duplicates, State::holds_what_the_cloud_holds,
+        State::one_batch_outstanding, State::progress_ends_with_its_record];
+    properties = [State::prompts_are_answered, State::catches_up];
+    fairness = [weakly_fair(State::network)];
+    deadlock = false;
+}
+// Current behavior: after a completed open of [2, 3], cutting to 1 leaves
+// the tab empty but the server's cursors at 1. Without a manual older-page
+// request the live stream does not recover. `catches_up` remains the same.
+model legacy_cutback {
+    ..live_delivery;
+    const INITIAL_HEAD = 2;
+    const SOCKETS = 2;
+    const ALLOW_CUT = true;
+    const ALLOW_SCROLL = true;
+    const STALLS = 0;
+    expect = property(State::catches_up);
+}
+
+// Proposed design, not a description of shipped Axo.
+model proposed_cutback_replay {
+    ..legacy_cutback;
+    const CUTBACK = ProposedReplay;
+    expect = ok;
+}
+model cached_reconnect {
+    ..live_delivery;
+    const INITIAL_HEAD = 3;
+    const CACHED_PREFIX = 2;
+    const MUTATIONS = 0;
+    const SOCKETS = 2;
+    const STALLS = 0;
+}
+model cold_window_and_older {
+    ..cached_reconnect;
+    const CACHED_PREFIX = 0;
+    const ALLOW_SCROLL = true;
+}
+model streaming_progress {
+    ..live_delivery;
+    const MUTATIONS = 1;
+    const STREAMS = 2;
+    const STALLS = 0;
+}
+model sleeping_mac {
+    ..live_delivery;
+    const INITIAL_ONLINE = false;
+    const MUTATIONS = 0;
+    const PROMPTS = 1;
+    const STALLS = 0;
+}
+model prompt_to_host {
+    ..sleeping_mac;
+    const INITIAL_ONLINE = true;
+    const ALLOW_OFFLINE = true;
+}
+model no_rpc_retry {
+    ..live_delivery;
+    const RETRY_AT_ONCE = false;
+    expect = property(State::catches_up);
+}
+model ignores_ack_backpressure {
+    ..live_delivery;
+    const WAIT_FOR_ACK = false;
+    expect = invariant(State::one_batch_outstanding);
+}
+model progress_lingers_after_commit {
+    ..streaming_progress;
+    const CLEAR_PROGRESS = false;
+    expect = invariant(State::progress_ends_with_its_record);
+}
+model prompt_has_no_timeout {
+    ..prompt_to_host;
+    const TIME_OUT_COMMANDS = false;
+    expect = property(State::prompts_are_answered);
+}

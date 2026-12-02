@@ -1,0 +1,231 @@
+// RFD0016/RFD0018: one direction, two priority classes, three fragments per
+// large message and two partial slots. The real limits are 64 KiB per frame,
+// 16 MiB per message, four slots and a 60-second partial idle timeout.
+const VALIDATE_FRAGMENTS: Bool;
+const RUN_EXPIRY: Bool;
+const FAULTS: Int = 1;
+const MAX_FRAGMENTS: Int = 3;
+const MAX_PARTIAL: Int = 2;
+
+type Priority = | Reply | Upload
+type Size = | Small | Large
+struct Frame { epoch: Int, message: Int, index: Int, count: Int, priority: Priority }
+struct Partial { count: Int, got: Set<Int>, epoch: Int }
+struct Delivery { message: Int, entry: Partial }
+type Wire = | Fragment(Frame) | Discard(Int, Int)
+
+struct State {
+    sender_epoch: Int,
+    receiver_epoch: Int,
+    queue: Seq<Frame>,
+    wire: Seq<Wire>,
+    closes: Set<Int>,
+    started: Seq<Int>,
+    abandoned: Set<Int>,
+    partial: Map<Int, Partial>,
+    delivered: Seq<Delivery>,
+    discarded: Set<Int>,
+    honest: Int,
+    oversized: Bool,
+    refused: Int,
+    faults: Int,
+}
+
+fn without_message(q: Seq<Frame>, message: Int) -> Seq<Frame> {
+    if q.len() == 0 { q } else {
+        let rest = without_message(q.tail(), message);
+        if q.head().message == message { rest } else { [q.head()] ++ rest }
+    }
+}
+
+fn first_reply(q: Seq<Frame>, index: Int) -> Option<Int> {
+    if index == q.len() { None } else if q[index].priority == Reply { Some(index) }
+    else { first_reply(q, index + 1) }
+}
+
+fn remove_frame(q: Seq<Frame>, index: Int) -> Seq<Frame> {
+    if index == 0 { q.tail() } else { [q.head()] ++ remove_frame(q.tail(), index - 1) }
+}
+
+fn finish_started(q: Seq<Int>, message: Int) -> Seq<Int> {
+    if q.len() == 0 { q } else {
+        let rest = finish_started(q.tail(), message);
+        if q.head() == message { rest } else { [q.head()] ++ rest }
+    }
+}
+
+impl State {
+    action init() -> State {
+        State { sender_epoch: 1, receiver_epoch: 1, queue: [], wire: [], closes: {},
+            started: [], abandoned: {}, partial: {}, delivered: [], discarded: {},
+            honest: 0, oversized: false, refused: 0, faults: FAULTS }
+    }
+
+    fn next_message(self) -> Int { 1 + self.honest + (if self.oversized { 1 } else { 0 }) }
+
+    action send(self, size: Size, priority: Priority) -> State {
+        require self.honest < 2;
+        let count = if size == Large { MAX_FRAGMENTS } else { 1 };
+        let frame = Frame { epoch: self.sender_epoch, message: self.next_message(), index: 0, count, priority };
+        let frames = if size == Large { [frame, Frame { ..frame, index: 1 }, Frame { ..frame, index: 2 }] }
+            else { [frame] };
+        Self { ..self, honest: self.honest + 1, queue: self.queue ++ frames }
+    }
+
+    action send_oversized(self) -> State {
+        require !self.oversized;
+        let frame = Frame { epoch: self.sender_epoch, message: self.next_message(),
+            index: 0, count: MAX_FRAGMENTS + 1, priority: Reply };
+        Self { ..self, oversized: true, queue: self.queue.push(frame) }
+    }
+
+    action transmit(self) -> State {
+        require self.queue.len() > 0;
+        let index = match first_reply(self.queue, 0) { Some(i) => i, None => 0 };
+        let frame = self.queue[index];
+        let started = if frame.index == 0 && frame.count > 1 { self.started.push(frame.message) }
+            else if frame.index == frame.count - 1 { finish_started(self.started, frame.message) }
+            else { self.started };
+        Self { ..self, started, queue: remove_frame(self.queue, index), wire: self.wire.push(Fragment(frame)) }
+    }
+
+    action abandon(self) -> State {
+        require self.started.len() > 0 && self.abandoned.len() == 0;
+        let message = self.started.head();
+        Self { ..self, started: self.started.tail(), queue: without_message(self.queue, message),
+            abandoned: {message}, wire: self.wire.push(Discard(self.sender_epoch, message)) }
+    }
+
+    fn receive_fragment(self, f: Frame) -> State {
+        if f.epoch < self.receiver_epoch { self } else {
+            let s = if f.epoch > self.receiver_epoch {
+                Self { ..self, receiver_epoch: f.epoch, partial: {}, discarded: {} }
+            } else { self };
+            if f.message in s.discarded { s } else { s.store_fragment(f) }
+        }
+    }
+
+    fn store_fragment(self, f: Frame) -> State {
+        let known = f.message in self.partial.keys();
+        let entry = if known { self.partial[f.message] } else { Partial { count: f.count, got: {}, epoch: f.epoch } };
+        let invalid = f.count > MAX_FRAGMENTS || f.index >= f.count || entry.count != f.count ||
+            (!known && f.count > 1 && self.partial.len() >= MAX_PARTIAL);
+        if invalid && VALIDATE_FRAGMENTS {
+            Self { ..self, refused: self.refused + 1, partial: {},
+                receiver_epoch: f.epoch + 1, closes: self.closes | {f.epoch} }
+        } else {
+            let updated = Partial { ..entry, got: entry.got | {f.index} };
+            if updated.got.len() == updated.count {
+                Self { ..self, partial: self.partial.remove(f.message),
+                    delivered: self.delivered.push(Delivery { message: f.message, entry: updated }) }
+            } else { Self { ..self, partial: self.partial.update(f.message, updated) } }
+        }
+    }
+
+    action receive(self) -> State {
+        require self.wire.len() > 0;
+        let s = Self { ..self, wire: self.wire.tail() };
+        match self.wire.head() {
+            Fragment(f) => s.receive_fragment(f),
+            Discard(epoch, message) => if epoch < s.receiver_epoch { s } else {
+                Self { ..s, partial: s.partial.remove(message), discarded: s.discarded | {message} }
+            },
+        }
+    }
+
+    action close(self) -> State {
+        let epoch = one_of(self.closes);
+        let s = Self { ..self, closes: self.closes - {epoch} };
+        if epoch == s.sender_epoch {
+            Self { ..s, sender_epoch: epoch + 1, queue: [], started: [] }
+        } else { s }
+    }
+
+    action lose_wire(self) -> State {
+        require self.faults > 0 && self.wire.len() > 0;
+        Self { ..self, wire: self.wire.tail(), faults: self.faults - 1 }
+    }
+
+    action lose_close(self) -> State {
+        require self.faults > 0;
+        let epoch = one_of(self.closes);
+        Self { ..self, closes: self.closes - {epoch}, faults: self.faults - 1 }
+    }
+
+    // An idle interval can occur while the sender is stalled. Already queued
+    // wire messages are delivered/lost before the idle timer fires.
+    action partial_expiry(self) -> State {
+        require RUN_EXPIRY && self.partial.len() > 0 && self.wire.len() == 0;
+        Self { ..self, partial: {}, discarded: self.discarded | self.partial.keys() }
+    }
+
+    action next(self) -> State {
+        any { any size: Size { any p: Priority { self.send(size, p) } }, self.send_oversized(),
+            self.transmit(), self.abandon(), self.receive(), self.close(),
+            self.lose_wire(), self.lose_close(), self.partial_expiry() }
+    }
+
+    fn no_message_reaches_parser(self) -> Bool { self.delivered.len() == 0 }
+    fn delivered_whole(self) -> Bool {
+        all i in 0..self.delivered.len() {
+            let d = self.delivered[i];
+            d.entry.got == 0..d.entry.count
+        }
+    }
+    fn delivered_once(self) -> Bool {
+        {self.delivered[i].message for i in 0..self.delivered.len()}.len() == self.delivered.len()
+    }
+    fn abandoned_never_delivered(self) -> Bool {
+        all i in 0..self.delivered.len() { !(self.delivered[i].message in self.abandoned) }
+    }
+    fn one_started_per_class(self) -> Bool {
+        all p: Priority {
+            {self.queue[i].message for i in 0..self.queue.len()
+                if self.queue[i].priority == p && any j in 0..self.started.len() {
+                    self.started[j] == self.queue[i].message
+                }}.len() <= 1
+        }
+    }
+    fn honest_senders_are_never_refused(self) -> Bool { self.refused == 0 || self.oversized }
+    fn partials_bounded(self) -> Bool {
+        self.partial.len() <= MAX_PARTIAL && all id in self.partial.keys() { self.partial[id].count <= MAX_FRAGMENTS }
+    }
+    fn partials_drain() -> Temporal {
+        leads_to(|s: State| s.partial.len() > 0, |s: State| s.partial.len() == 0)
+    }
+    fn everything_queued_goes_out() -> Temporal {
+        leads_to(|s: State| s.queue.len() > 0, |s: State| s.queue.len() == 0)
+    }
+}
+
+model relay_fragments {
+    const VALIDATE_FRAGMENTS = true;
+    const RUN_EXPIRY = true;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::delivered_whole, State::delivered_once, State::abandoned_never_delivered,
+        State::one_started_per_class, State::honest_senders_are_never_refused, State::partials_bounded];
+    fairness = [weakly_fair(State::transmit), weakly_fair(State::receive),
+        weakly_fair(State::close), weakly_fair(State::partial_expiry)];
+    properties = [State::partials_drain, State::everything_queued_goes_out];
+}
+
+// The source's existential property: a counterexample is the delivery witness.
+model message_reaches_parser {
+    ..relay_fragments;
+    invariants = [State::no_message_reaches_parser];
+    expect = invariant(State::no_message_reaches_parser);
+}
+
+model accepts_oversized {
+    ..relay_fragments;
+    const VALIDATE_FRAGMENTS = false;
+    expect = invariant(State::partials_bounded);
+}
+
+model never_expires {
+    ..relay_fragments;
+    const RUN_EXPIRY = false;
+    expect = property(State::partials_drain);
+}

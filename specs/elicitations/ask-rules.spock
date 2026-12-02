@@ -1,0 +1,164 @@
+// RFD0029: persistent consent for archive, per-request authenticated consent for payments.
+// Signatures are modeled as provenance, not cryptography. The relay can replay one answer.
+const NEVER_FOR_MONEY: Bool;
+const SIGN_EVERY_ANSWER: Bool;
+const FACE_ID_FOR_MONEY: Bool;
+const REVOKED_AFTER_ACK: Bool;
+type Operation = | Archive | Pay
+type Reply = | Once | Always | Deny
+type Key = | Device | FaceId
+type Revocation = | Installed | Revoking | Revoked
+struct Answer { id: Int, reply: Reply, key: Key }
+struct Rule { operation: Operation, phone_status: Revocation, active: Bool }
+struct State {
+    archives: Int,
+    payments: Int,
+    requests: Map<Int, Operation>,
+    waiting: Option<Int>,
+    card: Bool,
+    genuine: Map<Int, Answer>,
+    in_flight: Set<(Int, Reply, Answer)>,
+    replayed: Bool,
+    rules: Map<Int, Rule>,
+    revoke_in_flight: Set<Int>,
+    ack_in_flight: Set<Int>,
+    lost: Bool,
+    ran: Int,
+    paid_by_rule: Bool,
+    ran_on_replay: Bool,
+    paid_without_face_id: Bool,
+    ran_by_shown_revoked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { archives: 0, payments: 0, requests: {}, waiting: None, card: false,
+            genuine: {}, in_flight: {}, replayed: false, rules: {}, revoke_in_flight: {}, ack_in_flight: {},
+            lost: false, ran: 0, paid_by_rule: false, ran_on_replay: false,
+            paid_without_face_id: false, ran_by_shown_revoked: false }
+    }
+
+    action request(self, operation: Operation) -> State {
+        require self.waiting == None;
+        require if operation == Archive { self.archives < 3 } else { self.payments < 2 };
+        let state = Self { ..self, archives: self.archives + (if operation == Archive { 1 } else { 0 }),
+            payments: self.payments + (if operation == Pay { 1 } else { 0 }) };
+        let active = { id for id in self.rules.keys() if self.rules[id].active && self.rules[id].operation == operation };
+        if active.len() > 0 {
+            let rule = self.rules[active.min()];
+            Self { ..state, ran: self.ran + 1, paid_by_rule: self.paid_by_rule || operation == Pay,
+                paid_without_face_id: self.paid_without_face_id || operation == Pay,
+                ran_by_shown_revoked: self.ran_by_shown_revoked || rule.phone_status == Revoked }
+        } else {
+            let id = state.archives + state.payments;
+            Self { ..state, waiting: Some(id), requests: self.requests.update(id, operation) }
+        }
+    }
+
+    action show_card(self) -> State {
+        require let Some(id) = self.waiting;
+        require !self.card && !(id in self.genuine.keys());
+        Self { ..self, card: true }
+    }
+
+    action answer(self, reply: Reply, key: Key) -> State {
+        require let Some(id) = self.waiting;
+        require self.card;
+        let operation = self.requests[id];
+        // A modified client may use Always on payments or Once without Face ID.
+        require (reply == Once && (key == Device || operation == Pay)) ||
+            (reply == Always && (key == FaceId) == (operation == Pay)) ||
+            (reply == Deny && key == Device);
+        let answer = Answer { id, reply, key };
+        Self { ..self, card: false, genuine: self.genuine.update(id, answer),
+            in_flight: self.in_flight | {(id, reply, answer)} }
+    }
+
+    action replay(self, from: Int, to: Int, rewrite: Bool) -> State {
+        require !self.replayed && from in self.genuine.keys() && to in self.requests.keys();
+        require from != to || rewrite;
+        let signed = self.genuine[from];
+        let reply = if rewrite { Always } else { signed.reply };
+        Self { ..self, replayed: true, in_flight: self.in_flight | {(to, reply, signed)} }
+    }
+
+    action receive_answer(self, message: (Int, Reply, Answer)) -> State {
+        require message in self.in_flight;
+        let (id, reply, signed) = message;
+        let state = Self { ..self, in_flight: self.in_flight - {message} };
+        let operation = self.requests[id];
+        let bound = signed.id == id && signed.reply == reply;
+        if self.waiting != Some(id) || (SIGN_EVERY_ANSWER && !bound) ||
+            (FACE_ID_FOR_MONEY && operation == Pay && signed.key != FaceId) { state }
+        else if reply == Deny { Self { ..state, waiting: None, card: false } }
+        else {
+            let make_rule = reply == Always && !(NEVER_FOR_MONEY && operation == Pay);
+            let matched = id in self.genuine.keys() && self.genuine[id].reply == reply;
+            let face_id = id in self.genuine.keys() && self.genuine[id].key == FaceId;
+            Self { ..state, waiting: None, card: false, ran: self.ran + 1,
+                rules: if make_rule { self.rules.update(id, Rule { operation, active: true, phone_status: Installed }) } else { self.rules },
+                ran_on_replay: self.ran_on_replay || !matched,
+                paid_without_face_id: self.paid_without_face_id || (operation == Pay && !face_id) }
+        }
+    }
+
+    action revoke(self, id: Int) -> State {
+        require self.rules[id].phone_status == Installed;
+        Self { ..self, rules: self.rules.update(id, Rule { ..self.rules[id],
+            phone_status: if REVOKED_AFTER_ACK { Revoking } else { Revoked } }),
+            revoke_in_flight: self.revoke_in_flight | {id} }
+    }
+
+    action retry_revoke(self, id: Int) -> State {
+        require self.rules[id].phone_status == Revoking && !(id in self.revoke_in_flight);
+        Self { ..self, revoke_in_flight: self.revoke_in_flight | {id} }
+    }
+
+    action lose_revoke(self, id: Int) -> State {
+        require !self.lost && id in self.revoke_in_flight;
+        Self { ..self, lost: true, revoke_in_flight: self.revoke_in_flight - {id} }
+    }
+
+    action apply_revoke(self, id: Int) -> State {
+        require id in self.revoke_in_flight;
+        Self { ..self, revoke_in_flight: self.revoke_in_flight - {id},
+            rules: self.rules.update(id, Rule { ..self.rules[id], active: false }), ack_in_flight: self.ack_in_flight | {id} }
+    }
+
+    action acknowledge_revoke(self, id: Int) -> State {
+        require id in self.ack_in_flight;
+        Self { ..self, ack_in_flight: self.ack_in_flight - {id},
+            rules: self.rules.update(id, Rule { ..self.rules[id], phone_status: Revoked }) }
+    }
+
+    action next(self) -> State {
+        any {
+            any operation: Operation { self.request(operation) }, self.show_card(),
+            any reply: Reply { any key: Key { self.answer(reply, key) } },
+            any from in self.genuine.keys() { any to in self.requests.keys() { any rewrite: Bool { self.replay(from, to, rewrite) } } },
+            any message in self.in_flight { self.receive_answer(message) },
+            any id in self.rules.keys() { any { self.revoke(id), self.retry_revoke(id), self.lose_revoke(id), self.apply_revoke(id), self.acknowledge_revoke(id) } }
+        }
+    }
+
+    fn moneyNeverByRule(self) -> Bool { !self.paid_by_rule }
+    fn everyRunIsLeosAnswer(self) -> Bool { !self.ran_on_replay }
+    fn faceIdForEveryPayment(self) -> Bool { !self.paid_without_face_id }
+    fn revokedMeansAsked(self) -> Bool { !self.ran_by_shown_revoked }
+}
+
+model safe {
+    const NEVER_FOR_MONEY = true;
+    const SIGN_EVERY_ANSWER = true;
+    const FACE_ID_FOR_MONEY = true;
+    const REVOKED_AFTER_ACK = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::moneyNeverByRule, State::everyRunIsLeosAnswer, State::faceIdForEveryPayment, State::revokedMeansAsked];
+    deadlock = false;
+}
+
+model money_rule { ..safe; const NEVER_FOR_MONEY = false; invariants = [State::moneyNeverByRule]; expect = invariant(State::moneyNeverByRule); }
+model unbound_signature { ..safe; const SIGN_EVERY_ANSWER = false; invariants = [State::everyRunIsLeosAnswer]; expect = invariant(State::everyRunIsLeosAnswer); }
+model no_face_id { ..safe; const FACE_ID_FOR_MONEY = false; expect = invariant(State::faceIdForEveryPayment); }
+model premature_revocation { ..safe; const REVOKED_AFTER_ACK = false; expect = invariant(State::revokedMeansAsked); }

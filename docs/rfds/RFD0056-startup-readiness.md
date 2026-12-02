@@ -79,7 +79,7 @@ Manual Check for Updates always opens a dedicated review window, centered in the
 
 Release notes come from CHANGELOG.md at the exact published Git commit, capped at 128 KiB for the file and 24 KiB/256 lines for the selected version section. They are advisory text, rendered without a web view, remote images or executable/deep-link content; only explicit HTTPS link navigation is allowed. Missing notes do not disable signature-verified installation. The immutable manifest and updater signature/metadata checks remain unchanged. Skip applies only to that build; Remind Me Later permits one banner after 24 hours, without lowering the existing notification high-water mark. Manual checks ignore both preferences.
 
-The bounded logical model in `specs/setup/readiness.ts` covers fresh generations and owned requests, not OS accuracy/crashes/network faults. Its source ranges are not yet in the global lock; no locked-source proof is claimed. Native fixture screenshots cover light/dark onboarding and the update window; real daemon conformance covers live report shape and protected-call refusal without opening OS prompts.
+The bounded logical model in `specs/setup/readiness.spock` covers fresh generations and owned requests, not OS accuracy/crashes/network faults. Its temporal property assumes a continuously enabled completion eventually runs. Native fixture screenshots cover light/dark onboarding and the update window; real daemon conformance covers live report shape and protected-call refusal without opening OS prompts.
 
 ## Drawbacks and alternatives
 

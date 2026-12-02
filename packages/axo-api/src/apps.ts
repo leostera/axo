@@ -1,5 +1,5 @@
 /**
- * Apps and tools (RFD0016; modelled in specs/apps/apps.ts).
+ * Apps and tools (RFD0016; modelled in specs/apps/apps.spock).
  *
  * A Session reaches its account's apps through `axod mcp`: the local axod forwards each
  * `axo.apps.*` request on its relay socket, the host's HostDO hands it to the account's

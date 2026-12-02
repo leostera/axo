@@ -1,0 +1,180 @@
+// RFD0016: one connection and Session. A tool list is represented by its
+// prefix length in the ordered list [list_issues, create_issue, close_issue].
+type Refresh = | NoRefresh | ListRequest | Tools(Int) | ListFailed
+type Search = | Idle | SearchRequest | Results { tools: Int, stale: Bool } | SearchFailed
+
+const SEARCHES: Int;
+const WAIT_FOR_REFRESH: Bool;
+const IGNORE_NOTIFICATION: Bool;
+const HANDLE_FAILURE: Bool;
+
+struct State {
+    deployed: 1..=3,
+    changed_since_listed: Bool,
+    notifications: 0..=2,
+    cached: 1..=3,
+    stale: Bool,
+    again: Bool,
+    error: Bool,
+    ageing: Bool,
+    refresh: Refresh,
+    search: Search,
+    searches: Int,
+    seen: Option<Search>,
+    answered: Bool,
+    faults: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { deployed: 1, changed_since_listed: false, notifications: 0,
+            cached: 1, stale: false, again: false, error: false, ageing: false,
+            refresh: NoRefresh, search: Idle, searches: 0, seen: None, answered: false, faults: 1 }
+    }
+
+    action deploy(self, notify: Bool) -> State {
+        require self.deployed < 3;
+        Self { ..self, deployed: self.deployed + 1, changed_since_listed: true,
+            notifications: self.notifications + if notify { 1 } else { 0 } }
+    }
+
+    action receive_notification(self) -> State {
+        require self.notifications > 0;
+        let next = Self { ..self, notifications: self.notifications - 1 };
+        if IGNORE_NOTIFICATION { next }
+        else if self.refresh == NoRefresh {
+            Self { ..next, stale: true, refresh: ListRequest }
+        } else {
+            Self { ..next, stale: true, again: true }
+        }
+    }
+
+    action search(self) -> State {
+        require self.search == Idle && self.searches < SEARCHES;
+        Self { ..self, search: SearchRequest, searches: self.searches + 1 }
+    }
+
+    action receive_search(self) -> State {
+        require self.search == SearchRequest;
+        let refresh = if self.stale && self.refresh == NoRefresh { ListRequest } else { self.refresh };
+        let reply = Results { tools: self.cached, stale: self.stale };
+        Self { ..self, answered: !self.answered, refresh,
+            search: if WAIT_FOR_REFRESH && refresh != NoRefresh { SearchRequest } else { reply } }
+    }
+
+    action receive_results(self) -> State {
+        require let Results { tools, stale } = self.search;
+        Self { ..self, search: Idle, seen: Some(Results { tools, stale }) }
+    }
+
+    action search_failed(self) -> State {
+        require self.search == SearchFailed;
+        Self { ..self, search: Idle }
+    }
+
+    action list_tools(self) -> State {
+        require self.refresh == ListRequest;
+        Self { ..self, refresh: Tools(self.deployed), changed_since_listed: false }
+    }
+
+    action store_tools(self) -> State {
+        require let Tools(tools) = self.refresh;
+        Self { ..self, cached: tools, error: false, again: false,
+            stale: self.again, ageing: self.ageing || !self.again,
+            refresh: if self.again { ListRequest } else { NoRefresh } }
+    }
+
+    action refresh_failed(self) -> State {
+        require self.refresh == ListFailed && HANDLE_FAILURE;
+        Self { ..self, refresh: NoRefresh, stale: true, error: true, again: false }
+    }
+
+    // Only an installed list schedules the one-hour ageing timer.
+    action age(self) -> State {
+        require self.ageing;
+        Self { ..self, ageing: false, stale: true }
+    }
+
+    action lose_search(self) -> State {
+        require self.faults > 0;
+        require self.search == SearchRequest || match self.search { Results { tools, stale } => true, _ => false };
+        Self { ..self, faults: self.faults - 1, search: SearchFailed }
+    }
+
+    action lose_list(self) -> State {
+        require self.faults > 0;
+        require self.refresh == ListRequest || match self.refresh { Tools(_) => true, _ => false };
+        Self { ..self, faults: self.faults - 1, refresh: ListFailed }
+    }
+
+    action lose_notification(self) -> State {
+        require self.faults > 0 && self.notifications > 0;
+        Self { ..self, faults: self.faults - 1, notifications: self.notifications - 1 }
+    }
+
+    action drain(self) -> State {
+        any { self.receive_notification(), self.receive_search(), self.receive_results(),
+            self.search_failed(), self.list_tools(), self.store_tools(), self.refresh_failed(), self.age() }
+    }
+
+    action next(self) -> State {
+        any { self.drain(), self.deploy(true), self.deploy(false), self.search(),
+            self.lose_search(), self.lose_list(), self.lose_notification() }
+    }
+
+    fn search_never_waits(self, next: State) -> Bool {
+        self.answered == next.answered || next.search == Results { tools: self.cached, stale: self.stale }
+    }
+
+    fn notification_queues_refresh(self, next: State) -> Bool {
+        next.notifications >= self.notifications || next.faults < self.faults ||
+        (next.stale && if self.refresh == NoRefresh { next.refresh == ListRequest } else { next.again })
+    }
+
+    fn fresh_means_current(self) -> Bool {
+        let quiet = self.notifications == 0 && self.refresh == NoRefresh && self.search == Idle;
+        !quiet || self.stale || self.changed_since_listed || self.cached == self.deployed
+    }
+
+    fn notified_changes_arrive() -> Temporal {
+        leads_to(|s: State| s.refresh != NoRefresh, |s: State| s.refresh == NoRefresh)
+    }
+}
+
+model tool_lists {
+    const SEARCHES = 2;
+    const WAIT_FOR_REFRESH = false;
+    const IGNORE_NOTIFICATION = false;
+    const HANDLE_FAILURE = true;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    fairness = [weakly_fair(State::drain)];
+    invariants = [State::fresh_means_current];
+    step_properties = [State::search_never_waits, State::notification_queues_refresh];
+    properties = [State::notified_changes_arrive];
+}
+
+// The quiet-deploy scenario uses three searches, one more than the old explorer bound.
+model three_searches {
+    ..tool_lists;
+    const SEARCHES = 3;
+}
+
+model search_waits_for_refresh {
+    ..tool_lists;
+    const WAIT_FOR_REFRESH = true;
+    expect = step_property(State::search_never_waits);
+}
+
+model notification_during_refresh_is_ignored {
+    ..tool_lists;
+    const IGNORE_NOTIFICATION = true;
+    expect = step_property(State::notification_queues_refresh);
+}
+
+model lost_reply_leaves_refresh_in_flight {
+    ..tool_lists;
+    const HANDLE_FAILURE = false;
+    expect = property(State::notified_changes_arrive);
+}

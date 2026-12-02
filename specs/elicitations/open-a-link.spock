@@ -1,0 +1,254 @@
+// One command, two ways to ask: the shim and the agent's terminal link.
+// Callbacks, socket ownership and bearer-code visibility are symbolic, not real I/O.
+const SEALED_CALLBACKS: Bool;
+const OWNER_ON_CONNECT: Bool;
+const ONCE: Bool;
+const OPENER_FROM_OUTPUT: Bool;
+const OUTCOME_ONLY: Bool;
+type RequestId = | Shim | AgentLink
+type Owner = | Free | Command | Agent | OtherService
+type CommandPhase = | Idle | Binding | Listening | SignedIn | Exited
+type PhoneCard = | NotShown | Shown | Sheet | Closed
+type Outcome = | Opened | Failed | Expired
+type Callback = | LoginRedirect | WrongService
+struct Request {
+    opener: Owner,
+    phone: PhoneCard,
+    web: Bool,
+    incoming: Seq<Callback>,
+    forwarded: Bool,
+    connecting: Int,
+    delivered: Int,
+    delivery: Option<Owner>,
+    outcome: Option<Outcome>,
+}
+struct State {
+    command: CommandPhase,
+    owner: Owner,
+    printed: Bool,
+    output_recorded: Bool,
+    unbind_pending: Bool,
+    requests: Map<RequestId, Request>,
+    shim_pending: Bool,
+    agent_called: Bool,
+    agent_waiting: Bool,
+    agent_outcome: Option<Outcome>,
+    agent_reply: Option<Outcome>,
+    web_used: Bool,
+    forged_once: Bool,
+    fault_spent: Bool,
+    crashed: Bool,
+    cloud_saw_code: Bool,
+    agent_saw_code: Bool,
+    other_service_hit: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { command: Idle, owner: Free, printed: false, output_recorded: false, unbind_pending: false,
+            requests: {}, shim_pending: false, agent_called: false, agent_waiting: false,
+            agent_outcome: None, agent_reply: None, web_used: false, forged_once: false,
+            fault_spent: false, crashed: false, cloud_saw_code: false, agent_saw_code: false, other_service_hit: false }
+    }
+
+    action login(self) -> State {
+        require self.command == Idle;
+        Self { ..self, command: Binding }
+    }
+    action bind(self) -> State {
+        require self.command == Binding;
+        Self { ..self, command: Listening, owner: Command, shim_pending: true }
+    }
+    action print_link(self) -> State {
+        require self.command != Idle && self.command != Binding && !self.printed;
+        Self { ..self, printed: true }
+    }
+    action record_output(self) -> State {
+        require self.command != Idle && self.command != Binding && !self.output_recorded && !self.crashed;
+        Self { ..self, output_recorded: true }
+    }
+    action give_up(self) -> State {
+        require self.command == Listening;
+        Self { ..self, command: Exited, unbind_pending: true }
+    }
+    action unbind(self) -> State {
+        require self.unbind_pending;
+        Self { ..self, owner: Free, unbind_pending: false }
+    }
+    action take_port(self) -> State {
+        require self.command == Exited && self.owner == Free;
+        Self { ..self, owner: Agent }
+    }
+
+    fn update(self, id: RequestId, r: Request) -> State {
+        Self { ..self, requests: self.requests.update(id, r) }
+    }
+    fn ask(self, id: RequestId, opener: Owner) -> State {
+        self.update(id, Request { opener, phone: NotShown, web: false, incoming: [],
+            forwarded: false, connecting: 0, delivered: 0, delivery: None, outcome: None })
+    }
+    action shim_open(self) -> State {
+        require !self.crashed && self.shim_pending;
+        let state = Self { ..self, shim_pending: false };
+        state.ask(Shim, Command)
+    }
+    action pass_link(self) -> State {
+        require !self.agent_called && self.printed;
+        Self { ..self, agent_called: true, agent_waiting: true }
+    }
+    action request_link(self) -> State {
+        require !self.crashed && self.agent_waiting && !(AgentLink in self.requests.keys()) && self.agent_reply == None;
+        let opener = if OPENER_FROM_OUTPUT { if self.output_recorded { Command } else { Free } } else { self.owner };
+        if opener == Free { Self { ..self, agent_reply: Some(Failed) } } else { self.ask(AgentLink, opener) }
+    }
+    action show_cards(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require r.outcome == None && r.phone == NotShown;
+        self.update(id, Request { ..r, phone: Shown, web: true })
+    }
+    action open_phone(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require r.phone == Shown;
+        self.update(id, Request { ..r, phone: Sheet })
+    }
+    fn submit(self, id: RequestId, r: Request, callback: Callback) -> State {
+        self.update(id, Request { ..r, incoming: r.incoming.push(callback) })
+    }
+    action sign_in(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require r.phone == Sheet;
+        self.submit(id, Request { ..r, phone: Closed }, LoginRedirect)
+    }
+    action wrong_redirect(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require r.phone == Sheet && !self.forged_once;
+        let state = self.submit(id, Request { ..r, phone: Closed }, WrongService);
+        Self { ..state, forged_once: true }
+    }
+    action paste_address(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require r.web && !self.web_used;
+        let state = self.submit(id, Request { ..r, web: false }, LoginRedirect);
+        Self { ..state, web_used: true }
+    }
+
+    action lose_callback(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require !self.fault_spent && r.incoming.len() > 0;
+        let state = self.update(id, Request { ..r, incoming: r.incoming.tail() });
+        Self { ..state, fault_spent: true, cloud_saw_code: self.cloud_saw_code || (!SEALED_CALLBACKS && r.incoming.head() == LoginRedirect) }
+    }
+    action duplicate_callback(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require !self.fault_spent && r.incoming.len() > 0;
+        let state = self.submit(id, r, r.incoming.head());
+        Self { ..state, fault_spent: true }
+    }
+    action admit_callback(self, id: RequestId) -> State {
+        let r = self.requests[id];
+        require !self.crashed && r.incoming.len() > 0;
+        let callback = r.incoming.head();
+        let holder = if callback == WrongService { OtherService } else { self.owner };
+        let accepted = r.outcome == None && (!ONCE || !r.forwarded) && holder == r.opener;
+        let state = self.update(id, Request { ..r, incoming: r.incoming.tail(),
+            forwarded: r.forwarded || accepted, connecting: r.connecting + (if accepted { 1 } else { 0 }) });
+        Self { ..state, cloud_saw_code: self.cloud_saw_code || (!SEALED_CALLBACKS && callback == LoginRedirect),
+            other_service_hit: self.other_service_hit || (accepted && callback == WrongService) }
+    }
+    action connect(self, id: RequestId) -> State {
+        require id in self.requests.keys();
+        let r = self.requests[id];
+        require r.connecting > 0;
+        let holder = if OWNER_ON_CONNECT && self.owner != r.opener { Free } else { self.owner };
+        let state = self.update(id, Request { ..r, connecting: r.connecting - 1, delivery: Some(holder),
+            delivered: r.delivered + (if holder == Free { 0 } else { 1 }) });
+        let signed_in = holder == Command && self.command == Listening;
+        Self { ..state, command: if signed_in { SignedIn } else { self.command },
+            unbind_pending: self.unbind_pending || signed_in, agent_saw_code: self.agent_saw_code || holder == Agent }
+    }
+
+    fn finish(self, id: RequestId, outcome: Outcome) -> State {
+        let r = self.requests[id];
+        if r.outcome != None { self }
+        else {
+            let state = self.update(id, Request { ..r, outcome: Some(outcome), phone: Closed, web: false });
+            Self { ..state, agent_reply: if id == AgentLink { Some(outcome) } else { self.agent_reply },
+                agent_saw_code: self.agent_saw_code || (id == AgentLink && r.forwarded && !OUTCOME_ONLY) }
+        }
+    }
+    action finish_delivery(self, id: RequestId) -> State {
+        require id in self.requests.keys();
+        let r = self.requests[id];
+        require let Some(holder) = r.delivery;
+        require !self.crashed;
+        let state = self.update(id, Request { ..r, delivery: None });
+        state.finish(id, if holder == Free { Failed } else { Opened })
+    }
+    action expire(self, id: RequestId) -> State {
+        require id in self.requests.keys();
+        let r = self.requests[id];
+        require !self.crashed && r.outcome == None && !r.forwarded;
+        self.finish(id, Expired)
+    }
+    action return_outcome(self) -> State {
+        require let Some(outcome) = self.agent_reply;
+        Self { ..self, agent_reply: None, agent_waiting: false, agent_outcome: Some(outcome) }
+    }
+    action crash(self) -> State {
+        require !self.fault_spent;
+        Self { ..self, crashed: true, fault_spent: true }
+    }
+    action boot(self) -> State {
+        require self.crashed;
+        let state = Self { ..self, crashed: false };
+        let shim = if Shim in self.requests.keys() && !self.requests[Shim].forwarded { state.finish(Shim, Expired) } else { state };
+        if AgentLink in self.requests.keys() && !self.requests[AgentLink].forwarded { shim.finish(AgentLink, Expired) } else { shim }
+    }
+
+    action next(self) -> State {
+        any {
+            self.login(), self.bind(), self.print_link(), self.record_output(), self.give_up(), self.unbind(), self.take_port(),
+            self.shim_open(), self.pass_link(), self.request_link(), self.return_outcome(), self.crash(), self.boot(),
+            any id in self.requests.keys() { any {
+                self.show_cards(id), self.open_phone(id), self.sign_in(id), self.wrong_redirect(id), self.paste_address(id),
+                self.lose_callback(id), self.duplicate_callback(id), self.admit_callback(id), self.connect(id),
+                self.finish_delivery(id), self.expire(id)
+            } }
+        }
+    }
+
+    fn codeOnlyToTheOpener(self) -> Bool { !self.agent_saw_code }
+    fn codeNeverInTheCloud(self) -> Bool { !self.cloud_saw_code }
+    fn onlyTheCommandIsCalled(self) -> Bool { !self.other_service_hit }
+    fn oneCallbackPerRequest(self) -> Bool {
+        all id in self.requests.keys() { self.requests[id].delivered <= 1 }
+    }
+    fn theAgentAlwaysHears() -> Temporal {
+        leads_to(|s: State| s.agent_waiting, |s: State| !s.agent_waiting)
+    }
+    fn progress() -> Fairness {
+        [weakly_fair(State::boot), weakly_fair(State::request_link), weakly_fair(State::return_outcome),
+         weakly_fair(|s: State| s.expire(AgentLink)), weakly_fair(|s: State| s.connect(AgentLink)),
+         weakly_fair(|s: State| s.finish_delivery(AgentLink))]
+    }
+}
+
+model safe {
+    const SEALED_CALLBACKS = true;
+    const OWNER_ON_CONNECT = true;
+    const ONCE = true;
+    const OPENER_FROM_OUTPUT = true;
+    const OUTCOME_ONLY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::codeOnlyToTheOpener, State::codeNeverInTheCloud, State::onlyTheCommandIsCalled, State::oneCallbackPerRequest];
+    properties = [State::theAgentAlwaysHears];
+    fairness = State::progress;
+    deadlock = false;
+}
+
+model unsealed { ..safe; const SEALED_CALLBACKS = false; expect = invariant(State::codeNeverInTheCloud); }
+model unchecked_connection { ..safe; const OWNER_ON_CONNECT = false; expect = invariant(State::codeOnlyToTheOpener); }
+model not_once { ..safe; const ONCE = false; expect = invariant(State::oneCallbackPerRequest); }
+model current_holder_as_opener { ..safe; const OPENER_FROM_OUTPUT = false; expect = invariant(State::codeOnlyToTheOpener); }
+model callback_in_result { ..safe; const OUTCOME_ONLY = false; expect = invariant(State::codeOnlyToTheOpener); }

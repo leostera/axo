@@ -118,7 +118,7 @@ approved by the person. Do not advertise code-signature authentication on Linux.
 
 ## Executable protocol model
 
-[`specs/elicitations/linux-sudo-input.ts`](../../specs/elicitations/linux-sudo-input.ts)
+[`specs/elicitations/linux-sudo-input.spock`](../../specs/elicitations/linux-sudo-input.spock)
 models an immutable argv/directory target, person consent, the owned helper’s parent
 and nonce, cancellation/expiry, process exit and duplicate/late answers. The existing
 ask-the-person model owns device verification and sealing. This model checks the
@@ -137,7 +137,7 @@ results; cancellation and expiry before/after asking; changed/dead parent and wr
 nonce; duplicate/helper replay; wrong field sets; newline/NUL rejection; missing
 helper; no-question malformed targets; exact argv/directory; and output/log/transcript
 absence of the synthetic secret. Test the protocol actors' consent, binding and
-one-shot properties with the existing Feynman framework. Exercise the complete MCP
+one-shot properties with the Spock model in `specs/elicitations/linux-sudo-input.spock`. Exercise the complete MCP
 route against a private daemon, with sealed/signed fixture answers.
 
 Actual sudo/PAM and phone/browser acceptance requires coordinated deployment and

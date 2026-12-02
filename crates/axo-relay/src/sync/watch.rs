@@ -1,5 +1,5 @@
 //! What the file system says about open Sessions' transcripts (RFD0037,
-//! `specs/sessions/upload-wakes.ts`): a change to one, or its creation while it does not exist
+//! `specs/sessions/upload-wakes.spock`): a change to one, or its creation while it does not exist
 //! yet, wakes the uploader. FSEvents through `notify`, one stream for every transcript's
 //! directory, reported to the uploader's `select!` through a tokio `Notify`.
 //!

@@ -1,0 +1,205 @@
+// RFD0035: a record depends on all lines through its cursor, represented here
+// by the prefix itself. Inline translation can translate the whole batch;
+// alarms translate a single record. Eviction drops only the in-memory stream.
+const READ_BACK: Bool;
+const CUTS_RESTART: Bool;
+const BEHIND_SETS_ALARM: Bool;
+
+type Line = | Normal(Int) | Refused(Int) | Rewritten(Int)
+// One reliable RPC outstanding: the host waits for the reply before sending again.
+type Wire = | Idle | Append(Int, Int, Seq<Line>) | Appended(Int) | Truncate(Int) | Truncated(Int)
+
+fn prefix(lines: Seq<Line>, count: Int) -> Seq<Line> {
+    if count <= 0 || lines.len() == 0 { [] }
+    else { [lines.head()] ++ prefix(lines.tail(), count - 1) }
+}
+fn drop_prefix(lines: Seq<Line>, count: Int) -> Seq<Line> {
+    if count <= 0 || lines.len() == 0 { lines }
+    else { drop_prefix(lines.tail(), count - 1) }
+}
+
+fn record_prefix(records: Seq<Seq<Line>>, count: Int) -> Seq<Seq<Line>> {
+    if count <= 0 || records.len() == 0 { [] }
+    else { [records.head()] ++ record_prefix(records.tail(), count - 1) }
+}
+
+struct State {
+    file: Seq<Line>,
+    written: Int,
+    refused: Bool,
+    rewritten: Bool,
+    host_epoch: Int,
+    held: Seq<Line>,
+    wire: Wire,
+    lines: Seq<Line>,
+    epoch: Int,
+    atxf: Seq<Seq<Line>>,
+    stream: Option<Seq<Line>>,
+    error: Bool,
+    alarm: Bool,
+    untouched: Bool,
+    evictions: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { file: [], written: 0, refused: false, rewritten: false, host_epoch: 1,
+            held: [], wire: Idle, lines: [], epoch: 1, atxf: [], stream: None,
+            error: false, alarm: false, untouched: false, evictions: 2 }
+    }
+
+    action init_before_atxf() -> State {
+        let s = State::init();
+        let lines = [Normal(1), Normal(2), Normal(3)];
+        Self { ..s, file: lines, written: 3, held: lines, lines, untouched: true }
+    }
+
+    action write(self) -> State {
+        require self.file.len() < 3;
+        let id = self.written + 1;
+        Self { ..self, written: id, file: self.file.push(Normal(id)) }
+    }
+
+    action write_refused(self) -> State {
+        require self.file.len() < 3 && !self.refused;
+        let id = self.written + 1;
+        Self { ..self, written: id, refused: true, file: self.file.push(Refused(id)) }
+    }
+
+    action upload(self) -> State {
+        let acked = self.held.len();
+        require self.wire == Idle && acked < self.file.len();
+        Self { ..self, wire: Append(self.host_epoch, acked, prefix(drop_prefix(self.file, acked), 2)) }
+    }
+
+    action rewrite(self) -> State {
+        require self.wire == Idle && !self.rewritten && self.held.len() > 0;
+        let keep = self.held.len() - 1;
+        let id = self.written + 1;
+        Self { ..self, written: id, rewritten: true, file: prefix(self.file, keep).push(Rewritten(id)),
+            held: prefix(self.held, keep), wire: Truncate(keep) }
+    }
+
+    action appended(self) -> State {
+        require let Appended(count) = self.wire;
+        Self { ..self, held: prefix(self.file, count), wire: Idle }
+    }
+
+    action truncated(self) -> State {
+        require let Truncated(epoch) = self.wire;
+        Self { ..self, host_epoch: epoch, wire: Idle }
+    }
+
+    action evict(self) -> State {
+        require self.stream != None && self.evictions > 0;
+        Self { ..self, stream: None, evictions: self.evictions - 1 }
+    }
+
+    action read(self) -> State {
+        require !self.alarm && !self.error && self.behind();
+        Self { ..self, untouched: false, alarm: true }
+    }
+
+    fn behind(self) -> Bool { self.atxf.len() < self.lines.len() }
+
+    fn stream_read(self, n: Int) -> Bool {
+        match self.stream { Some(lines) => lines.len() == n, None => false }
+    }
+
+    fn translate_one(self) -> State {
+        let through = self.atxf.len();
+        if self.error || !self.behind() { self }
+        else {
+            let stream = if self.stream_read(through) {
+                match self.stream { Some(lines) => lines, None => [] }
+            } else if !READ_BACK { [] }
+            else { prefix(self.lines, through) };
+            let can_resume = self.stream_read(through) || !READ_BACK || self.faithful();
+            let line = self.lines[through];
+            let refused = match line { Refused(_) => true, _ => false };
+            if !can_resume || refused { Self { ..self, error: true, stream: None } }
+            else {
+                let stream = stream.push(line);
+                Self { ..self, stream: Some(stream), atxf: self.atxf.push(stream) }
+            }
+        }
+    }
+
+    action alarm(self) -> State {
+        require self.alarm;
+        let s = self.translate_one();
+        Self { ..s, alarm: !s.error && s.behind() }
+    }
+
+    action append(self) -> State {
+        require let Append(epoch, from, batch) = self.wire;
+        let before = self.lines.len();
+        if epoch != self.epoch || from != before { Self { ..self, wire: Appended(before) } }
+        else {
+            let lines = self.lines ++ batch;
+            let s = Self { ..self, lines, untouched: false, wire: Appended(lines.len()) };
+            if s.error { s }
+            else if self.atxf.len() == before && (self.stream_read(before) || before == 0) {
+                // At most two new lines in an append. Existing alarms are not cancelled.
+                s.translate_one().translate_one()
+            } else { Self { ..s, alarm: s.alarm || BEHIND_SETS_ALARM } }
+        }
+    }
+
+    action truncate(self) -> State {
+        require let Truncate(keep) = self.wire;
+        let epoch = self.epoch + 1;
+        let s = Self { ..self, lines: prefix(self.lines, keep), error: false, epoch, wire: Truncated(epoch) };
+        let s = if CUTS_RESTART {
+            Self { ..s, atxf: record_prefix(s.atxf, keep), stream: None }
+        } else { s };
+        Self { ..s, alarm: s.alarm || (BEHIND_SETS_ALARM && s.behind()) }
+    }
+
+    action next(self) -> State {
+        any { self.write(), self.write_refused(), self.upload(), self.rewrite(), self.appended(),
+            self.truncated(), self.evict(), self.read(), self.alarm(), self.append(), self.truncate() }
+    }
+
+    fn faithful(self) -> Bool {
+        self.atxf.len() <= self.lines.len() &&
+            all i in 0..self.atxf.len() { self.atxf[i] == prefix(self.lines, i + 1) }
+    }
+    fn no_record_lost(self) -> Bool { prefix(self.lines, self.held.len()) == self.held }
+    fn catches_up() -> Temporal {
+        leads_to(|s: State| !s.error && !s.untouched && s.behind(),
+                 |s: State| s.error || s.atxf.len() == s.lines.len())
+    }
+}
+
+model atxf_records {
+    const READ_BACK = true;
+    const CUTS_RESTART = true;
+    const BEHIND_SETS_ALARM = true;
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::append), weakly_fair(State::appended), weakly_fair(State::truncate),
+        weakly_fair(State::truncated), weakly_fair(State::alarm)];
+    invariants = [State::faithful, State::no_record_lost];
+    properties = [State::catches_up];
+    deadlock = false;
+}
+model stored_before_atxf {
+    ..atxf_records;
+    init = State::init_before_atxf;
+}
+model resume_without_read_back {
+    ..atxf_records;
+    const READ_BACK = false;
+    expect = invariant(State::faithful);
+}
+model cut_without_reset {
+    ..atxf_records;
+    const CUTS_RESTART = false;
+    expect = invariant(State::faithful);
+}
+model missing_alarm {
+    ..atxf_records;
+    const BEHIND_SETS_ALARM = false;
+    expect = property(State::catches_up);
+}

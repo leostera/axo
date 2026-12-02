@@ -1,0 +1,335 @@
+// A planned local stop and its relay-visible socket end are distinct steps.
+// Explore one deliberate lifecycle operation (upgrade, restart or logout),
+// one fault, registration, notice reordering and up to two prompts.
+const ANNOUNCE_RESTART: Bool;
+const GRACE_FALLBACK: Bool;
+const NOTICES_IN_ORDER: Bool;
+const GRACE_SECONDS: Int = 60;
+const FAULTS: Int = 1;
+const CRASH_ONLY: Bool;
+
+type Reason = | Upgrade | Restart | Stop
+type Status = | Online | Restarting | Offline
+type End = | Planned | Stopped | Dropped | GraceExpired
+type Daemon = | Starting | Registering | Running | Down
+type Control = | Idle | Preparing(Reason, Int) | Prepared(Reason, Int) | Terminate | Exited | Launch
+struct Presence { status: Status, generation: Int, build: Int, reason: Option<Reason>, target: Option<Int>, seq: Int }
+type Closure = | Goodbye(Int, Reason, Option<Int>) | Reset(Int)
+type Outcome = | Accepted | Unavailable | WaitForRestart | Interrupted | Unknown | TimedOut
+type Prompt = | NoPrompt | Command | Forward | Run(Int) | Ran(Int) | HostReply(Outcome) | TabReply(Outcome) | Answered(Outcome) | Lost
+
+struct State {
+    app_build: Int,
+    launch_build: Int,
+    daemon_build: Int,
+    generation: Int,
+    daemon: Daemon,
+    control: Control,
+    notice: Option<(Reason, Int)>,
+    planned_operation: Bool,
+    keep_alive: Bool,
+    register: Bool,
+    registered: Bool,
+    closing: Set<Closure>,
+    stops: Set<Int>,
+    ends: Map<Int, End>,
+    host: Presence,
+    hello: Bool,
+    open: Bool,
+    subscribed: Bool,
+    client: Option<Presence>,
+    shown: Option<Presence>,
+    notices: Set<Presence>,
+    tab_updates: Set<Presence>,
+    prompt: Prompt,
+    prompt_count: Int,
+    faults: Int,
+    lost_goodbyes: Int,
+}
+
+fn seq(p: Option<Presence>) -> Int { match p { Some(v) => v.seq, None => -1 } }
+
+impl State {
+    action init() -> State {
+        State { app_build: 249, launch_build: 249, daemon_build: 249, generation: 1,
+            daemon: Starting, control: Idle, notice: None, planned_operation: false, keep_alive: true,
+            register: false, registered: false, closing: {}, stops: {}, ends: {},
+            host: Presence { status: Offline, generation: 0, build: 249, reason: None, target: None, seq: 0 },
+            hello: false, open: false, subscribed: false, client: None, shown: None,
+            notices: {}, tab_updates: {}, prompt: NoPrompt, prompt_count: 0, faults: FAULTS, lost_goodbyes: 0 }
+    }
+
+    action install_upgrade(self) -> State {
+        require !CRASH_ONLY && !self.planned_operation;
+        Self { ..self, app_build: 250, planned_operation: true }
+    }
+    action upgrade_daemon(self) -> State {
+        require self.app_build != self.daemon_build && self.keep_alive && self.control == Idle && self.daemon == Running;
+        Self { ..self, control: Preparing(Upgrade, self.app_build) }
+    }
+    action restart_daemon(self) -> State {
+        require !CRASH_ONLY && !self.planned_operation && self.keep_alive && self.control == Idle && self.daemon == Running;
+        Self { ..self, planned_operation: true, control: Preparing(Restart, self.app_build) }
+    }
+    action prepare_restart(self) -> State {
+        require let Preparing(reason, build) = self.control;
+        Self { ..self, notice: if ANNOUNCE_RESTART { Some((reason, build)) } else { None },
+            control: Prepared(reason, build) }
+    }
+    action kickstart(self) -> State {
+        require let Prepared(_, build) = self.control;
+        Self { ..self, launch_build: build, control: Terminate }
+    }
+    action logout(self) -> State {
+        require !CRASH_ONLY && !self.planned_operation && self.keep_alive && self.control == Idle && self.daemon == Running;
+        Self { ..self, planned_operation: true, keep_alive: false, control: Terminate }
+    }
+    action terminate(self) -> State {
+        require self.control == Terminate;
+        let ending = if ANNOUNCE_RESTART {
+            match self.notice {
+                Some(n) => Goodbye(self.generation, n.0, Some(n.1)),
+                None => Goodbye(self.generation, Stop, None),
+            }
+        } else { Reset(self.generation) };
+        Self { ..self, daemon: Down, notice: None, control: Exited, register: false, registered: false,
+            stops: self.stops | {self.generation}, closing: self.closing | {ending} }
+    }
+    action crash(self) -> State {
+        require CRASH_ONLY && self.faults > 0 && self.daemon == Running && self.control == Idle;
+        Self { ..self, daemon: Down, control: Exited, notice: None, faults: self.faults - 1,
+            closing: self.closing | {Reset(self.generation)} }
+    }
+    action exited(self) -> State {
+        require self.control == Exited;
+        Self { ..self, control: if self.keep_alive { Launch } else { Idle } }
+    }
+    action launch_fails(self) -> State {
+        require self.control == Exited && self.keep_alive && self.faults > 0;
+        Self { ..self, faults: self.faults - 1, control: Idle }
+    }
+    action launch(self) -> State {
+        require self.control == Launch;
+        Self { ..self, control: Idle, daemon: Starting,
+            daemon_build: self.launch_build, generation: self.generation + 1 }
+    }
+
+    action connect(self) -> State {
+        require self.daemon == Starting;
+        Self { ..self, daemon: Registering, register: true }
+    }
+    action register(self) -> State {
+        require self.register;
+        let updated = Self { ..self, register: false, registered: true };
+        if self.host.status == Online && self.host.generation == self.generation { updated }
+        else { updated.announce(Online, self.generation, self.daemon_build, None, None) }
+    }
+    action registered(self) -> State {
+        require self.registered;
+        Self { ..self, registered: false, daemon: Running }
+    }
+    action register_timeout(self) -> State {
+        require self.daemon == Registering && !self.register && !self.registered;
+        Self { ..self, daemon: Starting }
+    }
+
+    fn announce(self, status: Status, generation: Int, build: Int, reason: Option<Reason>, target: Option<Int>) -> State {
+        let host = Presence { status, generation, build, reason, target, seq: self.host.seq + 1 };
+        Self { ..self, host, notices: self.notices | {host} }
+    }
+    fn finish_in_flight(self, outcome: Outcome) -> Prompt {
+        match self.prompt {
+            Run(_) => HostReply(outcome), Ran(_) => HostReply(outcome), Lost => Lost,
+            _ => self.prompt,
+        }
+    }
+    action receive_close(self) -> State {
+        let message = one_of(self.closing);
+        let s = Self { ..self, closing: self.closing - {message} };
+        match message {
+            Goodbye(generation, reason, target) => if self.host.generation != generation || self.host.status != Online { s }
+                else {
+                    let status = if reason == Stop { Offline } else { Restarting };
+                    let ending = if reason == Stop { Stopped } else { Planned };
+                    let ending_state = Self { ..s, ends: s.ends.update(generation, ending), prompt: s.finish_in_flight(Interrupted) };
+                    ending_state.announce(status, generation, s.host.build, Some(reason), target)
+                },
+            Reset(generation) => if self.host.generation != generation || self.host.status != Online { s }
+                else {
+                    let ending_state = Self { ..s, ends: s.ends.update(generation, Dropped), prompt: s.finish_in_flight(Unknown) };
+                    ending_state.announce(Offline, generation, s.host.build, None, None)
+                },
+        }
+    }
+    action goodbye_lost(self) -> State {
+        require self.faults > 0;
+        let message = one_of(self.closing);
+        require let Goodbye(generation, _, _) = message;
+        Self { ..self, closing: (self.closing - {message}) | {Reset(generation)},
+            faults: self.faults - 1, lost_goodbyes: self.lost_goodbyes + 1 }
+    }
+    action grace(self) -> State {
+        require GRACE_FALLBACK && self.host.status == Restarting;
+        // No grace timeout while a replacement is already registering.
+        require self.daemon == Down || self.daemon == Starting;
+        let s = Self { ..self, ends: self.ends.update(self.host.generation, GraceExpired) };
+        s.announce(Offline, self.host.generation, self.host.build, self.host.reason, self.host.target)
+    }
+
+    action open_tab(self) -> State {
+        require !self.open;
+        Self { ..self, open: true, hello: true }
+    }
+    action subscribe(self) -> State {
+        require self.hello;
+        Self { ..self, hello: false, subscribed: true, notices: self.notices | {self.host} }
+    }
+    action client_presence(self) -> State {
+        let notice = one_of(self.notices);
+        let s = Self { ..self, notices: self.notices - {notice} };
+        if NOTICES_IN_ORDER && notice.seq < seq(self.client) { s } else {
+            Self { ..s, client: Some(notice), tab_updates: if self.subscribed { s.tab_updates | {notice} } else { s.tab_updates } }
+        }
+    }
+    action tab_presence(self) -> State {
+        let notice = one_of(self.tab_updates);
+        let shown = if NOTICES_IN_ORDER && notice.seq < seq(self.shown) { self.shown } else { Some(notice) };
+        Self { ..self, shown, tab_updates: self.tab_updates - {notice} }
+    }
+
+    action prompt(self) -> State {
+        require self.open && self.prompt_count < 2;
+        require match self.prompt { NoPrompt => true, Answered(_) => true, _ => false };
+        Self { ..self, prompt_count: self.prompt_count + 1, prompt: Command }
+    }
+    action client_command(self) -> State {
+        require self.prompt == Command;
+        Self { ..self, prompt: Forward }
+    }
+    action forward(self) -> State {
+        require self.prompt == Forward;
+        let prompt = match self.host.status {
+            Online => Run(self.host.generation), Offline => HostReply(Unavailable),
+            Restarting => HostReply(WaitForRestart),
+        };
+        Self { ..self, prompt }
+    }
+    action run(self) -> State {
+        require let Run(generation) = self.prompt;
+        require self.daemon == Running && self.generation == generation;
+        Self { ..self, prompt: Ran(generation) }
+    }
+    action ran(self) -> State {
+        require let Ran(generation) = self.prompt;
+        require self.host.generation == generation;
+        Self { ..self, prompt: HostReply(Accepted) }
+    }
+    action client_reply(self) -> State {
+        require let HostReply(answer) = self.prompt;
+        Self { ..self, prompt: TabReply(answer) }
+    }
+    action tab_reply(self) -> State {
+        require let TabReply(answer) = self.prompt;
+        Self { ..self, prompt: Answered(answer) }
+    }
+    action prompt_timeout(self) -> State {
+        require match self.prompt { NoPrompt => false, Answered(_) => false, _ => true };
+        Self { ..self, prompt: Answered(TimedOut) }
+    }
+
+    action lose_control(self) -> State {
+        require self.faults > 0;
+        let build = match self.control { Preparing(_, b) => b, Prepared(_, b) => b, _ => 0 };
+        require build > 0;
+        Self { ..self, faults: self.faults - 1, control: Terminate, launch_build: build }
+    }
+    action lose_registration(self) -> State {
+        require self.faults > 0 && (self.register || self.registered);
+        Self { ..self, faults: self.faults - 1, register: false, registered: false }
+    }
+    action lose_presence_rpc(self) -> State {
+        require self.faults > 0;
+        let notice = one_of(self.notices);
+        // The failed RPC resends the current snapshot, not the lost snapshot.
+        Self { ..self, faults: self.faults - 1, notices: (self.notices - {notice}) | {self.host} }
+    }
+    action lose_subscribe_rpc(self) -> State {
+        require self.faults > 0 && self.hello;
+        // Retry preserves the pending subscription.
+        Self { ..self, faults: self.faults - 1 }
+    }
+    action lose_prompt_packet(self) -> State {
+        require self.faults > 0;
+        require match self.prompt { NoPrompt => false, Answered(_) => false, Lost => false, TabReply(_) => false, _ => true };
+        Self { ..self, faults: self.faults - 1, prompt: Lost }
+    }
+
+    action progress(self) -> State {
+        any { self.upgrade_daemon(), self.prepare_restart(), self.kickstart(), self.terminate(), self.exited(), self.launch(),
+            self.connect(), self.register(), self.registered(), self.register_timeout(), self.receive_close(), self.grace(),
+            self.subscribe(), self.client_presence(), self.tab_presence(), self.client_command(), self.forward(),
+            self.run(), self.ran(), self.client_reply(), self.tab_reply(), self.prompt_timeout() }
+    }
+    action next(self) -> State {
+        any { self.progress(), self.install_upgrade(), self.restart_daemon(), self.logout(), self.open_tab(), self.prompt(),
+            self.crash(), self.launch_fails(), self.goodbye_lost(), self.lose_control(), self.lose_registration(),
+            self.lose_presence_rpc(), self.lose_subscribe_rpc(), self.lose_prompt_packet() }
+    }
+
+    fn planned_stops_look_planned(self) -> Bool {
+        self.lost_goodbyes > 0 || all g in self.stops { !(g in self.ends.keys()) || self.ends[g] != Dropped }
+    }
+    fn restart_is_never_shown_offline(self) -> Bool {
+        match self.shown {
+            Some(v) => v.status != Offline || !(v.generation in self.ends.keys()) || self.ends[v.generation] != Planned,
+            None => true,
+        }
+    }
+    fn prompts_during_a_restart_say_why(self) -> Bool { self.prompt != Answered(Unknown) || self.faults < FAULTS }
+    fn presence_never_goes_back(self, next: State) -> Bool { seq(next.shown) >= seq(self.shown) }
+    fn caught_up(self) -> Bool {
+        match self.shown {
+            Some(v) => v.status == self.host.status && v.generation == self.host.generation,
+            None => false,
+        }
+    }
+    fn restarts_end() -> Temporal {
+        leads_to(|s: State| s.host.status == Restarting, |s: State| s.host.status != Restarting)
+    }
+    fn tab_catches_up() -> Temporal { leads_to(|s: State| s.open, State::caught_up) }
+}
+
+model planned_restart {
+    const ANNOUNCE_RESTART = true;
+    const GRACE_FALLBACK = true;
+    const NOTICES_IN_ORDER = true;
+    const CRASH_ONLY = false;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::planned_stops_look_planned, State::restart_is_never_shown_offline, State::prompts_during_a_restart_say_why];
+    step_properties = [State::presence_never_goes_back];
+    properties = [State::restarts_end, State::tab_catches_up];
+    fairness = [weakly_fair(State::progress)];
+}
+
+model unplanned_crash {
+    ..planned_restart;
+    const CRASH_ONLY = true;
+}
+
+model skips_goodbye {
+    ..planned_restart;
+    const ANNOUNCE_RESTART = false;
+    expect = invariant(State::planned_stops_look_planned);
+}
+model restart_without_grace {
+    ..planned_restart;
+    const GRACE_FALLBACK = false;
+    expect = property(State::restarts_end);
+}
+model accepts_stale_presence {
+    ..planned_restart;
+    const NOTICES_IN_ORDER = false;
+    expect = step_property(State::presence_never_goes_back);
+}

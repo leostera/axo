@@ -1,0 +1,68 @@
+// RFD0056: AppSetupModel and permissions.rs. Two check generations; no assumptions about actual OS grants.
+struct State {
+    generation: Int, applied: Int, checking: Bool, granted: Bool,
+    oldReply: Bool, owned: Int, receipt: Bool, untrustedStarted: Int,
+    requests: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { generation: 0, applied: 0, checking: false, granted: false,
+            oldReply: false, owned: 0, receipt: true, untrustedStarted: 0, requests: 0 }
+    }
+    action startCheck(self) -> State {
+        require self.generation < 2;
+        Self { ..self, generation: self.generation + 1, checking: true, oldReply: self.oldReply || self.checking }
+    }
+    action request(self) -> State {
+        require self.owned == 0 && self.requests < 2;
+        Self { ..self, owned: self.owned + 1, receipt: true, requests: self.requests + 1 }
+    }
+    action untrusted(self) -> State { self }
+    action lostReceipt(self) -> State {
+        require self.owned == 1 && self.receipt;
+        Self { ..self, receipt: false }
+    }
+    action currentGranted(self) -> State {
+        require self.checking;
+        Self { ..self, applied: self.generation, granted: true, checking: false }
+    }
+    action currentUnknown(self) -> State {
+        require self.checking;
+        Self { ..self, applied: self.generation, granted: false, checking: false }
+    }
+    action staleReply(self) -> State {
+        require self.oldReply;
+        Self { ..self, oldReply: false }
+    }
+    action finishRequest(self) -> State {
+        require self.owned == 1;
+        Self { ..self, owned: self.owned - 1 }
+    }
+    action next(self) -> State {
+        any { self.startCheck(), self.request(), self.untrusted(), self.lostReceipt(), self.currentGranted(),
+            self.currentUnknown(), self.staleReply(), self.finishRequest() }
+    }
+    fn onlyCurrentReportsAreFresh(self) -> Bool { self.checking || self.applied == self.generation }
+    fn onlyOneRequestIsOwned(self) -> Bool { self.owned >= 0 && self.owned <= 1 }
+    fn agentsCannotRequestGrants(self) -> Bool { self.untrustedStarted == 0 }
+    fn requestsRetire() -> Temporal { leads_to(|s: State| s.owned == 1, |s: State| s.owned == 0) }
+}
+
+model readiness {
+    init = State::init;
+    next = State::next;
+    invariants = [State::onlyCurrentReportsAreFresh, State::onlyOneRequestIsOwned, State::agentsCannotRequestGrants];
+    // Feynman guarded transitions are weakly fair by default, unlike user actions.
+    fairness = [weakly_fair(State::currentGranted), weakly_fair(State::currentUnknown),
+        weakly_fair(State::staleReply), weakly_fair(State::finishRequest)];
+    properties = [State::requestsRetire];
+    deadlock = false;
+}
+
+model permission_slot_never_retires {
+    ..readiness;
+    fairness = [weakly_fair(State::currentGranted), weakly_fair(State::currentUnknown),
+        weakly_fair(State::staleReply)];
+    expect = property;
+}

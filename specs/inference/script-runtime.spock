@@ -1,0 +1,114 @@
+// RFD0046/RFD0047: shared MLX/Core ML process ownership. kill_and_reap
+// means the OS wait completed, not just that the coordinator sent a signal.
+type Phase = | Idle | Loading | Running | Ready | Retiring
+type JudgeModel = | Clef | ScriptModel
+
+const RELEASE_ON_DEADLINE: Bool;
+const SHARE_JUDGE: Bool;
+
+struct State {
+    phase: Phase,
+    owned: Bool,
+    computing: Bool,
+    operations: 0..=2,
+    retired: 0..=2,
+    judge_model: JudgeModel,
+    judge_independent: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Idle, owned: false, computing: false, operations: 0,
+            retired: 0, judge_model: Clef, judge_independent: true }
+    }
+
+    action start(self) -> State {
+        require self.operations < 2;
+        require (self.phase == Idle && !self.owned) || self.phase == Ready;
+        let reuse = self.phase == Ready;
+        Self { ..self, phase: if reuse { Running } else { Loading }, owned: true,
+            computing: reuse, operations: self.operations + 1,
+            judge_model: if SHARE_JUDGE { ScriptModel } else { self.judge_model },
+            judge_independent: !SHARE_JUDGE && self.judge_independent }
+    }
+
+    action loaded(self) -> State {
+        require self.phase == Loading;
+        Self { ..self, phase: Running, computing: true }
+    }
+
+    action complete(self) -> State {
+        require self.phase == Running;
+        Self { ..self, phase: Ready, computing: false }
+    }
+
+    action deadline(self) -> State {
+        require self.phase == Running || self.phase == Loading;
+        Self { ..self, phase: Retiring, owned: self.owned && !RELEASE_ON_DEADLINE }
+    }
+
+    action unload(self) -> State {
+        require self.phase == Ready;
+        Self { ..self, phase: Retiring }
+    }
+
+    action load_failure(self) -> State {
+        require self.phase == Loading;
+        Self { ..self, phase: Retiring }
+    }
+
+    action kill_and_reap(self) -> State {
+        require self.phase == Retiring;
+        Self { ..self, phase: Idle, owned: false, computing: false, retired: self.retired + 1 }
+    }
+
+    action next(self) -> State {
+        any { self.start(), self.loaded(), self.complete(), self.deadline(),
+            self.unload(), self.load_failure(), self.kill_and_reap() }
+    }
+
+    fn ownership_until_quiescence(self) -> Bool {
+        (!self.computing || self.owned) && (self.phase != Idle || (!self.owned && !self.computing))
+    }
+
+    fn judge_is_independent(self) -> Bool {
+        self.judge_model == Clef && self.judge_independent
+    }
+
+    fn failures_recover() -> Temporal {
+        leads_to(|s: State| s.phase == Retiring, |s: State| s.phase == Idle)
+    }
+
+    fn terminal(self) -> Bool {
+        self.operations == 2 && self.phase == Idle
+    }
+}
+
+model script_runtime {
+    const RELEASE_ON_DEADLINE = false;
+    const SHARE_JUDGE = false;
+    init = State::init;
+    next = State::next;
+    terminal = State::terminal;
+    invariants = [State::ownership_until_quiescence, State::judge_is_independent];
+    properties = [State::failures_recover];
+    fairness = [weakly_fair(State::kill_and_reap)];
+}
+
+model deadline_releases_live_process {
+    ..script_runtime;
+    const RELEASE_ON_DEADLINE = true;
+    expect = invariant(State::ownership_until_quiescence);
+}
+
+model script_reconfigures_judge {
+    ..script_runtime;
+    const SHARE_JUDGE = true;
+    expect = invariant(State::judge_is_independent);
+}
+
+model reaping_is_not_fair {
+    ..script_runtime;
+    fairness = [];
+    expect = property(State::failures_recover);
+}

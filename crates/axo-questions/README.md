@@ -14,4 +14,4 @@ The rest of axod is a `QuestionsHost` (open Sessions, events, the input key), pa
 The computer-use gate and forms ask through `Questions::ask` and `ask_with`.
 
 Tests: `bazel test //crates/axo-questions/...`; end to end in `//crates/axod:conformance_elicitations`
-and `conformance_relay`; models in `specs/elicitations` and `specs/cancellation/questions.ts`.
+and `conformance_relay`; models in `specs/elicitations` and `specs/cancellation/questions.spock`.

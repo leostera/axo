@@ -1,0 +1,280 @@
+// RFD0032: a verified index can answer an unchanged manifest without an RPC.
+// A write dirties the index before it leaves the HostDO. Reliable old requests
+// can outlive a reset, so a head read must fence them before it verifies a row.
+const ANSWER_FROM_INDEX: Bool;
+const DISTRUST_WHILE_WRITING: Bool;
+const FENCE_ON_VERIFY: Bool;
+const INITIAL_RECORDS: Int;
+
+type Record = | Original | AfterRewrite
+type Chain = Seq<Record>;
+type Wait = | NotWaiting | Syncing | Appending | ReadingChains | Truncating
+type Result = | Committed | Gap | Conflict | TruncatedOK | Mismatch | Fenced
+// A chain is collision free and carries its count in its length. A snapshot of
+// the full chain also represents all the prefix hashes returned by ChainsAre.
+type MacWire = | NoFrame | Sync(Option<Chain>) | Synced(Option<Chain>)
+    | Append(Int, Record) | Appended(Result, Chain) | Chains | ChainsAre(Chain)
+    | Truncate(Int, Chain) | Truncated(Result, Chain) | Failed | SocketDropped(Bool)
+type Rpc = | Head(Int, Int) | HeadIs(Int, Chain)
+    | Store(Int, Int, Int, Record) | Stored(Int, Result, Chain)
+    | ReadChains(Int) | ChainsRead(Int, Chain)
+    | Cut(Int, Int, Int, Chain) | CutDone(Int, Result, Chain)
+    | RpcFailed(Int)
+
+fn prefix(chain: Chain, count: Int) -> Chain {
+    if count == 0 || chain.len() == 0 { [] }
+    else { [chain.head()] ++ prefix(chain.tail(), count - 1) }
+}
+fn is_prefix(part: Chain, chain: Chain) -> Bool { prefix(chain, part.len()) == part }
+fn known(chain: Chain) -> Option<Chain> {
+    if chain.len() == 0 { None } else { Some(chain) }
+}
+
+struct Mac {
+    file: Chain,
+    belief: Option<Chain>,
+    due: Bool,
+    waiting: Bool,
+    rewritten: Bool,
+    writes: 0..=2,
+}
+struct Host {
+    index: Option<Chain>,
+    verified: Bool,
+    wait: Wait,
+    fence: Int,
+    incarnation: Int,
+}
+struct State {
+    mac: Mac,
+    host: Host,
+    records: Chain,
+    session_fence: Int,
+    wire: MacWire,
+    rpc: Set<Rpc>,
+    fault_available: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let records: Chain = if INITIAL_RECORDS == 2 { [Original, Original] }
+            else if INITIAL_RECORDS == 1 { [Original] } else { [] };
+        State { mac: Mac { file: records, belief: None, due: true, waiting: false,
+                rewritten: false, writes: 0 },
+            host: Host { index: known(records), verified: true, wait: NotWaiting, fence: 0, incarnation: 0 },
+            records, session_fence: 0, wire: NoFrame, rpc: {}, fault_available: true }
+    }
+
+    action write(self) -> State {
+        require self.mac.writes < 2 && self.mac.file.len() < 3;
+        let record = if self.mac.rewritten { AfterRewrite } else { Original };
+        Self { ..self, mac: Mac { ..self.mac, file: self.mac.file.push(record), writes: self.mac.writes + 1 } }
+    }
+    action rewrite(self) -> State {
+        require !self.mac.rewritten && self.mac.file.len() > 0;
+        Self { ..self, mac: Mac { ..self.mac, file: [self.mac.file.head()], rewritten: true, due: true } }
+    }
+    action handshake(self) -> State {
+        require self.mac.due && !self.mac.waiting;
+        Self { ..self, mac: Mac { ..self.mac, due: false, waiting: true }, wire: Sync(known(self.mac.file)) }
+    }
+    action upload(self) -> State {
+        require !self.mac.due && !self.mac.waiting;
+        require let Some(belief) = self.mac.belief;
+        let from = belief.len();
+        require from < self.mac.file.len();
+        Self { ..self, mac: Mac { ..self.mac, waiting: true }, wire: Append(from, self.mac.file[from]) }
+    }
+
+    fn refresh(self, chain: Chain, wire: MacWire) -> State {
+        Self { ..self, wire, host: Host { ..self.host, index: known(chain), verified: true, wait: NotWaiting } }
+    }
+    fn perform(self, wait: Wait, rpc: Rpc, write: Bool) -> State {
+        Self { ..self, wire: NoFrame, rpc: self.rpc | {rpc}, host: Host { ..self.host, wait,
+            verified: self.host.verified && !(write && DISTRUST_WHILE_WRITING) } }
+    }
+    fn host_sync(self, manifest: Option<Chain>) -> State {
+        let agrees = manifest == None || self.host.index == manifest;
+        let trusted = self.host.verified || !DISTRUST_WHILE_WRITING;
+        if ANSWER_FROM_INDEX && trusted && agrees { Self { ..self, wire: Synced(self.host.index) } }
+        else {
+            let fence = self.host.fence + (if FENCE_ON_VERIFY { 1 } else { 0 });
+            let s = Self { ..self, host: Host { ..self.host, fence } };
+            s.perform(Syncing, Head(s.host.incarnation, fence), false)
+        }
+    }
+    fn learn(self, maybe_chain: Option<Chain>) -> State {
+        let chain: Chain = match maybe_chain { None => [], Some(lines) => lines };
+        if is_prefix(chain, self.mac.file) {
+            Self { ..self, wire: NoFrame, mac: Mac { ..self.mac, belief: Some(chain), waiting: false } }
+        } else {
+            Self { ..self, wire: Chains, mac: Mac { ..self.mac, belief: None } }
+        }
+    }
+    fn retry(self, forget: Bool) -> State {
+        Self { ..self, wire: NoFrame, mac: Mac { ..self.mac, waiting: false, due: true,
+            belief: if forget { None } else { self.mac.belief } } }
+    }
+    action deliver_frame(self) -> State {
+        require self.wire != NoFrame;
+        let inc = self.host.incarnation;
+        let fence = self.host.fence;
+        match self.wire {
+            Sync(manifest) => self.host_sync(manifest),
+            Synced(chain) => self.learn(chain),
+            Append(from, record) => self.perform(Appending, Store(inc, fence, from, record), true),
+            Appended(result, chain) => {
+                if result == Committed {
+                    Self { ..self, wire: NoFrame, mac: Mac { ..self.mac, belief: Some(chain), waiting: false } }
+                } else { self.retry(true) }
+            },
+            Chains => self.perform(ReadingChains, ReadChains(inc), false),
+            ChainsAre(chain) => {
+                let shared = { n for n in 0..=self.mac.file.len() if n <= chain.len() &&
+                    prefix(chain, n) == prefix(self.mac.file, n) };
+                let keep = shared.max();
+                Self { ..self, wire: Truncate(keep, prefix(chain, keep)) }
+            },
+            Truncate(keep, expected) => self.perform(Truncating, Cut(inc, fence, keep, expected), true),
+            Truncated(result, chain) => {
+                if result == TruncatedOK {
+                    Self { ..self, wire: NoFrame, mac: Mac { ..self.mac, belief: Some(chain), waiting: false } }
+                } else { self.retry(false) }
+            },
+            Failed => self.retry(true),
+            SocketDropped(forget) => self.retry(forget),
+            NoFrame => self,
+        }
+    }
+
+    fn session_store(self, inc: Int, fence: Int, from: Int, record: Record) -> State {
+        let size = self.records.len();
+        let result = if fence < self.session_fence { Fenced } else if from > size { Gap }
+            else if from < size && self.records[from] != record { Conflict } else { Committed };
+        let records = if result == Committed && from == size { self.records.push(record) } else { self.records };
+        Self { ..self, records, rpc: self.rpc | {Stored(inc, result, records)} }
+    }
+    fn session_cut(self, inc: Int, fence: Int, keep: Int, expected: Chain) -> State {
+        let kept = prefix(self.records, keep);
+        let result = if fence < self.session_fence { Fenced }
+            else if keep > self.records.len() || kept != expected { Mismatch } else { TruncatedOK };
+        let records = if result == TruncatedOK { kept } else { self.records };
+        Self { ..self, records, rpc: self.rpc | {CutDone(inc, result, records)} }
+    }
+    fn active(self, inc: Int) -> Bool { inc == self.host.incarnation && self.host.wait != NotWaiting }
+    action deliver_rpc(self, rpc: Rpc) -> State {
+        require rpc in self.rpc;
+        let s = Self { ..self, rpc: self.rpc - {rpc} };
+        match rpc {
+            Head(inc, fence) => Self { ..s, session_fence: {s.session_fence, fence}.max(),
+                rpc: s.rpc | {HeadIs(inc, s.records)} },
+            HeadIs(inc, chain) => { if s.active(inc) { s.refresh(chain, Synced(known(chain))) } else { s } },
+            Store(inc, fence, from, record) => s.session_store(inc, fence, from, record),
+            Stored(inc, result, chain) => {
+                let outcome = if result == Fenced { Conflict } else { result };
+                if s.active(inc) { s.refresh(chain, Appended(outcome, chain)) } else { s }
+            },
+            ReadChains(inc) => Self { ..s, rpc: s.rpc | {ChainsRead(inc, s.records)} },
+            ChainsRead(inc, chain) => {
+                if s.active(inc) { Self { ..s, wire: ChainsAre(chain), host: Host { ..s.host, wait: NotWaiting } } }
+                else { s }
+            },
+            Cut(inc, fence, keep, expected) => s.session_cut(inc, fence, keep, expected),
+            CutDone(inc, result, chain) => {
+                let outcome = if result == Fenced { Mismatch } else { result };
+                if s.active(inc) { s.refresh(chain, Truncated(outcome, chain)) } else { s }
+            },
+            RpcFailed(inc) => {
+                if s.active(inc) { Self { ..s, wire: Failed, host: Host { ..s.host, wait: NotWaiting } } } else { s }
+            },
+        }
+    }
+
+    action lose_frame(self) -> State {
+        require self.fault_available;
+        let loss: Option<Bool> = match self.wire {
+            Sync(_) => Some(false), Append(_, _) => Some(true), Chains => Some(false),
+            Truncate(_, _) => Some(true), _ => None,
+        };
+        require let Some(forget) = loss;
+        Self { ..self, wire: SocketDropped(forget), fault_available: false }
+    }
+    action lose_reply(self, rpc: Rpc) -> State {
+        require self.fault_available && rpc in self.rpc;
+        let call: Option<Int> = match rpc {
+            HeadIs(inc, _) => Some(inc), Stored(inc, _, _) => Some(inc),
+            ChainsRead(inc, _) => Some(inc), CutDone(inc, _, _) => Some(inc), _ => None,
+        };
+        require let Some(inc) = call;
+        Self { ..self, rpc: (self.rpc - {rpc}) | {RpcFailed(inc)}, fault_available: false }
+    }
+    action reset(self) -> State {
+        require self.fault_available && self.host.wait != NotWaiting;
+        Self { ..self, host: Host { ..self.host, wait: NotWaiting, incarnation: self.host.incarnation + 1 },
+            wire: Failed, fault_available: false }
+    }
+    action rpc_delivery(self) -> State { any rpc in self.rpc { self.deliver_rpc(rpc) } }
+    action rpc_loss(self) -> State { any rpc in self.rpc { self.lose_reply(rpc) } }
+    action next(self) -> State {
+        any { self.write(), self.rewrite(), self.handshake(), self.upload(), self.deliver_frame(),
+            self.rpc_delivery(), self.rpc_loss(), self.lose_frame(), self.reset() }
+    }
+
+    fn believes_only_what_is_there(self) -> Bool {
+        match self.mac.belief { Some(chain) => is_prefix(chain, self.records), None => true }
+    }
+    fn quiet_handshakes_ask_nothing(self, next: State) -> Bool {
+        match self.wire {
+            Sync(manifest) => !self.host.verified || (manifest != None && manifest != self.host.index)
+                || next.host.wait != Syncing,
+            _ => true,
+        }
+    }
+    fn converges() -> Temporal {
+        eventually(always(|s: State| s.records == s.mac.file && !s.mac.waiting))
+    }
+    fn idle(self) -> Bool {
+        // In rule-off controls a quiet but divergent transcript is diagnosed by
+        // the temporal property, not by an earlier deadlock check.
+        (self.records == self.mac.file || !DISTRUST_WHILE_WRITING || !FENCE_ON_VERIFY)
+            && !self.mac.waiting && !self.mac.due && self.rpc.len() == 0
+    }
+}
+
+model sync_from_index {
+    const ANSWER_FROM_INDEX = true;
+    const DISTRUST_WHILE_WRITING = true;
+    const FENCE_ON_VERIFY = true;
+    const INITIAL_RECORDS = 0;
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::handshake), weakly_fair(State::upload),
+        weakly_fair(State::deliver_frame), weakly_fair(State::rpc_delivery)];
+    invariants = [State::believes_only_what_is_there];
+    step_properties = [State::quiet_handshakes_ask_nothing];
+    properties = [State::converges];
+    terminal = State::idle;
+}
+model quiet_reconnect {
+    ..sync_from_index;
+    const INITIAL_RECORDS = 2;
+}
+model index_left_behind {
+    ..sync_from_index;
+    const INITIAL_RECORDS = 1;
+}
+model read_quiet_head {
+    ..quiet_reconnect;
+    const ANSWER_FROM_INDEX = false;
+    expect = step_property(State::quiet_handshakes_ask_nothing);
+}
+model trust_during_write {
+    ..sync_from_index;
+    const DISTRUST_WHILE_WRITING = false;
+    expect = property(State::converges);
+}
+model unfenced_write {
+    ..sync_from_index;
+    const FENCE_ON_VERIFY = false;
+    expect = property(State::converges);
+}

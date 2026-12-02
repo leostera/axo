@@ -1,0 +1,190 @@
+// RFD0034: one request per connection. Indexing by asker replaces fresh ids.
+// Independent in-flight flags allow cancellation to reach axod before the ask.
+const WITHDRAW_ON_HANG_UP: Bool;
+const WITHDRAW_ON_CANCEL: Bool;
+type Agent = | A1 | A2
+type Question = | Absent | Pending | Accepted | Cancelled
+
+struct Connection {
+    asked: Bool,
+    waiting: Bool,
+    gone: Bool,
+    cancelled: Bool,
+    outcome: Option<Question>,
+    ask_in_flight: Bool,
+    hang_up_in_flight: Bool,
+    cancel_in_flight: Bool,
+    host_gone: Bool,
+    host_cancelled: Bool,
+    question: Question,
+    card_in_flight: Bool,
+    dismiss_in_flight: Bool,
+    answer_in_flight: Bool,
+    outcome_in_flight: Bool,
+    card: Bool,
+    resolved: Bool,
+}
+
+struct State { connections: Map<Agent, Connection> }
+
+impl State {
+    action init() -> State {
+        State { connections: { a -> Connection {
+            asked: false, waiting: false, gone: false, cancelled: false, outcome: None,
+            ask_in_flight: false, hang_up_in_flight: false, cancel_in_flight: false,
+            host_gone: false, host_cancelled: false, question: Absent,
+            card_in_flight: false, dismiss_in_flight: false, answer_in_flight: false,
+            outcome_in_flight: false, card: false, resolved: false,
+        } for a: Agent } }
+    }
+
+    fn update(self, a: Agent, c: Connection) -> State {
+        Self { connections: self.connections.update(a, c) }
+    }
+
+    action ask(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require !c.asked && !c.gone;
+        self.update(a, Connection { ..c, asked: true, waiting: true, ask_in_flight: true })
+    }
+
+    action cancel(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.waiting && !c.gone && !c.cancelled;
+        self.update(a, Connection { ..c, cancelled: true, cancel_in_flight: true })
+    }
+
+    action hang_up(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require !c.gone;
+        self.update(a, Connection { ..c, gone: true, waiting: false, hang_up_in_flight: true })
+    }
+
+    action open_question(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.ask_in_flight;
+        let early = (WITHDRAW_ON_HANG_UP && c.host_gone) || (WITHDRAW_ON_CANCEL && c.host_cancelled);
+        self.update(a, Connection { ..c, ask_in_flight: false,
+            question: if early { Cancelled } else { Pending },
+            card_in_flight: !early, outcome_in_flight: early && !c.host_gone })
+    }
+
+    fn settle(c: Connection, outcome: Question) -> Connection {
+        Connection { ..c, question: outcome, dismiss_in_flight: true, outcome_in_flight: !c.host_gone }
+    }
+
+    action connection_closed(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.hang_up_in_flight;
+        let closed = Connection { ..c, host_gone: true, hang_up_in_flight: false };
+        self.update(a, if WITHDRAW_ON_HANG_UP && c.question == Pending {
+            State::settle(closed, Cancelled)
+        } else { closed })
+    }
+
+    action request_cancelled(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.cancel_in_flight;
+        let marked = Connection { ..c, host_cancelled: WITHDRAW_ON_CANCEL, cancel_in_flight: false };
+        self.update(a, if WITHDRAW_ON_CANCEL && c.question == Pending {
+            State::settle(marked, Cancelled)
+        } else { marked })
+    }
+
+    // The timer is optional in the legacy cancellation model, not a fair action.
+    action expire(self) -> State {
+        require any a: Agent { self.connections[a].question == Pending };
+        Self { connections: { a -> if self.connections[a].question == Pending {
+            State::settle(self.connections[a], Cancelled)
+        } else { self.connections[a] } for a: Agent } }
+    }
+
+    action show_card(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.card_in_flight;
+        self.update(a, Connection { ..c, card_in_flight: false, card: !c.resolved })
+    }
+
+    action dismiss_card(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.dismiss_in_flight;
+        self.update(a, Connection { ..c, dismiss_in_flight: false, card: false, resolved: true })
+    }
+
+    action answer(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.card && !c.answer_in_flight && c.question == Pending;
+        self.update(a, Connection { ..c, answer_in_flight: true })
+    }
+
+    action resolve_answer(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.answer_in_flight;
+        let delivered = Connection { ..c, answer_in_flight: false };
+        self.update(a, if c.question == Pending { State::settle(delivered, Accepted) } else { delivered })
+    }
+
+    action hear_outcome(self, a: Agent) -> State {
+        let c = self.connections[a];
+        require c.outcome_in_flight;
+        self.update(a, Connection { ..c, waiting: false, outcome: Some(c.question), outcome_in_flight: false })
+    }
+
+    action next(self) -> State {
+        any {
+            self.expire(),
+            any a: Agent { any {
+                self.ask(a), self.cancel(a), self.hang_up(a), self.open_question(a),
+                self.connection_closed(a), self.request_cancelled(a), self.show_card(a),
+                self.dismiss_card(a), self.answer(a), self.resolve_answer(a), self.hear_outcome(a)
+            } }
+        }
+    }
+
+    fn quiet(self) -> Bool {
+        all a: Agent {
+            let c = self.connections[a];
+            !c.ask_in_flight && !c.hang_up_in_flight && !c.cancel_in_flight &&
+            !c.card_in_flight && !c.dismiss_in_flight && !c.answer_in_flight && !c.outcome_in_flight
+        }
+    }
+
+    fn noQuestionOutlivesItsAsker(self) -> Bool {
+        self.quiet() ==> all a: Agent {
+            self.connections[a].question == Pending ==> !self.connections[a].host_gone
+        }
+    }
+
+    fn cardsAreTheWaitingQuestions(self) -> Bool {
+        self.quiet() ==> all a: Agent {
+            self.connections[a].card == (self.connections[a].question == Pending)
+        }
+    }
+
+    fn aCancelledWaitEnds(self) -> Bool {
+        self.quiet() ==> all a: Agent {
+            self.connections[a].cancelled ==> !self.connections[a].waiting
+        }
+    }
+}
+
+model safe {
+    const WITHDRAW_ON_HANG_UP = true;
+    const WITHDRAW_ON_CANCEL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::noQuestionOutlivesItsAsker, State::cardsAreTheWaitingQuestions, State::aCancelledWaitEnds];
+    deadlock = false;
+}
+
+model no_hang_up_withdrawal {
+    ..safe;
+    const WITHDRAW_ON_HANG_UP = false;
+    expect = invariant(State::noQuestionOutlivesItsAsker);
+}
+
+model no_cancel_withdrawal {
+    ..safe;
+    const WITHDRAW_ON_CANCEL = false;
+    expect = invariant(State::aCancelledWaitEnds);
+}

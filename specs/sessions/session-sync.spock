@@ -1,0 +1,389 @@
+// RFD0018: a handshake on each socket makes the cloud's cursor authoritative.
+// Each line is its own hash, and a chain is represented by the whole prefix.
+// Three lines, two one-line appends in flight, one explicit message loss.
+const HISTORY: Int;
+const PRELOADED: Bool;
+const EARLY_TIMEOUTS: Int;
+const WRITES: Int;
+const SOCKET_DROPS: Int;
+const DB_RESETS: Int;
+const ALLOW_REWRITE: Bool;
+const KEEP_ARCHIVED_ROW: Bool;
+
+type Line = | Original(Int) | RewrittenFirst
+type Phase = | Offline | Handshake | Searching | Truncating | Uploading
+type Leg = | MacToHost | HostToMac | HostToSession | SessionToHost
+type Reject = | Gap | Conflict | WrongEpoch | ChangedPrefix
+// Sync's file count and hash are omitted: this protocol version always reads
+// SessionDO's head and never uses those fields. All replies retain their snapshots.
+type Frame = | Sync(Int, Bool, Int) | Head(Int) | HeadIs(Int, Bool, Int, Seq<Line>)
+    | Append(Int, Int, Line) | Committed(Seq<Line>) | Rejected(Reject) | Resync
+    | ReadChains(Int) | Chains(Int, Seq<Line>) | Cut(Int, Seq<Line>) | CutDone(Int, Int)
+    | Meta(Bool, Int) | MetaStored | RpcFailed
+struct Message { leg: Leg, socket: Int, frame: Frame }
+struct Mac {
+    lines: Seq<Line>,
+    written: Set<(Int, Line)>,
+    present: Bool,
+    cursor: Option<Seq<Line>>,
+    socket: Int,
+    round: Int,
+    phase: Phase,
+    epoch: Int,
+    next_line: Int,
+    in_flight: Int,
+    keep: Int,
+    meta_pending: Bool,
+    version: Int,
+    writes: Int,
+    db_resets: Int,
+    socket_drops: Int,
+}
+struct Host { socket: Int, round: Int, known: Bool, archived: Bool, version: Int }
+struct Cloud { exists: Bool, epoch: Int, records: Seq<Line> }
+struct State {
+    mac: Mac,
+    host: Host,
+    cloud: Cloud,
+    network: Map<Message, Int>,
+    fault_available: Bool,
+    early_timeouts: Int,
+}
+
+fn prefix(lines: Seq<Line>, n: Int) -> Seq<Line> {
+    if n <= 0 || lines.len() == 0 { [] }
+    else { [lines.head()] ++ prefix(lines.tail(), n - 1) }
+}
+fn starts_with(lines: Seq<Line>, part: Seq<Line>) -> Bool { prefix(lines, part.len()) == part }
+
+impl Mac {
+    fn connected(self) -> Bool { self.phase != Offline }
+    fn outstanding(self) -> Bool {
+        self.phase == Handshake || self.phase == Searching || self.phase == Truncating ||
+            self.in_flight > 0 || self.meta_pending
+    }
+    fn cursor_count(self) -> Int { match self.cursor { Some(chain) => chain.len(), None => 0 } }
+}
+impl Host {
+    fn apply_meta(self, present: Bool, version: Int) -> Host {
+        if version <= self.version { self }
+        else if present { Self { ..self, version, known: true, archived: false } }
+        else if self.known && KEEP_ARCHIVED_ROW { Self { ..self, version, archived: true } }
+        else { Self { ..self, version, known: false, archived: false } }
+    }
+}
+
+impl State {
+    action init() -> State {
+        let lines: Seq<Line> = if HISTORY == 2 { [Original(1), Original(2)] }
+            else if HISTORY == 1 { [Original(1)] } else { [] };
+        State { network: {}, fault_available: true, early_timeouts: EARLY_TIMEOUTS,
+            mac: Mac { lines, written: {(i + 1, lines[i]) for i in 0..lines.len()}, present: true,
+                cursor: if PRELOADED { Some(lines) } else { None }, socket: 0, round: 0, phase: Offline,
+                epoch: 0, next_line: 0, in_flight: 0, keep: 0, meta_pending: false,
+                version: 1, writes: 0, db_resets: 0, socket_drops: 0 },
+            host: Host { socket: 0, round: 0, known: PRELOADED, archived: false, version: 0 },
+            cloud: Cloud { exists: PRELOADED, epoch: 1, records: if PRELOADED { lines } else { [] } } }
+    }
+
+    fn send(self, leg: Leg, socket: Int, frame: Frame) -> State {
+        let msg = Message { leg, socket, frame };
+        let n = if msg in self.network.keys() { self.network[msg] } else { 0 };
+        Self { ..self, network: self.network.update(msg, n + 1) }
+    }
+    fn consume(self, msg: Message) -> State {
+        let network = if self.network[msg] == 1 { self.network.remove(msg) }
+            else { self.network.update(msg, self.network[msg] - 1) };
+        Self { ..self, network }
+    }
+    fn start_handshake(self) -> State {
+        let round = self.mac.round + 1;
+        let s = Self { ..self, mac: Mac { ..self.mac, round, phase: Handshake, in_flight: 0, meta_pending: false } };
+        s.send(MacToHost, s.mac.socket, Sync(round, s.mac.present, s.mac.version))
+    }
+    fn send_line(self) -> State {
+        let a = self.mac;
+        if !a.present || a.phase != Uploading || a.in_flight >= 2 || a.next_line >= a.lines.len() { self }
+        else {
+            let s = Self { ..self, mac: Mac { ..a, next_line: a.next_line + 1, in_flight: a.in_flight + 1 } };
+            s.send(MacToHost, a.socket, Append(a.epoch, a.next_line, a.lines[a.next_line]))
+        }
+    }
+    fn pump(self) -> State { self.send_line().send_line() }
+
+    action pi_writes(self) -> State {
+        let a = self.mac;
+        require a.present && a.writes < WRITES && a.lines.len() < 3;
+        let n = a.lines.len() + 1;
+        let s = Self { ..self, mac: Mac { ..a, lines: a.lines.push(Original(n)),
+            written: a.written | {(n, Original(n))}, writes: a.writes + 1 } };
+        s.pump()
+    }
+    action rewrite_file(self) -> State {
+        let a = self.mac;
+        require ALLOW_REWRITE && a.present && a.lines.len() > 0 && a.lines[0] != RewrittenFirst;
+        let s = Self { ..self, mac: Mac { ..a, lines: a.lines.update(0, RewrittenFirst),
+            written: a.written | {(1, RewrittenFirst)} } };
+        if s.mac.connected() { s.start_handshake() } else { s }
+    }
+    action reset_db(self) -> State {
+        require self.mac.cursor != None && self.mac.db_resets < DB_RESETS;
+        Self { ..self, mac: Mac { ..self.mac, cursor: None, db_resets: self.mac.db_resets + 1 } }
+    }
+    action delete_session(self) -> State {
+        let a = self.mac;
+        require a.present;
+        let version = a.version + 1;
+        let s = Self { ..self, mac: Mac { ..a, present: false, version, next_line: a.lines.len(), meta_pending: a.connected() } };
+        if s.mac.connected() { s.send(MacToHost, a.socket, Meta(false, version)) } else { s }
+    }
+    action drop_socket(self) -> State {
+        let a = self.mac;
+        require a.connected() && a.socket_drops < SOCKET_DROPS;
+        // As in the legacy executable model, pending frames remain in flight.
+        // Only replies to a socket superseded by reconnect are guaranteed stale.
+        Self { ..self, mac: Mac { ..a, phase: Offline, in_flight: 0, meta_pending: false, socket_drops: a.socket_drops + 1 } }
+    }
+    action reconnect(self) -> State {
+        require !self.mac.connected();
+        let s = Self { ..self, mac: Mac { ..self.mac, socket: self.mac.socket + 1 } };
+        s.start_handshake()
+    }
+    action request_timeout(self) -> State {
+        require self.mac.connected() && self.mac.outstanding();
+        // Without a finite budget, arbitrary runs of premature timer firings
+        // accumulate unbounded handshakes. Recovery when the wire is drained
+        // is never budgeted. EARLY_TIMEOUTS bounds only speculative firings.
+        let early = self.network.len() > 0;
+        require !early || self.early_timeouts > 0;
+        let s = Self { ..self, early_timeouts: self.early_timeouts - (if early { 1 } else { 0 }) };
+        s.start_handshake()
+    }
+
+    fn receive_head(self, round: Int, exists: Bool, epoch: Int, chain: Seq<Line>) -> State {
+        let a = self.mac;
+        if a.round != round || a.phase != Handshake { self }
+        else if !exists || starts_with(a.lines, chain) {
+            let s = Self { ..self, mac: Mac { ..a, phase: Uploading, epoch, next_line: chain.len(),
+                cursor: if exists { Some(chain) } else { a.cursor } } };
+            s.pump()
+        } else {
+            let s = Self { ..self, mac: Mac { ..a, phase: Searching } };
+            s.send(MacToHost, a.socket, ReadChains(round))
+        }
+    }
+    fn receive_chains(self, round: Int, chain: Seq<Line>) -> State {
+        let a = self.mac;
+        if a.round != round || a.phase != Searching { self }
+        else {
+            let keep = { n for n in 0..=a.lines.len() if n <= chain.len() && prefix(a.lines, n) == prefix(chain, n) }.max();
+            let kept = prefix(a.lines, keep);
+            let s = Self { ..self, mac: Mac { ..a, keep, phase: Truncating,
+                cursor: if a.cursor_count() > keep { Some(kept) } else { a.cursor } } };
+            s.send(MacToHost, a.socket, Cut(round, kept))
+        }
+    }
+    fn to_mac(self, socket: Int, frame: Frame) -> State {
+        let a = self.mac;
+        if socket != a.socket { self }
+        else {
+            match frame {
+                HeadIs(round, exists, epoch, chain) => self.receive_head(round, exists, epoch, chain),
+                Chains(round, chain) => self.receive_chains(round, chain),
+                CutDone(round, epoch) => {
+                    if round == a.round && a.phase == Truncating {
+                        let s = Self { ..self, mac: Mac { ..a, epoch, next_line: a.keep, in_flight: 0, phase: Uploading } };
+                        s.pump()
+                    } else { self }
+                },
+                Committed(chain) => {
+                    let cursor = if starts_with(a.lines, chain) && chain.len() > a.cursor_count() { Some(chain) } else { a.cursor };
+                    let s = Self { ..self, mac: Mac { ..a, cursor, in_flight: {0, a.in_flight - 1}.max() } };
+                    s.pump()
+                },
+                MetaStored => Self { ..self, mac: Mac { ..a, meta_pending: false } },
+                Resync => { if a.connected() { self.start_handshake() } else { self } },
+                _ => self,
+            }
+        }
+    }
+    fn to_host(self, socket: Int, frame: Frame) -> State {
+        match frame {
+            Sync(round, present, version) => {
+                if socket < self.host.socket || round <= self.host.round { self }
+                else {
+                    let host = self.host.apply_meta(present, version);
+                    let s = Self { ..self, host: Host { ..host, socket, round } };
+                    s.send(HostToSession, socket, Head(round))
+                }
+            },
+            _ => {
+                if socket != self.host.socket { self }
+                else {
+                    match frame {
+                        Meta(present, version) => {
+                            let s = Self { ..self, host: self.host.apply_meta(present, version) };
+                            s.send(HostToMac, socket, MetaStored)
+                        },
+                        Append(_, _, _) => self.send(HostToSession, socket, frame),
+                        ReadChains(_) => self.send(HostToSession, socket, frame),
+                        Cut(_, _) => self.send(HostToSession, socket, frame),
+                        Rejected(_) => self.send(HostToMac, socket, Resync),
+                        RpcFailed => self.send(HostToMac, socket, Resync),
+                        _ => self.send(HostToMac, socket, frame),
+                    }
+                }
+            },
+        }
+    }
+    fn store(self, socket: Int, epoch: Int, from: Int, line: Line) -> State {
+        let cloud = self.cloud;
+        let count = cloud.records.len();
+        if epoch != cloud.epoch { self.send(SessionToHost, socket, Rejected(WrongEpoch)) }
+        else if from > count { self.send(SessionToHost, socket, Rejected(Gap)) }
+        else if from < count && cloud.records[from] != line { self.send(SessionToHost, socket, Rejected(Conflict)) }
+        else {
+            let records = if from == count { cloud.records.push(line) } else { cloud.records };
+            let s = Self { ..self, cloud: Cloud { ..cloud, exists: true, records } };
+            s.send(SessionToHost, socket, Committed(prefix(records, from + 1)))
+        }
+    }
+    fn to_session(self, socket: Int, frame: Frame) -> State {
+        let c = self.cloud;
+        match frame {
+            Head(round) => self.send(SessionToHost, socket, HeadIs(round, c.exists, c.epoch, c.records)),
+            ReadChains(round) => self.send(SessionToHost, socket, Chains(round, c.records)),
+            Append(epoch, from, line) => self.store(socket, epoch, from, line),
+            Cut(round, kept) => {
+                if starts_with(c.records, kept) {
+                    let s = Self { ..self, cloud: Cloud { ..c, records: kept, epoch: c.epoch + 1 } };
+                    s.send(SessionToHost, socket, CutDone(round, s.cloud.epoch))
+                } else { self.send(SessionToHost, socket, Rejected(ChangedPrefix)) }
+            },
+            _ => self,
+        }
+    }
+
+    action deliver(self, message: Message) -> State {
+        require message in self.network.keys();
+        let s = self.consume(message);
+        match message.leg {
+            MacToHost => s.to_host(message.socket, message.frame),
+            SessionToHost => s.to_host(message.socket, message.frame),
+            HostToSession => s.to_session(message.socket, message.frame),
+            HostToMac => s.to_mac(message.socket, message.frame),
+        }
+    }
+    action lose(self, message: Message) -> State {
+        require self.fault_available && message in self.network.keys() && message.frame != RpcFailed;
+        let s = self.consume(message);
+        let s = Self { ..s, fault_available: false };
+        // The websocket drops a frame silently; an RPC request or reply loss
+        // delivers a separate failure to HostDO, which can itself be stale.
+        if message.leg == HostToSession || message.leg == SessionToHost {
+            s.send(SessionToHost, message.socket, RpcFailed)
+        } else { s }
+    }
+    action network_delivery(self) -> State { any m in self.network.keys() { self.deliver(m) } }
+    action network_loss(self) -> State { any m in self.network.keys() { self.lose(m) } }
+    action next(self) -> State {
+        any { self.pi_writes(), self.rewrite_file(), self.reset_db(), self.delete_session(), self.drop_socket(),
+            self.reconnect(), self.request_timeout(), self.network_delivery(), self.network_loss() }
+    }
+
+    fn quiet(self) -> Bool { self.network.len() == 0 && !self.mac.outstanding() }
+    fn acked_means_committed(self) -> Bool {
+        match self.mac.cursor { Some(chain) => starts_with(self.cloud.records, chain), None => true }
+    }
+    fn cloud_holds_only_what_was_written(self) -> Bool {
+        all i in 0..self.cloud.records.len() { (i + 1, self.cloud.records[i]) in self.mac.written }
+    }
+    fn prefix_rewritten_only_by_truncate(self, after: State) -> Bool {
+        after.cloud.epoch > self.cloud.epoch ||
+            (after.cloud.epoch == self.cloud.epoch && starts_with(after.cloud.records, self.cloud.records))
+    }
+    fn never_deleted_for_the_host(self, after: State) -> Bool { !self.host.known || after.host.known }
+    fn missing_means_archived(self) -> Bool {
+        !self.quiet() || self.mac.present || !self.host.known || !self.mac.connected() || self.host.archived
+    }
+    fn synced_once_quiet(self) -> Bool {
+        !self.quiet() || !self.mac.present || self.mac.phase != Uploading || self.mac.lines == self.cloud.records
+    }
+    fn upload_completes() -> Temporal {
+        leads_to(|s: State| s.mac.present && s.cloud.records != s.mac.lines,
+                 |s: State| !s.mac.present || s.cloud.records == s.mac.lines)
+    }
+}
+
+// Only the recovery/archive profile is expected to be safe. Its immutable
+// transcript is already uploaded, so this is not an upload-progress proof.
+model archive_one_line {
+    const HISTORY = 1;
+    const PRELOADED = true;
+    const EARLY_TIMEOUTS = 1;
+    const WRITES = 0;
+    const SOCKET_DROPS = 2;
+    const DB_RESETS = 2;
+    const ALLOW_REWRITE = false;
+    const KEEP_ARCHIVED_ROW = true;
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::reconnect), weakly_fair(State::network_delivery), weakly_fair(State::request_timeout)];
+    deadlock = false;
+    invariants = [State::acked_means_committed, State::cloud_holds_only_what_was_written,
+        State::missing_means_archived, State::synced_once_quiet];
+    step_properties = [State::prefix_rewritten_only_by_truncate, State::never_deleted_for_the_host];
+    properties = [State::upload_completes];
+    expect = ok;
+}
+
+// Legacy defaults for writes, reconnects, resets, and loss. Even with no
+// speculative timeouts, an old Appended can zero in_flight for a new append
+// that is then lost. The original unordered model cannot pass this invariant.
+model legacy_unordered_stale_ack {
+    ..archive_one_line;
+    const HISTORY = 0;
+    const PRELOADED = false;
+    const EARLY_TIMEOUTS = 0;
+    const WRITES = 2;
+    const ALLOW_REWRITE = true;
+    expect = invariant(State::synced_once_quiet);
+}
+model legacy_unordered_backfill {
+    ..legacy_unordered_stale_ack;
+    const HISTORY = 2;
+    const WRITES = 1;
+    const SOCKET_DROPS = 1;
+    const DB_RESETS = 0;
+    expect = invariant(State::synced_once_quiet);
+}
+model legacy_unordered_existing_copy {
+    ..legacy_unordered_backfill;
+    const PRELOADED = true;
+    const WRITES = 0;
+    const SOCKET_DROPS = 0;
+    const DB_RESETS = 1;
+    expect = invariant(State::synced_once_quiet);
+}
+// An old cut can arrive after a retry commits the replacement, then a
+// delayed Appended moves the cursor over records the old cut removed.
+model legacy_unordered_delayed_cut {
+    ..legacy_unordered_existing_copy;
+    const HISTORY = 1;
+    expect = invariant(State::acked_means_committed);
+}
+// Check liveness separately: safety fails first in the other legacy checks.
+model legacy_unordered_upload_stall {
+    ..legacy_unordered_stale_ack;
+    const WRITES = 1;
+    const SOCKET_DROPS = 0;
+    const DB_RESETS = 0;
+    // The two known safety violations are checked in their own models.
+    invariants = [State::cloud_holds_only_what_was_written, State::missing_means_archived];
+    expect = property(State::upload_completes);
+}
+model broken_forget_archived_row {
+    ..archive_one_line;
+    const KEEP_ARCHIVED_ROW = false;
+    expect = step_property(State::never_deleted_for_the_host);
+}

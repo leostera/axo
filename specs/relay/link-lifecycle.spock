@@ -1,0 +1,102 @@
+// The daemon owns unlink independently of the CLI's receipt. This does not
+// claim rollback of work that was dispatched before relay admission closed.
+type Phase = | Idle | Unlinking | Committed | Closing | Done
+
+const ACK_ON_COMMIT: Bool;
+const OWNER_REQUIRES_RECEIPT: Bool;
+
+struct State {
+    phase: Phase,
+    linked: Bool,
+    admission: Bool,
+    credential: Bool,
+    receipt: Bool,
+    ack: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Idle, linked: true, admission: true, credential: true, receipt: true, ack: false }
+    }
+
+    action unlink(self) -> State {
+        require self.phase == Idle;
+        Self { ..self, phase: Unlinking }
+    }
+
+    action lose_receipt(self) -> State {
+        require self.phase != Idle && self.phase != Done && self.receipt;
+        Self { ..self, receipt: false }
+    }
+
+    // crates/axo-relay/src/link.rs#unlink_host
+    action commit(self) -> State {
+        require self.phase == Unlinking;
+        require !OWNER_REQUIRES_RECEIPT || self.receipt;
+        Self { ..self, linked: false, phase: Committed, ack: ACK_ON_COMMIT && self.receipt }
+    }
+
+    action close_admission(self) -> State {
+        require self.phase == Committed;
+        Self { ..self, admission: false, phase: Closing }
+    }
+
+    action orphan(self) -> State {
+        require self.phase == Closing;
+        Self { ..self, phase: Done, ack: self.receipt }
+    }
+
+    action cleanup(self) -> State {
+        require self.phase == Closing;
+        Self { ..self, phase: Done, credential: false, ack: self.receipt }
+    }
+
+    action finish(self) -> State {
+        any { self.orphan(), self.cleanup() }
+    }
+
+    action next(self) -> State {
+        any { self.unlink(), self.lose_receipt(), self.commit(), self.close_admission(), self.finish() }
+    }
+
+    fn success_means_unlinked(self) -> Bool {
+        !self.ack || (!self.linked && !self.admission)
+    }
+
+    fn delete_after_commit(self) -> Bool {
+        self.credential || !self.linked
+    }
+
+    fn done(self) -> Bool { self.phase == Done }
+
+    fn terminal(self) -> Bool {
+        self.done() || (OWNER_REQUIRES_RECEIPT && self.phase == Unlinking && !self.receipt)
+    }
+
+    fn owner_finishes_without_receipt() -> Temporal {
+        leads_to(|s: State| s.phase == Unlinking, State::done)
+    }
+}
+
+model unlink {
+    const ACK_ON_COMMIT = false;
+    const OWNER_REQUIRES_RECEIPT = false;
+    init = State::init;
+    next = State::next;
+    terminal = State::terminal;
+    invariants = [State::success_means_unlinked, State::delete_after_commit];
+    fairness = [weakly_fair(State::commit), weakly_fair(State::close_admission), weakly_fair(State::finish)];
+    properties = [State::owner_finishes_without_receipt];
+}
+
+model early_ack {
+    ..unlink;
+    const ACK_ON_COMMIT = true;
+    expect = invariant(State::success_means_unlinked);
+}
+
+model receipt_owns_mutation {
+    ..unlink;
+    const OWNER_REQUIRES_RECEIPT = true;
+    expect = property(State::owner_finishes_without_receipt);
+}

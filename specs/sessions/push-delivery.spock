@@ -1,0 +1,558 @@
+// RFD0032: a single tab follows a Session through one HostDO. Epochs identify
+// record contents: position p containing e represents the original line e.p.
+// WebSocket frames are FIFO; dropping a socket discards its old-generation queue.
+const PUSH_FROM_APPEND: Bool;
+const OPEN_AT_HEAD: Bool;
+const RETRY_AT_ONCE: Bool;
+const STALE_READS_ARE_REDONE: Bool;
+const LEARN_THE_CUT: Bool;
+const FENCE_ON_VERIFY: Bool;
+const SWEEP_STALE_ROWS: Bool;
+const TAB_DROPS_RECORDED_PROGRESS: Bool;
+const SEED: Int;
+const TAB_HAS_SEED: Bool;
+const FAULTS: Int = 1;
+const MAX_RECORDS: Int = 3;
+const WINDOW: Int = 2;
+
+type Phase = | Offline | Connecting | Welcomed | Opening | Open
+struct Progress { epoch: Int, cursor: Int, revision: Int }
+struct Row { epoch: Int, sent: Int, acked: Int, outstanding: Int }
+struct Batch { epoch: Int, cursor: Int, records: Map<Int, Int> }
+type Frame = | Welcome | Opened(Batch, Option<Int>, Option<Progress>)
+    | Records(Batch) | Preview(Option<Progress>) | Reset(Int, Int)
+type ReadKind = | InitialWindow | Gap
+struct Query { kind: ReadKind, epoch: Int, after: Int }
+type ReadReply = | Found(Batch) | CutAt(Int, Int)
+type Read = | Reading(Query) | Answered(Query, ReadReply)
+type Write = | Append(Int, Int, Int) | Truncate(Int)
+type Change = | Appended(Int, Int, Bool) | CutDone(Int, Int) | HeadIs(Int, Int)
+type Rpc = | Mutate(Write) | Verify(Int) | Result(Change)
+type Fault = | LoseRequest | LoseReply
+
+struct Tab {
+    phase: Phase,
+    generation: Int,
+    epoch: Int,
+    at: Int,
+    records: Map<Int, Int>,
+    progress: Option<Progress>,
+    stalled: Bool,
+    stall_used: Bool,
+    dropped: Bool,
+    needs_ack: Bool,
+}
+struct Host {
+    epoch: Int,
+    head: Int,
+    fence: Int,
+    socket: Int,
+    rows: Map<Int, Row>,
+    recent: Map<Int, Int>,
+    progress: Option<Progress>,
+    frames: Seq<Frame>,
+    opening: Bool,
+    open_keep: Option<Int>,
+    read: Option<Read>,
+    blocked: Bool,
+    rpc: Option<Rpc>,
+    orphan: Option<Write>,
+    resync: Bool,
+}
+struct Session { epoch: Int, records: Map<Int, Int>, fence: Int, cut_keep: Int }
+struct State {
+    tab: Tab,
+    host: Host,
+    session: Session,
+    faults: Int,
+    appends: Int,
+    truncated: Bool,
+    streams: Int,
+    slept: Bool,
+    closed: Bool,
+    open_reads: Int,
+    gap_reads: Int,
+    // The legacy cost property exempts histories with any of these events.
+    gap_excused: Bool,
+    unexcused_gap: Bool,
+    stale_open: Bool,
+    old_write_landed: Bool,
+    stale_row_survived_hello: Bool,
+}
+
+fn min(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+fn prefix(records: Map<Int, Int>, keep: Int) -> Map<Int, Int> {
+    { p -> records[p] for p in { k for k in records.keys() if k <= keep } }
+}
+fn merge(records: Map<Int, Int>, more: Map<Int, Int>) -> Map<Int, Int> {
+    { p -> if p in records.keys() { records[p] } else { more[p] }
+        for p in records.keys() | more.keys() }
+}
+fn clamp_keep(old: Option<Int>, keep: Int) -> Option<Int> {
+    Some(match old { None => keep, Some(k) => min(k, keep) })
+}
+fn reset_row(row: Row, epoch: Int, keep: Int) -> Row {
+    Row { epoch, sent: min(row.sent, keep), acked: min(row.acked, keep), outstanding: 0 }
+}
+fn caught_up(tab: Tab, session: Session) -> Bool {
+    tab.epoch == session.epoch && tab.at == session.records.len()
+}
+fn recorded(tab: Tab) -> Bool {
+    match tab.progress {
+        None => false,
+        Some(p) => p.cursor in tab.records.keys() && tab.records[p.cursor] == tab.epoch,
+    }
+}
+fn drop_preview(tab: Tab) -> Tab {
+    if TAB_DROPS_RECORDED_PROGRESS && recorded(tab) { Tab { ..tab, progress: None } } else { tab }
+}
+
+impl State {
+    action init() -> State {
+        let records = { p -> 1 for p in 1..=SEED };
+        State {
+            tab: Tab { phase: Offline, generation: 0, epoch: if TAB_HAS_SEED { 1 } else { 0 },
+                at: if TAB_HAS_SEED { SEED } else { 0 }, records: if TAB_HAS_SEED { records } else { {} },
+                progress: None, stalled: false, stall_used: false, dropped: false, needs_ack: false },
+            host: Host { epoch: 1, head: SEED, fence: 0, socket: 0, rows: {}, recent: {},
+                progress: None, frames: [], opening: false, open_keep: None, read: None,
+                blocked: false, rpc: None, orphan: None, resync: false },
+            session: Session { epoch: 1, records, fence: 0, cut_keep: 0 },
+            faults: 0, appends: 0, truncated: false, streams: 0, slept: false, closed: false,
+            open_reads: 0, gap_reads: 0, gap_excused: false, unexcused_gap: false,
+            stale_open: false, old_write_landed: false, stale_row_survived_hello: false,
+        }
+    }
+
+    action connect(self) -> State {
+        require self.tab.phase == Offline && self.tab.generation < 3;
+        Self { ..self, tab: Tab { ..self.tab, phase: Connecting, generation: self.tab.generation + 1, dropped: false } }
+    }
+    action reconnect(self) -> State {
+        require self.tab.dropped && self.tab.phase == Offline && self.tab.generation < 3;
+        Self { ..self, tab: Tab { ..self.tab, phase: Connecting, generation: self.tab.generation + 1, dropped: false } }
+    }
+    action hello(self) -> State {
+        require self.tab.phase == Connecting && self.host.socket != self.tab.generation;
+        let socket = self.tab.generation;
+        let rows = if SWEEP_STALE_ROWS { { k -> self.host.rows[k] for k in self.host.rows.keys() & {socket} } }
+            else { self.host.rows };
+        Self { ..self, host: Host { ..self.host, socket, rows, frames: [Welcome], read: None,
+            opening: false, open_keep: None, blocked: false },
+            stale_row_survived_hello: any k in rows.keys() { k != socket } }
+    }
+
+    fn drop_socket(self, forced: Bool) -> State {
+        let host = self.host;
+        Self { ..self, tab: Tab { ..self.tab, phase: Offline, dropped: true, needs_ack: false },
+            host: Host { ..host, socket: 0, frames: [], read: None, blocked: false,
+                opening: false, open_keep: None,
+                rows: if forced { host.rows } else { host.rows.remove(host.socket) } } }
+    }
+    action close(self) -> State {
+        require self.tab.phase != Offline && !self.closed;
+        Self { ..self.drop_socket(false), closed: true }
+    }
+    action lose_frame(self) -> State {
+        require self.faults < FAULTS && self.host.frames.len() > 0;
+        Self { ..self.drop_socket(false), faults: self.faults + 1 }
+    }
+    action forced_reset(self) -> State {
+        let host = self.host;
+        require self.faults < FAULTS && (host.socket > 0 || host.rpc != None || host.read != None);
+        let orphan = match host.rpc { Some(Mutate(w)) => Some(w), _ => None };
+        let dropped = if host.socket > 0 { self.drop_socket(true) } else { self };
+        Self { ..dropped, faults: self.faults + 1, gap_excused: true,
+            host: Host { ..dropped.host, rpc: None, orphan, resync: true, recent: {}, progress: None } }
+    }
+    action hibernate(self) -> State {
+        require !self.slept && self.host.rpc == None && self.host.read == None;
+        require self.host.recent.len() > 0 || self.host.progress != None;
+        Self { ..self, slept: true, gap_excused: true, host: Host { ..self.host, recent: {}, progress: None } }
+    }
+    action stall(self) -> State {
+        require self.tab.phase == Open && !self.tab.stall_used;
+        Self { ..self, tab: Tab { ..self.tab, stalled: true, stall_used: true } }
+    }
+    action resume(self) -> State {
+        require self.tab.stalled;
+        Self { ..self, tab: Tab { ..self.tab, stalled: false } }
+    }
+
+    fn has_row(self) -> Bool { self.host.socket in self.host.rows.keys() }
+    fn send(self, f: Frame) -> State {
+        Self { ..self, host: Host { ..self.host, frames: self.host.frames.push(f) } }
+    }
+    fn update_row(self, row: Row) -> State {
+        Self { ..self, host: Host { ..self.host, rows: self.host.rows.update(self.host.socket, row) } }
+    }
+    fn read_window(self, epoch: Int, after: Int) -> State {
+        Self { ..self, open_reads: self.open_reads + 1, host: Host { ..self.host,
+            opening: true, read: Some(Reading(Query { kind: InitialWindow, epoch, after })) } }
+    }
+    fn read_gap(self, epoch: Int, after: Int) -> State {
+        Self { ..self, gap_reads: self.gap_reads + 1, unexcused_gap: self.unexcused_gap || !self.gap_excused,
+            host: Host { ..self.host, read: Some(Reading(Query { kind: Gap, epoch, after })) } }
+    }
+    fn have_head(self) -> Bool {
+        self.tab.records.len() > 0 && self.tab.epoch == self.host.epoch && self.tab.at == self.host.head
+    }
+    action open(self) -> State {
+        require self.tab.phase == Welcomed && self.host.socket == self.tab.generation;
+        let has_copy = self.tab.records.len() > 0;
+        let epoch = if has_copy { self.tab.epoch } else { self.host.epoch };
+        let cursor = if has_copy { self.tab.records.keys().max() } else { 0 };
+        let after = if has_copy { cursor } else { if self.host.head < WINDOW { 0 } else { self.host.head - WINDOW } };
+        let state = Self { ..self, tab: Tab { ..self.tab, phase: Opening } };
+        let opened = state.update_row(Row { epoch, sent: cursor, acked: cursor, outstanding: 0 });
+        if OPEN_AT_HEAD && self.have_head() {
+            opened.send(Opened(Batch { epoch, cursor, records: {} }, None, self.host.progress))
+        } else { opened.read_window(epoch, after) }
+    }
+
+    fn apply_open(tab: Tab, batch: Batch, keep: Option<Int>, progress: Option<Progress>) -> Tab {
+        let remains = match keep {
+            Some(k) => prefix(tab.records, k),
+            None => if tab.epoch != batch.epoch { {} } else { tab.records },
+        };
+        drop_preview(Tab { ..tab, phase: Open, epoch: batch.epoch, at: batch.cursor,
+            records: merge(remains, batch.records), progress })
+    }
+    fn apply_frame(tab: Tab, frame: Frame) -> Tab {
+        match frame {
+            Welcome => Tab { ..tab, phase: Welcomed },
+            Opened(batch, keep, progress) => State::apply_open(tab, batch, keep, progress),
+            Records(batch) => if tab.phase == Open && tab.epoch == batch.epoch {
+                drop_preview(Tab { ..tab, at: batch.cursor, records: merge(tab.records, batch.records), needs_ack: true })
+            } else { tab },
+            Preview(progress) => if tab.phase == Open { drop_preview(Tab { ..tab, progress }) } else { tab },
+            Reset(epoch, keep) => if tab.phase == Open {
+                Tab { ..tab, epoch, records: prefix(tab.records, keep), at: min(tab.at, keep),
+                    progress: None, needs_ack: false }
+            } else { tab },
+        }
+    }
+    action receive(self) -> State {
+        require self.host.socket == self.tab.generation && self.host.frames.len() > 0;
+        // While open and stalled, do not consume queued frames.
+        let frame = self.host.frames.head();
+        require !self.tab.stalled || self.tab.phase != Open;
+        Self { ..self, tab: State::apply_frame(self.tab, frame), host: Host { ..self.host, frames: self.host.frames.tail() } }
+    }
+    action ack(self) -> State {
+        require self.tab.phase == Open && !self.tab.stalled && self.tab.needs_ack && self.has_row();
+        let row = self.host.rows[self.host.socket];
+        let state = Self { ..self, tab: Tab { ..self.tab, needs_ack: false } };
+        // Absorbs transmission of the acknowledgement into its delivery. Do not
+        // acknowledge a new-epoch batch using a cursor from a pre-reset frame.
+        if row.epoch == self.tab.epoch && row.sent == self.tab.at {
+            state.update_row(Row { ..row, acked: row.sent, outstanding: 0 })
+        } else { state }
+    }
+
+    action commit(self) -> State {
+        require self.appends < 2 && self.host.head < MAX_RECORDS && self.host.rpc == None && !self.host.resync;
+        Self { ..self, appends: self.appends + 1, host: Host { ..self.host,
+            rpc: Some(Mutate(Append(self.host.epoch, self.host.head + 1, self.host.fence))) } }
+    }
+    action truncate(self) -> State {
+        require !self.truncated && self.host.head >= 2 && self.host.rpc == None && !self.host.resync;
+        Self { ..self, truncated: true, host: Host { ..self.host, rpc: Some(Mutate(Truncate(self.host.fence))) } }
+    }
+    action stream(self) -> State {
+        require self.streams < 2 && self.host.head < MAX_RECORDS;
+        let progress = Some(Progress { epoch: self.host.epoch, cursor: self.host.head + 1, revision: self.streams + 1 });
+        let state = Self { ..self, streams: self.streams + 1, host: Host { ..self.host, progress } };
+        if self.has_row() { state.send(Preview(progress)) } else { state }
+    }
+
+    fn write_session(session: Session, w: Write) -> (Session, Change) {
+        match w {
+            Append(epoch, cursor, fence) => {
+                let accepted = fence >= session.fence && epoch == session.epoch && cursor == session.records.len() + 1;
+                let next = if accepted { Session { ..session, records: session.records.update(cursor, epoch) } } else { session };
+                (next, Appended(next.epoch, next.records.len(), accepted))
+            },
+            Truncate(fence) => if fence >= session.fence {
+                let next = Session { ..session, epoch: session.epoch + 1, records: prefix(session.records, 1), cut_keep: 1 };
+                (next, CutDone(next.epoch, next.records.len()))
+            } else { (session, CutDone(session.epoch, session.records.len())) },
+        }
+    }
+    action store_write(self) -> State {
+        require let Some(Mutate(w)) = self.host.rpc;
+        let (session, change) = State::write_session(self.session, w);
+        Self { ..self, session, host: Host { ..self.host, rpc: Some(Result(change)) } }
+    }
+    action store_orphan(self) -> State {
+        require let Some(w) = self.host.orphan;
+        let (session, _) = State::write_session(self.session, w);
+        let changed = session.records != self.session.records || session.epoch != self.session.epoch;
+        let verified = !self.host.resync && self.host.rpc == None;
+        // Also catch a stale write landing after the store executed Verify but
+        // before the returned head was delivered to the HostDO.
+        let head_in_flight = match self.host.rpc { Some(Result(HeadIs(_, _))) => true, _ => false };
+        Self { ..self, session, host: Host { ..self.host, orphan: None },
+            old_write_landed: self.old_write_landed || (changed && (verified || head_in_flight)) }
+    }
+    fn request_head(self) -> State {
+        let fence = self.host.fence + (if FENCE_ON_VERIFY { 1 } else { 0 });
+        Self { ..self, host: Host { ..self.host, fence, resync: false, rpc: Some(Verify(fence)) } }
+    }
+    action verify(self) -> State {
+        require self.host.resync && self.host.rpc == None;
+        self.request_head()
+    }
+    action store_head(self) -> State {
+        require let Some(Verify(fence)) = self.host.rpc;
+        Self { ..self, session: Session { ..self.session, fence },
+            host: Host { ..self.host, rpc: Some(Result(HeadIs(self.session.epoch, self.session.records.len()))) } }
+    }
+    action lose_rpc(self, fault: Fault) -> State {
+        require self.faults < FAULTS;
+        require let Some(rpc) = self.host.rpc;
+        let is_reply = match rpc { Result(_) => true, _ => false };
+        require (fault == LoseReply) == is_reply;
+        let state = Self { ..self, faults: self.faults + 1 };
+        match rpc {
+            Verify(_) => state.request_head(),
+            Result(HeadIs(_, _)) => state.request_head(),
+            _ => Self { ..state, gap_excused: true, host: Host { ..state.host, rpc: None, resync: true } },
+        }
+    }
+
+    fn update_head(self, epoch: Int, head: Int, recent: Map<Int, Int>) -> State {
+        let clear = match self.host.progress { Some(p) => p.epoch != epoch || p.cursor <= head, None => false };
+        let state = Self { ..self, host: Host { ..self.host, epoch, head, recent, blocked: false,
+            progress: if clear { None } else { self.host.progress } } };
+        if clear && epoch == self.host.epoch && state.has_row() { state.send(Preview(None)) } else { state }
+    }
+    fn tell_cut(self, epoch: Int, keep: Int) -> State {
+        if !self.has_row() { self }
+        else {
+            let row = self.host.rows[self.host.socket];
+            if row.epoch >= epoch { self }
+            else {
+                let state = self.update_row(reset_row(row, epoch, keep));
+                if self.host.opening {
+                    Self { ..state, host: Host { ..state.host, open_keep: clamp_keep(state.host.open_keep, keep) } }
+                } else { state.send(Reset(epoch, keep)) }
+            }
+        }
+    }
+    action receive_change(self) -> State {
+        require let Some(Result(change)) = self.host.rpc;
+        let state = Self { ..self, host: Host { ..self.host, rpc: None } };
+        match change {
+            Appended(epoch, head, accepted) => {
+                let recent = if PUSH_FROM_APPEND && accepted { state.host.recent.update(head, epoch) } else { state.host.recent };
+                state.update_head(epoch, head, recent)
+            },
+            HeadIs(epoch, head) => state.update_head(epoch, head, if epoch == state.host.epoch { state.host.recent } else { {} }),
+            CutDone(epoch, head) => {
+                let cut = Self { ..state, gap_excused: true };
+                cut.update_head(epoch, head, {}).tell_cut(epoch, head)
+            },
+        }
+    }
+
+    fn send_batch(self, row: Row, batch: Batch) -> State {
+        self.update_row(Row { ..row, sent: batch.cursor, outstanding: 1 }).send(Records(batch))
+    }
+    action pump(self) -> State {
+        require self.has_row() && !self.host.opening && self.host.read == None && !self.host.blocked;
+        let row = self.host.rows[self.host.socket];
+        if row.epoch != self.host.epoch {
+            require LEARN_THE_CUT;
+            self.read_gap(row.epoch, row.sent)
+        } else {
+            require row.sent == row.acked && row.sent < self.host.head;
+            let next = row.sent + 1;
+            if next in self.host.recent.keys() {
+                self.send_batch(row, Batch { epoch: row.epoch, cursor: next, records: { next -> self.host.recent[next] } })
+            } else { self.read_gap(row.epoch, row.sent) }
+        }
+    }
+    fn read_session(self, query: Query) -> ReadReply {
+        let session = self.session;
+        if query.epoch != session.epoch { CutAt(session.epoch, session.cut_keep) }
+        else {
+            let records = { p -> session.records[p] for p in { k for k in session.records.keys()
+                if k > query.after && (query.kind == InitialWindow || k == query.after + 1) } };
+            let cursor = if records.len() == 0 { min(query.after, session.records.len()) } else { records.keys().max() };
+            Found(Batch { epoch: session.epoch, cursor, records })
+        }
+    }
+    action store_read(self) -> State {
+        require let Some(Reading(query)) = self.host.read;
+        let reply = self.read_session(query);
+        Self { ..self, host: Host { ..self.host, read: Some(Answered(query, reply)) } }
+    }
+    action lose_read(self, fault: Fault) -> State {
+        require self.faults < FAULTS;
+        require let Some(read) = self.host.read;
+        let query = match read { Reading(q) => q, Answered(q, _) => q };
+        let can_lose = match read {
+            Reading(_) => fault == LoseRequest,
+            Answered(q, Found(_)) => fault == LoseReply && q.kind == Gap,
+            Answered(_, CutAt(_, _)) => false,
+        };
+        require can_lose;
+        let state = Self { ..self, faults: self.faults + 1,
+            gap_excused: self.gap_excused || query.kind == Gap,
+            host: Host { ..self.host, read: None, blocked: !RETRY_AT_ONCE } };
+        if RETRY_AT_ONCE && query.kind == InitialWindow { state.read_window(query.epoch, query.after) }
+        else { state }
+    }
+    fn finish_window(self, row: Row, batch: Batch) -> State {
+        if STALE_READS_ARE_REDONE && batch.epoch < self.host.epoch {
+            self.read_window(self.host.epoch, row.acked)
+        } else {
+            let state = self.update_row(Row { epoch: batch.epoch, sent: batch.cursor, acked: batch.cursor, outstanding: 0 });
+            let ready = Self { ..state, stale_open: self.stale_open || batch.epoch < self.host.epoch,
+                host: Host { ..state.host, opening: false, open_keep: None } };
+            ready.send(Opened(batch, self.host.open_keep, self.host.progress))
+        }
+    }
+    action receive_read(self) -> State {
+        require self.has_row();
+        require let Some(Answered(query, reply)) = self.host.read;
+        // A new epoch can be visible to the SessionDO before the cut reply or
+        // verify reaches the host. Leave that response in flight until then.
+        let epoch = match reply { Found(b) => b.epoch, CutAt(e, _) => e };
+        require epoch <= self.host.epoch;
+        let row = self.host.rows[self.host.socket];
+        let state = Self { ..self, gap_excused: true, host: Host { ..self.host, read: None } };
+        match reply {
+            CutAt(epoch, keep) => {
+                let reset = state.update_row(reset_row(row, epoch, keep));
+                if query.kind == InitialWindow {
+                    let opening = Self { ..reset, host: Host { ..reset.host, open_keep: clamp_keep(reset.host.open_keep, keep) } };
+                    opening.read_window(epoch, reset.host.rows[self.host.socket].acked)
+                } else { reset.send(Reset(epoch, keep)) }
+            },
+            Found(batch) => if query.kind == InitialWindow { state.finish_window(row, batch) }
+                else if batch.epoch == row.epoch && batch.records.len() > 0 && row.sent == row.acked {
+                    state.send_batch(row, batch)
+                } else { state },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.connect(), self.reconnect(), self.hello(), self.close(), self.open(), self.receive(), self.ack(),
+            self.stall(), self.resume(), self.hibernate(), self.forced_reset(), self.lose_frame(),
+            self.commit(), self.truncate(), self.stream(), self.store_write(), self.store_orphan(),
+            self.verify(), self.store_head(), self.receive_change(), self.pump(), self.store_read(), self.receive_read(),
+            any fault: Fault { any { self.lose_rpc(fault), self.lose_read(fault) } }
+        }
+    }
+
+    fn noGapsNoDuplicates(self) -> Bool {
+        let keys = self.tab.records.keys();
+        keys.len() == 0 || keys == keys.min()..=keys.max()
+    }
+    fn holdsWhatTheCloudHolds(self) -> Bool {
+        self.tab.epoch == self.session.epoch ==> all p in self.tab.records.keys() {
+            p in self.session.records.keys() && self.tab.records[p] == self.session.records[p]
+        }
+    }
+    fn oneBatchOutstanding(self) -> Bool {
+        all socket in self.host.rows.keys() {
+            let r = self.host.rows[socket];
+            r.outstanding <= 1 && r.sent - r.acked <= 1
+        }
+    }
+    fn progressEndsWithItsRecord(self) -> Bool {
+        // Stronger than the legacy quiet-state check for a live tab.
+        self.tab.phase == Open ==> !recorded(self.tab)
+    }
+    fn catchesUp() -> Temporal {
+        leads_to(|s: State| s.tab.phase == Open && !s.tab.stalled && !caught_up(s.tab, s.session),
+            |s: State| s.tab.phase != Open || s.tab.stalled || caught_up(s.tab, s.session))
+    }
+    fn readsOnlyAfterForgetting(self) -> Bool { !self.unexcused_gap }
+    fn opensAtHeadReadNothing(self, next: State) -> Bool {
+        (self.tab.phase == Welcomed && next.tab.phase == Opening && self.have_head()) ==>
+            self.open_reads == next.open_reads
+    }
+    // Rule-specific effects, independent of whether the bounded stall happens
+    // to turn into an observable gap or a permanent liveness violation.
+    fn noStaleOpen(self) -> Bool { !self.stale_open }
+    fn verifiedHeadFencesOldWrites(self) -> Bool { !self.old_write_landed }
+    fn helloSweepsRows(self) -> Bool { !self.stale_row_survived_hello }
+
+    fn protocol_progress() -> Fairness {
+        [weakly_fair(State::receive), weakly_fair(State::ack), weakly_fair(State::pump),
+         weakly_fair(State::store_read), weakly_fair(State::receive_read), weakly_fair(State::store_write),
+         weakly_fair(State::receive_change), weakly_fair(State::store_head), weakly_fair(State::verify),
+         weakly_fair(State::store_orphan), weakly_fair(State::reconnect), weakly_fair(State::hello)]
+    }
+}
+
+model safe {
+    const PUSH_FROM_APPEND = true;
+    const OPEN_AT_HEAD = true;
+    const RETRY_AT_ONCE = true;
+    const STALE_READS_ARE_REDONE = true;
+    const LEARN_THE_CUT = true;
+    const FENCE_ON_VERIFY = true;
+    const SWEEP_STALE_ROWS = true;
+    const TAB_DROPS_RECORDED_PROGRESS = true;
+    const SEED = 0;
+    const TAB_HAS_SEED = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::noGapsNoDuplicates, State::holdsWhatTheCloudHolds, State::oneBatchOutstanding,
+        State::progressEndsWithItsRecord, State::readsOnlyAfterForgetting, State::noStaleOpen,
+        State::verifiedHeadFencesOldWrites, State::helloSweepsRows];
+    step_properties = [State::opensAtHeadReadNothing];
+    properties = [State::catchesUp];
+    fairness = State::protocol_progress;
+    deadlock = false;
+}
+
+model one_record { ..safe; const SEED = 1; }
+model two_records { ..safe; const SEED = 2; }
+model cached_head { ..two_records; const TAB_HAS_SEED = true; }
+
+model read_after_append {
+    ..cached_head;
+    const PUSH_FROM_APPEND = false;
+    expect = invariant(State::readsOnlyAfterForgetting);
+}
+model read_at_head {
+    ..cached_head;
+    const OPEN_AT_HEAD = false;
+    expect = step_property(State::opensAtHeadReadNothing);
+}
+model no_retry {
+    ..two_records;
+    const RETRY_AT_ONCE = false;
+    expect = property;
+}
+model stale_open {
+    ..two_records;
+    const STALE_READS_ARE_REDONE = false;
+    expect = invariant(State::noStaleOpen);
+}
+model no_cut_recovery {
+    ..two_records;
+    const LEARN_THE_CUT = false;
+    expect = property;
+}
+model unfenced_head {
+    ..safe;
+    const FENCE_ON_VERIFY = false;
+    expect = invariant(State::verifiedHeadFencesOldWrites);
+}
+model unswept_rows {
+    ..safe;
+    const SWEEP_STALE_ROWS = false;
+    expect = invariant(State::helloSweepsRows);
+}
+model stale_progress {
+    ..one_record;
+    const TAB_DROPS_RECORDED_PROGRESS = false;
+    expect = invariant(State::progressEndsWithItsRecord);
+}

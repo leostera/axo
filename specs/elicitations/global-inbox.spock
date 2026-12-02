@@ -1,0 +1,69 @@
+// Presentation and fanout only. Notification clicks open the inbox without granting authority.
+// Rejected no-ops are omitted; the counters bound effective steps and observation-only events.
+type Step = | Request | NotificationClick | Answer | Expire
+
+struct State {
+    pending: Bool,
+    terminal: Bool,
+    devices: Seq<Bool>,
+    approvals: Int,
+    used: Map<Step, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pending: false,
+            terminal: false,
+            devices: [],
+            approvals: 0,
+            used: { step -> 0 for step: Step },
+        }
+    }
+
+    action request(self) -> State {
+        require self.used[Request] < 1;
+        let used = self.used.update(Request, self.used[Request] + 1);
+        require !self.terminal;
+        Self { ..self, used, pending: true, devices: [true, true, true] }
+    }
+
+    action notification_click(self) -> State {
+        require self.used[NotificationClick] < 2;
+        let used = self.used.update(NotificationClick, self.used[NotificationClick] + 1);
+        Self { ..self, used }
+    }
+
+    action answer(self) -> State {
+        require self.used[Answer] < 2;
+        let used = self.used.update(Answer, self.used[Answer] + 1);
+        require self.pending;
+        Self { ..self, used, approvals: self.approvals + 1, pending: false, terminal: true, devices: [false, false, false] }
+    }
+
+    action expire(self) -> State {
+        require self.used[Expire] < 1;
+        let used = self.used.update(Expire, self.used[Expire] + 1);
+        Self { ..self, used, pending: false, terminal: true, devices: [false, false, false] }
+    }
+
+    action next(self) -> State {
+        any {
+            self.request(),
+            self.notification_click(),
+            self.answer(),
+            self.expire(),
+        }
+    }
+
+    fn allDevicesSeePending(self) -> Bool { self.pending ==> self.devices == [true, true, true] }
+    fn settledClearsAll(self) -> Bool { self.terminal ==> self.devices == [false, false, false] }
+    fn firstAnswerWins(self) -> Bool { self.approvals <= 1 }
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    invariants = [State::allDevicesSeePending, State::settledClearsAll, State::firstAnswerWins];
+    deadlock = false;
+}

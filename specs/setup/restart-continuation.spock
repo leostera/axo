@@ -1,0 +1,41 @@
+// Admission, not delivery: a lost receipt cannot recreate consumed intent.
+// Stop, a new prompt, reconnect and disconnect can recur without bounding interleavings.
+struct State { pending: Bool, superseded: Bool, connected: Bool, sent: Int, invalid: Bool }
+
+impl State {
+    action init() -> State {
+        State { pending: true, superseded: false, connected: false, sent: 0, invalid: false }
+    }
+    action userStop(self) -> State { Self { ..self, pending: false, superseded: true } }
+    action realPrompt(self) -> State { Self { ..self, pending: false, superseded: true } }
+    action connect(self) -> State {
+        Self { ..self, connected: true, pending: false,
+            sent: if self.pending { self.sent + 1 } else { self.sent },
+            invalid: self.invalid || (self.pending && self.superseded) }
+    }
+    action disconnect(self) -> State { Self { ..self, connected: false } }
+    action next(self) -> State {
+        any { self.userStop(), self.realPrompt(), self.connect(), self.disconnect() }
+    }
+    fn oneResumePerIntent(self) -> Bool { self.sent <= 1 }
+    fn newPromptWins(self) -> Bool { !self.invalid }
+
+    // Negative control: leave the intent pending across connection attempts.
+    action forgetToConsume(self) -> State {
+        require self.pending;
+        Self { ..self, connected: true, sent: self.sent + 1 }
+    }
+}
+
+model recovery {
+    init = State::init;
+    next = State::next;
+    invariants = [State::oneResumePerIntent, State::newPromptWins];
+    deadlock = false;
+}
+model duplicate_resume {
+    init = State::init;
+    next = State::forgetToConsume;
+    invariants = [State::oneResumePerIntent];
+    expect = invariant(State::oneResumePerIntent);
+}

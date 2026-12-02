@@ -1,50 +1,61 @@
+load("@npm//:vitest/package_json.bzl", vitest_bin = "bin")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//bazel/js:defs.bzl", "node_test")
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 
-# Feynman needs Bun; this focused gate uses the installed owned-Mac runtime, never npx/npm.
+# One checksum-pinned host checker for model exploration and trace replay.
+genrule(
+    name = "spock_binary",
+    srcs = ["@spock_cli//:binary"],
+    outs = ["bin/spock.exe"],
+    cmd = "cp $< $@ && chmod +x $@",
+    cmd_bat = "copy /y \"$<\" \"$@\"",
+    executable = True,
+)
+
+js_test(
+    name = "spock_test",
+    entry_point = "check-spock.mjs",
+    chdir = "specs",
+    data = [":spock_binary"] + glob(["*/*.spock"]),
+    timeout = "long",
+)
+
+vitest_bin.vitest_test(
+    name = "conformance_test",
+    args = ["run", "--config", "specs/vitest.config.mts"],
+    env = {"SPOCK_BIN": "$(rootpath :spock_binary)"},
+    data = [
+        ":spock_binary",
+        "spock.setup.ts",
+        "vitest.config.mts",
+        "//:node_modules/vitest",
+        "//:node_modules/vitest-spock",
+        "//packages/axo-api-worker:test_files",
+        "//packages/axo-api-worker:node_modules/@axo/protocol",
+    ] + glob(["*/*.spock", "conformance/**/*"]),
+)
+
+# Stable entry points used by the platform release gates.
+[
+    js_test(
+        name = name,
+        entry_point = "check-spock.mjs",
+        chdir = "specs",
+        args = specs,
+        data = [":spock_binary"] + specs,
+    )
+    for name, specs in {
+        "push_test": ["elicitations/push.spock", "elicitations/notification-actions.spock", "elicitations/notification-replies.spock", "elicitations/account-access.spock"],
+        "linux_sudo_input": ["elicitations/linux-sudo-input.spock"],
+        "recovery_test": ["setup/restart-continuation.spock", "setup/pinned-sessions.spock"],
+        "tools_ask_spock_test": ["elicitations/tools-ask.spock"],
+    }.items()
+]
+
+# The Spock model checks the gate, but makes the card publication atomic.
+# Keep the original independently scheduled handoff in the macOS gate too.
 sh_test(
-    name = "push_test",
-    srcs = ["check-spec.sh"],
-    args = ["check-push.ts"],
-    data = [
-        "check-push.ts",
-        "elicitations/push.ts",
-        "elicitations/notification-actions.ts",
-        "elicitations/notification-replies.ts",
-        "elicitations/account-access.ts",
-        "//:node_modules/@leostera/feynman",
-    ],
-    target_compatible_with = ["@platforms//os:macos"],
-)
-
-node_test(
-    name = "linux_sudo_input",
-    tests = ["linux-sudo-input.test.ts"],
-    tsx = True,
-    data = [
-        "elicitations/linux-sudo-input.ts",
-        "//:node_modules/@leostera/feynman",
-        "//:node_modules/tsx",
-    ],
-    timeout = "short",
-)
-
-node_test(
-    name = "recovery_test",
-    tests = ["check-recovery.ts"],
-    tsx = True,
-    data = [
-        "setup/restart-continuation.ts",
-        "setup/pinned-sessions.ts",
-        "//:node_modules/@leostera/feynman",
-        "//:node_modules/tsx",
-    ],
-    timeout = "moderate",
-)
-
-# RFD0070: a script's actions go through the gate; every rule of the model is needed.
-sh_test(
-    name = "tools_ask_test",
+    name = "tools_ask_handoff_test",
     srcs = ["check-spec.sh"],
     args = ["check-tools-ask.ts"],
     data = [
@@ -53,4 +64,9 @@ sh_test(
         "//:node_modules/@leostera/feynman",
     ],
     target_compatible_with = ["@platforms//os:macos"],
+)
+
+test_suite(
+    name = "tools_ask_test",
+    tests = [":tools_ask_spock_test", ":tools_ask_handoff_test"],
 )

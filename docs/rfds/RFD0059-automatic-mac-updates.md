@@ -31,7 +31,7 @@ Disable the setting to return to review-before-install. Manual checks and their 
 
 ## Validation and rollout
 
-Model consent revocation, commit and handover ordering with a bounded Feynman design model; it does not prove filesystem or OS behavior. Test the real coordinator with injected installer/restart effects and isolated defaults: opt-in persistence, single-flight ownership, disable/re-enable races, failure/backoff and post-commit completion. Test the installer gate using private staged bundle fixtures. Render the native Settings control in an isolated hidden window. Build/test the real Mac target without replacing the installed app, toggling its preferences or restarting its daemon/agents. Publication needs separate approval.
+Model consent revocation, commit and handover ordering with the bounded Spock model `specs/setup/automatic-updates.spock`; it does not prove filesystem or OS behavior. Test the real coordinator with injected installer/restart effects and isolated defaults: opt-in persistence, single-flight ownership, disable/re-enable races, failure/backoff and post-commit completion. Test the installer gate using private staged bundle fixtures. Render the native Settings control in an isolated hidden window. Build/test the real Mac target without replacing the installed app, toggling its preferences or restarting its daemon/agents. Publication needs separate approval.
 
 ## Drawbacks and alternatives
 

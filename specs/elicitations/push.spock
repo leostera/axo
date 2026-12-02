@@ -1,0 +1,108 @@
+// Registration and durable-claim safety, not APNs delivery.
+// Rejected no-ops are omitted; the counters bound effective steps and observation-only events.
+type Step = | Enable | Disable | DelayedEnable | Resolve | Revoke | Dispatch | Crash | NotificationTap
+
+struct State {
+    revision: Int,
+    enabled: Bool,
+    pending: Bool,
+    live: Bool,
+    claimed: Bool,
+    attempts: Int,
+    approvals: Int,
+    unsafe_attempt: Bool,
+    used: Map<Step, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            revision: 0,
+            enabled: false,
+            pending: true,
+            live: true,
+            claimed: false,
+            attempts: 0,
+            approvals: 0,
+            unsafe_attempt: false,
+            used: { step -> 0 for step: Step },
+        }
+    }
+
+    action enable(self) -> State {
+        require self.used[Enable] < 1;
+        let used = self.used.update(Enable, self.used[Enable] + 1);
+        require self.revision < 1;
+        Self { ..self, used, revision: 1, enabled: true }
+    }
+
+    action disable(self) -> State {
+        require self.used[Disable] < 1;
+        let used = self.used.update(Disable, self.used[Disable] + 1);
+        Self { ..self, used, revision: 2, enabled: false }
+    }
+
+    action delayed_enable(self) -> State {
+        require self.used[DelayedEnable] < 1;
+        let used = self.used.update(DelayedEnable, self.used[DelayedEnable] + 1);
+        require self.revision < 1;
+        Self { ..self, used, revision: 1, enabled: true }
+    }
+
+    action resolve(self) -> State {
+        require self.used[Resolve] < 1;
+        let used = self.used.update(Resolve, self.used[Resolve] + 1);
+        Self { ..self, used, pending: false }
+    }
+
+    action revoke(self) -> State {
+        require self.used[Revoke] < 1;
+        let used = self.used.update(Revoke, self.used[Revoke] + 1);
+        Self { ..self, used, live: false }
+    }
+
+    action dispatch(self) -> State {
+        require self.used[Dispatch] < 2;
+        let used = self.used.update(Dispatch, self.used[Dispatch] + 1);
+        require self.enabled && self.live && self.pending && !self.claimed;
+        Self { ..self, used, claimed: true, attempts: self.attempts + 1,
+            unsafe_attempt: !self.enabled || !self.live || !self.pending }
+    }
+
+    action crash(self) -> State {
+        require self.used[Crash] < 1;
+        let used = self.used.update(Crash, self.used[Crash] + 1);
+        Self { ..self, used }
+    }
+
+    action notification_tap(self) -> State {
+        require self.used[NotificationTap] < 1;
+        let used = self.used.update(NotificationTap, self.used[NotificationTap] + 1);
+        Self { ..self, used }
+    }
+
+    action next(self) -> State {
+        any {
+            self.enable(),
+            self.disable(),
+            self.delayed_enable(),
+            self.resolve(),
+            self.revoke(),
+            self.dispatch(),
+            self.crash(),
+            self.notification_tap(),
+        }
+    }
+
+    fn lateEnableCannotUndoDisable(self) -> Bool { self.revision == 2 ==> !self.enabled }
+    fn uncertainAttemptIsNotReplayed(self) -> Bool { self.attempts <= 1 }
+    fn admissionUsesCurrentAuthority(self) -> Bool { !self.unsafe_attempt }
+    fn notificationNeverApproves(self) -> Bool { self.approvals == 0 }
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    invariants = [State::lateEnableCannotUndoDisable, State::uncertainAttemptIsNotReplayed, State::admissionUsesCurrentAuthority, State::notificationNeverApproves];
+    deadlock = false;
+}

@@ -2,6 +2,10 @@
   "name": "axo",
   "private": true,
   "type": "module",
+  "scripts": {
+    "check:semguard": "semguard check",
+    "test:spock": "bazel test //specs:spock_test //specs:conformance_test"
+  },
   "dependencies": {
     "typebox": "^1.0.0",
     "zod": "^4.5.0"
@@ -10,8 +14,11 @@
     "@earendil-works/pi-coding-agent": "1.3.0",
     "@leostera/feynman": "^0.16.0",
     "@types/node": "^24.0.0",
+    "semguard": "0.1.0",
     "tsx": "^4.20.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vitest": "4.1.12",
+    "vitest-spock": "0.6.0"
   },
   "workspaces": [
     "assets",

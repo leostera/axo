@@ -157,7 +157,7 @@ A script in the account's cloud sandbox (RFD0016) returns at most 1 MiB, and app
   - a re-upload while the R2 delete was still on its way lost its bytes (fixed by `deleting`);
   - a delete overtaken by a re-upload removed the file just attached (fixed by versioned deletes);
   - a read that outlives both purges would bring a deleted asset back; the design assumes reads end within 15 minutes, and the spec shows that assumption is needed.
-- **`specs/assets/asset-quota.ts` (Feynman):** parallel and abandoned uploads. Exhaustive to depth 40: the quota holds, abandoned reservations are released, and an upload answered `200` is kept.
+- **`specs/assets/asset-quota.spock`:** parallel and abandoned uploads. The original Feynman check explored to depth 40: the quota holds, abandoned reservations are released, and an upload answered `200` is kept.
 - **Worker tests (`packages/axo-api-worker/tests`):** upload, `exists`, hash mismatch, quota, name and type checks, delete and purge, per-account isolation, and the gateway's authentication for people and Macs.
 - **axod tests:** download with hash check, refusal on mismatch or missing, the files on disk, and the bridge's `send` with attachments.
 - **pi-axo tests:** images become image blocks; other files become the text line.

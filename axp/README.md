@@ -66,5 +66,5 @@ node scripts/examples.ts    # rewrite the examples
 
 - Reference implementations in TypeScript and Rust that agree byte for byte, and a Swift client, with a reference hub, host and client.
 - Conformance fixtures for each method's failure cases.
-- Feynman models of replication, delivery, commands, fragments and pairing.
+- Spock models of replication, delivery, commands, fragments and pairing.
 - Signed seals, from the device keys pairing already creates.

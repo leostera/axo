@@ -1,0 +1,409 @@
+// RFD0030: Gateway, per-account index, R2, Workers Cache and Mac fetches.
+// Requests are pipelined across steps at the boundaries where ordering matters.
+type Account = | A | B
+type Hash = | H1 | H2
+type AssetStatus = | Absent | Reserved | Ready | Deleting | Deleted
+type Bytes = | Content(Hash) | Forged
+type UploadStage = | Put | Store | Commit(Bool) | PutDone(Int)
+type ReadStage = | Lookup | Fetch | Fill(Option<Bytes>) | Served(Option<Bytes>)
+type Prompt = | NoPrompt | Fetching | Delivered(Int) | Refused
+
+type Slot = 0..6;
+struct Asset { status: AssetStatus, version: Int }
+struct Upload { account: Account, hash: Hash, stage: UploadStage }
+struct Entry { account: Account, body: Option<Bytes> }
+struct Read { account: Account, hash: Hash, after_upload: Bool, deletes: Int, stage: ReadStage }
+struct Delete { hash: Hash, version: Int }
+
+const CACHE_ACCOUNT: Bool;
+const R2_ACCOUNT: Bool;
+const CHECK_HASH: Bool;
+const NO_STORE_MISSES: Bool;
+const CHECK_VERSION: Bool;
+const WAIT_FOR_UNSTORE: Bool;
+const PURGE_AGAIN: Bool;
+const READS_END_IN_TIME: Bool;
+const ALL_OR_NOTHING: Bool;
+const LEO_UPLOADS: Int;
+const LEO_READS: Bool;
+const MALLORY_H1: Bool;
+const MALLORY_H2: Bool;
+const PROMPTS: Bool;
+const LEO_DELETE: Bool;
+
+struct State {
+    index: Map<(Account, Hash), Asset>,
+    objects: Map<(Account, Hash), Bytes>,
+    cache: Map<(Account, Hash), Entry>,
+    uploads: Map<(Account, Hash), Upload>,
+    leo_puts: Int,
+    mallory_puts: Set<Hash>,
+    uploaded: Map<Hash, Int>,
+    reads: Map<Slot, Read>,
+    used_reads: Set<Slot>,
+    leo_delete: Option<Delete>,
+    mallory_delete: Option<Delete>,
+    leo_deletes: Int,
+    mallory_deleted: Bool,
+    unstore: Set<(Account, Hash)>,
+    unstore_ack: Set<(Account, Hash)>,
+    first_purge: Set<(Account, Hash)>,
+    late_purge: Set<(Account, Hash)>,
+    settled: Set<(Account, Hash)>,
+    mallory_received_h1: Bool,
+    leo_missed_upload: Bool,
+    prompt: Prompt,
+    attachments_answered: Int,
+    attachments_validated: Int,
+}
+
+fn object_key(account: Account, hash: Hash) -> (Account, Hash) {
+    (if R2_ACCOUNT { account } else { A }, hash)
+}
+fn cache_key(account: Account, hash: Hash) -> (Account, Hash) {
+    (if CACHE_ACCOUNT { account } else { A }, hash)
+}
+
+impl State {
+    action init() -> State {
+        State { index: { (a, h) -> Asset { status: Absent, version: 0 } for a: Account, h: Hash },
+            objects: {}, cache: {}, uploads: {}, leo_puts: 0, mallory_puts: {}, uploaded: {},
+            reads: {}, used_reads: {}, leo_delete: None, mallory_delete: None,
+            leo_deletes: 0, mallory_deleted: false, unstore: {}, unstore_ack: {},
+            first_purge: {}, late_purge: {}, settled: {}, mallory_received_h1: false,
+            leo_missed_upload: false, prompt: NoPrompt, attachments_answered: 0, attachments_validated: 0 }
+    }
+
+    action upload(self, a: Account, h: Hash) -> State {
+        require !((a, h) in self.uploads.keys());
+        require if a == A { self.leo_puts < LEO_UPLOADS } else {
+            !(h in self.mallory_puts) && if h == H1 { MALLORY_H1 } else { MALLORY_H2 }
+        };
+        Self { ..self, uploads: self.uploads.update((a, h), Upload { account: a, hash: h, stage: Put }),
+            leo_puts: self.leo_puts + if a == A { 1 } else { 0 },
+            mallory_puts: if a == B { self.mallory_puts | {h} } else { self.mallory_puts } }
+    }
+
+    fn upload_stage(self, key: (Account, Hash), stage: UploadStage) -> State {
+        Self { ..self, uploads: self.uploads.update(key, Upload { ..self.uploads[key], stage }) }
+    }
+
+    action reserve(self, a: Account, h: Hash) -> State {
+        let key = (a, h);
+        require key in self.uploads.keys() && self.uploads[key].stage == Put;
+        let asset = self.index[key];
+        if asset.status == Ready {
+            let version = asset.version + if CHECK_VERSION { 1 } else { 0 };
+            let next = self.upload_stage(key, PutDone(version));
+            Self { ..next, index: self.index.update(key, Asset { ..asset, version }) }
+        } else if asset.status == Deleting && WAIT_FOR_UNSTORE {
+            self.upload_stage(key, PutDone(0))
+        } else {
+            let next = self.upload_stage(key, Store);
+            Self { ..next, index: self.index.update(key, Asset { status: Reserved, version: asset.version + 1 }) }
+        }
+    }
+
+    action store(self, a: Account, h: Hash) -> State {
+        let key = (a, h);
+        require key in self.uploads.keys() && self.uploads[key].stage == Store;
+        let bytes = if a == B && h == H1 { Forged } else { Content(h) };
+        let ok = !CHECK_HASH || bytes == Content(h);
+        let next = self.upload_stage(key, Commit(ok));
+        Self { ..next, objects: if ok { self.objects.update(object_key(a, h), bytes) } else { self.objects } }
+    }
+
+    action commit(self, a: Account, h: Hash) -> State {
+        let key = (a, h);
+        require key in self.uploads.keys();
+        require let Commit(ok) = self.uploads[key].stage;
+        let asset = self.index[key];
+        let next = self.upload_stage(key, PutDone(if ok { asset.version } else { 0 }));
+        Self { ..next, index: self.index.update(key, Asset { ..asset, status: if ok { Ready } else { Absent } }) }
+    }
+
+    action put_done(self, a: Account, h: Hash) -> State {
+        let key = (a, h);
+        require key in self.uploads.keys();
+        require let PutDone(version) = self.uploads[key].stage;
+        Self { ..self, uploads: self.uploads.remove(key),
+            uploaded: if a == A && version > 0 { self.uploaded.update(h, version) } else { self.uploaded } }
+    }
+
+    fn new_read(self, slot: Slot, a: Account, h: Hash, after_upload: Bool) -> State {
+        Self { ..self, used_reads: self.used_reads | {slot}, reads: self.reads.update(slot,
+            Read { account: a, hash: h, after_upload, deletes: self.leo_deletes, stage: Lookup }) }
+    }
+
+    action get(self, slot: Slot, h: Hash) -> State {
+        require !(slot in self.used_reads);
+        require (slot < 2 && LEO_READS) || (slot >= 2 && slot < 4 && MALLORY_H1 && h == H1);
+        let account = if slot < 2 { A } else { B };
+        self.new_read(slot, account, h, account == A && h in self.uploaded.keys())
+    }
+
+    fn read_stage(self, slot: Slot, stage: ReadStage) -> State {
+        Self { ..self, reads: self.reads.update(slot, Read { ..self.reads[slot], stage }) }
+    }
+
+    action lookup(self, slot: Slot) -> State {
+        require slot in self.reads.keys() && self.reads[slot].stage == Lookup;
+        let r = self.reads[slot];
+        let key = cache_key(r.account, r.hash);
+        if key in self.cache.keys() { self.read_stage(slot, Served(self.cache[key].body)) }
+        else { self.read_stage(slot, Fetch) }
+    }
+
+    action read_index(self, slot: Slot) -> State {
+        require slot in self.reads.keys() && self.reads[slot].stage == Fetch;
+        let r = self.reads[slot];
+        let key = object_key(r.account, r.hash);
+        let body = if self.index[(r.account, r.hash)].status == Ready && key in self.objects.keys() {
+            Some(self.objects[key])
+        } else { None };
+        self.read_stage(slot, Fill(body))
+    }
+
+    action fill(self, slot: Slot) -> State {
+        require slot in self.reads.keys();
+        let r = self.reads[slot];
+        require let Fill(body) = r.stage;
+        let next = self.read_stage(slot, Served(body));
+        Self { ..next, cache: if body != None || !NO_STORE_MISSES {
+            self.cache.update(cache_key(r.account, r.hash), Entry { account: r.account, body })
+        } else { self.cache } }
+    }
+
+    action got(self, slot: Slot) -> State {
+        require slot in self.reads.keys();
+        let r = self.reads[slot];
+        require let Served(body) = r.stage;
+        let next = Self { ..self, reads: self.reads.remove(slot) };
+        if slot >= 4 { next.receive_attachment(r.hash, body) }
+        else if r.account == B {
+            Self { ..next, mallory_received_h1: self.mallory_received_h1 || body == Some(Content(H1)) }
+        } else {
+            Self { ..next, leo_missed_upload: self.leo_missed_upload ||
+                (r.after_upload && r.deletes == self.leo_deletes && body == None) }
+        }
+    }
+
+    action request_delete(self, a: Account, h: Hash) -> State {
+        if a == A {
+            require LEO_DELETE && self.leo_deletes == 0 && h in self.uploaded.keys() && !((a,h) in self.uploads.keys());
+            Self { ..self, leo_delete: Some(Delete { hash: h, version: self.uploaded[h] }),
+                leo_deletes: 1, uploaded: self.uploaded.remove(h) }
+        } else {
+            require MALLORY_H2 && h == H2 && !self.mallory_deleted;
+            Self { ..self, mallory_delete: Some(Delete { hash: h, version: self.index[(a,h)].version }),
+                mallory_deleted: true }
+        }
+    }
+
+    action delete(self, a: Account) -> State {
+        require let Some(request) = if a == A { self.leo_delete } else { self.mallory_delete };
+        let key = (a, request.hash);
+        let asset = self.index[key];
+        let next = if a == A { Self { ..self, leo_delete: None } } else { Self { ..self, mallory_delete: None } };
+        if asset.status != Ready || (CHECK_VERSION && request.version != asset.version) { next }
+        else {
+            Self { ..next, index: self.index.update(key, Asset { ..asset, status: if WAIT_FOR_UNSTORE { Deleting } else { Deleted } }),
+                unstore: self.unstore | {key}, first_purge: self.first_purge | {key}, late_purge: self.late_purge | {key} }
+        }
+    }
+
+    action unstore(self, a: Account, h: Hash) -> State {
+        let key = (a,h);
+        require key in self.unstore;
+        Self { ..self, unstore: self.unstore - {key}, unstore_ack: self.unstore_ack | {key},
+            objects: self.objects.remove(object_key(a,h)) }
+    }
+
+    action unstore_done(self, a: Account, h: Hash) -> State {
+        let key = (a,h);
+        require key in self.unstore_ack;
+        let asset = self.index[key];
+        Self { ..self, unstore_ack: self.unstore_ack - {key}, index: if asset.status == Deleting {
+            self.index.update(key, Asset { ..asset, status: Deleted })
+        } else { self.index } }
+    }
+
+    fn purge(self, a: Account, h: Hash) -> State {
+        let key = cache_key(a,h);
+        if key in self.cache.keys() && self.cache[key].account == a {
+            Self { ..self, cache: self.cache.remove(key) }
+        } else { self }
+    }
+
+    action purge_first(self, a: Account, h: Hash) -> State {
+        require (a,h) in self.first_purge;
+        let next = self.purge(a,h);
+        Self { ..next, first_purge: self.first_purge - {(a,h)} }
+    }
+
+    // Fifteen minutes is represented by a tick. With the read-duration
+    // assumption, a fill for this asset must finish before that tick.
+    action purge_late(self, a: Account, h: Hash) -> State {
+        require (a,h) in self.late_purge;
+        require !READS_END_IN_TIME || all s in self.reads.keys() {
+            let r = self.reads[s];
+            r.account != a || r.hash != h || match r.stage { Fetch => false, Fill(_) => false, _ => true }
+        };
+        let next = if PURGE_AGAIN { self.purge(a,h) } else { self };
+        Self { ..next, late_purge: self.late_purge - {(a,h)}, settled: self.settled | {(a,h)} }
+    }
+
+    action send_prompt(self) -> State {
+        require PROMPTS && self.prompt == NoPrompt && {H1,H2} <= self.uploaded.keys();
+        let next = self.new_read(4, A, H1, false).new_read(5, A, H2, false);
+        Self { ..next, prompt: Fetching }
+    }
+
+    fn receive_attachment(self, h: Hash, body: Option<Bytes>) -> State {
+        if self.prompt != Fetching { self }
+        else {
+            let valid = body == Some(Content(h));
+            let answered = self.attachments_answered + 1;
+            let validated = self.attachments_validated + if valid { 1 } else { 0 };
+            Self { ..self, attachments_answered: answered, attachments_validated: validated,
+                prompt: if ALL_OR_NOTHING && !valid { Refused }
+                    else if answered == 2 { Delivered(validated) } else { Fetching } }
+        }
+    }
+
+    action drain(self) -> State {
+        any {
+            any a: Account { any {
+                self.delete(a), any h: Hash { any { self.reserve(a,h), self.store(a,h), self.commit(a,h),
+                    self.put_done(a,h), self.unstore(a,h), self.unstore_done(a,h), self.purge_first(a,h), self.purge_late(a,h) } }
+            } },
+            any slot in self.reads.keys() { any { self.lookup(slot), self.read_index(slot), self.fill(slot), self.got(slot) } }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.drain(), self.send_prompt(),
+            any h: Hash { any {
+                any a: Account { any { self.upload(a,h), self.request_delete(a,h) } },
+                any slot: Slot { self.get(slot,h) }
+            } }
+        }
+    }
+
+    fn no_cross_account_reads(self) -> Bool { !self.mallory_received_h1 }
+    fn bytes_match_names(self) -> Bool {
+        all (a,h) in self.objects.keys() { self.objects[(a,h)] == Content(h) }
+    }
+    fn ready_means_stored(self) -> Bool {
+        all (a,h) in self.index.keys() {
+            self.index[(a,h)].status != Ready || object_key(a,h) in self.objects.keys() || (a,h) in self.uploads.keys()
+        }
+    }
+    fn uploads_are_visible(self) -> Bool { !self.leo_missed_upload }
+    fn deleted_stays_deleted(self) -> Bool {
+        all (a,h) in self.settled {
+            let status = self.index[(a,h)].status;
+            let key = cache_key(a,h);
+            (status != Deleted && status != Deleting) || !(key in self.cache.keys()) ||
+                self.cache[key].account != a || self.cache[key].body == None
+        }
+    }
+    fn all_attachments_or_none(self) -> Bool {
+        match self.prompt { Delivered(count) => count == 2, _ => true }
+    }
+    fn prompt_finishes() -> Temporal {
+        leads_to(|s: State| s.prompt == Fetching, |s: State| s.prompt != Fetching)
+    }
+}
+
+// Explore bounded workloads separately: two-account h1 cache isolation and
+// forging, h2 object isolation, and the single-account delete/prompt races.
+model cache_and_delete {
+    const CACHE_ACCOUNT = true;
+    const R2_ACCOUNT = true;
+    const CHECK_HASH = true;
+    const NO_STORE_MISSES = true;
+    const CHECK_VERSION = true;
+    const WAIT_FOR_UNSTORE = true;
+    const PURGE_AGAIN = true;
+    const READS_END_IN_TIME = true;
+    const ALL_OR_NOTHING = true;
+    const LEO_UPLOADS = 2;
+    const LEO_READS = true;
+    const LEO_DELETE = true;
+    const MALLORY_H1 = false;
+    const MALLORY_H2 = false;
+    const PROMPTS = false;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::no_cross_account_reads, State::bytes_match_names, State::ready_means_stored,
+        State::uploads_are_visible, State::deleted_stays_deleted, State::all_attachments_or_none];
+    properties = [State::prompt_finishes];
+    fairness = [weakly_fair(State::drain)];
+}
+
+model account_cache_isolation {
+    ..cache_and_delete;
+    const LEO_UPLOADS = 1;
+    const LEO_DELETE = false;
+    const MALLORY_H1 = true;
+}
+model account_object_isolation {
+    ..cache_and_delete;
+    const LEO_READS = false;
+    const LEO_UPLOADS = 1;
+    const LEO_DELETE = false;
+    const MALLORY_H2 = true;
+}
+model prompt_attachments {
+    ..cache_and_delete;
+    const LEO_READS = false;
+    const LEO_UPLOADS = 3;
+    const PROMPTS = true;
+}
+model shared_cache_key {
+    ..account_cache_isolation;
+    const CACHE_ACCOUNT = false;
+    expect = invariant(State::no_cross_account_reads);
+}
+model accepts_forged_bytes {
+    ..account_cache_isolation;
+    const CHECK_HASH = false;
+    expect = invariant(State::bytes_match_names);
+}
+model shared_object_key {
+    ..account_object_isolation;
+    const R2_ACCOUNT = false;
+    expect = invariant(State::ready_means_stored);
+}
+model caches_misses {
+    ..cache_and_delete;
+    const NO_STORE_MISSES = false;
+    expect = invariant(State::uploads_are_visible);
+}
+model accepts_stale_delete {
+    ..cache_and_delete;
+    const CHECK_VERSION = false;
+    expect = invariant(State::uploads_are_visible);
+}
+model reuses_before_unstore {
+    ..cache_and_delete;
+    const WAIT_FOR_UNSTORE = false;
+    expect = invariant(State::ready_means_stored);
+}
+model no_second_purge {
+    ..cache_and_delete;
+    const PURGE_AGAIN = false;
+    expect = invariant(State::deleted_stays_deleted);
+}
+model reads_outlast_second_purge {
+    ..cache_and_delete;
+    const READS_END_IN_TIME = false;
+    expect = invariant(State::deleted_stays_deleted);
+}
+model delivers_partial_prompt {
+    ..prompt_attachments;
+    const ALL_OR_NOTHING = false;
+    expect = invariant(State::all_attachments_or_none);
+}

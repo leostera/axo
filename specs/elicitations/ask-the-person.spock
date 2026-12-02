@@ -1,0 +1,275 @@
+// RFD0029 / RFD0079: authenticated relay and signed local peer are distinct.
+// One confirm and one input; the opaque value is modeled only by its visibility.
+const PEER_CHECK: Bool;
+const SEALED_VALUES: Bool;
+const RECEIPT_ONLY: Bool;
+const BOUND_TARGET: Bool;
+const HIDE_BEFORE_FILL: Bool;
+const REDACTION: Bool;
+
+type Kind = | Confirm | Input
+type Client = | Phone | Mac | Shell
+type Answer = | Allow | Deny | Fill
+type Outcome = | Allowed | Denied | Filled | Cancelled | Expired
+type Stage = | Unasked | Pending | Claimed | Settled(Outcome)
+type Card = | NoCard | Offered | Shown | Answered | Dismissed
+struct Request {
+    stage: Stage,
+    shown_page: Int,
+    phone: Card,
+    mac: Card,
+    remote: Option<Answer>,
+    forwarded: Option<Answer>,
+    local: Option<Answer>,
+    forged: Bool,
+    by: Option<Client>,
+    dismiss_phone: Bool,
+    dismiss_mac: Bool,
+    lost_dismissal: Bool,
+    receipt: Bool,
+}
+struct State {
+    requests: Map<Kind, Request>,
+    waiting: Option<Kind>,
+    page: Int,
+    field: Bool,
+    hidden_value: Bool,
+    fill_page: Option<Int>,
+    fill_result: Option<Bool>,
+    forged_once: Bool,
+    fault_spent: Bool,
+    cloud_saw_value: Bool,
+    agent_saw_value: Bool,
+    wrong_page: Bool,
+    reading: Bool,
+    read_once: Bool,
+    snapshot: Option<Bool>,
+    redacted_read: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { requests: { kind -> Request {
+            stage: Unasked, shown_page: 0, phone: NoCard, mac: NoCard,
+            remote: None, forwarded: None, local: None, forged: false, by: None,
+            dismiss_phone: false, dismiss_mac: false, lost_dismissal: false, receipt: false,
+        } for kind: Kind }, waiting: None, page: 1, field: false, hidden_value: false,
+            fill_page: None, fill_result: None, forged_once: false, fault_spent: false,
+            cloud_saw_value: false, agent_saw_value: false, wrong_page: false,
+            reading: false, read_once: false, snapshot: None, redacted_read: false }
+    }
+
+    fn update(self, kind: Kind, r: Request) -> State {
+        Self { ..self, requests: self.requests.update(kind, r) }
+    }
+
+    action ask(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require self.waiting == None && r.stage == Unasked;
+        let state = Self { ..self, waiting: Some(kind) };
+        state.update(kind, Request { ..r, stage: Pending, shown_page: self.page, phone: Offered, mac: Offered })
+    }
+
+    action show_phone(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require r.phone == Offered;
+        self.update(kind, Request { ..r, phone: Shown })
+    }
+    action show_mac(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require r.mac == Offered;
+        self.update(kind, Request { ..r, mac: Shown })
+    }
+    action phone_answer(self, kind: Kind, answer: Answer) -> State {
+        let r = self.requests[kind];
+        require r.phone == Shown && (answer == Deny || (answer == Allow) == (kind == Confirm));
+        self.update(kind, Request { ..r, phone: Answered, remote: Some(answer) })
+    }
+    action mac_answer(self, kind: Kind, answer: Answer) -> State {
+        let r = self.requests[kind];
+        require r.mac == Shown && (answer == Deny || (answer == Allow && kind == Confirm));
+        self.update(kind, Request { ..r, mac: Answered, local: Some(answer) })
+    }
+    action forge_allow(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require !self.forged_once && r.stage != Unasked;
+        let state = Self { ..self, forged_once: true };
+        state.update(kind, Request { ..r, forged: true })
+    }
+
+    fn settle(self, kind: Kind, outcome: Outcome, by: Option<Client>) -> State {
+        self.update(kind, Request { ..self.requests[kind], stage: Settled(outcome), by,
+            dismiss_phone: true, dismiss_mac: true, receipt: true })
+    }
+    fn resolve(self, kind: Kind, answer: Answer, by: Client) -> State {
+        let r = self.requests[kind];
+        if r.stage != Pending { self }
+        else if answer == Fill {
+            let state = self.update(kind, Request { ..r, stage: Claimed, by: Some(by) });
+            Self { ..state, hidden_value: HIDE_BEFORE_FILL,
+                fill_page: Some(if BOUND_TARGET { r.shown_page } else { self.page }) }
+        } else { self.settle(kind, if answer == Allow { Allowed } else { Denied }, Some(by)) }
+    }
+
+    action relay_answer(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require let Some(answer) = r.remote;
+        let state = self.update(kind, Request { ..r, remote: None, forwarded: Some(answer) });
+        Self { ..state, cloud_saw_value: self.cloud_saw_value || (answer == Fill && !SEALED_VALUES) }
+    }
+    action receive_phone(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require let Some(answer) = r.forwarded;
+        let state = self.update(kind, Request { ..r, forwarded: None });
+        state.resolve(kind, answer, Phone)
+    }
+    action receive_mac(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require let Some(answer) = r.local;
+        let state = self.update(kind, Request { ..r, local: None });
+        state.resolve(kind, answer, Mac)
+    }
+    action receive_shell(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require r.forged;
+        let state = self.update(kind, Request { ..r, forged: false });
+        if PEER_CHECK { state } else { state.resolve(kind, Allow, Shell) }
+    }
+    action expire(self, kind: Kind) -> State {
+        require self.requests[kind].stage == Pending;
+        self.settle(kind, Expired, None)
+    }
+    action fill(self) -> State {
+        require let Some(page) = self.fill_page;
+        let succeeded = page == self.page;
+        Self { ..self, fill_page: None, fill_result: Some(succeeded), field: self.field || succeeded,
+            wrong_page: self.wrong_page || (succeeded && self.page != self.requests[Input].shown_page) }
+    }
+    action fill_done(self) -> State {
+        require let Some(success) = self.fill_result;
+        let state = self.settle(Input, if success { Filled } else { Cancelled }, Some(Phone));
+        Self { ..state, fill_result: None, hidden_value: self.hidden_value || success }
+    }
+    action return_receipt(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require r.receipt;
+        let state = self.update(kind, Request { ..r, receipt: false });
+        Self { ..state, waiting: None, agent_saw_value: self.agent_saw_value || (r.stage == Settled(Filled) && !RECEIPT_ONLY) }
+    }
+    action dismiss_phone(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require r.dismiss_phone;
+        self.update(kind, Request { ..r, phone: Dismissed, dismiss_phone: false })
+    }
+    action dismiss_mac(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require r.dismiss_mac;
+        self.update(kind, Request { ..r, mac: Dismissed, dismiss_mac: false })
+    }
+    action lose_notice(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require !self.fault_spent && r.phone == Offered;
+        Self { ..self.update(kind, Request { ..r, phone: NoCard }), fault_spent: true }
+    }
+    action lose_answer(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require !self.fault_spent && r.remote != None;
+        Self { ..self.update(kind, Request { ..r, remote: None }), fault_spent: true }
+    }
+    action lose_dismissal(self, kind: Kind) -> State {
+        let r = self.requests[kind];
+        require !self.fault_spent && r.dismiss_phone;
+        Self { ..self.update(kind, Request { ..r, dismiss_phone: false, lost_dismissal: true }), fault_spent: true }
+    }
+
+    action navigate(self) -> State {
+        require self.page == 1;
+        Self { ..self, page: 2, field: false }
+    }
+    action read_window(self) -> State {
+        require !self.read_once;
+        Self { ..self, read_once: true, reading: true }
+    }
+    action read_field(self) -> State {
+        require self.reading;
+        Self { ..self, reading: false, snapshot: Some(self.field) }
+    }
+    action return_read(self) -> State {
+        require let Some(value) = self.snapshot;
+        let redacted = value && REDACTION && self.hidden_value;
+        Self { ..self, snapshot: None, redacted_read: redacted,
+            agent_saw_value: self.agent_saw_value || (value && !redacted) }
+    }
+
+    action next(self) -> State {
+        any {
+            self.navigate(), self.read_window(), self.read_field(), self.return_read(), self.fill(), self.fill_done(),
+            any k: Kind { any {
+                self.ask(k), self.show_phone(k), self.show_mac(k), self.forge_allow(k), self.relay_answer(k),
+                self.receive_phone(k), self.receive_mac(k), self.receive_shell(k), self.expire(k), self.return_receipt(k),
+                self.dismiss_phone(k), self.dismiss_mac(k), self.lose_notice(k), self.lose_answer(k), self.lose_dismissal(k),
+                any a: Answer { any { self.phone_answer(k, a), self.mac_answer(k, a) } }
+            } }
+        }
+    }
+
+    fn onlyThePersonAnswers(self) -> Bool {
+        all k: Kind { self.requests[k].stage == Settled(Allowed) ==> self.requests[k].by != Some(Shell) }
+    }
+    fn firstAnswerWins(self, next: State) -> Bool {
+        all k: Kind {
+            let before = self.requests[k];
+            let after = next.requests[k];
+            match before.stage {
+                Settled(_) => after.stage == before.stage && after.by == before.by,
+                Claimed => after.stage == Claimed || after.stage == Settled(Filled) || after.stage == Settled(Cancelled),
+                _ => true,
+            }
+        }
+    }
+    fn cardNeverReachesTheAgent(self) -> Bool { !self.agent_saw_value }
+    fn cardNeverInTheCloud(self) -> Bool { !self.cloud_saw_value }
+    fn onlyIntoThePageShown(self) -> Bool { !self.wrong_page }
+    fn cardsGoAway(self) -> Bool {
+        all k: Kind {
+            let r = self.requests[k];
+            match r.stage {
+                Settled(_) => (!r.dismiss_mac ==> r.mac == Dismissed) &&
+                    (!r.dismiss_phone && !r.lost_dismissal ==> r.phone == Dismissed),
+                _ => true,
+            }
+        }
+    }
+    fn theAgentAlwaysHears() -> Temporal {
+        leads_to(|s: State| s.waiting != None, |s: State| s.waiting == None)
+    }
+    fn progress() -> Fairness {
+        [all k: Kind { weakly_fair(|s: State| s.expire(k)) },
+         all k: Kind { weakly_fair(|s: State| s.return_receipt(k)) },
+         weakly_fair(State::fill), weakly_fair(State::fill_done)]
+    }
+}
+
+model safe {
+    const PEER_CHECK = true;
+    const SEALED_VALUES = true;
+    const RECEIPT_ONLY = true;
+    const BOUND_TARGET = true;
+    const HIDE_BEFORE_FILL = true;
+    const REDACTION = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::onlyThePersonAnswers, State::cardNeverReachesTheAgent, State::cardNeverInTheCloud,
+        State::onlyIntoThePageShown, State::cardsGoAway];
+    step_properties = [State::firstAnswerWins];
+    properties = [State::theAgentAlwaysHears];
+    fairness = State::progress;
+    deadlock = false;
+}
+
+model no_peer_check { ..safe; const PEER_CHECK = false; expect = invariant(State::onlyThePersonAnswers); }
+model unsealed { ..safe; const SEALED_VALUES = false; expect = invariant(State::cardNeverInTheCloud); }
+model receipt_with_value { ..safe; const RECEIPT_ONLY = false; expect = invariant(State::cardNeverReachesTheAgent); }
+model unbound_page { ..safe; const BOUND_TARGET = false; expect = invariant(State::onlyIntoThePageShown); }
+model late_hiding { ..safe; const HIDE_BEFORE_FILL = false; expect = invariant(State::cardNeverReachesTheAgent); }
+model no_redaction { ..safe; const REDACTION = false; expect = invariant(State::cardNeverReachesTheAgent); }

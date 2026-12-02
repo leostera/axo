@@ -1,0 +1,411 @@
+// RFD0016: account-bound reusable links, browser-bound OAuth flows, and
+// generation-checked token rotation. Cryptographic values are symbolic:
+// flow identity stands for its fresh nonce and verifier, not actual bytes.
+// As in the old model, browser redirects are not transferable callback URLs.
+// Reopening a remembered link creates a new flow; no wall clock is modeled.
+type Person;
+type Number = 0..2;
+type Stage = | Missing | NeedsClient | NeedsSignIn | Ready
+type Client = | Registered(Person) | Manual
+type Secret = | Plain | Sealed
+type Registration = | AddRequest | RegisterRequest | RegisteredReply | NoRegistration | RegisterFailed
+    | LinkReply | NeedsClientReply | NameTakenReply
+type Save = | EnterClient | SaveClient | Saved | ClientSaved
+type Open = | Start | Begin | Begun | ToAuthorize
+type Consent = | ConsentRequest | ToCallback | Callback | Complete | TokenRequest
+    | Tokens | CodeRejected | TokenFailed | Completed | Connected | Refused
+
+type Renewal = | RefreshRequest | Rotated | Rejected | RefreshFailed
+struct Token { code: Number, rotation: Int }
+struct Grant { upstream: Person, token: Token, generation: Int }
+struct Connection { stage: Stage, client: Option<Client>, secret: Option<Secret>, grant: Option<Grant>, generation: Int }
+struct Flow { owner: Person, browser: Person, client: Option<Client>, live: Bool, stage: Open }
+struct Code { flow: Number, upstream: Person, client: Client, minted: Bool, redemptions: Int }
+struct Redemption { browser: Person, cookie: Option<Number>, code: Number, stage: Consent }
+struct Refresh { grant: Grant, stage: Renewal }
+struct Browser {
+    cookie: Option<Number>, page: Option<Number>, callbacks: Set<Number>,
+    link: Bool, refused: Bool, connected: Bool, leaked_token: Bool,
+}
+struct Session { link: Bool, needs_client: Bool, name_taken: Bool }
+
+const DCR: Bool;
+const CHECK_COOKIE: Bool;
+const SEAL_SECRETS: Bool;
+const KEEP_TOKENS_PRIVATE: Bool;
+const SINGLE_REDEMPTION: Bool;
+const HONOR_GENERATION: Bool;
+const FLOWS: Int;
+const FAULT_BUDGET: Int;
+const APPROVALS: Int;
+const ADDS: Int;
+const MANUAL: Bool;
+const ROTATIONS: Int;
+
+fn fresh_browser() -> Browser {
+    Browser { cookie: None, page: None, callbacks: {}, link: false, refused: false,
+        connected: false, leaked_token: false }
+}
+fn fresh_session() -> Session { Session { link: false, needs_client: false, name_taken: false } }
+
+struct State {
+    conns: Map<Person, Connection>,
+    sessions: Map<Person, Session>,
+    browsers: Map<Person, Browser>,
+    links: Set<Person>,
+    registrations: Map<Person, Registration>,
+    saves: Map<Person, Save>,
+    adds: Map<Person, Int>,
+    flows: Map<Number, Flow>,
+    codes: Map<Number, Code>,
+    attempts: Map<Number, Redemption>,
+    follows: Map<Person, Int>,
+    refreshes: Map<Person, Refresh>,
+    alarms: Set<Person>,
+    service_tokens: Set<Token>,
+    revoked: Set<Token>,
+    faults: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { conns: { p -> Connection { stage: Missing, client: None, secret: None, grant: None, generation: 0 } for p: Person },
+            sessions: { p -> fresh_session() for p: Person }, browsers: { p -> fresh_browser() for p: Person },
+            links: {}, registrations: {}, saves: {}, adds: { p -> 0 for p: Person }, flows: {}, codes: {}, attempts: {},
+            follows: { p -> 0 for p: Person }, refreshes: {}, alarms: {}, service_tokens: {}, revoked: {}, faults: FAULT_BUDGET }
+    }
+
+    action add(self, p: Person) -> State {
+        require self.adds[p] < ADDS && !(p in self.registrations.keys());
+        Self { ..self, adds: self.adds.update(p,self.adds[p] + 1), registrations: self.registrations.update(p,AddRequest) }
+    }
+
+    action registration(self, p: Person) -> State {
+        require p in self.registrations.keys();
+        let c = self.conns[p];
+        let s = self.sessions[p];
+        match self.registrations[p] {
+            AddRequest => if c.stage == Missing {
+                Self { ..self, conns: self.conns.update(p,Connection { ..c, stage: NeedsClient }),
+                    registrations: self.registrations.update(p,RegisterRequest) }
+            } else { Self { ..self, registrations: self.registrations.update(p,NameTakenReply) } },
+            RegisterRequest => Self { ..self, registrations: self.registrations.update(p,if DCR { RegisteredReply } else { NoRegistration }) },
+            RegisteredReply => Self { ..self, links: self.links | {p}, registrations: self.registrations.update(p,LinkReply),
+                conns: self.conns.update(p,Connection { ..c, client: Some(Registered(p)), stage: NeedsSignIn }) },
+            NoRegistration => Self { ..self, registrations: self.registrations.update(p,NeedsClientReply) },
+            RegisterFailed => Self { ..self, registrations: self.registrations.update(p,NeedsClientReply) },
+            LinkReply => Self { ..self, registrations: self.registrations.remove(p), sessions: self.sessions.update(p,Session { ..s, link: true }) },
+            NeedsClientReply => Self { ..self, registrations: self.registrations.remove(p), sessions: self.sessions.update(p,Session { ..s, needs_client: true }) },
+            NameTakenReply => Self { ..self, registrations: self.registrations.remove(p), sessions: self.sessions.update(p,Session { ..s, name_taken: true }) },
+        }
+    }
+
+    action enter_client(self, p: Person) -> State {
+        require MANUAL && self.conns[p].stage != Missing && self.conns[p].secret == None && !(p in self.saves.keys());
+        Self { ..self, saves: self.saves.update(p,EnterClient) }
+    }
+
+    action save_client(self, p: Person) -> State {
+        require p in self.saves.keys();
+        let c = self.conns[p];
+        match self.saves[p] {
+            EnterClient => Self { ..self, saves: self.saves.update(p,SaveClient) },
+            SaveClient => Self { ..self, links: self.links | {p}, saves: self.saves.update(p,Saved),
+                conns: self.conns.update(p,Connection { ..c, client: Some(Manual),
+                    secret: Some(if SEAL_SECRETS { Sealed } else { Plain }),
+                    stage: if c.grant == None { NeedsSignIn } else { c.stage } }) },
+            Saved => Self { ..self, saves: self.saves.update(p,ClientSaved) },
+            ClientSaved => Self { ..self, saves: self.saves.remove(p), browsers: self.browsers.update(p,Browser { ..self.browsers[p], link: true }) },
+        }
+    }
+
+    action open(self, browser: Person, owner: Person) -> State {
+        require self.flows.len() < FLOWS;
+        require self.sessions[owner].link || self.browsers[owner].link;
+        let f = self.flows.len();
+        Self { ..self, flows: self.flows.update(f,Flow { owner, browser, client: None, live: false, stage: Start }) }
+    }
+
+    action open_redirect(self, f: Number) -> State {
+        require f in self.flows.keys();
+        let flow = self.flows[f];
+        let p = flow.browser;
+        let c = self.conns[flow.owner];
+        match flow.stage {
+            Start => Self { ..self, flows: self.flows.update(f,Flow { ..flow, stage: Begin }) },
+            Begin => if p != flow.owner || !(p in self.links) || c.client == None {
+                Self { ..self, flows: self.flows.update(f,Flow { ..flow, stage: ToAuthorize }),
+                    browsers: self.browsers.update(p,Browser { ..self.browsers[p], refused: true }) }
+            } else {
+                Self { ..self, flows: self.flows.update(f,Flow { ..flow, stage: Begun, client: c.client, live: true }) }
+            },
+            Begun => Self { ..self, flows: self.flows.update(f,Flow { ..flow, stage: ToAuthorize }),
+                browsers: self.browsers.update(p,Browser { ..self.browsers[p], cookie: Some(f), page: Some(f) }) },
+            ToAuthorize => { require false; self },
+        }
+    }
+
+    action approve(self, p: Person, f: Number) -> State {
+        require self.codes.len() < APPROVALS;
+        require self.attempts.len() < 2;
+        let i = choose n in (0..2) { !(n in self.attempts.keys()) };
+        require any q: Person { self.browsers[q].page == Some(f) };
+        require let Some(client) = self.flows[f].client;
+        let code = self.codes.len();
+        let browser = self.browsers[p];
+        Self { ..self, codes: self.codes.update(code,Code { flow: f, upstream: p, client, minted: false, redemptions: 0 }),
+            browsers: self.browsers.update(p,Browser { ..browser, page: if browser.page == Some(f) { None } else { browser.page } }),
+            attempts: self.attempts.update(i,Redemption { browser: p, cookie: None, code, stage: ConsentRequest }) }
+    }
+
+    action authorize(self, i: Number) -> State {
+        require i in self.attempts.keys();
+        let attempt = self.attempts[i];
+        let p = attempt.browser;
+        if attempt.stage == ConsentRequest {
+            Self { ..self, attempts: self.attempts.update(i,Redemption { ..attempt, stage: ToCallback }),
+                codes: self.codes.update(attempt.code,Code { ..self.codes[attempt.code], minted: true }) }
+        } else {
+            require attempt.stage == ToCallback;
+            Self { ..self, attempts: self.attempts.remove(i),
+                browsers: self.browsers.update(p,Browser { ..self.browsers[p], callbacks: self.browsers[p].callbacks | {attempt.code} }) }
+        }
+    }
+
+    action follow(self, p: Person, code: Number) -> State {
+        require self.follows[p] < 2 && code in self.browsers[p].callbacks;
+        require self.attempts.len() < 2;
+        let i = choose n in (0..2) { !(n in self.attempts.keys()) };
+        Self { ..self, follows: self.follows.update(p,self.follows[p] + 1),
+            attempts: self.attempts.update(i,Redemption { browser: p, cookie: self.browsers[p].cookie, code, stage: Callback }) }
+    }
+
+    fn advance(self, i: Number, stage: Consent) -> State {
+        Self { ..self, attempts: self.attempts.update(i,Redemption { ..self.attempts[i], stage }) }
+    }
+
+    action callback(self, i: Number) -> State {
+        require i in self.attempts.keys();
+        let a = self.attempts[i];
+        let code = self.codes[a.code];
+        let flow = self.flows[code.flow];
+        let c = self.conns[flow.owner];
+        match a.stage {
+            Callback => self.advance(i,if !CHECK_COOKIE || a.cookie == Some(code.flow) { Complete } else { Refused }),
+            Complete => if (!flow.live && SINGLE_REDEMPTION) || c.client == None { self.advance(i,Refused) }
+                else {
+                    let next = self.advance(i,TokenRequest);
+                    Self { ..next, flows: self.flows.update(code.flow,Flow { ..flow, live: false }) }
+                },
+            TokenRequest => if !code.minted || c.client != Some(code.client) || (SINGLE_REDEMPTION && code.redemptions > 0) {
+                self.advance(i,CodeRejected)
+            } else {
+                let next = self.advance(i,Tokens);
+                Self { ..next, codes: self.codes.update(a.code,Code { ..code, redemptions: code.redemptions + 1 }),
+                    service_tokens: self.service_tokens | {Token { code: a.code, rotation: 0 }} }
+            },
+            Tokens => {
+                let p = flow.owner;
+                let generation = c.generation + 1;
+                let grant = Grant { upstream: code.upstream, token: Token { code: a.code, rotation: 0 }, generation };
+                let next = self.advance(i,Completed);
+                Self { ..next, conns: self.conns.update(p,Connection { ..c, grant: Some(grant), stage: Ready, generation }),
+                    alarms: self.alarms | {p}, browsers: if KEEP_TOKENS_PRIVATE { self.browsers } else {
+                        self.browsers.update(a.browser,Browser { ..self.browsers[a.browser], leaked_token: true })
+                    } }
+            },
+            CodeRejected => self.advance(i,Completed),
+            TokenFailed => self.advance(i,Completed),
+            Completed => self.advance(i,Connected),
+            Connected => Self { ..self, attempts: self.attempts.remove(i),
+                browsers: self.browsers.update(a.browser,Browser { ..self.browsers[a.browser], connected: true }) },
+            Refused => Self { ..self, attempts: self.attempts.remove(i),
+                browsers: self.browsers.update(a.browser,Browser { ..self.browsers[a.browser], refused: true }) },
+            _ => { require false; self },
+        }
+    }
+
+    action refresh_due(self, p: Person) -> State {
+        require p in self.alarms && !(p in self.refreshes.keys()) && self.conns[p].stage == Ready;
+        require let Some(grant) = self.conns[p].grant;
+        // One rotation plus one further refresh per grant is enough to see
+        // token replacement, revocation and a late reply to a superseded grant.
+        require grant.token.rotation < ROTATIONS;
+        Self { ..self, conns: self.conns.update(p,Connection { ..self.conns[p], stage: NeedsSignIn }),
+            alarms: self.alarms - {p}, refreshes: self.refreshes.update(p,Refresh { grant, stage: RefreshRequest }) }
+    }
+
+    action revoke(self) -> State {
+        require !(self.service_tokens <= self.revoked);
+        Self { ..self, revoked: self.revoked | self.service_tokens }
+    }
+
+    action refresh(self, p: Person) -> State {
+        require p in self.refreshes.keys();
+        let r = self.refreshes[p];
+        let old = r.grant.token;
+        let new_token = Token { ..old, rotation: old.rotation + 1 };
+        let conn = self.conns[p];
+        if r.stage == RefreshRequest {
+            let ok = old in self.service_tokens && !(old in self.revoked);
+            Self { ..self, service_tokens: if ok { (self.service_tokens - {old}) | {new_token} } else { self.service_tokens },
+                refreshes: self.refreshes.update(p,Refresh { ..r, stage: if ok { Rotated } else { Rejected } }) }
+        } else {
+            let next = Self { ..self, refreshes: self.refreshes.remove(p) };
+            if HONOR_GENERATION && conn.generation != r.grant.generation { next }
+            else if r.stage == Rotated {
+                let grant = Grant { ..r.grant, token: new_token };
+                Self { ..next, alarms: self.alarms | {p}, conns: self.conns.update(p,Connection { ..conn, stage: Ready, grant: Some(grant) }) }
+            } else {
+                Self { ..next, conns: self.conns.update(p,Connection { ..conn, stage: NeedsSignIn, grant: None }), alarms: self.alarms - {p} }
+            }
+        }
+    }
+
+    action lose_registration(self, p: Person) -> State {
+        require self.faults > 0 && p in self.registrations.keys();
+        let stage = self.registrations[p];
+        Self { ..self, faults: self.faults - 1, registrations: if stage == RegisterRequest || stage == RegisteredReply || stage == NoRegistration {
+            self.registrations.update(p,RegisterFailed)
+        } else { self.registrations.remove(p) } }
+    }
+
+    action lose_save(self, p: Person) -> State {
+        require self.faults > 0 && p in self.saves.keys();
+        Self { ..self, faults: self.faults - 1, saves: self.saves.remove(p) }
+    }
+
+    action lose_open(self, f: Number) -> State {
+        require self.faults > 0 && f in self.flows.keys() && self.flows[f].stage != ToAuthorize;
+        Self { ..self, faults: self.faults - 1, flows: self.flows.update(f,Flow { ..self.flows[f], stage: ToAuthorize }) }
+    }
+
+    action lose_sign_in(self, i: Number) -> State {
+        require self.faults > 0 && i in self.attempts.keys();
+        let a = self.attempts[i];
+        require a.stage != TokenFailed;
+        Self { ..self, faults: self.faults - 1, attempts: if a.stage == TokenRequest || a.stage == Tokens || a.stage == CodeRejected {
+            self.attempts.update(i,Redemption { ..a, stage: TokenFailed })
+        } else { self.attempts.remove(i) } }
+    }
+
+    action lose_refresh(self, p: Person) -> State {
+        require self.faults > 0 && p in self.refreshes.keys() && self.refreshes[p].stage != RefreshFailed;
+        Self { ..self, faults: self.faults - 1, refreshes: self.refreshes.update(p,Refresh { ..self.refreshes[p], stage: RefreshFailed }) }
+    }
+
+    action crash(self, p: Person, browser: Bool) -> State {
+        require self.faults > 0;
+        Self { ..self, faults: self.faults - 1,
+            browsers: if browser { self.browsers.update(p,fresh_browser()) } else { self.browsers },
+            sessions: if browser { self.sessions } else { self.sessions.update(p,fresh_session()) } }
+    }
+
+    action drain(self) -> State {
+        any { any p: Person { any { self.registration(p), self.save_client(p), self.refresh(p) } },
+            any i: Number { any { self.open_redirect(i), self.authorize(i), self.callback(i) } } }
+    }
+
+    action next(self) -> State {
+        any { self.drain(), self.revoke(), any p: Person { any {
+            self.add(p), self.enter_client(p), self.refresh_due(p), self.lose_registration(p), self.lose_save(p),
+            self.lose_refresh(p), self.crash(p,true), self.crash(p,false), any q: Person { self.open(p,q) },
+            any f: Number { self.approve(p,f) }, any code: Number { self.follow(p,code) }
+        } }, any i: Number { any { self.lose_open(i), self.lose_sign_in(i) } } }
+    }
+
+    fn grant_matches_its_account(self) -> Bool {
+        all p: Person { match self.conns[p].grant { Some(g) => g.upstream == p, None => true } }
+    }
+    fn tokens_stay_in_the_cloud(self) -> Bool {
+        all p: Person { !self.browsers[p].leaked_token }
+    }
+    fn secrets_are_sealed(self) -> Bool {
+        all p: Person { self.conns[p].secret != Some(Plain) }
+    }
+    fn ready_has_a_grant(self) -> Bool {
+        all p: Person { self.conns[p].stage != Ready || self.conns[p].grant != None }
+    }
+    fn codes_redeemed_once(self) -> Bool {
+        let redeemed = { code for code in self.codes.keys() if self.codes[code].redemptions > 0 };
+        self.service_tokens.len() <= redeemed.len() &&
+            all code in redeemed { self.codes[code].redemptions == 1 }
+    }
+    fn stale_refresh_cannot_replace_grant(self, next: State) -> Bool {
+        all p in self.refreshes.keys() {
+            p in next.refreshes.keys() || self.refreshes[p].grant.generation == self.conns[p].generation ||
+                next.conns[p] == self.conns[p]
+        }
+    }
+    fn refresh_finishes() -> Temporal {
+        all p: Person { leads_to(|s: State| p in s.refreshes.keys(), |s: State| !(p in s.refreshes.keys())) }
+    }
+}
+
+model sign_in_and_retry {
+    type Person = {alice};
+    const DCR = true;
+    const CHECK_COOKIE = true;
+    const SEAL_SECRETS = true;
+    const KEEP_TOKENS_PRIVATE = true;
+    const SINGLE_REDEMPTION = true;
+    const HONOR_GENERATION = true;
+    const FLOWS = 2;
+    const FAULT_BUDGET = 1;
+    const APPROVALS = 2;
+    const ADDS = 2;
+    const MANUAL = false;
+    const ROTATIONS = 2;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::grant_matches_its_account, State::tokens_stay_in_the_cloud,
+        State::secrets_are_sealed, State::ready_has_a_grant, State::codes_redeemed_once];
+    step_properties = [State::stale_refresh_cannot_replace_grant];
+    properties = [State::refresh_finishes];
+    fairness = [weakly_fair(State::drain)];
+}
+model manual_registration {
+    ..sign_in_and_retry;
+    const DCR = false;
+    const FLOWS = 1;
+    const MANUAL = true;
+}
+model manual_fallback_after_registration_loss {
+    ..sign_in_and_retry;
+    const MANUAL = true;
+    const FLOWS = 1;
+    const APPROVALS = 1;
+}
+model two_accounts {
+    ..sign_in_and_retry;
+    type Person = {alice, mallory};
+    const FLOWS = 1;
+    const ADDS = 1;
+    const APPROVALS = 1;
+}
+model accepts_foreign_cookie {
+    ..two_accounts;
+    const CHECK_COOKIE = false;
+    expect = invariant(State::grant_matches_its_account);
+}
+model stores_plain_secret {
+    ..manual_registration;
+    const SEAL_SECRETS = false;
+    expect = invariant(State::secrets_are_sealed);
+}
+model sends_token_to_browser {
+    ..sign_in_and_retry;
+    const KEEP_TOKENS_PRIVATE = false;
+    expect = invariant(State::tokens_stay_in_the_cloud);
+}
+model redeem_twice {
+    ..sign_in_and_retry;
+    const SINGLE_REDEMPTION = false;
+    expect = invariant(State::codes_redeemed_once);
+}
+model stale_refresh_overwrites_grant {
+    ..sign_in_and_retry;
+    const HONOR_GENERATION = false;
+    expect = step_property(State::stale_refresh_cannot_replace_grant);
+}

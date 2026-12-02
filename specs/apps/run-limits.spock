@@ -1,0 +1,70 @@
+// RFD0050: ToolDispatcher.call and RunScope.close. Two admissions, one active slot.
+// An owned operation completing means cleanup finished, not just that its caller timed out.
+type Phase = | Open | Closing | Closed
+
+struct State {
+    phase: Phase,
+    admitted: Int,
+    queued: Int,
+    active: Int,
+    owned: Int,
+    started: Int,
+    starts_at_close: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Open, admitted: 0, queued: 0, active: 0, owned: 0, started: 0, starts_at_close: 0 }
+    }
+
+    action admit(self) -> State {
+        require self.phase == Open && self.admitted < 2;
+        Self { ..self, admitted: self.admitted + 1, queued: self.queued + 1 }
+    }
+    action dispatch(self) -> State {
+        require self.phase == Open && self.queued > 0 && self.active < 1;
+        Self { ..self, queued: self.queued - 1, active: self.active + 1,
+            owned: self.owned + 1, started: self.started + 1 }
+    }
+    action complete(self) -> State {
+        require self.active > 0;
+        Self { ..self, active: self.active - 1, owned: self.owned - 1 }
+    }
+    action end_run(self) -> State {
+        require self.phase == Open;
+        Self { ..self, phase: Closing, queued: 0, starts_at_close: self.started }
+    }
+    action closed(self) -> State {
+        require self.phase == Closing && self.owned == 0;
+        Self { ..self, phase: Closed }
+    }
+    action next(self) -> State {
+        any { self.admit(), self.dispatch(), self.complete(), self.end_run(), self.closed() }
+    }
+
+    fn budgets_hold(self) -> Bool {
+        self.admitted <= 2 && self.active <= 1 && self.owned == self.active
+    }
+    fn no_dispatch_after_end(self) -> Bool {
+        self.phase == Open || self.started == self.starts_at_close
+    }
+    fn closed_owns_nothing(self) -> Bool {
+        self.phase != Closed || (self.owned == 0 && self.queued == 0)
+    }
+    fn cleanup_finishes() -> Temporal {
+        leads_to(|s: State| s.phase == Closing, |s: State| s.phase == Closed)
+    }
+    fn fair_cleanup() -> Fairness {
+        [weakly_fair(State::complete), weakly_fair(State::closed)]
+    }
+}
+
+model two_calls {
+    init = State::init;
+    next = State::next;
+    fairness = State::fair_cleanup;
+    invariants = [State::budgets_hold, State::no_dispatch_after_end, State::closed_owns_nothing];
+    properties = [State::cleanup_finishes];
+    // A closed run has no successors.
+    deadlock = false;
+}

@@ -1,7 +1,7 @@
 # RFD0021 - Axo: One build, `bazel build //...`
 
 - Feature Name: `axo-bazel-only-build`
-- Status: Implemented (see As built); not built: the Mac visual UI runner's cleanup, and the Feynman specs as a Bazel test
+- Status: Implemented (see As built); not built: the Mac visual UI runner's cleanup
 - Author: leostera
 - Start Date: 2026-11-01
 - Updated: 2026-11-10 (reconciled with the code)
@@ -368,7 +368,7 @@ What the implementation on `feat/bazel-only-build` settled, where it differs fro
 - **Package checks** are one test, `//apple/AxoMac:package_test` (`bazel/apple/package_test.sh`), not a suite named `package_tests`.
 - **Not done yet** (checked 2026-11-10):
   - `run_visual_ui_test.sh` still edits the generated scheme with Python, runs `npm` and inherits the environment. It cannot be rewritten and tested while Axo is open.
-  - The Feynman specs (`pnpm exec feynman check`) are not a Bazel test.
+  - The original Feynman specs were not a Bazel test. Their successors run under `//specs:spock_test` and `//specs:conformance_test`.
   - A comment in `sites/axo.leostera.dev/cloudflare.config.ts` still names the deleted `scripts/publish-mac.sh`; `//:publish` is what uploads.
 
 ## Future possibilities

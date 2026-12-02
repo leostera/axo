@@ -29,7 +29,7 @@ the installed runtime. Relocation of the same build is not cross-version migrati
 signed-update or rollback acceptance. No native terminal or display server is needed.
 
 `bazel test //specs:recovery_test` checks the shared restart/pinned-process
-admission models with the pinned Node checker on Linux or Mac. It requires
+admission models with the pinned Spock checker on Linux or Mac. It requires
 exhaustive exploration of the bounded models, not just passing sampled walks,
 and has unsafe-model negative controls. This is not an exactly-once delivery
 claim across process or network crashes.

@@ -1,0 +1,120 @@
+// Admission and durable dispatch fence, not OS UI, encryption or APNs delivery.
+// Rejected no-ops are omitted; the counters bound effective steps and observation-only events.
+type Step = | Unsupported | OptOut | Notify | Unlock | SignOut | Settle | Change | Reply | Reconnect
+
+struct State {
+    eligible: Bool,
+    preview: Bool,
+    sent: Bool,
+    actionable: Bool,
+    unlocked: Bool,
+    signed_in: Bool,
+    pending: Bool,
+    matches: Bool,
+    claimed: Bool,
+    dispatches: Int,
+    unsafe: Bool,
+    used: Map<Step, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            eligible: true,
+            preview: true,
+            sent: false,
+            actionable: false,
+            unlocked: false,
+            signed_in: true,
+            pending: true,
+            matches: true,
+            claimed: false,
+            dispatches: 0,
+            unsafe: false,
+            used: { step -> 0 for step: Step },
+        }
+    }
+
+    action unsupported(self) -> State {
+        require self.used[Unsupported] < 1;
+        let used = self.used.update(Unsupported, self.used[Unsupported] + 1);
+        require !self.sent;
+        Self { ..self, used, eligible: false }
+    }
+
+    action opt_out(self) -> State {
+        require self.used[OptOut] < 1;
+        let used = self.used.update(OptOut, self.used[OptOut] + 1);
+        require !self.sent;
+        Self { ..self, used, preview: false }
+    }
+
+    action notify(self) -> State {
+        require self.used[Notify] < 1;
+        let used = self.used.update(Notify, self.used[Notify] + 1);
+        Self { ..self, used, sent: true, actionable: self.eligible && self.preview }
+    }
+
+    action unlock(self) -> State {
+        require self.used[Unlock] < 1;
+        let used = self.used.update(Unlock, self.used[Unlock] + 1);
+        Self { ..self, used, unlocked: true }
+    }
+
+    action sign_out(self) -> State {
+        require self.used[SignOut] < 1;
+        let used = self.used.update(SignOut, self.used[SignOut] + 1);
+        Self { ..self, used, signed_in: false }
+    }
+
+    action settle(self) -> State {
+        require self.used[Settle] < 1;
+        let used = self.used.update(Settle, self.used[Settle] + 1);
+        Self { ..self, used, pending: false }
+    }
+
+    action change(self) -> State {
+        require self.used[Change] < 1;
+        let used = self.used.update(Change, self.used[Change] + 1);
+        Self { ..self, used, matches: false }
+    }
+
+    action reply(self) -> State {
+        require self.used[Reply] < 2;
+        let used = self.used.update(Reply, self.used[Reply] + 1);
+        require self.actionable && self.unlocked && self.signed_in && self.pending && self.matches && !self.claimed;
+        // Uncertainty leaves the request pending; the claim nonetheless survives.
+        Self { ..self, used, claimed: true, dispatches: self.dispatches + 1, unsafe: !self.eligible || !self.preview }
+    }
+
+    action reconnect(self) -> State {
+        require self.used[Reconnect] < 1;
+        let used = self.used.update(Reconnect, self.used[Reconnect] + 1);
+        Self { ..self, used }
+    }
+
+    action next(self) -> State {
+        any {
+            self.unsupported(),
+            self.opt_out(),
+            self.notify(),
+            self.unlock(),
+            self.sign_out(),
+            self.settle(),
+            self.change(),
+            self.reply(),
+            self.reconnect(),
+        }
+    }
+
+    fn atMostOneDispatch(self) -> Bool { self.dispatches <= 1 }
+    fn onlyEligibleReplies(self) -> Bool { !self.unsafe }
+    fn persistBeforeDispatch(self) -> Bool { self.dispatches > 0 ==> self.claimed }
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    invariants = [State::atMostOneDispatch, State::onlyEligibleReplies, State::persistBeforeDispatch];
+    deadlock = false;
+}

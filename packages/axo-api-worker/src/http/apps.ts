@@ -11,7 +11,7 @@ import { FLOW_LIFETIME_MS } from "../apps/third-party";
  * Apps over HTTPS (RFD0016): the web Apps page, and the browser side of a
  * third-party sign-in. A person signs in to a connection only in a browser signed in to the
  * account the connection belongs to, and the provider's answer is accepted only with the flow
- * cookie that browser was given (specs/apps/connection-sign-in.ts).
+ * cookie that browser was given (specs/apps/connection-sign-in.spock).
  */
 
 const FLOW_COOKIE = "__Host-axo_connection";

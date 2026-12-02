@@ -1,0 +1,83 @@
+// Normal Send, not explicit Stop. No crash or external-side-effect proof.
+// Rejected no-ops are omitted; the counters bound effective steps and observation-only events.
+type Step = | Ask | Yes | Acknowledged | Send | Settled
+
+struct State {
+    pending: Bool,
+    protected: Bool,
+    answering: Bool,
+    accepted: Bool,
+    bad_abort: Bool,
+    queued: Int,
+    used: Map<Step, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pending: false,
+            protected: false,
+            answering: false,
+            accepted: false,
+            bad_abort: false,
+            queued: 0,
+            used: { step -> 0 for step: Step },
+        }
+    }
+
+    action ask(self) -> State {
+        require self.used[Ask] < 1;
+        let used = self.used.update(Ask, self.used[Ask] + 1);
+        Self { ..self, used, pending: true, protected: true }
+    }
+
+    action yes(self) -> State {
+        require self.used[Yes] < 1;
+        let used = self.used.update(Yes, self.used[Yes] + 1);
+        require self.pending;
+        Self { ..self, used, answering: true }
+    }
+
+    action acknowledged(self) -> State {
+        require self.used[Acknowledged] < 1;
+        let used = self.used.update(Acknowledged, self.used[Acknowledged] + 1);
+        require self.pending && self.answering;
+        Self { ..self, used, accepted: true, pending: false, answering: false }
+    }
+
+    action send(self) -> State {
+        require self.used[Send] < 2;
+        let used = self.used.update(Send, self.used[Send] + 1);
+        if !self.protected && !self.pending {
+            Self { ..self, used, bad_abort: self.bad_abort || self.pending || self.answering }
+        } else {
+            Self { ..self, used, queued: self.queued + 1 }
+        }
+    }
+
+    action settled(self) -> State {
+        require self.used[Settled] < 1;
+        let used = self.used.update(Settled, self.used[Settled] + 1);
+        require !self.pending;
+        Self { ..self, used, protected: false }
+    }
+
+    action next(self) -> State {
+        any {
+            self.ask(),
+            self.yes(),
+            self.acknowledged(),
+            self.send(),
+            self.settled(),
+        }
+    }
+
+    fn sendCannotCancelAnswer(self) -> Bool { !self.bad_abort }
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    invariants = [State::sendCannotCancelAnswer];
+    deadlock = false;
+}

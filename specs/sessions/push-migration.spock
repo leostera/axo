@@ -1,0 +1,276 @@
+// RFD0032: each Durable Object adopts a release independently, with sockets
+// surviving normal adoption. Protocol-2 clients must still work after rollout.
+const CLOSE_UNKNOWN_SOCKETS: Bool;
+const FALL_BACK_TO_TWO: Bool;
+const NEWER_CONNECTION_WINS: Bool;
+const FROZEN_WIRE: Bool;
+const OLD_TAB: Bool;
+const ALREADY_DEPLOYED: Bool;
+
+type Release = | Preparatory | HostPush
+type Protocol = | Two | Three
+
+type Message = | Hello(Protocol, Int) | Welcome(Protocol, Int, Bool) | Invalid(Int)
+    | HostHello(Int) | HostWelcome(Int, Int) | HostRefused(Int) | AccountClosed(Int)
+    | Head(Int, Int) | Subscribe | Subscribed(Int) | Notify(Int) | Noted
+    | UpdateHost(Release) | UpdateAccount(Release)
+
+struct Client {
+    socket: Int,
+    using: Option<Protocol>,
+    pinned: Bool,
+    account: Bool,
+    host: Bool,
+    head: Int,
+    broken: Bool,
+}
+struct AccountDO {
+    release: Release,
+    socket: Int,
+    protocol: Option<Protocol>,
+    following: Bool,
+    closed: Int,
+}
+struct HostDO {
+    release: Release,
+    head: 0..=2,
+    followers: Bool,
+    socket: Int,
+}
+struct State {
+    release: Release,
+    deployed: Bool,
+    rolled_back: Bool,
+    reset_spent: Bool,
+    client: Client,
+    account: AccountDO,
+    host: HostDO,
+    // An unordered multiset. In particular a notice and a subscription can
+    // send identical heads, and multiple replies to Notify can be in flight.
+    pending: Map<Message, Int>,
+}
+
+impl State {
+    action init() -> State {
+        let release = if ALREADY_DEPLOYED { HostPush } else { Preparatory };
+        State { release, deployed: false, rolled_back: false, reset_spent: false,
+            client: Client { socket: 0, using: None, pinned: false, account: false,
+                host: false, head: 0, broken: false },
+            account: AccountDO { release, socket: 0, protocol: None, following: false, closed: 0 },
+            host: HostDO { release, head: 0, followers: false, socket: 0 }, pending: {} }
+    }
+
+    fn send(self, message: Message) -> State {
+        let n = if message in self.pending.keys() { self.pending[message] } else { 0 };
+        Self { ..self, pending: self.pending.update(message, n + 1) }
+    }
+
+    fn updates(self, release: Release) -> State {
+        let s = Self { ..self, release };
+        s.send(UpdateHost(release)).send(UpdateAccount(release))
+    }
+
+    action deploy(self) -> State {
+        require !self.deployed && self.release == Preparatory;
+        let s = Self { ..self, deployed: true };
+        s.updates(HostPush)
+    }
+
+    action rollback(self) -> State {
+        require self.release == HostPush && !self.rolled_back;
+        let s = Self { ..self, rolled_back: true };
+        s.updates(Preparatory)
+    }
+
+    fn start_connection(self, pinned: Bool, reconnect: Bool) -> State {
+        let socket = self.client.socket + 1;
+        let protocol = if OLD_TAB || pinned { Two } else { Three };
+        let s = Self { ..self, client: Client { ..self.client, socket, using: None,
+            pinned: pinned && !reconnect, account: false, host: false } };
+        s.send(Hello(protocol, socket))
+    }
+
+    action connect(self) -> State {
+        require self.client.socket == 0;
+        self.start_connection(false, false)
+    }
+
+    action forced_update(self) -> State {
+        require !self.reset_spent && self.account.socket > 0;
+        let socket = self.account.socket;
+        let s = Self { ..self, reset_spent: true,
+            account: AccountDO { ..self.account, closed: socket, socket: 0 } };
+        s.send(AccountClosed(socket))
+    }
+
+    action commit(self) -> State {
+        require self.host.head < 2;
+        let head = self.host.head + 1;
+        let s = Self { ..self, host: HostDO { ..self.host, head } };
+        let s = if self.host.followers { s.send(Notify(head)) } else { s };
+        if self.host.release == HostPush && self.host.socket > 0 { s.send(Head(self.host.socket, head)) }
+        else { s }
+    }
+
+    fn account_hello(self, protocol: Protocol, socket: Int) -> State {
+        if socket <= self.account.closed { self }
+        else {
+            let s = Self { ..self, account: AccountDO { ..self.account, socket } };
+            if protocol == Three && s.account.release == Preparatory { s.send(Invalid(socket)) }
+            else {
+                let s = Self { ..s, account: AccountDO { ..s.account, protocol: Some(protocol) } };
+                let extra = protocol == Two && s.account.release == HostPush && !FROZEN_WIRE;
+                let s = s.send(Welcome(protocol, socket, extra));
+                if protocol == Two { s.send(Subscribe) } else { s }
+            }
+        }
+    }
+
+    fn account_welcome(self, protocol: Protocol, socket: Int, extra: Bool) -> State {
+        if socket != self.client.socket { self }
+        else {
+            let broken = self.client.broken || (protocol == Two && extra && OLD_TAB);
+            let s = Self { ..self, client: Client { ..self.client, broken, account: true } };
+            if protocol == Two { Self { ..s, client: Client { ..s.client, using: Some(Two) } } }
+            else { s.send(HostHello(socket)) }
+        }
+    }
+
+    fn host_hello(self, socket: Int) -> State {
+        if self.host.release == Preparatory || (NEWER_CONNECTION_WINS && socket < self.host.socket) {
+            self.send(HostRefused(socket))
+        } else {
+            let s = Self { ..self, host: HostDO { ..self.host, socket } };
+            s.send(HostWelcome(socket, s.host.head))
+        }
+    }
+
+    fn adopt_host_release(self, release: Release) -> State {
+        let s = Self { ..self, host: HostDO { ..self.host, release } };
+        if release == Preparatory && s.host.socket > 0 && CLOSE_UNKNOWN_SOCKETS {
+            let s = s.send(HostRefused(s.host.socket));
+            Self { ..s, host: HostDO { ..s.host, socket: 0 } }
+        } else { s }
+    }
+
+    fn receive(self, message: Message) -> State {
+        match message {
+            Hello(protocol, socket) => self.account_hello(protocol, socket),
+            Welcome(protocol, socket, extra) => self.account_welcome(protocol, socket, extra),
+            Invalid(socket) => {
+                if socket != self.client.socket || !FALL_BACK_TO_TWO { self }
+                else {
+                    let s = Self { ..self, client: Client { ..self.client, pinned: true } };
+                    s.send(Hello(Two, socket))
+                }
+            },
+            HostHello(socket) => self.host_hello(socket),
+            HostWelcome(socket, head) => {
+                if socket != self.client.socket { self }
+                else {
+                    Self { ..self, client: Client { ..self.client, host: true,
+                        using: Some(Three), head: {self.client.head, head}.max() } }
+                }
+            },
+            HostRefused(socket) => {
+                if socket != self.client.socket { self }
+                else { self.start_connection(self.client.pinned || (!self.client.host && FALL_BACK_TO_TWO), true) }
+            },
+            AccountClosed(socket) => {
+                if socket != self.client.socket { self }
+                else { self.start_connection(self.client.pinned, true) }
+            },
+            Head(socket, head) => {
+                if socket != self.client.socket { self }
+                else { Self { ..self, client: Client { ..self.client, head: {self.client.head, head}.max() } } }
+            },
+            Subscribe => {
+                let s = Self { ..self, host: HostDO { ..self.host, followers: true } };
+                s.send(Subscribed(s.host.head))
+            },
+            Subscribed(head) => {
+                let s = Self { ..self, account: AccountDO { ..self.account, following: true } };
+                if s.account.protocol == Some(Two) { s.send(Head(s.account.socket, head)) } else { s }
+            },
+            Notify(head) => {
+                let s = self.send(Noted);
+                if s.account.protocol == Some(Two) && s.account.socket > 0 {
+                    s.send(Head(s.account.socket, head))
+                } else { s }
+            },
+            Noted => self,
+            UpdateHost(release) => self.adopt_host_release(release),
+            UpdateAccount(release) => Self { ..self, account: AccountDO { ..self.account, release } },
+        }
+    }
+
+    action deliver(self, message: Message) -> State {
+        require message in self.pending.keys();
+        let pending = if self.pending[message] == 1 { self.pending.remove(message) }
+                      else { self.pending.update(message, self.pending[message] - 1) };
+        let s = Self { ..self, pending };
+        s.receive(message)
+    }
+
+    action network(self) -> State { any m in self.pending.keys() { self.deliver(m) } }
+    action next(self) -> State {
+        any { self.connect(), self.deploy(), self.rollback(), self.forced_update(), self.commit(), self.network() }
+    }
+
+    // Isolate the refused account hello on a stable preparatory release. A
+    // mixed-version host refusal without fallback can generate unbounded ids.
+    action stable_preparatory(self) -> State { any { self.connect(), self.network() } }
+
+    fn never_broken(self) -> Bool { !self.client.broken }
+    fn keeps_hearing() -> Temporal {
+        leads_to(|s: State| s.client.socket > 0 && (s.client.using == None || s.client.head < s.host.head),
+                 |s: State| s.client.using != None && s.client.head == s.host.head)
+    }
+}
+
+model push_migration {
+    const CLOSE_UNKNOWN_SOCKETS = true;
+    const FALL_BACK_TO_TWO = true;
+    const NEWER_CONNECTION_WINS = true;
+    const FROZEN_WIRE = true;
+    const OLD_TAB = false;
+    const ALREADY_DEPLOYED = false;
+    init = State::init;
+    next = State::next;
+    // Each refused host connection either reconnects with a one-shot pin to
+    // protocol 2 or spends a bounded socket closure/update. Thus the reliable
+    // delivery work is finite, and weak fairness drains it.
+    fairness = [weakly_fair(State::network)];
+    deadlock = false;
+    invariants = [State::never_broken];
+    properties = [State::keeps_hearing];
+}
+model old_tab {
+    ..push_migration;
+    const OLD_TAB = true;
+}
+model from_deployed {
+    ..push_migration;
+    const ALREADY_DEPLOYED = true;
+}
+model leave_unknown_sockets_open {
+    ..from_deployed;
+    const CLOSE_UNKNOWN_SOCKETS = false;
+    expect = property(State::keeps_hearing);
+}
+model no_fallback {
+    ..push_migration;
+    const FALL_BACK_TO_TWO = false;
+    next = State::stable_preparatory;
+    expect = property(State::keeps_hearing);
+}
+model delayed_hello_takes_over {
+    ..from_deployed;
+    const NEWER_CONNECTION_WINS = false;
+    expect = property(State::keeps_hearing);
+}
+model new_fields_on_old_wire {
+    ..old_tab;
+    const FROZEN_WIRE = false;
+    expect = invariant(State::never_broken);
+}

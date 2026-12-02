@@ -1,0 +1,468 @@
+// RFD0013: pairing and authorization of the host relay. Secrets are symbolic:
+// Raw(n) is local/wire-only, and Hash(n) represents its opaque verifier.
+// The two-account model starts after pairing to explore account isolation
+// without multiplying every Access/code/redemption interleaving by two.
+const TRUST_ACCESS: Bool;
+const STORE_HASHES: Bool;
+const CHECK_HOST_CREDENTIAL: Bool;
+const CHECK_ACCOUNT: Bool;
+const FILTER_HOST_LIST: Bool;
+const PAIRED: Bool;
+const ISSUE_BUDGET: Int;
+const BROWSER_BUDGET: Int;
+const DIAL_BUDGET: Int;
+const FAULTS: Int = 1;
+const MAX_CODES: Int = 3;
+
+type Account = | Alice | Bob
+type Mac = | Studio | IMac
+type Secret = | Raw(Int) | Hash(Int)
+type Status = | Offline | Online | Revoked
+type Result = | Ok | NotSignedIn | NotFound | HostOffline | InvalidCode | CodeLimit | Unknown | TimedOut
+struct Credential { id: Int, verifier: Secret }
+struct Host { credential: Credential, revoked: Bool }
+struct Pairing { account: Account, consumed: Option<(Mac, Credential)> }
+struct Link { account: Account, id: Int, secret: Secret }
+struct Route { socket: Int, ready: Bool }
+struct Run { account: Account, linked_to: Account }
+type Issue = | NoIssue | AtAccess(Account) | AtWorker(Account) | Reserve(Account, Int) | Reserved(Account, Int) | Issued(Account, Int)
+type Redeem = | Local(Int, Int) | Lookup(Int, Int) | RedeemFor(Account, Int, Int) | Linked(Account, Int) | Rejected
+type Socket = | Dial(Int) | Upgrade(Int, Link) | Admitted(Int) | Register(Int) | Registered(Int) | Connected(Int) | Refused | Backoff
+type Input = | ListHosts | OpenHost(Mac) | LeaveHost(Mac) | RunCommand(Mac) | RevokeHost(Mac)
+type Request = | FromBrowser(Input) | FromWorker(Input) | ToManager(Input) | Forward(Account, Mac, Int) | CallDone(Account, Mac, Int) | Reply(Result)
+struct Notice { account: Account, mac: Mac, status: Status }
+
+struct State {
+    sessions: Set<Account>,
+    access: Set<Account>,
+    issue: Issue,
+    issued: Map<Account, Set<Int>>,
+    index: Map<Secret, Account>,
+    pairings: Map<Secret, Pairing>,
+    hosts: Map<(Account, Mac), Host>,
+    routes: Map<(Account, Mac), Route>,
+    links: Map<Mac, Link>,
+    redeem: Option<Redeem>,
+    pending_credential: Option<Int>,
+    keychain: Set<Int>,
+    link_attempts: Int,
+    link_result: Option<Result>,
+    sockets: Map<Mac, Socket>,
+    dials: Int,
+    requests: Map<Account, Request>,
+    outcomes: Map<Account, Result>,
+    asked: Map<Account, Int>,
+    viewers: Set<(Account, Mac)>,
+    shown: Map<(Account, Mac), Status>,
+    notices: Set<Notice>,
+    seen: Set<(Account, Mac)>,
+    ran: Set<Run>,
+    next_code: Int,
+    faults: Int,
+}
+
+fn credential(id: Int) -> Credential {
+    Credential { id, verifier: if STORE_HASHES { Hash(id) } else { Raw(id) } }
+}
+fn cloud_key(n: Int) -> Secret { if STORE_HASHES { Hash(n) } else { Raw(n) } }
+fn is_hash(s: Secret) -> Bool { match s { Hash(_) => true, Raw(_) => false } }
+
+impl State {
+    action init() -> State {
+        let hosts = {(Alice, Studio) -> Host { credential: credential(1), revoked: false },
+            (Bob, IMac) -> Host { credential: credential(2), revoked: false }};
+        let links = {Studio -> Link { account: Alice, id: 1, secret: Raw(1) }, IMac -> Link { account: Bob, id: 2, secret: Raw(2) }};
+        State { sessions: if PAIRED { {Alice, Bob} } else { {} }, access: {}, issue: NoIssue,
+            issued: {Alice -> {}, Bob -> {}}, index: {}, pairings: {},
+            hosts: if PAIRED { hosts } else { {} }, routes: {}, links: if PAIRED { links } else { {} },
+            redeem: None, pending_credential: None, keychain: {}, link_attempts: 0, link_result: None,
+            sockets: {}, dials: 0, requests: {}, outcomes: {}, asked: {Alice -> 0, Bob -> 0},
+            viewers: {}, shown: {}, notices: {}, seen: {}, ran: {}, next_code: 1, faults: FAULTS }
+    }
+
+    action sign_in(self, account: Account) -> State {
+        require !PAIRED && !(account in self.sessions) && !(account in self.access);
+        Self { ..self, access: self.access | {account} }
+    }
+    action signed_in(self, account: Account) -> State {
+        require account in self.access;
+        Self { ..self, access: self.access - {account}, sessions: self.sessions | {account} }
+    }
+    action pair(self, account: Account) -> State {
+        require !PAIRED && self.issue == NoIssue && self.next_code <= ISSUE_BUDGET;
+        Self { ..self, issue: AtAccess(account), next_code: self.next_code + 1 }
+    }
+    action access_pair(self) -> State {
+        require let AtAccess(account) = self.issue;
+        if !TRUST_ACCESS || account in self.sessions { Self { ..self, issue: AtWorker(account) } }
+        else { Self { ..self, issue: NoIssue, outcomes: self.outcomes.update(account, NotSignedIn) } }
+    }
+    action reserve_code(self) -> State {
+        require let AtWorker(account) = self.issue;
+        let n = self.next_code - 1;
+        Self { ..self, issue: Reserve(account, n), index: self.index.update(cloud_key(n), account) }
+    }
+    action issue_pairing(self) -> State {
+        require let Reserve(account, n) = self.issue;
+        let unused = {k for k in self.pairings.keys() if self.pairings[k].account == account && self.pairings[k].consumed == None};
+        if unused.len() >= MAX_CODES {
+            Self { ..self, issue: NoIssue, outcomes: self.outcomes.update(account, CodeLimit) }
+        } else {
+            Self { ..self, issue: Reserved(account, n),
+                pairings: self.pairings.update(cloud_key(n), Pairing { account, consumed: None }) }
+        }
+    }
+    action pairing_issued(self) -> State {
+        require let Reserved(account, n) = self.issue;
+        Self { ..self, issue: Issued(account, n) }
+    }
+    action show_code(self) -> State {
+        require let Issued(account, n) = self.issue;
+        Self { ..self, issue: NoIssue, issued: self.issued.update(account, self.issued[account] | {n}) }
+    }
+
+    // One unpaired Mac can retry with its reserved credential or rotate after
+    // a completed link. 0 is the finite model's unrecognized code.
+    action link(self, code: Int) -> State {
+        require !PAIRED && self.redeem == None && self.link_attempts < 2;
+        require code == 0 || code in self.issued[Alice] || code in self.issued[Bob];
+        let id = match self.pending_credential { Some(id) => id, None => self.link_attempts + 1 };
+        Self { ..self, redeem: Some(Local(code, id)), pending_credential: Some(id),
+            keychain: self.keychain | {id}, link_attempts: self.link_attempts + 1, link_result: None }
+    }
+    action redeem_code(self) -> State {
+        require let Some(Local(code, id)) = self.redeem;
+        Self { ..self, redeem: Some(Lookup(code, id)) }
+    }
+    action lookup_code(self) -> State {
+        require let Some(Lookup(code, id)) = self.redeem;
+        let key = cloud_key(code);
+        Self { ..self, redeem: Some(if key in self.index.keys() { RedeemFor(self.index[key], code, id) } else { Rejected }) }
+    }
+    action redeem_pairing(self) -> State {
+        require let Some(RedeemFor(account, code, id)) = self.redeem;
+        let key = cloud_key(code);
+        let host_key = (account, Studio);
+        let cred = credential(id);
+        if !(key in self.pairings.keys()) { Self { ..self, redeem: Some(Rejected) } } else {
+            let pairing = self.pairings[key];
+            let host = Host { credential: cred, revoked: false };
+            if pairing.consumed != None {
+                let same = pairing.consumed == Some((Studio, cred)) &&
+                    host_key in self.hosts.keys() && self.hosts[host_key] == host;
+                Self { ..self, redeem: Some(if same { Linked(account, id) } else { Rejected }) }
+            } else {
+                let s = Self { ..self, hosts: self.hosts.update(host_key, host), redeem: Some(Linked(account, id)),
+                    pairings: self.pairings.update(key, Pairing { ..pairing, consumed: Some((Studio, cred)) }) };
+                if host_key in self.hosts.keys() && self.hosts[host_key] != host { s.fence(account, Studio) } else { s }
+            }
+        }
+    }
+    action link_reply(self) -> State {
+        require let Some(reply) = self.redeem;
+        match reply {
+            Linked(account, id) => {
+                require id in self.keychain;
+                Self { ..self, links: self.links.update(Studio, Link { account, id, secret: Raw(id) }),
+                    sockets: self.sockets.remove(Studio), redeem: None, pending_credential: None, link_result: Some(Ok) }
+            },
+            Rejected => Self { ..self, redeem: None, pending_credential: None, link_result: Some(InvalidCode) },
+            _ => { require false; self },
+        }
+    }
+
+    fn status(self, account: Account, mac: Mac) -> Status {
+        let key = (account, mac);
+        if key in self.hosts.keys() && self.hosts[key].revoked { Revoked }
+        else if key in self.routes.keys() && self.routes[key].ready { Online }
+        else { Offline }
+    }
+    fn notify(self, account: Account, mac: Mac) -> State {
+        if (account, mac) in self.viewers {
+            Self { ..self, notices: self.notices | {Notice { account, mac, status: self.status(account, mac) }} }
+        } else { self }
+    }
+    fn fence(self, account: Account, mac: Mac) -> State {
+        let key = (account, mac);
+        let requests = {person -> (match self.requests[person] {
+            Forward(a, m, _) => if (a, m) == key { Reply(Unknown) } else { self.requests[person] },
+            CallDone(a, m, _) => if (a, m) == key { Reply(Unknown) } else { self.requests[person] },
+            _ => self.requests[person],
+        }) for person in self.requests.keys()};
+        let s = Self { ..self, routes: self.routes.remove(key), requests };
+        s.notify(account, mac)
+    }
+    action dial(self, mac: Mac) -> State {
+        require mac in self.links.keys() && !(mac in self.sockets.keys()) && self.dials < DIAL_BUDGET;
+        let id = self.dials + 1;
+        Self { ..self, dials: id, sockets: self.sockets.update(mac, Dial(id)) }
+    }
+    action connect_worker(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Dial(id) = self.sockets[mac];
+        Self { ..self, sockets: self.sockets.update(mac, Upgrade(id, self.links[mac])) }
+    }
+    action wrong_secret(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Dial(id) = self.sockets[mac];
+        let link = Link { ..self.links[mac], secret: Raw(0) };
+        Self { ..self, sockets: self.sockets.update(mac, Upgrade(id, link)) }
+    }
+    action upgrade_daemon(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Upgrade(id, link) = self.sockets[mac];
+        let key = (link.account, mac);
+        require let Raw(secret) = link.secret;
+        let authorized = key in self.hosts.keys() && !self.hosts[key].revoked &&
+            self.hosts[key].credential == Credential { id: link.id, verifier: cloud_key(secret) };
+        if authorized || !CHECK_HOST_CREDENTIAL {
+            Self { ..self, sockets: self.sockets.update(mac, Admitted(id)),
+                routes: self.routes.update(key, Route { socket: id, ready: false }) }
+        } else { Self { ..self, sockets: self.sockets.update(mac, Refused) } }
+    }
+    action admitted(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Admitted(id) = self.sockets[mac];
+        Self { ..self, sockets: self.sockets.update(mac, Register(id)) }
+    }
+    action register_host(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Register(id) = self.sockets[mac];
+        let account = self.links[mac].account;
+        let key = (account, mac);
+        require key in self.routes.keys() && self.routes[key].socket == id;
+        let s = Self { ..self, routes: self.routes.update(key, Route { socket: id, ready: true }),
+            sockets: self.sockets.update(mac, Registered(id)) };
+        s.notify(account, mac)
+    }
+    action host_registered(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Registered(id) = self.sockets[mac];
+        Self { ..self, sockets: self.sockets.update(mac, Connected(id)) }
+    }
+    action disconnect(self, mac: Mac) -> State {
+        require mac in self.sockets.keys();
+        require let Connected(_) = self.sockets[mac];
+        let s = Self { ..self, sockets: self.sockets.update(mac, Backoff) };
+        s.fence(self.links[mac].account, mac)
+    }
+    action crash_daemon(self, mac: Mac) -> State {
+        require self.faults > 0 && mac in self.sockets.keys();
+        let s = Self { ..self, faults: self.faults - 1, sockets: self.sockets.update(mac, Backoff) };
+        s.fence(self.links[mac].account, mac)
+    }
+    action backoff(self, mac: Mac) -> State {
+        require mac in self.sockets.keys() && (self.sockets[mac] == Backoff || self.sockets[mac] == Refused);
+        Self { ..self, sockets: self.sockets.remove(mac) }
+    }
+
+    action browser(self, account: Account, input: Input) -> State {
+        require !(account in self.requests.keys()) && self.asked[Alice] + self.asked[Bob] < BROWSER_BUDGET;
+        require PAIRED || (Studio in self.links.keys() && account == Alice);
+        require account in self.sessions;
+        Self { ..self, asked: self.asked.update(account, self.asked[account] + 1),
+            requests: self.requests.update(account, FromBrowser(input)) }
+    }
+    action browser_access(self, account: Account) -> State {
+        require account in self.requests.keys();
+        require let FromBrowser(input) = self.requests[account];
+        let message = if account in self.sessions { FromWorker(input) } else { Reply(NotSignedIn) };
+        Self { ..self, requests: self.requests.update(account, message) }
+    }
+    action worker(self, account: Account) -> State {
+        require account in self.requests.keys();
+        require let FromWorker(input) = self.requests[account];
+        Self { ..self, requests: self.requests.update(account, ToManager(input)) }
+    }
+    fn reply(self, account: Account, answer: Result) -> State {
+        Self { ..self, requests: self.requests.update(account, Reply(answer)) }
+    }
+    action manager(self, account: Account) -> State {
+        require account in self.requests.keys();
+        require let ToManager(input) = self.requests[account];
+        match input {
+            ListHosts => {
+                let listed = {(account, key.1) for key in self.hosts.keys()
+                    if (!FILTER_HOST_LIST || key.0 == account) && !self.hosts[key].revoked};
+                let s = Self { ..self, seen: self.seen | listed };
+                s.reply(account, Ok)
+            },
+            OpenHost(mac) => {
+                let key = (account, mac);
+                if !(key in self.hosts.keys()) { self.reply(account, NotFound) }
+                else if self.hosts[key].revoked { self.reply(account, HostOffline) }
+                else {
+                    let s = Self { ..self, seen: self.seen | {key}, viewers: self.viewers | {key},
+                        shown: self.shown.update(key, self.status(account, mac)) };
+                    s.reply(account, Ok)
+                }
+            },
+            LeaveHost(mac) => {
+                let key = (account, mac);
+                let s = Self { ..self, viewers: self.viewers - {key}, shown: self.shown.remove(key) };
+                s.reply(account, Ok)
+            },
+            RunCommand(mac) => self.forward_call(account, mac),
+            RevokeHost(mac) => self.revoke_host(account, mac),
+        }
+    }
+    fn forward_call(self, account: Account, mac: Mac) -> State {
+        let owner = if CHECK_ACCOUNT || !(mac in self.links.keys()) { account } else { self.links[mac].account };
+        let key = (owner, mac);
+        if !(key in self.hosts.keys()) || self.hosts[key].revoked { self.reply(account, NotFound) }
+        else if self.status(owner, mac) != Online { self.reply(account, HostOffline) }
+        else { Self { ..self, requests: self.requests.update(account, Forward(account, mac, self.routes[key].socket)) } }
+    }
+    fn revoke_host(self, account: Account, mac: Mac) -> State {
+        let key = (account, mac);
+        if !(key in self.hosts.keys()) { self.reply(account, NotFound) } else {
+            let s = Self { ..self, hosts: self.hosts.update(key, Host { ..self.hosts[key], revoked: true }),
+                viewers: self.viewers - {key}, shown: self.shown.remove(key) };
+            s.fence(account, mac).reply(account, Ok)
+        }
+    }
+    action daemon_run(self, account: Account) -> State {
+        require account in self.requests.keys();
+        require let Forward(target, mac, id) = self.requests[account];
+        require mac in self.links.keys() && mac in self.sockets.keys() && self.sockets[mac] == Connected(id);
+        let linked_to = self.links[mac].account;
+        require !CHECK_ACCOUNT || target == linked_to;
+        Self { ..self, ran: self.ran | {Run { account: target, linked_to }},
+            requests: self.requests.update(account, CallDone(linked_to, mac, id)) }
+    }
+    action call_done(self, account: Account) -> State {
+        require account in self.requests.keys();
+        require let CallDone(owner, mac, id) = self.requests[account];
+        require (owner, mac) in self.routes.keys() && self.routes[(owner, mac)].socket == id;
+        self.reply(account, Ok)
+    }
+    action browser_reply(self, account: Account) -> State {
+        require account in self.requests.keys();
+        require let Reply(answer) = self.requests[account];
+        Self { ..self, requests: self.requests.remove(account), outcomes: self.outcomes.update(account, answer) }
+    }
+    action presence(self) -> State {
+        let n = one_of(self.notices);
+        let key = (n.account, n.mac);
+        Self { ..self, notices: self.notices - {n},
+            shown: if key in self.viewers { self.shown.update(key, n.status) } else { self.shown } }
+    }
+
+    action lose_pair_packet(self) -> State {
+        require self.faults > 0 && self.issue != NoIssue;
+        Self { ..self, issue: NoIssue, faults: self.faults - 1 }
+    }
+    action lose_link_packet(self) -> State {
+        require self.faults > 0 && self.redeem != None;
+        Self { ..self, redeem: None, faults: self.faults - 1, link_result: Some(TimedOut) }
+    }
+    action lose_presence(self) -> State {
+        require self.faults > 0;
+        let n = one_of(self.notices);
+        Self { ..self, notices: self.notices - {n}, faults: self.faults - 1 }
+    }
+    action lose_request(self, account: Account) -> State {
+        require self.faults > 0 && account in self.requests.keys();
+        Self { ..self, requests: self.requests.remove(account), faults: self.faults - 1,
+            outcomes: self.outcomes.update(account, TimedOut) }
+    }
+
+    action pairing(self) -> State {
+        any { any a: Account { any { self.sign_in(a), self.signed_in(a), self.pair(a) } },
+            self.access_pair(), self.reserve_code(), self.issue_pairing(), self.pairing_issued(), self.show_code(),
+            any code in 0..=4 { self.link(code) }, self.redeem_code(), self.lookup_code(), self.redeem_pairing(),
+            self.link_reply(), self.lose_pair_packet(), self.lose_link_packet() }
+    }
+    action relay(self) -> State {
+        any { any mac: Mac { any { self.dial(mac), self.connect_worker(mac), self.wrong_secret(mac), self.upgrade_daemon(mac),
+            self.admitted(mac), self.register_host(mac), self.host_registered(mac), self.disconnect(mac), self.crash_daemon(mac), self.backoff(mac) } },
+            any a: Account { any { any i: Input { self.browser(a, i) }, self.browser_access(a), self.worker(a), self.manager(a),
+                self.daemon_run(a), self.call_done(a), self.browser_reply(a), self.lose_request(a) } },
+            self.presence(), self.lose_presence() }
+    }
+    action next(self) -> State {
+        any { self.pairing(), self.relay() }
+    }
+
+    fn only_hashes_stored(self) -> Bool {
+        (all key in self.index.keys() { is_hash(key) }) && (all key in self.pairings.keys() { is_hash(key) }) &&
+            (all key in self.hosts.keys() { is_hash(self.hosts[key].credential.verifier) })
+    }
+    fn only_linked_hosts_connect(self) -> Bool {
+        all key in self.routes.keys() { key in self.hosts.keys() && !self.hosts[key].revoked }
+    }
+    fn axod_serves_only_its_account(self) -> Bool { all r in self.ran { r.account == r.linked_to } }
+    fn access_comes_first(self) -> Bool {
+        all key in self.pairings.keys() { self.pairings[key].account in self.sessions }
+    }
+    fn people_see_only_their_hosts(self) -> Bool { self.seen <= self.hosts.keys() }
+    fn wire_credentials_verified(self, next: State) -> Bool {
+        all key in next.routes.keys() {
+            if key in self.routes.keys() && self.routes[key].socket == next.routes[key].socket { true }
+            else {
+                match self.sockets[key.1] {
+                    Upgrade(_, link) => link.id == self.hosts[key].credential.id &&
+                        (match link.secret { Raw(n) => cloud_key(n) == self.hosts[key].credential.verifier, _ => false }),
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+model remote_pairing {
+    const TRUST_ACCESS = true;
+    const STORE_HASHES = true;
+    const CHECK_HOST_CREDENTIAL = true;
+    const CHECK_ACCOUNT = true;
+    const FILTER_HOST_LIST = true;
+    const PAIRED = false;
+    const ISSUE_BUDGET = 4;
+    const BROWSER_BUDGET = 0;
+    const DIAL_BUDGET = 3;
+    init = State::init;
+    next = State::pairing;
+    deadlock = false;
+    invariants = [State::only_hashes_stored, State::only_linked_hosts_connect, State::axod_serves_only_its_account,
+        State::access_comes_first, State::people_see_only_their_hosts];
+}
+model remote_access {
+    ..remote_pairing;
+    const PAIRED = true;
+    const BROWSER_BUDGET = 2;
+    const DIAL_BUDGET = 2;
+    next = State::relay;
+    step_properties = [State::wire_credentials_verified];
+}
+model pair_and_connect {
+    ..remote_pairing;
+    const ISSUE_BUDGET = 1;
+    const BROWSER_BUDGET = 2;
+    next = State::next;
+    step_properties = [State::wire_credentials_verified];
+}
+model raw_cloud_storage {
+    ..remote_pairing;
+    const STORE_HASHES = false;
+    expect = invariant(State::only_hashes_stored);
+}
+model access_bypassed {
+    ..remote_pairing;
+    const TRUST_ACCESS = false;
+    expect = invariant(State::access_comes_first);
+}
+model unchecked_host_secret {
+    ..remote_access;
+    const CHECK_HOST_CREDENTIAL = false;
+    expect = step_property(State::wire_credentials_verified);
+}
+model cross_account_run {
+    ..remote_access;
+    const CHECK_ACCOUNT = false;
+    expect = invariant(State::axod_serves_only_its_account);
+}
+model cross_account_listing {
+    ..remote_access;
+    const FILTER_HOST_LIST = false;
+    expect = invariant(State::people_see_only_their_hosts);
+}

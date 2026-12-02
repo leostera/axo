@@ -100,7 +100,7 @@ test("one socket cannot change its host generation while it registers", async (t
 });
 
 test("a Mac's newest socket replaces its route at once, however long the old lease had left", async (t) => {
-  // RFD0037 (specs/relay/host-lease.ts): a laptop that wakes on another network reconnects while
+  // RFD0037 (specs/relay/host-lease.spock): a laptop that wakes on another network reconnects while
   // its old socket, dead where the HostDO cannot see, still holds the lease. It is let in.
   const { h, session, host } = await paired(t);
   const old = await connectHost(h, session, host);

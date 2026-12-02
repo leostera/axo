@@ -1,0 +1,304 @@
+// A single account, one Session making up to two calls, and two socket owners.
+// The grant has one identifier and the pre-move chain has one record (call 0).
+// Versioned Mac lists and durable import/confirmation outlive a gateway crash.
+const HAD_APPS: Bool;
+const DELETE_ON_CONFIRMED_HEAD: Bool;
+const HOST_REFUSES_REVOKED: Bool;
+const FAULTS: Int = 1;
+
+type Mac = | Studio | Laptop
+type Script = | Gmail | Bash(Mac)
+type Move = | Idle | Export | Snapshot(Int) | NothingToMove | AlreadyMoved | ExportFailed
+type Confirm = | NoConfirmation | ConfirmHead(Int) | Confirmed | Mismatch
+struct MacList { version: Int, macs: Set<Mac> }
+struct Manager { conns: Bool, handoff: Option<Int>, list: MacList }
+type Answer = | Ok | Retry | NeedsSignIn | NoSuchMac | Offline | MayHaveRun | Deadline
+struct Request { id: Int, script: Script }
+type Stage = | ToGateway | WaitingForMove | Ready | PullMacs | Pulled(MacList) | ReadyAfterPull | External | ExternalReply(Answer) | ToSession(Answer)
+
+struct State {
+    manager: Manager,
+    imported: Bool,
+    confirmed: Bool,
+    imported_head: Option<Int>,
+    grant: Bool,
+    log: Seq<Int>,
+    cache: MacList,
+    lost: Bool,
+    mismatch: Bool,
+    moving: Move,
+    confirming: Confirm,
+    updates: Set<MacList>,
+    revocations: Set<Mac>,
+    revoked: Set<Mac>,
+    paired_laptop: Bool,
+    used_revoke: Bool,
+    requests: Map<Int, Request>,
+    work: Map<Int, Stage>,
+    dispatched: Set<Int>,
+    gmail_calls: Set<Int>,
+    host_calls: Set<Int>,
+    ran_after_revoke: Set<Int>,
+    pending: Option<Int>,
+    last: Option<Answer>,
+    calls: Int,
+    faults: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { manager: Manager { conns: HAD_APPS, handoff: None, list: MacList { version: 1, macs: {Studio} } },
+            imported: false, confirmed: false, imported_head: None, grant: false, log: [],
+            cache: MacList { version: 0, macs: {} }, lost: false, mismatch: false, moving: Idle,
+            confirming: NoConfirmation, updates: {}, revocations: {}, revoked: {}, paired_laptop: false,
+            used_revoke: false, requests: {}, work: {}, dispatched: {}, gmail_calls: {}, host_calls: {},
+            ran_after_revoke: {}, pending: None, last: None, calls: 0, faults: FAULTS }
+    }
+
+    action call(self, script: Script) -> State {
+        require self.pending == None && self.calls < 2;
+        let id = self.calls + 1;
+        Self { ..self, calls: id, pending: Some(id),
+            requests: self.requests.update(id, Request { id, script }), work: self.work.update(id, ToGateway) }
+    }
+    action apps_call(self) -> State {
+        let id = one_of(self.work.keys());
+        require self.work[id] == ToGateway;
+        if self.lost { Self { ..self, work: self.work.update(id, ToSession(Retry)) } }
+        else if self.imported { Self { ..self, work: self.work.update(id, Ready) } }
+        else {
+            Self { ..self, work: self.work.update(id, WaitingForMove),
+                moving: if self.moving == Idle { Export } else { self.moving } }
+        }
+    }
+    action export_apps(self) -> State {
+        require self.moving == Export;
+        if self.manager.conns {
+            let manager = if DELETE_ON_CONFIRMED_HEAD { self.manager }
+                else { Manager { ..self.manager, conns: false, handoff: Some(0) } };
+            Self { ..self, manager, moving: Snapshot(0) }
+        } else if self.manager.handoff != None { Self { ..self, moving: AlreadyMoved } }
+        else { Self { ..self, moving: NothingToMove } }
+    }
+    fn move_waiters(self, stage: Stage) -> Map<Int, Stage> {
+        {id -> (if self.work[id] == WaitingForMove { stage } else { self.work[id] }) for id in self.work.keys()}
+    }
+    action receive_export(self) -> State {
+        require self.moving != Idle && self.moving != Export;
+        let s = Self { ..self, moving: Idle };
+        match self.moving {
+            Snapshot(head) => {
+                let imported = if s.imported { s }
+                    else { Self { ..s, imported: true, imported_head: Some(head), grant: true, log: [0] } };
+                Self { ..imported, work: imported.move_waiters(Ready) }
+            },
+            NothingToMove => Self { ..s, imported: true, confirmed: true, work: s.move_waiters(Ready) },
+            AlreadyMoved => if s.imported { Self { ..s, work: s.move_waiters(Ready) } }
+                else { Self { ..s, lost: true, work: s.move_waiters(ToSession(Retry)) } },
+            _ => Self { ..s, work: s.move_waiters(ToSession(Retry)) },
+        }
+    }
+    fn start_confirm(self) -> Confirm {
+        if self.confirmed || self.confirming != NoConfirmation { self.confirming } else {
+            match self.imported_head { Some(head) => ConfirmHead(head), None => NoConfirmation }
+        }
+    }
+    action confirm_moved(self) -> State {
+        require let ConfirmHead(head) = self.confirming;
+        if (self.manager.conns && head == 0) || self.manager.handoff == Some(head) {
+            Self { ..self, manager: Manager { ..self.manager, conns: false, handoff: Some(head) }, confirming: Confirmed }
+        } else { Self { ..self, confirming: Mismatch } }
+    }
+    action receive_confirmation(self) -> State {
+        require self.confirming == Confirmed || self.confirming == Mismatch;
+        Self { ..self, confirmed: self.confirming == Confirmed, mismatch: self.confirming == Mismatch,
+            confirming: NoConfirmation }
+    }
+
+    fn dispatch(self, id: Int) -> State {
+        Self { ..self, log: self.log.push(id), dispatched: self.dispatched | {id}, work: self.work.update(id, External) }
+    }
+    fn fail(self, id: Int, answer: Answer) -> State {
+        Self { ..self, work: self.work.update(id, ToSession(answer)) }
+    }
+    action serve(self) -> State {
+        let id = one_of(self.work.keys());
+        require self.work[id] == Ready || self.work[id] == ReadyAfterPull;
+        let s = Self { ..self, confirming: self.start_confirm() };
+        match self.requests[id].script {
+            Gmail => if s.grant { s.dispatch(id) } else { s.fail(id, NeedsSignIn) },
+            Bash(mac) => if mac in s.cache.macs { s.dispatch(id) }
+                else if self.work[id] == ReadyAfterPull { s.fail(id, NoSuchMac) }
+                else { Self { ..s, work: s.work.update(id, PullMacs) } },
+        }
+    }
+    action gateway_macs(self) -> State {
+        let id = one_of(self.work.keys());
+        require self.work[id] == PullMacs;
+        Self { ..self, work: self.work.update(id, Pulled(self.manager.list)) }
+    }
+    fn take_list(self, list: MacList) -> MacList {
+        if list.version > self.cache.version { list } else { self.cache }
+    }
+    action macs_list(self) -> State {
+        let id = one_of(self.work.keys());
+        require let Pulled(list) = self.work[id];
+        Self { ..self, cache: self.take_list(list), work: self.work.update(id, ReadyAfterPull) }
+    }
+    action pair_laptop(self) -> State {
+        require !self.paired_laptop;
+        let list = MacList { version: self.manager.list.version + 1, macs: self.manager.list.macs | {Laptop} };
+        Self { ..self, paired_laptop: true, manager: Manager { ..self.manager, list }, updates: self.updates | {list} }
+    }
+    action revoke(self, mac: Mac) -> State {
+        require !self.used_revoke && mac in self.manager.list.macs;
+        let list = MacList { version: self.manager.list.version + 1, macs: self.manager.list.macs - {mac} };
+        Self { ..self, used_revoke: true, manager: Manager { ..self.manager, list },
+            updates: self.updates | {list}, revocations: self.revocations | {mac} }
+    }
+    action host_revoke(self) -> State {
+        let mac = one_of(self.revocations);
+        Self { ..self, revocations: self.revocations - {mac}, revoked: self.revoked | {mac} }
+    }
+    action macs_changed(self) -> State {
+        let list = one_of(self.updates);
+        Self { ..self, cache: self.take_list(list), updates: self.updates - {list} }
+    }
+
+    action external_call(self) -> State {
+        let id = one_of(self.work.keys());
+        require self.work[id] == External;
+        let ok = self.work.update(id, ExternalReply(Ok));
+        match self.requests[id].script {
+            Gmail => Self { ..self, gmail_calls: self.gmail_calls | {id}, work: ok },
+            Bash(mac) => if mac in self.revoked && HOST_REFUSES_REVOKED {
+                Self { ..self, work: self.work.update(id, ExternalReply(Offline)) }
+            } else {
+                Self { ..self, host_calls: self.host_calls | {id}, work: ok,
+                    ran_after_revoke: if mac in self.revoked { self.ran_after_revoke | {id} } else { self.ran_after_revoke } }
+            },
+        }
+    }
+    action external_reply(self) -> State {
+        let id = one_of(self.work.keys());
+        require let ExternalReply(answer) = self.work[id];
+        let s = Self { ..self, dispatched: self.dispatched - {id}, work: self.work.remove(id) };
+        if id in self.dispatched { s.fail(id, answer) } else { s }
+    }
+    action session_reply(self) -> State {
+        let id = one_of(self.work.keys());
+        require let ToSession(answer) = self.work[id];
+        let s = Self { ..self, work: self.work.remove(id) };
+        if self.pending == Some(id) { Self { ..s, pending: None, last: Some(answer) } } else { s }
+    }
+    action deadline(self) -> State {
+        require self.pending != None;
+        Self { ..self, pending: None, last: Some(Deadline) }
+    }
+
+    action lose_export(self) -> State {
+        require self.faults > 0;
+        require match self.moving { Export => true, Snapshot(_) => true, _ => false };
+        Self { ..self, faults: self.faults - 1, moving: ExportFailed }
+    }
+    action lose_confirmation(self) -> State {
+        require self.faults > 0 && self.confirming != NoConfirmation && self.confirming != Mismatch;
+        Self { ..self, faults: self.faults - 1, confirming: NoConfirmation }
+    }
+    action lose_macs_changed(self) -> State {
+        require self.faults > 0;
+        let list = one_of(self.updates);
+        Self { ..self, faults: self.faults - 1, updates: self.updates - {list} }
+    }
+    action lose_call_packet(self) -> State {
+        require self.faults > 0;
+        let id = one_of(self.work.keys());
+        let lost_stage = match self.work[id] {
+            ToGateway => Some(MayHaveRun), PullMacs => Some(Retry), Pulled(_) => Some(Retry),
+            External => Some(MayHaveRun), ExternalReply(Ok) => Some(MayHaveRun),
+            ToSession(Ok) => Some(MayHaveRun), _ => None,
+        };
+        require let Some(answer) = lost_stage;
+        Self { ..self, faults: self.faults - 1, dispatched: self.dispatched - {id},
+            work: self.work.update(id, ToSession(answer)) }
+    }
+    action crash_gateway(self) -> State {
+        require self.faults > 0;
+        let surviving = {id for id in self.work.keys() if match self.work[id] {
+            WaitingForMove => false, Ready => false, ReadyAfterPull => false, PullMacs => false,
+            Pulled(_) => false, _ => true,
+        }};
+        let work = {id -> self.work[id] for id in surviving};
+        Self { ..self, faults: self.faults - 1, moving: Idle, confirming: NoConfirmation, dispatched: {}, work }
+    }
+    action crash_manager(self) -> State {
+        require self.faults > 0;
+        // All of Manager is durable.
+        Self { ..self, faults: self.faults - 1 }
+    }
+
+    action progress(self) -> State {
+        any { self.apps_call(), self.export_apps(), self.receive_export(), self.confirm_moved(), self.receive_confirmation(),
+            self.serve(), self.gateway_macs(), self.macs_list(), self.host_revoke(), self.macs_changed(),
+            self.external_call(), self.external_reply(), self.session_reply(), self.deadline() }
+    }
+    action next(self) -> State {
+        any { self.progress(), any script: Script { self.call(script) }, self.pair_laptop(), any mac: Mac { self.revoke(mac) },
+            self.lose_export(), self.lose_confirmation(), self.lose_macs_changed(), self.lose_call_packet(),
+            self.crash_gateway(), self.crash_manager() }
+    }
+
+    fn credentials_never_lost(self) -> Bool { !HAD_APPS || self.manager.conns || self.grant }
+    fn one_home_once_moved(self) -> Bool {
+        self.manager.handoff == None || (!self.manager.conns && self.grant && self.manager.handoff == self.imported_head)
+    }
+    fn confirmed_means_deleted(self) -> Bool { !self.confirmed || !self.manager.conns }
+    fn original_log_survives(self) -> Bool { self.log.len() > 0 && self.log[0] == 0 }
+    fn log_kept_whole(self) -> Bool {
+        !HAD_APPS || ((self.manager.conns || self.original_log_survives()) && (!self.imported || self.original_log_survives()))
+    }
+    fn logged_before_sent(self) -> Bool {
+        (self.gmail_calls | self.host_calls) <= {self.log[i] for i in 0..self.log.len()}
+    }
+    fn only_after_the_move(self) -> Bool {
+        (self.gmail_calls | self.host_calls).len() == 0 || (self.imported && (!HAD_APPS || self.original_log_survives()))
+    }
+    // Manager's type has no dispatch state. Also check its actions cannot
+    // add entries to the gateway log or to the externally observed call sets.
+    fn account_manager_calls_nothing(self, next: State) -> Bool {
+        self.manager == next.manager ||
+            (self.log == next.log && self.gmail_calls == next.gmail_calls && self.host_calls == next.host_calls)
+    }
+    fn revoked_macs_run_nothing_new(self) -> Bool { self.ran_after_revoke.len() == 0 }
+    fn sessions_get_an_answer() -> Temporal {
+        leads_to(|s: State| s.pending != None, |s: State| s.pending == None)
+    }
+}
+
+model account_gateway {
+    const HAD_APPS = true;
+    const DELETE_ON_CONFIRMED_HEAD = true;
+    const HOST_REFUSES_REVOKED = true;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::credentials_never_lost, State::one_home_once_moved, State::confirmed_means_deleted,
+        State::log_kept_whole, State::logged_before_sent, State::only_after_the_move, State::revoked_macs_run_nothing_new];
+    step_properties = [State::account_manager_calls_nothing];
+    properties = [State::sessions_get_an_answer];
+    fairness = [weakly_fair(State::progress)];
+}
+model no_apps {
+    ..account_gateway;
+    const HAD_APPS = false;
+}
+model deletes_at_export {
+    ..account_gateway;
+    const DELETE_ON_CONFIRMED_HEAD = false;
+    expect = invariant(State::credentials_never_lost);
+}
+model revoked_host_still_runs {
+    ..account_gateway;
+    const HOST_REFUSES_REVOKED = false;
+    expect = invariant(State::revoked_macs_run_nothing_new);
+}

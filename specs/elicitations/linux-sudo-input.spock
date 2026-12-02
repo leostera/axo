@@ -1,0 +1,204 @@
+// RFD0059: one immutable invocation; its password is an opaque value.
+// These are synthetic actors and commands, with no OS, socket or credential operations.
+const ONE_SHOT: Bool;
+const BOUND_HELPER: Bool;
+
+type Target = | CommandA | CommandB
+type Phase = | Idle | Consent | Binding | Password | Done
+type Stage = | ConsentCard | PasswordCard
+type Choice = | Accept | Decline | Cancel
+type Receipt = | Declined | Cancelled | Delivered | TargetGone | ContainsValue
+
+struct Helper { owned_parent: Bool, nonce_matches: Bool }
+struct Answer { stage: Stage, choice: Choice }
+struct Value { target: Target, consent: Bool, live: Bool, owned: Bool }
+
+struct State {
+    phase: Phase,
+    target: Target,
+    consent: Bool,
+    approved: Option<Target>,
+    cards: Set<Stage>,
+    card_in_flight: Option<Stage>,
+    answers: Seq<Answer>,
+    answer_count: Int,
+    launch_in_flight: Bool,
+    live: Bool,
+    owned_connect: Bool,
+    foreign_connect: Option<Helper>,
+    foreign_sent: Bool,
+    owner_bound: Bool,
+    cancel_sent: Bool,
+    cancel_in_flight: Bool,
+    timer: Bool,
+    values: Seq<Value>,
+    delivered: Int,
+    sent: Int,
+    leaked: Bool,
+    receipts: Set<Receipt>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Idle, target: CommandA, consent: false, approved: None,
+            cards: {}, card_in_flight: None, answers: [], answer_count: 0,
+            launch_in_flight: false, live: false, owned_connect: false,
+            foreign_connect: None, foreign_sent: false, owner_bound: false,
+            cancel_sent: false, cancel_in_flight: false, timer: false,
+            values: [], delivered: 0, sent: 0, leaked: false, receipts: {},
+        }
+    }
+
+    action request(self, target: Target) -> State {
+        require self.phase == Idle;
+        Self { ..self, target, phase: Consent, card_in_flight: Some(ConsentCard), timer: true }
+    }
+
+    action show_card(self) -> State {
+        require let Some(stage) = self.card_in_flight;
+        Self { ..self, cards: self.cards | {stage}, card_in_flight: None }
+    }
+
+    action answer(self, stage: Stage, choice: Choice) -> State {
+        require stage in self.cards && self.answer_count < 3;
+        let approved = if stage == ConsentCard && choice == Accept { Some(self.target) } else { self.approved };
+        Self { ..self, approved, answer_count: self.answer_count + 1,
+            answers: self.answers.push(Answer { stage, choice }) }
+    }
+
+    action resolve(self) -> State {
+        require self.answers.len() > 0;
+        let a = self.answers.head();
+        let rest = Self { ..self, answers: self.answers.tail() };
+        let current = (a.stage == ConsentCard && self.phase == Consent) ||
+            (a.stage == PasswordCard && self.phase == Password);
+        if !current { rest }
+        else if a.choice != Accept {
+            let receipt = if a.choice == Decline { Declined } else { Cancelled };
+            Self { ..rest, phase: Done, receipts: self.receipts | {receipt} }
+        } else if a.stage == ConsentCard {
+            Self { ..rest, phase: Binding, consent: true, launch_in_flight: true }
+        } else {
+            let phase = if ONE_SHOT { Done } else { Password };
+            if !self.live {
+                Self { ..rest, phase, receipts: self.receipts | {TargetGone} }
+            } else {
+                let value = Value { target: self.target, consent: self.consent, live: self.live, owned: self.owner_bound };
+                Self { ..rest, phase, sent: self.sent + 1, values: self.values.push(value), receipts: self.receipts | {Delivered} }
+            }
+        }
+    }
+
+    action launch(self) -> State {
+        require self.launch_in_flight;
+        Self { ..self, launch_in_flight: false, live: true, owned_connect: true }
+    }
+
+    action exit(self) -> State {
+        require self.live;
+        Self { ..self, live: false }
+    }
+
+    action offer_foreign_helper(self, nonce_matches: Bool) -> State {
+        require !self.foreign_sent;
+        Self { ..self, foreign_sent: true, foreign_connect: Some(Helper { owned_parent: false, nonce_matches }) }
+    }
+
+    fn bind(self, helper: Helper) -> State {
+        if self.phase != Binding { self }
+        else if !self.live || (BOUND_HELPER && (!helper.owned_parent || !helper.nonce_matches)) {
+            Self { ..self, phase: Done }
+        } else {
+            Self { ..self, phase: Password, owner_bound: helper.owned_parent, card_in_flight: Some(PasswordCard) }
+        }
+    }
+
+    action bind_owned(self) -> State {
+        require self.owned_connect;
+        let state = Self { ..self, owned_connect: false };
+        state.bind(Helper { owned_parent: true, nonce_matches: true })
+    }
+
+    action bind_foreign(self) -> State {
+        require let Some(helper) = self.foreign_connect;
+        let state = Self { ..self, foreign_connect: None };
+        state.bind(helper)
+    }
+
+    action deliver(self) -> State {
+        require self.values.len() > 0;
+        let value = self.values.head();
+        Self { ..self, values: self.values.tail(),
+            delivered: self.delivered + (if value.owned && self.live { 1 } else { 0 }),
+            leaked: self.leaked || !value.owned }
+    }
+
+    action cancel(self) -> State {
+        require !self.cancel_sent;
+        Self { ..self, cancel_sent: true, cancel_in_flight: true }
+    }
+
+    action withdraw(self) -> State {
+        require self.cancel_in_flight;
+        Self { ..self, cancel_in_flight: false, phase: if self.phase == Idle { Idle } else { Done } }
+    }
+
+    action expire(self) -> State {
+        require self.timer;
+        Self { ..self, timer: false, phase: Done }
+    }
+
+    action next(self) -> State {
+        any {
+            any target: Target { self.request(target) },
+            any nonce: Bool { self.offer_foreign_helper(nonce) },
+            any stage: Stage { any choice: Choice { self.answer(stage, choice) } },
+            self.show_card(), self.resolve(), self.launch(), self.exit(),
+            self.bind_owned(), self.bind_foreign(), self.deliver(),
+            self.cancel(), self.withdraw(), self.expire()
+        }
+    }
+
+    fn valueNeedsConsentAndLiveTarget(self) -> Bool {
+        all i in 0..self.values.len() {
+            let v = self.values[i];
+            v.consent && v.live && Some(v.target) == self.approved
+        }
+    }
+    fn oneValuePerInvocation(self) -> Bool { self.sent <= 1 && self.delivered <= 1 }
+    fn foreignHelperNeverReceivesValue(self) -> Bool { !self.leaked }
+    fn receiptContainsNoValue(self) -> Bool { !(ContainsValue in self.receipts) }
+    fn consentPrecedesPasswordCard(self) -> Bool { PasswordCard in self.cards ==> self.consent }
+
+    // A failing invariant in the witness model establishes existential reachability.
+    fn noDelivery(self) -> Bool { self.delivered == 0 }
+}
+
+model safe {
+    const ONE_SHOT = true;
+    const BOUND_HELPER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::valueNeedsConsentAndLiveTarget, State::oneValuePerInvocation,
+        State::foreignHelperNeverReceivesValue, State::receiptContainsNoValue, State::consentPrecedesPasswordCard];
+    deadlock = false;
+}
+
+model validFlowCanDeliver {
+    ..safe;
+    invariants = [State::noDelivery];
+    expect = invariant(State::noDelivery);
+}
+
+model no_one_shot {
+    ..safe;
+    const ONE_SHOT = false;
+    expect = invariant(State::oneValuePerInvocation);
+}
+
+model no_helper_binding {
+    ..safe;
+    const BOUND_HELPER = false;
+    expect = invariant(State::foreignHelperNeverReceivesValue);
+}

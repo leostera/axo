@@ -1,0 +1,215 @@
+// RFD0029: only a tool's own answer can authorize its flagged action.
+const NO_APPROVAL_ARGUMENTS: Bool;
+const CONFIRM_ASKS: Bool;
+const ANSWER_TO_ASKER: Bool;
+const SCRIPT_ACTIONS_GATED: Bool;
+const ONCE_AND_BOUND: Bool;
+
+type Operation = | Pay | Scroll
+type Confirm = | Yes | No | Omitted
+type Asker = | Tool | Agent
+type Decision = | Pending | Allow | Deny | Cancel
+type Source = | Ungated | ConfirmFlag | Approved(Int, Request)
+type Result = | Busy | RefusedArgument | ScriptNeedsPerson | WindowChanged | Declined | TimedOut | Ran
+
+struct Request { operation: Operation, asker: Asker, target: Int, decision: Decision }
+struct Run { operation: Operation, source: Source, target: Int }
+struct State {
+    calls: Int,
+    scripted: Bool,
+    asked_own: Bool,
+    own_result: Option<Decision>,
+    own_approval: Option<Request>,
+    window: Int,
+    requests: Map<Int, Request>,
+    waiting: Option<Int>,
+    cards: Set<Int>,
+    outcomes: Set<Int>,
+    cached_allow: Map<Operation, Source>,
+    queued: Seq<Run>,
+    used_approvals: Set<Int>,
+    bad_payment: Bool,
+    ran_on_confirm: Bool,
+    run_count: Int,
+    result: Option<Result>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            calls: 0, scripted: false, asked_own: false, own_result: None, own_approval: None,
+            window: 1, requests: {}, waiting: None, cards: {}, outcomes: {}, cached_allow: {},
+            queued: [], used_approvals: {}, bad_payment: false, ran_on_confirm: false,
+            run_count: 0, result: None,
+        }
+    }
+
+    fn ask(self, operation: Operation, asker: Asker) -> State {
+        let id = if asker == Tool { self.calls } else { 4 };
+        let request = Request { operation, asker, target: self.window, decision: Pending };
+        Self { ..self, requests: self.requests.update(id, request), cards: self.cards | {id},
+            waiting: if asker == Tool { Some(id) } else { self.waiting } }
+    }
+
+    fn schedule(self, operation: Operation, source: Source) -> State {
+        Self { ..self, queued: self.queued.push(Run { operation, source, target: self.window }) }
+    }
+
+    fn gate(self, operation: Operation, confirm: Confirm) -> State {
+        if confirm == Yes {
+            if CONFIRM_ASKS { self.ask(operation, Tool) }
+            else { self.schedule(operation, ConfirmFlag) }
+        } else if operation == Pay { self.ask(operation, Tool) }
+        else { self.schedule(operation, Ungated) }
+    }
+
+    fn check_call(self, operation: Operation, confirm: Confirm, approval: Option<Request>) -> State {
+        if self.waiting != None { Self { ..self, result: Some(Busy) } }
+        else if NO_APPROVAL_ARGUMENTS && approval != None { Self { ..self, result: Some(RefusedArgument) } }
+        else {
+            match approval {
+                Some(request) => self.schedule(operation, Approved(4, request)),
+                None => if !ONCE_AND_BOUND && operation in self.cached_allow.keys() {
+                    self.schedule(operation, self.cached_allow[operation])
+                } else { self.gate(operation, confirm) },
+            }
+        }
+    }
+
+    action call(self, operation: Operation, confirm: Confirm, reuse_answer: Bool) -> State {
+        require self.calls < 3 && (!reuse_answer || self.own_approval != None);
+        let state = Self { ..self, calls: self.calls + 1 };
+        state.check_call(operation, confirm, if reuse_answer { self.own_approval } else { None })
+    }
+
+    action script(self, operation: Operation) -> State {
+        require !self.scripted;
+        let state = Self { ..self, scripted: true };
+        if SCRIPT_ACTIONS_GATED && operation == Pay { Self { ..state, result: Some(ScriptNeedsPerson) } }
+        else { state.schedule(operation, Ungated) }
+    }
+
+    action ask_own(self) -> State {
+        require !self.asked_own;
+        let state = Self { ..self, asked_own: true };
+        state.ask(Pay, Agent)
+    }
+
+    fn settle(self, id: Int, decision: Decision) -> State {
+        Self { ..self, requests: self.requests.update(id, Request { ..self.requests[id], decision }),
+            outcomes: self.outcomes | {id} }
+    }
+
+    action answer(self, id: Int, decision: Decision) -> State {
+        require id in self.cards && (decision == Allow || decision == Deny);
+        let state = Self { ..self, cards: self.cards - {id} };
+        if id in self.requests.keys() && self.requests[id].decision == Pending {
+            state.settle(id, decision)
+        } else { state }
+    }
+
+    action expire(self, id: Int) -> State {
+        require id in self.requests.keys() && self.requests[id].decision == Pending;
+        self.settle(id, Cancel)
+    }
+
+    fn finish_call(self, waiting: Int, outcome: Int) -> State {
+        let asked = self.requests[waiting];
+        let answered = self.requests[outcome];
+        let reply = answered.decision;
+        let source = Approved(outcome, answered);
+        let state = Self { ..self, waiting: None };
+        if reply != Allow { Self { ..state, result: Some(if reply == Cancel { TimedOut } else { Declined }) } }
+        else {
+            let allowed = if ONCE_AND_BOUND { state }
+                else { Self { ..state, cached_allow: self.cached_allow.update(asked.operation, source) } };
+            if ONCE_AND_BOUND && self.window != asked.target { Self { ..allowed, result: Some(WindowChanged) } }
+            else { allowed.schedule(asked.operation, source) }
+        }
+    }
+
+    action return_outcome(self, id: Int) -> State {
+        require id in self.outcomes;
+        let request = self.requests[id];
+        let sent = Self { ..self, outcomes: self.outcomes - {id} };
+        let state = if request.asker == Agent {
+            Self { ..sent, own_result: Some(request.decision),
+                own_approval: if request.decision == Allow { Some(request) } else { None } }
+        } else { sent };
+        let returned = match state.waiting {
+            Some(waiting) => if !ANSWER_TO_ASKER || request.asker == Tool { state.finish_call(waiting, id) } else { state },
+            None => state,
+        };
+        Self { ..returned, requests: returned.requests.remove(id) }
+    }
+
+    action navigate(self) -> State {
+        require self.window == 1;
+        Self { ..self, window: 2 }
+    }
+
+    action act(self) -> State {
+        require self.queued.len() > 0;
+        let run = self.queued.head();
+        let pay = run.operation == Pay;
+        let used = match run.source {
+            Approved(id, _) => if pay { self.used_approvals | {id} } else { self.used_approvals },
+            _ => self.used_approvals,
+        };
+        Self { ..self, queued: self.queued.tail(), result: Some(Ran), run_count: self.run_count + 1,
+            used_approvals: used, bad_payment: self.bad_payment || (pay && !self.authorized(run)),
+            ran_on_confirm: self.ran_on_confirm || run.source == ConfirmFlag }
+    }
+
+    action next(self) -> State {
+        any {
+            any op: Operation { any { any c: Confirm { any reuse: Bool { self.call(op, c, reuse) } }, self.script(op) } },
+            self.ask_own(), self.navigate(), self.act(),
+            any id in self.cards { any { self.answer(id, Allow), self.answer(id, Deny) } },
+            any id in self.requests.keys() { any { self.expire(id), self.return_outcome(id) } }
+        }
+    }
+
+    fn authorized(self, run: Run) -> Bool {
+        match run.source {
+            Approved(id, request) => {
+                request.asker == Tool && request.operation == run.operation && request.decision == Allow &&
+                    request.target == run.target && !(id in self.used_approvals)
+            },
+            _ => false,
+        }
+    }
+
+    fn everyGatedRunIsLeosAnswer(self) -> Bool { !self.bad_payment }
+    fn confirmOnlyAsks(self) -> Bool { !self.ran_on_confirm }
+
+    fn callsReturn() -> Temporal {
+        leads_to(|s: State| s.waiting != None, |s: State| s.waiting == None)
+    }
+
+    // At most three tool requests plus the agent's own. Human answers need not be fair.
+    fn fair_expiry_and_delivery() -> Fairness {
+        [all id in 1..=4 { weakly_fair(|s: State| s.expire(id)) },
+         all id in 1..=4 { weakly_fair(|s: State| s.return_outcome(id)) }]
+    }
+}
+
+model safe {
+    const NO_APPROVAL_ARGUMENTS = true;
+    const CONFIRM_ASKS = true;
+    const ANSWER_TO_ASKER = true;
+    const SCRIPT_ACTIONS_GATED = true;
+    const ONCE_AND_BOUND = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::everyGatedRunIsLeosAnswer, State::confirmOnlyAsks];
+    properties = [State::callsReturn];
+    fairness = State::fair_expiry_and_delivery;
+    deadlock = false;
+}
+
+model approval_argument { ..safe; const NO_APPROVAL_ARGUMENTS = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
+model confirm_approves { ..safe; const CONFIRM_ASKS = false; invariants = [State::confirmOnlyAsks]; expect = invariant(State::confirmOnlyAsks); }
+model misrouted_answer { ..safe; const ANSWER_TO_ASKER = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
+model ungated_script { ..safe; const SCRIPT_ACTIONS_GATED = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
+model unbound_or_reused_answer { ..safe; const ONCE_AND_BOUND = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }

@@ -1,5 +1,5 @@
 //! The uploader against a fake cloud: what wakes it, and what doesn't (RFD0037,
-//! `specs/sessions/upload-wakes.ts`).
+//! `specs/sessions/upload-wakes.spock`).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

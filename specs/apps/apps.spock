@@ -1,0 +1,566 @@
+// RFD0016: Sessions -> axod -> socket owner -> AccountManager -> script Worker.
+// The Worker has no direct access to either Linear or the host relays.
+// As in Feynman, bound scripts to two serial calls (production: 100, up to
+// four concurrent). Deadlines are action races, not a wall clock: Session
+// and script five minutes, socket-owner callHost wait ten minutes.
+type Account = | Alice | Bob
+type Host = | Laptop | Studio | Workbench
+type Script = | Linear | StudioBash | LaptopBash | WorkbenchBash | LinearThenStudio | ThreeBash
+type Command = | Uptime | OpenIssues | Date | Whoami
+type Tool = | ListIssues | Bash(Host, Command)
+type Output = | Issues(Account) | OutputOf(Host, Command)
+type Error = | RelayDown | UnknownConnection | OverLimit | Offline | MayHaveRun | WallTimeout | SessionTimeout
+type Result = | Ok(Seq<Output>) | Err(Error)
+type Request = 0..2;
+type Index = 0..3;
+type Call = (Request, Index);
+type RunStage = | Execute | Forward(Int) | ExecuteFor | RunScript | ToolCall | Waiting
+    | ToolReply(Output) | ToolError(Error) | ScriptDone(Result) | AccountDone(Result)
+    | RelayReply(Int,Result) | SessionReply(Result) | Finished
+type CallStage = | McpCall(Account) | McpResult(Account) | CallHost | BashRequest(Int) | JobStarted
+    | BashDone(Int) | HostResult | CallFailed(Error) | Delivered
+type SocketEvent = | Disconnected(Int) | Reconnected(Int) | Unpair | Revoked(Int)
+
+const SCRIPTS: Set<Script>;
+const CLIENTS: Set<Host>;
+const INIT_CONNECTED: Bool;
+const REQUESTS: Int;
+const FLAPS: Int;
+const FLAPPING_HOSTS: Set<Host>;
+const FAULTS: Int;
+const ALLOW_UNPAIR: Bool;
+const CHECK_CONNECTION: Bool;
+const CHECK_HOST_ACCOUNT: Bool;
+const ACCOUNT_GRANTS: Bool;
+const PRIVATE_GRANTS: Bool;
+const RETRY_MCP: Bool;
+const RETRY_BASH: Bool;
+const CHECK_REVOKED: Bool;
+const CALL_LIMIT: Int;
+const LOG_CALLS: Bool;
+const INGRESS_COPIES_RUN: Bool;
+const SESSION_DEADLINE: Bool;
+
+struct Run {
+    origin: Host, script: Script, stage: RunStage, results: Seq<Output>, calls: Int,
+    active: Bool, pending: Bool, answer: Option<Result>,
+}
+struct Dispatch { account: Account, tool: Tool, stage: CallStage, sent_after_unpair: Bool }
+struct Logged { id: Call, account: Account, tool: Tool }
+struct CommandRun { id: Call, target: Host, account: Account, sent_after_unpair: Bool }
+struct McpRun { id: Call, grant: Account }
+struct Socket { open: Bool, epoch: Int }
+struct Daemon { socket: Socket, paired: Bool, drops: Int, grant: Option<Account> }
+struct Ingress {
+    sockets: Map<Host, Socket>, revoked: Set<Host>, forwarded: Map<Request, Int>,
+    calling: Map<Call, Int>, copied_runs: Set<Request>,
+}
+
+fn owner(host: Host) -> Account { if host == Workbench { Bob } else { Alice } }
+fn tools(script: Script) -> Seq<Tool> {
+    match script {
+        Linear => [ListIssues], StudioBash => [Bash(Studio,Uptime)], LaptopBash => [Bash(Laptop,Uptime)],
+        WorkbenchBash => [Bash(Workbench,Uptime)], LinearThenStudio => [ListIssues,Bash(Studio,OpenIssues)],
+        ThreeBash => [Bash(Studio,Date),Bash(Studio,Whoami),Bash(Studio,Uptime)],
+    }
+}
+fn initial_socket() -> Socket { Socket { open: true, epoch: 1 } }
+fn socket_matches(socket: Socket, epoch: Int) -> Bool { socket.open && socket.epoch == epoch }
+fn targets(call: Dispatch, h: Host) -> Bool { match call.tool { Bash(target,_) => target == h, _ => false } }
+
+struct State {
+    ingress: Ingress,
+    daemons: Map<Host, Daemon>,
+    events: Set<(Host, SocketEvent)>,
+    runs: Map<Request, Run>,
+    daemon_waiting: Set<Request>,
+    unpaired: Set<Host>,
+    calls: Map<Call, Dispatch>,
+    jobs: Map<Call, Int>,
+    log: Seq<Logged>,
+    commands: Seq<CommandRun>,
+    mcp: Seq<McpRun>,
+    faults: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { ingress: Ingress { sockets: { h -> initial_socket() for h: Host }, revoked: {},
+                forwarded: {}, calling: {}, copied_runs: {} },
+            daemons: { h -> Daemon { socket: Socket { open: INIT_CONNECTED, epoch: 1 },
+                paired: true, drops: 0, grant: None } for h: Host },
+            events: {}, runs: {}, daemon_waiting: {}, unpaired: {}, calls: {}, jobs: {},
+            log: [], commands: [], mcp: [], faults: FAULTS }
+    }
+
+    action execute(self, h: Host, script: Script) -> State {
+        require h in CLIENTS && script in SCRIPTS && self.runs.len() < REQUESTS;
+        require all r in self.runs.keys() { self.runs[r].origin != h || !self.runs[r].pending };
+        let r = self.runs.len();
+        Self { ..self, runs: self.runs.update(r,Run { origin: h, script, stage: Execute, results: [],
+            calls: 0, active: false, pending: true, answer: None }) }
+    }
+
+    fn advance(self, r: Request, stage: RunStage) -> State {
+        Self { ..self, runs: self.runs.update(r,Run { ..self.runs[r], stage }) }
+    }
+
+    action route_run(self, r: Request) -> State {
+        require r in self.runs.keys();
+        let run = self.runs[r];
+        let h = run.origin;
+        let daemon = self.daemons[h];
+        let ingress = self.ingress;
+        match run.stage {
+            Execute => if daemon.socket.open && daemon.paired {
+                let next = self.advance(r,Forward(daemon.socket.epoch));
+                Self { ..next, daemon_waiting: self.daemon_waiting | {r} }
+            } else { self.advance(r,SessionReply(Err(RelayDown))) },
+            Forward(epoch) => if socket_matches(ingress.sockets[h],epoch) {
+                let next = self.advance(r,ExecuteFor);
+                Self { ..next, ingress: Ingress { ..ingress, forwarded: ingress.forwarded.update(r,epoch),
+                    copied_runs: if INGRESS_COPIES_RUN { ingress.copied_runs | {r} } else { ingress.copied_runs } } }
+            } else { self.advance(r,Finished) },
+            ExecuteFor => Self { ..self, runs: self.runs.update(r,Run { ..run, stage: RunScript, active: true }) },
+            RunScript => self.advance(r,ToolCall),
+            ScriptDone(result) => if run.active {
+                Self { ..self, runs: self.runs.update(r,Run { ..run, stage: AccountDone(result), active: false }) }
+            } else { self.advance(r,Finished) },
+            AccountDone(result) => {
+                let stage = if r in ingress.forwarded.keys() && socket_matches(ingress.sockets[h],ingress.forwarded[r]) {
+                    RelayReply(ingress.forwarded[r],result)
+                } else { Finished };
+                let next = self.advance(r,stage);
+                Self { ..next, ingress: Ingress { ..ingress, forwarded: ingress.forwarded.remove(r) } }
+            },
+            RelayReply(epoch,result) => {
+                if socket_matches(daemon.socket,epoch) && r in self.daemon_waiting {
+                    let next = self.advance(r,SessionReply(result));
+                    Self { ..next, daemon_waiting: self.daemon_waiting - {r} }
+                } else { self.advance(r,Finished) }
+            },
+            SessionReply(result) => Self { ..self, runs: self.runs.update(r,Run { ..run, stage: Finished,
+                pending: false, answer: if run.pending { Some(result) } else { run.answer } }) },
+            _ => { require false; self },
+        }
+    }
+
+    action dispatch(self, r: Request) -> State {
+        require r in self.runs.keys();
+        let run = self.runs[r];
+        require run.stage == ToolCall && run.active;
+        if run.calls >= CALL_LIMIT { self.advance(r,ToolError(OverLimit)) }
+        else {
+            let tool = tools(run.script)[run.calls];
+            let account = owner(run.origin);
+            let available = match tool {
+                ListIssues => true,
+                Bash(h,_) => (!CHECK_CONNECTION || owner(h) == account) && (!CHECK_REVOKED || !(h in self.unpaired)),
+            };
+            let counted = Self { ..self, runs: self.runs.update(r,Run { ..run, calls: run.calls + 1, stage: Waiting }) };
+            if !available { counted.advance(r,ToolError(UnknownConnection)) }
+            else {
+                let id = (r,run.calls);
+                let grant = if ACCOUNT_GRANTS { account } else { Bob };
+                let stage = match tool { ListIssues => McpCall(grant), Bash(_,_) => CallHost };
+                let sent_after_unpair = match tool { ListIssues => false, Bash(h,_) => h in self.unpaired };
+                let d = self.daemons[run.origin];
+                Self { ..counted, calls: self.calls.update(id,Dispatch { account, tool, stage, sent_after_unpair }),
+                    log: if LOG_CALLS { self.log.push(Logged { id, account, tool }) } else { self.log },
+                    daemons: if !PRIVATE_GRANTS && tool == ListIssues {
+                        self.daemons.update(run.origin,Daemon { ..d, grant: Some(grant) })
+                    } else { self.daemons } }
+            }
+        }
+    }
+
+    fn call_stage(self, id: Call, stage: CallStage) -> State {
+        Self { ..self, calls: self.calls.update(id,Dispatch { ..self.calls[id], stage }) }
+    }
+
+    action call_mcp(self, id: Call) -> State {
+        require id in self.calls.keys();
+        require let McpCall(grant) = self.calls[id].stage;
+        let next = self.call_stage(id,McpResult(grant));
+        Self { ..next, mcp: self.mcp.push(McpRun { id, grant }) }
+    }
+
+    action call_host(self, id: Call) -> State {
+        require id in self.calls.keys() && self.calls[id].stage == CallHost;
+        require let Bash(h,command) = self.calls[id].tool;
+        let socket = self.ingress.sockets[h];
+        if !socket.open { self.call_stage(id,CallFailed(Offline)) }
+        else {
+            let next = self.call_stage(id,BashRequest(socket.epoch));
+            Self { ..next, ingress: Ingress { ..self.ingress, calling: self.ingress.calling.update(id,socket.epoch) } }
+        }
+    }
+
+    action start_bash(self, id: Call) -> State {
+        require id in self.calls.keys();
+        let c = self.calls[id];
+        require let BashRequest(epoch) = c.stage;
+        require let Bash(h,command) = c.tool;
+        let d = self.daemons[h];
+        if !d.paired || !socket_matches(d.socket,epoch) || (CHECK_HOST_ACCOUNT && c.account != owner(h)) {
+            self.call_stage(id,CallFailed(MayHaveRun))
+        } else {
+            let next = self.call_stage(id,JobStarted);
+            Self { ..next, jobs: self.jobs.update(id,epoch),
+                commands: self.commands.push(CommandRun { id, target: h, account: c.account, sent_after_unpair: c.sent_after_unpair }) }
+        }
+    }
+
+    action finish_bash(self, id: Call) -> State {
+        require id in self.jobs.keys();
+        require let Bash(h,command) = self.calls[id].tool;
+        let epoch = self.jobs[id];
+        let next = if self.calls[id].stage == JobStarted && socket_matches(self.daemons[h].socket,epoch) {
+            self.call_stage(id,BashDone(epoch))
+        } else { self };
+        Self { ..next, jobs: self.jobs.remove(id) }
+    }
+
+    action bash_done(self, id: Call) -> State {
+        require id in self.calls.keys();
+        require let BashDone(epoch) = self.calls[id].stage;
+        require id in self.ingress.calling.keys() && self.ingress.calling[id] == epoch;
+        let next = self.call_stage(id,HostResult);
+        Self { ..next, ingress: Ingress { ..self.ingress, calling: self.ingress.calling.remove(id) } }
+    }
+
+    action call_deadline(self, id: Call) -> State {
+        require id in self.ingress.calling.keys();
+        let next = match self.calls[id].stage {
+            BashRequest(_) => self.call_stage(id,CallFailed(MayHaveRun)),
+            JobStarted => self.call_stage(id,CallFailed(MayHaveRun)),
+            BashDone(_) => self.call_stage(id,CallFailed(MayHaveRun)),
+            _ => self,
+        };
+        Self { ..next, ingress: Ingress { ..self.ingress, calling: self.ingress.calling.remove(id) } }
+    }
+
+    action deliver_tool_reply(self, id: Call) -> State {
+        require id in self.calls.keys();
+        let c = self.calls[id];
+        let run = self.runs[id.0];
+        require let Some(stage) = match c.stage {
+            McpResult(grant) => Some(ToolReply(Issues(grant))),
+            HostResult => match c.tool { Bash(h,command) => Some(ToolReply(OutputOf(h,command))), _ => None },
+            CallFailed(error) => Some(ToolError(error)),
+            _ => None,
+        };
+        let next = self.call_stage(id,Delivered);
+        if run.active && run.stage == Waiting && run.calls == id.1 + 1 { next.advance(id.0,stage) } else { next }
+    }
+
+    action worker_reply(self, r: Request) -> State {
+        require r in self.runs.keys();
+        let run = self.runs[r];
+        match run.stage {
+            ToolReply(output) => {
+                let results = run.results.push(output);
+                let stage = if run.calls < tools(run.script).len() { ToolCall } else { ScriptDone(Ok(results)) };
+                Self { ..self, runs: self.runs.update(r,Run { ..run, results, stage }) }
+            },
+            ToolError(error) => self.advance(r,ScriptDone(Err(error))),
+            _ => { require false; self },
+        }
+    }
+
+    action wall_time(self, r: Request) -> State {
+        require r in self.runs.keys() && self.runs[r].active;
+        let run = self.runs[r];
+        Self { ..self, runs: self.runs.update(r,Run { ..run, active: false, stage: AccountDone(Err(WallTimeout)) }) }
+    }
+
+    action session_deadline(self, r: Request) -> State {
+        require SESSION_DEADLINE && r in self.runs.keys() && self.runs[r].pending;
+        Self { ..self, runs: self.runs.update(r,Run { ..self.runs[r], pending: false, answer: Some(Err(SessionTimeout)) }) }
+    }
+
+    fn fail_waiting(self, h: Host) -> State {
+        let waiting = { r for r in self.daemon_waiting if self.runs[r].origin == h };
+        Self { ..self, daemon_waiting: self.daemon_waiting - waiting,
+            runs: { r -> if r in waiting && self.runs[r].pending {
+                Run { ..self.runs[r], pending: false, answer: Some(Err(RelayDown)) }
+            } else { self.runs[r] } for r in self.runs.keys() } }
+    }
+
+    action drop_relay(self, h: Host) -> State {
+        let d = self.daemons[h];
+        require h in FLAPPING_HOSTS && d.socket.open && d.drops < FLAPS;
+        let next = self.fail_waiting(h);
+        Self { ..next, daemons: self.daemons.update(h,Daemon { ..d, socket: Socket { ..d.socket, open: false }, drops: d.drops + 1 }),
+            events: self.events | {(h,Disconnected(d.socket.epoch))} }
+    }
+
+    action reconnect(self, h: Host) -> State {
+        let d = self.daemons[h];
+        require h in FLAPPING_HOSTS && !d.socket.open && d.paired && d.socket.epoch <= FLAPS;
+        let epoch = d.socket.epoch + 1;
+        Self { ..self, daemons: self.daemons.update(h,Daemon { ..d, socket: Socket { open: true, epoch } }),
+            events: self.events | {(h,Reconnected(epoch))} }
+    }
+
+    action unpair(self) -> State {
+        require ALLOW_UNPAIR && !(Studio in self.unpaired);
+        Self { ..self, unpaired: self.unpaired | {Studio}, events: self.events | {(Studio,Unpair)},
+            runs: { r -> self.fail_run_using_studio(r) for r in self.runs.keys() } }
+    }
+
+    fn fail_run_using_studio(self, r: Request) -> Run {
+        let run = self.runs[r];
+        let id = (r,run.calls - 1);
+        if run.active && run.stage == Waiting && id in self.calls.keys() &&
+            targets(self.calls[id],Studio) && self.calls[id].stage != Delivered {
+            Run { ..run, stage: ToolError(MayHaveRun) }
+        } else { run }
+    }
+
+    fn fence(self, h: Host, revoke: Bool) -> State {
+        let ingress = self.ingress;
+        let socket = ingress.sockets[h];
+        let calls = { id for id in ingress.calling.keys() if targets(self.calls[id],h) };
+        Self { ..self, ingress: Ingress { ..ingress, sockets: ingress.sockets.update(h,Socket { ..socket, open: false }),
+                revoked: if revoke { ingress.revoked | {h} } else { ingress.revoked },
+                forwarded: { r -> ingress.forwarded[r] for r in { q for q in ingress.forwarded.keys() if self.runs[q].origin != h } },
+                calling: { id -> ingress.calling[id] for id in (ingress.calling.keys() - calls) } },
+            calls: { id -> if id in calls { Dispatch { ..self.calls[id], stage: CallFailed(MayHaveRun) } }
+                else { self.calls[id] } for id in self.calls.keys() },
+            events: if revoke && socket.open { self.events | {(h,Revoked(socket.epoch))} } else { self.events } }
+    }
+
+    action socket_event(self, h: Host, event: SocketEvent) -> State {
+        require (h,event) in self.events;
+        let next = Self { ..self, events: self.events - {(h,event)} };
+        let ingress = self.ingress;
+        let d = self.daemons[h];
+        let socket = ingress.sockets[h];
+        match event {
+            Unpair => next.fence(h,true),
+            Disconnected(epoch) => if socket_matches(socket,epoch) { next.fence(h,false) } else { next },
+            Reconnected(epoch) => if epoch > socket.epoch && !(h in ingress.revoked) {
+                Self { ..next, ingress: Ingress { ..ingress, sockets: ingress.sockets.update(h,Socket { open: true, epoch }) } }
+            } else { next },
+            Revoked(epoch) => if d.socket.epoch == epoch {
+                let failed = next.fail_waiting(h);
+                Self { ..failed, daemons: self.daemons.update(h,Daemon { ..d, socket: Socket { ..d.socket, open: false }, paired: false }) }
+            } else { next },
+        }
+    }
+
+    action lose_socket_event(self, h: Host, event: SocketEvent) -> State {
+        require self.faults > 0 && (h,event) in self.events;
+        Self { ..self, faults: self.faults - 1, events: self.events - {(h,event)} }
+    }
+
+    action lose_run_message(self, r: Request) -> State {
+        require self.faults > 0 && r in self.runs.keys();
+        let run = self.runs[r];
+        require let Some(stage) = match run.stage {
+            ExecuteFor => Some(AccountDone(Err(MayHaveRun))),
+            Execute => Some(Finished), Forward(_) => Some(Finished), RelayReply(_,_) => Some(Finished),
+            SessionReply(_) => Some(Finished), AccountDone(_) => Some(Finished),
+            RunScript => Some(Waiting), ToolCall => Some(Waiting), ToolReply(_) => Some(Waiting),
+            ToolError(_) => Some(Waiting), ScriptDone(_) => Some(Waiting),
+            _ => None,
+        };
+        let next = self.advance(r,stage);
+        Self { ..next, faults: self.faults - 1 }
+    }
+
+    action lose_call_message(self, id: Call) -> State {
+        require self.faults > 0 && id in self.calls.keys();
+        let c = self.calls[id];
+        require let Some(stage) = match c.stage {
+            McpCall(_) => Some(CallFailed(MayHaveRun)),
+            McpResult(grant) => Some(if RETRY_MCP { McpCall(grant) } else { CallFailed(MayHaveRun) }),
+            CallHost => Some(CallFailed(MayHaveRun)), BashRequest(_) => Some(JobStarted),
+            BashDone(_) => Some(if RETRY_BASH { CallHost } else { JobStarted }),
+            HostResult => Some(CallFailed(MayHaveRun)), CallFailed(_) => Some(CallFailed(MayHaveRun)),
+            _ => None,
+        };
+        let next = self.call_stage(id,stage);
+        Self { ..next, faults: self.faults - 1 }
+    }
+
+    action crash_daemon(self, h: Host) -> State {
+        require self.faults > 0;
+        let d = self.daemons[h];
+        Self { ..self, faults: self.faults - 1,
+            daemons: self.daemons.update(h,Daemon { ..d, socket: Socket { ..d.socket, open: false } }),
+            daemon_waiting: { r for r in self.daemon_waiting if self.runs[r].origin != h },
+            jobs: { id -> self.jobs[id] for id in { job for job in self.jobs.keys() if !targets(self.calls[job],h) } } }
+    }
+
+    action crash_session(self, r: Request) -> State {
+        require self.faults > 0 && r in self.runs.keys() && self.runs[r].pending;
+        Self { ..self, faults: self.faults - 1, runs: self.runs.update(r,Run { ..self.runs[r], pending: false }) }
+    }
+
+    action drain(self) -> State {
+        any {
+            any r in self.runs.keys() { any { self.route_run(r), self.dispatch(r), self.worker_reply(r), self.wall_time(r), self.session_deadline(r) } },
+            any id in self.calls.keys() { any { self.call_mcp(id), self.call_host(id), self.start_bash(id), self.finish_bash(id),
+                self.bash_done(id), self.call_deadline(id), self.deliver_tool_reply(id) } },
+            any (h,event) in self.events { self.socket_event(h,event) }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.drain(), self.unpair(), any h: Host { any {
+            self.drop_relay(h), self.reconnect(h), self.crash_daemon(h), any script in SCRIPTS { self.execute(h,script) }
+        } }, any r in self.runs.keys() { any { self.lose_run_message(r), self.crash_session(r) } },
+            any id in self.calls.keys() { self.lose_call_message(id) },
+            any (h,event) in self.events { self.lose_socket_event(h,event) } }
+    }
+
+    fn bash_only_on_own_macs(self) -> Bool {
+        all i in (0..self.commands.len()) { let cmd = self.commands[i]; cmd.account == owner(cmd.target) }
+    }
+    fn grants_only_from_their_account(self) -> Bool {
+        all i in (0..self.mcp.len()) {
+            let call = self.mcp[i];
+            any j in (0..self.log.len()) { self.log[j].id == call.id && self.log[j].account == call.grant }
+        }
+    }
+    fn grants_stay_in_the_cloud(self) -> Bool { all h: Host { self.daemons[h].grant == None } }
+    fn no_third_party_call_runs_twice(self) -> Bool {
+        self.mcp.len() == { self.mcp[i].id for i in (0..self.mcp.len()) }.len()
+    }
+    fn revoked_macs_run_nothing_new(self) -> Bool {
+        all i in (0..self.commands.len()) { !self.commands[i].sent_after_unpair }
+    }
+    fn scripts_stay_within_limit(self) -> Bool {
+        all r in self.runs.keys() { { i for i in (0..self.log.len()) if self.log[i].id.0 == r }.len() <= 2 }
+    }
+    fn no_command_runs_twice(self) -> Bool {
+        self.commands.len() == { self.commands[i].id for i in (0..self.commands.len()) }.len()
+    }
+    fn every_call_is_logged(self) -> Bool {
+        let logged = { self.log[i].id for i in (0..self.log.len()) };
+        { self.commands[i].id for i in (0..self.commands.len()) } <= logged &&
+            { self.mcp[i].id for i in (0..self.mcp.len()) } <= logged
+    }
+    fn apps_state_stays_in_the_account(self) -> Bool { self.ingress.copied_runs == {} }
+    fn sessions_get_an_answer() -> Temporal {
+        leads_to(|s: State| any r in s.runs.keys() { s.runs[r].pending },
+            |s: State| all r in s.runs.keys() { !s.runs[r].pending })
+    }
+}
+
+model apps {
+    const SCRIPTS = {Linear, StudioBash, LaptopBash, WorkbenchBash, LinearThenStudio, ThreeBash};
+    const CLIENTS = {Laptop,Workbench};
+    const INIT_CONNECTED = true;
+    const REQUESTS = 1;
+    const FLAPS = 1;
+    const FLAPPING_HOSTS = {};
+    const FAULTS = 1;
+    const ALLOW_UNPAIR = true;
+    const CHECK_CONNECTION = true;
+    const CHECK_HOST_ACCOUNT = true;
+    const ACCOUNT_GRANTS = true;
+    const PRIVATE_GRANTS = true;
+    const RETRY_MCP = false;
+    const RETRY_BASH = false;
+    const CHECK_REVOKED = true;
+    const CALL_LIMIT = 2;
+    const LOG_CALLS = true;
+    const INGRESS_COPIES_RUN = false;
+    const SESSION_DEADLINE = true;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::bash_only_on_own_macs, State::grants_only_from_their_account, State::grants_stay_in_the_cloud,
+        State::no_third_party_call_runs_twice, State::revoked_macs_run_nothing_new, State::scripts_stay_within_limit,
+        State::no_command_runs_twice, State::every_call_is_logged, State::apps_state_stays_in_the_account];
+    properties = [State::sessions_get_an_answer];
+    fairness = [weakly_fair(State::drain)];
+}
+
+model studio_relay {
+    ..apps;
+    const CLIENTS = {Laptop};
+    const SCRIPTS = {StudioBash};
+    const FLAPPING_HOSTS = {Studio};
+    const FLAPS = 2;
+}
+model laptop_relay {
+    ..apps;
+    const CLIENTS = {Laptop};
+    const SCRIPTS = {Linear};
+    const FLAPPING_HOSTS = {Laptop};
+    const FLAPS = 2;
+    const ALLOW_UNPAIR = false;
+}
+model workbench_starts_offline {
+    ..apps;
+    const CLIENTS = {Workbench};
+    const SCRIPTS = {Linear, WorkbenchBash};
+    const INIT_CONNECTED = false;
+    const FLAPPING_HOSTS = {Workbench};
+    const FLAPS = 2;
+    const ALLOW_UNPAIR = false;
+}
+model concurrent_sessions {
+    ..apps;
+    const SCRIPTS = {Linear, StudioBash};
+    const REQUESTS = 2;
+    const FLAPS = 0;
+    const ALLOW_UNPAIR = false;
+}
+model cross_account_bash {
+    ..apps;
+    const CHECK_CONNECTION = false;
+    const CHECK_HOST_ACCOUNT = false;
+    expect = invariant(State::bash_only_on_own_macs);
+}
+model wrong_grant {
+    ..apps;
+    const ACCOUNT_GRANTS = false;
+    expect = invariant(State::grants_only_from_their_account);
+}
+model grant_on_mac {
+    ..apps;
+    const PRIVATE_GRANTS = false;
+    expect = invariant(State::grants_stay_in_the_cloud);
+}
+model retries_mcp {
+    ..apps;
+    const RETRY_MCP = true;
+    expect = invariant(State::no_third_party_call_runs_twice);
+}
+model dispatch_to_unpaired_mac {
+    ..apps;
+    const CHECK_REVOKED = false;
+    expect = invariant(State::revoked_macs_run_nothing_new);
+}
+model permits_a_third_call {
+    ..apps;
+    const SCRIPTS = {ThreeBash};
+    const CALL_LIMIT = 3;
+    expect = invariant(State::scripts_stay_within_limit);
+}
+model retries_bash {
+    ..apps;
+    const RETRY_BASH = true;
+    expect = invariant(State::no_command_runs_twice);
+}
+model command_without_log {
+    ..apps;
+    const SCRIPTS = {StudioBash};
+    const LOG_CALLS = false;
+    expect = invariant(State::every_call_is_logged);
+}
+model socket_owner_copies_runs {
+    ..apps;
+    const INGRESS_COPIES_RUN = true;
+    expect = invariant(State::apps_state_stays_in_the_account);
+}
+model session_has_no_deadline {
+    ..laptop_relay;
+    const SESSION_DEADLINE = false;
+    expect = property(State::sessions_get_an_answer);
+}

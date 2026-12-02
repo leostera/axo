@@ -1,0 +1,6 @@
+# The manifests for these languages are in subdirectories, not at the repository root.
+[project]
+languages = ["rust", "typescript", "swift", "csharp", "python"]
+
+[rules]
+packs = ["rust", "typescript", "swift", "csharp", "python", "structure"]

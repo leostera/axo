@@ -1,0 +1,249 @@
+// RFD0027: delete an archived transcript only after the cloud holds it whole.
+// Reopen restores the transcript before Pi starts. Two lines with immutable
+// identities; no divergence/cuts here (those belong to session-sync).
+const CONFIRMED_WHOLE: Bool;
+const RECORD_BEFORE_DELETE: Bool;
+const KEEP_WHILE_REOPENING: Bool;
+const FAULTS: Int;
+
+type Reopen = | NotReopening | Fetching | Ready
+// Reliable by default; only the three replies have explicit loss transitions.
+// Each payload has at most one pending copy: each request sends once, and retries
+// after a timeout use a new round/attempt. Deliveries can overtake each other.
+type Message = | Sync(Int) | SyncReply(Int, Int) | Append(Int, Int, Int)
+             | Appended(Int, Int) | Fetch(Int) | Fetched(Int, Seq<Int>)
+
+struct State {
+    file: Option<Seq<Int>>,
+    history: Seq<Int>,
+    cloud: Seq<Int>,
+    archived: Bool,
+    pi: Bool,
+    cursor: Int,
+    in_cloud: Bool,
+    known: Option<Int>,
+    round: Int,
+    syncing: Bool,
+    appending: Bool,
+    evicting: Bool,
+    reopening: Reopen,
+    attempt: Int,
+    undone: Int,
+    archives: Int,
+    reopens: Int,
+    request_timeouts: Int,
+    fetch_timer: Bool,
+    request_timer: Bool,
+    faults: Int,
+    pending: Set<Message>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            file: Some([1]), history: [1], cloud: [], archived: false, pi: true,
+            cursor: 0, in_cloud: false, known: None, round: 0, syncing: false,
+            appending: false, evicting: false, reopening: NotReopening, attempt: 0,
+            undone: 0, archives: 0, reopens: 0, request_timeouts: 0,
+            fetch_timer: false, request_timer: false, faults: FAULTS, pending: {},
+        }
+    }
+
+    fn matches_cursor(self, lines: Seq<Int>) -> Bool {
+        lines.len() == self.cursor && self.cursor <= self.history.len() &&
+            all i in 0..self.cursor { lines[i] == self.history[i] }
+    }
+
+    fn file_matches_cursor(self) -> Bool {
+        match self.file { Some(lines) => self.matches_cursor(lines), None => false }
+    }
+
+    action pi_writes(self) -> State {
+        require self.pi && self.history.len() < 2;
+        require let Some(lines) = self.file;
+        require lines.len() < 2;
+        let line = self.history.len() + 1;
+        Self { ..self, file: Some(lines.push(line)), history: self.history.push(line) }
+    }
+
+    action archive(self) -> State {
+        require self.pi && self.archives < 2;
+        Self { ..self, pi: false, archived: true, archives: self.archives + 1 }
+    }
+
+    action reopen(self) -> State {
+        require self.archived && self.reopening == NotReopening && !self.evicting && self.reopens < 2;
+        let s = Self { ..self, reopens: self.reopens + 1 };
+        if !self.in_cloud || self.file_matches_cursor() {
+            Self { ..s, reopening: Ready }
+        } else {
+            let attempt = self.attempt + 1;
+            Self { ..s, attempt, reopening: Fetching, fetch_timer: true,
+                pending: s.pending | {Fetch(attempt)} }
+        }
+    }
+
+    action handshake(self) -> State {
+        require self.known == None && !self.syncing;
+        let round = self.round + 1;
+        Self { ..self, round, syncing: true, appending: false, request_timer: true,
+            pending: self.pending | {Sync(round)} }
+    }
+
+    action upload(self) -> State {
+        require !self.appending && !self.in_cloud;
+        require let Some(lines) = self.file;
+        require let Some(known) = self.known;
+        require known < lines.len();
+        Self { ..self, appending: true, request_timer: true,
+            pending: self.pending | {Append(self.round, known, lines[known])} }
+    }
+
+    action request_timeout(self) -> State {
+        require self.request_timer && self.request_timeouts < 2;
+        Self { ..self, known: None, syncing: false, appending: false,
+            request_timer: false, request_timeouts: self.request_timeouts + 1 }
+    }
+
+    // The eviction holds the catalog lock through both phases.
+    action evict(self) -> State {
+        require self.archived && !self.pi && !self.evicting && !self.in_cloud;
+        require !KEEP_WHILE_REOPENING || self.reopening == NotReopening;
+        require let Some(lines) = self.file;
+        require lines.len() > 0;
+        require !CONFIRMED_WHOLE || (self.cursor == lines.len() && self.known == Some(lines.len()));
+        if RECORD_BEFORE_DELETE { Self { ..self, evicting: true, in_cloud: true } }
+        else { Self { ..self, evicting: true, file: None } }
+    }
+
+    action evicted(self) -> State {
+        require self.evicting;
+        if RECORD_BEFORE_DELETE { Self { ..self, evicting: false, file: None } }
+        else { Self { ..self, evicting: false, in_cloud: true } }
+    }
+
+    action fetch_timeout(self) -> State {
+        require self.fetch_timer;
+        Self { ..self, reopening: NotReopening, fetch_timer: false }
+    }
+
+    action reopened(self) -> State {
+        require self.reopening == Ready && !self.evicting;
+        if self.in_cloud && !self.file_matches_cursor() {
+            Self { ..self, reopening: NotReopening, undone: self.undone + 1 }
+        } else {
+            Self { ..self, reopening: NotReopening, in_cloud: false,
+                archived: false, pi: self.file != None }
+        }
+    }
+
+    action deliver(self, message: Message) -> State {
+        require message in self.pending;
+        let s = Self { ..self, pending: self.pending - {message} };
+        match message {
+            Sync(round) => Self { ..s, pending: s.pending | {SyncReply(round, s.cloud.len())} },
+            SyncReply(round, count) => {
+                let readable = match s.file { Some(lines) => !s.in_cloud && count <= lines.len(), None => false };
+                if round == s.round {
+                    Self { ..s, syncing: false, known: Some(count), request_timer: false,
+                        cursor: if readable { count } else { s.cursor } }
+                } else { s }
+            },
+            Append(round, from, line) => {
+                let cloud = if from == s.cloud.len() { s.cloud.push(line) } else { s.cloud };
+                Self { ..s, cloud, pending: s.pending | {Appended(round, cloud.len())} }
+            },
+            Appended(round, count) => {
+                if round == s.round {
+                    Self { ..s, appending: false, known: Some(count), cursor: count, request_timer: false }
+                } else { s }
+            },
+            Fetch(attempt) => Self { ..s, pending: s.pending | {Fetched(attempt, s.cloud)} },
+            Fetched(attempt, lines) => {
+                if s.reopening != Fetching || attempt != s.attempt { s }
+                else if s.in_cloud && s.matches_cursor(lines) {
+                    Self { ..s, file: Some(lines), reopening: Ready, fetch_timer: false }
+                } else {
+                    Self { ..s, reopening: NotReopening, fetch_timer: false }
+                }
+            },
+        }
+    }
+
+    fn lossy_reply(message: Message) -> Bool {
+        match message { SyncReply(_, _) => true, Appended(_, _) => true, Fetched(_, _) => true, _ => false }
+    }
+
+    action lose_reply(self, message: Message) -> State {
+        require self.faults > 0 && message in self.pending && State::lossy_reply(message);
+        Self { ..self, faults: self.faults - 1, pending: self.pending - {message} }
+    }
+
+    action crash(self) -> State {
+        require self.faults > 0;
+        Self { ..self, faults: self.faults - 1, known: None, syncing: false, appending: false,
+            evicting: false, reopening: NotReopening, request_timer: false, fetch_timer: false }
+    }
+
+    action deliver_pending(self) -> State { any m in self.pending { self.deliver(m) } }
+    action lose_pending(self) -> State { any m in self.pending { self.lose_reply(m) } }
+
+    action next(self) -> State {
+        any { self.pi_writes(), self.archive(), self.reopen(), self.handshake(), self.upload(),
+            self.request_timeout(), self.evict(), self.evicted(), self.fetch_timeout(), self.reopened(),
+            self.deliver_pending(), self.lose_pending(), self.crash() }
+    }
+
+    // With the input/fault budgets every run eventually exhausts the pending work
+    // (no supply of new messages independent of those budgets). Grouping normal
+    // deliveries therefore introduces no infinite starvation of one message.
+    fn fairness() -> Fairness {
+        [weakly_fair(State::handshake), weakly_fair(State::upload), weakly_fair(State::request_timeout),
+         weakly_fair(State::evict), weakly_fair(State::evicted), weakly_fair(State::fetch_timeout),
+         weakly_fair(State::reopened), weakly_fair(State::deliver_pending)]
+    }
+
+    fn nothing_lost(self) -> Bool {
+        all i in 0..self.history.len() {
+            (i < self.cloud.len() && self.cloud[i] == self.history[i]) ||
+            (match self.file { Some(lines) => i < lines.len() && lines[i] == self.history[i], None => false })
+        }
+    }
+    fn pi_has_its_transcript(self) -> Bool { !self.pi || self.file == Some(self.history) }
+    fn deleted_is_recorded(self) -> Bool { self.file != None || self.in_cloud }
+    fn reopen_not_undone(self) -> Bool { self.undone == 0 }
+    fn reopen_opens() -> Temporal {
+        leads_to(|s: State| s.reopening != NotReopening, |s: State| s.reopening == NotReopening)
+    }
+    fn idle(self) -> Bool { self.reopening == NotReopening && !self.evicting }
+}
+
+model archived_in_the_cloud {
+    const CONFIRMED_WHOLE = true;
+    const RECORD_BEFORE_DELETE = true;
+    const KEEP_WHILE_REOPENING = true;
+    const FAULTS = 1;
+    init = State::init;
+    next = State::next;
+    fairness = State::fairness;
+    terminal = State::idle;
+    invariants = [State::nothing_lost, State::pi_has_its_transcript,
+        State::deleted_is_recorded, State::reopen_not_undone];
+    properties = [State::reopen_opens];
+}
+
+model evict_unconfirmed {
+    ..archived_in_the_cloud;
+    const CONFIRMED_WHOLE = false;
+    expect = invariant(State::nothing_lost);
+}
+model delete_before_recording {
+    ..archived_in_the_cloud;
+    const RECORD_BEFORE_DELETE = false;
+    expect = invariant(State::deleted_is_recorded);
+}
+model evict_while_reopening {
+    ..archived_in_the_cloud;
+    const KEEP_WHILE_REOPENING = false;
+    expect = invariant(State::reopen_not_undone);
+}

@@ -14,7 +14,7 @@ A Session's records live in R2, in the `axo-sessions` bucket, as write-once ATXF
 
 Each ATXF record carries its Pi line in `native`, so nothing is lost while ATXF on its own still drops data. A cut never deletes a line R2 has not given back: those lines go to a side table first. Keys carry a generation, so a SessionDO rebuilt after losing its storage writes beside the old one, never over it.
 
-This ships in three releases: store segments, then read from them, then drop lines. The design is modelled in [`specs/sessions/storage-in-r2.ts`](../../specs/sessions/storage-in-r2.ts).
+This ships in three releases: store segments, then read from them, then drop lines. The design is modelled in [`specs/sessions/storage-in-r2.spock`](../../specs/sessions/storage-in-r2.spock).
 
 ## Motivation
 
@@ -227,7 +227,7 @@ Reading history costs a Class B operation per range ($0.36 per million), less wh
   - a wiped object (a new SessionDO name standing for it) writes under a new generation;
   - backfill arms each row once.
 - **End to end:** `tests/session-storage-e2e.test.ts` with a real axod. A Session is written, cut, evicted on the Mac and dropped in the SessionDO. It reads back on the phone path, and restores from R2 alone.
-- **Spec:** `feynman check sessions/storage-in-r2` in CI, with `sources` as the code lands.
+- **Spec:** `specs/sessions/storage-in-r2.spock` in `//specs:spock_test`; its scenario traces run in `//specs:conformance_test`.
 
 ## Drawbacks
 

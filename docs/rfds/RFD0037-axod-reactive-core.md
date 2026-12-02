@@ -14,7 +14,7 @@ Everything inside axod waits for a cause, on one tokio runtime. A cause is a mes
 
 ## Current state (2026-11-10, 0.49)
 
-- **Built as written:** the uploader waits for causes, with FSEvents through `notify` (`crates/axo-relay/src/sync/watch.rs`; `specs/sessions/upload-wakes.ts`). Each child has an exit watch on tokio's SIGCHLD stream (`crates/axo-pty/src/exit.rs`, `WatchedChild`). The host heartbeats every 60 s (`HEARTBEAT_INTERVAL` in `crates/axo-relay/src/relay.rs`) against a 150 s lease (`LIMITS.leaseMs` in `packages/axo-api/src/contracts.ts`), and a newer socket from the same Mac replaces the old route (`packages/axo-api-worker/tests/mac-socket.test.ts`). The Mac app is pushed events on `axo.session.events.stream` (`crates/axo-server/src/event_stream.rs`, `AxodEventStream.swift`), and `axo.session.subscribe`, `axo.session.events.next` and `axo.session.unsubscribe` answer method-not-found (`crates/axod/tests/conformance/daemon.rs`). PTY output pumps are `AsyncFd` tasks. The side-car's start is watched through `notify` and its child's exit (`crates/axod-infer`).
+- **Built as written:** the uploader waits for causes, with FSEvents through `notify` (`crates/axo-relay/src/sync/watch.rs`; `specs/sessions/upload-wakes.spock`). Each child has an exit watch on tokio's SIGCHLD stream (`crates/axo-pty/src/exit.rs`, `WatchedChild`). The host heartbeats every 60 s (`HEARTBEAT_INTERVAL` in `crates/axo-relay/src/relay.rs`) against a 150 s lease (`LIMITS.leaseMs` in `packages/axo-api/src/contracts.ts`), and a newer socket from the same Mac replaces the old route (`packages/axo-api-worker/tests/mac-socket.test.ts`). The Mac app is pushed events on `axo.session.events.stream` (`crates/axo-server/src/event_stream.rs`, `AxodEventStream.swift`), and `axo.session.subscribe`, `axo.session.events.next` and `axo.session.unsubscribe` answer method-not-found (`crates/axod/tests/conformance/daemon.rs`). PTY output pumps are `AsyncFd` tasks. The side-car's start is watched through `notify` and its child's exit (`crates/axod-infer`).
 - **Superseded by RFD0041:** step 5 (`StateChanges`, `wait_for_state`, `Interrupt`), process inspection and `pi_recovery` in step 2, the transcript lock's `EVFILT_PROC` wake, and the bridge, attachment and reaper threads in step 6. Session tasks and the lifeline removed what those waits were for.
 - **Superseded by RFD0042:** the relay's request bridges that step 5 kept as blocked threads, and sign-in's `poll(2)` listener. Both are futures now.
 - **Still a timer that is not the point:** waiting for a transcript's writer lock retries every 5 ms until its deadline (`crates/axo-agent/src/lock.rs`). `flock` cannot be awaited, and since RFD0041 removed the `EVFILT_PROC` wake, nothing reports a release. The wait happens only at a Pi's launch.
@@ -58,7 +58,7 @@ Each child axod spawns (a shell's program, Pi, the inference side-car; inspectio
 
 As first built (0.38 to 0.43) this was one thread per child blocked in `waitid`: 113 of axod's 132 threads on a working Mac.
 
-### Step 1: the uploader waits for a cause (`specs/sessions/upload-wakes.ts`)
+### Step 1: the uploader waits for a cause (`specs/sessions/upload-wakes.spock`)
 
 A turn runs only when woken by:
 
@@ -90,7 +90,7 @@ Checked with `feynman check sessions/upload-wakes --depth 40`: every property ho
 - Pi's start (`pi_recovery`, 50ms) waits on the Session state's `watch` channel for the pane to run or fail.
 - The transcript lock (`lock.rs`, 5ms and 100ms) has no wake-up: `flock` can't be awaited. When the holder is a Pi axod knows, its exit (kqueue `EVFILT_PROC`) wakes the wait; otherwise the bounded retry stays, as a deadline. The 250ms window after a fork that has not exec'd yet stays a 5ms retry: nothing reports an exec.
 
-### Step 3: the host lease (`specs/relay/host-lease.ts`)
+### Step 3: the host lease (`specs/relay/host-lease.spock`)
 
 - axod heartbeats every 60 seconds (`HEARTBEAT_INTERVAL`).
 - The HostDO keeps a route for 150 seconds without one (`LIMITS.leaseMs`): two heartbeats and a deadline. A test pins `leaseMs >= 2 × heartbeat + deadline`.

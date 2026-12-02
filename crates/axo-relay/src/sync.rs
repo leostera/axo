@@ -1,4 +1,4 @@
-//! Session sync (RFD0018, Upload; modelled in `specs/sessions/session-sync.ts`).
+//! Session sync (RFD0018, Upload; modelled in `specs/sessions/session-sync.spock`).
 //!
 //! Once paired, Axod uploads every Session's Pi transcript, open or archived, whether or not a
 //! client is watching. On every connect it sends `axo.host.sync`, a manifest of every Session
@@ -15,7 +15,7 @@
 //!
 //! This runs as a task on axod's runtime, reading transcripts on the blocking pool, and reaches the cloud
 //! through `RelayChannel`. It waits for a cause, never for a tick (RFD0037,
-//! `specs/sessions/upload-wakes.ts`): a Session event or a new socket (`SyncWaker`), the kernel
+//! `specs/sessions/upload-wakes.spock`): a Session event or a new socket (`SyncWaker`), the kernel
 //! reporting a write to an open transcript (`TranscriptWatch`), its own commit when there is more
 //! to send, or a retry's deadline.
 

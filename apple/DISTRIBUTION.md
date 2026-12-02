@@ -99,7 +99,7 @@ bazel test //specs:push_test //packages/axo-api-worker:apns_test \
   //apple/AxoClient:AxoClientTests //bazel/apple:distribution_preflight_test
 ```
 
-`//specs:push_test` explicitly uses the installed owned-Mac Bun runtime; it fails if unavailable.
+`//specs:push_test` runs the finite admission models with the Bazel-pinned Spock checker; it does not use a global Bun installation.
 Native development launch may set `AXO_PUSH_TEST_RUN_ID` to copy only the fixed non-secret
 `Documents/axo-push-test.json` report. An `enrolled` status is not delivery: only a received status
 or direct on-device observation establishes receipt. Do not export the OS notification contents,

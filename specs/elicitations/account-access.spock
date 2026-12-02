@@ -1,0 +1,100 @@
+// RFD0079: authenticated relay, no device enrollment.
+// Rejected no-ops are omitted; the counters bound effective steps and observation-only events.
+type Step = | SignOut | ForeignAccount | MachineCaller | RevokeHost | ReplaceHost | Expire | Answer
+
+struct State {
+    signed_in: Bool,
+    same_account: Bool,
+    human: Bool,
+    active_host: Bool,
+    current_generation: Bool,
+    pending: Bool,
+    accepted: Int,
+    unauthorized: Bool,
+    used: Map<Step, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            signed_in: true,
+            same_account: true,
+            human: true,
+            active_host: true,
+            current_generation: true,
+            pending: true,
+            accepted: 0,
+            unauthorized: false,
+            used: { step -> 0 for step: Step },
+        }
+    }
+
+    action sign_out(self) -> State {
+        require self.used[SignOut] < 1;
+        let used = self.used.update(SignOut, self.used[SignOut] + 1);
+        Self { ..self, used, signed_in: false }
+    }
+
+    action foreign_account(self) -> State {
+        require self.used[ForeignAccount] < 1;
+        let used = self.used.update(ForeignAccount, self.used[ForeignAccount] + 1);
+        Self { ..self, used, same_account: false }
+    }
+
+    action machine_caller(self) -> State {
+        require self.used[MachineCaller] < 1;
+        let used = self.used.update(MachineCaller, self.used[MachineCaller] + 1);
+        Self { ..self, used, human: false }
+    }
+
+    action revoke_host(self) -> State {
+        require self.used[RevokeHost] < 1;
+        let used = self.used.update(RevokeHost, self.used[RevokeHost] + 1);
+        Self { ..self, used, active_host: false }
+    }
+
+    action replace_host(self) -> State {
+        require self.used[ReplaceHost] < 1;
+        let used = self.used.update(ReplaceHost, self.used[ReplaceHost] + 1);
+        Self { ..self, used, current_generation: false }
+    }
+
+    action expire(self) -> State {
+        require self.used[Expire] < 1;
+        let used = self.used.update(Expire, self.used[Expire] + 1);
+        Self { ..self, used, pending: false }
+    }
+
+    action answer(self) -> State {
+        require self.used[Answer] < 2;
+        let used = self.used.update(Answer, self.used[Answer] + 1);
+        require self.pending && self.authorized();
+        Self { ..self, used, accepted: self.accepted + 1, pending: false, unauthorized: !self.authorized() }
+    }
+
+    action next(self) -> State {
+        any {
+            self.sign_out(),
+            self.foreign_account(),
+            self.machine_caller(),
+            self.revoke_host(),
+            self.replace_host(),
+            self.expire(),
+            self.answer(),
+        }
+    }
+
+    fn authorized(self) -> Bool {
+        self.signed_in && self.same_account && self.human && self.active_host && self.current_generation
+    }
+
+    fn accountAndHumanBoundary(self) -> Bool { !self.unauthorized }
+    fn settleOnce(self) -> Bool { self.accepted <= 1 }
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    invariants = [State::accountAndHumanBoundary, State::settleOnce];
+    deadlock = false;
+}

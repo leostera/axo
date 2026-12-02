@@ -45,7 +45,7 @@ Omitting limits preserves the five-minute/100-call/four-concurrent defaults. Eac
 
 - Malformed limits execute no script or tool. Defaults and each ceiling have protocol/MCP regression tests.
 - Admission/call/concurrency limits are enforced account-side, including parallel calls, queued calls, thrown/caught errors and detached promises.
-- Closing a run prevents further dispatch; owned cleanup remains responsible for termination. The bounded logical protocol in `specs/apps/run-limits.ts` models admission, slots, closure and eventual owned cleanup; it does not claim network-fault liveness or cancellation delivery guarantees.
+- Closing a run prevents further dispatch; owned cleanup remains responsible for termination. The bounded logical protocol in `specs/apps/run-limits.spock` models admission, slots, closure and eventual owned cleanup; it does not claim network-fault liveness or cancellation delivery guarantees.
 - Output uses actual UTF-8 JSON bytes, including multibyte strings and logs; no partial successful values on overflow.
 - Isolated Worker/relay/daemon tests exercise a short timeout, command-group cleanup, no delayed marker write, subsequent-call recovery, concurrent runs and cancellation isolation. Existing inference ownership and independent-judge tests remain gates.
 

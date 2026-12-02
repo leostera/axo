@@ -1,0 +1,144 @@
+// RFD0037: heartbeat every 60 seconds, lease 150 seconds. As in host-lease.ts
+// a live socket is assumed to renew on time; a lease alarm only changes a
+// silent route. The alarm's effect is modeled without a wall clock.
+const HEARTBEAT_SECONDS: Int = 60;
+const LEASE_SECONDS: Int = 150;
+const NEWEST_WINS: Bool;
+const LEASE_EXPIRES: Bool;
+const RECONNECTS: Int = 2;
+
+type Socket = | Connecting | Waiting | Connected | PoweredOff
+
+struct State {
+    socket: Socket,
+    conn: Int,
+    closed: Int,
+    route: Int,
+    online: Bool,
+    fenced: Int,
+    silent: Bool,
+    drops: Int,
+    refusals: Int,
+    open: Option<Int>,
+    accepted: Set<Int>,
+    refused: Option<Int>,
+    closes: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { socket: Connecting, conn: 0, closed: 0, route: 0,
+            online: false, fenced: 0, silent: true, drops: 0, refusals: 0,
+            open: None, accepted: {}, refused: None, closes: {} }
+    }
+
+    action drop_silently(self) -> State {
+        require self.socket == Connected && self.drops < RECONNECTS;
+        Self { ..self, socket: Connecting, silent: true, drops: self.drops + 1 }
+    }
+
+    action power_off(self) -> State {
+        require self.socket != PoweredOff;
+        Self { ..self, socket: PoweredOff, silent: true }
+    }
+
+    action connect(self) -> State {
+        require self.socket == Connecting;
+        // The refusal mutant needs only its first refusal to falsify safety.
+        require self.refusals == 0;
+        let conn = self.conn + 1;
+        Self { ..self, socket: Waiting, conn, silent: false, open: Some(conn) }
+    }
+
+    action open(self) -> State {
+        require let Some(conn) = self.open;
+        if self.online && !NEWEST_WINS {
+            Self { ..self, open: None, refused: Some(conn) }
+        } else {
+            Self { ..self, open: None, route: conn, online: true,
+                fenced: self.route,
+                accepted: self.accepted | {conn},
+                closes: if self.online { self.closes | {self.route} } else { self.closes } }
+        }
+    }
+
+    action accept(self) -> State {
+        let conn = one_of(self.accepted);
+        let received = Self { ..self, accepted: self.accepted - {conn} };
+        if self.socket != PoweredOff && conn == self.conn && conn > self.closed {
+            Self { ..received, socket: Connected, silent: false }
+        } else { received }
+    }
+
+    action refuse(self) -> State {
+        require let Some(conn) = self.refused;
+        let received = Self { ..self, refused: None };
+        if self.socket != PoweredOff && conn == self.conn {
+            Self { ..received, socket: Connecting, refusals: self.refusals + 1 }
+        } else { received }
+    }
+
+    action close(self) -> State {
+        let conn = one_of(self.closes);
+        let received = Self { ..self, closes: self.closes - {conn} };
+        if self.socket != PoweredOff && conn == self.conn && conn > self.closed {
+            Self { ..received, socket: Connecting, closed: conn, silent: true }
+        } else { received }
+    }
+
+    action expire(self) -> State {
+        require self.online && self.silent && LEASE_EXPIRES;
+        Self { ..self, fenced: self.route, online: false, closes: self.closes | {self.route} }
+    }
+
+    action next(self) -> State {
+        any { self.drop_silently(), self.power_off(), self.connect(), self.open(),
+            self.accept(), self.refuse(), self.close(), self.expire() }
+    }
+
+    fn reconnects_are_never_refused(self) -> Bool { self.refusals == 0 }
+
+    fn old_sockets_stay_fenced(self) -> Bool { !self.online || self.route > self.fenced }
+
+    fn a_mac_that_reconnects_is_online() -> Temporal {
+        leads_to(|s: State| s.socket != PoweredOff && s.socket != Connected,
+            |s: State| s.socket == PoweredOff || (s.online && s.route == s.conn))
+    }
+
+    fn a_silent_mac_goes_offline() -> Temporal {
+        leads_to(|s: State| s.socket == PoweredOff, |s: State| !s.online)
+    }
+
+    fn done(self) -> Bool {
+        self.socket == PoweredOff && (!self.online || !LEASE_EXPIRES) &&
+            self.open == None && self.accepted.len() == 0 && self.closes.len() == 0
+    }
+}
+
+fn heartbeat_fits_lease() -> Bool { 2 * HEARTBEAT_SECONDS < LEASE_SECONDS }
+
+model host_lease {
+    const NEWEST_WINS = true;
+    const LEASE_EXPIRES = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::done;
+    assumptions = [heartbeat_fits_lease];
+    invariants = [State::reconnects_are_never_refused, State::old_sockets_stay_fenced];
+    properties = [State::a_mac_that_reconnects_is_online, State::a_silent_mac_goes_offline];
+    fairness = [weakly_fair(State::connect), weakly_fair(State::open),
+        weakly_fair(State::accept), weakly_fair(State::refuse), weakly_fair(State::close),
+        weakly_fair(State::expire)];
+}
+
+model refuses_replacement {
+    ..host_lease;
+    const NEWEST_WINS = false;
+    expect = invariant(State::reconnects_are_never_refused);
+}
+
+model retains_silent_route {
+    ..host_lease;
+    const LEASE_EXPIRES = false;
+    expect = property(State::a_silent_mac_goes_offline);
+}

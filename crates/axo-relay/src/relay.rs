@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn the_heartbeat_is_the_clouds_and_fits_twice_in_its_lease() {
-        // RFD0037 (specs/relay/host-lease.ts): a live Mac never loses its route.
+        // RFD0037 (specs/relay/host-lease.spock): a live Mac never loses its route.
         let heartbeat = Duration::from_millis(cloud_limit("heartbeatMs"));
         let lease = Duration::from_millis(cloud_limit("leaseMs"));
         let deadline = Duration::from_millis(cloud_limit("deadlineMs"));

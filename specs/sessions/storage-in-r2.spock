@@ -1,0 +1,512 @@
+// RFD0044: SessionDO retains each line until a write-once segment in R2 has
+// been read back. Cuts move not-yet-verified lines to the old epoch's side table.
+const OUTBOX: Bool;
+const CUT_KEEPS_UNSTORED: Bool;
+const ONE_ALARM: Bool;
+const COMMIT_ARMS: Bool;
+const GENERATIONS: Bool;
+const READ_BACK_BEFORE_DROP: Bool;
+const CHECKPOINTS: Bool;
+const BACKFILL: Bool;
+
+type Line = | Normal(Int) | Refused(Int) | Rewritten(Int) | Corrupt | Missing
+// Each record carries its native line. Typed segments preserve byte equality
+// without requiring the model to implement the ATXF encoder or R2 key parser.
+type Segment = | Header(Int) | Records(Int, Int, Int)
+type Body = | Ancestry(Int, Int) | Native(Seq<Line>)
+type Key = (Int, Segment);
+type Upload = | Idle | Append(Int, Int, Seq<Line>) | Appended(Int, Int) | Truncate(Int) | Truncated(Int)
+type R2Message = | Put(Int, Key, Body) | Stored(Int, Bool) | Get(Int, Key) | Got(Int, Option<Body>) | Failed(Int)
+
+struct Epoch {
+    parent: Int,
+    keep: Int,
+    through: Int,
+    dropped: Int,
+    header_saved: Bool,
+}
+struct Entry { generation: Int, epoch: Int, cursor: Int, line: Line }
+struct Host { file: Seq<Line>, written: Int, epoch: Int, acked: Int, rewrote: Bool, refused: Bool }
+struct Session {
+    generation: Int,
+    epoch: Int,
+    epochs: Map<Int, Epoch>,
+    lines: Map<Int, Line>,
+    cut: Map<(Int, Int), Line>,
+    translated: Int,
+    stream: Option<Int>,
+    stopped: Bool,
+    saved: Set<Int>,
+    outbox: Option<Segment>,
+    awaiting: Option<Int>,
+    stored_unread: Option<Segment>,
+    alarm: Bool,
+    refused: Bool,
+    truth: Seq<Line>,
+}
+struct State {
+    host: Host,
+    upload: Upload,
+    session: Session,
+    ledger: Set<Entry>,
+    lost_on_wipe: Set<Entry>,
+    bucket: Map<Key, Body>,
+    r2: Set<R2Message>,
+    fault_available: Bool,
+    eviction_available: Bool,
+}
+
+fn min(a: Int, b: Int) -> Int { {a, b}.min() }
+fn max(a: Int, b: Int) -> Int { {a, b}.max() }
+fn prefix(lines: Seq<Line>, n: Int) -> Seq<Line> {
+    if n <= 0 || lines.len() == 0 { [] }
+    else { [lines.head()] ++ prefix(lines.tail(), n - 1) }
+}
+fn suffix(lines: Seq<Line>, n: Int) -> Seq<Line> {
+    if n <= 0 || lines.len() == 0 { lines }
+    else { suffix(lines.tail(), n - 1) }
+}
+fn is_refused(line: Line) -> Bool { match line { Refused(_) => true, _ => false } }
+fn key(generation: Int, segment: Segment) -> Key { (if GENERATIONS { generation } else { 0 }, segment) }
+fn fresh(generation: Int) -> Session {
+    Session { generation, epoch: 1, epochs: {1 -> Epoch { parent: 0, keep: 0, through: 0,
+            dropped: 0, header_saved: false }}, lines: {}, cut: {}, translated: 0, stream: None,
+        stopped: false, saved: {0}, outbox: None, awaiting: None, stored_unread: None,
+        alarm: false, refused: false, truth: [] }
+}
+
+impl Session {
+    fn length(self) -> Int { self.truth.len() }
+    fn held(self, epoch: Int, cursor: Int) -> Line {
+        if epoch == self.epoch {
+            if cursor in self.lines.keys() { self.lines[cursor] } else { Missing }
+        } else if (epoch, cursor) in self.cut.keys() { self.cut[(epoch, cursor)] }
+        else { Missing }
+    }
+    fn last_ready(self, epoch: Int) -> Int {
+        if epoch == self.epoch { min(self.translated, self.length()) }
+        else { ({c for (e, c) in self.cut.keys() if e == epoch} | {0}).max() }
+    }
+    fn next_in_epoch(self, epoch: Int) -> Option<Segment> {
+        let ep = self.epochs[epoch];
+        let last = self.last_ready(epoch);
+        if !ep.header_saved && (ep.keep > 0 || last > ep.through) { Some(Header(epoch)) }
+        else if last > ep.through { Some(Records(epoch, ep.through + 1, min(last, ep.through + 2))) }
+        else { None }
+    }
+    fn next_segment(self) -> Option<Segment> {
+        match self.next_in_epoch(1) {
+            Some(seg) => Some(seg),
+            None => { if self.epoch == 2 { self.next_in_epoch(2) } else { None } },
+        }
+    }
+    fn has_work(self) -> Bool {
+        !self.refused && (self.next_segment() != None || self.outbox != None || self.stored_unread != None)
+    }
+    fn arm_for_work(self) -> Session { Self { ..self, alarm: self.alarm || self.has_work() } }
+    fn has_refused_line(self) -> Bool { any c in self.lines.keys() { is_refused(self.lines[c]) } }
+    fn key(self, segment: Segment) -> Key { key(self.generation, segment) }
+    fn body(self, segment: Segment) -> Body {
+        match segment {
+            Header(epoch) => Ancestry(self.epochs[epoch].keep, self.epochs[epoch].parent),
+            Records(epoch, from, to) => {
+                let first = self.held(epoch, from);
+                Native(if from == to { [first] } else { [first, self.held(epoch, to)] })
+            },
+        }
+    }
+    fn drop_through(self, epoch: Int, to: Int) -> Session {
+        let ep = self.epochs[epoch];
+        Self { ..self, epochs: self.epochs.update(epoch, Epoch { ..ep, dropped: max(ep.dropped, to) }),
+            cut: { (e, c) -> self.cut[(e, c)] for (e, c) in {(e, c) for (e, c) in self.cut.keys() if e != epoch || c > to} },
+            lines: if epoch != self.epoch { self.lines }
+                else { ({ c -> self.lines[c] for c in {c for c in self.lines.keys() if c > to} }) } }
+    }
+}
+
+fn covers(segment: Segment, epoch: Int, cursor: Int) -> Bool {
+    match segment { Records(e, from, to) => e == epoch && from <= cursor && cursor <= to, _ => false }
+}
+fn native_at(bucket: Map<Key, Body>, k: Key, cursor: Int) -> Line {
+    match (k.1, bucket[k]) {
+        (Records(_, from, _), Native(lines)) => lines[cursor - from],
+        _ => Missing,
+    }
+}
+fn restore_suffix(bucket: Map<Key, Body>, generation: Int, epoch: Int, lines: Seq<Line>, remaining: Set<Segment>) -> Option<Seq<Line>> {
+    if remaining.len() == 0 { Some(lines) }
+    else {
+        let next = { seg for seg in remaining if match seg {
+            Records(_, from, _) => from == lines.len() + 1,
+            _ => false,
+        } };
+        if next.len() != 1 { None }
+        else {
+            let seg = choose seg in next { true };
+            match bucket[key(generation, seg)] {
+                Native(batch) => restore_suffix(bucket, generation, epoch, lines ++ batch, remaining - {seg}),
+                _ => None,
+            }
+        }
+    }
+}
+fn restore(bucket: Map<Key, Body>, generation: Int, epoch: Int) -> Option<Seq<Line>> {
+    let header = key(generation, Header(epoch));
+    if !(header in bucket.keys()) { None }
+    else {
+        match bucket[header] {
+            Ancestry(keep, parent) => {
+                let inherited: Option<Seq<Line>> = if keep == 0 { Some([]) }
+                    else {
+                        match restore(bucket, generation, parent) {
+                            Some(lines) => { if lines.len() >= keep { Some(prefix(lines, keep)) } else { None } },
+                            None => None,
+                        }
+                    };
+                let segments = {seg for (g, seg) in bucket.keys() if g == header.0 && match seg {
+                    Records(e, _, _) => e == epoch, _ => false,
+                }};
+                match inherited {
+                    Some(lines) => restore_suffix(bucket, generation, epoch, lines, segments),
+                    None => None,
+                }
+            },
+            _ => None,
+        }
+    }
+}
+fn matches_at(lines: Option<Seq<Line>>, cursor: Int, line: Line) -> Bool {
+    match lines { Some(ls) => cursor <= ls.len() && ls[cursor - 1] == line, None => false }
+}
+
+impl State {
+    action init() -> State {
+        let file: Seq<Line> = if BACKFILL { [Normal(1), Normal(2), Normal(3)] } else { [] };
+        let s = fresh(0);
+        let n = file.len();
+        State { host: Host { file, written: n, epoch: 1, acked: n, rewrote: false, refused: false }, upload: Idle,
+            session: Session { ..s, lines: {c -> file[c - 1] for c in 1..=n}, truth: file, translated: n, alarm: BACKFILL },
+            ledger: {Entry { generation: 0, epoch: 1, cursor: c, line: file[c - 1] } for c in 1..=n},
+            lost_on_wipe: {}, bucket: {}, r2: {}, fault_available: true, eviction_available: true }
+    }
+    action write(self) -> State {
+        require self.host.file.len() < 3;
+        let written = self.host.written + 1;
+        Self { ..self, host: Host { ..self.host, written, file: self.host.file.push(Normal(written)) } }
+    }
+    action write_refused(self) -> State {
+        require self.host.file.len() < 3 && !self.host.refused;
+        let written = self.host.written + 1;
+        Self { ..self, host: Host { ..self.host, written, refused: true, file: self.host.file.push(Refused(written)) } }
+    }
+    action upload(self) -> State {
+        let from = self.host.acked;
+        require self.upload == Idle && from < self.host.file.len();
+        Self { ..self, upload: Append(self.host.epoch, from, prefix(suffix(self.host.file, from), 2)) }
+    }
+    action rewrite(self) -> State {
+        require self.upload == Idle && !self.host.rewrote && self.host.acked >= 1;
+        let keep = self.host.acked - 1;
+        let written = self.host.written + 1;
+        Self { ..self, host: Host { ..self.host, acked: keep, written, rewrote: true,
+            file: prefix(self.host.file, keep).push(Rewritten(written)) }, upload: Truncate(keep) }
+    }
+    action append(self) -> State {
+        require let Append(epoch, from, batch) = self.upload;
+        let s = self.session;
+        if epoch != s.epoch || from != s.length() {
+            Self { ..self, upload: Appended(s.epoch, s.length()) }
+        } else {
+            let ledger = self.ledger | {Entry { generation: s.generation, epoch, cursor: from + i + 1,
+                line: batch[i] } for i in 0..batch.len()};
+            let lines = s.lines.update(from + 1, batch[0]);
+            let lines = if batch.len() > 1 { lines.update(from + 2, batch[1]) } else { lines };
+            let s = Session { ..s, lines, truth: s.truth ++ batch };
+            let s = if s.stream == Some(s.translated) { self.translate(s) } else { Session { ..s, alarm: true } };
+            Self { ..self, ledger, session: Session { ..s, alarm: s.alarm || COMMIT_ARMS }, upload: Appended(epoch, s.length()) }
+        }
+    }
+    action truncate(self) -> State {
+        require let Truncate(keep) = self.upload;
+        let s = self.session;
+        if keep > s.length() { Self { ..self, upload: Appended(s.epoch, s.length()) } }
+        else {
+            let old = s.epochs[s.epoch];
+            let cut = if CUT_KEEPS_UNSTORED {
+                ({ (e, c) -> s.lines[c] for (e, c) in {(s.epoch, c) for c in s.lines.keys() if c > old.dropped} })
+            } else { s.cut };
+            let epoch = s.epoch + 1;
+            let ep = Epoch { parent: s.epoch, keep, through: keep, dropped: min(keep, old.dropped), header_saved: false };
+            let session = Session { ..s, epoch, epochs: s.epochs.update(epoch, ep), cut,
+                lines: { c -> s.lines[c] for c in {c for c in s.lines.keys() if c <= keep} }, truth: prefix(s.truth, keep),
+                translated: min(s.translated, keep), stream: None, stopped: false,
+                saved: {c for c in s.saved if c <= keep}, alarm: true };
+            Self { ..self, session, upload: Truncated(epoch) }
+        }
+    }
+    action uploaded(self) -> State {
+        require self.upload != Idle;
+        match self.upload {
+            Appended(epoch, n) => Self { ..self, upload: Idle,
+                host: Host { ..self.host, epoch, acked: min(n, self.host.file.len()) } },
+            Truncated(epoch) => Self { ..self, upload: Idle, host: Host { ..self.host, epoch } },
+            _ => { require false; self },
+        }
+    }
+
+    fn segment_line(self, s: Session, cursor: Int) -> Line {
+        let ep = s.epochs[s.epoch];
+        let epoch = if ep.parent != 0 && cursor <= ep.keep { ep.parent } else { s.epoch };
+        let keys = { (g, seg) for (g, seg) in self.bucket.keys() if
+            g == s.key(Header(epoch)).0 && covers(seg, epoch, cursor) };
+        if keys.len() == 0 { Missing }
+        else { native_at(self.bucket, choose k in keys { true }, cursor) }
+    }
+    fn translate(self, s: Session) -> Session {
+        if s.stopped || s.translated >= s.length() { s }
+        else {
+            let checkpoint = if CHECKPOINTS { {c for c in s.saved if c <= s.translated}.max() } else { 0 };
+            let resumed = s.stream == Some(s.translated) || all c in (checkpoint + 1)..=s.translated {
+                c in s.lines.keys() || (CHECKPOINTS && self.segment_line(s, c) != Missing)
+            };
+            let blocked = { c for c in (s.translated + 1)..=s.length() if
+                !(c in s.lines.keys()) || is_refused(s.lines[c]) };
+            if !resumed { Session { ..s, stopped: true, stream: None } }
+            else if blocked.len() > 0 { Session { ..s, stopped: true, stream: None, translated: blocked.min() - 1 } }
+            else { Session { ..s, translated: s.length(), stream: Some(s.length()) } }
+        }
+    }
+    // Only one forgotten call can survive the single-fault budget. Reuse the
+    // primary request id only after its previous message has left the network.
+    fn next_request(self) -> Int { if self.r2.len() == 0 { 1 } else { 2 } }
+    fn begin_r2(self, s: Session, message: R2Message) -> State {
+        Self { ..self, session: Session { ..s, awaiting: Some(self.next_request()) }, r2: self.r2 | {message} }
+    }
+    action alarm(self) -> State {
+        require self.session.alarm && self.session.awaiting == None;
+        let s = Session { ..self.session, alarm: false };
+        if !s.stopped && s.translated < s.length() {
+            let s = self.translate(s);
+            Self { ..self, session: if ONE_ALARM { s.arm_for_work() } else { s } }
+        } else if s.refused { Self { ..self, session: s } }
+        else {
+            match s.stored_unread {
+                Some(seg) => self.begin_r2(s, Get(self.next_request(), s.key(seg))),
+                None => {
+                    let segment = if s.outbox == None { s.next_segment() } else { s.outbox };
+                    match segment {
+                        None => Self { ..self, session: s },
+                        Some(seg) => {
+                            let s = if OUTBOX { Session { ..s, outbox: Some(seg) } } else { s };
+                            self.begin_r2(s, Put(self.next_request(), s.key(seg), s.body(seg)))
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    fn recorded(self, id: Int, same: Bool) -> State {
+        if self.session.awaiting != Some(id) { self }
+        else {
+            let s = self.session;
+            let segment = if s.outbox == None { s.next_segment() } else { s.outbox };
+            let s = Session { ..s, outbox: None, awaiting: None };
+            if !same { Self { ..self, session: Session { ..s, refused: true } } }
+            else {
+                let s = match segment {
+                    None => s,
+                    Some(Header(epoch)) => {
+                        let ep = Epoch { ..s.epochs[epoch], header_saved: true };
+                        Session { ..s, epochs: s.epochs.update(epoch, ep) }.arm_for_work()
+                    },
+                    Some(Records(epoch, from, to)) => {
+                        let ep = s.epochs[epoch];
+                        let ep = Epoch { ..ep, through: max(ep.through, to) };
+                        let s = Session { ..s, epochs: s.epochs.update(epoch, ep),
+                            saved: if CHECKPOINTS && epoch == s.epoch { s.saved | {to} } else { s.saved } };
+                        let s = if READ_BACK_BEFORE_DROP { Session { ..s, stored_unread: Some(Records(epoch, from, to)) } }
+                                else { s.drop_through(epoch, to) };
+                        s.arm_for_work()
+                    },
+                };
+                Self { ..self, session: s }
+            }
+        }
+    }
+    fn read_back(self, id: Int, body: Option<Body>) -> State {
+        if self.session.awaiting != Some(id) { self }
+        else {
+            let segment = self.session.stored_unread;
+            let s = Session { ..self.session, awaiting: None, stored_unread: None };
+            let s = match segment {
+                Some(Records(epoch, from, to)) => {
+                    let equal = match body {
+                        Some(Native(lines)) => lines.len() == to - from + 1 && all i in 0..lines.len() {
+                            let held = s.held(epoch, from + i);
+                            held == Missing || held == lines[i]
+                        },
+                        _ => false,
+                    };
+                    if equal { s.drop_through(epoch, to).arm_for_work() }
+                    else { Session { ..s, refused: true } }
+                },
+                _ => s,
+            };
+            Self { ..self, session: s }
+        }
+    }
+    fn take_r2(self, m: R2Message) -> State { Self { ..self, r2: self.r2 - {m} } }
+    fn put_object(self, id: Int, key: Key, body: Body, corrupt: Bool) -> State {
+        if key in self.bucket.keys() {
+            Self { ..self, r2: self.r2 | {Stored(id, self.bucket[key] == body)} }
+        } else {
+            let body = if corrupt {
+                match body { Native(lines) => Native(lines.update(0, Corrupt)), _ => body }
+            } else { body };
+            Self { ..self, bucket: self.bucket.update(key, body), r2: self.r2 | {Stored(id, true)} }
+        }
+    }
+    action deliver_r2(self, message: R2Message) -> State {
+        require message in self.r2;
+        let s = self.take_r2(message);
+        match message {
+            Put(id, key, body) => s.put_object(id, key, body, false),
+            Get(id, key) => {
+                let body = if key in s.bucket.keys() { Some(s.bucket[key]) } else { None };
+                Self { ..s, r2: s.r2 | {Got(id, body)} }
+            },
+            Stored(id, same) => s.recorded(id, same),
+            Got(id, body) => s.read_back(id, body),
+            Failed(id) => {
+                if s.session.awaiting == Some(id) { Self { ..s, session: Session { ..s.session, awaiting: None, alarm: true } } }
+                else { s }
+            },
+        }
+    }
+    action lose_r2(self, message: R2Message) -> State {
+        require self.fault_available && message in self.r2;
+        let request: Option<Int> = match message { Put(id, _, _) => Some(id), Get(id, _) => Some(id),
+            Stored(id, _) => Some(id), _ => None };
+        require let Some(id) = request;
+        let s = self.take_r2(message);
+        Self { ..s, fault_available: false, r2: s.r2 | {Failed(id)} }
+    }
+    action put_wrong(self, message: R2Message) -> State {
+        require self.fault_available && message in self.r2;
+        require let Put(id, key, body) = message;
+        let s = self.take_r2(message);
+        let s = Self { ..s, fault_available: false };
+        s.put_object(id, key, body, true)
+    }
+    action evict(self) -> State {
+        require self.eviction_available && self.session.stream != None && self.session.awaiting == None;
+        Self { ..self, eviction_available: false, session: Session { ..self.session, stream: None } }
+    }
+    action crash(self) -> State {
+        require self.fault_available && self.session.awaiting != None;
+        Self { ..self, fault_available: false,
+            session: Session { ..self.session, awaiting: None, stream: None, alarm: true } }
+    }
+    action wipe(self) -> State {
+        require self.fault_available;
+        let s = self.session;
+        let lost = {e for e in self.ledger if e.generation == s.generation &&
+            (!(e.epoch in s.epochs.keys()) || e.cursor > s.epochs[e.epoch].through)};
+        Self { ..self, session: fresh(s.generation + 1), fault_available: false, lost_on_wipe: self.lost_on_wipe | lost }
+    }
+    action bucket_delivery(self) -> State { any m in self.r2 { self.deliver_r2(m) } }
+    action bucket_fault(self) -> State { any m in self.r2 { any { self.lose_r2(m), self.put_wrong(m) } } }
+    action next(self) -> State {
+        any { self.write(), self.write_refused(), self.upload(), self.rewrite(), self.append(), self.truncate(),
+            self.uploaded(), self.alarm(), self.bucket_delivery(), self.bucket_fault(), self.evict(), self.crash(), self.wipe() }
+    }
+
+    fn readable_at(self, c: Int) -> Line {
+        let line = self.session.held(self.session.epoch, c);
+        if line == Missing { self.segment_line(self.session, c) } else { line }
+    }
+    fn available(self, e: Entry) -> Bool {
+        let s = self.session;
+        (e.generation == s.generation &&
+            (s.held(e.epoch, e.cursor) == e.line || (e.epoch == s.epoch && self.readable_at(e.cursor) == e.line)
+            || (e.epoch < s.epoch && s.epochs[s.epoch].keep >= e.cursor && s.held(s.epoch, e.cursor) == e.line)))
+        || matches_at(restore(self.bucket, e.generation, e.epoch), e.cursor, e.line)
+    }
+    fn no_record_lost(self) -> Bool { all e in self.ledger - self.lost_on_wipe { self.available(e) } }
+    fn reads_are_faithful(self) -> Bool {
+        all c in 1..=self.session.length() { self.readable_at(c) == self.session.truth[c - 1] }
+    }
+    fn segments_are_faithful(self) -> Bool {
+        let s = self.session;
+        s.has_work() || s.awaiting != None || s.refused || s.stopped || s.translated < s.length() ||
+            all e in self.ledger { e.generation != s.generation ||
+                matches_at(restore(self.bucket, e.generation, e.epoch), e.cursor, e.line) }
+    }
+    fn objects_never_change(self, after: State) -> Bool {
+        let corrupt = any k in after.bucket.keys() {
+            match after.bucket[k] { Native(lines) => any i in 0..lines.len() { lines[i] == Corrupt }, _ => false }
+        };
+        (all k in self.bucket.keys() { k in after.bucket.keys() && self.bucket[k] == after.bucket[k] }) &&
+            (corrupt || !after.session.refused)
+    }
+    fn never_forgotten(self) -> Bool { !self.session.has_work() || self.session.alarm || self.session.awaiting != None }
+    fn translation_catches_up() -> Temporal {
+        leads_to(|s: State| s.session.translated < s.session.length() && !s.session.has_refused_line(),
+                 |s: State| s.session.translated == s.session.length() || s.session.has_refused_line())
+    }
+    fn catches_up() -> Temporal {
+        leads_to(|s: State| s.session.has_work() && !s.session.has_refused_line(),
+                 |s: State| !s.session.has_work() || s.session.refused)
+    }
+    fn not_restored_after_cut(self) -> Bool {
+        let s = self.session;
+        !(s.epoch == 2 && !s.has_work() && s.length() > 0 && s.lines.len() == 0 && s.cut.len() == 0 &&
+            restore(self.bucket, s.generation, 1) != None && restore(self.bucket, s.generation, 2) != None)
+    }
+}
+
+model storage_in_r2 {
+    const OUTBOX = true;
+    const CUT_KEEPS_UNSTORED = true;
+    const ONE_ALARM = true;
+    const COMMIT_ARMS = true;
+    const GENERATIONS = true;
+    const READ_BACK_BEFORE_DROP = true;
+    const CHECKPOINTS = true;
+    const BACKFILL = false;
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::append), weakly_fair(State::truncate), weakly_fair(State::uploaded),
+        strongly_fair(State::alarm), weakly_fair(State::bucket_delivery)];
+    invariants = [State::no_record_lost, State::reads_are_faithful, State::segments_are_faithful, State::never_forgotten];
+    step_properties = [State::objects_never_change];
+    properties = [State::translation_catches_up, State::catches_up];
+    deadlock = false;
+}
+model preexisting_transcript { ..storage_in_r2; const BACKFILL = true; }
+// Reachability is checked by demanding a counterexample to its negation.
+model restored_after_cut {
+    ..storage_in_r2;
+    invariants = [State::no_record_lost, State::reads_are_faithful, State::segments_are_faithful,
+        State::never_forgotten, State::not_restored_after_cut];
+    expect = invariant(State::not_restored_after_cut);
+}
+model no_outbox {
+    ..storage_in_r2;
+    const OUTBOX = false;
+    invariants = [State::segments_are_faithful];
+    step_properties = [];
+    expect = invariant(State::segments_are_faithful);
+}
+model discard_cut_lines { ..storage_in_r2; const CUT_KEEPS_UNSTORED = false; expect = invariant(State::no_record_lost); }
+model no_alarm_rearm { ..storage_in_r2; const ONE_ALARM = false; expect = invariant(State::never_forgotten); }
+model no_commit_alarm { ..storage_in_r2; const COMMIT_ARMS = false; expect = invariant(State::never_forgotten); }
+model reused_keys { ..storage_in_r2; const GENERATIONS = false; expect = step_property(State::objects_never_change); }
+model drop_before_reading {
+    ..storage_in_r2;
+    const READ_BACK_BEFORE_DROP = false;
+    invariants = [State::reads_are_faithful, State::no_record_lost];
+    expect = invariant(State::reads_are_faithful);
+}
+model no_checkpoint { ..storage_in_r2; const CHECKPOINTS = false; expect = property(State::translation_catches_up); }

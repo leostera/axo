@@ -1,0 +1,68 @@
+// axod process ownership. Removing repetition caps on lifecycle events covers arbitrary pin races.
+type Phase = | Awake | Exiting | Starting | Dormant | Unavailable | Closed
+struct State {
+    pinned: Bool, open: Bool, phase: Phase, running: Int, candidate: Bool, restart: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { pinned: false, open: true, phase: Awake, running: 1, candidate: false, restart: false }
+    }
+    action pin(self) -> State { Self { ..self, pinned: true } }
+    action unpin(self) -> State { Self { ..self, pinned: false } }
+    action selectIdle(self) -> State {
+        Self { ..self, candidate: self.open && self.phase == Awake && !self.pinned }
+    }
+    action admitSleep(self) -> State {
+        require self.open && self.candidate && !self.pinned && self.phase == Awake;
+        Self { ..self, phase: Exiting }
+    }
+    action reconcile(self) -> State {
+        require self.open && self.pinned;
+        if self.phase == Exiting { Self { ..self, restart: true } }
+        else if self.phase == Dormant || self.phase == Unavailable { Self { ..self, phase: Starting } }
+        else { self }
+    }
+    action exit(self) -> State {
+        require self.phase == Exiting;
+        Self { ..self, running: 0, restart: false, phase: if self.restart { Starting } else { Dormant } }
+    }
+    action launch(self) -> State {
+        require self.phase == Starting;
+        Self { ..self, running: self.running + 1, phase: Awake }
+    }
+    action crash(self) -> State {
+        require self.phase == Awake;
+        Self { ..self, running: 0, phase: Unavailable }
+    }
+    action restore(self) -> State {
+        require self.open;
+        Self { ..self, running: 0, restart: false, phase: if self.pinned { Starting } else { Dormant } }
+    }
+    action close(self) -> State { Self { ..self, open: false, phase: Closed, running: 0, restart: false } }
+    action next(self) -> State {
+        any { self.pin(), self.unpin(), self.selectIdle(), self.admitSleep(), self.reconcile(),
+            self.exit(), self.launch(), self.crash(), self.restore(), self.close() }
+    }
+    fn oneProcess(self) -> Bool { self.running <= 1 }
+    fn closeWins(self) -> Bool { !self.open ==> (self.phase == Closed && self.running == 0) }
+    fn launchWaitsForExit(self) -> Bool {
+        (self.phase == Dormant || self.phase == Unavailable || self.phase == Starting) ==> self.running == 0
+    }
+    action prematureLaunch(self) -> State {
+        Self { ..self, running: self.running + 1, phase: Awake }
+    }
+}
+
+model pins {
+    init = State::init;
+    next = State::next;
+    invariants = [State::oneProcess, State::closeWins, State::launchWaitsForExit];
+    deadlock = false;
+}
+model overlapping_writers {
+    init = State::init;
+    next = State::prematureLaunch;
+    invariants = [State::oneProcess];
+    expect = invariant(State::oneProcess);
+}

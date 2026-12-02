@@ -1,0 +1,49 @@
+// timers.rs: three occurrences, one owned send per slot. No wall clock or network delivery guarantee.
+struct State {
+    closed: Bool, claimed: Bool, slot: Bool, retired: Bool, delivered: Int, afterClose: Int, uncertain: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { closed: false, claimed: false, slot: true, retired: false, delivered: 0, afterClose: 0, uncertain: false }
+    }
+    action tick(self) -> State {
+        require !self.closed && !self.claimed && !self.retired && self.delivered < 3;
+        Self { ..self, claimed: true, afterClose: if self.closed { self.afterClose + 1 } else { self.afterClose } }
+    }
+    action cancel(self) -> State { Self { ..self, closed: true } }
+    action deadline(self) -> State {
+        require self.claimed && !self.uncertain;
+        Self { ..self, uncertain: true, closed: true }
+    }
+    action complete(self) -> State {
+        require self.claimed;
+        Self { ..self, claimed: false, delivered: self.delivered + 1 }
+    }
+    action retire(self) -> State {
+        require self.closed && !self.claimed && !self.retired;
+        Self { ..self, retired: true, slot: false }
+    }
+    action next(self) -> State {
+        any { self.tick(), self.cancel(), self.deadline(), self.complete(), self.retire() }
+    }
+    fn noClaimsAfterClose(self) -> Bool { self.afterClose == 0 }
+    fn ownedSendRetainsSlot(self) -> Bool { self.claimed ==> (self.slot && !self.retired) }
+    fn retiredIsClosedAndEmpty(self) -> Bool { self.retired ==> (self.closed && !self.claimed && !self.slot) }
+    fn closedTimersRetire() -> Temporal { leads_to(|s: State| s.closed, |s: State| s.retired) }
+}
+
+model timer {
+    init = State::init;
+    next = State::next;
+    invariants = [State::noClaimsAfterClose, State::ownedSendRetainsSlot, State::retiredIsClosedAndEmpty];
+    fairness = [weakly_fair(State::complete), weakly_fair(State::retire)];
+    properties = [State::closedTimersRetire];
+    deadlock = false;
+}
+
+model owned_send_never_completes {
+    ..timer;
+    fairness = [weakly_fair(State::retire)];
+    expect = property;
+}
