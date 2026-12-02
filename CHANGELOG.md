@@ -10,6 +10,10 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## Unreleased
 
+## 0.97 (web)
+
+- Codemode uses a code icon instead of the generic tool icon in web chats and shared sessions.
+
 ## 0.96 (web)
 
 - Markdown tables wrap to fit when possible. Wide tables scroll within the message with a visible scrollbar.

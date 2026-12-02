@@ -4,11 +4,7 @@ import type { ChatImage, ToolActivity, ToolInput } from "./transcript.ts";
 import type { ToolGroupPlace } from "./tool-groups.ts";
 import { toolPreview } from "./tool-groups.ts";
 import { highlight } from "./highlight.ts";
-import { Icon, type IconName } from "./icons.tsx";
-
-const toolIcons: Record<ToolActivity["kind"], IconName> = {
-  shell: "terminal", edit: "pencil", file: "doc", search: "search", generic: "wrench",
-};
+import { Icon, toolIcon } from "./icons.tsx";
 
 /**
  * Tells the conversation a row is about to change its size because the reader opened or folded
@@ -56,7 +52,7 @@ export function ToolCard({ tool, working, enter, group }: {
       {group?.title ? <div className="tool-group-title" data-testid="tool-group-title">{group.title}</div> : null}
       <button className="tool-row" aria-expanded={open} onClick={toggle}
         aria-label={`${tool.name}${preview ? ` ${preview}` : ""}${running ? ", running" : ""}`}>
-        <Icon name={toolIcons[tool.kind]} size={16} />
+        <Icon name={toolIcon(tool)} size={16} />
         <span className="tool-name">{tool.name}</span>
         <span className="tool-preview">{preview}</span>
         <span className="tool-status">

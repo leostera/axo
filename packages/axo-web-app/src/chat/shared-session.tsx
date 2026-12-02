@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 import { Markdown, Redactable } from "./message-views.tsx";
-import { Icon, type IconName } from "./icons.tsx";
+import { Icon, toolIcon } from "./icons.tsx";
 import type { ToolActivity, ToolKind, ToolStatus } from "./transcript.ts";
 import "./shared-session.css";
 
@@ -155,7 +155,6 @@ function Time({ at }: { at: number | null }) {
 
 // ---- tool calls ----
 
-const toolIcons: Record<ToolKind, IconName> = { shell: "terminal", edit: "pencil", file: "doc", search: "search", generic: "wrench" };
 /** Output lines shown before "Show all": enough to judge it, short enough to scroll past. */
 const OUTPUT_PREVIEW_LINES = 20;
 
@@ -179,7 +178,7 @@ const ToolStep = memo(function ToolStep({ tool }: { tool: ToolActivity }) {
     <details className={`share-tool share-tool-${tool.status} share-tool-kind-${tool.kind}`}>
       <summary>
         <Icon name="chevronRight" size={14} />
-        <span className="share-tool-icon"><Icon name={toolIcons[tool.kind]} size={15} /></span>
+        <span className="share-tool-icon"><Icon name={toolIcon(tool)} size={15} /></span>
         <span className="share-tool-name">{tool.name}</span>
         <span className="share-tool-summary">{summary ? <Redactable text={tool.kind === "shell" ? `$ ${summary}` : summary} /> : null}</span>
         <span className="share-tool-meta">

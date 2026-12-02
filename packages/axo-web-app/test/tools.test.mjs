@@ -65,6 +65,7 @@ test("tools are rows in a block: a running one shows what it runs, and any opens
     const row = (name) => page.getByRole("button", { name: new RegExp(`^${name}\\b`) });
     // Each row says what it works on.
     await row("read").getByText("src/login.ts · lines 10–59").waitFor();
+    await row("codemode").locator('svg[data-icon="code"]').waitFor();
     await row("codemode").getByText("const files = await tools.bash", { exact: false }).waitFor();
 
     // The running command shows what it runs, and the newest line it printed, before it is opened.

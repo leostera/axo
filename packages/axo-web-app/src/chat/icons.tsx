@@ -1,9 +1,10 @@
 import { BrandIcon } from "./brand-icon.tsx";
+import type { ToolActivity, ToolKind } from "./transcript.ts";
 
 /** The few symbols the chat uses, drawn after their SF Symbols counterparts on the phone. */
 export type IconName =
   | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
-  | "close" | "terminal" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown"
+  | "close" | "terminal" | "code" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown"
   | "micSlash" | "waveform" | "stopFill" | "sparkles" | "closeCircle" | "share" | "question" | "moon" | "signOut" | "plug" | "mail" | "chevronLeft" | "chevronRight" | "calendar" | "folder" | "table" | "contacts" | "presentation" | "checklist" | "video" | "cloud" | "paperclip"
   | "pin" | "pinFill" | "plus" | "mic" | "camera" | "photo" | "chevronDown" | "restart"
   | "bell" | "macStudio" | "macMini" | "desktop" | "tower" | "linux" | "windows";
@@ -33,6 +34,7 @@ const paths: Record<IconName, string> = {
   check: "m5 12 5 5L20 7",
   close: "M6 6l12 12M18 6 6 18",
   terminal: "M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 5 3 3-3 3m5 0h5",
+  code: "m8 6-5 6 5 6m8-12 5 6-5 6m-2-14-4 16",
   pencil: "M4 20h4L19 9l-4-4L4 16v4Zm9-13 4 4M13 20h7",
   doc: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Zm0 0v5h5M9 13h6m-6 4h6",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm5-2 5 5",
@@ -70,6 +72,14 @@ const paths: Record<IconName, string> = {
   chevronRight: "m9 5 7 7-7 7",
   mail: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 1 8 7 8-7",
 };
+
+const toolIcons: Record<ToolKind, IconName> = {
+  shell: "terminal", edit: "pencil", file: "doc", search: "search", generic: "wrench",
+};
+
+export function toolIcon(tool: Pick<ToolActivity, "name" | "kind">): IconName {
+  return tool.name === "codemode" || tool.name === "mcpScript" ? "code" : toolIcons[tool.kind];
+}
 
 /** Drawn filled, as their ".fill" SF Symbols are. */
 const filled: ReadonlySet<IconName> = new Set(["stopFill", "sparkles", "pinFill"]);
