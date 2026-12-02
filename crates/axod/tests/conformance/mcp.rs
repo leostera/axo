@@ -240,6 +240,64 @@ fn an_agent_starts_names_and_prompts_another_session() {
 }
 
 #[test]
+fn ping_defaults_to_self_and_leaves_an_active_pi_alone() {
+    let axod = Axod::start();
+    let (session, id) = first_session(&axod);
+    let mut mcp = Mcp::start(&axod, &id);
+    let pid = support::pane(&session, "pi")["processId"].as_i64().unwrap();
+    assert!(pid > 0);
+
+    assert_eq!(
+        mcp.ok("session_ping", json!({})),
+        json!({"wakeRequested": false})
+    );
+    let after = axod.sessions().into_iter().find(|s| s["id"] == id).unwrap();
+    assert_eq!(support::pane(&after, "pi")["processId"], pid);
+    assert!(
+        !axod.pi_log().contains("SENT:"),
+        "ping must not send a prompt"
+    );
+}
+
+#[test]
+fn fork_defaults_to_self_and_copies_history_into_an_independent_session() {
+    let axod = Axod::start();
+    let (parent, id) = first_session(&axod);
+    let mut mcp = Mcp::start(&axod, &id);
+    let mut events = axod.subscribe(json!({"sessionId": id}));
+    let seed = "MCP fork history fixture";
+    let prompted = mcp.ok("session_prompt", json!({"sessionId":"self", "text":seed}));
+    assert_eq!(prompted["accepted"], true, "{prompted}");
+    events.wait_for("the parent turn to finish", |event| {
+        (event["type"] == "pi.event" && event["name"] == "agent.end").then_some(())
+    });
+    let parent_file = parent["piSessionFile"].as_str().unwrap();
+    let parent_history = std::fs::read_to_string(parent_file).unwrap();
+    assert!(parent_history.contains(seed), "{parent_history}");
+
+    let child = mcp.ok("session_fork", json!({}));
+    assert!(child["id"].is_string(), "{child}");
+    assert_ne!(child["id"], parent["id"]);
+    assert_eq!(child["folder"], parent["folder"]);
+    let child_file = child["piSessionFile"].as_str().unwrap();
+    assert_ne!(child_file, parent_file);
+    let child_history = std::fs::read_to_string(child_file).unwrap();
+    let (header, records) = child_history.split_once('\n').unwrap();
+    let header: Value = serde_json::from_str(header).unwrap();
+    assert_eq!(header["id"], child["id"]);
+    assert_eq!(records, parent_history.split_once('\n').unwrap().1);
+    assert_eq!(
+        std::fs::read_to_string(parent_file).unwrap(),
+        parent_history
+    );
+    assert_eq!(
+        axod.pi_log().matches("SENT:").count(),
+        1,
+        "fork must not replay the prompt"
+    );
+}
+
+#[test]
 fn an_agent_opens_types_into_reads_and_closes_a_terminal() {
     // Exercise the transport, not the person's interactive shell startup/configuration.
     let axod = Axod::with(support::Options {
