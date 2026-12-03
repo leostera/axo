@@ -226,6 +226,11 @@ button:disabled { cursor: default; }
 .pending-actions button { padding: 0; border: 0; color: var(--blue); background: none; font-size: 12px; }
 
 .markdown { display: flex; min-width: 0; flex-direction: column; gap: 14px; font-size: 16.5px; line-height: 1.45; overflow-wrap: anywhere; }
+/* Keep wide formulas inside the message, including in narrow bubbles and shared chats. */
+.md-inline-math { display: inline-block; max-width: 100%; overflow-x: auto; vertical-align: middle; }
+.md-equation { min-width: 0; max-width: 100%; overflow-x: auto; padding-block: 0.25em; }
+.md-equation .katex-display { width: max-content; min-width: 100%; margin: 0; }
+.md-equation:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .markdown.thinking { color: var(--secondary); font-size: 14px; }
 .user-bubble .markdown { gap: 9px; font-size: inherit; line-height: inherit; }
 .user-bubble .markdown a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }

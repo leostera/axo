@@ -18,8 +18,7 @@ interface SharedSessionSnapshot {
 }
 
 type SharedMessage =
-  | { readonly id: string; readonly role: "user"; readonly text: string; readonly timestamp: number | null }
-  | { readonly id: string; readonly role: "assistant"; readonly text: string; readonly blocks: MarkdownBlock[]; readonly timestamp: number | null }
+  | { readonly id: string; readonly role: "user" | "assistant"; readonly text: string; readonly blocks: MarkdownBlock[]; readonly timestamp: number | null }
   | { readonly id: string; readonly role: "tool"; readonly tool: ToolActivity; readonly timestamp: number | null };
 
 const toolKinds = new Set<ToolKind>(["shell", "edit", "file", "search", "generic"]);
@@ -52,8 +51,8 @@ function parseMessage(value: unknown): SharedMessage | null {
   if (tool === undefined) return null;
   const { id, text, timestamp } = value;
   switch (value.role) {
-    case "user": return { id, role: "user", text, timestamp };
-    case "assistant": return { id, role: "assistant", text, blocks: parseMarkdown(text), timestamp };
+    case "user":
+    case "assistant": return { id, role: value.role, text, blocks: parseMarkdown(text), timestamp };
     case "tool": return tool ? { id, role: "tool", tool, timestamp } : null;
     default: return null;
   }
@@ -111,8 +110,7 @@ function inlinedSnapshot(shareId: string): SharedSessionSnapshot | null {
 // ---- the conversation, as turns ----
 
 type Turn =
-  | { kind: "user"; key: string; text: string; timestamp: number | null }
-  | { kind: "assistant"; key: string; blocks: MarkdownBlock[]; timestamp: number | null }
+  | { kind: "user" | "assistant"; key: string; blocks: MarkdownBlock[]; timestamp: number | null }
   | { kind: "steps"; key: string; tools: { key: string; tool: ToolActivity }[] };
 
 function turnsOf(messages: readonly SharedMessage[]): Turn[] {
@@ -124,10 +122,8 @@ function turnsOf(messages: readonly SharedMessage[]): Turn[] {
       const step = { key: message.id, tool: message.tool };
       if (last?.kind === "steps") last.tools.push(step);
       else turns.push({ kind: "steps", key: message.id, tools: [step] });
-    } else if (message.role === "user") {
-      turns.push({ kind: "user", key: message.id, text: message.text, timestamp: message.timestamp });
     } else {
-      turns.push({ kind: "assistant", key: message.id, blocks: message.blocks, timestamp: message.timestamp });
+      turns.push({ kind: message.role, key: message.id, blocks: message.blocks, timestamp: message.timestamp });
     }
   }
   return turns;
@@ -265,7 +261,7 @@ function TurnView({ turn, assistantName }: { turn: Turn; assistantName: string }
       return (
         <article className="share-turn share-user">
           <div className="share-role"><span className="share-role-dot" />User <Time at={turn.timestamp} /></div>
-          <div className="share-user-text"><Redactable text={turn.text} /></div>
+          <div className="share-user-text"><Markdown blocks={turn.blocks} /></div>
         </article>
       );
     case "assistant":

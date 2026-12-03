@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, lazy, memo, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { inlineSpans, parseMarkdown, type InlineSpan, type MarkdownBlock } from "./markdown.ts";
 import { canAnswerQuestionHere, type ChatMessage, type ChatQuestion } from "./transcript.ts";
 import { type AskedQuestion, type WaitingPrompt } from "./workbench.ts";
@@ -10,7 +10,19 @@ import type { ToolGroupPlace } from "./tool-groups.ts";
 import { noteRender } from "./render-count.ts";
 import type { InputFieldKind } from "@axo/protocol";
 
-/** Bold, italics, links and `code` within a line. Remote images are never fetched. */
+// Most chats contain no equations. Load the typesetter and its local fonts on first use.
+const Typeset = lazy(() => import("./typeset.tsx").catch(() => ({ default: ({ source }: { source: string }) => <>{source}</> })));
+
+function Formula({ text, source, display = false }: { text: string; source: string; display?: boolean }) {
+  const literal = <Redactable text={source} />;
+  const body = text.length > 4096 || source.includes("[redacted:") ? literal :
+    <Suspense fallback={literal}><Typeset text={text} source={source} display={display} /></Suspense>;
+  return display
+    ? <div className="md-equation" role="region" aria-label="Equation" tabIndex={0}>{body}</div>
+    : <span className="md-inline-math">{body}</span>;
+}
+
+/** Inline formatting. Remote images are never fetched. */
 function Inline({ text }: { text: string }) {
   return <Spans spans={inlineSpans(text)} />;
 }
@@ -25,6 +37,7 @@ function Spans({ spans }: { spans: InlineSpan[] }) {
       {spans.map((span, index) => {
         switch (span.kind) {
           case "text": return <span key={index}>{fade ? <Words text={span.text} /> : <Redactable text={span.text} />}</span>;
+          case "math": return <Formula key={index} text={span.text} source={span.source} />;
           case "code": return <code key={index}><Redactable text={span.text} /></code>;
           case "strong": return <strong key={index}><Spans spans={span.children} /></strong>;
           case "emphasis": return <em key={index}><Spans spans={span.children} /></em>;
@@ -91,6 +104,7 @@ export const Markdown = memo(function Markdown({ blocks, thinking = false }: { b
             );
           case "quote": return <blockquote key={index}><Inline text={block.text} /></blockquote>;
           case "rule": return <hr key={index} />;
+          case "math": return <Formula key={index} text={block.text} source={block.source} display />;
           case "code": return <CodeBlock key={index} language={block.language} text={block.text} />;
           case "table":
             return (

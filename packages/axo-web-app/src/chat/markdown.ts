@@ -4,9 +4,12 @@
  * changes and leaves inline formatting to `inlineSpans`. An unclosed fence runs to the end, so a
  * reply that is still arriving never loses its code.
  */
+import { displayMath, maskInline, type MathSpan } from "./markdown-math.ts";
+
 export type ListMarker = { kind: "bullet" } | { kind: "number"; value: number };
 
 export type MarkdownBlock =
+  | MathSpan
   | { kind: "paragraph"; text: string }
   | { kind: "heading"; level: 1 | 2 | 3; text: string }
   | { kind: "listItem"; marker: ListMarker; depth: number; text: string }
@@ -17,6 +20,7 @@ export type MarkdownBlock =
 
 export function parseMarkdown(text: string): MarkdownBlock[] {
   const lines = text.split("\n");
+  const displays = displayMath(lines);
   const blocks: MarkdownBlock[] = [];
   let paragraph: string[] = [];
   let quote: string[] = [];
@@ -40,9 +44,15 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
   while (index < lines.length) {
     const line = lines[index]!;
     const trimmed = line.trim();
+    const math = displays.get(index);
+    let header: string[] | null;
     index += 1;
 
-    if (trimmed.startsWith("```")) {
+    if (math) {
+      flush();
+      blocks.push(math.span);
+      index = math.end;
+    } else if (trimmed.startsWith("```")) {
       flush();
       const language = trimmed.slice(3).trim();
       const code: string[] = [];
@@ -67,12 +77,11 @@ export function parseMarkdown(text: string): MarkdownBlock[] {
     } else if (listItem(line)) {
       flush();
       blocks.push(listItem(line)!);
-    } else if (cells(trimmed) && index < lines.length && isTableSeparator(lines[index]!.trim(), cells(trimmed)!.length)) {
+    } else if (index < lines.length && (header = cells(trimmed)) && isTableSeparator(lines[index]!.trim(), header.length)) {
       flush();
-      const header = cells(trimmed)!;
       index += 1;
       const rows: string[][] = [];
-      while (index < lines.length) {
+      while (index < lines.length && !displays.has(index)) {
         const row = cells(lines[index]!.trim(), 1);
         if (!row) break;
         rows.push(fit(row, header.length));
@@ -121,13 +130,21 @@ function isRule(line: string): boolean {
   return marks.length >= 3 && "-*_".includes(marks[0]!) && [...marks].every(mark => mark === marks[0]);
 }
 
-/** A table row's cells: the line has a pipe; the outer pipes are optional. */
+/** Split at structural pipes, keeping the original math and code source in each cell. */
 function cells(line: string, minimum = 2): string[] | null {
   if (!line.includes("|")) return null;
-  let body = line;
-  if (body.startsWith("|")) body = body.slice(1);
-  if (body.endsWith("|")) body = body.slice(0, -1);
-  const found = body.split("|").map(cell => cell.trim());
+  const mask = /[`$\\]/.test(line) ? maskInline(line).mask : line;
+  if (!mask.includes("|")) return null;
+  const start = mask.startsWith("|") ? 1 : 0;
+  const end = mask.endsWith("|") ? mask.length - 1 : mask.length;
+  const found: string[] = [];
+  let from = start;
+  for (let at = start; at < end; at += 1) {
+    if (mask[at] !== "|") continue;
+    found.push(line.slice(from, at).trim());
+    from = at + 1;
+  }
+  found.push(line.slice(from, end).trim());
   return found.length >= minimum ? found : null;
 }
 
@@ -141,35 +158,60 @@ function fit(row: string[], columns: number): string[] {
 }
 
 /**
- * A run of a line with one look: plain, `code`, or bold, italic and links holding runs of their
+ * A run of a line with one look: plain, code, math, or bold, italic and links holding runs of their
  * own (`**`x`**`, `[`file`](url)`). Links are kept for http and https only; any other target
  * (a relative path, `javascript:`) leaves just the label.
  */
 export type InlineSpan =
+  | MathSpan
   | { kind: "text"; text: string }
   | { kind: "code"; text: string }
   | { kind: "strong"; children: InlineSpan[] }
   | { kind: "emphasis"; children: InlineSpan[] }
   | { kind: "link"; children: InlineSpan[]; href: string };
 
-const inlinePattern = /`([^`]+)`|\*\*(.+?)\*\*|__(.+?)__|\*([^*\s](?:[^*]*[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_]*[^_\s])?)_(?![\w])|\[([^\]]+)\]\(([^)\s]+)\)/g;
+const inlinePattern = /\*\*(.+?)\*\*|__(.+?)__|\*([^*\s](?:[^*]*[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_]*[^_\s])?)_(?![\w])|(?<!\\)\[([^\]]+)\]\(([^)\s]+)\)/dg;
 
 export function inlineSpans(text: string): InlineSpan[] {
-  const spans: InlineSpan[] = [];
-  let last = 0;
-  for (const match of text.matchAll(inlinePattern)) {
-    if (match.index > last) spans.push({ kind: "text", text: text.slice(last, match.index) });
-    const [whole, code, strong, strongAlt, emphasis, emphasisAlt, label, href] = match;
-    if (code !== undefined) spans.push({ kind: "code", text: code });
-    else if (strong !== undefined || strongAlt !== undefined) spans.push({ kind: "strong", children: inlineSpans((strong ?? strongAlt)!) });
-    else if (emphasis !== undefined || emphasisAlt !== undefined) spans.push({ kind: "emphasis", children: inlineSpans((emphasis ?? emphasisAlt)!) });
-    else if (label !== undefined && href !== undefined) {
-      const children = inlineSpans(label);
-      if (/^https?:\/\//i.test(href)) spans.push({ kind: "link", children, href });
-      else spans.push(...children);
-    } else spans.push({ kind: "text", text: whole });
-    last = match.index + whole.length;
+  const { mask, atoms } = maskInline(text);
+  const entries = atoms.entries();
+  let atom = entries.next();
+
+  // All recursive ranges and plain runs are visited in source order.
+  function appendPlain(spans: InlineSpan[], start: number, end: number) {
+    while (!atom.done && atom.value[0] < end) {
+      const [at, { span, end: after }] = atom.value;
+      atom = entries.next();
+      if (at < start) continue;
+      if (at > start) spans.push({ kind: "text", text: text.slice(start, at) });
+      spans.push(span);
+      start = after;
+    }
+    if (start < end) spans.push({ kind: "text", text: text.slice(start, end) });
   }
-  if (last < text.length) spans.push({ kind: "text", text: text.slice(last) });
-  return spans;
+
+  function parse(start: number, end: number): InlineSpan[] {
+    const spans: InlineSpan[] = [];
+    let last = start;
+    for (const match of mask.slice(start, end).matchAll(inlinePattern)) {
+      const [whole, strong, strongAlt, emphasis, emphasisAlt, label] = match.indices!;
+      const at = start + whole![0];
+      const after = start + whole![1];
+      const href = label && text.slice(start + match.indices![6]![0], start + match.indices![6]![1]);
+      // The mask is for labels and prose, not link destinations.
+      if (href && /[)\s]/.test(href)) continue;
+      appendPlain(spans, last, at);
+      const child = strong ?? strongAlt ?? emphasis ?? emphasisAlt ?? label!;
+      const children = parse(start + child[0], start + child[1]);
+      if (strong || strongAlt) spans.push({ kind: "strong", children });
+      else if (emphasis || emphasisAlt) spans.push({ kind: "emphasis", children });
+      else if (href && /^https?:\/\//i.test(href)) spans.push({ kind: "link", children, href });
+      else spans.push(...children);
+      last = after;
+    }
+    appendPlain(spans, last, end);
+    return spans;
+  }
+
+  return parse(0, text.length);
 }

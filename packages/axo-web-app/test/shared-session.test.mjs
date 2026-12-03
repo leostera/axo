@@ -27,7 +27,7 @@ const snapshot = {
   model: { provider: "anthropic", id: "claude-opus-4-5", name: "Claude Opus 4.5" },
   publishedAt: "2026-10-16T12:00:00.000Z",
   messages: [
-    { id: "u1", role: "user", text: "Publish this with token [redacted:api-key]", timestamp: 1_760_616_000_000, tool: null, images: [] },
+    { id: "u1", role: "user", text: "Publish this with token [redacted:api-key]. What is $a^2$?", timestamp: 1_760_616_000_000, tool: null, images: [] },
     { id: "a1#0", role: "tool", text: "", timestamp: 1_760_616_000_000, images: [], tool: { callId: "t0", name: "axo_set_title", kind: "generic", subtitle: null, command: null, status: "completed", output: "Session named 🔗 axo: share sessions.", outputTruncated: false } },
     bash("a1#1", "ls ~/axo", "README.md"),
     { id: "a1#2", role: "assistant", text: "Done. **Redacted** before upload.\n\n```ts\nconst answer: number = 42; // the answer\n```", timestamp: 1_760_616_300_000, tool: null, images: [] },
@@ -35,7 +35,9 @@ const snapshot = {
     bash("a2#1", "false", "", "failed"),
     bash("a2#2", "true", ""),
     bash("a2#3", "echo [redacted:local-filesystem-path]", "ok"),
-    { id: "a3#0", role: "assistant", text: ["All four ran.", narrowTable, wideTable].join("\n\n"), timestamp: 1_760_616_600_000, tool: null, images: [] },
+    { id: "a3#0", role: "assistant", text: ["All four ran.", narrowTable, wideTable, String.raw`\[
+\frac{1}{2} + ${"x+".repeat(70)}y
+\]`].join("\n\n"), timestamp: 1_760_616_600_000, tool: null, images: [] },
   ],
 };
 
@@ -102,6 +104,11 @@ test("a shared session renders read-only from its published snapshot", { timeout
     // Ordinary tables wrap even long unbroken values. Wide tables scroll within their own frame.
     await page.setViewportSize({ width: 390, height: 800 });
     const tables = page.getByRole("region", { name: "Table", exact: true });
+    await page.locator(".share-user math msup").waitFor({ state: "attached" });
+    const equation = page.getByRole("region", { name: "Equation", exact: true });
+    await equation.locator("math mfrac").waitFor({ state: "attached" });
+    await page.evaluate(() => document.fonts.ready);
+    assert.ok(await equation.evaluate(el => el.scrollWidth > el.clientWidth), "a wide equation scrolls within its frame");
     assert.equal(await tables.count(), 2);
     assert.equal(await tables.first().evaluate(el => el.scrollWidth <= el.clientWidth), true);
     const wide = tables.last();

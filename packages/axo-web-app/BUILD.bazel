@@ -26,6 +26,7 @@ _DEPS = [
     ":node_modules/@types/qrcode",
     ":node_modules/@types/react",
     ":node_modules/@types/react-dom",
+    ":node_modules/katex",
     ":node_modules/onnxruntime-web",
     ":node_modules/parakeet.js",
     ":node_modules/qrcode",
@@ -87,6 +88,15 @@ node_test(
     tests_in_data = True,
 )
 
+node_test(
+    name = "markdown_browser_test",
+    concurrency = 1,
+    data = _BROWSER_DATA,
+    tags = ["manual", "no-sandbox", "requires-browser"],
+    tests = ["test/shared-session.test.mjs", "test/markdown-math.test.mjs"],
+    tests_in_data = True,
+)
+
 # One focused media/approval flow for fast interaction regressions; also in the full suite below.
 node_test(
     name = "elicitations_browser_test",
@@ -144,6 +154,7 @@ node_test(
         "test/web-polish.test.mjs",
         "test/conversation.test.mjs",
         "test/shared-session.test.mjs",
+        "test/markdown-math.test.mjs",
         "test/slash-menu.test.mjs",
         "test/tools.test.mjs",
         "test/queued-messages.test.mjs",

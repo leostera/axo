@@ -10,6 +10,10 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## Unreleased
 
+## 0.98 (web)
+
+- Web chats and shared sessions typeset LaTeX equations inline (`$…$` or `\(…\)`) and in display blocks (`$$…$$` or `\[…\]`). Copying a reply keeps its original Markdown.
+
 ## 0.97 (web)
 
 - Codemode uses a code icon instead of the generic tool icon in web chats and shared sessions.

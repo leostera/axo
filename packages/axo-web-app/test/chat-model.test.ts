@@ -91,6 +91,15 @@ test("markdown splits a reply where its look changes", () => {
   assert.deepEqual(blocks[8], { kind: "code", language: "ts", text: "const x = 1;" });
 });
 
+test("pipes in table math and code stay in their cells without shifting later columns", () => {
+  const math = String.raw`\(a \mid |b|\)`;
+  const table = ["$|x|$ | Notes", "--- | ---", "| " + math + " | result |", "`a|b` | code", "$|outside|$"];
+  assert.deepEqual(parseMarkdown(table.join("\n")), [
+    { kind: "table", header: ["$|x|$", "Notes"], rows: [[math, "result"], ["`a|b`", "code"]] },
+    { kind: "paragraph", text: "$|outside|$" },
+  ]);
+});
+
 test("an unclosed code fence runs to the end, so a reply still arriving keeps its code", () => {
   assert.deepEqual(parseMarkdown("Look:\n```\nline one\nline two"), [
     { kind: "paragraph", text: "Look:" },
@@ -116,6 +125,98 @@ test("bold and italics hold code and links, as replies write them", () => {
     { kind: "emphasis", children: [{ kind: "text", text: "very" }] },
     { kind: "text", text: " nice, snake_case_name stays" },
   ]);
+});
+
+test("inline math keeps its TeX and fallback source, including inside Markdown", () => {
+  const dollar = "$a_b * c$";
+  const parens = String.raw`\(\frac{1}{2}\)`;
+  assert.deepEqual(inlineSpans("**" + dollar + "** and [" + parens + "](https://x.dev)"), [
+    { kind: "strong", children: [{ kind: "math", text: "a_b * c", source: dollar }] },
+    { kind: "text", text: " and " },
+    { kind: "link", href: "https://x.dev", children: [{ kind: "math", text: String.raw`\frac{1}{2}`, source: parens }] },
+  ]);
+  assert.deepEqual(inlineSpans(String.raw`$x+\$y$ and \(a\\)b\)`), [
+    { kind: "math", text: String.raw`x+\$y`, source: String.raw`$x+\$y$` },
+    { kind: "text", text: " and " },
+    { kind: "math", text: String.raw`a\\)b`, source: String.raw`\(a\\)b\)` },
+  ]);
+});
+
+test("currency, escaped delimiters, and unfinished inline math stay as text", () => {
+  for (const text of [
+    "$5, $10.50, and $20",
+    "$5–$10",
+    "$ x$ and $x $",
+    String.raw`\$x\$ and \\(x\\)`,
+    "$x\n+y$",
+    String.raw`The result is \(\frac{1}{`,
+    "The result is $x +",
+    "Not standalone $$x$$",
+  ]) {
+    assert.deepEqual(inlineSpans(text), [{ kind: "text", text }], text);
+  }
+  assert.deepEqual(inlineSpans("Costs $5, with $x$ remaining"), [
+    { kind: "text", text: "Costs $5, with " },
+    { kind: "math", text: "x", source: "$x$" },
+    { kind: "text", text: " remaining" },
+  ]);
+});
+
+test("math delimiters in code spans and fences remain literal", () => {
+  const code = String.raw`$x$ \(y\)`;
+  assert.deepEqual(inlineSpans("`" + code + "` and ``a`" + code + "``"), [
+    { kind: "code", text: code },
+    { kind: "text", text: " and " },
+    { kind: "code", text: "a`" + code },
+  ]);
+  const fenced = "$$x$$\n\\[\ny\n\\]";
+  assert.deepEqual(parseMarkdown("```tex\n" + fenced + "\n```"), [
+    { kind: "code", language: "tex", text: fenced },
+  ]);
+  assert.deepEqual(parseMarkdown("$$\n```\n$$\n```"), [
+    { kind: "paragraph", text: "$$" },
+    { kind: "code", language: null, text: "$$" },
+  ]);
+});
+
+test("standalone display math works on one or more lines, without needing blank lines", () => {
+  const dollar = "$$\n  x &= y\n  z &= w\n$$";
+  const brackets = String.raw`\[\frac{1}{2}\]`;
+  assert.deepEqual(parseMarkdown("Before\n  " + dollar + "  \n" + brackets + "\nAfter"), [
+    { kind: "paragraph", text: "Before" },
+    { kind: "math", text: "x &= y\n  z &= w", source: dollar },
+    { kind: "math", text: String.raw`\frac{1}{2}`, source: brackets },
+    { kind: "paragraph", text: "After" },
+  ]);
+  assert.deepEqual(parseMarkdown("$$x$$\n\\[\ny\n\\]"), [
+    { kind: "math", text: "x", source: "$$x$$" },
+    { kind: "math", text: "y", source: "\\[\ny\n\\]" },
+  ]);
+});
+
+test("unfinished and non-standalone display formulas do not consume Markdown", () => {
+  for (const text of [
+    "Text $$x$$",
+    "$$x$$ and $$y$$",
+    "$$\nx +",
+    "\\[\nx +",
+    String.raw`\\[x\\]`,
+    String.raw`\$$x$$`,
+    String.raw`\[x\\]`,
+  ]) {
+    assert.deepEqual(parseMarkdown(text), [{ kind: "paragraph", text }], text);
+  }
+  assert.deepEqual(parseMarkdown("$$\nx\n# Still a heading"), [
+    { kind: "paragraph", text: "$$\nx" },
+    { kind: "heading", level: 1, text: "Still a heading" },
+  ]);
+});
+
+test("long runs of unmatched math delimiters stay literal", () => {
+  const inline = "\\(x \\[x $5 ".repeat(20_000);
+  const display = "\\[\nx\n".repeat(20_000).trimEnd();
+  assert.deepEqual(inlineSpans(inline), [{ kind: "text", text: inline }]);
+  assert.deepEqual(parseMarkdown(display), [{ kind: "paragraph", text: display }]);
 });
 
 // MARK: - Transcript
