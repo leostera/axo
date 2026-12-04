@@ -61,7 +61,7 @@ swift_library(
 swift_library(
     name = "AxoMacTestHost",
     module_name = "AxoMacTestHost",
-    srcs = glob(["Sources/AxoMacTestHost/*.swift"]),
+    srcs = glob(["Sources/AxoMacTestHost/*.swift"]) + ["Tests/TerminalAttachmentFixture/SessionPTYFixture.swift"],
     copts = ["-swift-version", "5"],
     deps = AXO_MAC_DEPS + [":AxoMac"],
 )
@@ -105,17 +105,20 @@ macos_unit_test(
 
 swift_test(
     name = "TerminalWorkbenchE2ETests",
-    srcs = ["Tests/AxoMacTests/TerminalWorkbenchE2ETests.swift"],
+    srcs = [
+        "Tests/AxoMacTests/TerminalWorkbenchE2ETests.swift",
+        "Tests/TerminalAttachmentFixture/SessionPTYFixture.swift",
+    ],
     copts = ["-swift-version", "5"],
     data = [
         "//crates/axo-server:pi_extension_fixture",
         "//crates/axod:axod",
-        "//crates/axod:testdata/pi-fixture.sh",
+        "Tests/TerminalAttachmentFixture/fixture-pi.sh",
     ],
     env = {
         "AXOD_TEST_BINARY": "$(rootpath //crates/axod:axod)",
         "AXO_PI_EXTENSION_PATH": "$(rootpath //crates/axo-server:pi_extension_fixture)",
-        "AXO_TEST_PI_EXECUTABLE": "$(rootpath //crates/axod:testdata/pi-fixture.sh)",
+        "AXO_TEST_PI_EXECUTABLE": "$(rootpath Tests/TerminalAttachmentFixture/fixture-pi.sh)",
     },
     deps = [
         ":AxoMac",
@@ -183,13 +186,13 @@ swift_test(
         ":AxoUITestApp",
         "//bazel/apple:strip_mac_app.sh",
         "//crates/axo-server:pi_extension_fixture",
-        "//crates/axod:testdata/pi-fixture.sh",
+        "Tests/TerminalAttachmentFixture/fixture-pi.sh",
     ],
     env = {
         "AXO_APP_BUNDLE_ZIP": "$(rootpath :AxoUITestApp)",
         "AXO_TEST_STRIP_SCRIPT": "$(rootpath //bazel/apple:strip_mac_app.sh)",
         "AXO_PI_EXTENSION_PATH": "$(rootpath //crates/axo-server:pi_extension_fixture)",
-        "AXO_TEST_PI_EXECUTABLE": "$(rootpath //crates/axod:testdata/pi-fixture.sh)",
+        "AXO_TEST_PI_EXECUTABLE": "$(rootpath Tests/TerminalAttachmentFixture/fixture-pi.sh)",
     },
     tags = ["no-sandbox"],
     timeout = "short",

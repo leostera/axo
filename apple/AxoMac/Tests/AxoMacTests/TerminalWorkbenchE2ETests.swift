@@ -12,6 +12,97 @@ import XCTest
 
 @MainActor
 final class TerminalWorkbenchE2ETests: XCTestCase {
+  // The outer Bazel runner skips this entry point. The Pi fixture independently
+  // selects it in a fresh XCTest process for each finite job.
+  func testSessionPTYWorker() async throws {
+    guard let request = try SessionPTYFixture.request() else {
+      throw XCTSkip("Run only by the Session's Pi fixture.")
+    }
+    let model = TerminalSessionsModel(socketPath: try UnixSocketPath(request.socketPath))
+    await model.refresh()
+    let session = try XCTUnwrap(model.session(for: request.session))
+    let id = try XCTUnwrap(request.shells.first)
+    let shell = try XCTUnwrap(session.shells.first { $0.id == id })
+    switch request.operation {
+    case .exit: try sendExit(to: shell)
+    case .command: try assertCanRunCommand(in: shell)
+    case .unlaidOut: try await unlaidOut(shell)
+    case .replay: try await replay(shell)
+    case .hidden: try await hidden(shell)
+    case .reject:
+      XCTAssertThrowsError(try attach(to: shell)) {
+        XCTAssertEqual($0 as? TerminalAttachmentError, .rejected(.notAllowed))
+      }
+    case .app:
+      XCTFail("The app probe must run in the bundled executable.")
+    }
+    print(SessionPTYFixture.success)
+  }
+
+  func testOnlyOwningSessionCanAttachWhileAnotherSessionIsOpen() async throws {
+    try await withWorkbench { model, daemon in
+      let owner = try XCTUnwrap(model.selectedSessionID)
+      let shell = try terminal(in: owner, of: model)
+      await model.createSession()
+      let other = try XCTUnwrap(model.selectedSessionID)
+      XCTAssertNotEqual(owner, other)
+      try await daemon.run(.reject, shell: shell, target: owner, from: other)
+      try await daemon.run(.command, shell: shell, target: owner, from: owner)
+    }
+  }
+
+  private func sendExit(to shell: TerminalShell) throws {
+    let attachment = try attach(to: shell)
+    defer { attachment.close() }
+    try type("exit\n", into: attachment)
+  }
+
+  private func assertCanRunCommand(in shell: TerminalShell) throws {
+    let attachment = try attach(to: shell)
+    defer { attachment.close() }
+
+    let suffix = "SHELL_\(shell.id)_READY"
+    let expectedMarker = Data("AXO_E2E_\(suffix)".utf8)
+    let command = "printf 'AXO_E2E_' && printf '\(suffix)\\n'\n"
+    try type(command, into: attachment)
+
+    let descriptor = attachment.outputDescriptor
+    let deadline = Date().addingTimeInterval(4)
+    var received = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while Date() < deadline {
+      var readyDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+      let timeout = Int32(max(1, deadline.timeIntervalSinceNow * 1_000))
+      let ready = Darwin.poll(&readyDescriptor, 1, timeout)
+      if ready == -1, errno == EINTR { continue }
+      guard ready > 0 else { break }
+      let count = buffer.withUnsafeMutableBytes {
+        Darwin.read(descriptor, $0.baseAddress, $0.count)
+      }
+      if count == -1, errno == EINTR || errno == EAGAIN { continue }
+      guard count > 0 else { break }
+      received.append(contentsOf: buffer.prefix(count))
+      if received.range(of: expectedMarker) != nil { return }
+    }
+    XCTFail(
+      "Shell \(shell.id) did not execute a command after a sibling exited. PTY output: \(String(decoding: received, as: UTF8.self))"
+    )
+  }
+
+  /// Attaches as the app does: output on the attach socket, input on the PTY.
+  private func attach(to shell: TerminalShell) throws -> TerminalAttachment {
+    try TerminalAttachment.open(
+      socketPath: try UnixSocketPath(shell.attachSocketPath), shellID: shell.id)
+  }
+
+  private func type(_ text: String, into attachment: TerminalAttachment) throws {
+    let bytes = Array(text.utf8)
+    let written = bytes.withUnsafeBytes {
+      Darwin.write(attachment.ptyDescriptor, $0.baseAddress, $0.count)
+    }
+    if written != bytes.count { throw E2EError.inputFailed(String(cString: strerror(errno))) }
+  }
+
   func testProcessOutsideSessionCannotAttachToItsPane() async throws {
     try await withWorkbench { model, _ in
       let sessionID = try XCTUnwrap(model.selectedSessionID)
@@ -35,70 +126,73 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       let secondShell = try await split(.right, in: sessionID, of: model)
       let thirdShell = try await split(.down, in: sessionID, of: model)
 
-      try daemon.sendExit(to: secondShell)
+      try await daemon.run(.exit, for: secondShell, in: model)
       try await waitUntilShellIsGone(secondShell.id, from: model)
 
       XCTAssertEqual(model.selectedSessionID, sessionID)
       XCTAssertEqual(model.focusedShellID, thirdShell.id)
       XCTAssertEqual(model.layout?.shellIDs, [pi.id, firstShell.id, thirdShell.id])
-      try daemon.assertCanRunCommand(in: firstShell)
-      try daemon.assertCanRunCommand(in: thirdShell)
+      try await daemon.run(.command, for: firstShell, in: model)
+      try await daemon.run(.command, for: thirdShell, in: model)
     }
   }
 
   func testAttachingAnUnlaidOutSurfaceLeavesTheRunningProgramsSizeAlone() async throws {
-    try await withWorkbench { model, _ in
+    try await withWorkbench { model, daemon in
       let sessionID = try XCTUnwrap(model.selectedSessionID)
       let shell = try terminal(in: sessionID, of: model)
-      let probe = try TerminalAttachment.open(
-        socketPath: try UnixSocketPath(shell.attachSocketPath), shellID: shell.id)
-      defer { probe.close() }
-      var size = winsize(ws_row: 37, ws_col: 101, ws_xpixel: 0, ws_ypixel: 0)
-      XCTAssertEqual(ioctl(probe.ptyDescriptor, TIOCSWINSZ, &size), 0)
-
-      let runtime = GhosttyRuntime()
-      try XCTSkipIf(runtime.errorMessage != nil, "libghostty unavailable: \(runtime.errorMessage ?? "")")
-      let (_, view) = runtime.surfaces.presentation(
-        for: shell, initialSize: .zero, onFocus: {}, onStatusChange: { _ in }, onSplit: { _ in },
-        onClose: {})
-      let deadline = ContinuousClock.now + .seconds(5)
-      while view.connection != .connected {
-        XCTAssertNil(view.connection.failureMessage)
-        guard ContinuousClock.now < deadline else { return XCTFail("the surface never attached") }
-        try await Task.sleep(for: .milliseconds(20))
-      }
-      // libghostty adopts the PTY on its I/O thread; give it time to act.
-      try await Task.sleep(for: .milliseconds(500))
-
-      func ptySize() -> [UInt16] {
-        var observed = winsize()
-        XCTAssertEqual(ioctl(probe.ptyDescriptor, TIOCGWINSZ, &observed), 0)
-        return [observed.ws_row, observed.ws_col]
-      }
-      let surface = try XCTUnwrap(view.surface)
-      func surfaceGrid() -> [UInt16] {
-        let size = ghostty_surface_size(surface)
-        return [size.rows, size.columns]
-      }
-      XCTAssertEqual(ptySize(), [37, 101])
-
-      // Laying the surface out gives the PTY its real grid at once...
-      runtime.surfaces.sizeOffscreenSurfaces(
-        layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 600, height: 400),
-        backingScale: 2)
-      XCTAssertNotEqual(surfaceGrid(), [37, 101])
-      XCTAssertEqual(ptySize(), surfaceGrid())
-
-      // ...and later resizes still flow through libghostty.
-      runtime.surfaces.sizeOffscreenSurfaces(
-        layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 900, height: 700),
-        backingScale: 2)
-      let resizeDeadline = ContinuousClock.now + .seconds(3)
-      while ptySize() != surfaceGrid(), ContinuousClock.now < resizeDeadline {
-        try await Task.sleep(for: .milliseconds(20))
-      }
-      XCTAssertEqual(ptySize(), surfaceGrid())
+      try await daemon.run(.unlaidOut, for: shell, in: model)
     }
+  }
+
+  private func unlaidOut(_ shell: TerminalShell) async throws {
+    let probe = try attach(to: shell)
+    defer { probe.close() }
+    var size = winsize(ws_row: 37, ws_col: 101, ws_xpixel: 0, ws_ypixel: 0)
+    XCTAssertEqual(ioctl(probe.ptyDescriptor, TIOCSWINSZ, &size), 0)
+
+    let runtime = GhosttyRuntime()
+    XCTAssertNil(runtime.errorMessage)
+    let (_, view) = runtime.surfaces.presentation(
+      for: shell, initialSize: .zero, onFocus: {}, onStatusChange: { _ in }, onSplit: { _ in },
+      onClose: {})
+    let deadline = ContinuousClock.now + .seconds(5)
+    while view.connection != .connected {
+      if let failure = view.connection.failureMessage { throw FixtureFailure(message: failure) }
+      guard ContinuousClock.now < deadline else { return XCTFail("the surface never attached") }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    // libghostty adopts the PTY on its I/O thread; give it time to act.
+    try await Task.sleep(for: .milliseconds(500))
+
+    func ptySize() -> [UInt16] {
+      var observed = winsize()
+      XCTAssertEqual(ioctl(probe.ptyDescriptor, TIOCGWINSZ, &observed), 0)
+      return [observed.ws_row, observed.ws_col]
+    }
+    let surface = try XCTUnwrap(view.surface)
+    func surfaceGrid() -> [UInt16] {
+      let size = ghostty_surface_size(surface)
+      return [size.rows, size.columns]
+    }
+    XCTAssertEqual(ptySize(), [37, 101])
+
+    // Laying the surface out gives the PTY its real grid at once...
+    runtime.surfaces.sizeOffscreenSurfaces(
+      layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 600, height: 400),
+      backingScale: 2)
+    XCTAssertNotEqual(surfaceGrid(), [37, 101])
+    XCTAssertEqual(ptySize(), surfaceGrid())
+
+    // ...and later resizes still flow through libghostty.
+    runtime.surfaces.sizeOffscreenSurfaces(
+      layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 900, height: 700),
+      backingScale: 2)
+    let resizeDeadline = ContinuousClock.now + .seconds(3)
+    while ptySize() != surfaceGrid(), ContinuousClock.now < resizeDeadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertEqual(ptySize(), surfaceGrid())
   }
 
   /// A surface parses Axod's replay as soon as it exists, before AppKit lays it out. Created at
@@ -106,118 +200,125 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
   /// mangled after the reflow: zsh's PROMPT_SP mark (`%`, width-1 spaces, `\r \r`) survived on
   /// every restored shell. Seeded with the pane's layout size, the replay lands as written.
   func testReplayIsParsedAtThePanesWidthNotTheDefaultSurfaceSize() async throws {
-    try await withWorkbench { model, _ in
+    try await withWorkbench { model, daemon in
       let sessionID = try XCTUnwrap(model.selectedSessionID)
       let shell = try terminal(in: sessionID, of: model)
-      let runtime = GhosttyRuntime()
-      try XCTSkipIf(runtime.errorMessage != nil, "libghostty unavailable: \(runtime.errorMessage ?? "")")
-      // A wide pane: the default 800x600 surface is far narrower.
-      runtime.surfaces.sizeOffscreenSurfaces(
-        layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 1500, height: 700), backingScale: 2)
-
-      @MainActor func present() async throws -> GhosttySurfaceNSView {
-        let (_, view) = runtime.surfaces.presentation(
-          for: shell, initialSize: .zero, onFocus: {}, onStatusChange: { _ in }, onSplit: { _ in },
-          onClose: {})
-        let deadline = ContinuousClock.now + .seconds(5)
-        while view.connection != .connected || view.surface == nil {
-          let failure = view.connection.failureMessage
-          XCTAssertNil(failure)
-          guard ContinuousClock.now < deadline else { throw XCTSkip("the surface never attached") }
-          try await Task.sleep(for: .milliseconds(20))
-        }
-        return view
-      }
-
-      // The pane's grid, which the program must have been laid out for.
-      let measuring = try await present()
-      let columns = ghostty_surface_size(try XCTUnwrap(measuring.surface)).columns
-      XCTAssertGreaterThan(columns, 120)
-      runtime.reconcileSurfaces(with: [])
-
-      // The program writes zsh's PROMPT_SP sequence for that width while nothing is attached.
-      let probe = try TerminalAttachment.open(
-        socketPath: try UnixSocketPath(shell.attachSocketPath), shellID: shell.id)
-      defer { probe.close() }
-      var size = winsize(ws_row: 30, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
-      XCTAssertEqual(ioctl(probe.ptyDescriptor, TIOCSWINSZ, &size), 0)
-      let command =
-        "printf '\\033[H\\033[2J\\033[7m%%\\033[0m%\(Int(columns) - 1)s\\r \\r\\033[J; %s' '' READY; cat\n"
-      XCTAssertEqual(command.withCString { write(probe.ptyDescriptor, $0, strlen($0)) }, command.utf8.count)
-      // Wait until the program has run it (a login shell may still be starting).
-      var output = Data()
-      let ready = Data("; READY".utf8)
-      let outputDeadline = ContinuousClock.now + .seconds(10)
-      var buffer = [UInt8](repeating: 0, count: 4096)
-      while output.range(of: ready) == nil {
-        guard ContinuousClock.now < outputDeadline else { return XCTFail("the command never ran") }
-        var poller = pollfd(fd: probe.outputDescriptor, events: Int16(POLLIN), revents: 0)
-        guard poll(&poller, 1, 100) > 0 else { continue }
-        let count = read(probe.outputDescriptor, &buffer, buffer.count)
-        guard count > 0 else { return XCTFail("the attach stream ended") }
-        output.append(contentsOf: buffer[..<count])
-      }
-
-      // A new surface replays it.
-      let view = try await present()
-      var screen = view.accessibilityVisibleText()
-      let parseDeadline = ContinuousClock.now + .seconds(3)
-      while !screen.contains("; READY"), ContinuousClock.now < parseDeadline {
-        try await Task.sleep(for: .milliseconds(50))
-        screen = view.accessibilityVisibleText()
-      }
-      let firstLine = screen.split(separator: "\n", omittingEmptySubsequences: false).first ?? ""
-      XCTAssertEqual(firstLine.trimmingCharacters(in: .whitespaces), "; READY", "screen: \(screen)")
-      XCTAssertFalse(screen.contains("%"), "screen: \(screen)")
+      try await daemon.run(.replay, for: shell, in: model)
     }
+  }
+
+  private func replay(_ shell: TerminalShell) async throws {
+    let runtime = GhosttyRuntime()
+    XCTAssertNil(runtime.errorMessage)
+    // A wide pane: the default 800x600 surface is far narrower.
+    runtime.surfaces.sizeOffscreenSurfaces(
+      layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 1500, height: 700), backingScale: 2)
+
+    @MainActor func present() async throws -> GhosttySurfaceNSView {
+      let (_, view) = runtime.surfaces.presentation(
+        for: shell, initialSize: .zero, onFocus: {}, onStatusChange: { _ in }, onSplit: { _ in },
+        onClose: {})
+      let deadline = ContinuousClock.now + .seconds(5)
+      while view.connection != .connected || view.surface == nil {
+        if let failure = view.connection.failureMessage { throw FixtureFailure(message: failure) }
+        guard ContinuousClock.now < deadline else { throw FixtureFailure(message: "the surface never attached") }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      return view
+    }
+
+    // The pane's grid, which the program must have been laid out for.
+    let measuring = try await present()
+    let columns = ghostty_surface_size(try XCTUnwrap(measuring.surface)).columns
+    XCTAssertGreaterThan(columns, 120)
+    runtime.reconcileSurfaces(with: [])
+
+    // The program writes zsh's PROMPT_SP sequence for that width while nothing is attached.
+    let probe = try TerminalAttachment.open(
+      socketPath: try UnixSocketPath(shell.attachSocketPath), shellID: shell.id)
+    defer { probe.close() }
+    var size = winsize(ws_row: 30, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
+    XCTAssertEqual(ioctl(probe.ptyDescriptor, TIOCSWINSZ, &size), 0)
+    let command =
+      "printf '\\033[H\\033[2J\\033[7m%%\\033[0m%\(Int(columns) - 1)s\\r \\r\\033[J; %s' '' READY; cat\n"
+    XCTAssertEqual(command.withCString { write(probe.ptyDescriptor, $0, strlen($0)) }, command.utf8.count)
+    // Wait until the program has run it (a login shell may still be starting).
+    var output = Data()
+    let ready = Data("; READY".utf8)
+    let outputDeadline = ContinuousClock.now + .seconds(10)
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while output.range(of: ready) == nil {
+      guard ContinuousClock.now < outputDeadline else { return XCTFail("the command never ran") }
+      var poller = pollfd(fd: probe.outputDescriptor, events: Int16(POLLIN), revents: 0)
+      guard poll(&poller, 1, 100) > 0 else { continue }
+      let count = read(probe.outputDescriptor, &buffer, buffer.count)
+      guard count > 0 else { return XCTFail("the attach stream ended") }
+      output.append(contentsOf: buffer[..<count])
+    }
+
+    // A new surface replays it.
+    let view = try await present()
+    var screen = view.accessibilityVisibleText()
+    let parseDeadline = ContinuousClock.now + .seconds(3)
+    while !screen.contains("; READY"), ContinuousClock.now < parseDeadline {
+      try await Task.sleep(for: .milliseconds(50))
+      screen = view.accessibilityVisibleText()
+    }
+    let firstLine = screen.split(separator: "\n", omittingEmptySubsequences: false).first ?? ""
+    XCTAssertEqual(firstLine.trimmingCharacters(in: .whitespaces), "; READY", "screen: \(screen)")
+    XCTAssertFalse(screen.contains("%"), "screen: \(screen)")
   }
 
   /// A fullscreen animation changes the terminal area every frame. Hidden surfaces must not
   /// follow each frame (a reflow and SIGWINCH per hidden program per frame); they follow once the
   /// geometry settles.
   func testHiddenSurfacesFollowTheWindowOnlyAfterItsGeometrySettles() async throws {
-    try await withWorkbench { model, _ in
+    try await withWorkbench { model, daemon in
       let sessionID = try XCTUnwrap(model.selectedSessionID)
       let shell = try XCTUnwrap(model.session(for: sessionID)?.shells.first)
-      let runtime = GhosttyRuntime()
-      try XCTSkipIf(runtime.errorMessage != nil, "libghostty unavailable: \(runtime.errorMessage ?? "")")
-      let (_, view) = runtime.surfaces.presentation(
-        for: shell, initialSize: .zero, onFocus: {}, onStatusChange: { _ in }, onSplit: { _ in },
-        onClose: {})
-      let deadline = ContinuousClock.now + .seconds(5)
-      while view.connection != .connected {
-        XCTAssertNil(view.connection.failureMessage)
-        guard ContinuousClock.now < deadline else { return XCTFail("the surface never attached") }
-        try await Task.sleep(for: .milliseconds(20))
-      }
-      let surface = try XCTUnwrap(view.surface)
-      func surfaceGrid() -> [UInt16] {
-        let size = ghostty_surface_size(surface)
-        return [size.rows, size.columns]
-      }
-
-      // The first geometry applies at once: there is nothing to animate from.
-      runtime.surfaces.scheduleOffscreenSizing(
-        layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 600, height: 400), backingScale: 2)
-      let initialGrid = surfaceGrid()
-
-      // An animation: many frames in quick succession leave the hidden grid alone...
-      for step in 1...10 {
-        runtime.surfaces.scheduleOffscreenSizing(
-          layouts: [.pane(shell.id)],
-          terminalAreaSize: CGSize(width: 600 + 30 * step, height: 400 + 30 * step), backingScale: 2)
-        try await Task.sleep(for: .milliseconds(10))
-      }
-      XCTAssertEqual(surfaceGrid(), initialGrid)
-
-      // ...and once it settles the hidden surface takes the final size, matching a direct sizing.
-      try await Task.sleep(for: TerminalSurfaceRegistry.offscreenSizingSettleDelay + .milliseconds(150))
-      let settledGrid = surfaceGrid()
-      XCTAssertNotEqual(settledGrid, initialGrid)
-      runtime.surfaces.sizeOffscreenSurfaces(
-        layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 900, height: 700), backingScale: 2)
-      XCTAssertEqual(surfaceGrid(), settledGrid)
+      try await daemon.run(.hidden, for: shell, in: model)
     }
+  }
+
+  private func hidden(_ shell: TerminalShell) async throws {
+    let runtime = GhosttyRuntime()
+    XCTAssertNil(runtime.errorMessage)
+    let (_, view) = runtime.surfaces.presentation(
+      for: shell, initialSize: .zero, onFocus: {}, onStatusChange: { _ in }, onSplit: { _ in },
+      onClose: {})
+    let deadline = ContinuousClock.now + .seconds(5)
+    while view.connection != .connected {
+      if let failure = view.connection.failureMessage { throw FixtureFailure(message: failure) }
+      guard ContinuousClock.now < deadline else { return XCTFail("the surface never attached") }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let surface = try XCTUnwrap(view.surface)
+    func surfaceGrid() -> [UInt16] {
+      let size = ghostty_surface_size(surface)
+      return [size.rows, size.columns]
+    }
+
+    // The first geometry applies at once: there is nothing to animate from.
+    runtime.surfaces.scheduleOffscreenSizing(
+      layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 600, height: 400), backingScale: 2)
+    let initialGrid = surfaceGrid()
+
+    // An animation: many frames in quick succession leave the hidden grid alone...
+    for step in 1...10 {
+      runtime.surfaces.scheduleOffscreenSizing(
+        layouts: [.pane(shell.id)],
+        terminalAreaSize: CGSize(width: 600 + 30 * step, height: 400 + 30 * step), backingScale: 2)
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(surfaceGrid(), initialGrid)
+
+    // ...and once it settles the hidden surface takes the final size, matching a direct sizing.
+    try await Task.sleep(for: TerminalSurfaceRegistry.offscreenSizingSettleDelay + .milliseconds(150))
+    let settledGrid = surfaceGrid()
+    XCTAssertNotEqual(settledGrid, initialGrid)
+    runtime.surfaces.sizeOffscreenSurfaces(
+      layouts: [.pane(shell.id)], terminalAreaSize: CGSize(width: 900, height: 700), backingScale: 2)
+    XCTAssertEqual(surfaceGrid(), settledGrid)
   }
 
   /// Times switching Sessions in the real workbench view (SwiftUI + AppKit + libghostty) hosted
@@ -509,8 +610,8 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
 
       XCTAssertEqual(model.layout?.shellIDs, [pi.id, firstShell.id, secondShell.id])
       XCTAssertEqual(model.focusedShellID, secondShell.id)
-      try daemon.assertCanRunCommand(in: firstShell)
-      try daemon.assertCanRunCommand(in: secondShell)
+      try await daemon.run(.command, for: firstShell, in: model)
+      try await daemon.run(.command, for: secondShell, in: model)
     }
   }
 
@@ -528,7 +629,7 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
 
       XCTAssertEqual(model.sessions.map(\.id), [earlierSessionID])
       XCTAssertEqual(model.selectedSessionID, earlierSessionID)
-      try daemon.assertCanRunCommand(in: earlierTerminal)
+      try await daemon.run(.command, for: earlierTerminal, in: model)
     }
   }
 
@@ -545,15 +646,15 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       let otherSessionID = try XCTUnwrap(model.selectedSessionID)
       XCTAssertNotEqual(otherSessionID, firstSessionID)
 
-      try daemon.sendExit(to: secondShell)
+      try await daemon.run(.exit, for: secondShell, in: model)
       try await waitUntilShellIsGone(secondShell.id, from: model)
       XCTAssertEqual(model.selectedSessionID, otherSessionID)
 
       model.showSession(firstSessionID)
       XCTAssertEqual(model.layout?.shellIDs, [pi.id, firstShell.id, thirdShell.id])
       XCTAssertFalse(model.layout?.contains(shellID: secondShell.id) ?? true)
-      try daemon.assertCanRunCommand(in: firstShell)
-      try daemon.assertCanRunCommand(in: thirdShell)
+      try await daemon.run(.command, for: firstShell, in: model)
+      try await daemon.run(.command, for: thirdShell, in: model)
     }
   }
 
@@ -571,10 +672,10 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       model.focus(firstExitedShell.id)
       let lastExitedShell = try await split(.right, in: otherSessionID, of: model)
 
-      try daemon.sendExit(to: firstExitedShell)
+      try await daemon.run(.exit, for: firstExitedShell, in: model)
       try await waitUntilShellIsGone(firstExitedShell.id, from: model)
       XCTAssertEqual(model.selectedSessionID, otherSessionID)
-      try daemon.sendExit(to: lastExitedShell)
+      try await daemon.run(.exit, for: lastExitedShell, in: model)
       try await waitUntilShellIsGone(lastExitedShell.id, from: model)
 
       // Pi keeps its Session open once its terminals are gone.
@@ -583,7 +684,7 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       model.showSession(originalSessionID)
       XCTAssertEqual(model.layout, originalLayout)
       XCTAssertEqual(model.session(for: originalSessionID)?.shells, originalSession.shells)
-      try daemon.assertCanRunCommand(in: originalTerminal)
+      try await daemon.run(.command, for: originalTerminal, in: model)
     }
   }
 
@@ -598,14 +699,14 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       let thirdShell = try await split(.down, in: sessionID, of: model)
       let fourthShell = try await split(.right, in: sessionID, of: model)
 
-      try daemon.sendExit(to: thirdShell)
+      try await daemon.run(.exit, for: thirdShell, in: model)
       try await waitUntilShellIsGone(thirdShell.id, from: model)
-      try daemon.sendExit(to: secondShell)
+      try await daemon.run(.exit, for: secondShell, in: model)
       try await waitUntilShellIsGone(secondShell.id, from: model)
 
       XCTAssertEqual(model.layout?.shellIDs, [pi.id, initialShell.id, fourthShell.id])
-      try daemon.assertCanRunCommand(in: initialShell)
-      try daemon.assertCanRunCommand(in: fourthShell)
+      try await daemon.run(.command, for: initialShell, in: model)
+      try await daemon.run(.command, for: fourthShell, in: model)
     }
   }
 
@@ -720,6 +821,8 @@ private final class DaemonFixture {
     socketPath = root.appendingPathComponent("axod.sock")
     let serverDirectory = root.appendingPathComponent("server", isDirectory: true)
     homeDirectory = root.appendingPathComponent("home", isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     try FileManager.default.createDirectory(at: serverDirectory, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: homeDirectory, withIntermediateDirectories: true)
 
@@ -734,6 +837,8 @@ private final class DaemonFixture {
     // Pi panes run the declared inert fixtures, never the developer's Pi or extension.
     var environment = ProcessInfo.processInfo.environment
     environment["HOME"] = homeDirectory.path
+    environment["AXO_FIXTURE_ROOT"] = root.path
+    environment["AXO_FIXTURE_XCTEST"] = try XCTUnwrap(Bundle.main.executableURL).path
     environment["AXO_PI_EXTENSION_PATH"] = try Self.runfile(
       named: "AXO_PI_EXTENSION_PATH", executable: false
     ).path
@@ -745,61 +850,25 @@ private final class DaemonFixture {
     try waitForSocket()
   }
 
-  func sendExit(to shell: TerminalShell) throws {
-    let attachment = try attach(to: shell)
-    defer { attachment.close() }
-    try type("exit\n", into: attachment)
+  func run(
+    _ operation: SessionPTYFixture.Operation, for shell: TerminalShell, in model: TerminalSessionsModel
+  ) async throws {
+    let owner = try XCTUnwrap(model.sessions.first { $0.shells.contains { $0.id == shell.id } })
+    try await run(operation, shell: shell, target: owner.id, from: owner.id)
   }
 
-  func assertCanRunCommand(in shell: TerminalShell) throws {
-    let attachment = try attach(to: shell)
-    defer { attachment.close() }
-
-    let suffix = "SHELL_\(shell.id)_READY"
-    let expectedMarker = Data("AXO_E2E_\(suffix)".utf8)
-    let command = "printf 'AXO_E2E_' && printf '\(suffix)\\n'\n"
-    try type(command, into: attachment)
-
-    let descriptor = attachment.outputDescriptor
-    let deadline = Date().addingTimeInterval(4)
-    var received = Data()
-    var buffer = [UInt8](repeating: 0, count: 4096)
-    while Date() < deadline {
-      var readyDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-      let timeout = Int32(max(1, deadline.timeIntervalSinceNow * 1_000))
-      let ready = Darwin.poll(&readyDescriptor, 1, timeout)
-      if ready == -1, errno == EINTR { continue }
-      guard ready > 0 else { break }
-      let count = buffer.withUnsafeMutableBytes {
-        Darwin.read(descriptor, $0.baseAddress, $0.count)
-      }
-      if count == -1, errno == EINTR || errno == EAGAIN { continue }
-      guard count > 0 else { break }
-      received.append(contentsOf: buffer.prefix(count))
-      if received.range(of: expectedMarker) != nil { return }
-    }
-    XCTFail(
-      "Shell \(shell.id) did not execute a command after a sibling exited. PTY output: \(String(decoding: received, as: UTF8.self))"
-    )
+  func run(
+    _ operation: SessionPTYFixture.Operation, shell: TerminalShell, target: SessionID,
+    from caller: SessionID
+  ) async throws {
+    try await SessionPTYFixture(
+      operation: operation, socketPath: socketPath.path, session: target, shells: [shell.id]
+    ).run(in: caller, root: root)
   }
 
   func stop() {
     stop(daemon)
     try? FileManager.default.removeItem(at: root)
-  }
-
-  /// Attaches as the app does: output on the attach socket, input on the PTY.
-  private func attach(to shell: TerminalShell) throws -> TerminalAttachment {
-    try TerminalAttachment.open(
-      socketPath: try UnixSocketPath(shell.attachSocketPath), shellID: shell.id)
-  }
-
-  private func type(_ text: String, into attachment: TerminalAttachment) throws {
-    let bytes = Array(text.utf8)
-    let written = bytes.withUnsafeBytes {
-      Darwin.write(attachment.ptyDescriptor, $0.baseAddress, $0.count)
-    }
-    if written != bytes.count { throw E2EError.inputFailed(String(cString: strerror(errno))) }
   }
 
   private func waitForSocket() throws {

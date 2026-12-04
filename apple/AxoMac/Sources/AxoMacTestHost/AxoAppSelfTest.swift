@@ -11,7 +11,16 @@ enum AxoAppSelfTest {
   private static let successMarker = "AXO_APP_SELF_TEST_PTY_OK"
 
   static func run() async throws {
+    if let request = try SessionPTYFixture.request() {
+      try await runPTYProbe(request)
+      print(SessionPTYFixture.success)
+      return
+    }
     let environment = ProcessInfo.processInfo.environment
+    guard let fixtureRoot = environment["AXO_FIXTURE_ROOT"] else {
+      throw FixtureFailure(message: "The bundled self-test requires an isolated fixture root.")
+    }
+    let root = URL(fileURLWithPath: fixtureRoot, isDirectory: true)
     guard let socketValue = environment["AXO_SELF_TEST_SOCKET"] else {
       throw SelfTestError.missingTestSocket
     }
@@ -36,7 +45,7 @@ enum AxoAppSelfTest {
         throw SelfTestError.createdShellMissing
       }
       try await verifyShells(
-        [piShell, firstShell], in: session, on: axod)
+        [piShell, firstShell], in: session, on: axod, socket: socketPath, root: root)
       try await verifyUnchangedSessions(baselineSessions, on: axod)
 
       let secondShell = try await axod.createShell(inSession: session.id)
@@ -44,7 +53,7 @@ enum AxoAppSelfTest {
       try await verifyShells(
         [piShell, firstShell, secondShell, thirdShell],
         in: session,
-        on: axod
+        on: axod, socket: socketPath, root: root
       )
       try await verifyUnchangedSessions(baselineSessions, on: axod)
 
@@ -57,7 +66,7 @@ enum AxoAppSelfTest {
         guard closed.archivedShellId == closing.id, closed.archivedSessionId == nil else {
           throw SelfTestError.splitShellCloseArchivedSession
         }
-        try await verifyShells(remaining, in: session, on: axod)
+        try await verifyShells(remaining, in: session, on: axod, socket: socketPath, root: root)
       }
       try await verifyUnchangedSessions(baselineSessions, on: axod)
 
@@ -88,7 +97,9 @@ enum AxoAppSelfTest {
   private static func verifyShells(
     _ shells: [TerminalShell],
     in session: TerminalSession,
-    on axod: AxodConnection
+    on axod: AxodConnection,
+    socket: UnixSocketPath,
+    root: URL
   ) async throws {
     let sessions = try await axod.listSessionSnapshot().sessions
     guard let listedSession = sessions.first(where: { $0.id == session.id }) else {
@@ -97,7 +108,26 @@ enum AxoAppSelfTest {
     guard Set(listedSession.shells.map(\.id)) == Set(shells.map(\.id)) else {
       throw SelfTestError.splitShellSetMismatch
     }
-    for shell in shells where !shell.isPi {
+    let terminals = shells.filter { !$0.isPi }.map(\.id)
+    guard !terminals.isEmpty else { return }
+    try await SessionPTYFixture(
+      operation: .app, socketPath: socket.value, session: session.id, shells: terminals
+    ).run(in: session.id, root: root)
+  }
+
+  private static func runPTYProbe(_ request: SessionPTYFixture) async throws {
+    guard request.operation == .app, !request.shells.isEmpty else {
+      throw FixtureFailure(message: "Invalid bundled PTY probe.")
+    }
+    let axod = AxodConnection(socketPath: try UnixSocketPath(request.socketPath))
+    let sessions = try await axod.listSessionSnapshot().sessions
+    guard let session = sessions.first(where: { $0.id == request.session }) else {
+      throw SelfTestError.createdSessionMissing
+    }
+    for id in request.shells {
+      guard let shell = session.shells.first(where: { $0.id == id && !$0.isPi }) else {
+        throw SelfTestError.createdShellMissing
+      }
       try verifyPTYAttachment(shell)
     }
   }

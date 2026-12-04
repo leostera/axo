@@ -18,7 +18,8 @@ final class TerminalAppE2ETests: XCTestCase {
       .appendingPathComponent("axo-app-e2e-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(
       at: root,
-      withIntermediateDirectories: true
+      withIntermediateDirectories: false,
+      attributes: [.posixPermissions: 0o700]
     )
     defer { try? FileManager.default.removeItem(at: root) }
 
@@ -57,6 +58,8 @@ final class TerminalAppE2ETests: XCTestCase {
 
     let socketPath = root.appendingPathComponent("axod.sock").path
     let serverDirectory = root.appendingPathComponent("server", isDirectory: true)
+    let home = root.appendingPathComponent("home", isDirectory: true)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
     let daemon = Process()
     daemon.executableURL = axod
     daemon.arguments = [
@@ -68,6 +71,9 @@ final class TerminalAppE2ETests: XCTestCase {
     ]
     // Every Session starts Pi at once: use the fixture, never the user's Pi.
     daemon.environment = ProcessInfo.processInfo.environment.merging([
+      "HOME": home.path,
+      "AXO_FIXTURE_ROOT": root.path,
+      "AXO_FIXTURE_APP": appExecutable.path,
       "AXO_PI_EXECUTABLE": try runfile(named: "AXO_TEST_PI_EXECUTABLE").absoluteURL.path,
       "AXO_PI_EXTENSION_PATH": try runfile(named: "AXO_PI_EXTENSION_PATH").absoluteURL.path,
     ]) { _, newValue in newValue }
@@ -81,6 +87,8 @@ final class TerminalAppE2ETests: XCTestCase {
     app.executableURL = appExecutable
     app.arguments = ["--self-test"]
     app.environment = ProcessInfo.processInfo.environment.merging([
+      "HOME": home.path,
+      "AXO_FIXTURE_ROOT": root.path,
       "AXO_SELF_TEST_SOCKET": socketPath,
     ]) { _, newValue in newValue }
     let standardOutput = Pipe()
@@ -89,7 +97,7 @@ final class TerminalAppE2ETests: XCTestCase {
     app.standardError = standardError
     try app.run()
 
-    let exited = waitForExit(app, timeout: 15)
+    let exited = waitForExit(app, timeout: 45)
     let output = standardOutput.fileHandleForReading.readDataToEndOfFile()
     let errorOutput = standardError.fileHandleForReading.readDataToEndOfFile()
     let message = String(decoding: output + errorOutput, as: UTF8.self)
