@@ -71,7 +71,11 @@ impl RelayHost for Host {
         let host = self.clone();
         let id = request.get("id").cloned();
         Box::pin(async move {
-            match tokio::task::spawn_blocking(move || remote::answer(&host, request)).await {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+            match tokio::task::spawn_blocking(move || remote::answer(&host, request, &cancelled))
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) => {
                     log::error!("event=windows.remote_worker_failed error={error}");

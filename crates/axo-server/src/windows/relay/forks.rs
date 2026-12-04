@@ -3,6 +3,7 @@ use super::*;
 use axo_agent::{AgentKind, PiForkHistory};
 use axo_relay::peers::{CopyState, Place};
 use serde::Serialize;
+use std::sync::atomic::AtomicBool;
 
 pub(super) const PLAN: &str = "axo.remote.session.fork.plan";
 pub(super) const CREATE: &str = "axo.remote.session.fork";
@@ -84,7 +85,13 @@ fn unknown(error: io::Error) -> Failure {
     Failure::Unknown
 }
 
-pub(super) fn answer(host: &Host, id: Value, method: &str, params: Value) -> Value {
+pub(super) fn answer(
+    host: &Host,
+    id: Value,
+    method: &str,
+    params: Value,
+    cancelled: &AtomicBool,
+) -> Value {
     let result = if method == PLAN {
         serde_json::from_value(params)
             .map_err(|_| Failure::Invalid)
@@ -92,7 +99,7 @@ pub(super) fn answer(host: &Host, id: Value, method: &str, params: Value) -> Val
     } else {
         serde_json::from_value(params)
             .map_err(|_| Failure::Invalid)
-            .and_then(|request| host.fork(request))
+            .and_then(|request| host.fork(request, cancelled))
     };
     match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -157,7 +164,7 @@ impl Host {
                 Ok((agent, lines))
             }))
             .ok_or(Failure::Disconnected)??;
-        let history = PiForkHistory::parse(lines).map_err(|_| Failure::Snapshot)?;
+        let history = PiForkHistory::open(lines).map_err(|_| Failure::Snapshot)?;
         Ok(Confirmed { agent, history })
     }
 
@@ -176,7 +183,8 @@ impl Host {
         Ok(json!({"sourceAgent":source.agent,"historyFormat":"pi/3","decision":decision}))
     }
 
-    fn fork(&self, request: Request) -> Result<Value, Failure> {
+    fn fork(&self, request: Request, cancelled: &AtomicBool) -> Result<Value, Failure> {
+        fork_import::check_cancelled(cancelled).map_err(unknown)?;
         let backend = self.backend().map_err(unknown)?;
         let account = self.account_for(&request.snapshot)?;
         let key = json!({"account":account,"request":request}).to_string();
@@ -204,6 +212,19 @@ impl Host {
                 .unwrap_or_else(|| Path::new(source.history.source_folder())),
         )
         .map_err(|_| Failure::Folder)?;
+        let child = SessionId::new_v4().map_err(unknown)?;
+        let imported = fork_import::convert(
+            &converter,
+            &backend.directory.join("imported-codex"),
+            child,
+            &folder,
+            &request.snapshot.source_host_id,
+            &self.identity.host_id,
+            source.history,
+            cancelled,
+        )
+        .map_err(unknown)?;
+        fork_import::check_cancelled(cancelled).map_err(unknown)?;
         // Link and creation share a lock at the commit boundary. A prepared fork cannot become
         // visible in a different account; the generation is stable for the life of this daemon.
         if self.account_for(&request.snapshot)? != account {
@@ -218,18 +239,6 @@ impl Host {
         {
             return prior(&backend, request.request_id, &key)?.ok_or(Failure::Unknown);
         }
-        let child = SessionId::new_v4().map_err(unknown)?;
-        let imported = runtime
-            .block_on(fork_import::convert(
-                &converter,
-                &backend.directory.join("imported-codex"),
-                child,
-                &folder,
-                &request.snapshot.source_host_id,
-                &self.identity.host_id,
-                source.history,
-            ))
-            .map_err(unknown)?;
         let child_id = child.to_string();
         let agent =
             Codex::spawn_for_import(&backend.codex, &folder, &[], |_| {}).map_err(unknown)?;
@@ -245,6 +254,7 @@ impl Host {
             .clone()
             .ok_or(Failure::Disconnected)?;
         let _link = relay.link_lock.lock().unwrap();
+        fork_import::check_cancelled(cancelled).map_err(unknown)?;
         if self.account_for(&request.snapshot)? != account {
             return Err(Failure::Disconnected);
         }
@@ -265,16 +275,17 @@ impl Host {
             axo_store::coding::set_thread_id(&transaction, child, &child_id).map_err(unknown)?;
             axo_store::coding::set_conversation_path(&transaction, child, &imported.path)
                 .map_err(unknown)?;
-            for (index, message) in imported.messages.iter().enumerate() {
-                axo_store::coding::save_message(
-                    &transaction,
-                    child,
-                    &format!("fork-{index}"),
-                    message.role,
-                    &message.text,
-                )
+            imported
+                .for_each_message(cancelled, |index, role, text| {
+                    axo_store::coding::save_message(
+                        &transaction,
+                        child,
+                        &format!("fork-{index}"),
+                        role,
+                        text,
+                    )
+                })
                 .map_err(unknown)?;
-            }
             axo_store::coding::complete_fork(
                 &transaction,
                 request.request_id,
@@ -283,11 +294,13 @@ impl Host {
                 &reply.to_string(),
             )
             .map_err(unknown)?;
+            fork_import::check_cancelled(cancelled).map_err(unknown)?;
             transaction
                 .commit()
                 .map_err(io::Error::other)
                 .map_err(unknown)?;
         }
+        imported.keep();
         backend.publish_snapshot(child);
         log::info!("event=windows.fork_completed source_agent=pi destination_agent=codex");
         Ok(reply)

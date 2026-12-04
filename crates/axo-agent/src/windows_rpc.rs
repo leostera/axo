@@ -245,10 +245,12 @@ mod tests {
         ].map(|entry| entry.to_string());
         let source_text = history.join("\n") + "\n";
         std::fs::write(&source, &source_text).unwrap();
-        let snapshot = crate::PiForkHistory::parse(history.to_vec()).unwrap();
+        let lines = BufReader::new(std::fs::File::open(&source).unwrap()).lines();
+        let snapshot = crate::PiForkHistory::open(lines).unwrap();
         let child_id = axo_protocol::SessionId::new_v4().unwrap();
-        let contents = snapshot
-            .into_child(
+        snapshot
+            .write_child(
+                std::fs::File::create(&child).unwrap(),
                 child_id,
                 &folder,
                 "source-host",
@@ -256,8 +258,8 @@ mod tests {
                 timestamp,
             )
             .unwrap();
+        let contents = std::fs::read(&child).unwrap();
         assert!(!String::from_utf8_lossy(&contents).contains("never replay me"));
-        std::fs::write(&child, &contents).unwrap();
 
         let runtime = PiRuntime::resolve(bun.into(), cli.into()).unwrap();
         let (send, events) = mpsc::channel();

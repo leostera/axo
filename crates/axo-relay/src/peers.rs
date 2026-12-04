@@ -29,7 +29,7 @@ mod test_support;
 
 pub use index::PeerIndex;
 pub use live::{PeerCommandError, PeerLive};
-pub use mirror::{ClientRecord, CopyRead, CopyState, Mirror, Place, read_copy};
+pub use mirror::{ClientRecord, CopyRead, CopyState, Mirror, Place, SnapshotLines, read_copy};
 
 use std::io;
 use std::path::{Path, PathBuf};

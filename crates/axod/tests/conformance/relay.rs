@@ -10,6 +10,9 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -37,6 +40,11 @@ fn linked_with(hub: &FakeHub, options: Options) -> (Axod, Value) {
         relay_url: Some(hub.url()),
         ..options
     });
+    let target = link_to_hub(&axod, hub);
+    (axod, target)
+}
+
+fn link_to_hub(axod: &Axod, hub: &FakeHub) -> Value {
     let link = axod.ok("axo.relay.link", json!({ "code": CODE }));
     assert_eq!(link["linked"], true, "{link}");
     // A connection that never comes is axod's to explain: its log goes with the failure.
@@ -50,11 +58,10 @@ fn linked_with(hub: &FakeHub, options: Options) -> (Axod, Value) {
             axod.log()
         )
     });
-    let target = json!({
+    json!({
         "hostId": register["params"]["hostId"],
         "hostGeneration": register["params"]["hostGeneration"],
-    });
-    (axod, target)
+    })
 }
 
 fn wait_for_status(axod: &Axod, state: &str) -> Value {
@@ -769,27 +776,30 @@ fn fork_listing(session: Value, host: &Value) -> Value {
         "status": "working", "metadata": { "agent": "pi", "name": "Source" } })
 }
 
-fn fork_hub(with_source: bool) -> FakeHub {
+fn fork_hub_with_listing(sessions: Vec<Value>) -> FakeHub {
     let hub = FakeHub::start();
     hub.respond_on_peer("/peers", "axo.client.hello", Answer::Result(json!({
         "hosts": [{ "hostId": PEER, "hostGeneration": PEER_GENERATION, "label": "Peer", "online": true }],
         "sessions": [],
     })));
-    let sessions = if with_source {
-        vec![fork_listing(json!(SOURCE), &json!(PEER))]
-    } else {
-        vec![]
-    };
-    let peer = format!("/peers/{PEER}/client");
     hub.respond_on_peer(
-        &peer,
+        &format!("/peers/{PEER}/client"),
         "axo.client.hello",
         Answer::Result(json!({
             "online": true, "hostGeneration": PEER_GENERATION, "sessions": sessions,
         })),
     );
+    hub
+}
+
+fn fork_hub(with_source: bool) -> FakeHub {
+    let hub = fork_hub_with_listing(if with_source {
+        vec![fork_listing(json!(SOURCE), &json!(PEER))]
+    } else {
+        vec![]
+    });
     if with_source {
-        hub.respond_on_peer(&peer, "axo.client.session.open", Answer::Result(json!({
+        hub.respond_on_peer(&format!("/peers/{PEER}/client"), "axo.client.session.open", Answer::Result(json!({
             "epoch": 4,
             "header": json!({"type":"session", "version":3, "id":SOURCE, "cwd":SOURCE_CWD}).to_string(),
             "records": [
@@ -927,6 +937,208 @@ fn a_cross_host_fork_copies_an_exact_confirmed_snapshot_and_retries_the_same_chi
     }));
     assert_eq!(inbound_bridge["session"]["hostId"], target["hostId"]);
     assert_ne!(inbound_bridge["session"]["sessionId"], *id);
+}
+
+const LARGE_EPOCH: u64 = 4;
+const LARGE_RECORDS: u64 = 1280;
+const LARGE_HEAD: u64 = LARGE_RECORDS + 2; // queued input and final message
+const LARGE_TAIL: &str = "synthetic end of the committed Pi history";
+
+fn large_mirror_path(directory: &Path) -> PathBuf {
+    directory
+        .join("sessions")
+        .join(PEER)
+        .join(format!("{SOURCE}.jsonl"))
+}
+
+fn seed_large_pi_mirror(directory: &Path) {
+    let transcript = large_mirror_path(directory);
+    let peer = transcript.parent().unwrap();
+    fs::create_dir_all(peer).unwrap();
+    let mut out = BufWriter::new(File::create(&transcript).unwrap());
+    writeln!(
+        out,
+        "{}",
+        json!({
+            "type":"session", "version":3, "id":SOURCE, "cwd":SOURCE_CWD
+        })
+    )
+    .unwrap();
+
+    // 160 MiB of synthetic text, split into normal-sized relay records.
+    let padding = "x".repeat(128 * 1024);
+    let mut parent = Value::Null;
+    for cursor in 1..=LARGE_RECORDS {
+        let id = format!("m{cursor}");
+        writeln!(out, "{}", json!({
+            "type":"message", "id":id, "parentId":parent,
+            "message":{"role":"user","content":[{"type":"text","text":padding}],"timestamp":cursor}
+        })).unwrap();
+        parent = json!(id);
+    }
+    writeln!(
+        out,
+        "{}",
+        json!({
+            "type":"custom", "id":"queued", "parentId":parent,
+            "customType":"axo.command.queued", "data":{"text":"Never send this queued input"}
+        })
+    )
+    .unwrap();
+    writeln!(out, "{}", json!({
+        "type":"message", "id":"tail", "parentId":"queued",
+        "message":{"role":"assistant","content":[{"type":"text","text":LARGE_TAIL}],"timestamp":LARGE_HEAD}
+    })).unwrap();
+    out.flush().unwrap();
+    assert!(fs::metadata(&transcript).unwrap().len() > 160 * 1024 * 1024);
+
+    // Mirror's persisted commit cursor is account-scoped; setup must precede the follower.
+    fs::write(
+        peer.join(format!("{SOURCE}.state.json")),
+        json!({"account":ACCOUNT_ID,"epoch":LARGE_EPOCH,"cursor":LARGE_HEAD}).to_string(),
+    )
+    .unwrap();
+}
+
+fn assert_large_pi_child(source: &Path, child: &Value, target: &Value, folder: &Path) {
+    let mut source = BufReader::new(File::open(source).unwrap());
+    let mut transcript =
+        BufReader::new(File::open(child["piSessionFile"].as_str().unwrap()).unwrap());
+    let mut original = String::new();
+    let mut copied = String::new();
+    source.read_line(&mut original).unwrap();
+    transcript.read_line(&mut copied).unwrap();
+    let header: Value = serde_json::from_str(&copied).unwrap();
+    assert_eq!(
+        header,
+        json!({"type":"session","version":3,"id":child["id"],"cwd":folder})
+    );
+
+    // Compare the entire committed history without loading the large transcript into the test.
+    for cursor in 1..=LARGE_HEAD {
+        original.clear();
+        copied.clear();
+        assert_ne!(
+            source.read_line(&mut original).unwrap(),
+            0,
+            "source cursor {cursor}"
+        );
+        assert_ne!(
+            transcript.read_line(&mut copied).unwrap(),
+            0,
+            "child cursor {cursor}"
+        );
+        if cursor == LARGE_HEAD - 1 {
+            let queue: Value = serde_json::from_str(&copied).unwrap();
+            assert_eq!(
+                queue,
+                json!({
+                    "type":"custom", "id":"queued", "parentId":format!("m{LARGE_RECORDS}"),
+                    "customType":"axo.fork.discarded_queue"
+                })
+            );
+        } else {
+            assert!(copied == original, "history changed at cursor {cursor}");
+        }
+    }
+    let tail: Value = serde_json::from_str(&copied).unwrap();
+    assert_eq!(tail["message"]["content"][0]["text"], LARGE_TAIL);
+
+    copied.clear();
+    transcript.read_line(&mut copied).unwrap();
+    let notice: Value = serde_json::from_str(&copied).unwrap();
+    assert_eq!(notice["type"], "custom_message");
+    assert_eq!(notice["customType"], "axo_host_fork");
+    assert_eq!(notice["parentId"], "tail");
+    assert_eq!(notice["display"], false);
+    let content = notice["content"].as_str().unwrap();
+    for expected in [
+        PEER,
+        SOURCE_CWD,
+        target["hostId"].as_str().unwrap(),
+        folder.to_str().unwrap(),
+    ] {
+        assert!(content.contains(expected), "{notice}");
+    }
+    assert_eq!(
+        transcript.read_line(&mut copied).unwrap(),
+        0,
+        "extra child history"
+    );
+}
+
+#[test]
+fn a_cross_host_pi_fork_keeps_a_large_committed_mirror_through_the_tail() {
+    let mut listing = fork_listing(json!(SOURCE), &json!(PEER));
+    listing["epoch"] = json!(LARGE_EPOCH);
+    listing["head"] = json!(LARGE_HEAD);
+    let hub = fork_hub_with_listing(vec![listing]);
+    hub.respond_on_peer(
+        &format!("/peers/{PEER}/client"),
+        "axo.client.session.open",
+        Answer::Result(json!({"epoch":LARGE_EPOCH,"records":[]})),
+    );
+    // Test the fork, not the independent upload of the new child's transcript.
+    hub.respond(
+        "axo.host.sync",
+        Answer::Error(-32000, "upload disabled in fork test".into()),
+    );
+
+    let axod = Axod::with_setup(
+        Options {
+            relay_url: Some(hub.url()),
+            ..Options::default()
+        },
+        seed_large_pi_mirror,
+    );
+    let target = link_to_hub(&axod, &hub);
+    let open = hub.wait_for_request("axo.client.session.open");
+    assert_eq!(
+        open["params"],
+        json!({
+            "hostId":PEER, "sessionId":SOURCE, "have":{"epoch":LARGE_EPOCH,"cursor":LARGE_HEAD}
+        })
+    );
+
+    // The plan confirms both the peer's published epoch/head and the local committed mirror.
+    let mut params = json!({
+        "target":target, "sourceHostId":PEER, "sessionId":SOURCE,
+        "epoch":LARGE_EPOCH, "head":LARGE_HEAD,
+    });
+    assert_eq!(
+        hub.ok(FORK_PLAN, params.clone()),
+        json!({"sourceAgent":"pi","historyFormat":"pi/3","decision":{"kind":"keep","agent":"pi"}})
+    );
+    assert!(axod.sessions().is_empty());
+    let folder = axod.home().canonicalize().unwrap();
+    params["folder"] = json!(folder);
+    params["requestId"] = json!(REQUEST);
+
+    let created = hub.ok(FORK_METHOD, params.clone());
+    assert_eq!(created["session"]["hostId"], target["hostId"]);
+    let id = &created["session"]["sessionId"];
+    assert_ne!(id, SOURCE);
+    let child = axod.wait_for("the large fork's Pi to be idle", || {
+        let record = the_session(&axod, id);
+        (record["status"] == "ready").then_some(record)
+    });
+    assert_eq!(hub.ok(FORK_METHOD, params)["session"]["sessionId"], *id);
+    assert_eq!(axod.sessions().len(), 1);
+    assert_large_pi_child(
+        &large_mirror_path(&axod.directory),
+        &child,
+        &target,
+        &folder,
+    );
+    let log = axod.pi_log();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("STARTED:"))
+            .count(),
+        1
+    );
+    assert!(!log.contains("SENT:") && !log.contains("TYPED:"), "{log}");
+    assert!(hub.received("axo.host.session.append").is_empty());
 }
 
 #[test]

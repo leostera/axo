@@ -222,7 +222,10 @@ pub(crate) enum Transcript {
     New,
     Import(PathBuf),
     LocalFork(PathBuf),
-    PeerFork { id: SessionId, contents: Vec<u8> },
+    PeerFork {
+        id: SessionId,
+        staged: crate::forks::StagedTranscript,
+    },
 }
 
 /// Creates a Session in a canonical existing folder. Writes imported history before Pi starts.
@@ -266,18 +269,7 @@ pub(crate) async fn create_in(
             Transcript::LocalFork(source) => {
                 copy_transcript(&source, &destination, &workspace, Some(session_id))
             }
-            Transcript::PeerFork { contents, .. } => {
-                let mut out = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&destination)?;
-                let result = out.write_all(&contents).and_then(|()| out.sync_all());
-                if result.is_err() {
-                    let _ = fs::remove_file(destination);
-                }
-                result
-            }
+            Transcript::PeerFork { staged, .. } => staged.publish(&destination),
             Transcript::New => Ok(()),
         })
         .await

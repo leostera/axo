@@ -7,7 +7,7 @@
 
 use axo_agent::PiForkHistory;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -301,7 +301,10 @@ async fn confirmed_snapshot(
         })
         .await
         .ok_or_else(disconnected)??;
-    let history = PiForkHistory::parse(lines).map_err(|_| unavailable())?;
+    let history = tokio::task::spawn_blocking(move || PiForkHistory::open(lines))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(snapshot_error)?;
     if account(core).await? != account_id {
         return Err(disconnected());
     }
@@ -341,6 +344,51 @@ fn harness_unavailable() -> MethodError {
     .with_data(json!({"kind": "forkHarnessUnavailable", "created": false}))
 }
 
+fn snapshot_error(error: io::Error) -> MethodError {
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => MethodError::new(
+            REFUSED,
+            "The copied history is incomplete or is not a valid Pi transcript",
+        ),
+        _ => operation_failed(error),
+    }
+}
+
+/// A private file in the destination filesystem. Only the winning request can
+/// publish it, and only after every confirmed record has been checked and synced.
+pub(crate) struct StagedTranscript(PathBuf);
+
+impl StagedTranscript {
+    fn write(
+        directory: &Path,
+        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let path = directory.join(format!(".fork-{}.tmp", axo_protocol::new_uuid_v4()?));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let staged = Self(path);
+        let mut out = BufWriter::new(file);
+        write(&mut out)?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(staged)
+    }
+
+    pub(crate) fn publish(self, path: &Path) -> io::Result<()> {
+        // Neither overwrite an existing session nor expose a partial transcript.
+        fs::hard_link(&self.0, path)
+    }
+}
+
+impl Drop for StagedTranscript {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 pub(crate) async fn destination_fork(
     core: Arc<Core>,
     request: Request,
@@ -359,15 +407,25 @@ pub(crate) async fn destination_fork(
             .unwrap_or_else(|| Path::new(history.source_folder())),
     )?;
     let child = SessionId::new_v4().map_err(operation_failed)?;
-    let contents = history
-        .into_child(
-            child,
-            &folder,
-            &request.source_host_id,
-            &core.host_id,
-            &axo_relay::current_timestamp(),
-        )
-        .map_err(operation_failed)?;
+    let source = request.source_host_id.clone();
+    let destination = core.host_id.clone();
+    let directory = core.pi_directories.transcripts.clone();
+    let child_folder = folder.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        StagedTranscript::write(&directory, |out| {
+            history.write_child(
+                out,
+                child,
+                &child_folder,
+                &source,
+                &destination,
+                &axo_relay::current_timestamp(),
+            )
+        })
+    })
+    .await
+    .map_err(|_| unknown())?
+    .map_err(snapshot_error)?;
     if account(&core).await? != account_id {
         return Err(disconnected());
     }
@@ -392,10 +450,7 @@ pub(crate) async fn destination_fork(
         let record = sessions::create_in(
             &core,
             folder,
-            Transcript::PeerFork {
-                id: child,
-                contents,
-            },
+            Transcript::PeerFork { id: child, staged },
             None,
             axo_agent::AgentKind::Pi,
         )

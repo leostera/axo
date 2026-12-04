@@ -137,11 +137,17 @@ impl Axod {
     }
 
     pub fn with(options: Options) -> Self {
+        Self::with_setup(options, |_| {})
+    }
+
+    /// Prepare disk fixtures in this instance's directory before starting the daemon.
+    pub fn with_setup(options: Options, setup: impl FnOnce(&Path)) -> Self {
         let mut axod = Self {
             directory: fresh_directory("axod"),
             options,
             child: None,
         };
+        setup(&axod.directory);
         axod.launch();
         axod
     }

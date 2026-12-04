@@ -6,7 +6,7 @@ use axo_relay::current_timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct PromptPermit<'a>(&'a AtomicUsize);
 impl Drop for PromptPermit<'_> {
@@ -15,7 +15,7 @@ impl Drop for PromptPermit<'_> {
     }
 }
 
-pub(super) fn answer(host: &Host, request: Value) -> Option<Value> {
+pub(super) fn answer(host: &Host, request: Value, cancelled: &AtomicBool) -> Option<Value> {
     let id = request
         .get("id")
         .filter(|id| id.is_number() || id.is_string())?
@@ -34,7 +34,7 @@ pub(super) fn answer(host: &Host, request: Value) -> Option<Value> {
     };
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     if matches!(name, super::forks::PLAN | super::forks::CREATE) {
-        return Some(super::forks::answer(host, id, name, params));
+        return Some(super::forks::answer(host, id, name, params, cancelled));
     }
     let result = dispatch_remote_call(
         name,
