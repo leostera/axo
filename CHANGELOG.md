@@ -10,6 +10,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## Unreleased
 
+## 0.99 candidate (Mac app build 367, axod 111)
+
+- Fork a synced Pi session onto another Mac without a transcript-size cutoff. The destination copies history through the confirmed final entry; an incomplete copy is refused rather than shortened.
+- Includes the more legible Mac Fork and Retry Fork buttons from build 365.
+
 ## 0.98 (web)
 
 - Web chats and shared sessions typeset LaTeX equations inline (`$…$` or `\(…\)`) and in display blocks (`$$…$$` or `\[…\]`). Copying a reply keeps its original Markdown.
