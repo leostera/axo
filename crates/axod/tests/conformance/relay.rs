@@ -944,7 +944,7 @@ const LARGE_RECORDS: u64 = 1280;
 const LARGE_HEAD: u64 = LARGE_RECORDS + 2; // queued input and final message
 const LARGE_TAIL: &str = "synthetic end of the committed Pi history";
 
-fn large_mirror_path(directory: &Path) -> PathBuf {
+fn fork_mirror_path(directory: &Path) -> PathBuf {
     directory
         .join("sessions")
         .join(PEER)
@@ -952,7 +952,7 @@ fn large_mirror_path(directory: &Path) -> PathBuf {
 }
 
 fn seed_large_pi_mirror(directory: &Path) {
-    let transcript = large_mirror_path(directory);
+    let transcript = fork_mirror_path(directory);
     let peer = transcript.parent().unwrap();
     fs::create_dir_all(peer).unwrap();
     let mut out = BufWriter::new(File::create(&transcript).unwrap());
@@ -1124,12 +1124,7 @@ fn a_cross_host_pi_fork_keeps_a_large_committed_mirror_through_the_tail() {
     });
     assert_eq!(hub.ok(FORK_METHOD, params)["session"]["sessionId"], *id);
     assert_eq!(axod.sessions().len(), 1);
-    assert_large_pi_child(
-        &large_mirror_path(&axod.directory),
-        &child,
-        &target,
-        &folder,
-    );
+    assert_large_pi_child(&fork_mirror_path(&axod.directory), &child, &target, &folder);
     let log = axod.pi_log();
     assert_eq!(
         log.lines()
@@ -1139,6 +1134,79 @@ fn a_cross_host_pi_fork_keeps_a_large_committed_mirror_through_the_tail() {
     );
     assert!(!log.contains("SENT:") && !log.contains("TYPED:"), "{log}");
     assert!(hub.received("axo.host.session.append").is_empty());
+}
+
+#[test]
+fn a_fork_with_a_malformed_committed_tail_leaves_no_child_or_files() {
+    let listing = fork_listing(json!(SOURCE), &json!(PEER));
+    let hub = fork_hub_with_listing(vec![listing.clone()]);
+    hub.respond_on_peer(
+        &format!("/peers/{PEER}/client"),
+        "axo.client.session.open",
+        Answer::Result(json!({"epoch":listing["epoch"],"records":[]})),
+    );
+    let axod = Axod::with_setup(
+        Options {
+            relay_url: Some(hub.url()),
+            ..Options::default()
+        },
+        |directory| {
+            let mirror = fork_mirror_path(directory);
+            fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+            let mut out = File::create(&mirror).unwrap();
+            for line in [
+                json!({"type":"session","version":3,"id":SOURCE,"cwd":SOURCE_CWD}),
+                json!({"type":"custom","id":"first","parentId":null,"customType":"fixture"}),
+                json!({"type":"custom","id":"tail","parentId":"unknown","customType":"fixture"}),
+            ] {
+                writeln!(out, "{line}").unwrap();
+            }
+            fs::write(
+                mirror.with_extension("state.json"),
+                json!({"account":ACCOUNT_ID,"epoch":listing["epoch"],"cursor":listing["head"]})
+                    .to_string(),
+            )
+            .unwrap();
+        },
+    );
+    let target = link_to_hub(&axod, &hub);
+    let open = hub.wait_for_request("axo.client.session.open");
+    assert_eq!(open["params"]["have"], json!({"epoch":4,"cursor":2}));
+
+    let mut params = json!({
+        "target":target, "sourceHostId":PEER, "sessionId":SOURCE,
+        "epoch":listing["epoch"], "head":listing["head"],
+    });
+    // The header is enough to plan; creation has to validate the last committed record.
+    assert_eq!(
+        hub.ok(FORK_PLAN, params.clone())["decision"],
+        json!({"kind":"keep","agent":"pi"})
+    );
+    params["folder"] = json!(axod.home());
+    params["requestId"] = json!(REQUEST);
+
+    let local = axod
+        .directory
+        .join("sessions")
+        .join(target["hostId"].as_str().unwrap());
+    let entries = || {
+        fs::read_dir(&local)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let error = hub.call(FORK_METHOD, params).unwrap_err();
+    assert_eq!(error["code"], -32003, "{error}");
+    assert_eq!(
+        error["message"],
+        "The copied history is incomplete or is not a valid Pi transcript"
+    );
+    assert!(axod.sessions().is_empty());
+    assert!(axod.pi_log().is_empty());
+    assert_eq!(entries(), before, "fork left files in {}", local.display());
+    assert!(!local.join(".fork-requests").join(REQUEST).exists());
+    assert!(!local.join(".fork-completed").join(REQUEST).exists());
 }
 
 #[test]
