@@ -12,6 +12,19 @@ import XCTest
 
 @MainActor
 final class TerminalWorkbenchE2ETests: XCTestCase {
+  func testProcessOutsideSessionCannotAttachToItsPane() async throws {
+    try await withWorkbench { model, _ in
+      let sessionID = try XCTUnwrap(model.selectedSessionID)
+      let shell = try terminal(in: sessionID, of: model)
+      let attachSocket = try UnixSocketPath(shell.attachSocketPath)
+
+      // The XCTest runner started axod; it is not a descendant of any Session pane.
+      XCTAssertThrowsError(try TerminalAttachment.open(socketPath: attachSocket, shellID: shell.id)) {
+        XCTAssertEqual($0 as? TerminalAttachmentError, .rejected(.notAllowed))
+      }
+    }
+  }
+
   func testExitingOneNestedShellKeepsSiblingShellsAndLayoutUsable() async throws {
     try await withWorkbench { model, daemon in
       let sessionID = try XCTUnwrap(model.selectedSessionID)
@@ -712,7 +725,12 @@ private final class DaemonFixture {
 
     daemon = Process()
     daemon.executableURL = executableURL
-    daemon.arguments = ["--socket", socketPath.path, "--server-dir", serverDirectory.path]
+    daemon.arguments = [
+      "--socket", socketPath.path,
+      "--server-dir", serverDirectory.path,
+      "--host-credentials", "files",
+      "--relay-url", "http://127.0.0.1:9",
+    ]
     // Pi panes run the declared inert fixtures, never the developer's Pi or extension.
     var environment = ProcessInfo.processInfo.environment
     environment["HOME"] = homeDirectory.path
