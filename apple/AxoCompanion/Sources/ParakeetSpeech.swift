@@ -38,13 +38,42 @@ public actor ParakeetSpeech {
     self.cacheRoot = cacheRoot
   }
 
+  public enum LiveStartup: Sendable { case ready, loadDuringCapture }
+
+  /// Reserve the recognizer before opening a mic. An installed directory is a scheduling
+  /// hint only: no file is loaded without the normal manifest verification.
+  public func reserveLive(
+    for id: UUID, progress: @escaping @Sendable (ParakeetProgress) -> Void
+  ) async throws -> LiveStartup {
+    try reserve(id)
+    let installed = cacheRoot.appendingPathComponent(ParakeetAssets.revision, isDirectory: true)
+    if FileManager.default.fileExists(atPath: installed.path) { return .loadDuringCapture }
+    try await loadReserved(for: id, allowDownload: true, progress: progress)
+    return .ready
+  }
+
+  public func loadDuringCapture(for id: UUID) async throws {
+    try await loadReserved(for: id, allowDownload: false, progress: { _ in })
+  }
+
   public func prepare(
     for id: UUID, allowDownload: Bool,
     progress: @escaping @Sendable (ParakeetProgress) -> Void = { _ in }
   ) async throws {
+    try reserve(id)
+    try await loadReserved(for: id, allowDownload: allowDownload, progress: progress)
+  }
+
+  private func reserve(_ id: UUID) throws {
     try Task.checkCancellation()
     guard owner == nil else { throw ParakeetError.busy }
     owner = id
+  }
+
+  private func loadReserved(
+    for id: UUID, allowDownload: Bool, progress: @escaping @Sendable (ParakeetProgress) -> Void
+  ) async throws {
+    guard owner == id, !active, manager == nil, !retiring else { throw ParakeetError.busy }
     active = true
     defer { finishedOperation() }
 

@@ -1,9 +1,13 @@
 # English on-device dictation
 
 Axo uses NVIDIA **Parakeet TDT 0.6B v2** for live iPhone/iPad dictation and for
-Watch recordings transcribed on the paired iPhone. The microphone button prepares the model
-before recording. Live text is tentative; Stop saves a draft and only explicit Send can send.
-At 90 seconds live recording stops into a draft. Watch Send uses the existing paired transfer;
+Watch recordings transcribed on the paired iPhone. The first tap requests microphone permission
+and sets up any missing model. Once installed, tapping starts capture before the model files are
+verified and loaded. The waveform means the mic is running, even if the first words haven't
+appeared yet. No microphone is active before the tap.
+
+On iPhone and iPad you can speak for up to **10 minutes**. Stop or reaching the limit puts the
+words in your draft; only Send sends. Watch recordings retain their 90-second limit and paired transfer;
 if the model is missing the Watch asks you to finish setup on iPhone and nothing is sent.
 Neither path uploads audio or falls back to another recognizer.
 

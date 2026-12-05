@@ -11,7 +11,7 @@ struct VoiceButton: View {
   var body: some View {
     Button { voice.start(in: destination) } label: {
       Group {
-        if case .requestingPermission = voice.state {
+        if case .starting = voice.state {
           ProgressView()
         } else {
           Image(systemName: "mic").font(.system(size: 18, weight: .regular))

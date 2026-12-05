@@ -2,7 +2,7 @@
   "version": "0.99",
   "builds": {
     "mac": 367,
-    "phone": 93,
+    "phone": 94,
     "axod": 111
   },
   "apple": {

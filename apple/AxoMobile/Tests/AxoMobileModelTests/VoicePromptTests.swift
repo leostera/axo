@@ -101,7 +101,8 @@ final class VoicePromptTests: XCTestCase {
     engine.holdPreparation = true
     let voice = VoicePrompt(engine: engine)
     voice.start()
-    try await until { if case .preparing = voice.state { true } else { false } }
+    try await until { engine.preparations == 1 }
+    XCTAssertEqual(voice.state, .starting, "Routine startup must not present a model setup card")
     engine.report(VoiceSetupProgress(stage: .downloading, fraction: 0.4))
     XCTAssertEqual(voice.state, .preparing(VoiceSetupProgress(stage: .downloading, fraction: 0.4)))
     voice.cancel()

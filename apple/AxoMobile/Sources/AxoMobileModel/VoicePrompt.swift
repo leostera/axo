@@ -31,7 +31,8 @@ public struct VoiceSetupProgress: Equatable, Sendable {
 
 public enum VoicePromptState: Equatable, Sendable {
   case idle
-  case requestingPermission
+  /// Permission and microphone startup; the audio tap isn't running yet.
+  case starting
   case preparing(VoiceSetupProgress)
   case listening(HeardText)
   /// Listening stopped; the last words are being settled.
@@ -138,7 +139,7 @@ public final class VoicePrompt {
   public var isBusy: Bool {
     switch state {
     case .idle, .failed: false
-    case .requestingPermission, .preparing, .listening, .finishing: true
+    case .starting, .preparing, .listening, .finishing: true
     }
   }
 
@@ -156,7 +157,7 @@ public final class VoicePrompt {
     lastHeard = HeardText()
     generation += 1
     let current = generation
-    state = .requestingPermission
+    state = .starting
     let retiring = cleanup
     work = Task { [self] in
       defer { if current == generation { work = nil } }
@@ -166,16 +167,18 @@ public final class VoicePrompt {
       guard current == generation else { return }
       do {
         if !prepared || engine.needsPreparationEachTime {
-          state = .preparing(VoiceSetupProgress(stage: .checking))
           try await engine.prepare { [weak self] progress in
-            guard let self, current == self.generation, case .preparing = self.state else { return }
-            self.state = .preparing(progress)
+            guard let self, current == self.generation else { return }
+            switch self.state {
+            case .starting, .preparing: self.state = .preparing(progress)
+            default: break
+            }
           }
           guard current == generation else { return }
           prepared = true
         }
         // Don't offer Stop/Send until start actually owns a running microphone.
-        state = .preparing(VoiceSetupProgress(stage: .finishing))
+        state = .starting
         try await engine.start(
           heard: { [weak self] heard in
             guard let self, current == self.generation, self.isBusy else { return }

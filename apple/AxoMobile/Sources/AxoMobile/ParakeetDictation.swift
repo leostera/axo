@@ -35,6 +35,7 @@ private enum MicrophoneError: LocalizedError {
 private final class ParakeetDictation: DictationEngine {
   private let speech = ParakeetSpeech.shared
   private var owner: UUID?
+  private var startup: ParakeetSpeech.LiveStartup = .ready
   private var listening: Listening?
   private let wake = RecordingWakeLock(
     read: { UIApplication.shared.isIdleTimerDisabled },
@@ -47,20 +48,30 @@ private final class ParakeetDictation: DictationEngine {
     let engine = AVAudioEngine()
     let pcm = RecordedPCM()
     var observers: [NSObjectProtocol] = []
+    var recognizer: Task<Void, Error>?
     var tapInstalled = false
     var stopped = false
     var preview: Task<Void, Never>?
+    var monitor: Task<Void, Never>?
+    var segments = PhoneDictationSegments(sampleRate: ParakeetSpeech.sampleRate)
+    var heard: (@MainActor (HeardText) -> Void)?
   }
 
   var audioLevel: Double { listening?.pcm.level ?? 0 }
   var needsPreparationEachTime: Bool { true }
 
-  func requestPermission() async -> Bool { await AVAudioApplication.requestRecordPermission() }
+  func requestPermission() async -> Bool {
+    switch AVAudioApplication.shared.recordPermission {
+    case .granted: return true
+    case .undetermined: return await AVAudioApplication.requestRecordPermission()
+    default: return false
+    }
+  }
 
   func prepare(progress: @escaping @MainActor (VoiceSetupProgress) -> Void) async throws {
     let id = UUID()
     owner = id
-    try await speech.prepare(for: id, allowDownload: true) { update in
+    startup = try await speech.reserveLive(for: id) { update in
       Task { @MainActor in
         switch update {
         case .checking: progress(.init(stage: .checking))
@@ -92,55 +103,85 @@ private final class ParakeetDictation: DictationEngine {
       throw (error as? MicrophoneError) ?? MicrophoneError.start(error)
     }
 
+    if case .loadDuringCapture = startup {
+      recording.recognizer = Task { [speech] in try await speech.loadDuringCapture(for: id) }
+    }
     wake.acquire()
     observeInterruptions(recording, interrupted: interrupted)
-    recording.preview = Task { [weak self, weak recording] in
-      var previousCount = 0
-      while !Task.isCancelled {
-        do {
-          try await Task.sleep(for: .milliseconds(250))
-          guard let self, let recording, self.listening === recording, !recording.stopped else { return }
-          let (count, failed) = recording.pcm.status
-          if failed { throw MicrophoneError.conversion }
-          if count == ParakeetSpeech.maximumSamples {
-            // At the cap, settle the whole recording as a draft. Only the Send button sends.
-            self.stopAudio(recording)
-            self.onLimit?()
-            return
-          }
-          // The encoder is an offline model: periodically revise a tentative full-prefix
-          // transcript. Longer prompts get fewer re-decodes; never enqueue a preview.
-          let rate = ParakeetSpeech.sampleRate
-          let stride = count <= 15 * rate ? 2 * rate : 5 * rate
-          guard count - previousCount >= stride else { continue }
-          let samples = recording.pcm.snapshot()
-          let text = try await self.speech.transcribe(samples, for: id)
-          try Task.checkCancellation()
-          guard self.listening === recording, !recording.stopped else { return }
-          previousCount = samples.count
-          heard(HeardText(tentative: text))
-        } catch {
-          if !Task.isCancelled, let self, let recording, self.listening === recording, !recording.stopped {
-            self.onError?(error)
-          }
+    recording.heard = heard
+    monitorAudio(recording, id: id)
+    previewIfIdle(recording, id: id)
+  }
+
+  /// Monitor capture independently of model load/decode. Reaching the sample cap must stop
+  /// the mic and choose a draft even if inference hasn't caught up yet.
+  private func monitorAudio(_ recording: Listening, id: UUID) {
+    recording.monitor = Task { [weak self, weak recording, updates = recording.pcm.updates] in
+      for await update in updates {
+        guard let self, let recording, self.listening === recording, !recording.stopped else { return }
+        switch update {
+        case .moreAudio: self.previewIfIdle(recording, id: id)
+        case .limit:
+          self.stopAudio(recording)
+          self.onLimit?()
+          return
+        case .failed:
+          self.stopAudio(recording)
+          self.onError?(MicrophoneError.conversion)
           return
         }
       }
     }
   }
 
+  private func previewIfIdle(_ recording: Listening, id: UUID) {
+    guard recording.preview == nil else { return }
+    recording.preview = Task {
+      defer { recording.preview = nil }
+      do {
+        try await recording.recognizer?.value
+        while !recording.stopped {
+          guard try await decodeNext(recording, id: id, pass: .preview) else { return }
+        }
+      } catch {
+        if !Task.isCancelled, listening === recording, !recording.stopped { onError?(error) }
+      }
+    }
+  }
+
   func finish() async throws -> String {
-    guard let listening, let id = owner else { return "" }
-    stopAudio(listening)
-    listening.preview?.cancel()
-    await listening.preview?.value
-    try Task.checkCancellation()
-    guard self.listening === listening, owner == id else { throw CancellationError() }
-    guard !listening.pcm.status.failed else { throw MicrophoneError.conversion }
-    let text = try await speech.transcribe(listening.pcm.snapshot(), for: id)
-    try Task.checkCancellation()
+    guard let recording = listening, let id = owner else { return "" }
+    stopAudio(recording)
+    // Stop admitting previews; keep the one already in flight so we don't decode it twice.
+    await recording.preview?.value
+    try await recording.recognizer?.value
+    while try await decodeNext(recording, id: id, pass: .finish) {}
+    try checkOwner(recording, id: id)
+    let text = recording.segments.text
     await cancel()
     return text
+  }
+
+  /// The single decode path for both live previews and draining the unrecognized tail at Stop.
+  private func decodeNext(_ recording: Listening, id: UUID, pass: PhoneDictationSegments.Pass) async throws -> Bool {
+    try checkOwner(recording, id: id)
+    let status = recording.pcm.status
+    guard !status.failed else { throw MicrophoneError.conversion }
+    guard let chunk = recording.segments.nextChunk(available: status.count, pass: pass, snapshot: recording.pcm.snapshot)
+    else { return false }
+
+    let text = try await speech.transcribe(chunk.samples, for: id)
+    try checkOwner(recording, id: id)
+    recording.segments.accept(text, for: chunk)
+    recording.pcm.discardSettled(before: recording.segments.settledThrough)
+    // Checkpoint each completed segment, including a backlog draining after Stop.
+    recording.heard?(recording.segments.heard)
+    return true
+  }
+
+  private func checkOwner(_ recording: Listening, id: UUID) throws {
+    try Task.checkCancellation()
+    guard listening === recording, owner == id else { throw CancellationError() }
   }
 
   func cancel() async {
@@ -151,15 +192,20 @@ private final class ParakeetDictation: DictationEngine {
     if let recording {
       stopAudio(recording)
       recording.preview?.cancel()
+      recording.recognizer?.cancel()
+      recording.heard = nil
       recording.pcm.discard()
     }
     if let id { await speech.release(id) }
     await recording?.preview?.value
+    _ = await recording?.recognizer?.result
   }
 
   private func stopAudio(_ recording: Listening) {
     guard !recording.stopped else { return }
     recording.stopped = true
+    recording.pcm.stop()
+    recording.monitor?.cancel()
     for observer in recording.observers { NotificationCenter.default.removeObserver(observer) }
     recording.observers.removeAll()
     if recording.tapInstalled { recording.engine.inputNode.removeTap(onBus: 0) }
@@ -221,43 +267,60 @@ private final class ParakeetDictation: DictationEngine {
   }
 }
 
-/// At most 90 seconds of mono Float32 (~5.8 MB); inference gets a separate bounded snapshot.
+/// The serial tap writes PCM; the main actor takes at most one bounded decoder window.
 private final class RecordedPCM: Sendable {
+  enum Update: Sendable { case moreAudio, limit, failed }
+  private enum Capture: Sendable { case recording, stopped, failed }
+
   private struct State: Sendable {
-    var samples: [Float] = []
+    var audio = PhoneDictationAudio(sampleRate: ParakeetSpeech.sampleRate)
     var level: Double = 0
-    var failed = false
-    var discarded = false
+    var capture = Capture.recording
+    var canRecord: Bool { capture == .recording && !audio.isAtLimit }
   }
+
   private let storage = OSAllocatedUnfairLock(initialState: State())
-
-  init() { storage.withLock { $0.samples.reserveCapacity(ParakeetSpeech.maximumSamples) } }
-
+  private let changes = AsyncStream<Update>.makeStream(bufferingPolicy: .bufferingNewest(1))
+  var updates: AsyncStream<Update> { changes.stream }
   var level: Double { storage.withLock { $0.level } }
-  var status: (count: Int, failed: Bool) { storage.withLock { ($0.samples.count, $0.failed) } }
-  var canRecord: Bool {
-    storage.withLock { !$0.discarded && !$0.failed && $0.samples.count < ParakeetSpeech.maximumSamples }
-  }
+  var status: (count: Int, failed: Bool) { storage.withLock { ($0.audio.count, $0.capture == .failed) } }
+  var canRecord: Bool { storage.withLock { $0.canRecord } }
 
   func append(_ buffer: AVAudioPCMBuffer) {
     guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
     let input = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
     let rms = Double((input.reduce(Float.zero) { $0 + $1 * $1 } / Float(input.count)).squareRoot())
     // The pointer stays on the tap thread for this synchronous copy; it is never stored.
-    storage.withLockUnchecked {
-      guard !$0.discarded else { return }
-      $0.level = rms.isFinite ? min(1, rms) : 0
-      $0.samples.append(contentsOf: input.prefix(ParakeetSpeech.maximumSamples - $0.samples.count))
+    let update: Update? = storage.withLockUnchecked { state in
+      guard state.canRecord else { return nil }
+      let previousSecond = state.audio.count / ParakeetSpeech.sampleRate
+      state.level = rms.isFinite ? min(1, rms) : 0
+      state.audio.append(input)
+      if state.audio.isAtLimit { return .limit }
+      return state.audio.count / ParakeetSpeech.sampleRate > previousSecond ? .moreAudio : nil
     }
+    if let update { changes.continuation.yield(update) }
   }
 
-  func snapshot() -> [Float] { storage.withLock { $0.samples.withUnsafeBufferPointer { Array($0) } } }
-  func fail() { storage.withLock { $0.failed = true } }
-  func discard() {
-    storage.withLock {
-      $0.discarded = true
-      $0.samples.removeAll(keepingCapacity: false)
+  func snapshot(_ range: Range<Int>) -> [Float] { storage.withLock { $0.audio.snapshot(range) } }
+  func discardSettled(before sample: Int) { storage.withLock { $0.audio.discardSettled(before: sample) } }
+
+  func fail() {
+    let failed = storage.withLock { state in
+      guard state.canRecord else { return false }
+      state.capture = .failed
+      return true
     }
+    if failed { changes.continuation.yield(.failed) }
+  }
+
+  func stop() {
+    storage.withLock { if $0.capture == .recording { $0.capture = .stopped } }
+    changes.continuation.finish()
+  }
+
+  func discard() {
+    storage.withLock { $0.audio = PhoneDictationAudio(sampleRate: ParakeetSpeech.sampleRate) }
   }
 }
 

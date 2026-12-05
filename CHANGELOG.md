@@ -10,6 +10,10 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## Unreleased
 
+### iPhone and iPad (build 94)
+
+- Once dictation is set up, the microphone starts before the speech model loads. Speak for up to ten minutes instead of 90 seconds; reaching the limit keeps the words as a draft.
+
 ## 0.99 (Mac app build 367, axod 111)
 
 - Fork a synced Pi session onto another Mac without a transcript-size cutoff. The destination copies history through the confirmed final entry; an incomplete copy is refused rather than shortened.
