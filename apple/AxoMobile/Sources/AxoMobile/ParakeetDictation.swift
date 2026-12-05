@@ -196,9 +196,9 @@ private final class ParakeetDictation: DictationEngine {
       recording.heard = nil
       recording.pcm.discard()
     }
-    if let id { await speech.release(id) }
-    await recording?.preview?.value
     _ = await recording?.recognizer?.result
+    await recording?.preview?.value
+    if let id { await speech.release(id) }
   }
 
   private func stopAudio(_ recording: Listening) {
