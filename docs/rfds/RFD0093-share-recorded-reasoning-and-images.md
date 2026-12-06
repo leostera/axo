@@ -9,6 +9,9 @@
 
 ## Summary
 
+[RFD0094](RFD0094-share-video-attachments.md) extends this media contract to video
+attachments without changing its recorded-reasoning or image guarantees.
+
 Session shares retain reasoning text already recorded in the Session transcript and
 image attachments, instead of deliberately dropping both. Images are immutable,
 share-owned copies, not authenticated account links or base64 embedded in the

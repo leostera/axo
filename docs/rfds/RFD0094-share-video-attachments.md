@@ -1,7 +1,7 @@
 # RFD0094 - Axo: video attachments in shared conversations
 
 - Feature Name: `share-video-attachments`
-- Status: Draft
+- Status: Implemented
 - Author: leostera
 - Start Date: 2026-12-06
 - Document Type: Implementation design
@@ -53,14 +53,17 @@ conflicting type/size claims for a hash rejected. Snapshot and local IPC limits
 remain 2 MiB and 8 MiB respectively. Videos are not silently shortened or encoded
 to fit; larger shares fail explicitly.
 
-New uploads can retain their video MIME. Older clients and stored videos used
-`application/octet-stream`. A canonical recorded file marker naming a supported
-movie extension can identify a legacy candidate. The daemon still returns the
+Private video uploads remain `application/octet-stream`: extending that closed
+private attachment allowlist would break older installed daemons. The public
+video domain is refined separately. A canonical recorded file marker naming a
+supported movie extension identifies a candidate. The daemon still returns the
 original owned metadata; neither the filename nor the marker grants public
 access. The publisher independently verifies the owned, ready object's container
-signature, complete hash and exact size before allowing the declared video type.
-Only this narrow video interpretation accepts an octet-stream source. It does
-not change private metadata, accept arbitrary binary files, or reclassify images.
+signature, complete hash and exact size before allowing the declared public video
+type. Deduplication may preserve an earlier private name without a movie suffix;
+that name does not override the recorded candidate or verified bytes. Only this
+narrow public video interpretation accepts an octet-stream source. It does not
+change private metadata, publish arbitrary binary files, or reclassify images.
 
 ### Recorded sources and approval
 
@@ -110,8 +113,9 @@ multi-ranges and nonmatching If-Range are not misrepresented as partial bodies.
 ATXF 0.1 user and tool-result videos are `resource` blocks with the same
 share-scoped URI, name and media type. That format does not permit resources in
 assistant content: assistant videos therefore retain an explicitly labeled text
-link and resource metadata in `ext.axo.videos`. Do not invent tool calls, emit an
-invalid `video` block, or label videos as images to bypass the format. Recorded
+link and resource metadata in `ext.axo.videos`. Do not invent a tool call merely
+to carry an assistant video, emit an invalid `video` block, or label videos as
+images to bypass the format. Recorded
 reasoning and image behavior from RFD0093 is unchanged. Revocation hides linked
 media; ATXF is not a self-contained offline archive.
 
