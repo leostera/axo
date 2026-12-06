@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { AxodCallError, callAxod } from "./axod-client.js";
-import { ShareImageError } from "./share-images.js";
+import { ShareMediaError } from "./share-media.js";
 import { approved, publishThroughAxod } from "./share-publication.js";
 import { reconcile, reporter, resumeShareStatus } from "./share-status.js";
 import { sessionEmoji } from "./title.js";
@@ -112,7 +112,7 @@ function knownRefusal(error: unknown): string | null {
   if (error.code === -32601 || error.code === -32602) return "Axo rejected the publication request. Check for updates before retrying.";
   if (error.code !== -32603) return null;
   if (error.message === "Axo's cloud refused the conversation") {
-    return "Axo rejected this share. Check the share limits and that the referenced widgets are still available.";
+    return "Axo rejected this share. Check the share limits and that the referenced widgets, images and videos are still available.";
   }
   if (error.message === "the conversation is too large to share") return "This conversation is too large to share.";
   if (error.message === "this Mac cannot reach its Axo account"
@@ -166,14 +166,14 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         await context.waitForIdle();
         signal.throwIfAborted();
         const branch = context.sessionManager.getBranch();
-        failure = "Could not prepare all the images for this share. Nothing was published.";
+        failure = "Could not read the recorded images and videos for this share. Nothing was published.";
         const plan = prepareSharedMessages(branch);
         const { messages, materialize } = await prepareShareMedia(plan, !redacted, async images => {
           try {
             return await callAxod(socket, "axo.session.share.images.store", { sessionId: axoSessionId, images }, 120_000, signal);
           } catch (error) {
             if (error instanceof AxodCallError && error.code === -32602 && error.message === "Image batch exceeds 32 MiB") {
-              throw new ShareImageError("The images exceed the 32 MiB share limit. Nothing was published.");
+              throw new ShareMediaError("The images and videos exceed the 32 MiB share limit. Nothing was published.");
             }
             throw error;
           }
@@ -223,13 +223,14 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         report({ stage: "awaitingApproval" }, context.mode === "tui" ? `Waiting for approval in Axo. ${localPreview}` : undefined);
         failure = "Could not obtain approval in Axo. Nothing was published.";
         const imageCount = messages.reduce((count, row) => count + row.images.length, 0);
-        const message = `Publish this snapshot of ${snapshot.messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped. Recorded reasoning is included. Image attachments: ${imageCount}. Image bytes are unchanged: pixels and embedded metadata are not redacted. ${scope} You can review the private preview on the Mac first.`;
+        const videoCount = messages.reduce((count, row) => count + (row.videos?.length ?? 0), 0);
+        const message = `Publish this snapshot of ${snapshot.messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped. Recorded reasoning is included. Image attachments: ${imageCount}. Image pixels and embedded metadata are not redacted. Video attachments: ${videoCount}. Video frames, audio and embedded metadata are unchanged. ${scope} You can review the private preview on the Mac first.`;
         if (!await approved(socket, axoSessionId, message, signal)) {
           report({ stage: "cancelled", error: "Publication was not approved. Nothing was published." });
           return;
         }
         signal.throwIfAborted();
-        failure = "Could not prepare all the images for this share. Nothing was published.";
+        failure = "Could not stage the approved inline images. Nothing was published.";
         await materialize();
         report({ stage: "publishing" }); // Record intent before the one and only publish attempt.
         let published;
@@ -252,7 +253,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         // Model failures, file paths and RPC error bodies can contain private session data.
         if (signal.aborted) return;
         if (attempted) await reconcile(socket, operation, signal, report);
-        else report({ stage: "failed", error: error instanceof ShareImageError ? error.message : failure });
+        else report({ stage: "failed", error: error instanceof ShareMediaError ? error.message : failure });
       }
     },
   });

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { prepareSharedMessages, prepareShareMedia } from "../src/share.js";
-import { checkMediaBudget, type ImageSelector, type SharedImage } from "../src/share-images.js";
-import { promptContent } from "../src/attachments.js";
+import { checkMediaBudget, type MediaSelector, type SharedImage, type SharedVideo } from "../src/share-media.js";
+import { attachmentLine, promptContent } from "../src/attachments.js";
 
 const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDy0AAAAASUVORK5CYII=", "base64");
 const image: SharedImage = { asset: "sha256:" + createHash("sha256").update(bytes).digest("hex"), name: "Sketch.png", mimeType: "image/png", size: bytes.length };
@@ -15,7 +15,7 @@ const entry = (id: string, role: string, content: unknown, extra: Record<string,
 test("image-only native prompts keep attachment order and exact metadata, never rounded bytes, paths or duplicate inline images", async () => {
   const content = promptContent("", [{ ...photo, path }, { ...image, path }], () => bytes);
   const plan = prepareSharedMessages([entry("u", "user", content)]);
-  const calls: (readonly ImageSelector[])[] = [];
+  const calls: (readonly MediaSelector[])[] = [];
   const prepared = await prepareShareMedia(plan, false, async selectors => {
     calls.push(selectors);
     return { images: selectors.map(s => s.asset ? photo : image) };
@@ -81,4 +81,72 @@ test("widget and image bytes count together, with repeated bytes counted once", 
   const store = async () => ({ images: [{ ...photo, size: 25 * 1024 * 1024 }] });
   await assert.rejects(prepareShareMedia(plan, true, store), /32 MiB/);
   assert.equal((await prepareShareMedia(plan, false, store)).messages[0]?.images.length, 1);
+});
+
+const mp4: SharedVideo = { asset: "sha256:" + "1".repeat(64), name: "Scene (1).mp4", mimeType: "video/mp4", size: 1_000_001 };
+const webm: SharedVideo = { asset: "sha256:" + "2".repeat(64), name: "Demo.WEBM", mimeType: "video/webm", size: 20 };
+const mov: SharedVideo = { asset: "sha256:" + "3".repeat(64), name: "Screen recording.MOV", mimeType: "video/quicktime", size: 50 };
+const generic = "application/octet-stream";
+const line = (media: SharedVideo, mimeType: string = media.mimeType) => attachmentLine({ ...media, mimeType, path });
+
+test("video-only messages, ordered videos and tool output survive; only canonical user and tool markers select assets", async () => {
+  const json = JSON.stringify({ type: "file", attachment: mp4, url: "https://example.invalid/demo.mp4" });
+  const entries = [entry("u", "user", [webm, mp4].map(v => ({ type: "text", text: line(v, generic) }))),
+    entry("a", "assistant", [{ type: "text", text: line(mp4) }, { type: "toolCall", name: "apps_run", id: "c" }]),
+    entry("r", "toolResult", "before\n" + line(mov) + "\nafter\n" + json, { toolCallId: "c" }),
+    entry("orphan", "toolResult", line(mp4), { toolName: "other", toolCallId: "lost" })];
+  const calls: (readonly MediaSelector[])[] = [];
+  const media = await prepareShareMedia(prepareSharedMessages(entries), false, async selectors => {
+    calls.push(selectors);
+    return { images: [{ ...webm, mimeType: generic }, mp4, mov] };
+  });
+  assert.deepEqual(media.messages.map(m => [m.role, m.text, m.videos]), [
+    ["user", "", [webm, mp4]], ["assistant", line(mp4), undefined], ["tool", "", [mov]], ["tool", "", [mp4]],
+  ]);
+  assert.equal(media.messages[2]?.tool?.output, "before\nafter\n" + json);
+  assert.ok(media.messages.every(m => m.images.length === 0));
+  await media.materialize();
+  assert.deepEqual(calls, [[{ entryId: "u", index: 0, asset: webm.asset }, { entryId: "u", index: 1, asset: mp4.asset }, { entryId: "r", index: 0, asset: mov.asset }]]);
+});
+
+test("video metadata is exact or narrowly normalized from legacy storage, never inferred from paths or other generic types", async () => {
+  for (const video of [mp4, webm, mov]) {
+    const plan = prepareSharedMessages([entry("u", "user", line(video, generic))]);
+    const prepare = (item: unknown) => prepareShareMedia(plan, false, async () => ({ images: [item] }));
+    assert.deepEqual((await prepare({ ...video, mimeType: generic })).messages[0]?.videos, [video]);
+    for (const bad of [{ ...video, size: 0 }, { ...video, name: path }, { ...video, mimeType: "image/jpeg" },
+      { ...video, mimeType: "application/pdf" }, { ...video, name: "asset.bin", mimeType: generic }]) {
+      await assert.rejects(prepare(bad), /invalid/);
+    }
+  }
+  const ordinary = [line({ ...mov, name: "movie.avi" }, generic), line(mov, "text/plain"), "https://example.invalid/movie.mp4"].join("\n");
+  const plain = await prepareShareMedia(prepareSharedMessages([entry("u", "user", ordinary)]), true, () => assert.fail("no locator"));
+  assert.equal(plain.messages[0]?.text, ordinary);
+  assert.ok(plain.messages[0] && !("videos" in plain.messages[0]));
+});
+
+test("malformed video markers fail the whole branch instead of leaking the marker or omitting its attachment", async () => {
+  for (const role of ["user", "toolResult"]) {
+    for (const marker of [line(mov).replace(mov.asset, "broken"), line(mov, generic).replace(/ axo-asset:.*$/, "]"),
+      line(mp4).replace("976.6 KB", "bad"), line(mov, "video/mpeg"), line({ ...mov, name: "../private.mov" })]) {
+      assert.throws(() => prepareSharedMessages([entry("u", role, "existing text\n" + marker, { toolName: "apps_run" })]), /invalid/);
+    }
+  }
+  const conflicting = prepareSharedMessages([entry("u", "user", line(mp4) + "\n" + line({ ...mp4, mimeType: "video/webm" }))]);
+  await assert.rejects(prepareShareMedia(conflicting, true, async () => ({ images: [mp4] })), /invalid/);
+  const imageMarker = prepareSharedMessages([entry("u", "user", `[Attached image: not-an-image at nowhere axo-asset:${mp4.asset}]`)]);
+  await assert.rejects(prepareShareMedia(imageMarker, true, async () => ({ images: [mp4] })), /invalid/);
+});
+
+test("image, video and widget share one budget; repeated video bytes count once", async () => {
+  const size = 32 * 1024 * 1024 - 42 - bytes.length;
+  const page = { webview: 1, asset: "sha256:" + "c".repeat(64), title: "Page", alt: "Page description", height: 320, size: 42 };
+  const entries = [entry("u", "user", [block, { type: "text", text: line(mov) + "\n" + line(mov) }]),
+    entry("a", "assistant", [{ type: "toolCall", name: "widget", id: "w" }]), entry("r", "toolResult", "", { toolCallId: "w", details: page })];
+  const plan = prepareSharedMessages(entries);
+  const prepare = (bytes: number) => prepareShareMedia(plan, true, async () => ({ images: [{ ...mov, size: bytes }] }));
+  assert.equal((await prepare(size)).messages[0]?.videos?.length, 2);
+  await assert.rejects(prepare(size + 1), /32 MiB/);
+  const many = [block, ...Array.from({ length: 32 }, (_, i) => ({ type: "text", text: line({ ...mov, asset: "sha256:" + i.toString(16).padStart(64, "0") }) }))];
+  await assert.rejects(prepareShareMedia(prepareSharedMessages([entry("u", "user", many)]), false, () => assert.fail("quota before lookup")), /32 distinct/);
 });

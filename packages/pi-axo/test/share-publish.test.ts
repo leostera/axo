@@ -76,7 +76,7 @@ const secret = "person@example.invalid";
 const page = { webview: 1, asset: "sha256:" + "e".repeat(64), height: 200, size: 42, title: "Chart", alt: "Chart description" };
 const link = "https://axo.leostera.dev/w/" + page.asset.slice(7);
 
-async function fixture(t: TestContext, answer: (request: Request) => object, recorded?: { type: string; id: string; message: unknown }[]) {
+async function fixture(t: TestContext, answer: (request: Request) => object, recorded?: { type: string; id: string; message: unknown }[], hasRedactor = true) {
   const axod = await fakeAxod(answer);
   t.after(() => axod.close());
   const directory = join(dirname(axod.socket), "preview");
@@ -98,7 +98,7 @@ async function fixture(t: TestContext, answer: (request: Request) => object, rec
     hasUI: false, waitForIdle: async () => {}, sessionManager: { getBranch: () => branch },
     modelRegistry: {
       find: () => { modelCalls++; return undefined; },
-      getAvailableOfType: (kind: string) => { modelCalls++; return kind === "chat" ? [{ id: "haiku", provider: "faux" }] : []; },
+      getAvailableOfType: (kind: string) => { modelCalls++; return hasRedactor && kind === "chat" ? [{ id: "haiku", provider: "faux" }] : []; },
       complete: async () => { modelCalls++; return { stopReason: "stop", content: [{ type: "text", text: '{"redactions":[]}' }] }; },
     },
   } as unknown as ExtensionCommandContext;
@@ -239,6 +239,59 @@ test("a dry run with inline images previews exact references without storing or 
   const preview = JSON.parse(await readFile(join(f.directory, last.operationId + ".json"), "utf8")) as SharedSnapshot;
   assert.deepEqual(preview.messages[1]!.images, [pixelRef]);
   assert.ok(!JSON.stringify(preview).includes("entryId"));
+});
+
+const clip = { asset: "sha256:" + "a".repeat(64), name: "Contact " + secret + ".mov", mimeType: "video/quicktime", size: 314 };
+const clipMarker = `[Attached file: ${clip.name} (application/octet-stream, 314 B) at C:\\private\\movie axo-asset:${clip.asset}]`;
+const clipsAndImage = [
+  { id: "u", type: "message", message: { role: "user", content: clipMarker } },
+  { id: "r", type: "message", message: { role: "toolResult", toolName: "apps_run", toolCallId: "old", content: [
+    { type: "text", text: "recording\n" + clipMarker }, pixelBlock,
+  ] } },
+];
+const metadata = { images: [{ ...clip, mimeType: "application/octet-stream" }] };
+
+for (const redacted of [true, false]) {
+  for (const dry of [true, false]) {
+    test(`mixed video share: redacted=${redacted}, dry-run=${dry}`, async t => {
+      const f = await fixture(t, req => {
+        if (req.method === "axo.elicitation.request") return { result: { id: askId, action: "accept" } };
+        if (req.method === "axo.session.share") return { result: receipt };
+        assert.equal(req.method, "axo.session.share.images.store");
+        const selectors = req.params.images;
+        const read = f.requests.length === 1;
+        assert.deepEqual(selectors, read ? [{ entryId: "u", index: 0, asset: clip.asset }] : [{ entryId: "r", index: 1 }]);
+        return { result: read ? metadata : { images: [pixelRef] } };
+      }, clipsAndImage);
+      await f.run([...(redacted ? [] : ["--no-redact"]), ...(dry ? ["--dry-run"] : [])].join(" "));
+      assert.deepEqual(f.requests.map(r => r.method), ["axo.session.share.images.store",
+        ...(dry ? [] : ["axo.elicitation.request", "axo.session.share.images.store", "axo.session.share"])]);
+      const last = f.updates.at(-1);
+      assert.ok(last);
+      assert.equal(last.stage, dry ? "cancelled" : "shared");
+      const preview: SharedSnapshot = JSON.parse(await readFile(join(f.directory, (dry ? last.operationId : receipt.shareId) + ".json"), "utf8"));
+      assert.deepEqual(preview.messages.map(m => [m.role, m.text, m.tool?.output]), [["user", "", undefined], ["tool", "", "recording"]]);
+      assert.deepEqual(preview.messages[1]?.images, [pixelRef]);
+      for (const row of preview.messages) assert.deepEqual(row.videos, [{ ...clip, name: redacted ? "Contact [redacted:email]" : clip.name }]);
+      assert.doesNotMatch(JSON.stringify(preview), /private\\\\movie|axo-asset:|octet-stream|iVBORw/);
+      assert.equal(f.modelCalls() > 0, redacted);
+      if (!dry) {
+        const approval = String(f.requests[1]?.params.message);
+        assert.match(approval, /Video attachments: 2.*frames, audio and embedded metadata are unchanged/);
+        assert.ok(!approval.includes(clip.name));
+        assert.deepEqual(f.requests.at(-1)?.params.snapshot, preview);
+      }
+    });
+  }
+}
+
+test("without a redactor media is neither dropped nor staged as a fallback", async t => {
+  const f = await fixture(t, () => ({ result: metadata }), clipsAndImage, false);
+  await f.run("");
+  assert.deepEqual(f.requests.map(r => r.method), ["axo.session.share.images.store"]);
+  assert.deepEqual(f.requests[0]?.params.images, [{ entryId: "u", index: 0, asset: clip.asset }]);
+  assert.equal(f.updates.at(-1)?.stage, "failed");
+  assert.match(f.updates.at(-1)?.error ?? "", /Redaction needs/);
 });
 
 test("an ambiguous publish is looked up, never replayed, including after restart", async t => {

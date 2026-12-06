@@ -10,8 +10,8 @@
  * - Any model failure fails the whole redaction. A snapshot is never published half-checked.
  */
 
-import { checkMediaBudget, inlineImage, localPreviewImage, nativeImages, pairNativeImages, ShareImageError, storedImages,
-  type SharedImage, type ImageSource, type StoreImages } from "./share-images.js";
+import { checkMediaBudget, inlineImage, isSharedVideo, localPreviewImage, nativeMedia, pairNativeImages, projectMedia, ShareMediaError, storedMedia,
+  type SharedImage, type SharedVideo, type MediaSource, type StoreMedia } from "./share-media.js";
 
 export const SNAPSHOT_VERSION = 1;
 export const MAX_TOOL_OUTPUT_CHARS = 4_000;
@@ -53,6 +53,7 @@ export interface SharedMessage {
   timestamp: number | null;
   tool: SharedTool | null;
   images: SharedImage[];
+  videos?: SharedVideo[];
 }
 
 export interface SharedModel {
@@ -137,23 +138,23 @@ function cut(text: string, limit: number): { text: string; truncated: boolean } 
   return text.length <= limit ? { text, truncated: false } : { text: `${text.slice(0, limit)}\n…`, truncated: true };
 }
 
-// The image sources are local-only; the public snapshot type cannot carry a selector or a path.
-type PreparedMessage = Omit<SharedMessage, "images"> & { sources: ImageSource[] };
+// The media sources are local-only; the public snapshot type cannot carry a selector or a path.
+type PreparedMessage = Omit<SharedMessage, "images" | "videos"> & { sources: MediaSource[] };
 
 function blocksOf(content: unknown): unknown[] {
   return typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
 }
 
-function collectContent(content: unknown, entryId: string | undefined, user: boolean) {
+function collectContent(content: unknown, entryId: string | undefined) {
   const words: string[] = [];
-  const sources: ImageSource[] = [];
+  const sources: MediaSource[] = [];
   for (const [index, raw] of blocksOf(content).entries()) {
     const block = asObject(raw);
     if (block?.type === "text" && typeof block.text === "string") {
-      words.push(user ? nativeImages(block.text, entryId, index, sources) : block.text);
+      words.push(nativeMedia(block.text, entryId, index, sources));
     } else if (block?.type === "image") sources.push(inlineImage(block, entryId, index));
   }
-  return { text: words.join("\n").trim(), sources: user ? pairNativeImages(sources) : sources };
+  return { text: words.join("\n").trim(), sources: pairNativeImages(sources) };
 }
 
 export function toolKind(name: string): SharedToolKind {
@@ -212,14 +213,14 @@ export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedM
     const baseId = entry.id ?? `entry-${entryIndex}`;
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : null;
     if (message.role === "user") {
-      const { text, sources } = collectContent(message.content, entry.id, true);
+      const { text, sources } = collectContent(message.content, entry.id);
       if (text || sources.length) messages.push({ id: baseId, role: "user", text: cut(text, MAX_TEXT_CHARS).text, timestamp, tool: null, sources });
       continue;
     }
     if (message.role === "assistant") {
-      let words: string[] = [], sources: ImageSource[] = [], piece = 0;
-      const append = (role: SharedMessage["role"], text: string, tool: SharedTool | null = null, images: ImageSource[] = []) => {
-        const row = { id: `${baseId}#${piece++}`, role, text: role === "thinking" ? text : cut(text, MAX_TEXT_CHARS).text, timestamp, tool, sources: images };
+      let words: string[] = [], sources: MediaSource[] = [], piece = 0;
+      const append = (role: SharedMessage["role"], text: string, tool: SharedTool | null = null, attachments: MediaSource[] = []) => {
+        const row = { id: `${baseId}#${piece++}`, role, text: role === "thinking" ? text : cut(text, MAX_TEXT_CHARS).text, timestamp, tool, sources: attachments };
         messages.push(row);
         return row;
       };
@@ -248,12 +249,12 @@ export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedM
       flush();
     }
     if (message.role === "toolResult") {
-      const { text, sources } = collectContent(message.content, entry.id, false);
+      const { text, sources } = collectContent(message.content, entry.id);
       let row = typeof message.toolCallId === "string" ? toolsByCall.get(message.toolCallId) : undefined;
       if (!row && sources.length) {
-        // A compacted/imported branch may retain an image result but not its call.
+        // A compacted/imported branch may retain a media result but not its call.
         const tool = toolFromCall({ name: message.toolName, id: message.toolCallId });
-        if (!tool) throw new ShareImageError("Cannot identify the tool that produced an image. Nothing was published.");
+        if (!tool) throw new ShareMediaError("Cannot identify the tool that produced an attachment. Nothing was published.");
         row = { id: baseId, role: "tool", text: "", timestamp, tool, sources: [] };
         messages.push(row);
       }
@@ -268,16 +269,17 @@ export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedM
   return messages;
 }
 
-function projectMessages(plan: PreparedMessage[], resolved: Map<string, SharedImage>): SharedMessage[] {
-  return plan.map(({ sources, ...message }) => ({
-    ...message, images: sources.map(source => {
-      const image = resolved.get(source.asset) ?? localPreviewImage(source);
-      if ((source.mimeType && image.mimeType !== source.mimeType) || (source.size && image.size !== source.size)) {
-        throw new ShareImageError("The recorded image metadata does not match. Nothing was published.");
-      }
-      return { ...image, name: source.name ?? image.name };
-    }),
-  }));
+function projectMessages(plan: PreparedMessage[], resolved: Map<string, SharedImage | SharedVideo>): SharedMessage[] {
+  return plan.map(({ sources, ...message }) => {
+    const images: SharedImage[] = [];
+    const videos: SharedVideo[] = [];
+    for (const source of sources) {
+      const media = projectMedia(source, resolved.get(source.asset) ?? localPreviewImage(source));
+      if (isSharedVideo(media)) videos.push(media);
+      else images.push(media);
+    }
+    return { ...message, images, ...(videos.length ? { videos } : {}) };
+  });
 }
 
 /** Pure preview (including inline images); rounded historical markers need authoritative metadata. */
@@ -287,22 +289,22 @@ export function buildSharedMessages(branch: readonly BranchEntry[]): SharedMessa
 
 /** Build the exact snapshot to review; the only RPCs here read existing marker metadata.
  * Staging inline bytes is deferred until explicit approval and never changes this snapshot. */
-export async function prepareShareMedia(plan: PreparedMessage[], includeWidgets: boolean, store: StoreImages) {
+export async function prepareShareMedia(plan: PreparedMessage[], includeWidgets: boolean, store: StoreMedia) {
   const all = plan.flatMap(row => row.sources);
   const widgets = plan.flatMap(row => includeWidgets && row.tool?.page ? [row.tool.page] : []);
   checkMediaBudget([...widgets, ...all]);
-  const unique = new Map<string, ImageSource>();
+  const unique = new Map<string, MediaSource>();
   for (const source of all) {
     // Inline bytes are sufficient to reconstruct a private asset if it is no longer stored.
     if (!unique.has(source.asset) || !source.selector.asset) unique.set(source.asset, source);
   }
-  const resolved = new Map<string, SharedImage>();
+  const resolved = new Map<string, SharedImage | SharedVideo>();
   const inline = [...unique.values()].filter(source => !source.selector.asset);
   for (const source of inline) resolved.set(source.asset, localPreviewImage(source));
   const markers = [...unique.values()].filter(source => source.selector.asset);
   if (markers.length) {
     const answer = await store(markers.map(source => source.selector));
-    for (const image of storedImages(answer, markers)) resolved.set(image.asset, image);
+    for (const media of storedMedia(answer, markers)) resolved.set(media.asset, media);
   }
   checkMediaBudget([...widgets, ...resolved.values()]);
   return {
@@ -311,7 +313,7 @@ export async function prepareShareMedia(plan: PreparedMessage[], includeWidgets:
       if (!inline.length) return;
       const answer = await store(inline.map(source => source.selector));
       // A changed transcript or a partial store must never publish the already approved snapshot.
-      storedImages(answer, inline);
+      storedMedia(answer, inline);
     },
   };
 }
@@ -398,9 +400,9 @@ function fieldsOf(snapshot: SharedSnapshot): FieldRef[] {
   const fields: FieldRef[] = [{ get: () => snapshot.title, set: value => { snapshot.title = value; } }];
   for (const message of snapshot.messages) {
     fields.push({ get: () => message.text, set: value => { message.text = value; } });
-    for (const image of message.images) {
-      fields.push({ get: () => image.name, set: value => {
-        image.name = value && Buffer.byteLength(value) <= 255 ? value : `image.${image.mimeType.slice(6)}`;
+    for (const media of [...message.images, ...(message.videos ?? [])]) {
+      fields.push({ get: () => media.name, set: value => {
+        media.name = value && Buffer.byteLength(value) <= 255 ? value : media.mimeType.replace("/", ".");
       } });
     }
     const tool = message.tool;

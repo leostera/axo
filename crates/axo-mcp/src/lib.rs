@@ -1024,24 +1024,39 @@ fn collect_attachments(value: &Value, kind: Kind, found: &mut Vec<Value>) {
     }
 }
 
-/// One file's line: where axod put it, or why it is not there.
+/// One file's native attachment marker comes from axod's verified fetch, never script output.
+fn fetched_file_marker(file: &Value, requested_asset: &Value) -> Option<String> {
+    if &file["asset"] != requested_asset {
+        return None;
+    }
+    let asset = file["asset"]
+        .as_str()?
+        .parse::<axo_protocol::asset::AssetHash>()
+        .ok()?;
+    let name = file["name"].as_str()?;
+    let mime = file["mimeType"].as_str()?;
+    let size = file["size"].as_u64()?;
+    let path = file["path"].as_str()?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Attached file: {name} ({mime}, {size} B) at {path} axo-asset:{asset}]"
+    ))
+}
+
+/// A failed fetch must not invent a locator for the file.
 fn file_line(attachment: &Value, fetched: Result<&Value, &str>) -> String {
     let name = attachment["name"].as_str().unwrap_or("a file");
-    let path = fetched
-        .ok()
-        .and_then(|fetched| fetched["files"][0]["path"].as_str());
-    match (path, fetched) {
-        (Some(path), _) => format!(
-            "- {name} ({}, {} bytes): {path}",
-            attachment["mimeType"]
-                .as_str()
-                .unwrap_or("application/octet-stream"),
-            attachment["size"].as_u64().unwrap_or(0),
-        ),
-        (None, Err(why)) => {
+    match fetched {
+        Ok(reply) => {
+            fetched_file_marker(&reply["files"][0], &attachment["asset"]).unwrap_or_else(|| {
+                format!("- {name}: not fetched; codemode.assets.read reads it in ranges")
+            })
+        }
+        Err(why) => {
             format!("- {name}: not fetched ({why}); codemode.assets.read reads it in ranges")
         }
-        (None, Ok(_)) => format!("- {name}: not fetched; codemode.assets.read reads it in ranges"),
     }
 }
 
@@ -1834,11 +1849,18 @@ mod tests {
             "an image saved as a file is a file; a screenshot is not"
         );
 
-        let landed = json!({ "files": [{ "path": "/Users/ada/.axo/assets/bbb/notes.pdf" }] });
+        let mut landed = pdf.clone();
+        landed["path"] = json!("/Users/ada/.axo/assets/bbb/notes.pdf");
+        let reply = json!({ "files": [landed] });
         assert_eq!(
-            file_line(&pdf, Ok(&landed)),
-            "- notes.pdf (application/pdf, 432534 bytes): /Users/ada/.axo/assets/bbb/notes.pdf"
+            file_line(&pdf, Ok(&reply)),
+            format!(
+                "[Attached file: notes.pdf (application/pdf, 432534 B) at /Users/ada/.axo/assets/bbb/notes.pdf axo-asset:sha256:{}]",
+                "b".repeat(64)
+            )
         );
+        assert!(!file_line(&shot, Ok(&reply)).contains("axo-asset:"));
+        assert!(!file_line(&pdf, Ok(&json!({"files": []}))).contains("axo-asset:"));
         assert_eq!(
             file_line(&pdf, Err("this Mac is not connected to its account")),
             "- notes.pdf: not fetched (this Mac is not connected to its account); codemode.assets.read reads it in ranges"
