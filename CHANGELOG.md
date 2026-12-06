@@ -8,6 +8,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## iPhone and iPad build 97 (0.104)
+
+- The + menu's Photos picker now offers videos as well as pictures. Picked videos upload unchanged (MOV or MP4) with a first-frame preview, and can be shared with `/axo-share` like videos attached from Files. Videos from Files get a preview too.
+- Videos still upload with the generic file type that installed Macs accept; the filename marks them as video, and sharing verifies the bytes before publishing.
+
 ## 0.104 (Mac app build 372, axod 116; web)
 
 - Shared conversations retain MP4, WebM and MOV video attachments, including video-only turns and account-script file results. The public viewer has native playback and seeking controls, no autoplay, and original-file downloads when a codec cannot play.

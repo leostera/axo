@@ -1,3 +1,4 @@
+import AVFoundation
 import AxoClient
 import AxoMobileModel
 import PhotosUI
@@ -113,27 +114,63 @@ private struct AttachmentTile: View {
     if let thumbnail = file.thumbnail, let image = UIImage(data: thumbnail) {
       Image(uiImage: image).resizable().scaledToFill()
     } else {
-      Image(systemName: file.mimeType.hasPrefix("image/") ? "photo" : "doc")
+      Image(systemName: placeholderSymbol)
         .font(.system(size: 28)).foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
+
+  /// Videos are stored with the generic type; their name says what they are.
+  private var placeholderSymbol: String {
+    if file.mimeType.hasPrefix("image/") { return "photo" }
+    return VideoFormat.forFilename(file.name) == nil ? "doc" : "video"
+  }
 }
 
 /// Turns what the person picked into files to upload: photos as JPEG when the camera kept them as
-/// HEIC (models read JPEG, not HEIC), files as they are, each with a thumbnail if it is a picture.
+/// HEIC (models read JPEG, not HEIC), videos and files as they are, each with a thumbnail if it is
+/// a picture or a video.
 enum AttachmentImport {
   typealias File = (data: Data, name: String, mimeType: String, thumbnail: Data?)
 
   static func photos(_ items: [PhotosPickerItem]) async -> [File] {
     var files: [File] = []
     for (index, item) in items.enumerated() {
+      if let movie = item.supportedContentTypes.first(where: { $0.conforms(to: .movie) }) {
+        guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+        files.append(await video(data, type: movie, base: "video-\(index + 1)"))
+        continue
+      }
       guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
       let type = item.supportedContentTypes.first ?? .jpeg
       let base = "photo-\(index + 1)"
       files.append(picture(data, type: type, base: base))
     }
     return files
+  }
+
+  /// A video as it was recorded. Photos keeps MOV or MP4; the extension is what lets a share
+  /// play it, so anything else keeps its own extension and is shared as a download-only file.
+  private static func video(_ data: Data, type: UTType, base: String) async -> File {
+    let fileExtension = type.preferredFilenameExtension ?? "mov"
+    let format = VideoFormat.forExtension(fileExtension)
+    let name = format?.filename(base) ?? "\(base).\(fileExtension)"
+    let mimeType = format?.mimeType ?? type.preferredMIMEType ?? "application/octet-stream"
+    return (data, name, mimeType, await poster(data, fileExtension: fileExtension))
+  }
+
+  /// The first frame, small. AVFoundation reads a movie from a file, so the bytes go to a
+  /// protected temporary file that is removed straight after.
+  private static func poster(_ data: Data, fileExtension: String) async -> Data? {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).appendingPathExtension(fileExtension)
+    guard (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil else { return nil }
+    defer { try? FileManager.default.removeItem(at: url) }
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 240, height: 240)
+    guard let frame = try? await generator.image(at: .zero) else { return nil }
+    return thumbnailData(UIImage(cgImage: frame.image))
   }
 
   /// A photo just taken, as JPEG.
@@ -160,15 +197,24 @@ enum AttachmentImport {
     }
   }
 
-  static func files(_ urls: [URL]) -> [File] {
-    urls.compactMap { url in
+  static func files(_ urls: [URL]) async -> [File] {
+    var files: [File] = []
+    for url in urls {
       let scoped = url.startAccessingSecurityScopedResource()
-      defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-      guard let data = try? Data(contentsOf: url) else { return nil }
+      let data = try? Data(contentsOf: url)
+      if scoped { url.stopAccessingSecurityScopedResource() }
+      guard let data else { continue }
       let type = UTType(filenameExtension: url.pathExtension) ?? .data
-      if type.conforms(to: .image) { return picture(data, type: type, base: url.deletingPathExtension().lastPathComponent) }
-      return (data, url.lastPathComponent, type.preferredMIMEType ?? "application/octet-stream", nil)
+      if type.conforms(to: .image) {
+        files.append(picture(data, type: type, base: url.deletingPathExtension().lastPathComponent))
+      } else if type.conforms(to: .movie) {
+        let mimeType = VideoFormat.forExtension(url.pathExtension)?.mimeType ?? type.preferredMIMEType ?? "application/octet-stream"
+        files.append((data, url.lastPathComponent, mimeType, await poster(data, fileExtension: url.pathExtension)))
+      } else {
+        files.append((data, url.lastPathComponent, type.preferredMIMEType ?? "application/octet-stream", nil))
+      }
     }
+    return files
   }
 
   /// A picture as a model can read it: PNG, JPEG, GIF and WebP as they are, anything else

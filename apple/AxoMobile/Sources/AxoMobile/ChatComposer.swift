@@ -145,7 +145,7 @@ struct ChatComposer: View {
     .fullScreenCover(isPresented: $showingExpandedEditor) {
       ExpandedComposerEditor(draft: $draft, placeholder: placeholder)
     }
-    .photosPicker(isPresented: $showingPhotos, selection: $pickedPhotos, maxSelectionCount: Attachment.maxPerPrompt, matching: .images)
+    .photosPicker(isPresented: $showingPhotos, selection: $pickedPhotos, maxSelectionCount: Attachment.maxPerPrompt, matching: .any(of: [.images, .videos]))
     .onChange(of: pickedPhotos) { _, items in
       guard !items.isEmpty else { return }
       pickedPhotos = []
@@ -153,7 +153,7 @@ struct ChatComposer: View {
     }
     .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
       guard case .success(let urls) = result else { return }
-      attach(AttachmentImport.files(urls))
+      Task { attach(await AttachmentImport.files(urls)) }
     }
     .fullScreenCover(isPresented: $showingCamera) {
       CameraPicker { image in attach([AttachmentImport.camera(image)]) }
@@ -171,7 +171,7 @@ struct ChatComposer: View {
     }
     .buttonStyle(.plain)
     .disabled(!canSend)
-    .accessibilityLabel("Add photos, files and more")
+    .accessibilityLabel("Add photos, videos, files and more")
     .accessibilityIdentifier("attach")
     .popover(isPresented: $showingAddMenu, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
       AddMenu(

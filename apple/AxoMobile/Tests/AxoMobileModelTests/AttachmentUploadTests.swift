@@ -168,6 +168,41 @@ final class AttachmentUploadTests: XCTestCase {
     XCTAssertEqual(count, 0)
   }
 
+  func testPickedVideosUploadWithTheirNameOnTheExistingGenericAssetWire() async throws {
+    let uploads = Uploads(failures: 0)
+    let world = try await world(uploads)
+    let phone = world.workbench!
+    let selection = try XCTUnwrap(phone.selection)
+    let format = try XCTUnwrap(VideoFormat.forExtension("MOV"))
+    let movie = Data("movie bytes".utf8)
+    phone.attach([(movie, format.filename("video-1"), format.mimeType, Data("poster".utf8))])
+    try await eventually { phone.canSendDraft }
+    let inputs = await uploads.inputs
+    XCTAssertEqual(inputs.count, 1)
+    XCTAssertEqual(inputs.first?.0, movie)
+    XCTAssertEqual(inputs.first?.1, "video-1.mov")
+    // Installed Mac daemons only know the generic type; the name keeps it a shareable video.
+    XCTAssertEqual(inputs.first?.2, "application/octet-stream")
+    let draft = try XCTUnwrap(phone.attachments(for: selection).first)
+    XCTAssertEqual(VideoFormat.forFilename(draft.name), .quickTime)
+    XCTAssertEqual(draft.thumbnail, Data("poster".utf8))
+  }
+
+  func testOnlyShareableMovieContainersAreVideoFormats() {
+    XCTAssertEqual(VideoFormat.forExtension("mp4"), .mp4)
+    XCTAssertEqual(VideoFormat.forExtension("M4V")?.mimeType, "video/mp4")
+    XCTAssertEqual(VideoFormat.forExtension("mov")?.mimeType, "video/quicktime")
+    XCTAssertEqual(VideoFormat.forExtension("webm")?.mimeType, "video/webm")
+    for other in ["mkv", "avi", "qt", "heic", "png", "", "mp4.exe"] {
+      XCTAssertNil(VideoFormat.forExtension(other), other)
+    }
+    XCTAssertEqual(VideoFormat.forFilename("Trip.Clip.MP4"), .mp4)
+    XCTAssertNil(VideoFormat.forFilename(".mov"))
+    XCTAssertNil(VideoFormat.forFilename("clip.mov.txt"))
+    XCTAssertNil(VideoFormat.forFilename("mov"))
+    XCTAssertEqual(VideoFormat.webM.filename("screen"), "screen.webm")
+  }
+
   func testTransportInterruptionOffersRetryInsteadOfLeavingAnEndlessSpinner() async throws {
     let uploads = Uploads(failures: 1, error: CancellationError())
     let world = try await world(uploads)
