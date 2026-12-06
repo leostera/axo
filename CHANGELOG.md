@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.103 (Mac app build 371, axod 115; web)
+
+- Shared conversations retain recorded reasoning and image attachments, including image-only turns and tool-result pictures. Long recorded reasoning is preserved without truncation and unfolds as one readable block.
+- Images are immutable, share-owned copies that work without sign-in. Both sharing modes include images unchanged; approval explicitly warns that image pixels and embedded metadata are not redacted. Default text redaction includes recorded reasoning and image filenames.
+- Downloaded ATXF transcripts retain recorded reasoning and share-scoped image links. Shared images and widgets share the existing 32-asset/32-MiB budget, ownership, complete-copy, idempotency and revocation safeguards; missing media fail visibly instead of disappearing.
+- Mobile views are unchanged; iPhone/iPad build 96 does not require another installation.
+
 ## 0.102 (Mac app build 370, axod 114; iPhone and iPad build 96; web)
 
 - `widget` replaces the agent-facing `webview` tool. New widgets have public `/w/<hash>` links; historical private assets stay private. Standalone widgets fill the viewport with only a small floating **Built with Axo** badge.
