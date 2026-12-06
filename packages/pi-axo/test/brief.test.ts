@@ -60,6 +60,17 @@ test("the first turn waits for the brief and has it in the system prompt", async
   assert.deepEqual(await run, { [BRIEF_SECTION]: "You run inside Axo." });
 });
 
+test("an older Axod brief never directs this extension to call the removed tool", async () => {
+  const { pi, emit, startRun } = fakePi();
+  installAxoBrief(pi, answering({ brief: "Axo rules.\n- To show a diagram, chart or sketch, call `webview` with html.\n- Other capabilities." }));
+  await emit("session_start");
+  const brief = (await startRun())[BRIEF_SECTION]!;
+  assert.doesNotMatch(brief, /`webview`/);
+  for (const fragment of ["Axo rules.", "`widget`", "phone, tablet and desktop", "container width", "keyboard focus", "touch controls", "4.5:1", "reduced motion", "axo:environment", "- Other capabilities."]) {
+    assert.ok(brief.includes(fragment), fragment);
+  }
+});
+
 test("the brief is asked for again after each turn, and the next turn has the new one", async () => {
   const { pi, emit, startRun } = fakePi();
   const fetch = answering({ brief: "before" }, { brief: "after: apps.gmail (a@x.test)" });

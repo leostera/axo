@@ -81,7 +81,7 @@ async function fixture(t: TestContext, answer: (request: Request) => object) {
   const directory = join(dirname(axod.socket), "preview");
   const branch = [
     { type: "message", message: { role: "user", content: `${secret} ${link}` } },
-    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "webview", id: "w", arguments: {} }] } },
+    { type: "message", message: { role: "assistant", provider: "faux", model: "tiny", content: [{ type: "toolCall", name: "webview", id: "w", arguments: {} }] } },
     { type: "message", message: { role: "toolResult", toolCallId: "w", content: link, details: { ...page, extra: "not public metadata" } } },
   ];
   const updates: Array<{ stage: string; operationId: string; redacted: boolean; error?: string; url?: string }> = [];
@@ -96,6 +96,7 @@ async function fixture(t: TestContext, answer: (request: Request) => object) {
     // There need not be a Pi UI: the person's actual answer arrives on the Axod request.
     hasUI: false, waitForIdle: async () => {}, sessionManager: { getBranch: () => branch },
     modelRegistry: {
+      find: () => { modelCalls++; return undefined; },
       getAvailableOfType: (kind: string) => { modelCalls++; return kind === "chat" ? [{ id: "haiku", provider: "faux" }] : []; },
       complete: async () => { modelCalls++; return { stopReason: "stop", content: [{ type: "text", text: '{"redactions":[]}' }] }; },
     },
@@ -117,6 +118,8 @@ for (const redacted of [false, true]) {
     const prompt = f.requests[0]!.params;
     assert.equal(prompt.sessionId, askId);
     assert.match(String(prompt.message), /Anyone with the link/);
+    assert.match(String(prompt.message), /Text and tool output are capped/);
+    assert.doesNotMatch(String(prompt.message), /\.json|\.axo\/shares/);
     assert.match(String(prompt.message), redacted ? /Widgets are omitted/ : /No text will be redacted/);
     const shared = f.requests[1]!.params.snapshot as SharedSnapshot;
     assert.deepEqual(f.updates.map(u => u.stage), ["preparing", ...(redacted ? ["redacting"] : []), "awaitingApproval", "publishing", "shared"]);
@@ -138,6 +141,7 @@ for (const flags of ["--no-redact --dry-run", "--dry-run --no-redact", "--dry-ru
     const final = f.updates.at(-1)!;
     assert.equal(final.stage, "cancelled");
     assert.match(final.error!, /Dry run complete/);
+    assert.doesNotMatch(JSON.stringify(f.updates), /\.json|\.axo\/shares/);
     const file = join(f.directory, final.operationId + ".json");
     assert.equal((await stat(file)).mode & 0o777, 0o600);
     assert.equal((await readFile(file, "utf8")).includes(secret), flags.includes("--no-redact"));

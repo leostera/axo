@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { callAxod } from "./axod-client.js";
+import { WIDGET_GUIDANCE } from "./widget.js";
 import type { AxoMcpConfig } from "./mcp.js";
 
 /**
@@ -49,7 +50,10 @@ export function installAxoBrief(pi: ExtensionAPI, fetchBrief: FetchBrief): void 
       .then(answer => {
         const brief = parseBrief(answer);
         if (brief === null) throw new Error("axod's answer is not a brief");
-        current = brief;
+        // An installed pre-rename axod may outlive the extension update. Replace only its
+        // obsolete widget instruction; preserve every other host-supplied capability or rule.
+        current = brief.replace(/^- To show a diagram, chart or sketch, call `webview`[^\n]*$/m,
+          () => `- Call \`widget\` with html or path, title and alt. ${WIDGET_GUIDANCE}`);
         reportedFailure = false;
       })
       .catch((error: unknown) => {

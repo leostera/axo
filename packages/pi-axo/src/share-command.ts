@@ -169,7 +169,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
           version: SNAPSHOT_VERSION, publicationId: operationId, redaction: redacted ? "redacted" : "none",
           title: pi.getSessionName()?.trim().slice(0, MAX_TITLE_CHARS) || "Shared Axo session",
           ...optional("emoji", sessionEmoji(branch)),
-          ...optional("model", lastReplyModel(branch, (provider, id) => context.modelRegistry.find(provider, id)?.name)),
+          ...optional("model", lastReplyModel(branch, (provider, id) => redacted ? context.modelRegistry.find(provider, id)?.name : undefined)),
           publishedAt: new Date().toISOString(), messages,
         };
         let scope = "No text will be redacted or checked for secrets. Widget pages are included unchanged.";
@@ -190,18 +190,19 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         const path = join(directory, file);
         await mkdir(directory, { recursive: true, mode: 0o700 });
         await writeFile(path, JSON.stringify(snapshot, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-        const preview = `Review the preview on this Mac at ~/.axo/shares/${file}.`;
+        const localPreview = `Review the private preview on this Mac: ${path}`;
         if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_SNAPSHOT_BYTES || messages.length > 5000) {
           report({ stage: "failed", error: "This conversation is too large to share. Nothing was published." });
           return;
         }
         if (dryRun) {
-          report({ stage: "cancelled", error: `Dry run complete. Nothing was published. ${redacted ? "Widgets omitted. " : ""}${preview}` });
+          const result = `Dry run complete. Nothing was published. ${redacted ? "Widgets omitted." : "No redaction applied."}`;
+          report({ stage: "cancelled", error: result }, context.mode === "tui" ? `${result} ${localPreview}` : undefined);
           return;
         }
-        report({ stage: "awaitingApproval" });
+        report({ stage: "awaitingApproval" }, context.mode === "tui" ? `Waiting for approval in Axo. ${localPreview}` : undefined);
         failure = "Could not obtain approval in Axo. Nothing was published.";
-        const message = `Publish this snapshot of ${messages.length} messages? Anyone with the link will be able to read it. ${scope}\n\n${preview}`;
+        const message = `Publish this snapshot of ${messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped; reasoning and images are excluded. ${scope} You can review the private preview on the Mac first.`;
         if (!await approved(socket, axoSessionId, message, signal)) {
           report({ stage: "cancelled", error: "Publication was not approved. Nothing was published." });
           return;

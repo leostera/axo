@@ -52,18 +52,21 @@ export async function showWidget(store: WidgetStore, sessionId: string, cwd: str
   };
 }
 
+export const WIDGET_GUIDANCE = [
+  "Show a public interactive HTML widget. Anyone with its link can read it; never include private information.",
+  "Design for phone, tablet and desktop, with visible keyboard focus and usable touch controls.",
+  "Respond to the container width (CSS/container queries or ResizeObserver), not device names. Avoid horizontal clipping.",
+  "Use the host CSS variables --fg, --bg, --muted, --accent, --border, --font, --mono and --radius.",
+  "Normal text must have at least 4.5:1 contrast in both light and dark schemes. Respect reduced motion.",
+  "Read window.axoWidget.environment ({version:1,colorScheme:'light'|'dark',reducedMotion:boolean}) initially and on the axo:environment event.",
+  "Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. Widgets cannot use storage, reach Axo, or send a message.",
+].join(" ");
+
 export function registerWidgetTool(pi: ExtensionAPI, socket: string, sessionId: string): void {
   pi.registerTool({
     name: "widget",
     label: "Show widget",
-    description: [
-      "Show a public interactive HTML widget. Anyone with its link can read it; never include private information.",
-      "Design for phone, tablet and desktop, with keyboard and touch access.",
-      "Use the host CSS variables --fg, --bg, --muted, --accent, --border, --font, --mono and --radius.",
-      "Normal text must have at least 4.5:1 contrast in both light and dark schemes. Respect reduced motion.",
-      "Read window.axoWidget.environment ({version:1,colorScheme:'light'|'dark',reducedMotion:boolean}) initially and on the axo:environment event.",
-      "Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. Widgets cannot use storage or reach Axo.",
-    ].join(" "),
+    description: WIDGET_GUIDANCE,
     promptSnippet: "Show a public, responsive and accessible diagram, chart or sketch as an HTML widget.",
     parameters,
     async execute(_id, params, _signal, _onUpdate, context) {
