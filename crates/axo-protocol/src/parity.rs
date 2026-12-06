@@ -277,6 +277,10 @@ pub const PARITY: &[Parity] = &[
         Remote::LocalOnly("the system prompt of an agent running on this Mac"),
     ),
     row(
+        method::SESSION_ATTACHMENT_STORE,
+        Remote::LocalOnly("this Session's agent attaches a file from its folder"),
+    ),
+    row(
         method::SESSION_WEBVIEW_STORE,
         Remote::LocalOnly("this Session's agent stores a page; clients read the asset themselves"),
     ),

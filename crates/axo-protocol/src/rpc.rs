@@ -144,6 +144,8 @@ pub mod method {
     pub const COMPUTER_INPUT: &str = "axo.computer.input";
     /// What a Session's agent can do through Axo, for pi-axo to put in its system prompt.
     pub const SESSION_BRIEF: &str = "axo.session.brief";
+    /// Stores a private file from the calling Session's folder.
+    pub const SESSION_ATTACHMENT_STORE: &str = "axo.session.attachment.store";
     /// Stores one HTML page in the account's assets, for this Session's `webview` tool.
     pub const SESSION_WEBVIEW_STORE: &str = "axo.session.webview.store";
     /// The coding agents this Mac has, and what each can do (RFD0072).
@@ -209,6 +211,7 @@ pub mod method {
         ASSETS_FETCH,
         COMPUTER_INPUT,
         SESSION_BRIEF,
+        SESSION_ATTACHMENT_STORE,
         SESSION_WEBVIEW_STORE,
         AGENTS_LIST,
     ];
