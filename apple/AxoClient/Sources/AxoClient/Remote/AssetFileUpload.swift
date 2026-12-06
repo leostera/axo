@@ -5,7 +5,7 @@ import Foundation
 /// The caller owns the file and must keep it until success or cancellation.
 public actor AssetFileUpload {
   public nonisolated let url: URL
-  private var reservation: URL?
+  private var uploadId: String?
   private var digest: String?
   private var active = false
 
@@ -56,24 +56,25 @@ public actor AssetFileUpload {
 
   private func multipart(_ file: FileHandle, size: Int, request: URLRequest, client: AssetsClient) async throws -> Data {
     let parts = (size + Attachment.uploadPartBytes - 1) / Attachment.uploadPartBytes
+    guard let base = request.url else { throw AxoClientError.invalidResponse("invalid asset URL") }
+    let uploads = base.appendingPathComponent("uploads")
     var received: Set<Int> = []
-    if let reservation {
+    if let uploadId {
+      let reservation = uploads.appendingPathComponent(uploadId)
       do {
         let (body, _) = try await client.send(URLRequest(url: reservation))
         struct Status: Decodable { let uploadId: String; let size, parts, partBytes: Int; let received: Set<Int> }
         guard let status = try? JSONDecoder().decode(Status.self, from: body),
-          status.uploadId == reservation.lastPathComponent, status.size == size, status.parts == parts,
+          status.uploadId == uploadId, status.size == size, status.parts == parts,
           status.partBytes == Attachment.uploadPartBytes, status.received.allSatisfy((1...parts).contains)
         else { throw AxoClientError.invalidResponse("invalid upload status") }
         received = status.received
       } catch let error as AppsRefusal where error.status == 404 || error.status == 410 {
-        self.reservation = nil // Expired, or complete succeeded but its response was lost. Start deduplicates.
+        self.uploadId = nil // Expired, or complete succeeded but its response was lost. Start deduplicates.
       }
     }
-    if reservation == nil {
+    if uploadId == nil {
       var start = request
-      guard let base = request.url else { throw AxoClientError.invalidResponse("invalid asset URL") }
-      let uploads = base.appendingPathComponent("uploads")
       start.url = uploads
       start.httpMethod = "POST"
       start.httpBody = try JSONEncoder().encode(["size": size])
@@ -84,9 +85,10 @@ public actor AssetFileUpload {
         started.partBytes == Attachment.uploadPartBytes, started.parts == parts,
         Self.isPathComponent(started.uploadId)
       else { throw AxoClientError.invalidResponse("invalid multipart upload reservation") }
-      reservation = uploads.appendingPathComponent(started.uploadId)
+      uploadId = started.uploadId
     }
-    guard let reservation else { throw AxoClientError.invalidResponse("missing upload reservation") }
+    guard let uploadId else { throw AxoClientError.invalidResponse("missing upload reservation") }
+    let reservation = uploads.appendingPathComponent(uploadId)
     for part in 1...parts where !received.contains(part) {
       try Task.checkCancellation()
       let offset = (part - 1) * Attachment.uploadPartBytes
@@ -103,7 +105,7 @@ public actor AssetFileUpload {
     var complete = URLRequest(url: reservation.appendingPathComponent("complete"))
     complete.httpMethod = "POST"
     let (body, _) = try await client.send(complete)
-    self.reservation = nil
+    self.uploadId = nil
     return body
   }
 }
