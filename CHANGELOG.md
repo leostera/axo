@@ -8,19 +8,16 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
-## Unreleased
+## 0.101 (Mac app build 369, axod 113; web)
 
-### Web, iPhone and iPad
+- Fix `webview` uploads: the Pi extension now calls axod's API socket, not its own control bridge. Invalid or unrelated RPC replies are refused explicitly.
+- Interactive page links remain on the page after Cloudflare encodes the asset identifier, instead of returning to the last conversation.
+- Release gates now exercise the registered tool over separate sockets and click sandboxed pages inline and on their standalone route.
 
-- An agent can show an interactive HTML page in the chat with `webview`. The page runs in a sandbox and cannot use Axo's sign-in. Sliders and graphs stay in the page; a click does not send a message.
+## 0.100 (Mac app build 368, axod 112; iPhone and iPad build 95)
 
-### iPhone and iPad (build 95)
-
-- Once dictation is set up, the microphone starts before the speech model loads. Speak for up to ten minutes instead of 90 seconds; reaching the limit keeps the words as a draft. The phone app with this and inline pages is not installed yet.
-
-## 0.100 (Mac app build 368, axod 112)
-
-- The Mac app can create an interactive HTML page with `webview` and store it in the account. Updating installs axod 112 and restarts the daemon.
+- Adds sandboxed interactive pages to web and mobile chat. The Mac tool's socket wiring is corrected in 0.101.
+- Once dictation is set up, the iPhone/iPad microphone starts before the speech model loads. Speak for up to ten minutes; reaching the limit keeps the words as a draft.
 
 ## 0.99 (Mac app build 367, axod 111)
 
