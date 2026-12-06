@@ -90,6 +90,22 @@ node_test(
     tsx = True,
 )
 
+# Public widget privacy, share publication/recovery and revocation, without the axod binary.
+node_test(
+    name = "widgets_test",
+    concurrency = 1,
+    data = _DEPS + [
+        ":node_modules/tsx",
+        ":node_modules/@axo/pi-axo",
+        ":test_files",
+        "//packages/axo-api:fixtures",
+        "//sites/axo.leostera.dev:app_files",
+    ],
+    tests = ["tests/assets.test.ts", "tests/share.test.ts"],
+    tests_in_data = True,
+    tsx = True,
+)
+
 node_test(
     name = "host_fork_test",
     data = _DEPS + [":node_modules/tsx", ":test_files", "//packages/axo-api:fixtures"],
