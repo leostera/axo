@@ -25,7 +25,7 @@ export type PromptContent = string | (TextBlock | ImageBlock)[];
 
 export const MAX_ATTACHMENTS = 8;
 export const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
-const MAX_ASSET_BYTES = 100 * 1024 * 1024;
+export const MAX_ASSET_BYTES = 5 * 1024 * 1024 * 1024;
 const MODEL_IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const ASSET_PATTERN = /^sha256:[0-9a-f]{64}$/u;
 

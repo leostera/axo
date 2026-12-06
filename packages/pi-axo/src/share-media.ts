@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { MAX_ASSET_BYTES } from "./attachments.js";
+
 const IMAGES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic"] as const;
 const VIDEOS = ["video/mp4", "video/webm", "video/quicktime"] as const;
 type ImageType = typeof IMAGES[number];
@@ -36,7 +38,7 @@ export interface MediaSource {
 export class ShareMediaError extends Error {}
 function invalid(): never { throw new ShareMediaError("An image or video is invalid or unavailable. Nothing was published."); }
 function unsupportedVideo(): never { throw new ShareMediaError("This video format cannot be shared. Use MP4, WebM or QuickTime. Nothing was published."); }
-function tooLarge(): never { throw new ShareMediaError("A share can contain up to 32 distinct images, videos and widgets totalling 32 MiB. Nothing was published."); }
+function tooLarge(): never { throw new ShareMediaError("A share can contain up to 32 distinct images, videos and widgets. Images and widgets together may total 32 MiB; each video may be up to 5 GiB. Nothing was published."); }
 function nameOf(name: unknown): string {
   if (typeof name !== "string" || !name || Buffer.byteLength(name) > 255 || /[/\\\p{Cc}]/u.test(name) || name === "." || name === "..") invalid();
   return name;
@@ -116,18 +118,19 @@ export function pairNativeImages(sources: MediaSource[]): MediaSource[] {
   return result.filter(source => !paired.has(source));
 }
 
-export function checkMediaBudget(media: Iterable<{ asset: string; size?: number }>): void {
+export function checkMediaBudget(media: Iterable<{ asset: string; size?: number; mimeType?: string }>): void {
   const sizes = new Map<string, number>();
-  let total = 0;
-  for (const { asset, size } of media) {
+  const copies = new Set<string>();
+  for (const { asset, size, mimeType } of media) {
     const known = sizes.get(asset) ?? 0;
     if (known && size && size !== known) invalid();
     sizes.set(asset, size ?? known);
-    total += (size ?? known) - known;
-    if (sizes.size > MAX_COUNT || total > MAX_BYTES) {
-      throw new ShareMediaError(`This share needs at least ${sizes.size} distinct media files (${total} known bytes). The limit is 32 distinct images, videos and widgets totalling 32 MiB. Nothing was published.`);
-    }
+    if (!isVideoType(mimeType)) copies.add(asset);
+    if (sizes.size > MAX_COUNT || (size ?? 0) > MAX_ASSET_BYTES) tooLarge();
   }
+  let copiedBytes = 0;
+  for (const asset of copies) copiedBytes += sizes.get(asset) ?? 0;
+  if (copiedBytes > MAX_BYTES) tooLarge();
 }
 
 export type StoreMedia = (selectors: readonly MediaSelector[]) => Promise<unknown>;
@@ -141,7 +144,7 @@ export function storedMedia(answer: unknown, sources: readonly MediaSource[]): (
     if (typeof asset !== "string" || !ASSET.test(asset) || asset !== source.asset
       || (!isImageType(mimeType) && !isVideoType(mimeType) && mimeType !== GENERIC)
       || !Number.isSafeInteger(size) || size < 1) invalid();
-    if (size > MAX_BYTES) tooLarge();
+    if (size > MAX_ASSET_BYTES) tooLarge();
     return projectMedia(source, { asset, name: nameOf(name), mimeType, size });
   });
 }
@@ -157,7 +160,7 @@ export function projectMedia(source: MediaSource, stored: StoredMedia): SharedIm
   const name = source.name ?? stored.name;
   const expected = source.mimeType;
   // A deduplicated generic asset can retain an unrelated first-upload name. The recorded
-  // marker selects the candidate video type; the cloud must verify its bytes before copying.
+  // marker selects the candidate video type; the cloud must verify its bytes before pinning.
   const mimeType = stored.mimeType === GENERIC && isVideoType(expected) ? expected : stored.mimeType;
   if (expected ? expected !== mimeType : !isImageType(mimeType)) invalid();
   if (isVideoType(mimeType)) return { ...stored, name, mimeType };

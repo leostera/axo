@@ -361,10 +361,10 @@ async fn upload_within(
     mime_type: AssetType,
     stall: Duration,
 ) -> io::Result<Attachment> {
-    if bytes.len() as u64 > MAX_ASSET_BYTES {
+    if bytes.len() as u64 > axo_protocol::asset::SINGLE_PUT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "an asset is at most 100 MiB",
+            "a single PUT is at most 100 MiB",
         ));
     }
     let digest: [u8; 32] = Sha256::digest(bytes).into();

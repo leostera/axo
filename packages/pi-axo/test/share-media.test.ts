@@ -141,15 +141,15 @@ test("malformed video markers fail the whole branch instead of leaking the marke
   await assert.rejects(prepareShareMedia(imageMarker, true, async () => ({ images: [mp4] })), /invalid/);
 });
 
-test("image, video and widget share one budget; repeated video bytes count once", async () => {
-  const size = 32 * 1024 * 1024 - 42 - bytes.length;
+test("pinned videos count toward the distinct limit but never consume the copy budget", async () => {
+  const size = 5 * 1024 * 1024 * 1024;
   const page = { webview: 1, asset: "sha256:" + "c".repeat(64), title: "Page", alt: "Page description", height: 320, size: 42 };
   const entries = [entry("u", "user", [block, { type: "text", text: line(mov) + "\n" + line(mov) }]),
     entry("a", "assistant", [{ type: "toolCall", name: "widget", id: "w" }]), entry("r", "toolResult", "", { toolCallId: "w", details: page })];
   const plan = prepareSharedMessages(entries);
   const prepare = (bytes: number) => prepareShareMedia(plan, true, async () => ({ images: [{ ...mov, size: bytes }] }));
   assert.equal((await prepare(size)).messages[0]?.videos?.length, 2);
-  await assert.rejects(prepare(size + 1), /32 MiB/);
+  await assert.rejects(prepare(size + 1), /5 GiB/);
   const many = [block, ...Array.from({ length: 32 }, (_, i) => ({ type: "text", text: line({ ...mov, asset: "sha256:" + i.toString(16).padStart(64, "0") }) }))];
   await assert.rejects(prepareShareMedia(prepareSharedMessages([entry("u", "user", many)]), false, () => assert.fail("quota before lookup")), /32 distinct/);
 });

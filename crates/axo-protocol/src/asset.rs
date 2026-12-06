@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Bytes in one asset.
-pub const MAX_ASSET_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_ASSET_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Maximum body of the legacy, single-request upload.
+pub const SINGLE_PUT_BYTES: u64 = 100 * 1024 * 1024;
+/// A multipart upload uses parts of this size, except for its final part.
+pub const UPLOAD_PART_BYTES: usize = 32 * 1024 * 1024;
 /// Attachments on one prompt.
 pub const MAX_ATTACHMENTS: usize = 8;
 /// Bytes in an asset's file name.
@@ -181,7 +185,7 @@ impl<'de> Deserialize<'de> for Attachment {
         }
         let wire = Wire::deserialize(deserializer)?;
         if wire.size > MAX_ASSET_BYTES {
-            return Err(serde::de::Error::custom("an asset is at most 100 MiB"));
+            return Err(serde::de::Error::custom("an asset is at most 5 GiB"));
         }
         Ok(Self {
             asset: wire.asset,

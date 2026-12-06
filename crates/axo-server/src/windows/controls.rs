@@ -115,9 +115,9 @@ impl Backend {
             use std::io::Read;
             let mut bytes = vec![];
             file.by_ref()
-                .take(axo_protocol::asset::MAX_ASSET_BYTES + 1)
+                .take(axo_protocol::asset::SINGLE_PUT_BYTES + 1)
                 .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > axo_protocol::asset::MAX_ASSET_BYTES {
+            if bytes.len() as u64 > axo_protocol::asset::SINGLE_PUT_BYTES {
                 return Err(invalid("Attachment exceeds 100 MiB"));
             }
             use sha2::{Digest, Sha256};

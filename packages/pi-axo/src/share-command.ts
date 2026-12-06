@@ -173,7 +173,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
             return await callAxod(socket, "axo.session.share.images.store", { sessionId: axoSessionId, images }, 120_000, signal);
           } catch (error) {
             if (error instanceof AxodCallError && error.code === -32602 && error.message === "Image batch exceeds 32 MiB") {
-              throw new ShareMediaError("The images and videos exceed the 32 MiB share limit. Nothing was published.");
+              throw new ShareMediaError("The inline images exceed the 32 MiB share limit. Nothing was published.");
             }
             throw error;
           }

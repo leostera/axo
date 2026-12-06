@@ -134,30 +134,21 @@ async fn store(core: &Core, req: Request) -> Result<Stored, RpcError> {
         .get()
         .ok_or_else(|| refused("Account is not connected"))?;
 
-    // Validate every marker and the *combined* decoded size before writing any private
-    // inline image. Marker text (including rounded sizes and local paths) is never metadata.
+    // select_block already bounded the inline bytes. Stored markers require metadata
+    // only; never count their object sizes as decoded bytes or open their paths.
     let mut metadata = HashMap::new();
-    let mut total = 0;
     for selected in &selections {
-        let size = match selected {
-            Selection::Inline { bytes, .. } => bytes.len() as u64,
-            Selection::Marker(hash, kind) => {
-                if !metadata.contains_key(hash) {
-                    let attachment = axo_relay::assets::attachment_metadata(&source, *hash)
-                        .await
-                        .map_err(|_| refused("Attached media unavailable"))?;
-                    metadata.insert(*hash, attachment);
-                }
-                let attachment = &metadata[hash];
-                if attachment.size == 0 || !kind.accepts(attachment) {
-                    return Err(refused("Attachment does not match the recorded media type"));
-                }
-                attachment.size
+        if let Selection::Marker(hash, kind) = selected {
+            if !metadata.contains_key(hash) {
+                let attachment = axo_relay::assets::attachment_metadata(&source, *hash)
+                    .await
+                    .map_err(|_| refused("Attached media unavailable"))?;
+                metadata.insert(*hash, attachment);
             }
-        };
-        total += size;
-        if total > IMAGE_BYTES as u64 {
-            return Err(refused("Image batch exceeds 32 MiB"));
+            let attachment = &metadata[hash];
+            if attachment.size == 0 || !kind.accepts(attachment) {
+                return Err(refused("Attachment does not match the recorded media type"));
+            }
         }
     }
     let mut images = Vec::with_capacity(selections.len());
