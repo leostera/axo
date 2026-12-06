@@ -54,6 +54,12 @@ export const sharedImageSchema = attachmentSchema.extend({
 });
 export type SharedImage = z.infer<typeof sharedImageSchema>;
 
+export const sharedVideoSchema = attachmentSchema.extend({
+  mimeType: z.enum(["video/mp4", "video/webm", "video/quicktime"]),
+  size: z.number().int().min(1).max(SHARE_LIMITS.mediaBytes),
+});
+export type SharedVideo = z.infer<typeof sharedVideoSchema>;
+
 export const sharedMessageSchema = z.object({
   id: text(128).min(1),
   role: z.enum(["user", "assistant", "tool", "thinking"]),
@@ -61,6 +67,8 @@ export const sharedMessageSchema = z.object({
   timestamp: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
   tool: sharedToolSchema.nullable(),
   images: z.array(sharedImageSchema),
+  // Absence remains absence: defaults would change old publication digests on retry.
+  videos: z.array(sharedVideoSchema).optional(),
 }).strict();
 
 /** The model that wrote the replies, as Pi names it. */
@@ -83,8 +91,8 @@ export const sharedSnapshotSchema = z.object({
 }).strict().refine(snapshot => snapshot.messages.every(({ role, tool }) => !tool?.page || (
   snapshot.redaction === "none" && role === "tool" && tool.status === "completed" && (tool.name === "widget" || tool.name === "webview")
 )), "Widget pages require an unredacted, completed widget result").refine(snapshot =>
-  snapshot.redaction !== undefined || snapshot.messages.every(m => m.images.length === 0),
-  "Image attachments require an explicit sharing mode");
+  snapshot.redaction !== undefined || snapshot.messages.every(m => m.images.length === 0 && !m.videos?.length),
+  "Media attachments require an explicit sharing mode");
 export type SharedSnapshot = z.infer<typeof sharedSnapshotSchema>;
 
 export const sharePublishParamsSchema = z.object({
