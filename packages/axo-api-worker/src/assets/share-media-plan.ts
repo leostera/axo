@@ -1,13 +1,14 @@
-import { SHARE_LIMITS, type SharedImage, type SharedSnapshot } from "@axo/protocol";
+import { SHARE_LIMITS, type SharedImage, type SharedVideo, type SharedSnapshot } from "@axo/protocol";
 
-type Media = { mimeType: SharedImage["mimeType"] | "text/html"; size: number };
+export type Media = { mimeType: SharedImage["mimeType"] | SharedVideo["mimeType"] | "text/html"; size: number };
 /** One charge and one immutable copy per hash. A hash cannot claim two types or sizes. */
 export function mediaOf(snapshot: SharedSnapshot): Map<string, Media> | null {
   const media = new Map<string, Media>();
   let bytes = 0;
   for (const message of snapshot.messages) {
     const page = message.tool?.page;
-    const items = page ? [...message.images, { asset: page.asset, mimeType: "text/html" as const, size: page.size }] : message.images;
+    const items: (Media & { asset: string })[] = [...message.images, ...(message.videos ?? [])];
+    if (page) items.push({ asset: page.asset, mimeType: "text/html", size: page.size });
     for (const item of items) {
       const hash = item.asset.slice("sha256:".length);
       const prior = media.get(hash);

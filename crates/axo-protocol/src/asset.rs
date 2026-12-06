@@ -21,6 +21,9 @@ pub const ASSET_TYPES: &[&str] = &[
     "image/gif",
     "image/webp",
     "image/heic",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
     "application/pdf",
     "text/plain",
     "text/html",
@@ -289,7 +292,12 @@ mod tests {
         assert!(attachment(&HASH.to_uppercase(), "image/png", 1).is_err());
         assert!(attachment(&HASH[..70], "image/png", 1).is_err());
         assert!(attachment(HASH.trim_start_matches("sha256:"), "image/png", 1).is_err());
-        assert!(attachment(HASH, "image/svg+xml", 1).is_err());
+        for mime in ["video/mp4", "video/webm", "video/quicktime"] {
+            assert!(attachment(HASH, mime, 1).is_ok());
+        }
+        for mime in ["video/x-matroska", "video/mpeg", "image/svg+xml"] {
+            assert!(attachment(HASH, mime, 1).is_err());
+        }
         assert!(attachment(HASH, "image/png", MAX_ASSET_BYTES + 1).is_err());
         assert!(attachment(HASH, "image/png", MAX_ASSET_BYTES).is_ok());
         let one = json!({ "asset": HASH, "name": "f", "mimeType": "text/plain", "size": 1 });

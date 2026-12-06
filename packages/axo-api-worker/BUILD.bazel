@@ -101,7 +101,7 @@ node_test(
         "//packages/axo-api:fixtures",
         "//sites/axo.leostera.dev:app_files",
     ],
-    tests = ["tests/assets.test.ts", "tests/share.test.ts"],
+    tests = ["tests/assets.test.ts", "tests/share.test.ts", "tests/share-videos.test.ts"],
     tests_in_data = True,
     tsx = True,
 )

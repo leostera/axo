@@ -1,8 +1,8 @@
 import { SHARE_LIMITS, shareSlug, type AccountShare, type SharedSnapshot, type SharePublishResult } from "@axo/protocol";
 import { accountAssets } from "../assets/store";
-import { ownedWidget, revokedKey, shareImagePrefix, shareWidgetPrefix, snapshotKey } from "../assets/widgets";
+import { revokedKey, shareImagePrefix, shareVideoPrefix, shareWidgetPrefix, snapshotKey } from "../assets/widgets";
 import { mediaOf } from "../assets/share-media-plan";
-import { hasImageHeader, ownedImage } from "../assets/share-images";
+import { ShareMediaCopies } from "../assets/share-media-staging";
 import { APP_ORIGIN } from "./config";
 
 export type Publication = SharePublishResult | { refused: string };
@@ -59,28 +59,19 @@ export class AccountShares {
     if (previous && await bucket.head(snapshotKey(previous.share_id))) return result(previous);
 
     const assets = accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, accountId);
+    const copies = new ShareMediaCopies(this.env.AXO_ASSETS, accountId, assets);
     if (!previous) {
-      // Reject bad references before reserving anything. The copy rechecks ownership and size.
-      for (const [hash, {size, mimeType}] of media) {
-        const asset = await assets.head(hash);
-        if (!asset || asset.mimeType !== mimeType || asset.size !== size ||
-            (mimeType !== "text/html" && !await hasImageHeader(this.env.AXO_ASSETS, accountId, hash, mimeType, size)))
-          return { refused: "Referenced media unavailable" };
+      // Reject bad references before reserving anything. Staging rechecks ownership.
+      for (const [hash, item] of media) {
+        if (!await copies.available(hash, item)) return { refused: "Referenced media unavailable" };
       }
     }
     const total = [...media.values()].reduce((a, b) => a + b.size, body.byteLength);
     const reservation = previous ?? this.reserve(hostId, snapshot, digest, total);
     if ("refused" in reservation) return reservation;
-    for (const [hash, {size, mimeType}] of media) {
-      const prefix = mimeType === "text/html" ? shareWidgetPrefix : shareImagePrefix;
-      const key = prefix(reservation.share_id) + hash;
-      if (previous && (await bucket.head(key))?.size === size) continue;
-      const asset = await assets.head(hash);
-      const source = mimeType === "text/html"
-        ? await ownedWidget(this.env.AXO_ASSETS, accountId, hash, asset, size)
-        : await ownedImage(this.env.AXO_ASSETS, accountId, hash, asset, mimeType, size);
-      if (!source) return { refused: "Referenced media unavailable" };
-      await bucket.put(key, source.body, { sha256: hash });
+    for (const [hash, item] of media) {
+      if (!await copies.stage(bucket, reservation.share_id, hash, item, previous !== undefined))
+        return { refused: "Referenced media unavailable" };
     }
     // A lost ack does not prove failure. Keep the reservation, its ID and staged bytes:
     // concurrent late writes and retries can only write the same bytes under the same keys.
@@ -131,7 +122,7 @@ export class AccountShares {
   private async discard(id: string): Promise<void> {
     const bucket = this.env.PUBLIC_SESSIONS;
     await bucket.delete(snapshotKey(id));
-    for (const prefix of [shareWidgetPrefix(id), shareImagePrefix(id)]) {
+    for (const prefix of [shareWidgetPrefix(id), shareImagePrefix(id), shareVideoPrefix(id)]) {
       const copies = await bucket.list({ prefix });
       if (copies.objects.length) await bucket.delete(copies.objects.map(object => object.key));
     }

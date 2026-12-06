@@ -1,5 +1,5 @@
-//! Resolve only the calling Session's recorded Pi images, privately. Neither file paths nor
-//! image bytes are accepted over IPC. Reads pin an open descriptor and its initial extent.
+//! Resolve only the calling Session's recorded Pi media, privately. Neither file paths nor
+//! media bytes are accepted over IPC. Reads pin an open descriptor and its initial extent.
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read};
@@ -41,8 +41,41 @@ struct Stored {
     images: Vec<Attachment>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MarkerType {
+    Raster,
+    Video(&'static str),
+}
+
+fn video_mime(mime: &str, name: &str) -> Option<&'static str> {
+    match mime {
+        "video/mp4" => Some("video/mp4"),
+        "video/webm" => Some("video/webm"),
+        "video/quicktime" => Some("video/quicktime"),
+        "application/octet-stream" => {
+            match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+                "mp4" | "m4v" => Some("video/mp4"),
+                "mov" => Some("video/quicktime"),
+                "webm" => Some("video/webm"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+impl MarkerType {
+    fn accepts(self, attachment: &Attachment) -> bool {
+        let mime = attachment.mime_type.as_str();
+        match self {
+            Self::Raster => extension(mime).is_some(),
+            Self::Video(expected) => video_mime(mime, attachment.name.as_str()) == Some(expected),
+        }
+    }
+}
+
 enum Selection {
-    Marker(AssetHash),
+    Marker(AssetHash, MarkerType),
     Inline {
         mime: AssetType,
         name: AssetName,
@@ -106,17 +139,18 @@ async fn store(core: &Core, req: Request) -> Result<Stored, RpcError> {
     for selected in &selections {
         let size = match selected {
             Selection::Inline { bytes, .. } => bytes.len() as u64,
-            Selection::Marker(hash) => {
+            Selection::Marker(hash, kind) => {
                 if !metadata.contains_key(hash) {
                     let attachment = axo_relay::assets::attachment_metadata(&source, *hash)
                         .await
-                        .map_err(|_| refused("An attached image is unavailable"))?;
-                    if extension(attachment.mime_type.as_str()).is_none() || attachment.size == 0 {
-                        return Err(refused("Attachment is not a supported image"));
-                    }
+                        .map_err(|_| refused("Attached media unavailable"))?;
                     metadata.insert(*hash, attachment);
                 }
-                metadata[hash].size
+                let attachment = &metadata[hash];
+                if attachment.size == 0 || !kind.accepts(attachment) {
+                    return Err(refused("Attachment does not match the recorded media type"));
+                }
+                attachment.size
             }
         };
         total += size;
@@ -127,7 +161,7 @@ async fn store(core: &Core, req: Request) -> Result<Stored, RpcError> {
     let mut images = Vec::with_capacity(selections.len());
     for selected in selections {
         images.push(match selected {
-            Selection::Marker(hash) => metadata[&hash].clone(),
+            Selection::Marker(hash, _) => metadata[&hash].clone(),
             Selection::Inline { mime, name, bytes } => {
                 axo_relay::assets::upload(&source, &bytes, name, mime)
                     .await
@@ -252,7 +286,13 @@ fn select(
                 .get(loc.index)
                 .or_else(|| (loc.index == 0 && content.is_string()).then_some(content))
                 .ok_or("Image block not found")?;
-            found[position] = Some(select_block(block, loc, &mut remaining, position)?);
+            let selected = select_block(block, loc, &mut remaining, position)?;
+            if matches!(selected, Selection::Marker(_, MarkerType::Video(_)))
+                && message["role"] == "assistant"
+            {
+                return Err("Video attachments must be recorded user or tool files");
+            }
+            found[position] = Some(selected);
         }
     }
     found
@@ -277,14 +317,14 @@ fn select_block(
             })
             .ok_or("Selected block is not recorded attachment text")?;
         let tail = format!(" axo-asset:{asset}]");
-        if !text.lines().any(|line| {
-            (line.starts_with("[Attached image: ") || line.starts_with("[Attached file: "))
-                && line.contains(" at ")
-                && line.ends_with(&tail)
-        }) {
-            return Err("Attachment marker not found");
+        let mut markers = text
+            .lines()
+            .filter_map(|line| marker_type(line.strip_suffix(&tail)?));
+        let kind = markers.next().ok_or("Attachment marker not found")?;
+        if markers.any(|other| other != kind) {
+            return Err("Conflicting attachment markers");
         }
-        return Ok(Selection::Marker(asset));
+        return Ok(Selection::Marker(asset, kind));
     }
     if block["type"] != "image" {
         return Err("Selected block is not a recorded image");
@@ -308,6 +348,48 @@ fn select_block(
         name: AssetName::parse(format!("image-{}.{}", position + 1, ext))
             .map_err(|_| "Invalid image name")?,
     })
+}
+
+// Read the recorded grammar, never the path. The metadata lookup still owns type and size.
+fn display_size(size: &str) -> bool {
+    let Some((number, unit)) = size.split_once(' ') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(unit, "B" | "KB" | "MB")
+        && number
+            .split_once('.')
+            .map_or_else(|| digits(number), |(n, d)| digits(n) && digits(d))
+}
+
+fn marker_type(line: &str) -> Option<MarkerType> {
+    if let Some(image) = line.strip_prefix("[Attached image: ") {
+        let (name, path) = image.split_once(" at ")?;
+        return (!name.is_empty() && !path.is_empty()).then_some(MarkerType::Raster);
+    }
+    let file = line.strip_prefix("[Attached file: ")?;
+    // Names and paths can themselves contain spaces and parentheses.
+    // The marker prefix (255-byte name + MIME + display size) is bounded even for
+    // adversarial transcript text; never repeatedly scan a long path for delimiters.
+    for (i, _) in file.match_indices(") at ").take_while(|(i, _)| *i <= 320) {
+        let Some((name, fields)) = file[..i].rsplit_once(" (") else {
+            continue;
+        };
+        let Some((mime, size)) = fields.split_once(", ") else {
+            continue;
+        };
+        if AssetName::parse(name.to_owned()).is_err()
+            || !display_size(size)
+            || file[i + 5..].is_empty()
+        {
+            continue;
+        }
+        if extension(mime).is_some() {
+            return Some(MarkerType::Raster);
+        }
+        return video_mime(mime, name).map(MarkerType::Video);
+    }
+    None
 }
 
 fn extension(mime: &str) -> Option<&'static str> {
@@ -365,7 +447,7 @@ mod tests {
             &[loc("b", 0, Some(hash)), loc("a", 1, None)],
         )
         .unwrap();
-        assert!(matches!(selections[0], Selection::Marker(id) if id == hash));
+        assert!(matches!(selections[0], Selection::Marker(id, MarkerType::Raster) if id == hash));
         assert!(
             matches!(&selections[1], Selection::Inline{bytes, mime, ..} if bytes == b"GIF89a" && mime.as_str() == "image/gif")
         );
@@ -390,6 +472,61 @@ mod tests {
         );
         let ambiguous = format!("{HEADER}{message}{message}");
         assert!(select(ambiguous.as_bytes(), "pi-session", &[loc("a", 1, None)]).is_err());
+    }
+
+    #[test]
+    fn videos_are_only_recorded_file_markers_with_matching_owned_metadata() {
+        let hash = AssetHash::from_digest([17; 32]);
+        for (name, mime, expected) in [
+            ("clip.mp4", "application/octet-stream", "video/mp4"),
+            ("clip.M4V", "application/octet-stream", "video/mp4"),
+            (
+                "screen (1).MOV",
+                "application/octet-stream",
+                "video/quicktime",
+            ),
+            ("capture.webm", "application/octet-stream", "video/webm"),
+            ("clip", "video/mp4", "video/mp4"),
+        ] {
+            for role in ["user", "toolResult", "assistant"] {
+                let line = format!(
+                    "[Attached file: {name} ({mime}, 1 B) at /never/opened axo-asset:{hash}]"
+                );
+                let record = json!({"type":"message","id":"r","message":{"role":role,"content":[{"type":"text","text":line}]}});
+                let transcript = format!("{HEADER}{record}\n");
+                let result = select(
+                    transcript.as_bytes(),
+                    "pi-session",
+                    &[loc("r", 0, Some(hash))],
+                );
+                if role == "assistant" {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let Selection::Marker(id, kind) = result.unwrap()[0] else {
+                    panic!("not a marker")
+                };
+                assert_eq!(id, hash);
+                let metadata = |mime: &str, name: &str| {
+                    serde_json::from_value::<Attachment>(
+                        json!({"asset":hash, "mimeType":mime, "name":name, "size":1}),
+                    )
+                    .unwrap()
+                };
+                assert!(kind.accepts(&metadata(mime, name)));
+                assert!(kind.accepts(&metadata(expected, "original")));
+                assert!(!kind.accepts(&metadata("application/octet-stream", "unrelated.bin")));
+                assert!(!kind.accepts(&metadata("image/png", "screen.png")));
+            }
+        }
+        for text in [
+            "[Attached file: bytes.bin (application/octet-stream, 1 B) at /tmp/video.mp4",
+            "[Attached file: bytes.mp4 (text/plain, 1 B) at /tmp/video.mp4",
+            "[Attached file: bytes.mov at /tmp/movie",
+            "[Attached file: clip.webm (application/octet-stream, arbitrary) at /tmp/movie",
+        ] {
+            assert!(marker_type(text).is_none());
+        }
     }
 
     #[test]
