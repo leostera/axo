@@ -120,7 +120,7 @@ struct WorkbenchView: View {
     _workbench = State(initialValue: PhoneWorkbench(
       hosts: HostsModel(profile: client), feed: feed, account: account,
       draftStore: account.accountID.map { DraftTextStore(url: DraftTextStore.location(accountID: $0)) },
-      uploadAsset: { data, name, mimeType in try await assets.upload(data, name: name, mimeType: mimeType) },
+      uploadAsset: { file, name, mimeType in try await assets.upload(file.upload, name: name, mimeType: mimeType) },
       makeWorkbench: { host in
         HostWorkbenchModel(
           host: host, connection: HostConnection(account: feed, host: host.reference), feed: feed, account: account)

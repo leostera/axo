@@ -1,6 +1,8 @@
 import AVFoundation
 import AxoClient
 import AxoMobileModel
+import CoreTransferable
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -131,41 +133,37 @@ private struct AttachmentTile: View {
 /// HEIC (models read JPEG, not HEIC), videos and files as they are, each with a thumbnail if it is
 /// a picture or a video.
 enum AttachmentImport {
-  typealias File = (data: Data, name: String, mimeType: String, thumbnail: Data?)
+  typealias File = PhoneWorkbench.ImportedFile
+
+  /// The provider may delete the received URL as soon as the importing closure returns.
+  private struct PickedMedia: Transferable {
+    let source: DraftFile
+    let ext: String
+
+    init(_ received: ReceivedTransferredFile) {
+      source = .copy(from: received.file)
+      ext = received.file.pathExtension
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+      FileRepresentation(importedContentType: .movie) { PickedMedia($0) }
+      FileRepresentation(importedContentType: .image) { PickedMedia($0) }
+    }
+  }
 
   static func photos(_ items: [PhotosPickerItem]) async -> [File] {
     var files: [File] = []
     for (index, item) in items.enumerated() {
-      if let movie = item.supportedContentTypes.first(where: { $0.conforms(to: .movie) }) {
-        guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-        files.append(await video(data, type: movie, base: "video-\(index + 1)"))
-        continue
-      }
-      guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-      let type = item.supportedContentTypes.first ?? .jpeg
-      let base = "photo-\(index + 1)"
-      files.append(picture(data, type: type, base: base))
+      guard let media = try? await item.loadTransferable(type: PickedMedia.self) else { continue }
+      let type = UTType(filenameExtension: media.ext) ?? item.supportedContentTypes.first ?? .data
+      let base = type.conforms(to: .movie) ? "video" : "photo"
+      let name = "\(base)-\(index + 1).\(type.preferredFilenameExtension ?? "bin")"
+      files.append(await imported(media.source, name: name, type: type))
     }
     return files
   }
 
-  /// A video as it was recorded. Photos keeps MOV or MP4; the extension is what lets a share
-  /// play it, so anything else keeps its own extension and is shared as a download-only file.
-  private static func video(_ data: Data, type: UTType, base: String) async -> File {
-    let fileExtension = type.preferredFilenameExtension ?? "mov"
-    let format = VideoFormat.forExtension(fileExtension)
-    let name = format?.filename(base) ?? "\(base).\(fileExtension)"
-    let mimeType = format?.mimeType ?? type.preferredMIMEType ?? "application/octet-stream"
-    return (data, name, mimeType, await poster(data, fileExtension: fileExtension))
-  }
-
-  /// The first frame, small. AVFoundation reads a movie from a file, so the bytes go to a
-  /// protected temporary file that is removed straight after.
-  private static func poster(_ data: Data, fileExtension: String) async -> Data? {
-    let url = FileManager.default.temporaryDirectory
-      .appendingPathComponent(UUID().uuidString).appendingPathExtension(fileExtension)
-    guard (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil else { return nil }
-    defer { try? FileManager.default.removeItem(at: url) }
+  private static func poster(_ url: URL) async -> Data? {
     let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
     generator.appliesPreferredTrackTransform = true
     generator.maximumSize = CGSize(width: 240, height: 240)
@@ -176,7 +174,7 @@ enum AttachmentImport {
   /// A photo just taken, as JPEG.
   static func camera(_ image: UIImage) -> File {
     let jpeg = image.jpegData(compressionQuality: 0.85) ?? Data()
-    return (jpeg, "photo.jpg", "image/jpeg", thumbnailData(image))
+    return (.stage(jpeg), "photo.jpg", "image/jpeg", thumbnailData(image))
   }
 
   /// The pictures on the clipboard, each as the first image type its item has: a screenshot is a
@@ -201,35 +199,53 @@ enum AttachmentImport {
     var files: [File] = []
     for url in urls {
       let scoped = url.startAccessingSecurityScopedResource()
-      let data = try? Data(contentsOf: url)
+      let source = DraftFile.copy(from: url)
       if scoped { url.stopAccessingSecurityScopedResource() }
-      guard let data else { continue }
       let type = UTType(filenameExtension: url.pathExtension) ?? .data
-      if type.conforms(to: .image) {
-        files.append(picture(data, type: type, base: url.deletingPathExtension().lastPathComponent))
-      } else if type.conforms(to: .movie) {
-        let mimeType = VideoFormat.forExtension(url.pathExtension)?.mimeType ?? type.preferredMIMEType ?? "application/octet-stream"
-        files.append((data, url.lastPathComponent, mimeType, await poster(data, fileExtension: url.pathExtension)))
-      } else {
-        files.append((data, url.lastPathComponent, type.preferredMIMEType ?? "application/octet-stream", nil))
-      }
+      files.append(await imported(source, name: url.lastPathComponent, type: type))
     }
     return files
   }
+
+  private static func imported(_ source: DraftFile, name: String, type: UTType) async -> File {
+    let mime = type.preferredMIMEType ?? "application/octet-stream"
+    guard case let .staged(file) = source else { return (source, name, mime, nil) }
+    if type.conforms(to: .movie) { return (source, name, mime, await poster(file.url)) }
+    guard type.conforms(to: .image),
+      let image = CGImageSourceCreateWithURL(file.url as CFURL, nil) else { return (source, name, mime, nil) }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 240,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+    ]
+    let thumbnail = CGImageSourceCreateThumbnailAtIndex(image, 0, options as CFDictionary)
+      .flatMap { thumbnailData(UIImage(cgImage: $0)) }
+    let base = (name as NSString).deletingPathExtension
+    if let ext = readable[type] { return (source, "\(base).\(ext)", mime, thumbnail) }
+    // Convert HEIC/TIFF to the same model-readable JPEG as camera photos, directly to disk.
+    let jpeg = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: jpeg) }
+    guard (try? Data().write(to: jpeg, options: .completeFileProtection)) != nil,
+      let target = CGImageDestinationCreateWithURL(jpeg as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+    else { return (source, name, mime, thumbnail) }
+    CGImageDestinationAddImageFromSource(target, image, 0, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+    guard CGImageDestinationFinalize(target) else { return (source, name, mime, thumbnail) }
+    return (.copy(from: jpeg), "\(base).jpg", "image/jpeg", thumbnail)
+  }
+
+  private static let readable: [UTType: String] = [.png: "png", .jpeg: "jpg", .gif: "gif", .webP: "webp"]
 
   /// A picture as a model can read it: PNG, JPEG, GIF and WebP as they are, anything else
   /// (HEIC, TIFF…) as JPEG.
   private static func picture(_ data: Data, type: UTType, base: String) -> File {
     let image = UIImage(data: data)
     let thumbnail = image.flatMap(thumbnailData)
-    let readable: [UTType: String] = [.png: "png", .jpeg: "jpg", .gif: "gif", .webP: "webp"]
     if let ext = readable[type], let mime = type.preferredMIMEType {
-      return (data, "\(base).\(ext)", mime, thumbnail)
+      return (.stage(data), "\(base).\(ext)", mime, thumbnail)
     }
     if let image, let jpeg = image.jpegData(compressionQuality: 0.85) {
-      return (jpeg, "\(base).jpg", "image/jpeg", thumbnail)
+      return (.stage(jpeg), "\(base).jpg", "image/jpeg", thumbnail)
     }
-    return (data, "\(base).\(type.preferredFilenameExtension ?? "bin")", type.preferredMIMEType ?? "application/octet-stream", nil)
+    return (.stage(data), "\(base).\(type.preferredFilenameExtension ?? "bin")", type.preferredMIMEType ?? "application/octet-stream", nil)
   }
 
   private static func thumbnailData(_ image: UIImage) -> Data? {

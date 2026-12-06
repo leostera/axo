@@ -23,7 +23,7 @@ struct ChatComposer: View {
   /// Words or files to send, and no file still uploading.
   var ready = true
   var files: [PhoneWorkbench.DraftAttachment] = []
-  var attach: ([(data: Data, name: String, mimeType: String, thumbnail: Data?)]) -> Void = { _ in }
+  var attach: ([PhoneWorkbench.ImportedFile]) -> Void = { _ in }
   var detach: (UUID) -> Void = { _ in }
   var retryAttachment: (UUID) -> Void = { _ in }
   let voice: VoicePrompt?
