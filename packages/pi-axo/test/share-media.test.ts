@@ -110,12 +110,15 @@ test("video-only messages, ordered videos and tool output survive; only canonica
 });
 
 test("video metadata is exact or narrowly normalized from legacy storage, never inferred from paths or other generic types", async () => {
-  for (const video of [mp4, { ...mp4, name: "Teaser.M4v" }, webm, mov]) {
+  for (const video of [mp4, { ...mp4, name: "Teaser.M4V" }, webm, mov]) {
     const plan = prepareSharedMessages([entry("u", "user", line(video, generic))]);
     const prepare = (item: unknown) => prepareShareMedia(plan, false, async () => ({ images: [item] }));
-    assert.deepEqual((await prepare({ ...video, mimeType: generic })).messages[0]?.videos, [video]);
+    const stored = { ...video, name: "first-upload.bin", mimeType: generic };
+    assert.deepEqual((await prepare(stored)).messages[0]?.videos, [video]);
+    assert.equal(stored.mimeType, generic);
+    assert.equal(stored.name, "first-upload.bin");
     for (const bad of [{ ...video, size: 0 }, { ...video, name: path }, { ...video, mimeType: "image/jpeg" },
-      { ...video, mimeType: "application/pdf" }, { ...video, name: "asset.bin", mimeType: generic }]) {
+      { ...video, mimeType: "application/pdf" }, { ...stored, name: path }]) {
       await assert.rejects(prepare(bad), /invalid/);
     }
   }

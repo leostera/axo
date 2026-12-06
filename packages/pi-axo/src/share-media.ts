@@ -156,9 +156,9 @@ export function projectMedia(source: MediaSource, stored: StoredMedia): SharedIm
   if (source.size && stored.size !== source.size) invalid();
   const name = source.name ?? stored.name;
   const expected = source.mimeType;
-  // Historic native uploads advertised videos as generic files. Only accept those if the
-  // private filename agrees with the recorded video type; the cloud verifies the bytes.
-  const mimeType = stored.mimeType === GENERIC && isVideoType(expected) ? legacyVideo(stored.name) : stored.mimeType;
+  // A deduplicated generic asset can retain an unrelated first-upload name. The recorded
+  // marker selects the candidate video type; the cloud must verify its bytes before copying.
+  const mimeType = stored.mimeType === GENERIC && isVideoType(expected) ? expected : stored.mimeType;
   if (expected ? expected !== mimeType : !isImageType(mimeType)) invalid();
   if (isVideoType(mimeType)) return { ...stored, name, mimeType };
   if (isImageType(mimeType)) return { ...stored, name, mimeType };
