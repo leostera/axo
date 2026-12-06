@@ -12,6 +12,8 @@ cancellation of what it waits on. Computer use runs in axod through `axo-compute
 gate (`axo_computer::gate`, one per process, shared with other Macs' calls). `request_input` is
 answered by `axo-computer-use`.
 
+Pi additionally offers `attach({ path })` for private attachments from the Session folder. It calls the Session-authorized axod RPC directly; it is not a general MCP file uploader.
+
 When axod restarts, the connection ends and `axod mcp` exits; Pi reconnects on the next call.
 
 ## Build and test

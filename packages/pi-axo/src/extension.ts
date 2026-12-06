@@ -9,7 +9,7 @@ import { messageEvent, ProgressThrottle, toolEvent, turnEndEvent } from "./event
 import { QUEUED_ENTRY, RECEIPT_ENTRY, RemoteCommands, type ClientPrompt } from "./remote-commands.js";
 import { modelList, piState } from "./pi-state.js";
 import { nativeCommandCatalog, nativeCommandText, registerNativeCommands } from "./native-commands.js";
-import { promptContent, showAttachmentLines, type PromptContent } from "./attachments.js";
+import { promptContent, registerAttachTool, showAttachmentLines, type PromptContent } from "./attachments.js";
 import type { ThinkingLevel } from "./pi-state.js";
 import { ResumeTurnControl } from "./resume-turn.js";
 import { PiElicitations } from "./elicitations.js";
@@ -74,6 +74,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   let context: ExtensionContext | undefined;
   let identity: PiSessionIdentity | undefined;
   registerNativeCommands(pi);
+  registerAttachTool(pi, config.axodSocketPath, config.axoSessionId);
   registerWidgetTool(pi, config.axodSocketPath, config.axoSessionId);
   const remote = new RemoteCommands({
     isIdle: () => context?.isIdle() ?? true,

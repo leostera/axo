@@ -103,6 +103,7 @@ const SESSIONS: &str = "- Sessions on this Mac: `whoami` (your own Session; \"se
 
 const ASKING: &str = "- Asking the person: `elicitation_request` asks them a yes-or-no question on their own devices and waits up to 5 minutes for the answer; when a tool or plugin requires confirmation, proceed only on \"accept\". Never ask for a password, login or one-time code in the chat.";
 
+const ATTACH: &str = "- To attach a file privately, call Pi's `attach` tool with its `path` inside this Session's folder. Attaching never publishes it.";
 const WIDGET: &str = "- To show a diagram, chart or sketch, call Pi's `widget` tool with a self-contained HTML page (`html`) or a file in this Session's folder (`path`), plus `title` and descriptive `alt`. New widgets have public links: never include secrets or private data without the person's permission. Make layouts responsive to the available container width on phones, tablets and desktops. Use `--fg`, `--bg`, `--muted`, `--accent`, `--border`, `--font`, `--mono` and `--radius`; maintain readable contrast (4.5:1 for normal text) in both light and dark themes, visible keyboard focus and usable touch controls. Drawing code can read `window.axoWidget.environment` (`version: 1`, `colorScheme`, `reducedMotion`) and listen for `axo:environment` changes; prefer CSS/container queries or ResizeObserver for sizing, and honor reduced motion. Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with integrity. A widget cannot use storage, reach Axo, or send a message.";
 
 #[cfg(target_os = "linux")]
@@ -161,6 +162,7 @@ pub fn brief(reach: &Reach) -> String {
     // The widget tool belongs to Pi's extension, not the generic MCP server, and
     // creating a public widget requires a linked account.
     if reach.calls == ToolCalls::Codemode && !matches!(reach.account, Account::Absent) {
+        lines.push(ATTACH.into());
         lines.push(WIDGET.into());
     }
     if reach.computer {
@@ -301,19 +303,20 @@ mod tests {
         });
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            &lines[..7],
+            &lines[..8],
             [
                 USER_PRECEDENCE,
                 INTRODUCTION,
                 SESSIONS,
                 ASKING,
+                ATTACH,
                 WIDGET,
                 COMPUTER,
                 ACCOUNT
             ]
         );
         assert_eq!(
-            &lines[7..],
+            &lines[8..],
             [
                 "  Macs (`host`): \"studio\", \"cfbook\".",
                 "  Apps: `apps.gmail` (a@x.test), `apps.calendar` (no account signed in).",

@@ -194,7 +194,7 @@ function toolFromCall(block: Record<string, unknown>): SharedTool | null {
     callId: typeof block.id === "string" ? block.id : null,
     name: block.name,
     kind,
-    subtitle: kind === "shell" || subtitle === null ? null : cut(subtitle, MAX_SUBTITLE_CHARS).text,
+    subtitle: kind === "shell" || block.name === "attach" || subtitle === null ? null : cut(subtitle, MAX_SUBTITLE_CHARS).text,
     command: kind === "shell" && command !== null ? cut(command, MAX_COMMAND_CHARS).text : null,
     status: "running",
     output: "",

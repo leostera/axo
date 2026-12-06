@@ -64,6 +64,8 @@ The extension forwards structured Pi events to Axod only. Its `/resume` request 
 
 ## Widgets
 
+Use `attach({ path })` for a file in this Session's folder (up to 5 GiB). Axod stores the file privately and the result attaches it to the conversation. Attaching never publishes it.
+
 Use `widget` for a self-contained interactive HTML diagram, chart or sketch. New widgets are **public to anyone with the link** (`/w/<64-hex-digest>`); do not put private information in them. This does not make old private assets public. New results keep the installed-client `details.webview: 1` format and use `axo.session.webview.store` on the **Axod** socket, not the Pi bridge.
 
 Design for phone, tablet and desktop. Use the host CSS variables (`--fg`, `--bg`, `--muted`, `--accent`, `--border`, `--font`, `--mono`, `--radius`); keep normal text contrast at least 4.5:1 in both light and dark modes. Provide keyboard and touch access, an informative `alt`, and reduced-motion alternatives. For scripted presentation, read `window.axoWidget.environment` (`{ version: 1, colorScheme: 'light' | 'dark', reducedMotion: boolean }`) initially and again on `axo:environment`.

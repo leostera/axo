@@ -1,3 +1,4 @@
+import { prepareSharedMessages, prepareShareMedia } from "../src/share.js";
 import assert from "node:assert/strict";
 import { mkdtemp, lstat } from "node:fs/promises";
 import { once } from "node:events";
@@ -43,6 +44,7 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
   const axodSocketPath = join(directory, "axod.sock");
   const uploads: unknown[] = [];
   const attachment = { asset: `sha256:${"ab".repeat(32)}`, size: 12 };
+  const movie = { ...attachment, mimeType: "application/octet-stream", name: "clip.mp4", size: 2 * 1024 ** 3 };
   const daemon = createServer(socket => {
     let buffer = "";
     socket.on("data", chunk => {
@@ -50,7 +52,7 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
       if (!buffer.includes("\n")) return;
       const call = JSON.parse(buffer.split("\n")[0]);
       uploads.push(call);
-      socket.end(`${JSON.stringify({ jsonrpc: "2.0", id: call.id, result: attachment })}\n`);
+      socket.end(`${JSON.stringify({ jsonrpc: "2.0", id: call.id, result: call.method === "axo.session.attachment.store" ? movie : attachment })}\n`);
     });
   });
   daemon.listen(axodSocketPath);
@@ -186,6 +188,20 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
       params: { sessionId: axoSessionId, public: true, name: "Chart.html", html: "<p>chart</p>" },
     }]);
     assert.deepEqual(shown.details, { asset: attachment.asset, size: attachment.size, webview: 1, title: "Chart", alt: "A chart", height: 320 });
+
+    const attach = tools.get("attach");
+    assert.ok(attach);
+    const attached = await attach.execute("file-1", { path: "clip.mp4" }, undefined, undefined, context as ExtensionToolContext);
+    assert.deepEqual(uploads[1], { jsonrpc: "2.0", id: 1, method: "axo.session.attachment.store", params: { sessionId: axoSessionId, path: "clip.mp4" } });
+    assert.deepEqual(attached.content, [{ type: "text", text: `[Attached file: clip.mp4 (application/octet-stream, 2048.0 MB) at /projects/axo/clip.mp4 axo-asset:${movie.asset}]` }]);
+    const branch = [{ type: "message", id: "a", message: { role: "assistant", content: [{ type: "toolCall", name: "attach", id: "file-1", arguments: { path: "/projects/axo/clip.mp4" } }] } },
+      { type: "message", id: "t", message: { role: "toolResult", toolName: "attach", toolCallId: "file-1", content: attached.content } }];
+    const prepared = await prepareShareMedia(prepareSharedMessages(branch), false, async selectors => {
+      assert.deepEqual(selectors, [{ entryId: "t", index: 0, asset: movie.asset }]);
+      return { images: [movie] };
+    });
+    assert.deepEqual(prepared.messages.find(row => row.role === "tool")?.videos, [{ ...movie, mimeType: "video/mp4" }]);
+    assert.ok(!JSON.stringify(prepared.messages).includes("/projects/axo/"));
 
     assert.deepEqual((listedCommands.data as { commands: { name: string }[] }).commands.map(command => command.name),
       ["reload", "compact", "name", "model", "thinking", "axo-import", "axo-share"]);
