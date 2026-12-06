@@ -1,13 +1,13 @@
 # What can replace Axo’s repo guidance?
 
-Neither `AGENTS.md` can be replaced by a source checker. Both specify work outside the source tree: whose approval applies, which artifacts to deliver, and what evidence to bring back. The Apple release-tool tests below check some safeguards, not that an operator used them or a device was updated. **Keep both files and all skills.** This is an additive, bounded review, not a deletion list.
+Neither `AGENTS.md` can be replaced by a source checker. Both specify work outside the source tree: whose approval applies, which artifacts to deliver, and what evidence to bring back. The Apple release-tool tests below check some safeguards, not that an operator used them or a device was updated. **Both files remain active and unchanged.** The former repo skills now live in the [reference archive](../docs/agent-guidance/README.md), outside skill discovery. Archiving them does not make their advice machine-enforced.
 
 ## Inventory and limits
 
-[Path and byte inventory](guidance-sources.tsv) is a snapshot of tracked Git blobs at `6939e65f` (`git ls-tree -rl HEAD`). It separates instruction sources from related material; a row means **inventoried**, not enforced. Sizes are bytes, not tokens (for the one symlink, bytes of its target name). The discovery set includes all repo Markdown except third-party dependency docs and the changelog, all `.agents` files, and the Spock models. No machine or personal profiles, transcripts, generated trees, or external skill sources are inputs.
+[Path and byte inventory](guidance-sources.tsv) is a snapshot of tracked Git blobs at `6939e65f` (`git ls-tree -rl 6939e65f`). It separates instruction sources from related material; a row means **inventoried**, not enforced. Sizes are bytes, not tokens (for the one symlink, bytes of its target name). The discovery set includes all repo Markdown except third-party dependency docs and the changelog, all `.agents` files, and the Spock models. No machine or personal profiles, transcripts, generated trees, or external skill sources are inputs.
 
 - 2 `AGENTS.md`; no tracked `CLAUDE.md`, `.cursor/rules/*` or `.cursorrules`.
-- `.agents/skills`: 4 Axo skills and 7 vendored skill families. There are 12 `SKILL.md` paths because `swiftui-pro` also ships a nested upstream entry point. Plus 87 reference Markdown files and `SOURCES.md` = **100 Markdown paths**. The 34 other files are provenance, metadata, assets, scripts or a symlink to already inventoried references; not 34 more guides.
+- Every inventory path starting `.agents/skills/` at `6939e65f` now has the same suffix under `docs/agent-guidance/` (all 134 original blobs, modes and symlink targets unchanged). The manifest intentionally retains the original names. There are 4 Axo skills and 7 vendored skill families. There are 12 `SKILL.md` paths because `swiftui-pro` also ships a nested upstream entry point. Plus 87 reference Markdown files and `SOURCES.md` = **100 Markdown paths**. The 34 other files are provenance, metadata, assets, scripts or a symlink to already inventoried references; not 34 more guides.
 - Contributor instructions, operating runbooks and architecture/acceptance docs can constrain work. The table below identifies sources used. The 83 RFD Markdown paths, 5 design briefs, 41 executable models, protocol and component docs in the inventory are **context**, not a uniform policy. For example, `docs/design/agent-icons.md` explicitly describes an unimplemented design. Don't lint all source as if every proposal shipped.
 - Reviewed claims follow. Vendored recommendations and domain specs are grouped by topic rather than atomized; this is **not complete claim-level coverage** of the reference library. Before replacing any particular passage, review its full heading, scope, links and exceptions on the then-current revision and prove both accepted and rejected behavior. No general-purpose style pack is credited as covering a skill.
 
@@ -32,7 +32,7 @@ All `D` rows cite `AGENTS.md` → **Delivery** (integrated product changes). All
 
 ## First-party skills
 
-Source keys in this table mean `.agents/skills/<key>/SKILL.md`. Checks address only the named behavior, not every sentence of the source.
+Source keys in this table mean `docs/agent-guidance/<key>/SKILL.md` (formerly `.agents/skills/<key>/SKILL.md` at `6939e65f`). Checks address only the named behavior, not every sentence of the source.
 
 | Source → heading | Claim, scope and exceptions | Best evidence / what remains |
 |---|---|---|
@@ -63,11 +63,11 @@ Reproduce with `python3 -B .semguard/tests/check-clipboard.py` (optional argumen
 | C2 — same call in `apple/AxoMac/Sources/AxoMac/App/AppUpgradeModel.swift:3` | No finding there, in either run. The clipboard policy does not forbid unrelated app prompts. |
 | C3 — use `beginSheetModal` in both clipboard files, with `alert.runModal()` in a comment | Zero findings, exit 0. No claim about actual UI delivery from this synthetic lane. |
 
-**Repo check:** `semguard check --root . --no-cache --no-server --format json` loaded the custom rule and returned **exit 1: 88 errors, 3,769 warnings, zero baselined**. No findings were from the custom rule. This is the result for the reviewed worktree and packs, not acceptance of the outstanding findings. No server started and no full findings dump is committed.
+**Repo check before → after archival** (`semguard check --root . --no-cache --no-server --format json`, CLI 0.7.0): **88 errors / 3,769 warnings → 88 errors / 3,783 warnings**, exit 1 both times. The move out of the hidden directory made 13 unchanged Python helper files visible to the checker. All 14 additional warnings are in the archive: 7 function-size, 3 duplicate-helpers, 2 comment-banner, 1 naive-datetime, 1 raise-without-from-in-except. Outside the archive the multiset of (severity, rule, file, line) matches the pre-migration report exactly. Zero baselined and zero findings from the custom rule. No exclusions, severity changes or edits to vendored sources to force matching totals.
 
 ## Upstream skill closure
 
-`SOURCES.md` → **Axo compatibility notes**, plus **Axo project constraints** in the seven top-level vendored entry points, qualify their references. The nested upstream `swiftui-pro` entry and its symlinked references aren't independent Axo policy. Do not erase provenance/licenses or impose opt-in upstream conventions as repo-wide errors.
+[`docs/agent-guidance/SOURCES.md`](../docs/agent-guidance/SOURCES.md) → **Axo compatibility notes**, plus **Axo project constraints** in the seven top-level vendored entry points, qualify their references. The nested upstream `swiftui-pro` entry and its symlinked references aren't independent Axo policy. Do not erase provenance/licenses or impose opt-in upstream conventions as repo-wide errors.
 
 | Skill / heading | Scope and exceptions | Evidence still needed |
 |---|---|---|
