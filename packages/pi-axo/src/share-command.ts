@@ -108,6 +108,9 @@ function knownRefusal(error: unknown): string | null {
   if (!(error instanceof AxodCallError)) return null;
   if (error.code === -32601 || error.code === -32602) return "Axo rejected the publication request. Check for updates before retrying.";
   if (error.code !== -32603) return null;
+  if (error.message === "Axo's cloud refused the conversation") {
+    return "Axo rejected this share. Check the share limits and that the referenced widgets are still available.";
+  }
   if (error.message === "the conversation is too large to share") return "This conversation is too large to share.";
   if (error.message === "this Mac cannot reach its Axo account"
     || error.message === "this Mac is not connected to its Axo account; link it under Settings > Remote Access, or check that it is online") {

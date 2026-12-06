@@ -158,6 +158,15 @@ for (const result of [{ id: askId, action: "decline" }, { id: askId, action: "ca
   });
 }
 
+test("a definitive cloud rejection is a failed share without a lookup", async t => {
+  const f = await fixture(t, req => req.method === "axo.elicitation.request" ? { result: { id: askId, action: "accept" } }
+    : { error: { code: -32603, message: "Axo's cloud refused the conversation" } });
+  await f.run("--no-redact");
+  assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request", "axo.session.share"]);
+  assert.equal(f.updates.at(-1)?.stage, "failed");
+  assert.match(f.updates.at(-1)!.error!, /share limits.*referenced widgets/);
+});
+
 test("an ambiguous publish is looked up, never replayed, including after restart", async t => {
   let committed = false;
   const f = await fixture(t, req => req.method === "axo.elicitation.request" ? { result: { id: askId, action: "accept" } }
