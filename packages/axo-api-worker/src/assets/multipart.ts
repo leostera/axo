@@ -9,6 +9,9 @@ type Index = {
 };
 type Session = { hash: string; id: string; r2: string; size: number; state: string; reserved_until: number | null };
 const partBytes = ASSET_LIMITS.uploadPartBytes;
+/** Workers' streaming digest; not in every TypeScript lib the Worker is checked against. */
+type DigestStreamConstructor = new (algorithm: string) => WritableStream<ArrayBuffer | ArrayBufferView> & { readonly digest: Promise<ArrayBuffer> };
+const { DigestStream } = crypto as unknown as { DigestStream: DigestStreamConstructor };
 const reply = (body: unknown, status = 200) => Response.json(body, {status, headers: {"Cache-Control": "no-store"}});
 const missing = () => reply({error: "No such upload", code: "notFound"}, 404);
 const busy = () => reply({error: "The upload is busy; try again", code: "busy"}, 409);
@@ -98,7 +101,7 @@ export class MultipartUploads {
     if ((await this.bucket.head(key))?.customMetadata?.uploadId !== session.id) await handle.complete(parts);
     const object = await this.bucket.get(key);
     if (!object || object.customMetadata?.uploadId !== session.id) throw new Error("Completed upload unavailable");
-    const digest = new crypto.DigestStream("SHA-256");
+    const digest = new DigestStream("SHA-256");
     await object.body.pipeTo(digest);
     const actual = Array.from(new Uint8Array(await digest.digest), b => b.toString(16).padStart(2, "0")).join("");
     if (object.size !== session.size || actual !== session.hash) {

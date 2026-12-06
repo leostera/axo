@@ -16,21 +16,26 @@ class UploadError extends Error {
 export async function request(url: string, init: RequestInit): Promise<Response> {
   const response = await fetch(url, { credentials: "include", cache: "no-store", ...init });
   if (response.ok) return response;
-  const data = await response.json().catch(() => null);
+  const data = await response.json().catch(() => null) as ErrorBody;
   const code = typeof data?.code === "string" ? data.code : "";
-  throw new UploadError(response.status, code, messages[code] ?? data?.error ?? `Upload failed (${response.status}).`);
+  const detail = typeof data?.error === "string" ? data.error : undefined;
+  throw new UploadError(response.status, code, messages[code] ?? detail ?? `Upload failed (${response.status}).`);
 }
 
 type Reservation = { id: string; url: string; completing: boolean };
+/** Untrusted JSON from the network: read every field through these, then check it. */
+type ErrorBody = { code?: unknown; error?: unknown } | null;
+type UploadPlan = { uploadId?: unknown; size?: unknown; partBytes?: unknown; parts?: unknown; received?: unknown } | null;
 
 async function receivedParts(reservation: Reservation, size: number, parts: number, signal: AbortSignal): Promise<Set<number>> {
-  const status = await (await request(reservation.url, { signal })).json();
+  const status = await (await request(reservation.url, { signal })).json() as UploadPlan;
+  const received: unknown = status?.received;
   if (status?.uploadId !== reservation.id || status.size !== size || status.parts !== parts ||
-    status.partBytes !== ASSET_LIMITS.uploadPartBytes || !Array.isArray(status.received) ||
-    !status.received.every((n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= parts)) {
+    status.partBytes !== ASSET_LIMITS.uploadPartBytes || !Array.isArray(received) ||
+    !received.every((n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= parts)) {
     throw new Error("Could not confirm which parts arrived. Try again.");
   }
-  return new Set(status.received);
+  return new Set(received as number[]);
 }
 
 /** Lives with just one draft attachment; retries reuse its hash and reservation, never its bytes. */
@@ -63,10 +68,11 @@ export class AssetTransfer {
     if (!this.reservation) {
       const start = await request(`${url}/uploads`, { method: "POST", headers, body: JSON.stringify({ size: file.size }), signal });
       if (start.status === 200) return start;
-      const plan = await start.json();
-      if (start.status !== 201 || typeof plan?.uploadId !== "string" || !plan.uploadId || /^\.{1,2}$/.test(plan.uploadId) ||
-        plan.partBytes !== ASSET_LIMITS.uploadPartBytes || plan.parts !== parts) throw new Error("Invalid upload plan. Try again.");
-      this.reservation = { id: plan.uploadId, url: `${url}/uploads/${encodeURIComponent(plan.uploadId)}`, completing: false };
+      const plan = await start.json() as UploadPlan;
+      const id = plan?.uploadId;
+      if (start.status !== 201 || typeof id !== "string" || !id || /^\.{1,2}$/.test(id) ||
+        plan?.partBytes !== ASSET_LIMITS.uploadPartBytes || plan.parts !== parts) throw new Error("Invalid upload plan. Try again.");
+      this.reservation = { id, url: `${url}/uploads/${encodeURIComponent(id)}`, completing: false };
     }
     for (let part = 1; part <= parts; part++) {
       if (received.has(part)) continue;
