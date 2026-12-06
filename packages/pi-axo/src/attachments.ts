@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 
 /**
  * A prompt's attachments as Pi takes them (RFD0030). axod has already fetched each one to the
