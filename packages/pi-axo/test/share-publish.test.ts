@@ -199,14 +199,28 @@ for (const redacted of [true, false]) {
   });
 }
 
-test("an oversized thinking block fails visibly instead of publishing a clipped tail", async t => {
-  const f = await fixture(t, () => assert.fail("oversized thinking must not request approval or publish"), [
-    { id: "a", type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(40_001) }] } },
-  ]);
-  await f.run("--no-redact");
-  assert.equal(f.updates.at(-1)?.stage, "failed");
-  assert.match(f.updates.at(-1)!.error!, /thinking block exceeds the 40,000-character/);
-});
+for (const redacted of [false, true]) {
+  test(`long thinking splits losslessly at code-point boundaries in transcript order (redacted=${redacted})`, async t => {
+    // A supplementary character straddles the first wire boundary. A user entry also owns
+    // the ID that would otherwise be assigned to our first continuation piece.
+    const words = "x".repeat(39_999) + "📚" + "y".repeat(41_000) + "\n ";
+    const f = await fixture(t, () => assert.fail("dry run"), [
+      { id: "thinking-part-1", type: "message", message: { role: "user", content: "hello" } },
+      { id: "a", type: "message", message: { role: "assistant", content: [
+        { type: "text", text: "before" }, { type: "thinking", thinking: words }, { type: "text", text: "after" },
+      ] } },
+    ]);
+    await f.run(redacted ? "--dry-run" : "--dry-run --no-redact");
+    const last = f.updates.at(-1)!;
+    assert.equal(last.stage, "cancelled");
+    const shared = JSON.parse(await readFile(join(f.directory, last.operationId + ".json"), "utf8")) as SharedSnapshot;
+    assert.deepEqual(shared.messages.map(m => m.role), ["user", "assistant", "thinking", "thinking", "thinking", "assistant"]);
+    assert.equal(new Set(shared.messages.map(m => m.id)).size, shared.messages.length);
+    const pieces = shared.messages.slice(2, -1).map(m => m.text);
+    assert.equal(pieces.join(""), words);
+    assert.ok(pieces.every(text => text.length <= 40_000 && !/[\\uD800-\\uDFFF]/u.test(text)));
+  });
+}
 
 test("a partial image store fails without publishing or looking up a receipt", async t => {
   const f = await fixture(t, r => r.method === "axo.elicitation.request" ? { result: { id: askId, action: "accept" } }

@@ -107,15 +107,30 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** The wire schema allows 40k characters per text field. Do not truncate recorded thinking. */
-export class ThinkingLimitError extends Error {
-  constructor() { super("A recorded thinking block exceeds the 40,000-character share limit. Nothing was published."); }
-}
-
-function sharedText(role: SharedMessage["role"], text: string): string {
-  if (role !== "thinking") return cut(text, MAX_TEXT_CHARS).text;
-  if (text.length > 40_000) throw new ThinkingLimitError();
-  return text;
+/** Split only at the public wire boundary. The redactor reviews complete thinking blocks,
+ * so a secret spanning a future split point is still removed as one piece. */
+export function splitThinking(messages: SharedMessage[]): SharedMessage[] {
+  const limit = 40_000;
+  const used = new Set(messages.map(row => row.id));
+  let next = 0;
+  return messages.flatMap(row => {
+    if (row.role !== "thinking" || row.text.length <= limit) return [row];
+    const pieces: SharedMessage[] = [];
+    for (let start = 0; start < row.text.length;) {
+      let end = Math.min(start + limit, row.text.length);
+      // Wire length is UTF-16, but a supplementary code point must remain intact.
+      const left = row.text.charCodeAt(end - 1), right = row.text.charCodeAt(end);
+      if (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff) end--;
+      let id = row.id;
+      if (start > 0) {
+        do { id = `thinking-part-${++next}`; } while (used.has(id));
+        used.add(id);
+      }
+      pieces.push({ ...row, id, text: row.text.slice(start, end) });
+      start = end;
+    }
+    return pieces;
+  });
 }
 
 function cut(text: string, limit: number): { text: string; truncated: boolean } {
@@ -204,7 +219,7 @@ export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedM
     if (message.role === "assistant") {
       let words: string[] = [], sources: ImageSource[] = [], piece = 0;
       const append = (role: SharedMessage["role"], text: string, tool: SharedTool | null = null, images: ImageSource[] = []) => {
-        const row = { id: `${baseId}#${piece++}`, role, text: sharedText(role, text), timestamp, tool, sources: images };
+        const row = { id: `${baseId}#${piece++}`, role, text: role === "thinking" ? text : cut(text, MAX_TEXT_CHARS).text, timestamp, tool, sources: images };
         messages.push(row);
         return row;
       };
@@ -267,7 +282,7 @@ function projectMessages(plan: PreparedMessage[], resolved: Map<string, SharedIm
 
 /** Pure preview (including inline images); rounded historical markers need authoritative metadata. */
 export function buildSharedMessages(branch: readonly BranchEntry[]): SharedMessage[] {
-  return projectMessages(prepareSharedMessages(branch), new Map());
+  return splitThinking(projectMessages(prepareSharedMessages(branch), new Map()));
 }
 
 /** Build the exact snapshot to review; the only RPCs here read existing marker metadata.
@@ -512,13 +527,14 @@ export async function redactSnapshot(snapshot: SharedSnapshot, models: Redaction
   }
   snapshot.title = snapshot.title.trim().slice(0, MAX_TITLE_CHARS).trim() || "Shared Axo session";
   keepWithinLimits(snapshot);
+  snapshot.messages = splitThinking(snapshot.messages);
   return report;
 }
 
 /** Placeholders are longer than what they replace; cut fields back to what the cloud accepts. */
 function keepWithinLimits(snapshot: SharedSnapshot): void {
   for (const message of snapshot.messages) {
-    message.text = sharedText(message.role, message.text);
+    if (message.role !== "thinking") message.text = cut(message.text, MAX_TEXT_CHARS).text;
     const tool = message.tool;
     if (!tool) continue;
     const output = cut(tool.output, MAX_TOOL_OUTPUT_CHARS);

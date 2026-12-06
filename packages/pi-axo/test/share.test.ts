@@ -64,6 +64,14 @@ test("thinking survives the ordinary text cap; redaction scrubs filenames withou
   assert.deepEqual(shared.messages[1]?.images[0], { ...attachment, name: "[redacted:email]" });
 });
 
+test("redaction expansion past the wire limit splits the complete reviewed thinking", async () => {
+  const words = "x".repeat(39_992) + " abc123";
+  const shared = snapshot([{ id: "a", role: "thinking", text: words, timestamp: null, tool: null, images: [] }]);
+  await redactSnapshot(shared, { triage: async () => 1, findSensitive: async () => [{ text: "abc123", category: "sensitive" }] });
+  assert.deepEqual(shared.messages.map(m => m.role), ["thinking", "thinking"]);
+  assert.equal(shared.messages.map(m => m.text).join(""), words.replace("abc123", "[redacted:sensitive]"));
+});
+
 test("a page is metadata of a successful widget result only, including the historical name", () => {
   const details = { webview: 1, asset: "sha256:" + "a".repeat(64), title: "Diagram", alt: "A diagram", height: 320, size: 42 };
   const project = (name: string, isError: boolean, page: unknown) => buildSharedMessages([

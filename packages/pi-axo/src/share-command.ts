@@ -19,7 +19,7 @@ import {
   MAX_TITLE_CHARS,
   SNAPSHOT_VERSION,
   TRIAGE_INSTRUCTIONS,
-  ThinkingLimitError,
+  splitThinking,
   type RedactionModels,
   type RedactionReport,
   type SharedSnapshot,
@@ -200,6 +200,8 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
             return;
           }
           scope = await redactForPublication(context, snapshot, redactor, signal);
+        } else {
+          snapshot.messages = splitThinking(snapshot.messages);
         }
 
         signal.throwIfAborted();
@@ -209,7 +211,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         await mkdir(directory, { recursive: true, mode: 0o700 });
         await writeFile(path, JSON.stringify(snapshot, null, 2) + "\n", { flag: "wx", mode: 0o600 });
         const localPreview = `Review the private preview on this Mac: ${path}`;
-        if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_SNAPSHOT_BYTES || messages.length > 5000) {
+        if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_SNAPSHOT_BYTES || snapshot.messages.length > 5000) {
           report({ stage: "failed", error: "This conversation is too large to share. Nothing was published." });
           return;
         }
@@ -221,7 +223,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         report({ stage: "awaitingApproval" }, context.mode === "tui" ? `Waiting for approval in Axo. ${localPreview}` : undefined);
         failure = "Could not obtain approval in Axo. Nothing was published.";
         const imageCount = messages.reduce((count, row) => count + row.images.length, 0);
-        const message = `Publish this snapshot of ${messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped. Recorded reasoning is included. Image attachments: ${imageCount}. Image bytes are unchanged: pixels and embedded metadata are not redacted. ${scope} You can review the private preview on the Mac first.`;
+        const message = `Publish this snapshot of ${snapshot.messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped. Recorded reasoning is included. Image attachments: ${imageCount}. Image bytes are unchanged: pixels and embedded metadata are not redacted. ${scope} You can review the private preview on the Mac first.`;
         if (!await approved(socket, axoSessionId, message, signal)) {
           report({ stage: "cancelled", error: "Publication was not approved. Nothing was published." });
           return;
@@ -250,7 +252,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         // Model failures, file paths and RPC error bodies can contain private session data.
         if (signal.aborted) return;
         if (attempted) await reconcile(socket, operation, signal, report);
-        else report({ stage: "failed", error: error instanceof ShareImageError || error instanceof ThinkingLimitError ? error.message : failure });
+        else report({ stage: "failed", error: error instanceof ShareImageError ? error.message : failure });
       }
     },
   });
