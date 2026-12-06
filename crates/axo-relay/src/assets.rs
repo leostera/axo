@@ -64,6 +64,9 @@ static CACHE: std::sync::LazyLock<tokio::sync::RwLock<()>> =
 const PRIVATE_FOLDER: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 
+mod file_upload;
+pub use file_upload::upload_file;
+
 /// Where attachments come from and go to.
 #[derive(Clone)]
 pub struct AssetSource {
@@ -611,16 +614,21 @@ pub(crate) async fn request(
     body: &[u8],
     stall: Duration,
 ) -> io::Result<Box<dyn ReadWrite>> {
+    let mut stream = request_head(url, method, extra_headers, stall).await?;
+    for chunk in body.chunks(UPLOAD_CHUNK_BYTES) {
+        within_for(stall, stream.write_all(chunk)).await?;
+    }
+    within_for(stall, stream.flush()).await?;
+    Ok(stream)
+}
+
+async fn request_head(url: &Url, method: &str, extra_headers: &str, stall: Duration) -> io::Result<Box<dyn ReadWrite>> {
     let (mut stream, host_header) = within_for(stall, connect(url)).await?;
     let headers = format!(
         "{method} {} HTTP/1.1\r\nHost: {host_header}\r\n{extra_headers}Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
         url.path()
     );
     within_for(stall, stream.write_all(headers.as_bytes())).await?;
-    for chunk in body.chunks(UPLOAD_CHUNK_BYTES) {
-        within_for(stall, stream.write_all(chunk)).await?;
-    }
-    within_for(stall, stream.flush()).await?;
     Ok(stream)
 }
 
@@ -953,6 +961,42 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn file_parts_resume_without_resending_confirmed_parts() {
+        let directory = temporary_directory();
+        let path = directory.join("movie.mp4");
+        fs::write(&path, b"ABCDEFGH!").unwrap();
+        let plan = r#"{"uploadId":"opaque-123","parts":3,"partBytes":4}"#;
+        let created = format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{plan}", plan.len()).into_bytes();
+        let (origin, seen) = relay(vec![
+            created, ok(b""), vec![], chunked(br#"{"received":[1]}"#), ok(b""),
+            vec![], ok(br#"{"received":[1,2,3]}"#), ok(b""),
+        ]);
+        let stored = file_upload::upload_with_limits(&source(&origin, &directory), tokio::fs::File::open(path).await.unwrap(),
+            AssetName::parse("movie.mp4".into()).unwrap(), AssetType::parse("application/octet-stream").unwrap(), 8, 4).await.unwrap();
+        assert_eq!(stored.asset, AssetHash::from_digest(Sha256::digest(b"ABCDEFGH!").into()));
+        assert_eq!(stored.size, 9);
+        let seen = seen.lock().unwrap();
+        let requests: Vec<_> = seen.iter().map(|request| {
+            let (head, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(head.contains("Authorization: Bearer "));
+            let (method, url) = head.lines().next().unwrap().split_once(' ').unwrap();
+            let suffix = url.split_once(&format!("/assets/{}", stored.asset.hex())).unwrap().1;
+            (method, suffix.split(' ').next().unwrap(), body)
+        }).collect();
+        assert_eq!(requests, [
+            ("POST", "/uploads", r#"{"size":9}"#),
+            ("PUT", "/uploads/opaque-123/parts/1", "ABCD"),
+            ("PUT", "/uploads/opaque-123/parts/2", "EFGH"),
+            ("GET", "/uploads/opaque-123", ""),
+            ("PUT", "/uploads/opaque-123/parts/2", "EFGH"),
+            ("PUT", "/uploads/opaque-123/parts/3", "!"),
+            ("GET", "/uploads/opaque-123", ""),
+            ("POST", "/uploads/opaque-123/complete", ""),
+        ]);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     /// A relay answering `HEAD` for each asset with the statuses `statuses` give its hash, in
