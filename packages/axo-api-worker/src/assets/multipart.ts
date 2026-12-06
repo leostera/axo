@@ -2,7 +2,7 @@ import { ASSET_LIMITS, type Asset } from "@axo/protocol";
 import type { Reservation, ReserveInput } from "./reservation";
 import { assetKey } from "./keys";
 
-export type UploadAction = { kind: "part"; number: number } | { kind: "status" | "abort" | "complete" };
+export type UploadAction = { kind: "part"; number: number } | { kind: "status" } | { kind: "abort" } | { kind: "complete" };
 type Index = {
   reserve(account: string, input: ReserveInput): Promise<Reservation>;
   head(account: string, hash: string): Promise<Asset | null>;
@@ -13,7 +13,7 @@ const partBytes = ASSET_LIMITS.uploadPartBytes;
 type DigestStreamConstructor = new (algorithm: string) => WritableStream<ArrayBuffer | ArrayBufferView> & { readonly digest: Promise<ArrayBuffer> };
 const { DigestStream } = crypto as unknown as { DigestStream: DigestStreamConstructor };
 const reply = (body: unknown, status = 200) => Response.json(body, {status, headers: {"Cache-Control": "no-store"}});
-const missing = () => reply({error: "No such upload", code: "notFound"}, 404);
+const missing = () => reply({code: "notFound"}, 404);
 const busy = () => reply({error: "The upload is busy; try again", code: "busy"}, 409);
 const invalidPart = () => reply({error: "Wrong part number or length", code: "invalid"}, 400);
 const empty = () => new Response(null, {status: 204});
@@ -61,6 +61,12 @@ export class MultipartUploads {
   }
 
   async run(account: string, hash: string, id: string, action: UploadAction, body: ReadableStream | null, length: string | null) {
+    if (action.kind === "status") {
+      const session = this.session(hash);
+      if (session?.id !== id || session.state !== "reserved" || Number(session.reserved_until) <= Date.now()) return missing();
+      return reply({uploadId: id, size: session.size, partBytes, parts: Math.ceil(session.size / partBytes),
+        received: this.parts(hash).map(p => p.partNumber)});
+    }
     return this.exclusive(hash, async () => {
       const session = this.session(hash);
       if (!session || session.id !== id) return missing();
@@ -70,7 +76,6 @@ export class MultipartUploads {
       const handle = this.bucket.resumeMultipartUpload(assetKey(account, hash), session.r2);
       switch (action.kind) {
         case "abort": await this.discard(account, session); return empty();
-        case "status": return reply({uploadId: session.id, size: session.size, parts: Math.ceil(session.size / partBytes), partBytes, received: this.parts(hash).map(p => p.partNumber)});
         case "part": return this.part(session, handle, action.number, body, length);
         case "complete": return this.complete(account, session, handle);
       }
@@ -91,7 +96,7 @@ export class MultipartUploads {
     if (stored.status === "rejected") throw stored.reason;
     this.sql.exec("INSERT OR REPLACE INTO upload_parts VALUES (?, ?, ?)", session.hash, n, stored.value.etag);
     this.sql.exec("UPDATE assets SET reserved_until = ? WHERE hash = ?", Date.now() + ASSET_LIMITS.reservationMs, session.hash);
-    return empty();
+    return reply({part: n});
   }
 
   private async complete(account: string, session: Session, handle: R2MultipartUpload) {

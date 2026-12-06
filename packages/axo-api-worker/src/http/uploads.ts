@@ -30,7 +30,7 @@ export async function serveUploads(request: Request, index: Uploads, who: Caller
     return input instanceof Response ? input : index.beginUpload(who.accountId, input);
   }
   const match = /^\/([a-f0-9-]{36})(?:\/(complete)|\/parts\/([1-9][0-9]{0,2}))?$/.exec(tail ?? "");
-  if (!match?.[1]) return json({error: "No such upload"}, 404);
+  if (!match?.[1]) return json({code: "notFound"}, 404);
   const [, id, complete, part] = match;
   const action: UploadAction = part ? {kind: "part", number: Number(part)} : complete ? {kind: "complete"} :
     {kind: request.method === "DELETE" ? "abort" : "status"};

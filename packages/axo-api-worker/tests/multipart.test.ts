@@ -64,13 +64,15 @@ test("resending and resuming parts across person and host routes commits one ver
   assert.equal((await fetch(url(), {headers: person.headers})).status, 403);
   assert.equal((await part(1, last)).status, 400);
   assert.equal((await part(3, last)).status, 400);
-  assert.equal((await part(2, new Uint8Array([1, 2]))).status, 204);
+  assert.equal((await part(2, new Uint8Array([1, 2]))).status, 200);
   assert.equal((await complete()).status, 409);
   await h.restart();
   assert.deepEqual(await (await fetch(url(), {headers: creds})).json(), {...plan, size, received: [2]});
-  assert.equal((await part(2, last)).status, 204);
+  assert.equal((await part(2, last)).status, 200);
   const uploaded = await part(1, first);
-  assert.equal(uploaded.status, 204, await uploaded.text());
+  assert.equal(uploaded.status, 200);
+  assert.deepEqual(await uploaded.json(), {part: 1});
+  assert.deepEqual(await (await fetch(url(), {headers: creds})).json(), {...plan, size, received: [1, 2]});
   assert.equal((await fetch(new URL(base, h.url), {method: "HEAD", headers: person.headers})).status, 404);
   const done = await complete();
   assert.equal(done.status, 201, await done.clone().text());
@@ -102,7 +104,7 @@ test("refused sizes, digest mismatch, abort and expiry leave no upload or ready 
     const [handle] = objectRows<{r2: string}>(h, "AxoAssetsDO", "SELECT r2 FROM uploads");
     assert.ok(handle);
     if (outcome === "mismatch") {
-      assert.equal((await fetch(url() + "/parts/1", {method: "PUT", headers: creds, body: new Uint8Array([1])})).status, 204);
+      assert.equal((await fetch(url() + "/parts/1", {method: "PUT", headers: creds, body: new Uint8Array([1])})).status, 200);
       const refused = await fetch(url() + "/complete", {method: "POST", headers: creds});
       assert.equal(refused.status, 400);
       const error = await refused.json();
@@ -122,6 +124,8 @@ test("refused sizes, digest mismatch, abort and expiry leave no upload or ready 
     const { AXO_ASSETS: bucket } = await h.mf.getBindings<Pick<Env, "AXO_ASSETS">>();
     assert.equal(await bucket.head(key), null);
     await assert.rejects(bucket.resumeMultipartUpload(key, handle.r2).uploadPart(1, new Uint8Array([1])));
-    assert.equal((await fetch(url(), {headers: creds})).status, 404);
+    const missing = await fetch(url(), {headers: creds});
+    assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), {code: "notFound"});
   }
 });
