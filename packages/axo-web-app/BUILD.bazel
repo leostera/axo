@@ -68,7 +68,7 @@ node_test(
 # The browser test's files, copied to the output tree by an untagged target (see node_test).
 js_library(
     name = "browser_test_files",
-    srcs = _SRCS + glob(["test/*.mjs"]),
+    srcs = _SRCS + glob(["test/*.mjs", "test/fixtures/*"]),
 )
 
 _BROWSER_DATA = _DEPS + [

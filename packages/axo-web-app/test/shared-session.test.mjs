@@ -4,6 +4,7 @@ import { startApp, startCloud } from "./fake-cloud.mjs";
 import { createServer as createNetServer } from "node:net";
 import { once } from "node:events";
 import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import react from "@vitejs/plugin-react";
@@ -149,6 +150,140 @@ test("a logged-out reader sees recorded reasoning and share-owned images in tran
   }
 });
 
+// The two tiny originals are a moving square (H.264) and a QuickTime Animation clip (qtrle,
+// not decodable by Chrome). Neither the viewer nor the test needs a transcoder.
+async function videoFixture(name, mimeType) {
+  const body = await readFile(resolve(import.meta.dirname, "fixtures", name));
+  const hash = createHash("sha256").update(body).digest("hex");
+  const path = `/api/public-sessions/${shareId}/videos/${hash}`;
+  return { body, path, ref: { asset: `sha256:${hash}`, name, mimeType, size: body.length } };
+}
+
+function serveVideo(request, response, { body, ref }) {
+  const headers = { "Accept-Ranges": "bytes", "Content-Type": ref.mimeType, "Cache-Control": "no-store" };
+  const range = request.headers.range;
+  if (!range) return response.writeHead(200, { ...headers, "Content-Length": body.length }).end(body);
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  const invalid = () => response.writeHead(416, { ...headers, "Content-Range": `bytes */${body.length}` }).end();
+  if (!match || (!match[1] && !match[2])) return invalid();
+  const start = match[1] ? Number(match[1]) : Math.max(0, body.length - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), body.length - 1) : body.length - 1;
+  if (start > end) return invalid();
+  response.writeHead(206, { ...headers, "Content-Length": end - start + 1, "Content-Range": `bytes ${start}-${end}/${body.length}` });
+  response.end(body.subarray(start, end + 1));
+}
+
+async function verifyMotion(player) {
+  const sample = await player.evaluate(async video => {
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    function squarePosition() {
+      context.drawImage(video, 0, 0);
+      const scan = context.getImageData(0, 135, canvas.width, 1).data;
+      for (let x = 0; x < canvas.width; x++) if (scan[x * 4] > 170) return x;
+      return -1;
+    }
+    const first = squarePosition();
+    await video.play();
+    await new Promise(resolve => {
+      function onFrame(_now, frame) {
+        if (frame.mediaTime >= 0.3) { video.pause(); resolve(); }
+        else video.requestVideoFrameCallback(onFrame);
+      }
+      video.requestVideoFrameCallback(onFrame);
+    });
+    const playing = squarePosition();
+    const sought = new Promise(done => video.addEventListener("seeked", done, { once: true }));
+    video.currentTime = 2.5;
+    await sought;
+    return { first, playing, afterSeek: squarePosition(), time: video.currentTime };
+  });
+  assert.ok(sample.first >= 0 && sample.playing > sample.first && sample.afterSeek > 320, JSON.stringify(sample));
+  assert.equal(sample.time, 2.5);
+}
+
+test("a logged-out reader plays and seeks the original shared video, or downloads it", { timeout: 90_000 }, async t => {
+  const clip = await videoFixture("motion.mp4", "video/mp4");
+  const animation = await videoFixture("animation.mov", "video/quicktime");
+  const message = (id, role, text, videos) => ({ id, role, text, videos, images: [], tool: null, timestamp: null });
+  const longName = "continuous-motion-".repeat(4) + "preview.mp4";
+  const user = message("u", "user", "", [{ ...clip.ref, name: longName }]);
+  let current = { ...snapshot, title: "Motion study", emoji: "🎞️", redaction: "redacted", messages: [
+    user, message("a", "thinking", "Check the ", []), message("thinking-part-1", "thinking", "last frame.", [clip.ref]),
+    { ...bash("t", "render preview", ""), videos: [clip.ref] },
+    message("a2", "assistant", "The original animation.", [animation.ref]),
+  ] };
+  const unexpected = [], ranges = [];
+  let revoked = false;
+  const { port, browser, vite } = await startPublicApp((req, res) => {
+    if (req.url === `/api/public-sessions/${shareId}`) return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(current));
+    if (req.url === animation.path) return serveVideo(req, res, animation);
+    if (req.url === clip.path) {
+      if (revoked) return res.writeHead(404).end();
+      ranges.push(req.headers.range);
+      return serveVideo(req, res, clip);
+    }
+    unexpected.push(req.url);
+    res.writeHead(404).end();
+  });
+  t.after(async () => { await browser.close(); await vite.close(); });
+  const page = await browser.newPage({ acceptDownloads: true });
+  await page.route("https://**/*", route => { unexpected.push(route.request().url()); return route.abort(); });
+  await page.goto(`http://127.0.0.1:${port}/s/${shareId}/motion-study`);
+  const player = page.locator(".share-user video");
+  await page.waitForFunction(() => document.querySelector(".share-user video")?.readyState >= 2);
+  assert.deepEqual(await player.evaluate(v => [v.controls, v.playsInline, v.preload, v.autoplay, v.paused, v.videoWidth, v.duration]),
+    [true, true, "metadata", false, true, 480, 3]);
+  assert.equal(await player.getAttribute("aria-label"), longName);
+  assert.equal(await player.getAttribute("src"), clip.path);
+  assert.equal(await page.locator(".share-user-text").count(), 0);
+  assert.equal(await page.locator(".share-tool-meta").textContent(), "1 video");
+  assert.equal(await page.locator(".share-steps-list video").getAttribute("src"), clip.path);
+  assert.match(await page.locator(".share-note").textContent(), /were redacted.*Video frames, audio, and metadata are unchanged/);
+  await verifyMotion(player);
+  assert.ok(ranges.some(range => range?.startsWith("bytes=")), "the media element reads the share using Range");
+
+  const fold = page.locator(".share-reasoning");
+  assert.equal(await fold.locator("video").isVisible(), false);
+  await page.keyboard.press("e");
+  assert.ok(await fold.locator("video").isVisible());
+  assert.match(await fold.textContent(), /Check the last frame/);
+  await page.keyboard.press("e");
+
+  const link = page.getByRole("link", { name: `Download ${longName}` });
+  assert.equal(await link.getAttribute("href"), clip.path);
+  assert.equal(await link.getAttribute("download"), longName);
+  for (const width of [320, 768, 1440]) {
+    await page.setViewportSize({ width, height: 820 });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.ok((await player.boundingBox()).width <= width);
+      if (process.env.AXO_WEB_SHOTS) await page.screenshot({ path: resolve(process.env.AXO_WEB_SHOTS, `shared-video-${width}-${colorScheme}.png`) });
+    }
+  }
+
+  const reply = page.locator(".share-assistant");
+  await reply.getByRole("status").waitFor();
+  const download = page.waitForEvent("download");
+  await reply.getByRole("link", { name: "Download animation.mov" }).click();
+  const file = await download;
+  assert.equal(file.suggestedFilename(), "animation.mov");
+  assert.deepEqual(await readFile(await file.path()), animation.body);
+
+  revoked = true;
+  await page.reload();
+  await page.locator(".share-user").getByRole("status").waitFor();
+  assert.equal(await link.getAttribute("href"), clip.path, "a revoked clip never falls back to private storage");
+  current = { ...current, messages: [{ ...user, videos: [{ ...clip.ref, url: "https://example.invalid/video.mp4" }] }] };
+  await page.reload();
+  await page.getByRole("heading", { name: "This shared session isn’t available" }).waitFor();
+  assert.deepEqual(unexpected, []);
+});
+
 async function freePort() {
   const server = createNetServer();
   server.listen(0, "127.0.0.1");
@@ -158,9 +293,8 @@ async function freePort() {
   return port;
 }
 
-test("a shared session renders read-only from its published snapshot", { timeout: 120_000 }, async () => {
+async function startPublicApp(serveApi) {
   const port = await freePort();
-  const requests = [];
   const vite = await createViteServer({
     configFile: false,
     root: siteRoot,
@@ -170,14 +304,7 @@ test("a shared session renders read-only from its published snapshot", { timeout
       configureServer(server) {
         server.middlewares.use((request, response, next) => {
           if (!request.url?.startsWith("/api/")) return next();
-          requests.push(request.url);
-          if (request.url === `/api/public-sessions/${shareId}`) {
-            response.setHeader("Content-Type", "application/json");
-            response.end(JSON.stringify(snapshot));
-          } else {
-            response.statusCode = 404;
-            response.end("Not found");
-          }
+          serveApi(request, response);
         });
       },
     }],
@@ -189,6 +316,16 @@ test("a shared session renders read-only from its published snapshot", { timeout
   });
   await vite.listen();
   const browser = await chromium.launch({ executablePath: chromePath, headless: true, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox"] });
+  return { port, vite, browser };
+}
+
+test("a shared session renders read-only from its published snapshot", { timeout: 120_000 }, async () => {
+  const requests = [];
+  const { port, vite, browser } = await startPublicApp((request, response) => {
+    requests.push(request.url);
+    if (request.url === `/api/public-sessions/${shareId}`) return response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(snapshot));
+    response.writeHead(404).end("Not found");
+  });
   try {
     const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
     const errors = [];

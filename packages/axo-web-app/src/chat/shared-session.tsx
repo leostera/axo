@@ -46,20 +46,30 @@ function inlinedSnapshot(shareId: string): SharedSnapshot | null {
 
 // ---- the conversation, as turns ----
 
-interface Picture {
+interface SharedFile {
   name: string;
   href: string;
+}
+
+type MediaItem = { kind: "image"; file: SharedFile } | { kind: "video"; file: SharedFile };
+
+function mediaOf({ images, videos }: SharedMessage, shareId: string): MediaItem[] {
+  // Only schema-checked attachment hashes and the share ID from the route contribute to these URLs.
+  const medium = (kind: MediaItem["kind"], { name, asset }: Pick<Attachment, "asset" | "name">): MediaItem => ({
+    kind, file: { name, href: `/api/public-sessions/${shareId}/${kind}s/${asset.slice(7)}` },
+  });
+  return [...images.map(image => medium("image", image)), ...(videos ?? []).map(video => medium("video", video))];
 }
 
 interface Step {
   key: string;
   tool: ToolActivity;
-  pictures: Picture[];
+  media: MediaItem[];
 }
 
 type Turn =
-  | { kind: "widget"; key: string; page: WebviewDetails; pictures: Picture[] }
-  | { kind: "user" | "assistant" | "thinking"; key: string; blocks: MarkdownBlock[]; timestamp: number | null; pictures: Picture[] }
+  | { kind: "widget"; key: string; page: WebviewDetails; media: MediaItem[] }
+  | { kind: "user" | "assistant" | "thinking"; key: string; blocks: MarkdownBlock[]; timestamp: number | null; media: MediaItem[] }
   | { kind: "steps"; key: string; tools: Step[] };
 
 /** Reassemble the wire pieces of one original reasoning block before parsing Markdown. The wire has
@@ -79,35 +89,38 @@ function* joinReasoning(messages: readonly SharedMessage[]): Generator<SharedMes
     if (i === start + 1) yield first;
     else {
       const parts = messages.slice(start, i);
-      yield { ...first, text: parts.map(p => p.text).join(""), images: parts.flatMap(p => p.images) };
+      yield {
+        ...first, text: parts.map(p => p.text).join(""),
+        images: parts.flatMap(p => p.images), videos: parts.flatMap(p => p.videos ?? []),
+      };
     }
   }
 }
 
 function turnsOf(messages: readonly SharedMessage[], shareId: string): Turn[] {
   const turns: Turn[] = [];
-  for (const { id: key, role, text, timestamp, tool, images } of joinReasoning(messages)) {
-    // Only an asset reference from the schema contributes to the path. Never load a URL from a transcript.
-    const pictures = images.map(({ asset, name }: Attachment) => ({ name, href: `/api/public-sessions/${shareId}/images/${asset.slice(7)}` }));
+  for (const message of joinReasoning(messages)) {
+    const { id: key, role, text, timestamp, tool } = message;
+    const media = mediaOf(message, shareId);
     if (role === "tool") {
-      if (!tool || (tool.name === TITLE_TOOL && !pictures.length)) continue;
+      if (!tool || (tool.name === TITLE_TOOL && !media.length)) continue;
       if (tool.page && tool.status === "completed") {
-        turns.push({ kind: "widget", key, page: tool.page, pictures });
+        turns.push({ kind: "widget", key, page: tool.page, media });
         continue;
       }
       const last = turns[turns.length - 1];
-      const step = { key, tool, pictures };
+      const step = { key, tool, media };
       if (last?.kind === "steps") last.tools.push(step);
       else turns.push({ kind: "steps", key, tools: [step] });
     } else {
-      turns.push({ kind: role, key, blocks: parseMarkdown(text), timestamp, pictures });
+      turns.push({ kind: role, key, blocks: parseMarkdown(text), timestamp, media });
     }
   }
   return turns;
 }
 
 /** HEIC support depends on the browser. Keep the original available if decoding fails. */
-function SharedPicture({ picture }: { picture: Picture }) {
+function SharedPicture({ picture }: { picture: SharedFile }) {
   const [failed, setFailed] = useState(false);
   return failed
     ? <a className="share-picture-download" download={picture.name} href={picture.href}>Download {picture.name}</a>
@@ -116,9 +129,24 @@ function SharedPicture({ picture }: { picture: Picture }) {
       </a>;
 }
 
-function SharedPictures({ pictures }: { pictures: Picture[] }) {
-  return pictures.length ? <div className="share-pictures">
-    {pictures.map((picture, i) => <SharedPicture key={`${picture.href}:${i}`} picture={picture} />)}
+function SharedVideo({ video }: { video: SharedFile }) {
+  const [failed, setFailed] = useState(false);
+  return <figure className="share-video">
+    {failed
+      ? <p role="status">Can’t play this video here. Its format may be unsupported, or the shared file may be unavailable.</p>
+      : <video src={video.href} controls playsInline preload="metadata" aria-label={video.name} onError={() => setFailed(true)} />}
+    <figcaption>
+      <span>{video.name}</span>
+      <a href={video.href} download={video.name} aria-label={`Download ${video.name}`}>Download</a>
+    </figcaption>
+  </figure>;
+}
+
+function SharedMedia({ media }: { media: MediaItem[] }) {
+  return media.length ? <div className="share-media">
+    {media.map(({ kind, file }, i) => kind === "image"
+      ? <SharedPicture key={`${file.href}:${i}`} picture={file} />
+      : <SharedVideo key={`${file.href}:${i}`} video={file} />)}
   </div> : null;
 }
 
@@ -155,7 +183,13 @@ function toolSummary(tool: ToolActivity): string {
   return input.split("\n").find(line => line.trim())?.trim() ?? "";
 }
 
-const ToolStep = memo(function ToolStep({ tool, pictures }: Omit<Step, "key">) {
+function mediaSummary(media: MediaItem[]): string {
+  const videos = media.filter(item => item.kind === "video").length;
+  const images = media.length - videos;
+  return [images && plural(images, "image"), videos && plural(videos, "video")].filter(Boolean).join(" · ");
+}
+
+const ToolStep = memo(function ToolStep({ tool, media }: Omit<Step, "key">) {
   const [full, setFull] = useState(false);
   const outputLines = lines(tool.output);
   const shown = full || outputLines <= OUTPUT_PREVIEW_LINES + 4
@@ -173,7 +207,7 @@ const ToolStep = memo(function ToolStep({ tool, pictures }: Omit<Step, "key">) {
         <span className="share-tool-meta">
           {tool.status === "failed" ? <span className="share-tool-failed">Failed</span>
             : tool.status === "running" ? <span>Running</span>
-              : pictures.length ? plural(pictures.length, "image") : outputLines ? plural(outputLines, "line") : "No output"}
+              : media.length ? mediaSummary(media) : outputLines ? plural(outputLines, "line") : "No output"}
         </span>
       </summary>
       <div className="share-tool-body">
@@ -185,14 +219,14 @@ const ToolStep = memo(function ToolStep({ tool, pictures }: Omit<Step, "key">) {
         ) : null}
         <section>
           <h4>Output</h4>
-          {tool.output ? <pre className="share-pre share-output"><Redactable text={shown} /></pre> : !pictures.length && <p className="share-tool-empty">No output.</p>}
+          {tool.output ? <pre className="share-pre share-output"><Redactable text={shown} /></pre> : !media.length && <p className="share-tool-empty">No output.</p>}
           {shown !== tool.output ? (
             <button className="share-show-more" onClick={() => setFull(true)}>Show all {plural(outputLines, "line")}</button>
           ) : null}
           {tool.outputTruncated ? <p className="share-tool-empty">The output was cut short when it was shared.</p> : null}
         </section>
       </div>
-    </details><SharedPictures pictures={pictures} /></>
+    </details><SharedMedia media={media} /></>
   );
 });
 
@@ -201,7 +235,7 @@ const FOLD_STEPS_FROM = 4;
 
 function Steps({ tools }: { tools: Step[] }) {
   const rows = <div className="share-steps-list">{tools.map(({ key, ...step }) => <ToolStep key={key} {...step} />)}</div>;
-  if (tools.length < FOLD_STEPS_FROM || tools.some(step => step.pictures.length)) return rows;
+  if (tools.length < FOLD_STEPS_FROM || tools.some(step => step.media.length)) return rows;
   const counts = new Map<string, number>();
   for (const { tool } of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
   const failed = tools.filter(({ tool }) => tool.status === "failed").length;
@@ -243,7 +277,8 @@ function Header({ snapshot, turns }: { snapshot: SharedSnapshot; turns: Turn[] }
       <p className="share-note">
         <Icon name="info" size={14} />
         <span>A Pi session from Axo. {snapshot.redaction === "none" ? "Published without redaction." : "Text and any recorded reasoning were redacted before publication."}
-          {snapshot.messages.some(message => message.images.length > 0) && " Image pixels are unchanged."}</span>
+          {snapshot.messages.some(message => message.images.length > 0) && " Image pixels are unchanged."}
+          {snapshot.messages.some(message => message.videos?.length) && " Video frames, audio, and metadata are unchanged."}</span>
       </p>
     </header>
   );
@@ -255,7 +290,7 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
       return (
         <article className="share-turn share-user">
           <div className="share-role"><span className="share-role-dot" />User <Time at={turn.timestamp} /></div>
-          <SharedPictures pictures={turn.pictures} />
+          <SharedMedia media={turn.media} />
           {turn.blocks.length > 0 && <div className="share-user-text"><Markdown blocks={turn.blocks} /></div>}
         </article>
       );
@@ -264,16 +299,16 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
         <article className="share-turn share-assistant">
           <div className="share-role"><span className="share-role-dot" />{assistantName} <Time at={turn.timestamp} /></div>
           <Markdown blocks={turn.blocks} />
-          <SharedPictures pictures={turn.pictures} />
+          <SharedMedia media={turn.media} />
         </article>
       );
     case "thinking":
       return <details className="share-turn share-reasoning">
         <summary>Recorded reasoning <Time at={turn.timestamp} /></summary>
         <Markdown blocks={turn.blocks} thinking />
-        <SharedPictures pictures={turn.pictures} />
+        <SharedMedia media={turn.media} />
       </details>;
-    case "widget": return <div><WidgetFrame page={turn.page} shareId={shareId} /><SharedPictures pictures={turn.pictures} /></div>;
+    case "widget": return <div><WidgetFrame page={turn.page} shareId={shareId} /><SharedMedia media={turn.media} /></div>;
     case "steps":
       return <div className="share-turn share-steps-turn"><Steps tools={turn.tools} /></div>;
   }

@@ -44,12 +44,18 @@
 .share-steps-turn { padding-top: 16px; }
 .share-steps-turn + .share-steps-turn { padding-top: 8px; }
 
-/* Images stay with the message or tool that produced them; large originals never widen the page. */
-.share-pictures { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin: 8px 0; }
-.share-steps-list .share-pictures { padding: 0 12px; }
+/* Media stays with the turn that produced it; original dimensions never widen the page. */
+.share-media { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin: 8px 0; }
+.share-steps-list .share-media { padding: 0 12px; }
 .share-picture { display: inline-flex; max-width: 100%; }
 .share-picture img { display: block; max-width: 100%; max-height: 24rem; width: auto; height: auto; border-radius: 8px; }
 .share-picture-download { color: var(--text); overflow-wrap: anywhere; text-underline-offset: 2px; }
+.share-video { width: min(100%, 36rem); min-width: 0; margin: 0; border-radius: 10px; background: var(--surface); }
+.share-video video { display: block; width: 100%; max-height: 24rem; border-radius: 10px 10px 0 0; background: #000; }
+.share-video figcaption { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 12px; font-size: 13px; }
+.share-video figcaption span { min-width: 0; padding-block: 8px; overflow-wrap: anywhere; }
+.share-video a { display: inline-flex; flex: none; align-items: center; min-height: 44px; color: var(--text); text-underline-offset: 2px; }
+.share-video p { margin: 0; padding: 12px 12px 2px; color: var(--text); font-size: 14px; line-height: 1.45; }
 .share-reasoning summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
 .share-reasoning time { margin-left: 4px; font-size: 13px; font-weight: 400; }
 .share-reasoning .markdown { margin: 4px 0; padding-left: 12px; border-left: 2px solid var(--separator); color: var(--text); overflow-wrap: anywhere; }
