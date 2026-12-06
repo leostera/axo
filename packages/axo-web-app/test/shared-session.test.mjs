@@ -186,7 +186,13 @@ async function verifyMotion(player) {
       for (let x = 0; x < canvas.width; x++) if (scan[x * 4] > 170) return x;
       return -1;
     }
-    const first = squarePosition();
+    // HAVE_CURRENT_DATA can precede the first drawable frame. Sample the paused clip on
+    // paint ticks until the fixture's square is visible, before advancing its clock.
+    let first = squarePosition();
+    while (first < 0) {
+      await new Promise(requestAnimationFrame);
+      first = squarePosition();
+    }
     await video.play();
     await new Promise(resolve => {
       function onFrame(_now, frame) {
@@ -201,7 +207,7 @@ async function verifyMotion(player) {
     await sought;
     return { first, playing, afterSeek: squarePosition(), time: video.currentTime };
   });
-  assert.ok(sample.first >= 0 && sample.playing > sample.first && sample.afterSeek > 320, JSON.stringify(sample));
+  assert.ok(sample.first >= 0 && sample.playing > sample.first && sample.afterSeek > sample.playing && sample.afterSeek > 320, JSON.stringify(sample));
   assert.equal(sample.time, 2.5);
 }
 
