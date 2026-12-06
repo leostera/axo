@@ -61,6 +61,62 @@ test("the transcript keeps the conversation's order, calls and results", () => {
   assert.deepEqual(truncated.ext, { axo: { outputTruncated: true } });
 });
 
+const image = { asset: `sha256:${"a".repeat(64)}`, name: "diagram.png", mimeType: "image/png", size: 123 };
+const imageUri = `https://axo.leostera.dev/api/public-sessions/${shareId}/images/${"a".repeat(64)}`;
+
+test("recorded reasoning and user, assistant and tool images survive the download", () => {
+  const withMedia = sharedSnapshotSchema.parse({
+    ...snapshot,
+    redaction: "none",
+    messages: [
+      { ...snapshot.messages[0], images: [image] },
+      { id: "a1#reasoning", role: "thinking", text: "Recorded explanation from a synthetic transcript.", timestamp: 1_793_968_478_848, tool: null, images: [] },
+      { ...snapshot.messages[1], images: [image] },
+      ...snapshot.messages.slice(2).map((message, index) => index === 0
+        ? { ...message, tool: { ...message.tool, output: "" }, images: [image] }
+        : message),
+    ],
+  });
+  const download = shareToAtxf(shareId, withMedia);
+  assert.deepEqual(validateTranscript(download).diagnostics, []);
+  const { header, records } = parseTranscript(download);
+  assert.equal(header.fidelity?.reasoning, "raw");
+  assert.equal((header.ext?.axo as { redaction: string }).redaction, "none");
+  const user = records[1]!;
+  assert.ok(user.type === "message" && user.role === "user");
+  assert.deepEqual(user.content, [
+    { type: "text", text: snapshot.messages[0]!.text },
+    { type: "image", mediaType: "image/png", uri: imageUri },
+  ]);
+  const assistant = records[2]!;
+  assert.ok(assistant.type === "message" && assistant.role === "assistant");
+  assert.deepEqual(assistant.content.slice(0, 3), [
+    { type: "reasoning", text: "Recorded explanation from a synthetic transcript." },
+    { type: "text", text: "Looking." },
+    { type: "image", mediaType: "image/png", uri: imageUri },
+  ]);
+  const result = records[3]!;
+  assert.ok(result.type === "message" && result.role === "tool");
+  assert.equal(result.toolCallId, "toolu_1");
+  assert.deepEqual(result.content, [{ type: "image", mediaType: "image/png", uri: imageUri }]);
+  assert.ok(!download.includes("replay"));
+  assert.ok(!download.includes("/api/v1/account/assets/"));
+});
+
+test("image-only messages remain images, including downloadable HEIC", () => {
+  const imageOnly = sharedSnapshotSchema.parse({
+    ...snapshot,
+    redaction: "redacted",
+    messages: [{ ...snapshot.messages[0], text: "", images: [{ ...image, name: "photo.heic", mimeType: "image/heic" }] }],
+  });
+  const download = shareToAtxf(shareId, imageOnly);
+  assert.equal(validateTranscript(download).ok, true);
+  const { records } = parseTranscript(download);
+  const user = records[1]!;
+  assert.ok(user.type === "message" && user.role === "user");
+  assert.deepEqual(user.content, [{ type: "image", mediaType: "image/heic", uri: imageUri }]);
+});
+
 test("a share published before emoji and model existed still converts", () => {
   const { emoji: _emoji, model: _model, ...old } = snapshot;
   const result = validateTranscript(shareToAtxf(shareId, old));

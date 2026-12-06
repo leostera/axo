@@ -1,17 +1,21 @@
-// RFD0092: one publication ID, one declared chart, one unrelated foreign chart.
+// RFD0092/0093: one publication ID, a declared chart and image, and foreign media.
 // R2 copies and the visible snapshot commit are independent actions. A lost response
 // changes client knowledge, not whether publication occurred. Bounds are symbolic:
 // this model does not prove hashes, byte quotas, host credentials, or browser isolation.
 const CHECK_OWNER: Bool;
+const CHECK_IMAGE_OWNER: Bool;
 const REQUIRE_CONSENT: Bool;
 const COPY_BEFORE_COMMIT: Bool;
+const COPY_IMAGE_BEFORE_COMMIT: Bool;
 const CHECK_MEMBERSHIP: Bool;
 const IDEMPOTENT: Bool;
 
 struct State {
     approved: Bool,
     copied: Bool,
+    copied_image: Bool,
     copied_foreign: Bool,
+    copied_foreign_image: Bool,
     committed: Bool,
     deleted: Bool,
     uncertain: Bool,
@@ -23,7 +27,8 @@ struct State {
 
 impl State {
     action init() -> State {
-        State { approved: false, copied: false, copied_foreign: false,
+        State { approved: false, copied: false, copied_image: false,
+            copied_foreign: false, copied_foreign_image: false,
             committed: false, deleted: false, uncertain: false, shown: false,
             publications: 0, leaked_foreign: false, leaked_after_delete: false }
     }
@@ -38,6 +43,16 @@ impl State {
         Self { ..self, copied: true }
     }
 
+    action copy_image(self) -> State {
+        require self.approved && !self.deleted;
+        Self { ..self, copied_image: true }
+    }
+
+    action copy_foreign_image(self) -> State {
+        require self.approved && !self.deleted && !CHECK_IMAGE_OWNER;
+        Self { ..self, copied_foreign_image: true }
+    }
+
     action copy_foreign(self) -> State {
         require self.approved && !self.deleted && !CHECK_OWNER;
         Self { ..self, copied_foreign: true }
@@ -47,6 +62,7 @@ impl State {
         require !self.deleted && self.publications == 0;
         require self.approved || !REQUIRE_CONSENT;
         require self.copied || !COPY_BEFORE_COMMIT;
+        require self.copied_image || !COPY_IMAGE_BEFORE_COMMIT;
         Self { ..self, committed: true, publications: 1, uncertain: true }
     }
 
@@ -85,14 +101,15 @@ impl State {
     }
 
     action next(self) -> State {
-        any { self.approve(), self.copy_chart(), self.copy_foreign(), self.commit(),
+        any { self.approve(), self.copy_chart(), self.copy_image(),
+            self.copy_foreign(), self.copy_foreign_image(), self.commit(),
             self.lose_reply(), self.retry_same_id(), self.lookup(), self.revoke(),
             self.fetch_foreign(), self.fetch_revoked() }
     }
 
-    fn owner_only(self) -> Bool { !self.copied_foreign }
+    fn owner_only(self) -> Bool { !self.copied_foreign && !self.copied_foreign_image }
     fn consent_before_publication(self) -> Bool { !self.committed || self.approved }
-    fn complete_before_visible(self) -> Bool { !self.committed || self.copied }
+    fn complete_before_visible(self) -> Bool { !self.committed || (self.copied && self.copied_image) }
     fn one_publication(self) -> Bool { self.publications <= 1 }
     fn public_reads_are_scoped(self) -> Bool { !self.leaked_foreign && !self.leaked_after_delete }
     fn shown_is_real(self) -> Bool { !self.shown || self.committed }
@@ -100,8 +117,10 @@ impl State {
 
 model publication {
     const CHECK_OWNER = true;
+    const CHECK_IMAGE_OWNER = true;
     const REQUIRE_CONSENT = true;
     const COPY_BEFORE_COMMIT = true;
+    const COPY_IMAGE_BEFORE_COMMIT = true;
     const CHECK_MEMBERSHIP = true;
     const IDEMPOTENT = true;
     init = State::init;
@@ -121,12 +140,23 @@ model no_publication_consent {
     ..publication;
     const REQUIRE_CONSENT = false;
     const COPY_BEFORE_COMMIT = false;
+    const COPY_IMAGE_BEFORE_COMMIT = false;
     invariants = [State::consent_before_publication];
     expect = invariant(State::consent_before_publication);
 }
 model snapshot_before_widgets {
     ..publication;
     const COPY_BEFORE_COMMIT = false;
+    expect = invariant(State::complete_before_visible);
+}
+model foreign_image_copy {
+    ..publication;
+    const CHECK_IMAGE_OWNER = false;
+    expect = invariant(State::owner_only);
+}
+model snapshot_before_images {
+    ..publication;
+    const COPY_IMAGE_BEFORE_COMMIT = false;
     expect = invariant(State::complete_before_visible);
 }
 model retry_creates_another_share {

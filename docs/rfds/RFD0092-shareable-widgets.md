@@ -117,8 +117,10 @@ public cache that bypasses the live share check.
 Old snapshots remain readable and retain their existing redacted interpretation.
 New snapshots record whether their conversation text was redacted. The shared
 viewer must not display the old blanket redaction claim on an as-is share. The
-ordinary bounded share view is not a promise of a lossless full Pi transcript:
-reasoning and material excluded by that view are not invented or silently restored.
+ordinary bounded share view is not a promise of a lossless full Pi transcript.
+[RFD0093](RFD0093-share-recorded-reasoning-and-images.md) removes the original
+reasoning/image exclusions while preserving recorded content rather than inventing
+unavailable provider reasoning or native replay metadata.
 
 ### Command progress, confirmation and recovery
 

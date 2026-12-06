@@ -3,8 +3,9 @@
  * downloaded and read by any tool that speaks the format.
  *
  * The snapshot is a redacted, linear view of one Pi branch, and the transcript says no more than
- * that: its fidelity declares a linear topology with no instructions, tool definitions or
- * reasoning, and ids made up from the snapshot's. Nothing the snapshot left out is invented.
+ * that: its fidelity declares a linear topology with no instructions or tool definitions,
+ * recorded reasoning text when present, and synthetic ids. No unavailable reasoning, opaque
+ * signatures or native replay data is invented. Images link to this share's immutable copies.
  *
  * One Pi assistant entry became several snapshot messages, `<entry>#0`, `<entry>#1`, … (text and
  * tool calls in order; see packages/pi-axo/src/share.ts). They are joined back into one assistant
@@ -36,6 +37,20 @@ function callArguments(tool: SharedTool): Json {
   return {};
 }
 
+/** Public, share-scoped references, never private account URLs or local filesystem paths. */
+function imageContent(shareId: string, message: Message): Json[] {
+  return message.images.map(image => ({
+    type: "image",
+    mediaType: image.mimeType,
+    uri: `https://axo.leostera.dev/api/public-sessions/${encodeURIComponent(shareId)}/images/${image.asset.slice(7)}`,
+  }));
+}
+
+function messageContent(shareId: string, message: Message, text = message.text): string | Json[] {
+  if (message.images.length === 0) return text;
+  return [...(text ? [{ type: "text", text }] : []), ...imageContent(shareId, message)];
+}
+
 /** Returns the transcript's records, the header first. */
 export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): Json[] {
   const header: Json = {
@@ -45,8 +60,12 @@ export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): J
     time: snapshot.publishedAt,
     title: snapshot.title,
     source: { agent: "pi" },
-    fidelity: { topology: "linear", instructions: "none", tools: "none", reasoning: "none", usage: "none", native: "none", ids: "synthetic" },
-    ext: { axo: { share: shareId, ...(snapshot.emoji ? { emoji: snapshot.emoji } : {}) } },
+    fidelity: {
+      topology: "linear", instructions: "none", tools: "none",
+      reasoning: snapshot.messages.some(message => message.role === "thinking") ? "raw" : "none",
+      usage: "none", native: "none", ids: "synthetic",
+    },
+    ext: { axo: { share: shareId, redaction: snapshot.redaction ?? "redacted", ...(snapshot.emoji ? { emoji: snapshot.emoji } : {}) } },
   };
   const records: Json[] = [header];
   const used = new Set<string>();
@@ -76,24 +95,27 @@ export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): J
     const message = messages[index]!;
     const time = iso(message.timestamp, snapshot.publishedAt);
     if (message.role === "user") {
-      append({ type: "message", id: unique(message.id), time, role: "user", content: message.text });
+      append({ type: "message", id: unique(message.id), time, role: "user", content: messageContent(shareId, message) });
       index += 1;
       continue;
     }
 
-    // One assistant entry: its consecutive text and tool pieces.
+    // One assistant entry: its consecutive recorded reasoning, text, images and calls.
     const entry = entryOf(message.id);
     const pieces: Message[] = [];
     while (index < messages.length && messages[index]!.role !== "user" && entryOf(messages[index]!.id) === entry) {
       pieces.push(messages[index]!);
       index += 1;
     }
-    const calls: { id: string; tool: SharedTool; time: string }[] = [];
-    const content = pieces.map((piece, at) => {
-      if (!piece.tool) return { type: "text", text: piece.text };
+    const calls: { id: string; tool: SharedTool; message: Message; time: string }[] = [];
+    const content = pieces.flatMap((piece, at): Json[] => {
+      if (!piece.tool) {
+        const text = piece.text ? [{ type: piece.role === "thinking" ? "reasoning" : "text", text: piece.text }] : [];
+        return [...text, ...imageContent(shareId, piece)];
+      }
       const id = unique(piece.tool.callId ?? `${entry}-call-${at}`);
-      calls.push({ id, tool: piece.tool, time: iso(piece.timestamp, snapshot.publishedAt) });
-      return { type: "tool_call", id, name: piece.tool.name, kind: "function", arguments: callArguments(piece.tool) };
+      calls.push({ id, tool: piece.tool, message: piece, time: iso(piece.timestamp, snapshot.publishedAt) });
+      return [{ type: "tool_call", id, name: piece.tool.name, kind: "function", arguments: callArguments(piece.tool) }];
     });
     append({
       type: "message",
@@ -114,7 +136,7 @@ export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): J
         role: "tool",
         toolCallId: call.id,
         toolName: call.tool.name,
-        content: call.tool.output,
+        content: messageContent(shareId, call.message, call.tool.output),
         ...(call.tool.status === "failed" ? { isError: true } : {}),
         ...(call.tool.outputTruncated ? { ext: { axo: { outputTruncated: true } } } : {}),
       });
