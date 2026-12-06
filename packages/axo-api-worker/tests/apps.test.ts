@@ -749,9 +749,8 @@ test("WhatsApp links through the app's page route, from a device of its own that
   assert.equal(bad.status, 400, await bad.clone().text());
   const started = await post("apps.whatsapp/link", { step: "qr" });
   assert.equal(started.status, 200, await started.clone().text());
-  assert.deepEqual(await started.json(), { state: "failed", error: "WhatsApp closed the connection. Start again." });
-  assert.deepEqual(reached[0], { url: "https://web.whatsapp.com/ws/chat", origin: "https://web.whatsapp.com", upgrade: "websocket" },
-    "Baileys, with its WebAssembly, ran in the device and dialled WhatsApp as its desktop app does");
+  assert.deepEqual(await started.json(), { state: "failed", error: "Axo's WhatsApp integration is temporarily paused." });
+  assert.equal(reached.length, 0, "a paused integration does not dial WhatsApp");
   const listed = await (await fetch(new URL("api/v1/account/apps", h.url), { headers: session.headers })).json() as { apps: Array<{ name: string; accounts: unknown[] }> };
   assert.deepEqual(listed.apps.find((a) => a.name === "apps.whatsapp")?.accounts, []);
 });
