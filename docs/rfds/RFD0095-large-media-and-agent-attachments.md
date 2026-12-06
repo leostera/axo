@@ -65,7 +65,10 @@ host's `/api/v1/accounts/<a>/hosts/<h>/assets/<hex>`, with the same credentials.
 - `PUT <base>/<hex>/uploads/<uploadId>/parts/<n>` for `1 ≤ n ≤ parts`. The body is
   exactly `partBytes`, or the remainder for the last part. Re-sending a part is
   allowed and replaces it. Each part renews the reservation's expiry.
-- `GET <base>/<hex>/uploads/<uploadId>` lists received part numbers, for resume.
+- `GET <base>/<hex>/uploads/<uploadId>` answers `{ uploadId, size, partBytes, parts,
+  received }`, `received` being the ascending 1-based part numbers stored so far, for
+  resume. An unknown, expired or aborted upload answers `404 notFound`; the client
+  starts a new one. A part `PUT` answers `{ part: n }`.
 - `POST <base>/<hex>/uploads/<uploadId>/complete` completes the R2 multipart upload,
   streams the stored object through SHA-256 (`crypto.DigestStream`) and commits the
   asset only if the digest is `<hex>` and the size is `n`. A mismatch deletes the
