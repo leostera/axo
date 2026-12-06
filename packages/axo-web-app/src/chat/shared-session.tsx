@@ -62,18 +62,17 @@ type Turn =
   | { kind: "user" | "assistant" | "thinking"; key: string; blocks: MarkdownBlock[]; timestamp: number | null; pictures: Picture[] }
   | { kind: "steps"; key: string; tools: Step[] };
 
-/** Reassemble adjacent reasoning from one Pi entry before parsing Markdown. The public wire has
+/** Reassemble the wire pieces of one original reasoning block before parsing Markdown. The wire has
  *  a per-row limit, so a thinking-part-N continuation can start in the middle of a word or fence. */
 function* joinReasoning(messages: readonly SharedMessage[]): Generator<SharedMessage> {
   for (let i = 0; i < messages.length;) {
     const start = i;
     const first = messages[i++]!;
     if (first.role === "thinking") {
-      const entry = first.id.replace(/#\d+$/, "");
       while (i < messages.length) {
         const next = messages[i]!;
         if (next.role !== "thinking" || next.timestamp !== first.timestamp) break;
-        if (!/^thinking-part-\d+$/.test(next.id) && next.id.replace(/#\d+$/, "") !== entry) break;
+        if (!/^thinking-part-\d+$/.test(next.id)) break;
         i++;
       }
     }

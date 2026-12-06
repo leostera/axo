@@ -110,13 +110,13 @@ test("a logged-out reader sees recorded reasoning and share-owned images in tran
       current = { ...snapshot, redaction: "none", messages: [
         { ...reasoning, id: "entry#0", text: prefix + " **co" },
         { ...reasoning, id: "thinking-part-1", text: "rners**", images: [ref("reasoning.png")] },
-        { ...reasoning, id: "other-entry#0", text: "Separate observation" },
+        { ...reasoning, id: "entry#1", text: "Separate observation" },
         result,
       ] };
       await page.reload();
       await page.getByText(/Image pixels are unchanged/).waitFor();
       const folds = page.locator("details.share-reasoning");
-      assert.equal(await folds.count(), 2, "a different entry with the same timestamp is still separate");
+      assert.equal(await folds.count(), 2, "distinct original reasoning blocks within the same entry stay separate");
       await page.getByRole("button", { name: "Expand all" }).click();
       assert.equal(await page.locator(".share-transcript details:not([open])").count(), 0);
       const content = folds.first().locator(".markdown");
