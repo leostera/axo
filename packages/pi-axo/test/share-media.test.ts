@@ -110,7 +110,7 @@ test("video-only messages, ordered videos and tool output survive; only canonica
 });
 
 test("video metadata is exact or narrowly normalized from legacy storage, never inferred from paths or other generic types", async () => {
-  for (const video of [mp4, webm, mov]) {
+  for (const video of [mp4, { ...mp4, name: "Teaser.M4v" }, webm, mov]) {
     const plan = prepareSharedMessages([entry("u", "user", line(video, generic))]);
     const prepare = (item: unknown) => prepareShareMedia(plan, false, async () => ({ images: [item] }));
     assert.deepEqual((await prepare({ ...video, mimeType: generic })).messages[0]?.videos, [video]);
@@ -119,7 +119,7 @@ test("video metadata is exact or narrowly normalized from legacy storage, never 
       await assert.rejects(prepare(bad), /invalid/);
     }
   }
-  const ordinary = [line({ ...mov, name: "movie.avi" }, generic), line(mov, "text/plain"), "https://example.invalid/movie.mp4"].join("\n");
+  const ordinary = [line({ ...mov, name: "source.ts" }, generic).replace(path, "/cache/movie.mkv"), line(mov, "text/plain"), "https://example.invalid/movie.mp4"].join("\n");
   const plain = await prepareShareMedia(prepareSharedMessages([entry("u", "user", ordinary)]), true, () => assert.fail("no locator"));
   assert.equal(plain.messages[0]?.text, ordinary);
   assert.ok(plain.messages[0] && !("videos" in plain.messages[0]));
@@ -128,7 +128,7 @@ test("video metadata is exact or narrowly normalized from legacy storage, never 
 test("malformed video markers fail the whole branch instead of leaking the marker or omitting its attachment", async () => {
   for (const role of ["user", "toolResult"]) {
     for (const marker of [line(mov).replace(mov.asset, "broken"), line(mov, generic).replace(/ axo-asset:.*$/, "]"),
-      line(mp4).replace("976.6 KB", "bad"), line(mov, "video/mpeg"), line({ ...mov, name: "../private.mov" })]) {
+      line(mp4).replace("976.6 KB", "bad"), line({ ...mov, name: "../private.mov" })]) {
       assert.throws(() => prepareSharedMessages([entry("u", role, "existing text\n" + marker, { toolName: "apps_run" })]), /invalid/);
     }
   }

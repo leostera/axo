@@ -285,6 +285,33 @@ for (const redacted of [true, false]) {
   }
 }
 
+test("unsupported user or tool movies fail visibly without IPC; assistant marker-like prose stays text", async t => {
+  for (const [role, mime, filename] of [
+    ["user", "video/x-custom", "foo.mp4"], ["toolResult", "application/octet-stream", "foo.MKv"],
+    ["user", "application/octet-stream", "foo.avi"], ["toolResult", "application/octet-stream", "foo.OGV"],
+  ]) {
+    const marker = `[Attached file: ${filename} (${mime}, 314 B) at nowhere axo-asset:${clip.asset}]`;
+    const f = await fixture(t, () => assert.fail("no RPC for unsupported media"), [
+      { id: "r", type: "message", message: { role, toolName: "apps_run", content: marker } },
+    ]);
+    await f.run("--no-redact");
+    assert.equal(f.updates.at(-1)?.stage, "failed");
+    assert.match(f.updates.at(-1)?.error ?? "", /video format.*MP4, WebM or QuickTime/);
+    assert.equal(f.requests.length, 0);
+  }
+  const prose = "[Attached file: foo.avi (application/octet-stream, 314 B) at nowhere axo-asset:" + clip.asset + "]";
+  const f = await fixture(t, () => assert.fail("not a locator"), [
+    { id: "a", type: "message", message: { role: "assistant", content: prose } },
+  ]);
+  await f.run("--no-redact --dry-run");
+  const last = f.updates.at(-1);
+  assert.ok(last);
+  assert.equal(last.stage, "cancelled");
+  const preview: SharedSnapshot = JSON.parse(await readFile(join(f.directory, last.operationId + ".json"), "utf8"));
+  assert.equal(preview.messages[0]?.text, prose);
+  assert.equal(preview.messages[0]?.videos, undefined);
+});
+
 test("without a redactor media is neither dropped nor staged as a fallback", async t => {
   const f = await fixture(t, () => ({ result: metadata }), clipsAndImage, false);
   await f.run("");

@@ -8,9 +8,11 @@ const GENERIC = "application/octet-stream";
 function isImageType(value: unknown): value is ImageType { return IMAGES.some(type => type === value); }
 function isVideoType(value: unknown): value is VideoType { return VIDEOS.some(type => type === value); }
 function legacyVideo(name: string): VideoType | undefined {
-  if (/\.mp4$/i.test(name)) return "video/mp4";
+  if (/\.(?:mp4|m4v)$/i.test(name)) return "video/mp4";
   if (/\.webm$/i.test(name)) return "video/webm";
   if (/\.mov$/i.test(name)) return "video/quicktime";
+  // Unambiguous movie suffixes only: e.g. generic .ts files can be TypeScript source.
+  if (/\.(?:mkv|avi|ogv|wmv|mpg|mpeg|mpe|m2v|flv|f4v|vob|mts|m2ts|3gp|3g2|rmvb|mxf|divx|qt)$/i.test(name)) unsupportedVideo();
   return undefined;
 }
 const ASSET = /^sha256:[a-f0-9]{64}$/;
@@ -33,6 +35,7 @@ export interface MediaSource {
 /** Only these fixed messages, never a path, model response or bytes, may reach share status. */
 export class ShareMediaError extends Error {}
 function invalid(): never { throw new ShareMediaError("An image or video is invalid or unavailable. Nothing was published."); }
+function unsupportedVideo(): never { throw new ShareMediaError("This video format cannot be shared. Use MP4, WebM or QuickTime. Nothing was published."); }
 function tooLarge(): never { throw new ShareMediaError("A share can contain up to 32 distinct images, videos and widgets totalling 32 MiB. Nothing was published."); }
 function nameOf(name: unknown): string {
   if (typeof name !== "string" || !name || Buffer.byteLength(name) > 255 || /[/\\\p{Cc}]/u.test(name) || name === "." || name === "..") invalid();
@@ -71,12 +74,15 @@ function marker(line: string, entryId: string | undefined, index: number): Media
     if (asset && (isImageType(mimeType) || isVideoType(mimeType))) {
       return { selector: { ...select(entryId, index), asset }, asset, name: nameOf(name), mimeType };
     }
-    if (recorded && /^(?:video|image)\//i.test(recorded)) invalid();
+    if (recorded && /^video\//i.test(recorded)) unsupportedVideo();
+    if (recorded && /^image\//i.test(recorded)) invalid();
     return undefined;
   }
   // Preserve ordinary image-like prose (older transcripts), but don't publish a broken video
   // as text, with its private location, instead of including it as an attachment.
-  if (/^\[Attached file:\s*.*\(\s*video\//i.test(line) || /^\[Attached file:\s*.*\.(?:mp4|webm|mov)\s*\(\s*application\/octet-stream/i.test(line)
+  const header = line.split(") at ", 1)[0] ?? line;
+  const genericName = /^\[Attached file:\s*(.+?)\s*\(\s*application\/octet-stream/i.exec(header)?.[1];
+  if (/^\[Attached file:\s*.*\(\s*video\//i.test(header) || (genericName && legacyVideo(genericName))
     || (line.includes(" axo-asset:") && (line.startsWith("[Attached image:") || /^\[Attached file: .* \(image\//.test(line)))) invalid();
   return undefined;
 }
