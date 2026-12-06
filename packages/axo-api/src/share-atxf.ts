@@ -5,7 +5,7 @@
  * The snapshot is a redacted, linear view of one Pi branch, and the transcript says no more than
  * that: its fidelity declares a linear topology with no instructions or tool definitions,
  * recorded reasoning text when present, and synthetic ids. No unavailable reasoning, opaque
- * signatures or native replay data is invented. Images link to this share's immutable copies.
+ * signatures or native replay data is invented. Media link to this share's immutable copies.
  *
  * One Pi assistant entry became several snapshot messages, `<entry>#0`, `<entry>#1`, … (text and
  * tool calls in order; see packages/pi-axo/src/share.ts). They are joined back into one assistant
@@ -46,9 +46,20 @@ function imageContent(shareId: string, message: Message): Json[] {
   }));
 }
 
+/** ATXF 0.1 accepts resources in user/tool content, but not in assistant content. */
+function videoContent(shareId: string, message: Message): Json[] {
+  return (message.videos ?? []).map(video => ({
+    type: "resource",
+    name: video.name,
+    mediaType: video.mimeType,
+    uri: `https://axo.leostera.dev/api/public-sessions/${encodeURIComponent(shareId)}/videos/${video.asset.slice(7)}`,
+  }));
+}
+
 function messageContent(shareId: string, message: Message, text = message.text): string | Json[] {
-  if (message.images.length === 0) return text;
-  return [...(text ? [{ type: "text", text }] : []), ...imageContent(shareId, message)];
+  const media = [...imageContent(shareId, message), ...videoContent(shareId, message)];
+  if (media.length === 0) return text;
+  return [...(text ? [{ type: "text", text }] : []), ...media];
 }
 
 /** Returns the transcript's records, the header first. */
@@ -110,10 +121,15 @@ export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): J
     const calls: { id: string; tool: SharedTool; message: Message; time: string }[] = [];
     const content = pieces.flatMap((piece, at): Json[] => {
       if (!piece.tool) {
-        const text = piece.text || !piece.images.length
+        const text = piece.text || (!piece.images.length && !piece.videos?.length)
           ? [{ type: piece.role === "thinking" ? "reasoning" : "text", text: piece.text }]
           : [];
-        return [...text, ...imageContent(shareId, piece)];
+        // Keep valid ATXF 0.1: ordinary readers get a labeled link; extension-aware
+        // readers also get the exact resource metadata on the assistant record.
+        const videoLinks = videoContent(shareId, piece).map(video => ({
+          type: "text", text: `Video attachment: ${video.name}\n${video.uri}`,
+        }));
+        return [...text, ...imageContent(shareId, piece), ...videoLinks];
       }
       const id = unique(piece.tool.callId ?? `${entry}-call-${at}`);
       calls.push({ id, tool: piece.tool, message: piece, time: iso(piece.timestamp, snapshot.publishedAt) });
@@ -125,6 +141,9 @@ export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): J
       time,
       role: "assistant",
       content,
+      ...(pieces.some(piece => !piece.tool && piece.videos?.length) ? {
+        ext: { axo: { videos: pieces.filter(piece => !piece.tool).flatMap(piece => videoContent(shareId, piece)) } },
+      } : {}),
       ...(snapshot.model ? { model: { provider: snapshot.model.provider, id: snapshot.model.id } } : {}),
       ...(calls.length ? { stop: "tool_use" } : {}),
     });
