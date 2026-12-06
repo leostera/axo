@@ -28,6 +28,10 @@ test("composer: single PUT through 100 MiB; larger videos resume only missing pa
     await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${id}`, { waitUntil: "networkidle" });
     const picker = page.locator('input[type=file]').first();
     const send = page.getByRole("button", { name: "Send", exact: true });
+    // Files picked before the chat is selected have nowhere to go; wait as a person would.
+    const field = page.getByRole("textbox", { name: "Message", exact: true });
+    await field.waitFor();
+    while (!await field.isEnabled()) await page.waitForTimeout(50);
     await picker.setInputFiles(await sparse(dir, "too-big.mp4", 5 * 1024 ** 3 + 1));
     await page.getByText("Files can be at most 5 GiB.", { exact: true }).waitFor();
     assert.equal(await send.isEnabled(), false);
