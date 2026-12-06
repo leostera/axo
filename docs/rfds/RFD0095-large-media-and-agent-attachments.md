@@ -1,7 +1,7 @@
 # RFD0095 - Axo: large media and agent attachments
 
 - Feature Name: `large-media-and-agent-attachments`
-- Status: Accepted
+- Status: Implemented
 - Author: leostera
 - Start Date: 2026-12-06
 - Document Type: Implementation design

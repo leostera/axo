@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.105 (Mac app build 373, axod 117; iPhone and iPad build 98; web)
+
+- Files can be up to 5 GiB (was 100 MiB). Web, iPhone/iPad and the Mac upload anything over 100 MiB in 32 MiB parts that resume after a dropped connection, read from disk rather than memory, and the cloud verifies the whole file's SHA-256 before storing it.
+- The 10 GiB per-account storage cap and the 256 MiB per-account share cap are gone. The 10,000-file, 1,000-share and 30-shares-an-hour limits remain.
+- Shared videos up to 5 GiB each publish instantly: a share pins the account's stored video instead of copying it. Unpublishing still stops public reads at once; deleting the private file no longer breaks a live share. Images and widgets keep their 32 MiB copy budget; a share holds up to 32 media.
+- Agents can attach files they make: Pi's new `attach` tool stores a file from the Session folder privately and records it in the conversation, so `/axo-share` can include it (still only after the person approves that share).
+- Large prompt attachments reach the Mac without a fixed 5-minute deadline: downloads fail only when they stop making progress.
+
 ## iPhone and iPad build 97 (0.104)
 
 - The + menu's Photos picker now offers videos as well as pictures. Picked videos upload unchanged (MOV or MP4) with a first-frame preview, and can be shared with `/axo-share` like videos attached from Files. Videos from Files get a preview too.
