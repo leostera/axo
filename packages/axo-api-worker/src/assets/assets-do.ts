@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ASSET_LIMITS, assetListSchema, type Asset, type AssetList, type AssetType } from "@axo/protocol";
+import { MultipartUploads, type UploadAction } from "./multipart";
 import { verifiedVideo } from "./share-videos";
 import type { VideoMime } from "./video-signatures";
 import { ownedWidget, publicWidgetKey } from "./widgets";
@@ -44,6 +45,7 @@ type Loopback = { AxoAssetCache?: (options: { props: { accountId: string } }) =>
 
 export class AxoAssetsDO extends DurableObject<AssetsEnv> {
   private readonly sql: SqlStorage;
+  private readonly uploads: MultipartUploads;
 
   constructor(ctx: DurableObjectState, env: AssetsEnv) {
     super(ctx, env);
@@ -54,12 +56,23 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
       version INTEGER NOT NULL, reserved_until INTEGER)`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS video_pins (share TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (share, hash))");
     this.sql.exec("CREATE INDEX IF NOT EXISTS pins_by_hash ON video_pins (hash)");
+    this.uploads = new MultipartUploads(this.sql, env.AXO_ASSETS, this);
     // Public copies survive private asset deletion. Count them independently so delete/upload
     // cannot evade the account's bound on permanent publications.
     this.sql.exec("CREATE TABLE IF NOT EXISTS public_widgets (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, host_id TEXT NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS assets_by_time ON assets (state, created_at)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS late_purges (hash TEXT PRIMARY KEY, at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  }
+
+  async beginUpload(account: string, input: ReserveInput) {
+    this.bind(account);
+    return this.uploads.start(account, input);
+  }
+
+  async uploadAction(account: string, hash: string, id: string, action: UploadAction, body: ReadableStream | null, length: string | null) {
+    this.bind(account);
+    return this.uploads.run(account, hash, id, action, body, length);
   }
 
   /** Reserves an upload against the quota, or answers that it is already here, busy or over quota. */
@@ -96,10 +109,11 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
    * Marks a reserved upload ready once its bytes are in R2, or releases it. A reservation the
    * alarm already released can't be committed: the upload fails rather than vanish later.
    */
-  async commit(accountId: string, hash: string, stored: boolean, now = Date.now()): Promise<Commit> {
+  async commit(accountId: string, hash: string, version: number, stored: boolean, now = Date.now()): Promise<Commit> {
     this.bind(accountId);
     const row = this.row(hash);
-    if (row?.state !== "reserved" || (row.reserved_until ?? 0) <= now) {
+    if (row?.version !== version) return { ok: false };
+    if (row.state !== "reserved" || (row.reserved_until ?? 0) <= now) {
       if (row?.state === "reserved") this.sql.exec("UPDATE assets SET state = 'deleted', reserved_until = NULL WHERE hash = ?", hash);
       return { ok: false };
     }
@@ -212,6 +226,7 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     const now = Date.now();
     this.releaseExpired(now);
     const accountId = this.account();
+    if (accountId) await this.uploads.expire(accountId, now);
     const due = this.sql.exec<{ hash: string }>("SELECT hash FROM late_purges WHERE at <= ?", now).toArray();
     for (const { hash } of due) {
       if (accountId && !(await this.purge(accountId, hash))) continue;
@@ -221,7 +236,7 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
   }
 
   private releaseExpired(now: number): void {
-    this.sql.exec("UPDATE assets SET state = 'deleted', reserved_until = NULL WHERE state = 'reserved' AND reserved_until <= ?", now);
+    this.sql.exec("UPDATE assets SET state = 'deleted', reserved_until = NULL WHERE state = 'reserved' AND reserved_until <= ? AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = assets.hash AND uploads.version = assets.version)", now);
   }
 
   /** Sets the alarm for the next reservation to expire or purge to run. */

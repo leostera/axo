@@ -25,7 +25,7 @@ export class AssetRefused extends Error {}
 
 type AssetsStub = {
   reserve(accountId: string, input: ReserveInput): Promise<Reservation>;
-  commit(accountId: string, hash: string, stored: boolean): Promise<Commit>;
+  commit(accountId: string, hash: string, version: number, stored: boolean): Promise<Commit>;
   head(accountId: string, hash: string): Promise<Asset | null>;
   list(accountId: string, before: number | null, limit?: number): Promise<AssetList>;
 };
@@ -62,7 +62,7 @@ export function accountAssets(bucket: R2Bucket, namespace: AssetsNamespace, acco
         console.error(JSON.stringify({ event: "assets.store_failed", accountId, hash, by, error: String(error) }));
       }
       // Committed either way: a failed store releases its reservation now, not at the alarm.
-      const commit = plain(await index().commit(accountId, hash, stored));
+      const commit = plain(await index().commit(accountId, hash, reservation.version, stored));
       console.log(JSON.stringify({ event: "assets.save", accountId, hash, bytes: file.bytes.byteLength, by, outcome: commit.ok ? "stored" : "failed" }));
       if (!commit.ok) throw new AssetRefused("the file could not be stored; try again");
       return commit.asset;

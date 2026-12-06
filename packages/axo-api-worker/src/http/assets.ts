@@ -1,7 +1,8 @@
-import { ASSET_LIMITS, assetDeleteSchema, assetHexSchema, assetNameSchema, assetTypeOf, INLINE_ASSET_TYPES, uuid, hostIdSchema, type Asset, type AssetList } from "@axo/protocol";
+import { ASSET_LIMITS, assetDeleteSchema, assetHexSchema, INLINE_ASSET_TYPES, uuid, hostIdSchema, type Asset, type AssetList } from "@axo/protocol";
 import { json, requireAccount, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
-import type { Commit, Removal, Reservation, ReserveInput } from "../assets/assets-do";
+import { serveUploads, uploadInput } from "./uploads";
+import type { AxoAssetsDO, Commit, Removal, Reservation, ReserveInput } from "../assets/assets-do";
 import { assetKey, assetsDOName } from "../assets/keys";
 
 /**
@@ -13,9 +14,9 @@ import { assetKey, assetsDOName } from "../assets/keys";
  * `/api/v1/accounts/<account>/hosts/<host>/assets/<hash>` with its host credential.
  */
 
-type AssetsStub = {
+type AssetsStub = Pick<AxoAssetsDO, "beginUpload" | "uploadAction"> & {
   reserve(accountId: string, input: ReserveInput): Promise<Reservation>;
-  commit(accountId: string, hash: string, stored: boolean): Promise<Commit>;
+  commit(accountId: string, hash: string, version: number, stored: boolean): Promise<Commit>;
   publishWidget(accountId: string, hostId: string, hash: string): Promise<"published" | "missing" | "quota">;
   head(accountId: string, hash: string): Promise<Asset | null>;
   list(accountId: string, before: number | null, limit?: number): Promise<AssetList>;
@@ -47,7 +48,7 @@ function log(event: string, fields: Record<string, unknown>): void {
   console.log(JSON.stringify({ event, ...fields }));
 }
 
-export type AssetRoute = "list" | "asset" | "delete";
+export type AssetRoute = "list" | "asset" | "delete" | "uploads";
 
 /** A person's routes: the list, one asset (PUT, HEAD, GET) and its delete. */
 export async function serveAccountAssets(
@@ -58,7 +59,7 @@ export async function serveAccountAssets(
   route: AssetRoute,
   rawHash?: string,
 ): Promise<Response> {
-  const reads = route === "list" || (route === "asset" && (request.method === "GET" || request.method === "HEAD"));
+  const reads = route === "list" || ((route === "asset" || route === "uploads") && (request.method === "GET" || request.method === "HEAD"));
   const caller = await requireAccount(request, env, exports, reads ? "read" : "change");
   if (caller instanceof Response) return caller;
   const who: Caller = { accountId: caller.accountId, by: `person:${caller.via}` };
@@ -71,6 +72,7 @@ export async function serveAccountAssets(
   }
   const hash = assetHexSchema.safeParse(rawHash);
   if (!hash.success) return json({ error: "Invalid asset" }, 400);
+  if (route === "uploads") return serveUploads(request, stub(ctx, who.accountId), who, hash.data);
   if (route === "delete") {
     if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, { Allow: "POST" });
     const body = assetDeleteSchema.safeParse(await request.json().catch(() => null));
@@ -92,7 +94,7 @@ export async function serveHostAssets(
   rawAccountId: string,
   rawHostId: string,
   rawHash: string,
-  publishWidget = false,
+  route: "asset" | "widget" | "uploads",
 ): Promise<Response> {
   if (request.headers.has("Origin")) return json({ error: "Origin not allowed" }, 403);
   const accountId = uuid.safeParse(rawAccountId);
@@ -104,7 +106,8 @@ export async function serveHostAssets(
   if (!credential || !uuid.safeParse(credentialId).success) return json({ error: "Host authentication required" }, 401);
   const account = exportsOf(ctx).AxoAccountDirectory.getByName(accountId.data) as HostAuthorizer;
   if (!(await account.authorizeHost(hostId.data, credentialId, credential))) return json({ error: "Host authentication required" }, 401);
-  if (publishWidget) {
+  if (route === "uploads") return serveUploads(request, stub(ctx, accountId.data), {accountId: accountId.data, by: `host:${hostId.data}`}, hash.data);
+  if (route === "widget") {
     if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, { Allow: "POST" });
     const result = await stub(ctx, accountId.data).publishWidget(accountId.data, hostId.data, hash.data);
     if (result === "quota") return json({ error: "The account's public widgets are full" }, 413);
@@ -138,20 +141,13 @@ async function serveAsset(request: Request, env: AssetsEnvironment, ctx: Executi
 
 /** Reserve, stream to R2 (which checks the hash), commit; `200` only once the commit is acked. */
 async function upload(request: Request, env: AssetsEnvironment, ctx: ExecutionContext, who: Caller, hash: string): Promise<Response> {
-  const size = Number(request.headers.get("Content-Length") ?? "");
+  const size = Number(request.headers.get("Content-Length") ?? NaN);
   if (!Number.isSafeInteger(size) || size < 0) return json({ error: "Content-Length is required", code: "invalid" }, 411);
   if (size > ASSET_LIMITS.singlePutBytes) return json({ error: "An asset is at most 100 MiB", code: "tooLarge" }, 413);
-  let rawName = "";
-  try {
-    rawName = decodeURIComponent(request.headers.get("X-Axo-Asset-Name") ?? "");
-  } catch {
-    return json({ error: "Invalid file name", code: "invalid" }, 400);
-  }
-  const name = assetNameSchema.safeParse(rawName);
-  if (!name.success) return json({ error: "Invalid file name", code: "invalid" }, 400);
-  const type = assetTypeOf(request.headers.get("Content-Type"));
+  const input = uploadInput(request, who, hash, size);
+  if (input instanceof Response) return input;
   const assets = stub(ctx, who.accountId);
-  const reservation = await assets.reserve(who.accountId, { hash, size, type, name: name.data, createdBy: who.by });
+  const reservation = await assets.reserve(who.accountId, input);
   const fields = { accountId: who.accountId, hash, bytes: size, by: who.by };
   if (reservation.answer === "exists") {
     log("assets.upload", { ...fields, outcome: "exists" });
@@ -167,7 +163,7 @@ async function upload(request: Request, env: AssetsEnvironment, ctx: ExecutionCo
   try {
     await env.AXO_ASSETS.put(assetKey(who.accountId, hash), request.body, {
       sha256: hash,
-      httpMetadata: { contentType: type },
+      httpMetadata: { contentType: input.type },
     });
     stored = true;
   } catch (error) {
@@ -175,7 +171,7 @@ async function upload(request: Request, env: AssetsEnvironment, ctx: ExecutionCo
     mismatch = /sha|checksum|digest/i.test(String(error));
     log("assets.store_failed", { ...fields, error: String(error) });
   }
-  const commit = await assets.commit(who.accountId, hash, stored);
+  const commit = await assets.commit(who.accountId, hash, reservation.version, stored);
   if (!commit.ok) {
     log("assets.upload", { ...fields, outcome: stored ? "late" : mismatch ? "mismatch" : "failed" });
     if (mismatch) return json({ error: "The bytes don't match the asset's name", code: "mismatch" }, 400);

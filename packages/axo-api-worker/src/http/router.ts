@@ -198,7 +198,9 @@ const assetsRoute = (route: AssetRoute) => (context: Context<Api>) =>
 app.all("/api/v1/account/assets", assetsRoute("list"));
 app.all("/api/v1/account/assets/:hash", assetsRoute("asset"));
 app.all("/api/v1/account/assets/:hash/delete", assetsRoute("delete"));
-const hostAssetRoute = (publishWidget: boolean) => (context: Context<Api>) =>
+app.all("/api/v1/account/assets/:hash/uploads", assetsRoute("uploads"));
+app.all("/api/v1/account/assets/:hash/uploads/*", assetsRoute("uploads"));
+const hostAssetRoute = (route: "asset" | "widget" | "uploads") => (context: Context<Api>) =>
   serveHostAssets(
     context.req.raw,
     context.env,
@@ -206,10 +208,12 @@ const hostAssetRoute = (publishWidget: boolean) => (context: Context<Api>) =>
     context.req.param("account")!,
     context.req.param("host")!,
     context.req.param("hash")!,
-    publishWidget,
+    route,
   );
-app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash", hostAssetRoute(false));
-app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash/publish-widget", hostAssetRoute(true));
+app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash", hostAssetRoute("asset"));
+app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash/publish-widget", hostAssetRoute("widget"));
+app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash/uploads", hostAssetRoute("uploads"));
+app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash/uploads/*", hostAssetRoute("uploads"));
 app.all("/api/public-widgets/:hash", c => readWidget(c.req.raw, c.env, c.req.param("hash")));
 app.all("/api/public-sessions/:id/videos/:hash", c => readShareVideo(c.req.raw, c.env, c.req.param("id"), c.req.param("hash")));
 app.all("/api/public-sessions/:id/images/:hash", c => readShareImage(c.req.raw, c.env.PUBLIC_SESSIONS, c.req.param("id"), c.req.param("hash")));
