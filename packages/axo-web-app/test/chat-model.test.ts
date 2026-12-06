@@ -50,6 +50,7 @@ test("share records replay into one status at the original position, not an assi
   for (const stage of ["failed","cancelled","uncertain"]) {
     transcript.append([status(transcript.lastCursor + 1, stage, { url, shareId, error: "Could not reach host" })]);
     assert.equal(transcript.messages.length, 2);
+    assert.equal(transcript.messages[0]?.share?.error, "Could not reach host");
     assert.equal(transcript.messages[0]?.share?.url, null);
   }
   transcript.append([status(transcript.lastCursor + 1, "shared", { url: "javascript:alert(1)", shareId })]);

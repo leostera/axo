@@ -33,7 +33,7 @@ public struct ShareStatus: Equatable, Sendable {
     operationID = id
     self.stage = stage
     self.redacted = redacted
-    error = stage == .failed || stage == .uncertain ? data?["error"]?.stringValue.map { String($0.prefix(240)) } : nil
+    error = [.failed, .cancelled, .uncertain].contains(stage) ? data?["error"]?.stringValue.map { String($0.prefix(240)) } : nil
     url = stage == .shared ? Self.shareLink(data?["url"]?.stringValue, shareID: data?["shareId"]?.stringValue) : nil
   }
 

@@ -16,7 +16,7 @@ final class ChatTranscriptTests: XCTestCase {
   func testShareStagesCollapseAcrossReplayAndPageBoundaries() {
     let id = UUID().uuidString
     func stage(_ cursor: Int64, _ stage: String) -> ClientRecord {
-      ClientRecord(cursor: cursor, id: "e\(cursor)", line: #"{"type":"custom","customType":"axo_share_status","data":{"operationId":"\#(id)","stage":"\#(stage)","redacted":true,"url":"https://example.test/s/AbCdEfGhIjKlMnOpQrStUv"}} "#)
+      ClientRecord(cursor: cursor, id: "e\(cursor)", line: #"{"type":"custom","customType":"axo_share_status","data":{"operationId":"\#(id)","stage":"\#(stage)","redacted":true,"url":"https://example.test/s/AbCdEfGhIjKlMnOpQrStUv","error":"Publication stopped."}} "#)
     }
     let preparing = stage(1, "preparing"), other = piRecord(2, message: #"{"role":"user","content":"Another message"}"#)
     let approval = stage(3, "awaitingApproval"), shared = stage(4, "shared")
@@ -34,6 +34,7 @@ final class ChatTranscriptTests: XCTestCase {
       transcript.append([stage(transcript.lastCursor + 1, terminal)])
       XCTAssertEqual(transcript.messages.count, 2)
       XCTAssertEqual(transcript.messages.first?.share?.stage.rawValue, terminal)
+      XCTAssertEqual(transcript.messages.first?.share?.error, "Publication stopped.")
       XCTAssertNil(transcript.messages.first?.share?.url)
     }
   }

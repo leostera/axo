@@ -16,7 +16,7 @@ export interface ShareStatus {
 export function parseShareStatus(data: Record<string, unknown> | null): ShareStatus | null {
   if (!data || typeof data.operationId !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(data.operationId) ||
       typeof data.stage !== "string" || !Object.hasOwn(labels, data.stage) || typeof data.redacted !== "boolean") return null;
-  const error = (data.stage === "failed" || data.stage === "uncertain") && typeof data.error === "string" ? data.error.slice(0, 240) : null;
+  const error = ["failed", "cancelled", "uncertain"].includes(data.stage) && typeof data.error === "string" ? data.error.slice(0, 240) : null;
   return {
     operationId: data.operationId.toLowerCase(), label: labels[data.stage as keyof typeof labels], redacted: data.redacted, error,
     url: data.stage === "shared" ? publicShareLink(data.url, data.shareId) : null,
