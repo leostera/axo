@@ -207,9 +207,12 @@ fn select(
         if n as u64 > RECORD_BYTES {
             return Err("Transcript record too large");
         }
-        if line.last() != Some(&b'\n') {
+        if n == 0 {
             break;
-        } // incomplete tail at the pinned boundary
+        }
+        if line.last() != Some(&b'\n') {
+            return Err("Incomplete transcript record; retry after Pi finishes writing");
+        }
         // Read only the ID of unrelated records; never deserialize their media or reasoning.
         #[derive(Deserialize)]
         struct Entry<'a> {
@@ -355,7 +358,7 @@ mod tests {
                 "[Attached file: photo.png (image/png, 5.1 MB) at /never/opened axo-asset:{hash}]"
             )),
         );
-        let file = format!("{HEADER}{message}{marker}{{\"type\":\"message\""); // partial final append
+        let file = format!("{HEADER}{message}{marker}");
         let selections = select(
             file.as_bytes(),
             "pi-session",
@@ -387,6 +390,18 @@ mod tests {
         );
         let ambiguous = format!("{HEADER}{message}{message}");
         assert!(select(ambiguous.as_bytes(), "pi-session", &[loc("a", 1, None)]).is_err());
+    }
+
+    #[test]
+    fn a_partial_tail_refuses_even_an_image_found_before_it() {
+        let message = entry(
+            "a",
+            json!([{"type":"image","data":"R0lGODlh","mimeType":"image/gif"}]),
+        );
+        for tail in ["{\"type\":", "{}", " ", "not JSON\n"] {
+            let file = format!("{HEADER}{message}{tail}");
+            assert!(select(file.as_bytes(), "pi-session", &[loc("a", 0, None)]).is_err());
+        }
     }
 
     #[test]
