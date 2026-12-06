@@ -217,10 +217,13 @@ test("a logged-out reader plays and seeks the original shared video, or download
     message("a2", "assistant", "The original animation.", [animation.ref]),
   ] };
   const unexpected = [], ranges = [];
-  let revoked = false;
+  let revoked = false, animationRequests = 0;
   const { port, browser, vite } = await startPublicApp((req, res) => {
     if (req.url === `/api/public-sessions/${shareId}`) return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(current));
-    if (req.url === animation.path) return serveVideo(req, res, animation);
+    if (req.url === animation.path) {
+      animationRequests++;
+      return serveVideo(req, res, animation);
+    }
     if (req.url === clip.path) {
       if (revoked) return res.writeHead(404).end();
       ranges.push(req.headers.range);
@@ -241,7 +244,7 @@ test("a logged-out reader plays and seeks the original shared video, or download
   assert.equal(await player.getAttribute("src"), clip.path);
   assert.equal(await page.locator(".share-user-text").count(), 0);
   assert.equal(await page.locator(".share-tool-meta").textContent(), "1 video");
-  assert.equal(await page.locator(".share-steps-list video").getAttribute("src"), clip.path);
+  assert.equal(await page.locator(".share-steps-list a[download]").getAttribute("href"), clip.path);
   assert.match(await page.locator(".share-note").textContent(), /were redacted.*Video frames, audio, and metadata are unchanged/);
   await verifyMotion(player);
   assert.ok(ranges.some(range => range?.startsWith("bytes=")), "the media element reads the share using Range");
@@ -249,10 +252,12 @@ test("a logged-out reader plays and seeks the original shared video, or download
   const fold = page.locator(".share-reasoning");
   assert.equal(await fold.locator("video").isVisible(), false);
   await page.keyboard.press("e");
-  assert.ok(await fold.locator("video").isVisible());
+  await fold.locator(".share-video").scrollIntoViewIfNeeded();
+  await fold.locator("video").waitFor();
   assert.match(await fold.textContent(), /Check the last frame/);
   await page.keyboard.press("e");
 
+  await page.evaluate(() => window.scrollTo(0, 0));
   const link = page.getByRole("link", { name: `Download ${longName}` });
   assert.equal(await link.getAttribute("href"), clip.path);
   assert.equal(await link.getAttribute("download"), longName);
@@ -267,6 +272,7 @@ test("a logged-out reader plays and seeks the original shared video, or download
   }
 
   const reply = page.locator(".share-assistant");
+  await reply.scrollIntoViewIfNeeded();
   await reply.getByRole("status").waitFor();
   const download = page.waitForEvent("download");
   await reply.getByRole("link", { name: "Download animation.mov" }).click();
@@ -276,8 +282,26 @@ test("a logged-out reader plays and seeks the original shared video, or download
 
   revoked = true;
   await page.reload();
+  await page.locator(".share-user").scrollIntoViewIfNeeded();
   await page.locator(".share-user").getByRole("status").waitFor();
   assert.equal(await link.getAttribute("href"), clip.path, "a revoked clip never falls back to private storage");
+  // Media limits count distinct assets, not occurrences. The last attachment in a large
+  // transcript must not open a request until the reader actually reaches it.
+  revoked = false;
+  const previousRequests = animationRequests;
+  current = { ...current, messages: [
+    ...Array.from({ length: 1000 }, (_, i) => ({ ...user, id: `u-${i}` })),
+    message("tail", "assistant", "Last clip", [animation.ref]),
+  ] };
+  await page.goto(`http://127.0.0.1:${port}/s/${shareId}/long-transcript`);
+  await page.waitForFunction(() => document.querySelector(".share-user video")?.readyState >= 2);
+  assert.ok(await page.locator(".share-video-load").count() > 990, "offscreen occurrences allocate no players");
+  assert.equal(animationRequests, previousRequests, "the offscreen original was not fetched");
+  assert.equal(await reply.getByRole("link", { name: "Download animation.mov" }).getAttribute("href"), animation.path);
+  await reply.scrollIntoViewIfNeeded();
+  await reply.getByRole("status").waitFor();
+  assert.ok(animationRequests > previousRequests);
+
   current = { ...current, messages: [{ ...user, videos: [{ ...clip.ref, url: "https://example.invalid/video.mp4" }] }] };
   await page.reload();
   await page.getByRole("heading", { name: "This shared session isn’t available" }).waitFor();

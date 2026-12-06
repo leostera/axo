@@ -51,6 +51,7 @@
 .share-picture img { display: block; max-width: 100%; max-height: 24rem; width: auto; height: auto; border-radius: 8px; }
 .share-picture-download { color: var(--text); overflow-wrap: anywhere; text-underline-offset: 2px; }
 .share-video { width: min(100%, 36rem); min-width: 0; margin: 0; border-radius: 10px; background: var(--surface); }
+.share-video-load { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 24rem; border: 0; border-radius: 10px 10px 0 0; background: #000; color: #fff; }
 .share-video video { display: block; width: 100%; max-height: 24rem; border-radius: 10px 10px 0 0; background: #000; }
 .share-video figcaption { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 12px; font-size: 13px; }
 .share-video figcaption span { min-width: 0; padding-block: 8px; overflow-wrap: anywhere; }

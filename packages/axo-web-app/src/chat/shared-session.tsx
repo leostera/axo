@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 import { Markdown, Redactable, ShowRedactionMarkers } from "./message-views.tsx";
 import { sharedSnapshotSchema, type Attachment, type SharedSnapshot, type WebviewDetails } from "@axo/protocol";
@@ -129,12 +129,28 @@ function SharedPicture({ picture }: { picture: SharedFile }) {
       </a>;
 }
 
+// One observer per document, not one decoder or observer per occurrence in a long transcript.
+const pendingVideos = new WeakMap<Element, () => void>();
+let videoVisibility: IntersectionObserver | undefined;
+function watchVideo(button: HTMLButtonElement, activate: () => void) {
+  if (typeof IntersectionObserver === "undefined") return; // The button still works.
+  videoVisibility ??= new IntersectionObserver(entries => {
+    for (const entry of entries) if (entry.isIntersecting) pendingVideos.get(entry.target)?.();
+  });
+  pendingVideos.set(button, activate);
+  videoVisibility.observe(button);
+  return () => { videoVisibility?.unobserve(button); pendingVideos.delete(button); };
+}
+
 function SharedVideo({ video }: { video: SharedFile }) {
-  const [failed, setFailed] = useState(false);
+  const [state, setState] = useState<"deferred" | "active" | "failed">("deferred");
+  const observe = useCallback((button: HTMLButtonElement | null) => {
+    if (button) return watchVideo(button, () => setState("active"));
+  }, []);
   return <figure className="share-video">
-    {failed
-      ? <p role="status">Can’t play this video here. Its format may be unsupported, or the shared file may be unavailable.</p>
-      : <video src={video.href} controls playsInline preload="metadata" aria-label={video.name} onError={() => setFailed(true)} />}
+    {state === "deferred" && <button ref={observe} className="share-video-load" onClick={() => setState("active")}>Load video</button>}
+    {state === "active" && <video src={video.href} controls playsInline preload="metadata" aria-label={video.name} onError={() => setState("failed")} />}
+    {state === "failed" && <p role="status">Can’t play this video here. Its format may be unsupported, or the shared file may be unavailable.</p>}
     <figcaption>
       <span>{video.name}</span>
       <a href={video.href} download={video.name} aria-label={`Download ${video.name}`}>Download</a>
