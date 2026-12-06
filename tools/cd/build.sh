@@ -56,7 +56,7 @@ case "$service" in
     # The tree must still be the commit: nothing above may have changed a tracked file.
     exact_source
     step "build" bash -c "cd $site && npx cf build"
-    grep -q "$(git rev-parse HEAD)" "$site"/.cloudflare/output/v0/workers/default/bundle/assets/worker-entry-*.js \
+    grep -q "$(git rev-parse HEAD)" "$site"/.cloudflare/output/v0/workers/default/bundle/index.js \
       || fail "the built Worker does not carry commit $(git rev-parse HEAD)"
     ;;
   axp)
