@@ -29,6 +29,11 @@ struct AttachmentStrip: View {
     .onChange(of: files.map(\.id)) { _, ids in
       if let selected, !ids.contains(selected) { self.selected = nil }
     }
+    // A local refusal (e.g. >5 GiB) has no retry button. Say why, even in a new chat.
+    if let refused = files.first(where: { if case .failed = $0.state { !$0.canRetry } else { false } }),
+      case let .failed(reason) = refused.state {
+      Text(reason).font(.footnote).padding(.horizontal, 16)
+    }
   }
 }
 
