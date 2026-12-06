@@ -38,7 +38,9 @@ test("video and image domains are separate; arbitrary paths, URIs, types and exc
   for (const asset of ["/tmp/video.mp4", "https://example.com/video.mp4", "data:video/mp4;base64,AAAA", `sha256:${"A".repeat(64)}`]) {
     assert.equal(accepts({ ...video, asset }), false, asset);
   }
-  for (const size of [0, -1, 0.5, SHARE_LIMITS.mediaBytes + 1]) assert.equal(accepts({ ...video, size }), false);
+  assert.equal(accepts({ ...video, size: SHARE_LIMITS.mediaBytes + 1 }), true);
+  assert.equal(accepts({ ...video, size: 5 * 1024 ** 3 }), true);
+  for (const size of [0, -1, 0.5, 5 * 1024 ** 3 + 1]) assert.equal(accepts({ ...video, size }), false);
   for (const name of ["../video.mp4", "folder\\video.mp4", "video\n.mp4"]) assert.equal(accepts({ ...video, name }), false);
   assert.equal(accepts({ ...video, url: "https://example.com" }), false);
   assert.equal(sharedSnapshotSchema.safeParse({ ...snapshot, messages: [{ ...row, images: [video] }] }).success, false);

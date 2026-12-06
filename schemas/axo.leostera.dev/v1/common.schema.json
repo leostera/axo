@@ -21,7 +21,7 @@
         "mimeType": {
           "enum": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "application/pdf", "text/plain", "text/html", "text/markdown", "text/csv", "application/json", "application/zip", "application/octet-stream"]
         },
-        "size": { "type": "integer", "minimum": 0, "maximum": 104857600 }
+        "size": { "type": "integer", "minimum": 0, "maximum": 5368709120 }
       }
     },
     "HostGeneration": { "type": "string", "format": "uuid" },

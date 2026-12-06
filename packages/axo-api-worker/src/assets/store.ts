@@ -46,7 +46,7 @@ export function accountAssets(bucket: R2Bucket, namespace: AssetsNamespace, acco
   const index = () => namespace.getByName(assetsDOName(accountId)) as AssetsStub;
   return {
     async save(file, by) {
-      if (file.bytes.byteLength > ASSET_LIMITS.assetBytes) throw new AssetRefused("an asset is at most 100 MiB");
+      if (file.bytes.byteLength > ASSET_LIMITS.singlePutBytes) throw new AssetRefused("an asset is at most 100 MiB");
       if (!assetNameSchema.safeParse(file.name).success) throw new AssetRefused("a file name has no slashes or control characters and is at most 255 bytes");
       const hash = hex(await crypto.subtle.digest("SHA-256", file.bytes));
       const type = assetTypeOf(file.mimeType);

@@ -70,7 +70,7 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     }
     if (row?.state === "reserved" || row?.state === "deleting") return { answer: "busy" };
     const usage = this.usage();
-    if (usage.assets + 1 > ASSET_LIMITS.accountAssets || usage.bytes + input.size > ASSET_LIMITS.accountBytes)
+    if (usage.assets >= ASSET_LIMITS.accountAssets)
       return { answer: "quota" };
     const version = (row?.version ?? 0) + 1;
     this.sql.exec(`INSERT INTO assets (hash, size, type, name, created_at, created_by, state, version, reserved_until)
@@ -107,8 +107,8 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     if (!source) return "missing";
     const existing = this.sql.exec("SELECT 1 FROM public_widgets WHERE hash = ?", hash).toArray().length;
     if (!existing) {
-      const usage = this.sql.exec<{ bytes: number; count: number }>("SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS count FROM public_widgets").one();
-      if (usage.bytes + source.size > ASSET_LIMITS.accountBytes || usage.count >= ASSET_LIMITS.accountAssets) return "quota";
+      const usage = this.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM public_widgets").one();
+      if (usage.count >= ASSET_LIMITS.accountAssets) return "quota";
       this.sql.exec("INSERT INTO public_widgets VALUES (?, ?, ?)", hash, source.size, hostId);
     }
     // Reserve before writing. An interrupted put stays charged, and retrying the hash is free.

@@ -69,7 +69,7 @@ test("video MIME and bounded container recognition agree for real single-frame f
   ]) assert.equal(videoHeader(latin("\x1a\x45\xdf\xa3" + header), "video/webm"), false);
 });
 
-test("videos share image/widget quota and one hash cannot represent conflicting media", () => {
+test("videos share the distinct-count but not the image/widget byte budget and one hash cannot represent conflicting media", () => {
   const item: SharedVideo = { mimeType: "video/webm", asset: "sha256:" + "f".repeat(64), size: 32, name: "clip.webm" };
   const body = snapshot([item, item]);
   assert.equal(mediaOf(body)?.size, 1);
@@ -79,7 +79,7 @@ test("videos share image/widget quota and one hash cannot represent conflicting 
   assert.equal(mediaOf(body), null);
   const image = {...item, asset: "sha256:" + "e".repeat(64), mimeType: "image/png" as const, size: SHARE_LIMITS.mediaBytes};
   message.images = [image];
-  assert.equal(mediaOf(body), null);
+  assert.equal(mediaOf(body)?.size, 2);
   message.images = [{...image, size: 1}];
   message.videos = Array.from({length: SHARE_LIMITS.mediaCount}, (_, i) => ({...item, asset: "sha256:" + i.toString(16).padStart(64, "0")}));
   assert.equal(mediaOf(body), null);

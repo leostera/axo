@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { assetListSchema, assetSchema } from "@axo/protocol";
 import { harness, signIn, signInNative, type AccountSession, type Harness } from "./harness";
+import { objectRows } from "./storage";
 import { pairHost } from "./account-support";
 
 /** Assets (RFD0030, specs/assets/assets.spock, specs/assets/asset-quota.spock) over the Worker's HTTPS routes. */
@@ -260,13 +261,12 @@ test("parallel uploads can't overshoot the quota: reservations count from the st
   const h = await harness();
   t.after(() => h.close());
   const person = await signIn(h);
-  // Fill the account to 5 bytes short of its quota with one reservation, then race two 3-byte uploads.
-  const namespace = await h.mf.getDurableObjectNamespace("TEST_ASSETS") as unknown as DurableObjectNamespace;
-  const assets = namespace.get(namespace.idFromName(`account:${person.accountId}`)) as unknown as {
-    reserve(accountId: string, input: unknown): Promise<{ answer: string }>;
-  };
-  const filler = await assets.reserve(person.accountId, { hash: "f".repeat(64), size: 10 * 1024 ** 3 - 5, type: "application/zip", name: "big.zip", createdBy: "test" });
-  assert.equal(filler.answer, "reserved");
+  assert.equal((await put(h, person.headers, bytesOf("first"))).status, 201);
+  // Model 9,998 other valid reservations, together far beyond the former byte quota.
+  await h.restart(() => objectRows(h, "AxoAssetsDO", `
+    WITH RECURSIVE filler(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM filler WHERE n < 9998)
+    INSERT INTO assets SELECT printf('%064x',n), 5368709120, 'application/octet-stream',
+      'large.bin', 1, 'test', 'reserved', 1, 9007199254740991 FROM filler`, true));
   const results = await Promise.all([put(h, person.headers, bytesOf("one")), put(h, person.headers, bytesOf("two"))]);
   assert.deepEqual(results.map((response) => response.status).sort(), [201, 413]);
 });

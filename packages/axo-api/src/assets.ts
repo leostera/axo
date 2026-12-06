@@ -7,13 +7,11 @@ import { z } from "zod";
 
 export const ASSET_LIMITS = {
   /** Bytes in one asset (RFD0095); above `singlePutBytes` it arrives as a chunked upload. */
-  assetBytes: 5 * 1024 * 1024 * 1024,
+  assetBytes: 5 * 1024 ** 3,
   /** Bytes in one single-request `PUT`. */
-  singlePutBytes: 100 * 1024 * 1024,
+  singlePutBytes: 100 * 1024 ** 2,
   /** Bytes in each part of a chunked upload, except the last. */
-  uploadPartBytes: 32 * 1024 * 1024,
-  /** Bytes an account may hold, counting reservations. */
-  accountBytes: 10 * 1024 * 1024 * 1024,
+  uploadPartBytes: 32 * 1024 ** 2,
   /** Assets an account may hold, counting reservations. */
   accountAssets: 10_000,
   /** Attachments on one prompt. */

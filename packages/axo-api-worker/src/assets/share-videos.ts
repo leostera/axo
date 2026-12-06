@@ -1,4 +1,4 @@
-import { SHARE_LIMITS, assetHexSchema, shareIdSchema, sharedSnapshotSchema, type Asset } from "@axo/protocol";
+import { ASSET_LIMITS, SHARE_LIMITS, assetHexSchema, shareIdSchema, sharedSnapshotSchema, type Asset } from "@axo/protocol";
 import { assetKey } from "./keys";
 import { liveSnapshot, shareVideoPrefix } from "./widgets";
 import { videoHeader, VIDEO_HEADER_BYTES, type VideoMime } from "./video-signatures";
@@ -21,7 +21,7 @@ function videoDisposition(name: string, mime: VideoMime) {
 /** Returns the identity of the object actually sniffed. The caller checks ownership via
  * the ready account index, and pins the copy to this version, even when resuming. */
 export async function verifiedVideo(bucket: R2Bucket, accountId: string, hash: string, asset: Asset | null, mime: VideoMime, size: number) {
-  if (!asset || size < 1 || size > SHARE_LIMITS.mediaBytes || asset.size !== size) return null;
+  if (!asset || size < 1 || size > ASSET_LIMITS.assetBytes || asset.size !== size) return null;
   // A deduplicated asset retains the first upload's private name. Its suffix is not
   // evidence for or against the container: sniff the actual bytes under this account.
   // Private video uploads stay generic so existing clients can deserialize them.

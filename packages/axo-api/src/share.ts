@@ -5,7 +5,7 @@
  * the cloud stores it in the public-sessions bucket under an ID it picks. The viewer at
  * `/s/<shareId>/<slug>` reads it back through `/api/public-sessions/<shareId>`.
  */
-import { attachmentSchema } from "./assets.ts";
+import { ASSET_LIMITS, attachmentSchema } from "./assets.ts";
 import { webviewDetailsSchema } from "./webview.ts";
 import { z } from "zod";
 import { hostGenerationSchema, hostIdSchema } from "./v1.ts";
@@ -27,8 +27,6 @@ export const SHARE_LIMITS = {
   mediaCount: 32,
   /** Shares one account keeps at once. */
   perAccount: 1_000,
-  /** Bytes of shares one account keeps at once. */
-  accountBytes: 256 * 1_048_576,
   /** Shares one account publishes in an hour. */
   perHour: 30,
 } as const;
@@ -56,7 +54,7 @@ export type SharedImage = z.infer<typeof sharedImageSchema>;
 
 export const sharedVideoSchema = attachmentSchema.extend({
   mimeType: z.enum(["video/mp4", "video/webm", "video/quicktime"]),
-  size: z.number().int().min(1).max(SHARE_LIMITS.mediaBytes),
+  size: z.number().int().min(1).max(ASSET_LIMITS.assetBytes),
 });
 export type SharedVideo = z.infer<typeof sharedVideoSchema>;
 

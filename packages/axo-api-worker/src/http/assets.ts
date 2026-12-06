@@ -140,7 +140,7 @@ async function serveAsset(request: Request, env: AssetsEnvironment, ctx: Executi
 async function upload(request: Request, env: AssetsEnvironment, ctx: ExecutionContext, who: Caller, hash: string): Promise<Response> {
   const size = Number(request.headers.get("Content-Length") ?? "");
   if (!Number.isSafeInteger(size) || size < 0) return json({ error: "Content-Length is required", code: "invalid" }, 411);
-  if (size > ASSET_LIMITS.assetBytes) return json({ error: "An asset is at most 100 MiB", code: "tooLarge" }, 413);
+  if (size > ASSET_LIMITS.singlePutBytes) return json({ error: "An asset is at most 100 MiB", code: "tooLarge" }, 413);
   let rawName = "";
   try {
     rawName = decodeURIComponent(request.headers.get("X-Axo-Asset-Name") ?? "");

@@ -85,8 +85,8 @@ export class AccountShares {
 
   private reserve(hostId: string, snapshot: SharedSnapshot, digest: string, total: number): PublicationRow | { refused: string } {
     const now = Date.now();
-    const kept = this.sql.exec<{ count: number; bytes: number }>("SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM shares").one();
-    if (kept.count >= SHARE_LIMITS.perAccount || kept.bytes + total > SHARE_LIMITS.accountBytes)
+    const kept = this.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM shares").one();
+    if (kept.count >= SHARE_LIMITS.perAccount)
       return { refused: "The account is full; unpublish some shares first" };
     if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM shares WHERE published_at > ?", now - 3600_000).one().n >= SHARE_LIMITS.perHour)
       return { refused: "The account has reached its hourly share limit" };
