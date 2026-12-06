@@ -51,6 +51,19 @@ test("the snapshot keeps recorded thinking, words, images and tools in order, an
   assert.ok(tool.output.length < 4_100);
 });
 
+test("thinking survives the ordinary text cap; redaction scrubs filenames without changing image bytes or type", async () => {
+  const words = " ".repeat(2) + "x".repeat(30_000) + " tail\n";
+  const messages = buildSharedMessages([{ id: "a", type: "message", message: { role: "assistant", content: [
+    { type: "thinking", thinking: words },
+  ] } }]);
+  assert.equal(messages[0]?.text, words);
+  const attachment = { asset: "sha256:" + "a".repeat(64), name: "private@example.invalid.png", size: 100, mimeType: "image/png" as const };
+  const shared = snapshot([...messages, { id: "u", role: "user", text: "", timestamp: null, tool: null, images: [{ ...attachment }] }]);
+  await redactSnapshot(shared, { triage: async () => 0, findSensitive: async () => [] });
+  assert.equal(shared.messages[0]?.text, words);
+  assert.deepEqual(shared.messages[1]?.images[0], { ...attachment, name: "[redacted:email]" });
+});
+
 test("a page is metadata of a successful widget result only, including the historical name", () => {
   const details = { webview: 1, asset: "sha256:" + "a".repeat(64), title: "Diagram", alt: "A diagram", height: 320, size: 42 };
   const project = (name: string, isError: boolean, page: unknown) => buildSharedMessages([

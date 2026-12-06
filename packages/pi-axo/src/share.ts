@@ -107,6 +107,17 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+/** The wire schema allows 40k characters per text field. Do not truncate recorded thinking. */
+export class ThinkingLimitError extends Error {
+  constructor() { super("A recorded thinking block exceeds the 40,000-character share limit. Nothing was published."); }
+}
+
+function sharedText(role: SharedMessage["role"], text: string): string {
+  if (role !== "thinking") return cut(text, MAX_TEXT_CHARS).text;
+  if (text.length > 40_000) throw new ThinkingLimitError();
+  return text;
+}
+
 function cut(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length <= limit ? { text, truncated: false } : { text: `${text.slice(0, limit)}\n…`, truncated: true };
 }
@@ -193,7 +204,7 @@ export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedM
     if (message.role === "assistant") {
       let words: string[] = [], sources: ImageSource[] = [], piece = 0;
       const append = (role: SharedMessage["role"], text: string, tool: SharedTool | null = null, images: ImageSource[] = []) => {
-        const row = { id: `${baseId}#${piece++}`, role, text: cut(text, MAX_TEXT_CHARS).text, timestamp, tool, sources: images };
+        const row = { id: `${baseId}#${piece++}`, role, text: sharedText(role, text), timestamp, tool, sources: images };
         messages.push(row);
         return row;
       };
@@ -209,7 +220,7 @@ export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedM
         else if (block?.type === "image") sources.push(inlineImage(block, entry.id, index));
         else if ((block?.type === "thinking" || block?.type === "reasoning") && !block.redacted && !block.hidden && !block.private) {
           const visible = block.type === "thinking" ? block.thinking : block.text;
-          if (typeof visible === "string" && visible.trim()) { flush(); append("thinking", visible.trim()); }
+          if (typeof visible === "string" && visible.trim()) { flush(); append("thinking", visible); }
         } else if (block?.type === "toolCall") {
           flush();
           const tool = toolFromCall(block);
@@ -507,7 +518,7 @@ export async function redactSnapshot(snapshot: SharedSnapshot, models: Redaction
 /** Placeholders are longer than what they replace; cut fields back to what the cloud accepts. */
 function keepWithinLimits(snapshot: SharedSnapshot): void {
   for (const message of snapshot.messages) {
-    message.text = cut(message.text, MAX_TEXT_CHARS).text;
+    message.text = sharedText(message.role, message.text);
     const tool = message.tool;
     if (!tool) continue;
     const output = cut(tool.output, MAX_TOOL_OUTPUT_CHARS);

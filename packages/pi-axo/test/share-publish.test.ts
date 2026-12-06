@@ -199,6 +199,15 @@ for (const redacted of [true, false]) {
   });
 }
 
+test("an oversized thinking block fails visibly instead of publishing a clipped tail", async t => {
+  const f = await fixture(t, () => assert.fail("oversized thinking must not request approval or publish"), [
+    { id: "a", type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(40_001) }] } },
+  ]);
+  await f.run("--no-redact");
+  assert.equal(f.updates.at(-1)?.stage, "failed");
+  assert.match(f.updates.at(-1)!.error!, /thinking block exceeds the 40,000-character/);
+});
+
 test("a partial image store fails without publishing or looking up a receipt", async t => {
   const f = await fixture(t, r => r.method === "axo.elicitation.request" ? { result: { id: askId, action: "accept" } }
     : { result: { images: [] } }, thinkingAndImage);

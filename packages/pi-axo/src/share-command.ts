@@ -19,6 +19,7 @@ import {
   MAX_TITLE_CHARS,
   SNAPSHOT_VERSION,
   TRIAGE_INSTRUCTIONS,
+  ThinkingLimitError,
   type RedactionModels,
   type RedactionReport,
   type SharedSnapshot,
@@ -249,7 +250,7 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         // Model failures, file paths and RPC error bodies can contain private session data.
         if (signal.aborted) return;
         if (attempted) await reconcile(socket, operation, signal, report);
-        else report({ stage: "failed", error: error instanceof ShareImageError ? error.message : failure });
+        else report({ stage: "failed", error: error instanceof ShareImageError || error instanceof ThinkingLimitError ? error.message : failure });
       }
     },
   });
