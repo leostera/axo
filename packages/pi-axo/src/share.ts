@@ -2,13 +2,16 @@
  * Builds the public snapshot of a conversation and redacts it before it leaves the Mac.
  *
  * Nothing here uploads; the command in share-command.ts decides that. The rules:
- * - Only what was said and which tools ran is kept: no reasoning, no images, tool output is cut.
+ * - Only recorded, user-visible content is kept. Provider signatures and opaque state are never included.
  * - Known secret shapes are scrubbed by pattern first, so no model ever sees them.
  * - A cheap classifier (Clef) flags fields that may still hold sensitive details; a cheap chat
  *   model (Haiku) names the exact substrings to remove from the flagged ones. Without a classifier,
  *   every field goes to the chat model. The model only names text to remove; it never rewrites.
  * - Any model failure fails the whole redaction. A snapshot is never published half-checked.
  */
+
+import { checkMediaBudget, inlineImage, localPreviewImage, nativeImages, pairNativeImages, ShareImageError, storedImages,
+  type SharedImage, type ImageSource, type StoreImages } from "./share-images.js";
 
 export const SNAPSHOT_VERSION = 1;
 export const MAX_TOOL_OUTPUT_CHARS = 4_000;
@@ -45,11 +48,11 @@ export interface SharedTool {
 
 export interface SharedMessage {
   id: string;
-  role: "user" | "assistant" | "tool";
+  role: "user" | "assistant" | "tool" | "thinking";
   text: string;
   timestamp: number | null;
   tool: SharedTool | null;
-  images: [];
+  images: SharedImage[];
 }
 
 export interface SharedModel {
@@ -108,14 +111,23 @@ function cut(text: string, limit: number): { text: string; truncated: boolean } 
   return text.length <= limit ? { text, truncated: false } : { text: `${text.slice(0, limit)}\n…`, truncated: true };
 }
 
-function visibleText(content: unknown): string {
-  if (typeof content === "string") return content.trim();
-  return (Array.isArray(content) ? content : []).flatMap(raw => {
+// The image sources are local-only; the public snapshot type cannot carry a selector or a path.
+type PreparedMessage = Omit<SharedMessage, "images"> & { sources: ImageSource[] };
+
+function blocksOf(content: unknown): unknown[] {
+  return typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+}
+
+function collectContent(content: unknown, entryId: string | undefined, user: boolean) {
+  const words: string[] = [];
+  const sources: ImageSource[] = [];
+  for (const [index, raw] of blocksOf(content).entries()) {
     const block = asObject(raw);
-    if (block?.type === "text" && typeof block.text === "string") return [block.text];
-    if (block?.type === "image") return ["[Image omitted]"];
-    return [];
-  }).join("\n").trim();
+    if (block?.type === "text" && typeof block.text === "string") {
+      words.push(user ? nativeImages(block.text, entryId, index, sources) : block.text);
+    } else if (block?.type === "image") sources.push(inlineImage(block, entryId, index));
+  }
+  return { text: words.join("\n").trim(), sources: user ? pairNativeImages(sources) : sources };
 }
 
 export function toolKind(name: string): SharedToolKind {
@@ -163,66 +175,119 @@ function toolFromCall(block: Record<string, unknown>): SharedTool | null {
   };
 }
 
-/** What was said on the current branch, oldest first: words and tools, nothing else. */
-export function buildSharedMessages(branch: readonly BranchEntry[]): SharedMessage[] {
-  const messages: SharedMessage[] = [];
-  const toolsByCall = new Map<string, number>();
+/** Collect in transcript order, without network I/O. Never turn provider state into thinking text. */
+export function prepareSharedMessages(branch: readonly BranchEntry[]): PreparedMessage[] {
+  const messages: PreparedMessage[] = [];
+  const toolsByCall = new Map<string, PreparedMessage>();
   for (const [entryIndex, entry] of branch.entries()) {
     if (entry.type !== "message") continue;
     const message = asObject(entry.message);
     if (!message) continue;
     const baseId = entry.id ?? `entry-${entryIndex}`;
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : null;
-
     if (message.role === "user") {
-      const text = cut(visibleText(message.content), MAX_TEXT_CHARS).text;
-      if (text) messages.push({ id: baseId, role: "user", text, timestamp, tool: null, images: [] });
+      const { text, sources } = collectContent(message.content, entry.id, true);
+      if (text || sources.length) messages.push({ id: baseId, role: "user", text: cut(text, MAX_TEXT_CHARS).text, timestamp, tool: null, sources });
       continue;
     }
-
     if (message.role === "assistant") {
-      let words: string[] = [];
-      let piece = 0;
-      const flush = () => {
-        const text = cut(words.join("\n").trim(), MAX_TEXT_CHARS).text;
-        if (text) messages.push({ id: `${baseId}#${piece++}`, role: "assistant", text, timestamp, tool: null, images: [] });
-        words = [];
+      let words: string[] = [], sources: ImageSource[] = [], piece = 0;
+      const append = (role: SharedMessage["role"], text: string, tool: SharedTool | null = null, images: ImageSource[] = []) => {
+        const row = { id: `${baseId}#${piece++}`, role, text: cut(text, MAX_TEXT_CHARS).text, timestamp, tool, sources: images };
+        messages.push(row);
+        return row;
       };
-      const content = message.content;
-      if (typeof content === "string") words.push(content);
-      for (const raw of Array.isArray(content) ? content : []) {
+      const flush = () => {
+        const text = words.join("\n").trim();
+        if (text || sources.length) append("assistant", text, null, sources);
+        words = [];
+        sources = [];
+      };
+      for (const [index, raw] of blocksOf(message.content).entries()) {
         const block = asObject(raw);
         if (block?.type === "text" && typeof block.text === "string") words.push(block.text);
-        else if (block?.type === "image") words.push("[Image omitted]");
-        else if (block?.type === "toolCall") {
+        else if (block?.type === "image") sources.push(inlineImage(block, entry.id, index));
+        else if ((block?.type === "thinking" || block?.type === "reasoning") && !block.redacted && !block.hidden && !block.private) {
+          const visible = block.type === "thinking" ? block.thinking : block.text;
+          if (typeof visible === "string" && visible.trim()) { flush(); append("thinking", visible.trim()); }
+        } else if (block?.type === "toolCall") {
           flush();
           const tool = toolFromCall(block);
-          if (!tool) continue;
-          if (tool.callId) toolsByCall.set(tool.callId, messages.length);
-          messages.push({ id: `${baseId}#${piece++}`, role: "tool", text: "", timestamp, tool, images: [] });
+          if (tool) {
+            const row = append("tool", "", tool);
+            if (tool.callId) toolsByCall.set(tool.callId, row);
+          }
         }
-        // Reasoning ("thinking") is deliberately never published.
       }
       flush();
-      continue;
     }
-
-    if (message.role === "toolResult" && typeof message.toolCallId === "string") {
-      const index = toolsByCall.get(message.toolCallId);
-      const owner = index === undefined ? undefined : messages[index];
-      if (!owner?.tool) continue;
-      const output = cut(visibleText(message.content), MAX_TOOL_OUTPUT_CHARS);
-      const page = isWidget(owner.tool.name) && message.isError !== true ? widgetPage(message.details) : undefined;
-      owner.tool = {
-        ...owner.tool,
-        ...(page && { page }),
-        status: message.isError === true ? "failed" : "completed",
-        output: output.text,
-        outputTruncated: output.truncated || message.truncated === true,
-      };
+    if (message.role === "toolResult") {
+      const { text, sources } = collectContent(message.content, entry.id, false);
+      let row = typeof message.toolCallId === "string" ? toolsByCall.get(message.toolCallId) : undefined;
+      if (!row && sources.length) {
+        // A compacted/imported branch may retain an image result but not its call.
+        const tool = toolFromCall({ name: message.toolName, id: message.toolCallId });
+        if (!tool) throw new ShareImageError("Cannot identify the tool that produced an image. Nothing was published.");
+        row = { id: baseId, role: "tool", text: "", timestamp, tool, sources: [] };
+        messages.push(row);
+      }
+      if (!row?.tool) continue;
+      const output = cut(text, MAX_TOOL_OUTPUT_CHARS);
+      const page = isWidget(row.tool.name) && message.isError !== true ? widgetPage(message.details) : undefined;
+      row.tool = { ...row.tool, ...(page && { page }), status: message.isError === true ? "failed" : "completed",
+        output: output.text, outputTruncated: output.truncated || message.truncated === true };
+      row.sources.push(...sources);
     }
   }
   return messages;
+}
+
+function projectMessages(plan: PreparedMessage[], resolved: Map<string, SharedImage>): SharedMessage[] {
+  return plan.map(({ sources, ...message }) => ({
+    ...message, images: sources.map(source => {
+      const image = resolved.get(source.asset) ?? localPreviewImage(source);
+      if ((source.mimeType && image.mimeType !== source.mimeType) || (source.size && image.size !== source.size)) {
+        throw new ShareImageError("The recorded image metadata does not match. Nothing was published.");
+      }
+      return { ...image, name: source.name ?? image.name };
+    }),
+  }));
+}
+
+/** Pure preview (including inline images); rounded historical markers need authoritative metadata. */
+export function buildSharedMessages(branch: readonly BranchEntry[]): SharedMessage[] {
+  return projectMessages(prepareSharedMessages(branch), new Map());
+}
+
+/** Build the exact snapshot to review; the only RPCs here read existing marker metadata.
+ * Staging inline bytes is deferred until explicit approval and never changes this snapshot. */
+export async function prepareShareMedia(plan: PreparedMessage[], includeWidgets: boolean, store: StoreImages) {
+  const all = plan.flatMap(row => row.sources);
+  const widgets = plan.flatMap(row => includeWidgets && row.tool?.page ? [row.tool.page] : []);
+  checkMediaBudget([...widgets, ...all]);
+  const unique = new Map<string, ImageSource>();
+  for (const source of all) {
+    // Inline bytes are sufficient to reconstruct a private asset if it is no longer stored.
+    if (!unique.has(source.asset) || !source.selector.asset) unique.set(source.asset, source);
+  }
+  const resolved = new Map<string, SharedImage>();
+  const inline = [...unique.values()].filter(source => !source.selector.asset);
+  for (const source of inline) resolved.set(source.asset, localPreviewImage(source));
+  const markers = [...unique.values()].filter(source => source.selector.asset);
+  if (markers.length) {
+    const answer = await store(markers.map(source => source.selector));
+    for (const image of storedImages(answer, markers)) resolved.set(image.asset, image);
+  }
+  checkMediaBudget([...widgets, ...resolved.values()]);
+  return {
+    messages: projectMessages(plan, resolved),
+    async materialize() {
+      if (!inline.length) return;
+      const answer = await store(inline.map(source => source.selector));
+      // A changed transcript or a partial store must never publish the already approved snapshot.
+      storedImages(answer, inline);
+    },
+  };
 }
 
 /** The model behind the branch's last reply, as Pi names it; `name` falls back to the ID. */
@@ -307,6 +372,11 @@ function fieldsOf(snapshot: SharedSnapshot): FieldRef[] {
   const fields: FieldRef[] = [{ get: () => snapshot.title, set: value => { snapshot.title = value; } }];
   for (const message of snapshot.messages) {
     fields.push({ get: () => message.text, set: value => { message.text = value; } });
+    for (const image of message.images) {
+      fields.push({ get: () => image.name, set: value => {
+        image.name = value && Buffer.byteLength(value) <= 255 ? value : `image.${image.mimeType.slice(6)}`;
+      } });
+    }
     const tool = message.tool;
     if (!tool) continue;
     fields.push({ get: () => tool.output, set: value => { tool.output = value; } });

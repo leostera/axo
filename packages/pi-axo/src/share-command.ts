@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { AxodCallError } from "./axod-client.js";
+import { AxodCallError, callAxod } from "./axod-client.js";
+import { ShareImageError } from "./share-images.js";
 import { approved, publishThroughAxod } from "./share-publication.js";
 import { reconcile, reporter, resumeShareStatus } from "./share-status.js";
 import { sessionEmoji } from "./title.js";
 import {
-  buildSharedMessages,
+  prepareSharedMessages,
+  prepareShareMedia,
   lastReplyModel,
   parseFindings,
   redactSnapshot,
@@ -163,7 +165,19 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         await context.waitForIdle();
         signal.throwIfAborted();
         const branch = context.sessionManager.getBranch();
-        const messages = buildSharedMessages(branch);
+        failure = "Could not prepare all the images for this share. Nothing was published.";
+        const plan = prepareSharedMessages(branch);
+        const { messages, materialize } = await prepareShareMedia(plan, !redacted, async images => {
+          try {
+            return await callAxod(socket, "axo.session.share.images.store", { sessionId: axoSessionId, images }, 120_000, signal);
+          } catch (error) {
+            if (error instanceof AxodCallError && error.code === -32602 && error.message === "Image batch exceeds 32 MiB") {
+              throw new ShareImageError("The images exceed the 32 MiB share limit. Nothing was published.");
+            }
+            throw error;
+          }
+        });
+        failure = "Could not prepare the conversation. Nothing was published.";
         if (!messages.length) {
           report({ stage: "failed", error: "There is nothing to share yet." });
           return;
@@ -205,11 +219,15 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         }
         report({ stage: "awaitingApproval" }, context.mode === "tui" ? `Waiting for approval in Axo. ${localPreview}` : undefined);
         failure = "Could not obtain approval in Axo. Nothing was published.";
-        const message = `Publish this snapshot of ${messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped; reasoning and images are excluded. ${scope} You can review the private preview on the Mac first.`;
+        const imageCount = messages.reduce((count, row) => count + row.images.length, 0);
+        const message = `Publish this snapshot of ${messages.length} messages? Anyone with the link will be able to read it. Text and tool output are capped. Recorded reasoning is included. Image attachments: ${imageCount}. Image bytes are unchanged: pixels and embedded metadata are not redacted. ${scope} You can review the private preview on the Mac first.`;
         if (!await approved(socket, axoSessionId, message, signal)) {
           report({ stage: "cancelled", error: "Publication was not approved. Nothing was published." });
           return;
         }
+        signal.throwIfAborted();
+        failure = "Could not prepare all the images for this share. Nothing was published.";
+        await materialize();
         report({ stage: "publishing" }); // Record intent before the one and only publish attempt.
         let published;
         attempted = true;
@@ -227,11 +245,11 @@ export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket,
         }
         report({ stage: "shared", ...published });
         await rename(path, join(directory, `${published.shareId}.json`)).catch(() => undefined);
-      } catch {
+      } catch (error) {
         // Model failures, file paths and RPC error bodies can contain private session data.
         if (signal.aborted) return;
         if (attempted) await reconcile(socket, operation, signal, report);
-        else report({ stage: "failed", error: failure });
+        else report({ stage: "failed", error: error instanceof ShareImageError ? error.message : failure });
       }
     },
   });

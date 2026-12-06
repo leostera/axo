@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -75,11 +76,11 @@ const secret = "person@example.invalid";
 const page = { webview: 1, asset: "sha256:" + "e".repeat(64), height: 200, size: 42, title: "Chart", alt: "Chart description" };
 const link = "https://axo.leostera.dev/w/" + page.asset.slice(7);
 
-async function fixture(t: TestContext, answer: (request: Request) => object) {
+async function fixture(t: TestContext, answer: (request: Request) => object, recorded?: { type: string; id: string; message: unknown }[]) {
   const axod = await fakeAxod(answer);
   t.after(() => axod.close());
   const directory = join(dirname(axod.socket), "preview");
-  const branch = [
+  const branch = recorded ?? [
     { type: "message", message: { role: "user", content: `${secret} ${link}` } },
     { type: "message", message: { role: "assistant", provider: "faux", model: "tiny", content: [{ type: "toolCall", name: "webview", id: "w", arguments: {} }] } },
     { type: "message", message: { role: "toolResult", toolCallId: "w", content: link, details: { ...page, extra: "not public metadata" } } },
@@ -165,6 +166,56 @@ test("a definitive cloud rejection is a failed share without a lookup", async t 
   assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request", "axo.session.share"]);
   assert.equal(f.updates.at(-1)?.stage, "failed");
   assert.match(f.updates.at(-1)!.error!, /share limits.*referenced widgets/);
+});
+
+// A real 1x1 PNG, not a data URL. The fake daemon only ever receives the entry and block index.
+const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDy0AAAAASUVORK5CYII=";
+const pixelBytes = Buffer.from(pixel, "base64");
+const pixelRef = { asset: "sha256:" + createHash("sha256").update(pixelBytes).digest("hex"), name: "image.png", mimeType: "image/png", size: pixelBytes.length };
+const pixelBlock = { type: "image", data: pixel, mimeType: "image/png" };
+const thinkingAndImage = [{ id: "result1", type: "message", message: { role: "assistant", content: [
+  { type: "thinking", thinking: `Recorded note: ${secret}`, thinkingSignature: "opaque-private" }, pixelBlock,
+] } }];
+
+for (const redacted of [true, false]) {
+  test(`share preserves recorded reasoning and unchanged image bytes, redacted=${redacted}`, async t => {
+    const f = await fixture(t, req => {
+      if (req.method === "axo.elicitation.request") return { result: { id: askId, action: "accept" } };
+      if (req.method === "axo.session.share.images.store") return { result: { images: [pixelRef] } };
+      return { result: receipt };
+    }, thinkingAndImage);
+    await f.run(redacted ? "" : "--no-redact");
+    assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request", "axo.session.share.images.store", "axo.session.share"]);
+    assert.match(String(f.requests[0]!.params.message), /Recorded reasoning is included\. Image attachments: 1.*pixels and embedded metadata are not redacted/);
+    assert.deepEqual(f.requests[1]!.params, { sessionId: askId, images: [{ entryId: "result1", index: 1 }] });
+    const shared = f.requests[2]!.params.snapshot as SharedSnapshot;
+    assert.deepEqual(shared.messages.map(m => m.role), ["thinking", "assistant"]);
+    assert.equal(shared.messages[0]!.text.includes(secret), !redacted);
+    assert.equal(shared.messages[1]!.text, "");
+    assert.deepEqual(shared.messages[1]!.images, [pixelRef]);
+    assert.equal(f.modelCalls() === 0, !redacted);
+    assert.doesNotMatch(JSON.stringify(f.requests), /opaque-private|thinkingSignature|iVBORw/);
+    assert.equal(f.updates.at(-1)?.stage, "shared");
+  });
+}
+
+test("a partial image store fails without publishing or looking up a receipt", async t => {
+  const f = await fixture(t, r => r.method === "axo.elicitation.request" ? { result: { id: askId, action: "accept" } }
+    : { result: { images: [] } }, thinkingAndImage);
+  await f.run("--no-redact");
+  assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request", "axo.session.share.images.store"]);
+  assert.equal(f.updates.at(-1)?.stage, "failed");
+  assert.match(f.updates.at(-1)!.error!, /image/i);
+});
+
+test("a dry run with inline images previews exact references without storing or asking", async t => {
+  const f = await fixture(t, () => assert.fail("no IPC"), thinkingAndImage);
+  await f.run("--no-redact --dry-run");
+  const last = f.updates.at(-1)!;
+  assert.equal(last.stage, "cancelled");
+  const preview = JSON.parse(await readFile(join(f.directory, last.operationId + ".json"), "utf8")) as SharedSnapshot;
+  assert.deepEqual(preview.messages[1]!.images, [pixelRef]);
+  assert.ok(!JSON.stringify(preview).includes("entryId"));
 });
 
 test("an ambiguous publish is looked up, never replayed, including after restart", async t => {

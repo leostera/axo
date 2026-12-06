@@ -20,13 +20,15 @@ function snapshot(messages: SharedSnapshot["messages"], title = "axo: share sess
   return { version: 1, title, publishedAt: "2026-01-01T00:00:00.000Z", messages };
 }
 
-test("the snapshot keeps words and tools, never reasoning or images, and cuts long tool output", () => {
+test("the snapshot keeps recorded thinking, words, images and tools in order, and cuts long tool output", () => {
   const branch = [
     { type: "message", id: "u1", message: { role: "user", timestamp: 1, content: [{ type: "text", text: "hi" }, { type: "image", data: "AAAA", mimeType: "image/png" }] } },
     {
       type: "message", id: "a1", message: {
         role: "assistant", timestamp: 2, content: [
-          { type: "thinking", thinking: "private musing" },
+          { type: "text", text: "First" },
+          { type: "thinking", thinking: "A recorded summary", thinkingSignature: "opaque" },
+          { type: "thinking", redacted: true, thinking: "private musing" },
           { type: "text", text: "Running it." },
           { type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } },
         ],
@@ -36,10 +38,13 @@ test("the snapshot keeps words and tools, never reasoning or images, and cuts lo
     { type: "custom", id: "c1" },
   ];
   const messages = buildSharedMessages(branch);
-  assert.deepEqual(messages.map(message => message.role), ["user", "assistant", "tool"]);
-  assert.equal(messages[0]!.text, "hi\n[Image omitted]");
+  assert.deepEqual(messages.map(message => message.role), ["user", "assistant", "thinking", "assistant", "tool"]);
+  assert.equal(messages[0]!.text, "hi");
+  assert.equal(messages[0]!.images[0]?.size, 3);
+  assert.equal(messages[2]!.text, "A recorded summary");
+  assert.ok(!JSON.stringify(messages).includes("opaque"));
   assert.ok(!JSON.stringify(messages).includes("private musing"));
-  const tool = messages[2]!.tool!;
+  const tool = messages[4]!.tool!;
   assert.equal(tool.command, "ls");
   assert.equal(tool.status, "completed");
   assert.equal(tool.outputTruncated, true);
