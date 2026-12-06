@@ -95,7 +95,7 @@ export default {
     if (pathname.startsWith("/cdn/")) return await releaseArtifactResponse(request, env.CDN, pathname.slice("/cdn/".length));
     const share = shareRoute(pathname);
     if (share) return await sharePage(request, env, share);
-    if (pathname.startsWith("/api/public-widgets/") || /^\/api\/public-sessions\/[^/]+\/widgets\//.test(pathname))
+    if (pathname.startsWith("/api/public-widgets/") || /^\/api\/public-sessions\/[^/]+\/(?:widgets|images)\//.test(pathname))
       return await api.fetch(request, env, executionContext);
     if (pathname.startsWith("/api/public-sessions/")) {
       return await publicSessionSnapshot(request, env) ?? new Response("Not found", { status: 404 });

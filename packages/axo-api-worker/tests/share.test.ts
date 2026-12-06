@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mediaOf } from "../src/assets/share-media-plan";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
@@ -246,6 +247,107 @@ test("confirmed widget copies are account-owned, immutable, idempotent and revok
   assert.equal(await lookup(owner), null);
   assert.ok("error" in await publish(owner, { ...withPage, messages: snapshot.messages }), "an old retry cannot republish a revoked share");
   assert.equal((await bucket.list({ prefix: "shares/" })).objects.length, 1, "no new share ID allocated");
+});
+
+test("only owned raster images become immutable share attachments; media limits are combined", async t => {
+  const h = await harness({ entry: fileURLToPath(new URL("../../../sites/axo.leostera.dev/src/index.ts", import.meta.url)) });
+  t.after(() => h.close());
+  const owner = await registeredDaemon(h);
+  const other = await registeredDaemon(h);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kD5kAAAAASUVORK5CYII=", "base64");
+  const upload = async (bytes: Buffer) => {
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const source = new URL(`api/v1/account/assets/${hash}`, h.url);
+    assert.equal((await fetch(source, { method: "PUT", body: new Uint8Array(bytes), headers: {
+      ...owner.session.headers, "Content-Type": "image/png", "X-Axo-Asset-Name": "photo.png",
+    } })).status, 201);
+    return { source, hash, image: { asset: `sha256:${hash}`, name: "photo.png", mimeType: "image/png" as const, size: bytes.length } };
+  };
+  const { source, hash, image } = await upload(png);
+  const meta = (await fetch(source, { method: "HEAD", headers: owner.session.headers })).headers.get("X-Axo-Attachment");
+  assert.deepEqual(JSON.parse(Buffer.from(meta!, "base64").toString()), image);
+  const imageOnly = { ...snapshot.messages[0]!, text: "", images: [image] };
+  const thinking = { ...snapshot.messages[0]!, role: "thinking" as const, text: "Recorded summary" };
+  const snap: SharedSnapshot = { ...snapshot, publicationId: crypto.randomUUID(), redaction: "none", messages: [thinking, imageOnly] };
+  const publish = (caller: typeof owner, body = snap) => caller.daemon.call(SHARE_PUBLISH_METHOD, {
+    hostId: caller.hostId, hostGeneration: caller.hostGeneration, snapshot: body,
+  });
+  assert.ok("error" in await publish(other));
+  const bucket = await h.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
+  const fake = await upload(Buffer.from("<html>not a PNG</html>"));
+  for (const images of [[fake.image], [{ ...image, size: image.size + 1 }], [{ ...image, mimeType: "image/jpeg" as const }]])
+    assert.ok("error" in await publish(owner, { ...snap, messages: [imageOnly, { ...imageOnly, images }] }));
+  const widget = { ...snapshot.messages[1]!, tool: { ...snapshot.messages[1]!.tool!, name: "widget",
+    page: { webview: 1 as const, asset: `sha256:${"a".repeat(64)}`, size: 1, title: "Page", alt: "Page", height: 80 },
+  } };
+  for (const images of [
+    [{ ...image, size: SHARE_LIMITS.mediaBytes }],
+    Array.from({ length: SHARE_LIMITS.mediaCount }, (_, i) => ({ ...image, asset: `sha256:${i.toString(16).padStart(64, "0")}` })),
+  ]) {
+    const oversized = { ...snap, messages: [widget, { ...imageOnly, images }] };
+    assert.equal(mediaOf(oversized), null, "combined quota is checked before any account asset lookup");
+    assert.ok("error" in await publish(owner, oversized));
+  }
+  assert.equal((await bucket.list()).objects.length, 0);
+  const reply = await publish(owner);
+  assert.ok("result" in reply);
+  const result = sharePublishResultSchema.parse(reply.result);
+  assert.equal((await fetch(new URL(source.pathname + "/delete", h.url), {
+    method: "POST", headers: { ...owner.session.headers, "Content-Type": "application/json" }, body: JSON.stringify({ version: 1 }),
+  })).status, 200);
+  const root = new URL(`api/public-sessions/${result.shareId}`, h.url);
+  assert.deepEqual(await (await fetch(root)).json(), snap);
+  const read = () => fetch(new URL(root.pathname + "/images/" + hash, h.url));
+  const photo = await read();
+  assert.equal(photo.status, 200);
+  assert.equal(photo.headers.get("content-type"), "image/png");
+  assert.equal(photo.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(photo.headers.get("cache-control"), "no-store");
+  assert.deepEqual(Buffer.from(await photo.arrayBuffer()), png);
+  assert.deepEqual((await publish(owner) as {result: unknown}).result, result);
+  assert.equal((await fetch(new URL(root.pathname + "/widgets/" + hash, h.url))).status, 404);
+  const foreign = "c".repeat(64);
+  await bucket.put(`share-images/${result.shareId}/${foreign}`, png);
+  assert.equal((await fetch(new URL(root.pathname + "/images/" + foreign, h.url))).status, 404);
+  await fetch(new URL(`api/v1/account/shares/${result.shareId}/delete`, h.url), { method: "POST", headers: owner.session.headers });
+  assert.equal((await bucket.list({ prefix: "share-images/" })).objects.length, 0);
+  await bucket.put(`shares/${result.shareId}.json`, JSON.stringify(snap));
+  await bucket.put(`share-images/${result.shareId}/${hash}`, png);
+  assert.equal((await read()).status, 404, "late writer cannot undo revocation");
+});
+
+test("a failed checksum after staging an image leaves no readable share; retry uses the same reservation", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const owner = await registeredDaemon(h);
+  const source = await h.mf.getR2Bucket("AXO_ASSETS") as unknown as R2Bucket;
+  const bucket = await h.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
+  const images = [];
+  for (const bytes of ["GIF89a1", "GIF89a2"]) {
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    assert.equal((await fetch(new URL(`api/v1/account/assets/${hash}`, h.url), {
+      method: "PUT", headers: { ...owner.session.headers, "Content-Type": "image/gif", "X-Axo-Asset-Name": "chart.gif" }, body: bytes,
+    })).status, 201);
+    images.push({ asset: `sha256:${hash}`, mimeType: "image/gif" as const, name: "chart.gif", size: bytes.length });
+  }
+  const secondKey = `accounts/${owner.session.accountId}/${images[1]!.asset.slice(7)}`;
+  await source.put(secondKey, "GIF89aX"); // same MIME and size, wrong content-address
+  const partial = { ...snapshot, redaction: "none", publicationId: crypto.randomUUID(), messages: [{ ...snapshot.messages[0], images }] };
+  const publish = () => owner.daemon.call(SHARE_PUBLISH_METHOD, { hostId: owner.hostId, hostGeneration: owner.hostGeneration, snapshot: partial });
+  assert.ok("error" in await publish());
+  const { shares } = accountShareListSchema.parse(await (await fetch(new URL("api/v1/account/shares", h.url), { headers: owner.session.headers })).json());
+  assert.equal(shares.length, 1, "failed put retains one charged reservation");
+  const id = shares[0]!.shareId;
+  assert.equal(await bucket.head(`shares/${id}.json`), null);
+  const firstHash = images[0]!.asset.slice(7);
+  assert.ok(await bucket.head(`share-images/${id}/${firstHash}`), "first image was staged");
+  const url = new URL(`api/public-sessions/${id}/images/${firstHash}`, h.url);
+  assert.equal((await fetch(url)).status, 404);
+  await source.put(secondKey, "GIF89a2");
+  const reply = await publish();
+  assert.ok("result" in reply);
+  assert.equal(sharePublishResultSchema.parse(reply.result).shareId, id);
+  assert.equal(await (await fetch(url)).text(), "GIF89a1");
 });
 
 test("a share published before the account kept a list is unpublished by its publisher only", async (t) => {

@@ -3,6 +3,7 @@ import { assetKey } from "./keys";
 
 export const publicWidgetKey = (hash: string) => `public-widgets/${hash}`;
 export const shareWidgetPrefix = (id: string) => `share-widgets/${id}/`;
+export const shareImagePrefix = (id: string) => `share-images/${id}/`;
 export const snapshotKey = (id: string) => `shares/${id}.json`;
 
 export const revokedKey = (id: string) => `revoked-shares/${id}`;

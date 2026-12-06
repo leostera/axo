@@ -1,29 +1,14 @@
 import { SHARE_LIMITS, shareSlug, type AccountShare, type SharedSnapshot, type SharePublishResult } from "@axo/protocol";
 import { accountAssets } from "../assets/store";
-import { ownedWidget, revokedKey, shareWidgetPrefix, snapshotKey } from "../assets/widgets";
+import { ownedWidget, revokedKey, shareImagePrefix, shareWidgetPrefix, snapshotKey } from "../assets/widgets";
+import { mediaOf } from "../assets/share-media-plan";
+import { hasImageHeader, ownedImage } from "../assets/share-images";
 import { APP_ORIGIN } from "./config";
 
 export type Publication = SharePublishResult | { refused: string };
 type PublicationRow = { share_id: string; slug: string; digest: string; host_id: string; published_at: number };
 function result(row: PublicationRow): SharePublishResult {
   return { shareId: row.share_id, url: `${APP_ORIGIN}/s/${row.share_id}/${row.slug}` };
-}
-
-/** One copy per distinct widget. Conflicting sizes never silently collapse into one. */
-function widgetsOf(snapshot: SharedSnapshot): Map<string, number> | null {
-  const sizes = new Map<string, number>();
-  let bytes = 0;
-  for (const message of snapshot.messages) {
-    const page = message.tool?.page;
-    if (!page) continue;
-    const hash = page.asset.slice("sha256:".length);
-    const prior = sizes.get(hash);
-    if (prior !== undefined && prior !== page.size) return null;
-    if (prior === undefined) bytes += page.size;
-    sizes.set(hash, page.size);
-    if (sizes.size > SHARE_LIMITS.widgets || bytes > SHARE_LIMITS.widgetBytes) return null;
-  }
-  return sizes;
 }
 
 /** Account DO owns admission, idempotency and deletion. The R2 snapshot is the commit marker;
@@ -63,8 +48,8 @@ export class AccountShares {
   async publish(accountId: string, hostId: string, snapshot: SharedSnapshot): Promise<Publication> {
     const body = new TextEncoder().encode(JSON.stringify(snapshot));
     if (body.byteLength > SHARE_LIMITS.snapshotBytes) return { refused: "The conversation is too large to share" };
-    const widgets = widgetsOf(snapshot);
-    if (!widgets) return { refused: "The conversation's widgets exceed the share limits or disagree on size" };
+    const media = mediaOf(snapshot);
+    if (!media) return { refused: "The conversation's media exceed the share limits or have conflicting metadata" };
     const bucket = this.env.PUBLIC_SESSIONS;
     const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)), b => b.toString(16).padStart(2, "0")).join("");
     const previous = snapshot.publicationId ? this.previous(snapshot.publicationId) : undefined;
@@ -76,19 +61,25 @@ export class AccountShares {
     const assets = accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, accountId);
     if (!previous) {
       // Reject bad references before reserving anything. The copy rechecks ownership and size.
-      for (const [hash, size] of widgets) {
+      for (const [hash, {size, mimeType}] of media) {
         const asset = await assets.head(hash);
-        if (!asset || asset.mimeType !== "text/html" || asset.size !== size) return { refused: "A referenced widget is unavailable" };
+        if (!asset || asset.mimeType !== mimeType || asset.size !== size ||
+            (mimeType !== "text/html" && !await hasImageHeader(this.env.AXO_ASSETS, accountId, hash, mimeType, size)))
+          return { refused: "Referenced media unavailable" };
       }
     }
-    const total = [...widgets.values()].reduce((a, b) => a + b, body.byteLength);
+    const total = [...media.values()].reduce((a, b) => a + b.size, body.byteLength);
     const reservation = previous ?? this.reserve(hostId, snapshot, digest, total);
     if ("refused" in reservation) return reservation;
-    for (const [hash, size] of widgets) {
-      const key = shareWidgetPrefix(reservation.share_id) + hash;
+    for (const [hash, {size, mimeType}] of media) {
+      const prefix = mimeType === "text/html" ? shareWidgetPrefix : shareImagePrefix;
+      const key = prefix(reservation.share_id) + hash;
       if (previous && (await bucket.head(key))?.size === size) continue;
-      const source = await ownedWidget(this.env.AXO_ASSETS, accountId, hash, await assets.head(hash), size);
-      if (!source) return { refused: "A referenced widget is unavailable" };
+      const asset = await assets.head(hash);
+      const source = mimeType === "text/html"
+        ? await ownedWidget(this.env.AXO_ASSETS, accountId, hash, asset, size)
+        : await ownedImage(this.env.AXO_ASSETS, accountId, hash, asset, mimeType, size);
+      if (!source) return { refused: "Referenced media unavailable" };
       await bucket.put(key, source.body, { sha256: hash });
     }
     // A lost ack does not prove failure. Keep the reservation, its ID and staged bytes:
@@ -140,8 +131,10 @@ export class AccountShares {
   private async discard(id: string): Promise<void> {
     const bucket = this.env.PUBLIC_SESSIONS;
     await bucket.delete(snapshotKey(id));
-    const copies = await bucket.list({ prefix: shareWidgetPrefix(id) });
-    if (copies.objects.length) await bucket.delete(copies.objects.map(object => object.key));
+    for (const prefix of [shareWidgetPrefix(id), shareImagePrefix(id)]) {
+      const copies = await bucket.list({ prefix });
+      if (copies.objects.length) await bucket.delete(copies.objects.map(object => object.key));
+    }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM publications WHERE share_id = ?", id);
       this.sql.exec("DELETE FROM shares WHERE share_id = ?", id);

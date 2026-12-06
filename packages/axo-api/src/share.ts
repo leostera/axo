@@ -5,6 +5,7 @@
  * the cloud stores it in the public-sessions bucket under an ID it picks. The viewer at
  * `/s/<shareId>/<slug>` reads it back through `/api/public-sessions/<shareId>`.
  */
+import { attachmentSchema } from "./assets.ts";
 import { webviewDetailsSchema } from "./webview.ts";
 import { z } from "zod";
 import { hostGenerationSchema, hostIdSchema } from "./v1.ts";
@@ -22,8 +23,8 @@ export const MAX_SHARED_MESSAGES = 5_000;
 export const SHARE_LIMITS = {
   /** One snapshot, as stored: UTF-8 JSON. */
   snapshotBytes: 2 * 1_048_576,
-  widgetBytes: 32 * 1_048_576,
-  widgets: 32,
+  mediaBytes: 32 * 1_048_576,
+  mediaCount: 32,
   /** Shares one account keeps at once. */
   perAccount: 1_000,
   /** Bytes of shares one account keeps at once. */
@@ -47,13 +48,19 @@ export const sharedToolSchema = z.object({
   page: webviewDetailsSchema.optional(),
 }).strict();
 
+export const sharedImageSchema = attachmentSchema.extend({
+  mimeType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic"]),
+  size: z.number().int().min(1).max(SHARE_LIMITS.mediaBytes),
+});
+export type SharedImage = z.infer<typeof sharedImageSchema>;
+
 export const sharedMessageSchema = z.object({
   id: text(128).min(1),
-  role: z.enum(["user", "assistant", "tool"]),
+  role: z.enum(["user", "assistant", "tool", "thinking"]),
   text: text(40_000),
   timestamp: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
   tool: sharedToolSchema.nullable(),
-  images: z.array(z.never()).max(0),
+  images: z.array(sharedImageSchema),
 }).strict();
 
 /** The model that wrote the replies, as Pi names it. */
@@ -75,7 +82,9 @@ export const sharedSnapshotSchema = z.object({
   messages: z.array(sharedMessageSchema).min(1).max(MAX_SHARED_MESSAGES),
 }).strict().refine(snapshot => snapshot.messages.every(({ role, tool }) => !tool?.page || (
   snapshot.redaction === "none" && role === "tool" && tool.status === "completed" && (tool.name === "widget" || tool.name === "webview")
-)), "Widget pages require an unredacted, completed widget result");
+)), "Widget pages require an unredacted, completed widget result").refine(snapshot =>
+  snapshot.redaction !== undefined || snapshot.messages.every(m => m.images.length === 0),
+  "Image attachments require an explicit sharing mode");
 export type SharedSnapshot = z.infer<typeof sharedSnapshotSchema>;
 
 export const sharePublishParamsSchema = z.object({
