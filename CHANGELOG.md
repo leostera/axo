@@ -14,9 +14,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 - An agent can show an interactive HTML page in the chat with `webview`. The page runs in a sandbox and cannot use Axo's sign-in. Sliders and graphs stay in the page; a click does not send a message.
 
-### iPhone and iPad (build 94)
+### iPhone and iPad (build 95)
 
-- Once dictation is set up, the microphone starts before the speech model loads. Speak for up to ten minutes instead of 90 seconds; reaching the limit keeps the words as a draft.
+- Once dictation is set up, the microphone starts before the speech model loads. Speak for up to ten minutes instead of 90 seconds; reaching the limit keeps the words as a draft. The phone app with this and inline pages is not installed yet.
+
+## 0.100 (Mac app build 368, axod 112)
+
+- The Mac app can create an interactive HTML page with `webview` and store it in the account. Updating installs axod 112 and restarts the daemon.
 
 ## 0.99 (Mac app build 367, axod 111)
 
