@@ -16,6 +16,7 @@ import type {
 } from "@axo/app";
 import { AxoRpcError, sealInput, type DeviceProof } from "@axo/app";
 import { ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type HostMethodParams, type HostModel, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
+import { AssetTransfer, assetSizeError } from "./asset-transfer.ts";
 import { safeFileName, type UploadAsset } from "./assets.ts";
 
 /** The coding agents a chat can run, as a Mac names them (RFD0072). */
@@ -205,6 +206,8 @@ export interface DraftAttachment {
   readonly name: string;
   readonly mimeType: string;
   readonly size: number;
+  readonly transfer: AssetTransfer;
+  progress: string;
   state: "uploading" | "ready" | "failed";
   uploaded: Attachment | null;
   error: string | null;
@@ -714,6 +717,7 @@ export class ChatWorkbench {
   }
 
   dispose(): void {
+    for (const files of this.draftFiles.values()) for (const file of files) file.transfer.cancel();
     this.stopWatchingCache?.();
     this.stopWatchingCache = null;
     this.flushCache();
@@ -1261,7 +1265,9 @@ export class ChatWorkbench {
         size: file.size,
         state: tooLarge ? "failed" : "uploading",
         uploaded: null,
-        error: tooLarge ? "Files can be at most 100 MB." : null,
+        error: tooLarge ? assetSizeError : null,
+        transfer: new AssetTransfer(),
+        progress: "Preparing…",
       };
     });
     if (!added.length) return;
@@ -1271,7 +1277,10 @@ export class ChatWorkbench {
 
   private async upload(attachment: DraftAttachment): Promise<void> {
     try {
-      attachment.uploaded = await this.uploadAsset(attachment.file, attachment.name);
+      attachment.uploaded = await this.uploadAsset(attachment.file, attachment.name, attachment.transfer, label => {
+        attachment.progress = label;
+        this.changed();
+      });
       attachment.state = "ready";
     } catch (error) {
       attachment.state = "failed";
@@ -1280,8 +1289,19 @@ export class ChatWorkbench {
     this.changed();
   }
 
+  retryAttachment(id: string): void {
+    const file = this.attachments().find(file => file.id === id);
+    if (!file || file.state !== "failed" || file.size > ASSET_LIMITS.assetBytes) return;
+    file.state = "uploading";
+    file.progress = "Resuming…";
+    file.error = null;
+    this.changed();
+    void this.upload(file);
+  }
+
   /** Takes a file out of the message box; an uploaded one stays in the account. */
   detach(id: string): void {
+    this.attachments().find(file => file.id === id)?.transfer.cancel();
     this.setAttachments(this.attachments().filter(attachment => attachment.id !== id));
   }
 

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
+import { ASSET_LIMITS } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
@@ -483,7 +484,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
       {tooLong ? <p className="composer-note" role="status">Too long to send: {bytes.toLocaleString()} of {maxMessageBytes.toLocaleString()} bytes.</p> : null}
       {files.length ? (
         <ul className="composer-files" aria-label="Attached files">
-          {files.map(file => <AttachmentChip key={file.id} file={file} onRemove={() => workbench.detach(file.id)} />)}
+          {files.map(file => <AttachmentChip key={file.id} file={file} onRemove={() => workbench.detach(file.id)} onRetry={() => workbench.retryAttachment(file.id)} />)}
         </ul>
       ) : null}
       {slashOpen && canSend && !(voice && listening) ? (
@@ -622,9 +623,9 @@ function AddMenu({ disabled, plugins, onPick }: { disabled: boolean; plugins: bo
 }
 
 /** A file in the message box: a thumbnail for an image, its name otherwise, and how it is going. */
-function AttachmentChip({ file, onRemove }: { file: DraftAttachment; onRemove: () => void }) {
+function AttachmentChip({ file, onRemove, onRetry }: { file: DraftAttachment; onRemove: () => void; onRetry: () => void }) {
   const preview = useObjectUrl(file.mimeType.startsWith("image/") && file.mimeType !== "image/heic" ? file.file : null);
-  const status = file.state === "uploading" ? "Uploading…" : file.state === "failed" ? file.error ?? "Upload failed" : formatBytes(file.size);
+  const status = file.state === "uploading" ? file.progress : file.state === "failed" ? file.error ?? "Upload failed" : formatBytes(file.size);
   return (
     <li className={`composer-file ${file.state}`} title={`${file.name} · ${status}`}>
       {preview ? <img src={preview} alt="" /> : <span className="composer-file-icon"><Icon name="doc" size={18} /></span>}
@@ -632,6 +633,8 @@ function AttachmentChip({ file, onRemove }: { file: DraftAttachment; onRemove: (
         <span className="composer-file-name">{file.name}</span>
         <small>{file.state === "uploading" ? <span className="spinner" aria-hidden="true" /> : null}{status}</small>
       </span>
+      {file.state === "failed" && file.size <= ASSET_LIMITS.assetBytes
+        ? <button type="button" onClick={onRetry} aria-label={`Retry ${file.name}`}>Retry</button> : null}
       <button type="button" className="plain-icon-button" onClick={onRemove} aria-label={`Remove ${file.name}`}><Icon name="close" size={13} /></button>
     </li>
   );
