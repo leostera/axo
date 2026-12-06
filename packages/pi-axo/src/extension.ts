@@ -16,7 +16,8 @@ import { PiElicitations } from "./elicitations.js";
 import { registerWebviewTool } from "./webview.js";
 
 export interface AxoPiExtensionConfig {
-  socketPath: string;
+  bridgeSocketPath: string;
+  axodSocketPath: string;
   piSessionFile: string;
   axoSessionId: string;
   axoPaneId: string;
@@ -73,7 +74,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   let context: ExtensionContext | undefined;
   let identity: PiSessionIdentity | undefined;
   registerNativeCommands(pi);
-  registerWebviewTool(pi, config.socketPath, config.axoSessionId);
+  registerWebviewTool(pi, config.axodSocketPath, config.axoSessionId);
   const remote = new RemoteCommands({
     isIdle: () => context?.isIdle() ?? true,
     entries: () => context?.sessionManager.getEntries() ?? [],
@@ -201,7 +202,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
     pi.registerMarkdownTransformer((markdown, context) => context.messageType === "user" ? showAttachmentLines(markdown) : markdown);
   }
 
-  const bridge = new AxoPiBridgeServer(config.socketPath, config.axoSessionId, config.bridgeToken, handleCommand, () => elicitations.disconnect());
+  const bridge = new AxoPiBridgeServer(config.bridgeSocketPath, config.axoSessionId, config.bridgeToken, handleCommand, () => elicitations.disconnect());
   let bridgeAvailable = false;
   traceBridge("factory initialization started");
   const bridgeStarted = bridge.start().then(() => {

@@ -36,11 +36,15 @@ export function callAxod(socketPath: string, method: string, params: unknown, ti
       const newline = buffered.indexOf("\n");
       if (newline < 0) return;
       settle(() => {
-        let reply: { result?: unknown; error?: { code?: unknown; message?: unknown } };
+        let reply: { jsonrpc?: unknown; id?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown } };
         try {
           reply = JSON.parse(buffered.slice(0, newline));
+          if (reply === null || typeof reply !== "object" || reply.jsonrpc !== "2.0" || reply.id !== 1 ||
+              Object.hasOwn(reply, "result") === Object.hasOwn(reply, "error")) {
+            throw new Error("Invalid JSON-RPC response");
+          }
         } catch {
-          reject(new AxodCallError("Axo sent a malformed reply", null));
+          reject(new AxodCallError("Axo sent a malformed JSON-RPC reply", null));
           return;
         }
         if (reply.error) {

@@ -73,7 +73,8 @@ test(
       extensionFactories: [
         (pi) =>
           installAxoPiExtension(pi, {
-            socketPath,
+            bridgeSocketPath: socketPath,
+            axodSocketPath: join(root, "axod.sock"),
             piSessionFile: manager.getSessionFile()!,
             axoSessionId: sessionId,
             axoPaneId: paneId,

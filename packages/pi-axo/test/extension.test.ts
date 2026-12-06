@@ -3,7 +3,7 @@ import { mkdtemp, lstat } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, type Socket } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { installAxoPiExtension } from "../src/extension.js";
@@ -40,6 +40,22 @@ function recordReader(socket: Socket): () => Promise<PiBridgeRecord> {
 test("bridges Pi events and remote commands without owning the Pi process", async () => {
   const directory = await mkdtemp(join(tmpdir(), "axo-pi-extension-"));
   const socketPath = join(directory, "bridge.sock");
+  const axodSocketPath = join(directory, "axod.sock");
+  const uploads: unknown[] = [];
+  const attachment = { asset: `sha256:${"ab".repeat(32)}`, size: 12 };
+  const daemon = createServer(socket => {
+    let buffer = "";
+    socket.on("data", chunk => {
+      buffer += chunk.toString();
+      if (!buffer.includes("\n")) return;
+      const call = JSON.parse(buffer.split("\n")[0]);
+      uploads.push(call);
+      socket.end(`${JSON.stringify({ jsonrpc: "2.0", id: call.id, result: attachment })}\n`);
+    });
+  });
+  daemon.listen(axodSocketPath);
+  await once(daemon, "listening");
+  const tools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
   const registered = new Map<string, (event: never, context: never) => unknown>();
   const commands = new Map<string, (args: string, context: ExtensionContext) => Promise<void>>();
   const sentMessages: Array<{ text: string; options?: unknown }> = [];
@@ -64,7 +80,7 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
         });
       return () => registered.delete(name);
     },
-    registerTool() {},
+    registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) { tools.set(tool.name, tool); },
     registerCommand(name: string, command: { handler: (args: string, context: ExtensionContext) => Promise<void> }) {
       commands.set(name, command.handler);
     },
@@ -121,7 +137,8 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
   } as unknown as ExtensionContext;
 
   await installAxoPiExtension(pi, {
-    socketPath,
+    bridgeSocketPath: socketPath,
+    axodSocketPath,
     piSessionFile: "/private/axo/pi-session-1.jsonl",
     axoSessionId,
     axoPaneId,
@@ -158,6 +175,17 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
     const listedCommands = await next();
     assert.equal(listedCommands.type === "event" && listedCommands.name, "pi.commands");
     if (listedCommands.type !== "event") throw Error("expected command catalog");
+
+    // Exercise the registered tool with both sockets live: the Pi bridge is not axod's RPC API.
+    const webview = tools.get("webview");
+    assert.ok(webview);
+    const shown = await webview.execute("page-1", { title: "Chart", alt: "A chart", html: "<p>chart</p>" }, undefined, undefined, context);
+    assert.deepEqual(uploads, [{
+      jsonrpc: "2.0", id: 1, method: "axo.session.webview.store",
+      params: { sessionId: axoSessionId, name: "Chart.html", html: "<p>chart</p>" },
+    }]);
+    assert.equal(shown.details.asset, attachment.asset);
+    assert.equal(shown.details.webview, 1);
     assert.deepEqual((listedCommands.data as { commands: { name: string }[] }).commands.map(command => command.name),
       ["reload", "compact", "name", "model", "thinking", "axo-import", "axo-share"]);
     const listedModels = await next();
@@ -361,5 +389,6 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
   } finally {
     const shutdown = registered.get("session_shutdown");
     if (shutdown) await shutdown({ reason: "quit" } as never, context as never);
+    await new Promise<void>((resolve, reject) => daemon.close(error => error ? reject(error) : resolve()));
   }
 });

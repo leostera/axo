@@ -69,11 +69,18 @@ export function webviewOpenUrl(value: unknown): string | null {
 /** The signed-in app route that shows one stored page. It is not a raw HTML response. */
 export function webviewRoute(asset: string): string | null {
   const parsed = webviewDetailsSchema.shape.asset.safeParse(asset);
-  return parsed.success ? `/w/${parsed.data}` : null;
+  return parsed.success ? `/w/${encodeURIComponent(parsed.data)}` : null;
 }
 
 export function parseWebviewRoute(pathname: string): string | null {
-  return /^\/w\/(sha256:[0-9a-f]{64})\/?$/.exec(pathname)?.[1] ?? null;
+  const segment = /^\/w\/([^/]+)\/?$/.exec(pathname)?.[1];
+  if (!segment) return null;
+  try {
+    const parsed = assetRefSchema.safeParse(decodeURIComponent(segment));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
 }
 
 const THEME_KEYS = ["--fg", "--bg", "--muted", "--accent", "--border", "--font", "--mono", "--radius"];

@@ -10,16 +10,20 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const MAX_PI_BRIDGE_SOCKET_PATH_BYTES = 100;
 
 export function parseAxoPiExtensionConfig(environment: NodeJS.ProcessEnv): AxoPiExtensionConfig | null {
-  const socketPath = environment.AXO_PI_BRIDGE_SOCKET;
+  const bridgeSocketPath = environment.AXO_PI_BRIDGE_SOCKET;
+  const axodSocketPath = environment.AXO_SOCKET;
   const piSessionFile = environment.AXO_PI_SESSION_FILE;
   const axoSessionId = environment.AXO_SESSION_ID;
   const axoPaneId = environment.AXO_PANE_ID;
   const bridgeToken = environment.AXO_PI_BRIDGE_TOKEN;
-  if (socketPath === undefined || piSessionFile === undefined || axoSessionId === undefined || axoPaneId === undefined || bridgeToken === undefined) return null;
-  if (!socketPath.startsWith("/") || socketPath.includes("\0") || Buffer.byteLength(socketPath, "utf8") > MAX_PI_BRIDGE_SOCKET_PATH_BYTES) return null;
+  if (bridgeSocketPath === undefined || axodSocketPath === undefined || piSessionFile === undefined || axoSessionId === undefined || axoPaneId === undefined || bridgeToken === undefined) return null;
+  for (const socket of [bridgeSocketPath, axodSocketPath]) {
+    if (!socket.startsWith("/") || socket.includes("\0") || Buffer.byteLength(socket, "utf8") > MAX_PI_BRIDGE_SOCKET_PATH_BYTES) return null;
+  }
+  if (bridgeSocketPath === axodSocketPath) return null;
   if (!piSessionFile.startsWith("/") || piSessionFile.includes("\0") || Buffer.byteLength(piSessionFile, "utf8") > 4096) return null;
   if (!UUID_PATTERN.test(axoSessionId) || !UUID_PATTERN.test(axoPaneId) || !UUID_PATTERN.test(bridgeToken)) return null;
-  return { socketPath, piSessionFile, axoSessionId, axoPaneId, bridgeToken };
+  return { bridgeSocketPath, axodSocketPath, piSessionFile, axoSessionId, axoPaneId, bridgeToken };
 }
 
 export { createAxoPiExtension, installAxoPiExtension, type AxoPiExtensionConfig } from "./extension.js";

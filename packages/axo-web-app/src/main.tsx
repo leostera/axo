@@ -1,5 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { parseWebviewRoute } from "@axo/protocol";
 import { CloudflareSignInApp } from "./cloudflare-sign-in-app";
 import { LandingPage } from "./landing-page";
 import { SharedSession } from "./chat/shared-session";
@@ -16,7 +17,7 @@ const isAppPath = path === "/app" || path.startsWith("/app/");
 const chatTestPath = "/__tests__/chat";
 const isChatTestPath = import.meta.env.DEV && (path === chatTestPath || path.startsWith(`${chatTestPath}/`));
 const sharedSessionId = /^\/s\/([A-Za-z0-9_-]{22})(?:\/[^/]+)?\/?$/.exec(path)?.[1];
-const agentPage = /^\/w\/(sha256:[0-9a-f]{64})\/?$/.exec(path)?.[1];
+const agentPage = parseWebviewRoute(path) ?? undefined;
 
 // A shared session scrolls as a document; set before the first paint so nothing moves.
 if (sharedSessionId) document.documentElement.classList.add("share-document");

@@ -69,6 +69,7 @@ test("/axo-share sent from an Axo client runs the command instead of reaching th
   assert.ok(sessionFile);
   for (const name of AXO_ENVIRONMENT) delete process.env[name];
   Object.assign(process.env, {
+    AXO_SOCKET: join(directory, "axod.sock"),
     AXO_PI_BRIDGE_SOCKET: join(directory, "bridge.sock"),
     AXO_PI_SESSION_FILE: sessionFile,
     AXO_SESSION_ID: axoSessionId,
@@ -152,7 +153,7 @@ test("/axo-share sent from an Axo client runs the command instead of reaching th
       : []);
 
   assert.deepEqual(await send("share", "11111111-2222-4333-8444-555555555555", "/axo-share"), { accepted: true });
-  await eventually("the /axo-share command to run", () => notices.some(notice => notice.includes("Sharing works in Pi sessions that Axo runs")));
+  await eventually("the /axo-share command to run", () => notices.some(notice => notice.includes("There is nothing to share yet")));
   assert.equal(faux.state.callCount, 0, "the model never saw /axo-share");
   assert.deepEqual(userTexts(), [], "/axo-share is not a user message");
 
