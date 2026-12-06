@@ -9,7 +9,14 @@ const messages: Record<string, string> = {
 };
 
 class UploadError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+  readonly status: number;
+  readonly code: string;
+  // Explicit fields: Node's type stripping (the model tests) has no parameter properties.
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
 }
 
 /** Every request, including status and abort, belongs to the same signed-in account. */
