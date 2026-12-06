@@ -2,6 +2,24 @@ import { SHARE_LIMITS, assetHexSchema, shareIdSchema, sharedSnapshotSchema, type
 import { assetKey } from "./keys";
 import { liveSnapshot, shareImagePrefix } from "./widgets";
 
+const MAX_FTYP_BYTES = 256;
+
+function heicHeader(bytes: Uint8Array): boolean {
+  if (bytes.length < 16) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const size = view.getUint32(0);
+  if (size < 16 || size > MAX_FTYP_BYTES || size > bytes.length || size % 4 !== 0) return false;
+  const brand = (i: number) => String.fromCharCode(...bytes.subarray(i, i + 4));
+  const heic = (s: string) => s === "heic" || s === "heix" || s === "hevc" || s === "hevx";
+  if (brand(4) !== "ftyp") return false;
+  const major = brand(8);
+  if (heic(major)) return true;
+  if (major !== "mif1" && major !== "msf1") return false;
+  // Offset 12 is the minor version, not a compatible brand.
+  for (let i = 16; i < size; i += 4) if (heic(brand(i))) return true;
+  return false;
+}
+
 /** Verify signatures, not just attacker-supplied upload MIME. No SVG or generic image types. */
 function rasterHeader(bytes: Uint8Array, mime: SharedImage["mimeType"]): boolean {
   const at = (i: number, text: string) => [...text].every((ch, j) => bytes[i + j] === ch.charCodeAt(0));
@@ -10,13 +28,13 @@ function rasterHeader(bytes: Uint8Array, mime: SharedImage["mimeType"]): boolean
     case "image/jpeg": return at(0, "\xff\xd8\xff");
     case "image/gif": return at(0, "GIF87a") || at(0, "GIF89a");
     case "image/webp": return at(0, "RIFF") && at(8, "WEBP");
-    case "image/heic": return at(4, "ftyp") && ["heic", "heix", "hevc", "hevx"].some(brand => at(8, brand));
+    case "image/heic": return heicHeader(bytes);
   }
 }
 
 export async function hasImageHeader(bucket: R2Bucket, accountId: string, hash: string, mime: SharedImage["mimeType"], size: number) {
   const key = assetKey(accountId, hash);
-  const prefix = await bucket.get(key, { range: { offset: 0, length: Math.min(12, size) } });
+  const prefix = await bucket.get(key, { range: { offset: 0, length: Math.min(mime === "image/heic" ? MAX_FTYP_BYTES : 12, size) } });
   return prefix?.size === size && rasterHeader(new Uint8Array(await prefix.arrayBuffer()), mime);
 }
 

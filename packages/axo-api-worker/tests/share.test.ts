@@ -316,6 +316,39 @@ test("only owned raster images become immutable share attachments; media limits 
   assert.equal((await read()).status, 404, "late writer cannot undo revocation");
 });
 
+test("mif1 with a compatible HEIC brand is a download, but generic ftyp and disguised SVG are refused", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const owner = await registeredDaemon(h);
+  const publish = async (bytes: string) => {
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    assert.equal((await fetch(new URL(`api/v1/account/assets/${hash}`, h.url), {
+      method: "PUT", headers: { ...owner.session.headers, "Content-Type": "image/heic", "X-Axo-Asset-Name": "photo.heic" }, body: bytes,
+    })).status, 201);
+    const image = { asset: `sha256:${hash}`, mimeType: "image/heic", name: "photo.heic", size: Buffer.byteLength(bytes) };
+    const reply = await owner.daemon.call(SHARE_PUBLISH_METHOD, { hostId: owner.hostId, hostGeneration: owner.hostGeneration,
+      snapshot: { ...snapshot, redaction: "none", messages: [{ ...snapshot.messages[0], images: [image] }] } });
+    return { hash, reply };
+  };
+  for (const bytes of [
+    "\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00avif",
+    "\x00\x00\x00\x10ftypmif1\x00\x00\x00\x00heic",
+    "\x00\x00\x00\x14ftypmif1heicavif",
+    "\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heic",
+    "<svg onload='alert(1)'>heic</svg>",
+  ]) assert.ok("error" in (await publish(bytes)).reply);
+  const bytes = "\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic";
+  const { hash, reply } = await publish(bytes);
+  assert.ok("result" in reply);
+  const { shareId } = sharePublishResultSchema.parse(reply.result);
+  const response = await fetch(new URL(`api/public-sessions/${shareId}/images/${hash}`, h.url));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/heic");
+  assert.match(response.headers.get("content-disposition") ?? "", /^attachment;/);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await response.text(), bytes);
+});
+
 test("a failed checksum after staging an image leaves no readable share; retry uses the same reservation", async t => {
   const h = await harness();
   t.after(() => h.close());

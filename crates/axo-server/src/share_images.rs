@@ -433,6 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn heic_requires_an_explicit_brand_inside_a_complete_ftyp_box() {
+        for header in [
+            &b"\0\0\0\x10ftypheic\0\0\0\0"[..],
+            &b"\0\0\0\x18ftypmif1\0\0\0\0mif1heic"[..],
+            &b"\0\0\0\x14ftypmsf1\0\0\0\0hevc"[..],
+        ] {
+            assert!(matches_header("image/heic", header));
+        }
+        for header in [
+            &b"\0\0\0\x14ftypmif1\0\0\0\0avif"[..],
+            &b"\0\0\0\x10ftypmif1\0\0\0\0heic"[..], // outside box
+            &b"\0\0\0\x14ftypmif1heicavif"[..],     // minor version is not a brand
+            &b"\0\0\0\x18ftypmif1\0\0\0\0heic"[..], // truncated
+            &b"<svg onload='alert(1)'>heic</svg>"[..],
+        ] {
+            assert!(!matches_header("image/heic", header));
+        }
+    }
+
+    #[test]
     fn reads_no_file_outside_the_catalogued_transcript_root_or_through_leaf_symlinks() {
         use std::fs;
         let tmp = std::env::temp_dir().join(axo_protocol::new_uuid_v4().unwrap());
@@ -453,19 +473,28 @@ mod tests {
     }
 }
 
+// Match the Worker's bounded signature check. Never interpret a subsequent box, payload,
+// or minor version as a compatible brand.
+fn heic_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if !(16..=256).contains(&size) || size > bytes.len() || size % 4 != 0 {
+        return false;
+    }
+    let heic = |brand: &[u8]| matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx");
+    let major = &bytes[8..12];
+    heic(major) || (matches!(major, b"mif1" | b"msf1") && bytes[16..size].chunks_exact(4).any(heic))
+}
+
 fn matches_header(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-        "image/heic" => {
-            bytes.get(4..8) == Some(b"ftyp")
-                && matches!(
-                    bytes.get(8..12),
-                    Some(b"heic" | b"heix" | b"hevc" | b"hevx")
-                )
-        }
+        "image/heic" => heic_header(bytes),
         _ => false,
     }
 }
