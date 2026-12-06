@@ -60,7 +60,7 @@ final class PhoneWorld {
   init(
     _ macs: [Mac], createsSession: SessionID? = 99, refusesPrompts: Bool = false,
     answers: Bool = true, draftStore: DraftTextStore? = nil,
-    uploadAsset: @escaping @Sendable (Data, String, String) async throws -> Attachment = { _, _, _ in
+    uploadAsset: @escaping @Sendable (ProtectedDraftFile, String, String) async throws -> Attachment = { _, _, _ in
       throw AxoClientError.invalidResponse("no uploads in this test")
     }
   ) {
@@ -791,7 +791,7 @@ final class PhoneWorkbenchTests: XCTestCase {
     let gate = AsyncGate()
     let world = PhoneWorld([studio], uploadAsset: { data, name, mimeType in
       await gate.wait()
-      return Attachment(asset: "sha256:" + String(repeating: "ab", count: 32), name: name, mimeType: mimeType, size: data.count)
+      return Attachment(asset: "sha256:" + String(repeating: "ab", count: 32), name: name, mimeType: mimeType, size: data.size)
     })
     try await world.start()
     let workbench = world.workbench!
@@ -832,7 +832,7 @@ final class PhoneWorkbenchTests: XCTestCase {
   func testAtMostEightFilesGoInOneMessage() async throws {
     let studio = Mac("Studio", online: true, sessions: [3])
     let world = PhoneWorld([studio], uploadAsset: { data, name, mimeType in
-      Attachment(asset: "sha256:" + String(repeating: "cd", count: 32), name: name, mimeType: mimeType, size: data.count)
+      Attachment(asset: "sha256:" + String(repeating: "cd", count: 32), name: name, mimeType: mimeType, size: data.size)
     })
     try await world.start()
     let workbench = world.workbench!

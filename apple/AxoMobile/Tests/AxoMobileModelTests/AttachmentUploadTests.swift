@@ -14,7 +14,11 @@ private actor Uploads {
     self.error = error
   }
 
-  func upload(_ data: Data, name: String, mimeType: String) throws -> Attachment {
+  private(set) var paths: [URL] = []
+
+  func upload(_ file: ProtectedDraftFile, name: String, mimeType: String) throws -> Attachment {
+    paths.append(file.url)
+    let data = try Data(contentsOf: file.url)
     inputs.append((data, name, mimeType))
     if failures > 0 {
       failures -= 1
@@ -50,6 +54,9 @@ final class AttachmentUploadTests: XCTestCase {
     try await eventually { phone.canSendDraft }
     let inputs = await uploads.inputs
     XCTAssertEqual(inputs.count, 3)
+    let paths = await uploads.paths
+    XCTAssertEqual(Set(paths).count, 1, "retry the same staged file")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(paths.first).path))
     XCTAssertTrue(inputs.allSatisfy { $0.0 == picture.data && $0.1 == picture.name && $0.2 == picture.mimeType })
     XCTAssertEqual(phone.attachments(for: selection).first?.id, id)
     XCTAssertFalse(phone.attachments(for: selection).first?.canRetry ?? true)
@@ -106,7 +113,11 @@ final class AttachmentUploadTests: XCTestCase {
     }
     let started = await uploads.count
     XCTAssertEqual(started, 1)
+    let paths = await uploads.paths
+    let staged = try XCTUnwrap(paths.first)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
     phone.detach(id)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
     try await Task.sleep(for: .milliseconds(120))
     let count = await uploads.count
     XCTAssertEqual(count, 1)
@@ -115,9 +126,9 @@ final class AttachmentUploadTests: XCTestCase {
 
   func testAnUncooperativeLateUploadCannotResurrectARemovedAttachment() async throws {
     let gate = AsyncGate()
-    let world = PhoneWorld([Mac("A", online: true)], uploadAsset: { data, name, mime in
+    let world = PhoneWorld([Mac("A", online: true)], uploadAsset: { file, name, mime in
       await gate.wait()
-      return Attachment(asset: "sha256:" + String(repeating: "ab", count: 32), name: name, mimeType: mime, size: data.count)
+      return Attachment(asset: "sha256:" + String(repeating: "ab", count: 32), name: name, mimeType: mime, size: file.size)
     })
     try await world.start()
     let phone = world.workbench!
@@ -134,9 +145,9 @@ final class AttachmentUploadTests: XCTestCase {
   func testAnUploadingDraftCanMoveHostsWithoutStrandingItsSpinner() async throws {
     let a = Mac("A", online: true), b = Mac("B", online: true)
     let gate = AsyncGate()
-    let world = PhoneWorld([a, b], uploadAsset: { data, name, mime in
+    let world = PhoneWorld([a, b], uploadAsset: { file, name, mime in
       await gate.wait()
-      return Attachment(asset: "sha256:" + String(repeating: "ab", count: 32), name: name, mimeType: mime, size: data.count)
+      return Attachment(asset: "sha256:" + String(repeating: "ab", count: 32), name: name, mimeType: mime, size: file.size)
     })
     try await world.start()
     let phone = world.workbench!
@@ -159,10 +170,16 @@ final class AttachmentUploadTests: XCTestCase {
     let world = try await world(uploads)
     let phone = world.workbench!
     let selection = try XCTUnwrap(phone.selection)
-    phone.attach([(Data(count: Attachment.maxBytes + 1), "huge.bin", "application/octet-stream", nil)])
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data().write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let handle = try FileHandle(forWritingTo: url)
+    try handle.truncate(atOffset: UInt64(Attachment.maxBytes + 1))
+    try handle.close()
+    phone.attach([(.copy(from: url), "huge.bin", "application/octet-stream", nil)])
     let file = try XCTUnwrap(phone.attachments(for: selection).first)
     XCTAssertFalse(file.canRetry)
-    XCTAssertEqual(file.state, .failed("Files can be at most 100 MB."))
+    XCTAssertEqual(file.state, .failed("Files can be at most 5 GiB."))
     phone.retryUpload(file.id)
     let count = await uploads.count
     XCTAssertEqual(count, 0)

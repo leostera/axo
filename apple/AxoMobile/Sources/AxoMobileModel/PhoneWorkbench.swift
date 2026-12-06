@@ -206,18 +206,18 @@ public final class PhoneWorkbench {
   public private(set) var isSending = false
   /// The files in each chat's box (RFD0030), uploading or ready, kept like the words.
   private var draftFiles: [Selection: [DraftAttachment]] = [:]
-  /// Original bytes stay only in memory until success or removal, so a failed upload can retry.
+  /// Keep the protected file and its reservation across retry batches until success or removal.
   @ObservationIgnored private var uploads: [UUID: DraftUpload] = [:]
   @ObservationIgnored var uploadRetryDelays: [Duration] = [.seconds(1), .seconds(3)]
   private struct DraftUpload: Sendable {
-    let data: Data
+    let file: ProtectedDraftFile
     let name: String
     let mimeType: String
     var generation = UUID()
     var task: Task<Void, Never>?
   }
   /// Puts a file in the account's assets; what a prompt names it by.
-  private let uploadAsset: @Sendable (Data, String, String) async throws -> Attachment
+  private let uploadAsset: @Sendable (ProtectedDraftFile, String, String) async throws -> Attachment
 
   private let feed: any AccountFeed
   private let account: AccountSession
@@ -233,7 +233,7 @@ public final class PhoneWorkbench {
     hosts: HostsModel, feed: any AccountFeed, account: AccountSession,
     draftStore: DraftTextStore? = nil,
     reconnectDelays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(5), .seconds(15)],
-    uploadAsset: @escaping @Sendable (Data, String, String) async throws -> Attachment = { _, _, _ in
+    uploadAsset: @escaping @Sendable (ProtectedDraftFile, String, String) async throws -> Attachment = { _, _, _ in
       throw AxoClientError.invalidResponse("attachments are unavailable here")
     },
     makeWorkbench: @escaping @MainActor (RemoteHost) -> HostWorkbenchModel
@@ -704,18 +704,31 @@ public final class PhoneWorkbench {
 
   /// Puts files in the open chat's box and uploads each to the account at once.
   public func attach(_ files: [(data: Data, name: String, mimeType: String, thumbnail: Data?)]) {
+    attach(files.map { (DraftFile.stage($0.data), $0.name, $0.mimeType, $0.thumbnail) })
+  }
+
+  public typealias ImportedFile = (source: DraftFile, name: String, mimeType: String, thumbnail: Data?)
+
+  public func attach(_ files: [ImportedFile]) {
     guard let selection else { return }
     let room = Attachment.maxPerPrompt - attachments(for: selection).count
     if files.count > room { current?.report("A message can carry at most \(Attachment.maxPerPrompt) files.") }
     for file in files.prefix(max(0, room)) {
-      let tooLarge = file.data.count > Attachment.maxBytes
-      let draft = DraftAttachment(
-        id: UUID(), name: Attachment.safeName(file.name), mimeType: Attachment.storedType(file.mimeType),
-        size: file.data.count, thumbnail: file.thumbnail,
-        state: tooLarge ? .failed("Files can be at most 100 MB.") : .uploading, retryable: !tooLarge)
+      let id = UUID(), name = Attachment.safeName(file.name), mimeType = Attachment.storedType(file.mimeType)
+      let size: Int, state: DraftAttachment.State
+      switch file.source {
+      case .failed(let bytes, let reason):
+        size = bytes
+        state = .failed(reason)
+        current?.report(reason)
+      case .staged(let source):
+        size = source.size
+        state = .uploading
+        uploads[id] = DraftUpload(file: source, name: name, mimeType: mimeType)
+      }
+      let draft = DraftAttachment(id: id, name: name, mimeType: mimeType, size: size, thumbnail: file.thumbnail,
+        state: state, retryable: uploads[id] != nil)
       draftFiles[selection, default: []].append(draft)
-      guard !tooLarge else { continue }
-      uploads[draft.id] = DraftUpload(data: file.data, name: draft.name, mimeType: draft.mimeType)
       startUpload(draft.id)
     }
   }
@@ -738,17 +751,16 @@ public final class PhoneWorkbench {
     input.task?.cancel()
     input.generation = UUID()
     let generation = input.generation
-    let data = input.data, name = input.name, mimeType = input.mimeType
+    let file = input.file, name = input.name, mimeType = input.mimeType
     let upload = uploadAsset, delays = uploadRetryDelays
     draftFiles[location.selection]?[location.index].state = .uploading
     input.task = Task { [weak self] in
-      // AssetsClient uses a content-addressed PUT: retrying these same bytes is idempotent.
       for attempt in 0...delays.count {
         guard self?.uploads[id]?.generation == generation else { return }
         do {
           if attempt > 0 { try await Task.sleep(for: delays[attempt - 1]) }
           try Task.checkCancellation()
-          let attachment = try await upload(data, name, mimeType)
+          let attachment = try await upload(file, name, mimeType)
           try Task.checkCancellation()
           self?.finishUpload(id, generation: generation, state: .ready(attachment))
           return
@@ -796,7 +808,7 @@ public final class PhoneWorkbench {
     guard uploads[id]?.generation == generation, let location = attachmentLocation(id) else { return }
     // Locate by attachment identity: choosing another host may have moved its draft while uploading.
     draftFiles[location.selection]?[location.index].state = state
-    if case .ready = state { uploads[id] = nil }
+    if case .ready = state { uploads.removeValue(forKey: id)?.file.remove() }
     else { uploads[id]?.task = nil }
   }
 
@@ -805,7 +817,7 @@ public final class PhoneWorkbench {
     guard let selection else { return }
     guard attachments(for: selection).contains(where: { $0.id == id }) else { return }
     uploads[id]?.task?.cancel()
-    uploads[id] = nil
+    uploads.removeValue(forKey: id)?.file.remove()
     draftFiles[selection]?.removeAll { $0.id == id }
     if draftFiles[selection]?.isEmpty == true { draftFiles[selection] = nil }
   }
