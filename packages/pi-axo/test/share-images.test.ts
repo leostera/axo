@@ -27,6 +27,24 @@ test("image-only native prompts keep attachment order and exact metadata, never 
   assert.deepEqual(calls[1], [{ entryId: "u", index: 1 }], "post-approval store takes the actual inline block index");
 });
 
+test("literal attachment prose stays text; Windows marker locations never leave the transcript", async () => {
+  const prose = "[Attached image: example]\n[Attached file: example (image/png, 10 KB) at C:\\notes.png]";
+  const windows = "C:\\Users\\person\\Axo cache\\photo.heic";
+  for (const marker of [
+    `[Attached image: ${photo.name} at ${windows} axo-asset:${photo.asset}]`,
+    `[Attached file: ${photo.name} (image/heic, 5.7 MB) at ${windows} axo-asset:${photo.asset}]`,
+  ]) {
+    const plan = prepareSharedMessages([entry("u", "user", prose + "\n" + marker)]);
+    const prepared = await prepareShareMedia(plan, false, async selectors => {
+      assert.deepEqual(selectors, [{ entryId: "u", index: 0, asset: photo.asset }]);
+      return { images: [photo] };
+    });
+    assert.equal(prepared.messages[0]?.text, prose);
+    assert.deepEqual(prepared.messages[0]?.images, [photo]);
+    assert.throws(() => prepareSharedMessages([entry("u", "user", marker.replace(photo.asset, "sha256:broken"))]), /invalid/);
+  }
+});
+
 test("tool-result and assistant images stay on their own pieces, even for an orphaned tool result", async () => {
   const entries = [entry("a", "assistant", [block, { type: "reasoning", text: "Recorded note" }, { type: "toolCall", id: "c", name: "read" }, block]),
     entry("r", "toolResult", [block], { toolCallId: "c", toolName: "read" }),

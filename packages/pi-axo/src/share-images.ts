@@ -43,8 +43,11 @@ export function inlineImage(block: Record<string, unknown>, entryId: string | un
 /** Native markers name the asset but their size is rounded. Never open the path in a message. */
 export function nativeImages(text: string, entryId: string | undefined, index: number, images: ImageSource[]): string {
   return text.split("\n").filter(line => {
-    const image = /^\[Attached image: (.+?) at \/.* axo-asset:(sha256:[a-f0-9]{64})\]$/.exec(line);
-    const file = /^\[Attached file: (.+) \((image\/[^,()]+), [^()]+\) at \/.* axo-asset:(sha256:[a-f0-9]{64})\]$/.exec(line);
+    // Marker-like prose is ordinary text. The location in an actual marker is opaque:
+    // only the recorded block and asset hash go to axod, never a path to open.
+    if (!line.includes(" axo-asset:")) return true;
+    const image = /^\[Attached image: (.+?) at .+ axo-asset:(sha256:[a-f0-9]{64})\]$/.exec(line);
+    const file = /^\[Attached file: (.+) \((image\/[^,()]+), [^()]+\) at .+ axo-asset:(sha256:[a-f0-9]{64})\]$/.exec(line);
     if (!image && !file) {
       if (line.startsWith("[Attached image:") || /^\[Attached file: .* \(image\//.test(line)) invalid();
       return true;
