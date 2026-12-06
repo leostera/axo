@@ -1,7 +1,7 @@
 import AxoProtocol
 import Foundation
 
-/// One interactive page stored for a `webview` tool result. The HTML stays in the account's assets.
+/// One interactive page stored for a widget tool result. The HTML stays in the account's assets.
 public struct AgentPage: Equatable, Sendable {
   public let hex: String
   public let title: String
@@ -10,7 +10,7 @@ public struct AgentPage: Equatable, Sendable {
   public let byteCount: Int
 
   public var asset: String { "sha256:\(hex)" }
-  public var openURL: URL { URL(string: "https://axo.leostera.dev/w/sha256:\(hex)")! }
+  public var openURL: URL { URL(string: "https://axo.leostera.dev/w/\(hex)")! }
 
   public static func parse(_ value: JSONValue?) -> AgentPage? {
     guard value?["webview"]?.numberValue == 1,
@@ -26,7 +26,7 @@ public struct AgentPage: Equatable, Sendable {
 
   public static func shownHeight(_ reported: Double, reserved: Int) -> Int {
     guard reported.isFinite else { return min(4_000, max(40, reserved)) }
-    return min(4_000, max(40, Int(reported.rounded())))
+    return Int(min(4_000, max(40, reported.rounded())))
   }
 
   public static func openLink(_ value: String) -> URL? {
@@ -48,7 +48,6 @@ public struct AgentPage: Equatable, Sendable {
 
   private static func whole(_ value: Double?, min: Int, max: Int) -> Int? {
     guard let value, value.isFinite, value.rounded() == value else { return nil }
-    let whole = Int(value)
-    return (min...max).contains(whole) ? whole : nil
+    return (Double(min)...Double(max)).contains(value) ? Int(value) : nil
   }
 }

@@ -1,6 +1,8 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 import { Markdown, Redactable } from "./message-views.tsx";
+import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
+import { WidgetFrame } from "./widget-frame.tsx";
 import { Icon, toolIcon } from "./icons.tsx";
 import type { ToolActivity, ToolKind, ToolStatus } from "./transcript.ts";
 import "./shared-session.css";
@@ -14,6 +16,7 @@ interface SharedSessionSnapshot {
   readonly emoji: string | null;
   readonly model: { readonly provider: string; readonly id: string; readonly name: string } | null;
   readonly publishedAt: string;
+  readonly redaction: "none" | "redacted";
   readonly messages: readonly SharedMessage[];
 }
 
@@ -36,7 +39,10 @@ function parseTool(value: unknown): ToolActivity | null | undefined {
       !toolStatuses.has(value.status as ToolStatus) || typeof value.output !== "string" ||
       typeof value.outputTruncated !== "boolean" || !optionalString(value.callId) ||
       !optionalString(value.subtitle) || !optionalString(value.command)) return undefined;
+  const page = value.page === undefined ? null : webviewDetailsSchema.safeParse(value.page);
+  if (page && !page.success) return undefined;
   return {
+    page: page?.data,
     callId: value.callId, name: value.name, kind: value.kind as ToolKind, subtitle: value.subtitle,
     command: value.command, status: value.status as ToolStatus, output: value.output, outputTruncated: value.outputTruncated,
   };
@@ -69,7 +75,7 @@ export function parseSnapshot(value: unknown): SharedSessionSnapshot | null {
       typeof value.publishedAt !== "string" || !Array.isArray(value.messages) ||
       !(value.emoji === undefined || typeof value.emoji === "string")) return null;
   const model = parseModel(value.model);
-  if (model === undefined) return null;
+  if (model === undefined || (value.redaction !== undefined && value.redaction !== "redacted" && value.redaction !== "none")) return null;
   const messages = value.messages.map(parseMessage);
   if (messages.some(message => message === null)) return null;
   return {
@@ -77,6 +83,7 @@ export function parseSnapshot(value: unknown): SharedSessionSnapshot | null {
     emoji: (value.emoji as string | undefined) ?? emojiFromTitleTool(messages as SharedMessage[]),
     model,
     publishedAt: value.publishedAt,
+    redaction: value.redaction ?? "redacted",
     messages: messages as SharedMessage[],
   };
 }
@@ -110,6 +117,7 @@ function inlinedSnapshot(shareId: string): SharedSessionSnapshot | null {
 // ---- the conversation, as turns ----
 
 type Turn =
+  | { kind: "widget"; key: string; page: WebviewDetails }
   | { kind: "user" | "assistant"; key: string; blocks: MarkdownBlock[]; timestamp: number | null }
   | { kind: "steps"; key: string; tools: { key: string; tool: ToolActivity }[] };
 
@@ -118,6 +126,10 @@ function turnsOf(messages: readonly SharedMessage[]): Turn[] {
   for (const message of messages) {
     if (message.role === "tool") {
       if (message.tool.name === TITLE_TOOL) continue;
+      if (message.tool.page && message.tool.status === "completed") {
+        turns.push({ kind: "widget", key: message.id, page: message.tool.page });
+        continue;
+      }
       const last = turns[turns.length - 1];
       const step = { key: message.id, tool: message.tool };
       if (last?.kind === "steps") last.tools.push(step);
@@ -232,7 +244,7 @@ function Steps({ tools }: { tools: { key: string; tool: ToolActivity }[] }) {
 function Header({ snapshot, turns }: { snapshot: SharedSessionSnapshot; turns: Turn[] }) {
   const times = snapshot.messages.map(message => message.timestamp).filter((at): at is number => at !== null);
   const took = times.length > 1 ? duration(Math.max(...times) - Math.min(...times)) : null;
-  const toolCalls = turns.reduce((count, turn) => count + (turn.kind === "steps" ? turn.tools.length : 0), 0);
+  const toolCalls = turns.reduce((count, turn) => count + (turn.kind === "steps" ? turn.tools.length : turn.kind === "widget" ? 1 : 0), 0);
   const published = new Date(snapshot.publishedAt);
   const facts = [
     <time key="date" dateTime={published.toISOString()} title={fullFormat.format(published)}>{dateFormat.format(published)}</time>,
@@ -249,13 +261,13 @@ function Header({ snapshot, turns }: { snapshot: SharedSessionSnapshot; turns: T
       <p className="share-facts">{facts.flatMap((fact, at) => at ? [<span key={`dot${at}`} aria-hidden="true"> · </span>, fact] : [fact])}</p>
       <p className="share-note">
         <Icon name="info" size={14} />
-        A Pi session from Axo. Secrets and private paths were redacted on the Mac before it was published.
+        A Pi session from Axo. {snapshot.redaction === "none" ? "Published without redaction." : "Secrets and private paths were redacted on the Mac before it was published."}
       </p>
     </header>
   );
 }
 
-function TurnView({ turn, assistantName }: { turn: Turn; assistantName: string }) {
+function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName: string; shareId: string }) {
   switch (turn.kind) {
     case "user":
       return (
@@ -271,6 +283,7 @@ function TurnView({ turn, assistantName }: { turn: Turn; assistantName: string }
           <Markdown blocks={turn.blocks} />
         </article>
       );
+    case "widget": return <WidgetFrame page={turn.page} shareId={shareId} />;
     case "steps":
       return <div className="share-turn share-steps-turn"><Steps tools={turn.tools} /></div>;
   }
@@ -327,7 +340,7 @@ export function SharedSession({ shareId }: { shareId: string }) {
   useEffect(() => {
     if (snapshot) return;
     let active = true;
-    void fetch(`/api/public-sessions/${encodeURIComponent(shareId)}`, { headers: { Accept: "application/json" } })
+    void fetch(`/api/public-sessions/${encodeURIComponent(shareId)}`, { credentials: "omit", headers: { Accept: "application/json" } })
       .then(async response => {
         if (!response.ok) throw new Error("Shared session not found");
         const parsed = parseSnapshot(await response.json());
@@ -355,7 +368,7 @@ export function SharedSession({ shareId }: { shareId: string }) {
       <main className="share-column">
         <Header snapshot={snapshot} turns={turns} />
         <section className="share-transcript" aria-label="Conversation">
-          {turns.map(turn => <TurnView key={turn.key} turn={turn} assistantName={assistantName} />)}
+          {turns.map(turn => <TurnView key={turn.key} turn={turn} shareId={shareId} assistantName={assistantName} />)}
         </section>
         <footer className="share-footer">
           <span>Shared from <a href="/">Axo</a>, your agents on your Macs, from anywhere.</span>

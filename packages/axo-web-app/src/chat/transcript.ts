@@ -1,4 +1,5 @@
 import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
+import { parseShareStatus, type ShareStatus } from "./share-status.ts";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 
 /**
@@ -57,7 +58,7 @@ export interface ChatFile {
   readonly hex: string;
 }
 
-export type ChatRole = "user" | "assistant" | "thinking" | "tool" | "notice" | "warning";
+export type ChatRole = "user" | "assistant" | "thinking" | "tool" | "notice" | "warning" | "share";
 
 export interface ChatMessage {
   /** Stable across reloads: the event that made it. */
@@ -69,6 +70,7 @@ export interface ChatMessage {
    */
   readonly key: string;
   readonly role: ChatRole;
+  readonly share?: ShareStatus;
   readonly text: string;
   readonly blocks: MarkdownBlock[];
   /** Milliseconds since 1970, as Pi recorded it. */
@@ -148,6 +150,7 @@ export interface QueuedPrompt {
 /** A record as the conversation sees it: a message, a client's receipt or queued prompt, or nothing to show. */
 type Entry =
   | { kind: "message"; id: string; message: Record<string, unknown> }
+  | { kind: "share"; status: ShareStatus }
   | { kind: "receipt"; commandId: string }
   | { kind: "queued"; prompt: QueuedPrompt }
   | { kind: "compaction"; id: string }
@@ -163,6 +166,10 @@ export function entryOf(record: TranscriptRecord): Entry {
     return { kind: "other" };
   }
   const entry = asObject(value);
+  if (entry?.type === "custom" && entry.customType === "axo_share_status") {
+    const status = parseShareStatus(asObject(entry.data));
+    return status ? { kind: "share", status } : { kind: "other" };
+  }
   if (entry?.type === "compaction") return { kind: "compaction", id: typeof entry.id === "string" ? entry.id : `#${record.cursor}` };
   if (entry?.type === "custom" && entry.customType === RECEIPT_ENTRY) {
     const commandId = asObject(entry.data)?.commandId;
@@ -325,6 +332,13 @@ export class ChatTranscript {
       if (!this.queued.some(prompt => prompt.commandId === entry.prompt.commandId)) {
         this.queued = [...this.queued, entry.prompt];
       }
+      return;
+    }
+    if (entry.kind === "share") {
+      const id = `share:${entry.status.operationId}`;
+      const message: ChatMessage = { id, key: id, role: "share", text: entry.status.label, share: entry.status, blocks: [], timestamp: null, tool: null, images: [] };
+      const index = this.messages.findIndex(candidate => candidate.id === id);
+      if (index < 0) this.messages.push(message); else this.messages[index] = message;
       return;
     }
     if (entry.kind === "compaction") {

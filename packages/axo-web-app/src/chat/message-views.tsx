@@ -6,7 +6,7 @@ import { pendingLabel } from "./pi-controls.ts";
 import { Icon } from "./icons.tsx";
 import { highlight } from "./highlight.ts";
 import { ToolCard } from "./tool-views.tsx";
-import { WebviewFrame } from "./webview-frame.tsx";
+import { WidgetFrame } from "./widget-frame.tsx";
 import { webviewRoute } from "@axo/protocol";
 import type { ToolGroupPlace } from "./tool-groups.ts";
 import { noteRender } from "./render-count.ts";
@@ -161,7 +161,7 @@ function Timestamp({ milliseconds }: { milliseconds: number }) {
   return <time className="message-time" dateTime={date.toISOString()} title={date.toLocaleString()}>{relativeTime(milliseconds)}</time>;
 }
 
-function CopyButton({ text }: { text: string }) {
+function CopyButton({ text, subject = "response" }: { text: string; subject?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -173,7 +173,7 @@ function CopyButton({ text }: { text: string }) {
     }
   };
   return (
-    <button className="plain-icon-button" onClick={() => void copy()} aria-label={copied ? "Copied response" : "Copy response"}>
+    <button className="plain-icon-button" onClick={() => void copy()} aria-label={`${copied ? "Copied" : "Copy"} ${subject}`}>
       <Icon name={copied ? "check" : "copy"} size={17} />
     </button>
   );
@@ -246,12 +246,22 @@ export const MessageView = memo(function MessageView({ message, working, live = 
           {text(true)}
         </div>
       );
+    case "share": {
+      const share = message.share;
+      if (!share) return null;
+      return <section className="share-status" aria-label="Session share" aria-live="polite">
+        <strong>{share.label}</strong>
+        <span>{share.redacted ? "With redaction" : "Without redaction"}</span>
+        {share.error && <p>{share.error}</p>}
+        {share.url && <div><a href={share.url} target="_blank" rel="noopener noreferrer">Open</a> <CopyButton text={share.url} subject="link" /></div>}
+      </section>;
+    }
     case "notice":
     case "warning":
       return <div className={`message transcript-notice${message.role === "warning" ? " transcript-warning" : ""}${entering}`}>{message.text}</div>;
     case "tool":
       if (message.tool?.page && message.tool.status === "completed") {
-        return <WebviewFrame page={message.tool.page} openHref={webviewRoute(message.tool.page.asset) ?? undefined} />;
+        return <WidgetFrame page={message.tool.page} openHref={webviewRoute(message.tool.page.asset) ?? undefined} />;
       }
       return message.tool ? <ToolCard tool={message.tool} working={working} enter={enter} group={group} /> : null;
   }

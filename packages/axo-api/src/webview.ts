@@ -45,6 +45,7 @@ export const WEBVIEW_CSP = [
 ].join("; ");
 
 export interface WebviewTheme {
+  reducedMotion: boolean;
   scheme: "light" | "dark";
   vars: Record<string, string>;
 }
@@ -66,17 +67,18 @@ export function webviewOpenUrl(value: unknown): string | null {
   }
 }
 
-/** The signed-in app route that shows one stored page. It is not a raw HTML response. */
+/** The standalone sandbox, not a raw HTML response. */
 export function webviewRoute(asset: string): string | null {
   const parsed = webviewDetailsSchema.shape.asset.safeParse(asset);
-  return parsed.success ? `/w/${encodeURIComponent(parsed.data)}` : null;
+  return parsed.success ? `/w/${parsed.data.slice(7)}` : null;
 }
 
 export function parseWebviewRoute(pathname: string): string | null {
   const segment = /^\/w\/([^/]+)\/?$/.exec(pathname)?.[1];
   if (!segment) return null;
   try {
-    const parsed = assetRefSchema.safeParse(decodeURIComponent(segment));
+    const decoded = decodeURIComponent(segment);
+    const parsed = assetRefSchema.safeParse(decoded.startsWith("sha256:") ? decoded : `sha256:${decoded}`);
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -99,19 +101,45 @@ export function webviewTheme(value: unknown): WebviewTheme | null {
     }
   }
   vars["--bg"] ??= "transparent";
-  return { scheme, vars };
+  return { scheme, vars, reducedMotion: (value as { reducedMotion?: unknown }).reducedMotion === true };
 }
 
 /** Script that matches the app's colours, reports height, and asks the client to open links. */
 export function webviewBootstrap(theme: WebviewTheme): string {
   const encoded = JSON.stringify(theme).replaceAll("<", "\\u003c");
-  return `<script>(function(){const theme=${encoded};const root=document.documentElement;function apply(next){if(!next||(next.scheme!=="light"&&next.scheme!=="dark"))return;root.style.colorScheme=next.scheme;const vars=next.vars||{};for(const key of Object.keys(vars)){if(key.startsWith("--")&&typeof vars[key]==="string")root.style.setProperty(key,vars[key]);}}apply(theme);addEventListener("message",function(event){const data=event.data;if(!data||data.axo!=="theme")return;apply(data);});function report(){parent.postMessage({axo:"size",height:Math.ceil(root.getBoundingClientRect().height)},"*");}if(window.ResizeObserver)new ResizeObserver(report).observe(root);addEventListener("load",report);report();document.addEventListener("click",function(event){const link=event.target&&event.target.closest&&event.target.closest("a");if(!link)return;event.preventDefault();let url;try{url=new URL(link.href);}catch(error){return;}if(url.protocol==="https:")parent.postMessage({axo:"open",url:url.toString()},"*");},true);const style=document.createElement("style");style.textContent="html,body{margin:0;background:transparent;color:var(--fg,#111);font:16px/1.45 var(--font,system-ui)}img,svg,canvas{max-width:100%}";(document.head||root).prepend(style);})();</script>`;
+  return `<script>(() => {
+    const root = document.documentElement;
+    const widget = window.axoWidget = {};
+    function apply(theme) {
+      if (!theme || !["light","dark"].includes(theme.scheme)) return;
+      root.style.colorScheme = theme.scheme;
+      for (const key of ${JSON.stringify(THEME_KEYS)}) {
+        if (typeof theme.vars?.[key] === "string") root.style.setProperty(key, theme.vars[key]);
+      }
+      const previous = widget.environment;
+      const next = { version: 1, colorScheme: theme.scheme, reducedMotion: theme.reducedMotion === true };
+      if (previous?.colorScheme === next.colorScheme && previous.reducedMotion === next.reducedMotion) return;
+      widget.environment = Object.freeze(next);
+      window.dispatchEvent(new CustomEvent("axo:environment", { detail: next }));
+    }
+    apply(${encoded});
+    addEventListener("message", event => {
+      if (event.source === parent && event.data?.axo === "theme") apply(event.data);
+    });
+    function report() { parent.postMessage({ axo: "size", height: Math.ceil(root.getBoundingClientRect().height) }, "*"); }
+    new ResizeObserver(report).observe(root);
+    addEventListener("load", report);
+    document.addEventListener("click", event => {
+      const link = event.target.closest?.("a");
+      if (!link) return;
+      event.preventDefault();
+      if (link.protocol === "https:") parent.postMessage({ axo: "open", url: link.href }, "*");
+    }, true);
+  })();</script>`;
 }
 
-/** The asset's HTML plus the client's bootstrap and policy. The page can change the script; clients still treat its messages as untrusted. */
+/** Install policy and presentation before *any* supplied markup, including a full document. */
 export function webviewDocument(html: string, theme: WebviewTheme): string {
-  const head = `<meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">${webviewBootstrap(theme)}`;
-  if (/<head[\s>]/i.test(html)) return html.replace(/<head[^>]*>/i, (match) => `${match}${head}`);
-  if (/<html[\s>]/i.test(html)) return html.replace(/<html[^>]*>/i, (match) => `${match}<head>${head}</head>`);
-  return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`;
+  const style = "<style>html,body{margin:0;background:var(--bg,transparent);color:var(--fg);font:16px/1.45 var(--font,system-ui)}a{color:var(--accent)}img,svg,canvas{max-width:100%}</style>";
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${WEBVIEW_CSP}">${style}${webviewBootstrap(theme)}${html}`;
 }

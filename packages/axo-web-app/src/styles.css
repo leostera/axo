@@ -1067,5 +1067,16 @@ a.link:hover { text-decoration: underline; }
 .agent-page-fallback { color: var(--secondary); }
 .agent-page-open { position: absolute; top: 0; right: 0; color: var(--blue); font-size: 12px; opacity: 0; }
 .agent-page:hover .agent-page-open, .agent-page-open:focus { opacity: 1; }
-.agent-page-route { min-height: 100%; padding: 16px; background: var(--bg); color: var(--text); }
-.agent-page-route iframe { min-height: 70vh; }
+.agent-page-route { position: fixed; inset: 0; background: var(--bg); color: var(--text); }
+.agent-page-route iframe { display: block; width: 100%; height: 100%; border: 0; }
+.widget-credit {
+  position: absolute; top: max(6px, env(safe-area-inset-top)); left: max(6px, env(safe-area-inset-left));
+  padding: 3px 7px; border-radius: 1em; font: 600 11px/1.4 system-ui; text-decoration: none;
+  background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--separator);
+}
+.agent-page-route .agent-page-fallback { margin: 36px 8px; }
+
+.share-status { display: grid; gap: 6px; padding: 12px; border-radius: 12px; background: var(--surface); color: var(--text); }
+.share-status span { font-size: 13px; }
+.share-status p { margin: 0; }
+.share-status div { display: flex; align-items: center; gap: 8px; }

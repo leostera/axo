@@ -20,7 +20,7 @@ import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf
 import { ChatWorkbench, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
-  const document = webviewDocument("<p>graph</p>", { scheme: "dark", vars: { "--bg": "transparent" } });
+  const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
   assert.match(document, /default-src 'none'/);
   assert.match(document, /cdn\.jsdelivr\.net/);
   assert.equal(document.includes("</script><script>"), false);
@@ -28,6 +28,32 @@ test("an agent page is sandboxed and cannot open a non-https URL", () => {
   assert.equal(webviewOpenUrl("javascript:alert(1)"), null);
   assert.equal(clampWebviewHeight(9_000, 320), 4_000);
   assert.equal(clampWebviewHeight("tall", 320), 320);
+});
+
+test("share records replay into one status at the original position, not an assistant turn", () => {
+  const operationId = "12345678-1234-1234-1234-123456789abc";
+  const shareId = "AbCdEfGhIjKlMnOpQrStUv", url = `https://example.test/s/${shareId}/stars`;
+  const status = (cursor: number, stage: string, extra = {}) => ({ cursor, id: null, format: "pi/3",
+    line: JSON.stringify({ type: "custom", customType: "axo_share_status", data: { operationId, stage, redacted: false, ...extra } }),
+  });
+  const preparing = status(1, "preparing"), approval = status(3, "awaitingApproval"), shared = status(4, "shared", { url, shareId });
+  const transcript = new ChatTranscript();
+  transcript.append([approval, shared]);
+  transcript.prepend([preparing, said(2, "user", "Another message")]);
+  transcript.append([approval, shared]);
+  assert.deepEqual(transcript.messages.map(m => m.role), ["share","user"]);
+  assert.equal(transcript.messages[0]?.share?.url, url);
+  transcript.cut(3);
+  assert.equal(transcript.messages[0]?.share?.url, null);
+  assert.equal(transcript.messages[0]?.share?.label, "Waiting for publication approval");
+  assert.equal(transcript.question, null, "status alone cannot create an approval");
+  for (const stage of ["failed","cancelled","uncertain"]) {
+    transcript.append([status(transcript.lastCursor + 1, stage, { url, shareId, error: "Could not reach host" })]);
+    assert.equal(transcript.messages.length, 2);
+    assert.equal(transcript.messages[0]?.share?.url, null);
+  }
+  transcript.append([status(transcript.lastCursor + 1, "shared", { url: "javascript:alert(1)", shareId })]);
+  assert.equal(transcript.messages[0]?.share?.url, null);
 });
 
 test("terminal-only and untitled prompts never manufacture remote question cards", () => {

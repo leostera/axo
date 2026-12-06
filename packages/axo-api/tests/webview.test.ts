@@ -5,8 +5,8 @@ import { parseWebviewRoute, webviewRoute } from "../src/webview.ts";
 const asset = `sha256:${"ab".repeat(32)}`;
 
 test("agent page routes survive URL path normalization without becoming chat routes", () => {
-  assert.equal(webviewRoute(asset), `/w/sha256%3A${"ab".repeat(32)}`);
-  for (const path of [`/w/${asset}`, webviewRoute(asset)!, webviewRoute(asset)!.replace("%3A", "%3a")]) {
+  assert.equal(webviewRoute(asset), `/w/${"ab".repeat(32)}`);
+  for (const path of [`/w/${asset}`, webviewRoute(asset)!, `/w/${encodeURIComponent(asset)}`, `/w/${encodeURIComponent(asset).replace("%3A", "%3a")}`]) {
     assert.equal(parseWebviewRoute(path), asset);
     assert.equal(parseWebviewRoute(`${path}/`), asset);
   }

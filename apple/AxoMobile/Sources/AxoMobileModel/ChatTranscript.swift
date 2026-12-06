@@ -215,6 +215,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
 
   /// Stable across reloads: the record that made it.
   public let id: String
+  public var share: ShareStatus?
   public let role: Role
   public let text: String
   /// Prose roles, parsed once here and not each time the screen redraws.
@@ -333,6 +334,20 @@ public struct ChatTranscript: Equatable, Sendable {
   public mutating func prepend(older page: ChatTranscript) {
     let first = firstCursor ?? .max
     guard page.lastCursor < first, !page.records.isEmpty else { return }
+    // Stages on both sides of a page boundary occupy the original row, with the newest value.
+    // Replay this uncommon overlap so queued-prompt offsets still refer to the right messages.
+    let previousShares = Set(page.messages.compactMap { $0.share?.operationID })
+    if !previousShares.isEmpty && messages.contains(where: { $0.share.map { previousShares.contains($0.operationID) } == true }) {
+      let newer = records
+      var joined = page
+      joined.toolOutput = toolOutput
+      joined.append(newer)
+      joined.live = live
+      joined.question = question
+      joined.activity = activity
+      self = joined
+      return
+    }
     // What is held now sits after the page's messages.
     let shift = page.messages.count
     for index in queued.indices { queued[index].at = queued[index].at.map { $0 + shift } }
@@ -443,6 +458,13 @@ public struct ChatTranscript: Equatable, Sendable {
       }
       return
     }
+    if case .share(let status) = entry {
+      let id = "share:\(status.operationID.uuidString.lowercased())"
+      let message = ChatMessage(id: id, share: status, role: .notice, text: status.stage.label, blocks: [], timestamp: nil, tool: nil)
+      if let index = messages.firstIndex(where: { $0.id == id }) { messages[index] = message }
+      else { messages.append(message) }
+      return
+    }
     if case .compaction(let id) = entry {
       messages.append(ChatMessage(id: id, role: .notice, text: "Context compacted.", blocks: [], timestamp: nil, tool: nil))
       return
@@ -501,7 +523,7 @@ public struct ChatTranscript: Equatable, Sendable {
     switch entry {
     case .other, .compaction: true
     case .message(_, let message): ["user", "system"].contains(message["role"]?.stringValue)
-    case .receipt, .queued: false
+    case .receipt, .queued, .share: false
     }
   }
 
@@ -514,6 +536,7 @@ public struct ChatTranscript: Equatable, Sendable {
   private enum Entry {
     case message(id: String, JSONValue)
     case receipt(commandId: String)
+    case share(ShareStatus)
     case queued(QueuedPrompt)
     case compaction(id: String)
     case other
@@ -523,6 +546,9 @@ public struct ChatTranscript: Equatable, Sendable {
   private static func entry(of record: ClientRecord) -> Entry {
     guard record.format == "pi/3", let value = try? JSONDecoder().decode(JSONValue.self, from: Data(record.line.utf8))
     else { return .other }
+    if value["type"]?.stringValue == "custom", value["customType"]?.stringValue == "axo_share_status" {
+      return ShareStatus(value["data"]).map(Entry.share) ?? .other
+    }
     if value["type"]?.stringValue == "compaction" {
       return .compaction(id: value["id"]?.stringValue ?? "#\(record.cursor)")
     }

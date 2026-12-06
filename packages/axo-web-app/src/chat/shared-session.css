@@ -36,7 +36,7 @@
 }
 .share-emoji { flex: none; font-size: 0.95em; line-height: 1.2; }
 .share-facts { margin: 12px 0 0; color: var(--secondary); font-size: 14px; font-variant-numeric: tabular-nums; }
-.share-note { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; color: var(--tertiary); font-size: 13px; }
+.share-note { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; color: var(--text); font-size: 13px; }
 .share-note .icon { flex: none; }
 
 .share-transcript { display: flex; flex-direction: column; padding: 8px 0 32px; }

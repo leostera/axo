@@ -4,6 +4,7 @@ import { parseWebviewRoute } from "@axo/protocol";
 import { CloudflareSignInApp } from "./cloudflare-sign-in-app";
 import { LandingPage } from "./landing-page";
 import { SharedSession } from "./chat/shared-session";
+import { WidgetRoute } from "./chat/widget-frame";
 import "./styles.css";
 
 const ChatApp = React.lazy(() =>
@@ -24,8 +25,8 @@ if (sharedSessionId) document.documentElement.classList.add("share-document");
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {isAppPath || agentPage
-      ? <CloudflareSignInApp page={agentPage} />
+    {agentPage ? <WidgetRoute asset={agentPage} /> : isAppPath
+      ? <CloudflareSignInApp />
       : sharedSessionId
         ? <SharedSession shareId={sharedSessionId} />
         : isChatTestPath

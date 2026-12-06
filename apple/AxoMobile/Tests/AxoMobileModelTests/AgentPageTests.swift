@@ -13,6 +13,8 @@ final class AgentPageTests: XCTestCase {
       "size": .number(42),
     ]))
     XCTAssertEqual(page?.hex, hex)
+    XCTAssertEqual(page?.openURL.path, "/w/\(hex)")
+    XCTAssertEqual(AgentPage.shownHeight(.greatestFiniteMagnitude, reserved: 320), 4_000)
     XCTAssertEqual(AgentPage.shownHeight(9_000, reserved: 320), 4_000)
     XCTAssertEqual(AgentPage.shownHeight(.nan, reserved: 320), 320)
     XCTAssertNil(AgentPage.openLink("javascript:alert(1)"))

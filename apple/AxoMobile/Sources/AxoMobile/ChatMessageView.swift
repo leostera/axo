@@ -87,13 +87,29 @@ struct ChatMessageView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("thinkingBlock")
     case .notice, .warning:
-      Label(message.text, systemImage: message.role == .notice ? "text.alignleft" : "exclamationmark.circle")
-        .font(.footnote)
-        .foregroundStyle(message.role == .notice ? .secondary : .primary)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      if let share = message.share {
+        VStack(alignment: .leading, spacing: 6) {
+          Text(share.stage.label).font(.headline)
+          Text(share.redacted ? "With redaction" : "Without redaction").font(.subheadline)
+          if let error = share.error { Text(error).font(.subheadline) }
+          if let url = share.url {
+            HStack {
+              Link("Open", destination: url)
+              Button("Copy link") { UIPasteboard.general.url = url }
+            }
+            .buttonStyle(.bordered)
+          }
+        }
+        .askedCard()
+      } else {
+        Label(message.text, systemImage: message.role == .notice ? "text.alignleft" : "exclamationmark.circle")
+          .font(.footnote)
+          .foregroundStyle(message.role == .notice ? .secondary : .primary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
     case .tool:
       if let page = message.tool?.page, message.tool?.status == .completed {
-        WebviewBlock(page: page)
+        WidgetBlock(page: page).id(page.hex)
       } else if let tool = message.tool { ToolTranscriptView(tool: tool, piIsWorking: piIsWorking, group: group, opened: toolOpened) }
     }
   }

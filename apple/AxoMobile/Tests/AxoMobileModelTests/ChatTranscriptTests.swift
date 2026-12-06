@@ -13,6 +13,31 @@ func jsonValue(_ json: String) -> JSONValue {
 }
 
 final class ChatTranscriptTests: XCTestCase {
+  func testShareStagesCollapseAcrossReplayAndPageBoundaries() {
+    let id = UUID().uuidString
+    func stage(_ cursor: Int64, _ stage: String) -> ClientRecord {
+      ClientRecord(cursor: cursor, id: "e\(cursor)", line: #"{"type":"custom","customType":"axo_share_status","data":{"operationId":"\#(id)","stage":"\#(stage)","redacted":true,"url":"https://example.test/s/AbCdEfGhIjKlMnOpQrStUv"}} "#)
+    }
+    let preparing = stage(1, "preparing"), other = piRecord(2, message: #"{"role":"user","content":"Another message"}"#)
+    let approval = stage(3, "awaitingApproval"), shared = stage(4, "shared")
+    var transcript = ChatTranscript(records: [approval, shared])
+    transcript.prepend(older: ChatTranscript(records: [preparing, other]))
+    transcript.append([approval, shared])
+    XCTAssertEqual(transcript.messages.map(\.role), [.notice, .user])
+    XCTAssertEqual(transcript.messages.first?.share?.stage, .shared)
+    XCTAssertEqual(transcript.messages.first?.share?.url?.host, "example.test")
+    transcript.cut(keep: 3)
+    XCTAssertEqual(transcript.messages.first?.share?.stage, .awaitingApproval)
+    XCTAssertNil(transcript.messages.first?.share?.url)
+    XCTAssertNil(transcript.question)
+    for terminal in ["failed", "cancelled", "uncertain"] {
+      transcript.append([stage(transcript.lastCursor + 1, terminal)])
+      XCTAssertEqual(transcript.messages.count, 2)
+      XCTAssertEqual(transcript.messages.first?.share?.stage.rawValue, terminal)
+      XCTAssertNil(transcript.messages.first?.share?.url)
+    }
+  }
+
   func testCodexCustomCodeAndCommandsAreNotRenderedAsEscapedJSON() {
     let code = #"const path = String.raw`C:\work\file.rs`; console.log(path);"#
     let input = ToolInput(name: "exec", kind: .generic, arguments: .object(["input": .string(code)]))
