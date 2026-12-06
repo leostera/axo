@@ -12,6 +12,7 @@ export function fakeAssetUploads() {
   const calls = [];
   const assets = new Map();
   const reservations = new Map();
+  const completedIds = new Map();
   let folder, failPart, corruptNext = false;
   async function handle(req, res, hex, route) {
     calls.push(`${req.method} ${route || "asset"}`);
@@ -40,6 +41,7 @@ export function fakeAssetUploads() {
       return send(201, plan);
     }
     const [, id, action, number] = route.split("/");
+    if (action === "complete" && req.method === "POST" && completedIds.get(hex) === id) return send(200, assets.get(hex));
     const upload = reservations.get(hex);
     if (!upload || upload.plan.uploadId !== id) return reject(404, "notFound");
     const { plan, asset, files } = upload;
@@ -62,7 +64,9 @@ export function fakeAssetUploads() {
       if (corruptNext) { corruptNext = false; hash.update("corrupt"); }
       if (hex !== hash.digest("hex")) { reservations.delete(hex); return reject(400, "mismatch"); }
       assets.set(hex, asset);
-      return send(200, asset);
+      reservations.delete(hex);
+      completedIds.set(hex, id);
+      return send(201, asset);
     }
     return reject(404, "notFound");
   }

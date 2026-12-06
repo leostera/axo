@@ -43,10 +43,17 @@ test("composer: single PUT through 100 MiB; larger videos resume only missing pa
     await picker.setInputFiles(await sparse(dir, "recording.mp4", limit + 1));
     await page.getByText("Upload interrupted.", { exact: true }).waitFor();
     assert.equal(await send.isEnabled(), false);
-    await page.getByRole("button", { name: "Retry recording.mp4" }).click();
+    const [completed] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/complete")),
+      page.getByRole("button", { name: "Retry recording.mp4" }).click(),
+    ]);
+    assert.equal(completed.status(), 201);
     await page.locator(".composer-file.ready").filter({ hasText: "recording.mp4" }).waitFor();
     const calls = cloud.uploads.calls.map(call => call.replace(/uploads\/[\w-]+/, "uploads/id"));
     assert.deepEqual(calls.slice(1), ["POST uploads", "PUT uploads/id/parts/1", "PUT uploads/id/parts/2", "GET uploads/id", "PUT uploads/id/parts/3", "PUT uploads/id/parts/4", "POST uploads/id/complete"]);
+    const replay = await page.request.post(completed.url());
+    assert.equal(replay.status(), 200);
+    assert.deepEqual(await replay.json(), await completed.json());
     await send.click();
     await page.waitForFunction(() => document.querySelectorAll(".composer-file").length === 0);
     assert.deepEqual(cloud.prompts[0].attachments.map(({ name, size, mimeType }) => ({ name, size, mimeType })), [
