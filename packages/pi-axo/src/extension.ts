@@ -9,7 +9,8 @@ import { messageEvent, ProgressThrottle, toolEvent, turnEndEvent } from "./event
 import { QUEUED_ENTRY, RECEIPT_ENTRY, RemoteCommands, type ClientPrompt } from "./remote-commands.js";
 import { modelList, piState } from "./pi-state.js";
 import { nativeCommandCatalog, nativeCommandText, registerNativeCommands } from "./native-commands.js";
-import { promptContent, registerAttachTool, showAttachmentLines, type PromptContent } from "./attachments.js";
+import { registerAttachTool } from "./attach-tool.js";
+import { promptContent, showAttachmentLines, type PromptContent } from "./attachments.js";
 import type { ThinkingLevel } from "./pi-state.js";
 import { ResumeTurnControl } from "./resume-turn.js";
 import { PiElicitations } from "./elicitations.js";
