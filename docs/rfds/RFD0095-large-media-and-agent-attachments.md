@@ -74,7 +74,7 @@ host's `/api/v1/accounts/<a>/hosts/<h>/assets/<hex>`, with the same credentials.
   asset only if the digest is `<hex>` and the size is `n`. A mismatch deletes the
   object and answers `400 mismatch`. Repeating `complete` after success returns the
   asset.
-- `DELETE <base>/<hex>/uploads/<uploadId>` aborts. Expired reservations abort and
+- `DELETE <base>/<hex>/uploads/<uploadId>` aborts and answers `204`. Expired reservations abort and
   release their multipart upload.
 
 Clients use a single `PUT` up to `singlePutBytes` and chunked uploads above it
