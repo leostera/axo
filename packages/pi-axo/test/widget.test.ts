@@ -3,7 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { showWidget } from "../src/widget.ts";
+import { showWidget } from "../src/widget.js";
 
 const asset = { asset: "sha256:" + "ab".repeat(32), name: "Chart.html", mimeType: "text/html", size: 42 };
 

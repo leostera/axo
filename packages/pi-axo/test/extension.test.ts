@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, createServer, type Socket } from "node:net";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { installAxoPiExtension } from "../src/extension.js";
 import type { PiBridgeRecord } from "../src/protocol.js";
 
@@ -180,13 +180,13 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
     assert.equal(tools.has("webview"), false);
     const widget = tools.get("widget");
     assert.ok(widget);
-    const shown = await widget.execute("page-1", { title: "Chart", alt: "A chart", html: "<p>chart</p>" }, undefined, undefined, context);
+    const shown = await widget.execute("page-1", { title: "Chart", alt: "A chart", html: "<p>chart</p>" }, undefined, undefined, context as ExtensionToolContext);
     assert.deepEqual(uploads, [{
       jsonrpc: "2.0", id: 1, method: "axo.session.webview.store",
       params: { sessionId: axoSessionId, public: true, name: "Chart.html", html: "<p>chart</p>" },
     }]);
-    assert.equal(shown.details.asset, attachment.asset);
-    assert.equal(shown.details.webview, 1);
+    assert.deepEqual(shown.details, { asset: attachment.asset, size: attachment.size, webview: 1, title: "Chart", alt: "A chart", height: 320 });
+
     assert.deepEqual((listedCommands.data as { commands: { name: string }[] }).commands.map(command => command.name),
       ["reload", "compact", "name", "model", "thinking", "axo-import", "axo-share"]);
     const listedModels = await next();

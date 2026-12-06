@@ -1,9 +1,11 @@
-import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { AxodCallError, callAxod } from "./axod-client.js";
+import { AxodCallError } from "./axod-client.js";
+import { approved, publishThroughAxod } from "./share-publication.js";
+import { reconcile, reporter, resumeShareStatus } from "./share-status.js";
 import { sessionEmoji } from "./title.js";
 import {
   buildSharedMessages,
@@ -12,7 +14,7 @@ import {
   redactSnapshot,
   REDACTOR_SYSTEM_PROMPT,
   redactorRequest,
-  slugify,
+  MAX_TITLE_CHARS,
   SNAPSHOT_VERSION,
   TRIAGE_INSTRUCTIONS,
   type RedactionModels,
@@ -20,14 +22,8 @@ import {
   type SharedSnapshot,
 } from "./share.js";
 
-export const SHARE_ENTRY = "axo_session_share";
-
 /** `{ [key]: value }`, or nothing when there is no value: the snapshot leaves out what it lacks. */
 const optional = <K extends string, V>(key: K, value: V | undefined) => (value === undefined ? {} : { [key]: value }) as Partial<Record<K, V>>;
-const SHARE_METHOD = "axo.session.share";
-/** Axod waits up to 60 seconds for the cloud; leave it room to answer. */
-const PUBLISH_TIMEOUT_MS = 75_000;
-const SHARE_ID = /^[A-Za-z0-9_-]{22}$/;
 /** The relay carries messages up to 2 MiB; leave room for the envelope. */
 const MAX_SNAPSHOT_BYTES = 1_900_000;
 
@@ -102,134 +98,137 @@ export function redactionModels(registry: Registry, classifier: ClassifierModel 
   };
 }
 
-function describeReport(report: RedactionReport): string {
-  const categories = Object.entries(report.categories).sort(([, a], [, b]) => b - a);
-  const removed = categories.length === 0
-    ? "nothing was redacted"
-    : `${categories.reduce((sum, [, times]) => sum + times, 0)} redactions (${categories.map(([name, times]) => `${name} ×${times}`).join(", ")})`;
-  const review = report.classifierUsed
-    ? `Clef flagged ${report.fieldsSentToRedactor} of ${report.fieldsChecked} fields for the redaction model`
-    : `the redaction model read all ${report.fieldsChecked} fields (no Clef classifier available)`;
-  return `${removed}; ${review}`;
+function redactionSummary(report: RedactionReport): string {
+  const total = Object.values(report.categories).reduce((sum, count) => sum + count, 0);
+  return `Redaction checked ${report.fieldsChecked} text fields and made ${total} replacements. It can miss sensitive details. Widgets are omitted.`;
 }
 
-const SHARES_DIRECTORY = join(homedir(), ".axo", "shares");
-
-async function writePrivately(path: string, contents: string): Promise<void> {
-  await mkdir(SHARES_DIRECTORY, { recursive: true, mode: 0o700 });
-  await writeFile(path, contents, { mode: 0o600 });
-  await chmod(path, 0o600);
-}
-
-interface Published {
-  shareId: string;
-  url: string;
-}
-
-/**
- * Publishes through Axod, which forwards the snapshot over this Mac's relay link: the cloud
- * stores it under the Mac's Axo account and picks its ID. No Cloudflare credentials are needed.
- */
-export async function publishThroughAxod(socket: string, snapshot: SharedSnapshot): Promise<Published> {
-  const result = await callAxod(socket, SHARE_METHOD, { snapshot }, PUBLISH_TIMEOUT_MS) as Partial<Published> | null;
-  if (typeof result?.shareId !== "string" || !SHARE_ID.test(result.shareId) || typeof result.url !== "string" || !result.url.startsWith("https://")) {
-    throw new AxodCallError("Axo answered with an unexpected share", null);
+/** A diagnosed refusal before cloud storage, not a timeout or a lost acknowledgement. */
+function knownRefusal(error: unknown): string | null {
+  if (!(error instanceof AxodCallError)) return null;
+  if (error.code === -32601 || error.code === -32602) return "Axo rejected the publication request. Check for updates before retrying.";
+  if (error.code !== -32603) return null;
+  if (error.message === "the conversation is too large to share") return "This conversation is too large to share.";
+  if (error.message === "this Mac cannot reach its Axo account"
+    || error.message === "this Mac is not connected to its Axo account; link it under Settings > Remote Access, or check that it is online") {
+    return "This Mac is not connected to its Axo account. Check Settings > Remote Access.";
   }
-  return { shareId: result.shareId, url: result.url };
+  return null;
 }
 
-/**
- * `/axo-share [--dry-run]`: publish a redacted, read-only snapshot of this conversation.
- *
- * The snapshot is built and redacted on this Mac and saved under ~/.axo/shares for review. Only
- * after an explicit confirmation is it handed to Axod, which publishes it through this Mac's Axo
- * account. Stored session history is never involved.
- */
-export function registerShareCommand(pi: ExtensionAPI): void {
+async function redactForPublication(context: ExtensionCommandContext, snapshot: SharedSnapshot, redactor: ChatModel, signal: AbortSignal): Promise<string> {
+  const classifier = await pickClassifier(context.modelRegistry);
+  const abort = new AbortController();
+  try {
+    const models = redactionModels(context.modelRegistry, classifier, redactor, AbortSignal.any([signal, abort.signal]));
+    return redactionSummary(await redactSnapshot(snapshot, models));
+  } finally {
+    abort.abort();
+  }
+}
+
+interface ShareConfig { axodSocketPath: string; axoSessionId: string }
+
+export function registerShareCommand(pi: ExtensionAPI, { axodSocketPath: socket, axoSessionId }: ShareConfig,
+  directory = join(homedir(), ".axo", "shares")): void {
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  pi.on("session_shutdown", () => lifetime.abort());
+  pi.on("session_start", (_event, ctx) => {
+    // A disconnected host must not hold up session startup.
+    void resumeShareStatus(pi, ctx, socket, signal).catch(() => {
+      if (!signal.aborted && ctx.hasUI) ctx.ui.notify("Could not restore share status.", "warning");
+    });
+  });
   pi.registerCommand("axo-share", {
-    description: "Publish a redacted, read-only copy of this conversation to axo.leostera.dev",
+    description: "Share a public, read-only copy of this conversation [--no-redact] [--dry-run]",
     handler: async (args, context) => {
-      const dryRun = args.trim() === "--dry-run";
-      if (args.trim() && !dryRun) {
-        context.ui.notify("Usage: /axo-share [--dry-run]", "warning");
-        return;
-      }
-      const socket = process.env.AXO_SOCKET;
-      if (!socket) {
-        context.ui.notify("Sharing works in Pi sessions that Axo runs.", "warning");
-        return;
-      }
-      if (!context.hasUI) {
-        console.error("/axo-share needs a UI to confirm publishing");
-        return;
-      }
-      await context.waitForIdle();
-
-      const branch = context.sessionManager.getBranch();
-      const messages = buildSharedMessages(branch);
-      if (messages.length === 0) {
-        context.ui.notify("There is nothing to share yet.", "warning");
-        return;
-      }
-      const redactor = await pickRedactor(context.modelRegistry, context.model);
-      if (!redactor) {
-        context.ui.notify("Sharing needs a Haiku model with working credentials to redact the conversation.", "error");
-        return;
-      }
-      const classifier = await pickClassifier(context.modelRegistry);
-
-      const snapshot: SharedSnapshot = {
-        version: SNAPSHOT_VERSION,
-        title: pi.getSessionName() ?? "Shared Axo session",
-        ...optional("emoji", sessionEmoji(branch)),
-        ...optional("model", lastReplyModel(branch, (provider, id) => context.modelRegistry.find(provider, id)?.name)),
-        publishedAt: new Date().toISOString(),
-        messages,
-      };
-      context.ui.notify(`Redacting ${messages.length} messages with ${classifier ? `${classifier.id} and ` : ""}${redactor.id}…`, "info");
-      const abort = new AbortController();
-      let report: RedactionReport;
+      const flags = args.split(/\s+/).filter(Boolean);
+      const dryRun = flags.includes("--dry-run");
+      const redacted = !flags.includes("--no-redact");
+      const operationId = randomUUID();
+      const operation = { operationId, redacted };
+      const report = reporter(pi, context, operation, signal);
+      let attempted = false;
+      let failure = "Could not prepare the conversation. Nothing was published.";
       try {
-        report = await redactSnapshot(snapshot, redactionModels(context.modelRegistry, classifier, redactor, abort.signal));
-      } catch (error) {
-        abort.abort();
-        context.ui.notify(`Nothing was shared: redaction failed (${error instanceof Error ? error.message : String(error)}).`, "error");
-        return;
-      }
+        report({ stage: "preparing" });
+        if (flags.some(flag => !["--no-redact", "--dry-run"].includes(flag)) || new Set(flags).size !== flags.length) {
+          report({ stage: "failed", error: "Usage: /axo-share [--no-redact] [--dry-run]" });
+          return;
+        }
+        await context.waitForIdle();
+        signal.throwIfAborted();
+        const branch = context.sessionManager.getBranch();
+        const messages = buildSharedMessages(branch);
+        if (!messages.length) {
+          report({ stage: "failed", error: "There is nothing to share yet." });
+          return;
+        }
+        const snapshot: SharedSnapshot = {
+          version: SNAPSHOT_VERSION, publicationId: operationId, redaction: redacted ? "redacted" : "none",
+          title: pi.getSessionName()?.trim().slice(0, MAX_TITLE_CHARS) || "Shared Axo session",
+          ...optional("emoji", sessionEmoji(branch)),
+          ...optional("model", lastReplyModel(branch, (provider, id) => context.modelRegistry.find(provider, id)?.name)),
+          publishedAt: new Date().toISOString(), messages,
+        };
+        let scope = "No text will be redacted or checked for secrets. Widget pages are included unchanged.";
+        if (redacted) {
+          report({ stage: "redacting" });
+          failure = "Redaction failed. Check your model credentials and try again. Nothing was published.";
+          const redactor = await pickRedactor(context.modelRegistry, context.model);
+          if (!redactor) {
+            report({ stage: "failed", error: "Redaction needs a Haiku model with working credentials. Nothing was published." });
+            return;
+          }
+          scope = await redactForPublication(context, snapshot, redactor, signal);
+        }
 
-      const path = join(SHARES_DIRECTORY, `${snapshot.publishedAt.replace(/[:.]/g, "-")}-${slugify(snapshot.title)}.json`);
-      await writePrivately(path, `${JSON.stringify(snapshot, null, 2)}\n`);
-
-      const bytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
-      if (bytes > MAX_SNAPSHOT_BYTES) {
-        context.ui.notify(`This conversation is too large to share (${Math.ceil(bytes / 1_048_576)} MB; the limit is under 2 MB). The redacted snapshot is at ${path}.`, "error");
-        return;
+        signal.throwIfAborted();
+        failure = "Could not save the private preview on this Mac. Nothing was published.";
+        const file = `${operationId}.json`;
+        const path = join(directory, file);
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await writeFile(path, JSON.stringify(snapshot, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+        const preview = `Review the preview on this Mac at ~/.axo/shares/${file}.`;
+        if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_SNAPSHOT_BYTES || messages.length > 5000) {
+          report({ stage: "failed", error: "This conversation is too large to share. Nothing was published." });
+          return;
+        }
+        if (dryRun) {
+          report({ stage: "cancelled", error: `Dry run complete. Nothing was published. ${redacted ? "Widgets omitted. " : ""}${preview}` });
+          return;
+        }
+        report({ stage: "awaitingApproval" });
+        failure = "Could not obtain approval in Axo. Nothing was published.";
+        const message = `Publish this snapshot of ${messages.length} messages? Anyone with the link will be able to read it. ${scope}\n\n${preview}`;
+        if (!await approved(socket, axoSessionId, message, signal)) {
+          report({ stage: "cancelled", error: "Publication was not approved. Nothing was published." });
+          return;
+        }
+        report({ stage: "publishing" }); // Record intent before the one and only publish attempt.
+        let published;
+        attempted = true;
+        try {
+          published = await publishThroughAxod(socket, snapshot, signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          const reason = knownRefusal(error);
+          if (reason) {
+            report({ stage: "failed", error: reason });
+          } else {
+            await reconcile(socket, operation, signal, report);
+          }
+          return;
+        }
+        report({ stage: "shared", ...published });
+        await rename(path, join(directory, `${published.shareId}.json`)).catch(() => undefined);
+      } catch {
+        // Model failures, file paths and RPC error bodies can contain private session data.
+        if (signal.aborted) return;
+        if (attempted) await reconcile(socket, operation, signal, report);
+        else report({ stage: "failed", error: failure });
       }
-      if (dryRun) {
-        context.ui.notify(`Dry run: ${describeReport(report)}. Review the redacted snapshot at ${path}.`, "info");
-        return;
-      }
-      const confirmed = await context.ui.confirm(
-        "Publish this conversation publicly?",
-        `${messages.length} messages, ${describeReport(report)}.\n\nReview the redacted snapshot first: ${path}\n\nAnyone with the link will be able to read it.`,
-      );
-      if (!confirmed) {
-        context.ui.notify(`Not published. The redacted snapshot stays at ${path}.`, "info");
-        return;
-      }
-
-      let published: Published;
-      try {
-        published = await publishThroughAxod(socket, snapshot);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        context.ui.notify(`Not published: ${reason}. The redacted snapshot stays at ${path}.`, "error");
-        return;
-      }
-      const { shareId, url } = published;
-      await rename(path, join(SHARES_DIRECTORY, `${shareId}.json`)).catch(() => undefined);
-      pi.appendEntry(SHARE_ENTRY, { shareId, url, publishedAt: snapshot.publishedAt });
-      context.ui.notify(`Published: ${url}`, "info");
     },
   });
 }

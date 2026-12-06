@@ -56,8 +56,15 @@ export function registerWidgetTool(pi: ExtensionAPI, socket: string, sessionId: 
   pi.registerTool({
     name: "widget",
     label: "Show widget",
-    description: "Show a public interactive HTML widget. Anyone with its link can read it: do not include private information. Make it responsive on phone, tablet and desktop. Use host CSS variables (--fg, --bg, --muted, --accent, --border, --font, --mono, --radius), keyboard and touch controls, and at least 4.5:1 contrast for normal text in light and dark schemes. Respect reduced motion; read window.axoWidget.environment ({version:1,colorScheme:'light'|'dark',reducedMotion:boolean}) and update on the axo:environment event. Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. The page cannot use storage or reach Axo.",
-    promptSnippet: "Show a diagram, chart or sketch as a self-contained HTML page.",
+    description: [
+      "Show a public interactive HTML widget. Anyone with its link can read it; never include private information.",
+      "Design for phone, tablet and desktop, with keyboard and touch access.",
+      "Use the host CSS variables --fg, --bg, --muted, --accent, --border, --font, --mono and --radius.",
+      "Normal text must have at least 4.5:1 contrast in both light and dark schemes. Respect reduced motion.",
+      "Read window.axoWidget.environment ({version:1,colorScheme:'light'|'dark',reducedMotion:boolean}) initially and on the axo:environment event.",
+      "Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. Widgets cannot use storage or reach Axo.",
+    ].join(" "),
+    promptSnippet: "Show a public, responsive and accessible diagram, chart or sketch as an HTML widget.",
     parameters,
     async execute(_id, params, _signal, _onUpdate, context) {
       return showWidget(
@@ -97,7 +104,7 @@ function asAttachment(value: unknown): { asset: string; size: number } {
   if (typeof value !== "object" || value === null) throw new Error("Axo did not store the page.");
   const asset = (value as { asset?: unknown }).asset;
   const size = (value as { size?: unknown }).size;
-  if (typeof asset !== "string" || !/^sha256:[0-9a-f]{64}$/.test(asset) || typeof size !== "number") {
+  if (typeof asset !== "string" || !/^sha256:[0-9a-f]{64}$/.test(asset) || typeof size !== "number" || !Number.isInteger(size) || size < 1 || size > FILE_BYTES) {
     throw new Error("Axo did not store the page.");
   }
   return { asset, size };

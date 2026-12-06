@@ -15,17 +15,21 @@ export class AxodCallError extends Error {
  * One JSON-RPC call to Axod over its local socket (`AXO_SOCKET`): newline-delimited JSON, one
  * request and its reply per connection.
  */
-export function callAxod(socketPath: string, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+export function callAxod(socketPath: string, method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const socket = createConnection(socketPath);
     let buffered = "";
     let settled = false;
     const settle = (outcome: () => void) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", abort);
       socket.destroy();
       outcome();
     };
+    const abort = () => settle(() => reject(new AxodCallError("Axo request interrupted", null)));
+    signal?.addEventListener("abort", abort, { once: true });
     socket.setTimeout(timeoutMs, () =>
       settle(() => reject(new AxodCallError(`Axo did not answer within ${Math.round(timeoutMs / 1000)} seconds`, null))));
     socket.on("error", error => settle(() => reject(new AxodCallError(`Could not reach Axo: ${error.message}`, null))));

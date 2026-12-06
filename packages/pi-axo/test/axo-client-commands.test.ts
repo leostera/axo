@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -180,4 +180,15 @@ test("/axo-share sent from an Axo client runs the command instead of reaching th
   await eventually("the prompt's turn", () => faux.state.callCount === 1);
   await session.waitForIdle();
   assert.deepEqual(userTexts(), ["hello"]);
+
+  // A real branch is now persisted. Remote clients can recover a command's status from
+  // the transcript even after a reload; the command never added a message or model turn.
+  assert.deepEqual(await send("bad-share", "ee000000-2222-4333-8444-555555555555", "/axo-share --unknown"), { accepted: true });
+  await eventually("invalid share status", () => notices.some(text => text.includes("Usage: /axo-share")));
+  const entries = (await readFile(sessionFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const updates = entries.filter(e => e.type === "custom" && e.customType === "axo_share_status").map(e => e.data);
+  assert.deepEqual(updates.slice(-2).map(u => u.stage), ["preparing", "failed"]);
+  assert.equal(updates.at(-2).operationId, updates.at(-1).operationId);
+  assert.deepEqual(userTexts(), ["hello"]);
+  assert.equal(faux.state.callCount, 1);
 });

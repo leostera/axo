@@ -262,7 +262,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
     },
   });
 
-  registerShareCommand(pi);
+  registerShareCommand(pi, config);
 
   pi.on("session_start", async (event, sessionContext) => {
     traceBridge("session_start received");

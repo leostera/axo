@@ -46,6 +46,20 @@ test("the snapshot keeps words and tools, never reasoning or images, and cuts lo
   assert.ok(tool.output.length < 4_100);
 });
 
+test("a page is metadata of a successful widget result only, including the historical name", () => {
+  const details = { webview: 1, asset: "sha256:" + "a".repeat(64), title: "Diagram", alt: "A diagram", height: 320, size: 42 };
+  const project = (name: string, isError: boolean, page: unknown) => buildSharedMessages([
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name, id: "tool", arguments: { html: "<!-- private -->" } }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "tool", isError, details: page } },
+  ])[0]?.tool?.page;
+  assert.deepEqual(project("widget", false, { ...details, hidden: 1 }), details);
+  assert.deepEqual(project("webview", false, details), details);
+  assert.equal(project("read", false, details), undefined);
+  assert.equal(project("widget", true, details), undefined);
+  assert.equal(project("widget", false, { ...details, size: 0 }), undefined);
+  assert.equal(project("widget", false, { ...details, asset: "../private.html" }), undefined);
+});
+
 test("known secret shapes and home directories are scrubbed before any model sees them", () => {
   const report = emptyReport();
   const text = [

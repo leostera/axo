@@ -22,7 +22,17 @@ export const TRIAGE_THRESHOLD = 0.15;
 
 export type SharedToolKind = "shell" | "edit" | "file" | "search" | "generic";
 
+export interface WidgetPage {
+  webview: 1;
+  asset: string;
+  title: string;
+  alt: string;
+  height: number;
+  size: number;
+}
+
 export interface SharedTool {
+  page?: WidgetPage;
   callId: string | null;
   name: string;
   kind: SharedToolKind;
@@ -50,6 +60,8 @@ export interface SharedModel {
 
 export interface SharedSnapshot {
   version: typeof SNAPSHOT_VERSION;
+  redaction?: "redacted" | "none";
+  publicationId?: string;
   title: string;
   /** The Session's emoji, when it has one; the page draws it with the title. */
   emoji?: string;
@@ -114,6 +126,22 @@ export function toolKind(name: string): SharedToolKind {
     case "grep": case "find": case "ls": case "search": return "search";
     default: return "generic";
   }
+}
+
+function isWidget(name: string): boolean {
+  return name === "widget" || name === "webview";
+}
+
+/** Only installed-client page fields, never raw HTML, paths or arbitrary result details. */
+function widgetPage(details: unknown): WidgetPage | undefined {
+  const page = asObject(details);
+  if (!page || page.webview !== 1 || typeof page.asset !== "string" || !/^sha256:[a-f0-9]{64}$/.test(page.asset)
+    || typeof page.title !== "string" || !page.title.trim() || page.title.length > 120
+    || typeof page.alt !== "string" || !page.alt.trim() || page.alt.length > 2000
+    || typeof page.height !== "number" || !Number.isInteger(page.height) || page.height < 80 || page.height > 2000
+    || typeof page.size !== "number" || !Number.isInteger(page.size) || page.size < 1 || page.size > 8 * 1024 * 1024) return undefined;
+  const { asset, title, alt, height, size } = page;
+  return { webview: 1, asset, title, alt, height, size };
 }
 
 function toolFromCall(block: Record<string, unknown>): SharedTool | null {
@@ -184,8 +212,10 @@ export function buildSharedMessages(branch: readonly BranchEntry[]): SharedMessa
       const owner = index === undefined ? undefined : messages[index];
       if (!owner?.tool) continue;
       const output = cut(visibleText(message.content), MAX_TOOL_OUTPUT_CHARS);
+      const page = isWidget(owner.tool.name) && message.isError !== true ? widgetPage(message.details) : undefined;
       owner.tool = {
         ...owner.tool,
+        ...(page && { page }),
         status: message.isError === true ? "failed" : "completed",
         output: output.text,
         outputTruncated: output.truncated || message.truncated === true,
@@ -363,8 +393,20 @@ function replaceAll(text: string, findings: readonly RedactionFinding[]): { text
  */
 export async function redactSnapshot(snapshot: SharedSnapshot, models: RedactionModels, concurrency = 4): Promise<RedactionReport> {
   const report: RedactionReport = { categories: {}, fieldsChecked: 0, fieldsSentToRedactor: 0, classifierUsed: false };
+  // HTML cannot be reviewed by a text scrubber. Omit widget results and their public links,
+  // including links repeated in chat and links written by clients before the rename.
+  for (const { tool } of snapshot.messages) {
+    if (!tool || !isWidget(tool.name)) continue;
+    delete tool.page;
+    tool.subtitle = null;
+    tool.output = "[Widget omitted from redacted share]";
+    tool.outputTruncated = false;
+  }
   const fields = fieldsOf(snapshot);
-  for (const field of fields) field.set(scrubText(field.get(), report));
+  for (const field of fields) {
+    const withoutLinks = field.get().replace(/(?:https?:\/\/axo\.leostera\.dev)?\/w\/(?:sha256(?::|%3a))?[a-f0-9]{64}/gi, "[widget link omitted]");
+    field.set(scrubText(withoutLinks, report));
+  }
 
   const candidates = fields.filter(field => field.get().trim().length > 0);
   report.fieldsChecked = candidates.length;

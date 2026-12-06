@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
-import { publishThroughAxod } from "../src/share-command.js";
+import { dirname, join } from "node:path";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { registerShareCommand } from "../src/share-command.js";
+import { resumeShareStatus, SHARE_STATUS } from "../src/share-status.js";
+import { test, type TestContext } from "node:test";
+import { publishThroughAxod } from "../src/share-publication.js";
 import type { SharedSnapshot } from "../src/share.js";
 
 const snapshot: SharedSnapshot = {
@@ -15,10 +18,11 @@ const snapshot: SharedSnapshot = {
 };
 
 /** A stand-in for Axod's socket that answers every request with `answer(request)`. */
-async function fakeAxod(answer: (request: { method: string; params: unknown }) => object): Promise<{ socket: string; requests: unknown[]; close(): Promise<void> }> {
+interface Request { method: string; params: Record<string, unknown> }
+async function fakeAxod(answer: (request: Request) => object): Promise<{ socket: string; requests: Request[]; close(): Promise<void> }> {
   const directory = await mkdtemp(join(tmpdir(), "pi-axo-share-"));
   const socket = join(directory, "axod.sock");
-  const requests: unknown[] = [];
+  const requests: Request[] = [];
   const server: Server = createServer(connection => {
     let buffered = "";
     connection.on("data", chunk => {
@@ -49,7 +53,7 @@ test("a share is published by asking Axod, which answers with the cloud's ID and
   assert.deepEqual(axod.requests, [{ jsonrpc: "2.0", id: 1, method: "axo.session.share", params: { snapshot } }]);
 });
 
-test("Axod's refusal reaches the person verbatim", async t => {
+test("the publication transport propagates Axod errors to the command", async t => {
   const axod = await fakeAxod(() => ({ error: { code: -32603, message: "this Mac is not connected to its Axo account" } }));
   t.after(() => axod.close());
   await assert.rejects(publishThroughAxod(axod.socket, snapshot), /not connected to its Axo account/);
@@ -63,4 +67,107 @@ test("an unexpected answer is not taken for a share", async t => {
 
 test("no Axod means no share", async () => {
   await assert.rejects(publishThroughAxod(join(tmpdir(), "no-such-axod.sock"), snapshot), /Could not reach Axo/);
+});
+
+const askId = "c8a301d2-ed7d-4509-a4b0-af69961f3999";
+const receipt = { shareId: "A".repeat(22), url: `https://axo.leostera.dev/s/${"A".repeat(22)}/conversation` };
+const secret = "person@example.invalid";
+const page = { webview: 1, asset: "sha256:" + "e".repeat(64), height: 200, size: 42, title: "Chart", alt: "Chart description" };
+const link = "https://axo.leostera.dev/w/" + page.asset.slice(7);
+
+async function fixture(t: TestContext, answer: (request: Request) => object) {
+  const axod = await fakeAxod(answer);
+  t.after(() => axod.close());
+  const directory = join(dirname(axod.socket), "preview");
+  const branch = [
+    { type: "message", message: { role: "user", content: `${secret} ${link}` } },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "webview", id: "w", arguments: {} }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "w", content: link, details: { ...page, extra: "not public metadata" } } },
+  ];
+  const updates: Array<{ stage: string; operationId: string; redacted: boolean; error?: string; url?: string }> = [];
+  let run!: (args: string, context: ExtensionCommandContext) => Promise<void>;
+  const pi = {
+    on() {}, registerCommand(_name: string, command: { handler: typeof run }) { run = command.handler; },
+    getSessionName: () => "Conversation",
+    appendEntry(type: string, update: typeof updates[number]) { assert.equal(type, SHARE_STATUS); updates.push(update); },
+  } as unknown as ExtensionAPI;
+  let modelCalls = 0;
+  const ctx = {
+    // There need not be a Pi UI: the person's actual answer arrives on the Axod request.
+    hasUI: false, waitForIdle: async () => {}, sessionManager: { getBranch: () => branch },
+    modelRegistry: {
+      getAvailableOfType: (kind: string) => { modelCalls++; return kind === "chat" ? [{ id: "haiku", provider: "faux" }] : []; },
+      complete: async () => { modelCalls++; return { stopReason: "stop", content: [{ type: "text", text: '{"redactions":[]}' }] }; },
+    },
+  } as unknown as ExtensionCommandContext;
+  registerShareCommand(pi, { axodSocketPath: axod.socket, axoSessionId: askId }, directory);
+  return { ...axod, directory, run: (args: string) => run(args, ctx), updates, modelCalls: () => modelCalls, pi, ctx };
+}
+
+for (const redacted of [false, true]) {
+  test(`approval binds a ${redacted ? "redacted" : "no-redact"} snapshot and records its one publication`, async t => {
+    const f = await fixture(t, req => {
+      if (req.method === "axo.elicitation.request") return { result: { id: askId, action: "accept" } };
+      assert.equal(req.method, "axo.session.share");
+      assert.equal(f.updates.at(-1)?.stage, "publishing", "durable intent before sending bytes");
+      return { result: receipt };
+    });
+    await f.run(redacted ? "" : "--no-redact");
+    assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request", "axo.session.share"]);
+    const prompt = f.requests[0]!.params;
+    assert.equal(prompt.sessionId, askId);
+    assert.match(String(prompt.message), /Anyone with the link/);
+    assert.match(String(prompt.message), redacted ? /Widgets are omitted/ : /No text will be redacted/);
+    const shared = f.requests[1]!.params.snapshot as SharedSnapshot;
+    assert.deepEqual(f.updates.map(u => u.stage), ["preparing", ...(redacted ? ["redacting"] : []), "awaitingApproval", "publishing", "shared"]);
+    assert.ok(f.updates.every(u => u.operationId === shared.publicationId && u.redacted === redacted));
+    assert.equal(f.updates.at(-1)!.url, receipt.url);
+    assert.equal(shared.redaction, redacted ? "redacted" : "none");
+    assert.equal(JSON.stringify(shared).includes(secret), !redacted);
+    assert.equal(JSON.stringify(shared).includes(page.asset.slice(7)), !redacted);
+    assert.deepEqual(shared.messages[1]?.tool?.page, redacted ? undefined : page);
+    assert.equal(f.modelCalls() > 0, redacted);
+    assert.ok(!JSON.stringify([prompt, f.updates]).includes(secret));
+  });
+}
+
+for (const flags of ["--no-redact --dry-run", "--dry-run --no-redact", "--dry-run"]) {
+  test(`private dry run: ${flags}`, async t => {
+    const f = await fixture(t, () => assert.fail("a dry run never contacts Axod"));
+    await f.run(flags);
+    const final = f.updates.at(-1)!;
+    assert.equal(final.stage, "cancelled");
+    assert.match(final.error!, /Dry run complete/);
+    const file = join(f.directory, final.operationId + ".json");
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal((await readFile(file, "utf8")).includes(secret), flags.includes("--no-redact"));
+    assert.equal(f.modelCalls() === 0, flags.includes("--no-redact"));
+  });
+}
+
+for (const result of [{ id: askId, action: "decline" }, { id: askId, action: "cancel" }, { action: "accept" }]) {
+  test(`no publication for approval response ${JSON.stringify(result)}`, async t => {
+    const f = await fixture(t, () => ({ result }));
+    await f.run("--no-redact");
+    assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request"]);
+    assert.equal(f.updates.at(-1)!.stage, "id" in result ? "cancelled" : "failed");
+  });
+}
+
+test("an ambiguous publish is looked up, never replayed, including after restart", async t => {
+  let committed = false;
+  const f = await fixture(t, req => req.method === "axo.elicitation.request" ? { result: { id: askId, action: "accept" } }
+    : req.method === "axo.session.share" ? { error: { code: -32603, message: secret } }
+    : { result: committed ? receipt : null });
+  await f.run("--no-redact");
+  assert.equal(f.updates.at(-1)!.stage, "uncertain");
+  committed = true;
+  const ctx = { ...f.ctx, sessionManager: { getBranch: () => f.updates.map(data => ({ type: "custom", customType: SHARE_STATUS, data })) } } as unknown as ExtensionCommandContext;
+  await resumeShareStatus(f.pi, ctx, f.socket, new AbortController().signal);
+  await resumeShareStatus(f.pi, ctx, f.socket, new AbortController().signal);
+  assert.deepEqual(f.requests.map(r => r.method), ["axo.elicitation.request", "axo.session.share", "axo.session.share.lookup", "axo.session.share.lookup"]);
+  assert.deepEqual(f.requests[2]?.params, { publicationId: f.updates[0]!.operationId });
+  assert.deepEqual(f.requests[2], f.requests[3]);
+  assert.equal(f.updates.at(-1)?.url, receipt.url);
+  assert.ok(!JSON.stringify(f.updates).includes(secret));
 });
