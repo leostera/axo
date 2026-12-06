@@ -4,10 +4,44 @@ import { test } from "node:test";
 import { ASSET_LIMITS, assetSchema } from "@axo/protocol";
 import { harness, signIn } from "./harness";
 import { pairHost } from "./account-support";
+import { waitFor } from "./axod-support";
 import { objectRows } from "./storage";
 
 const digest = (...chunks: Uint8Array[]) => chunks.reduce((sha, bytes) => sha.update(bytes), createHash("sha256")).digest("hex");
+async function readPlan(response: Response) {
+  const plan = await response.json();
+  assert.ok(plan && typeof plan === "object" && "uploadId" in plan && typeof plan.uploadId === "string");
+  return {uploadId: plan.uploadId, fields: plan};
+}
 const partBytes = 32 * 1024 ** 2;
+
+test("one PUT still stores exactly 100 MiB, and refuses one byte more", async t => {
+  const h = await harness(); t.after(() => h.close());
+  const person = await signIn(h);
+  const mib = new Uint8Array(1024 ** 2);
+  const sha = createHash("sha256");
+  for (let i = 0; i < 100; i++) sha.update(mib);
+  const url = new URL(`api/v1/account/assets/${sha.digest("hex")}`, h.url);
+  async function put(size: number) {
+    let remaining = size;
+    const body = new ReadableStream<Uint8Array>({
+      pull(stream) {
+        if (!remaining) return stream.close();
+        const chunk = mib.subarray(0, remaining);
+        stream.enqueue(chunk); remaining -= chunk.byteLength;
+      },
+    });
+    const init = {method: "PUT", headers: {...person.headers, "Content-Length": String(size), "X-Axo-Asset-Name": "large"},
+      body, duplex: "half"};
+    return fetch(url, init);
+  }
+  const limit = 100 * mib.length;
+  const accepted = await put(limit);
+  assert.equal(accepted.status, 201, await accepted.clone().text());
+  assert.equal(assetSchema.parse(await accepted.json()).size, limit);
+  const refused = await put(limit + 1);
+  assert.equal(refused.status, 413);
+});
 
 test("resending and resuming parts across person and host routes commits one verified asset", async t => {
   const h = await harness(); t.after(() => h.close());
@@ -21,9 +55,9 @@ test("resending and resuming parts across person and host routes commits one ver
     "Content-Type": "video/mp4", "X-Axo-Asset-Name": "movie.mp4"}, body: JSON.stringify({size})});
   const created = await start();
   assert.equal(created.status, 201, await created.clone().text());
-  const plan = await created.json() as {uploadId: string};
-  assert.deepEqual(plan, {uploadId: plan.uploadId, partBytes, parts: 2});
-  const url = () => new URL(hostBase + "/uploads/" + plan.uploadId, h.url);
+  const {uploadId, fields: plan} = await readPlan(created);
+  assert.deepEqual(plan, {uploadId, partBytes, parts: 2});
+  const url = () => new URL(hostBase + "/uploads/" + uploadId, h.url);
   const part = (n: number, bytes: Uint8Array<ArrayBuffer>) => fetch(url() + `/parts/${n}`, {method: "PUT", headers: creds, body: bytes});
   const complete = () => fetch(url() + "/complete", {method: "POST", headers: creds});
   assert.equal((await start()).status, 409);
@@ -48,6 +82,7 @@ test("resending and resuming parts across person and host routes commits one ver
   assert.equal(retry.status, 200);
   assert.deepEqual(await retry.json(), asset);
   assert.equal((await start()).status, 200, "ready assets deduplicate without another upload");
+  assert.equal((await complete()).status, 200, "the completion receipt survives a deduplicated PUT");
 });
 
 test("refused sizes, digest mismatch, abort and expiry leave no upload or ready bytes", async t => {
@@ -62,7 +97,7 @@ test("refused sizes, digest mismatch, abort and expiry leave no upload or ready 
   for (const outcome of ["mismatch", "abort", "expiry"]) {
     const setup = await start(outcome === "mismatch" ? 1 : ASSET_LIMITS.assetBytes);
     assert.equal(setup.status, 201);
-    const {uploadId} = await setup.json() as {uploadId: string};
+    const {uploadId} = await readPlan(setup);
     const url = () => new URL(base + "/" + uploadId, h.url);
     const [handle] = objectRows<{r2: string}>(h, "AxoAssetsDO", "SELECT r2 FROM uploads");
     assert.ok(handle);
@@ -70,7 +105,8 @@ test("refused sizes, digest mismatch, abort and expiry leave no upload or ready 
       assert.equal((await fetch(url() + "/parts/1", {method: "PUT", headers: creds, body: new Uint8Array([1])})).status, 204);
       const refused = await fetch(url() + "/complete", {method: "POST", headers: creds});
       assert.equal(refused.status, 400);
-      assert.equal((await refused.json() as {code: string}).code, "mismatch");
+      const error = await refused.json();
+      assert.ok(error && typeof error === "object" && "code" in error && error.code === "mismatch");
     } else if (outcome === "abort") {
       assert.equal((await fetch(url(), {method: "DELETE", headers: creds})).status, 204);
     } else {
@@ -79,11 +115,11 @@ test("refused sizes, digest mismatch, abort and expiry leave no upload or ready 
       // the expired upload is needed for cleanup, even across DO eviction.
       const otherBase = base.replace(hash, digest(new Uint8Array([7])));
       assert.equal((await fetch(new URL(otherBase, h.url), {method: "POST", headers: {...creds, "X-Axo-Asset-Name": "other"}, body: '{"size":1}'})).status, 201);
-      for (let i = 0; i < 100 && objectRows(h, "AxoAssetsDO", `SELECT 1 FROM uploads WHERE hash = '${hash}'`).length; i++)
-        await new Promise(resolve => setTimeout(resolve, 50));
+      await waitFor("expired multipart cleanup", 5_000, async () =>
+        objectRows(h, "AxoAssetsDO", `SELECT 1 FROM uploads WHERE hash = '${hash}'`).length ? undefined : true);
     }
     const key = `accounts/${person.accountId}/${hash}`;
-    const bucket = await h.mf.getR2Bucket("AXO_ASSETS") as unknown as R2Bucket;
+    const { AXO_ASSETS: bucket } = await h.mf.getBindings<Pick<Env, "AXO_ASSETS">>();
     assert.equal(await bucket.head(key), null);
     await assert.rejects(bucket.resumeMultipartUpload(key, handle.r2).uploadPart(1, new Uint8Array([1])));
     assert.equal((await fetch(url(), {headers: creds})).status, 404);

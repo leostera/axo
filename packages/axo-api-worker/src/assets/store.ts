@@ -1,5 +1,5 @@
 import { ASSET_LIMITS, assetNameSchema, assetTypeOf, type Asset, type AssetList, type Attachment, type SavedFile } from "@axo/protocol";
-import type { Commit, Reservation, ReserveInput } from "./assets-do";
+import type { Commit, Reservation, ReserveInput } from "./reservation";
 import { assetKey, assetsDOName } from "./keys";
 
 /**

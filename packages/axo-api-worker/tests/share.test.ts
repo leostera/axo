@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { SHARE_LOOKUP_METHOD, SHARE_LIMITS, SHARE_PUBLISH_METHOD, accountShareListSchema, sharePublishResultSchema, sharedSnapshotSchema, type SharedSnapshot } from "@axo/protocol";
 import { buildSharedMessages, redactSnapshot } from "@axo/pi-axo/share";
 import { harness, signIn, type Harness } from "./harness";
+import { objectRows } from "./storage";
 import { connectHost, pairHost } from "./account-support";
 
 const snapshot: SharedSnapshot = {
@@ -123,6 +124,22 @@ test("a snapshot larger than a share may be is refused, and nothing is stored", 
   assert.ok("error" in reply, "refused");
   const bucket = await h.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
   assert.equal((await bucket.list({ prefix: "shares/" })).objects.length, 0);
+});
+
+test("share reservations charge counts but not aggregate bytes", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const session = await signIn(h);
+  const host = await pairHost(h, session);
+  await h.restart(() => {
+    objectRows(h, "AxoAccountDirectory", `WITH RECURSIVE older(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM older WHERE n < 999)
+      INSERT INTO shares SELECT printf('%022d', n), 'old', 5368709120, 1 FROM older`, true);
+  });
+  const daemon = await connectHost(h, session, host);
+  const publish = () => daemon.call(SHARE_PUBLISH_METHOD, {hostId: host.hostId, hostGeneration: host.hostGeneration, snapshot});
+  assert.ok("result" in await publish());
+  assert.ok("error" in await publish(), "the 1001st share is refused");
 });
 
 test("an account publishes at most SHARE_LIMITS.perHour shares an hour", async (t) => {

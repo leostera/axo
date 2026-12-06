@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ASSET_LIMITS, assetListSchema, type Asset, type AssetList, type AssetType } from "@axo/protocol";
+import type { Reservation, ReserveInput, Commit, Removal } from "./reservation";
 import { MultipartUploads, type UploadAction } from "./multipart";
 import { verifiedVideo } from "./share-videos";
 import type { VideoMime } from "./video-signatures";
@@ -8,10 +9,11 @@ import { assetCacheTag, assetKey } from "./keys";
 
 /**
  * One account's assets (RFD0030, specs/assets/assets.spock, specs/assets/asset-quota.spock): the index and the quota.
- * The bytes are in R2 under the account's prefix; the gateway streams uploads there itself.
+ * R2 holds the bytes. The gateway streams single PUTs; the account DO coordinates multipart writes.
  *
  * An asset is `reserved` while its bytes go to R2, `ready` once committed, `deleting` while R2
- * deletes it and `deleted` after. Rows are kept when deleted so versions only grow.
+ * deletes it and `deleted` after. A `hidden` asset is privately deleted, but retained by share pins.
+ * Rows are kept when deleted so versions only grow.
  */
 
 type State = "reserved" | "ready" | "deleting" | "hidden" | "deleted";
@@ -26,17 +28,6 @@ type Row = {
   version: number;
   reserved_until: number | null;
 };
-
-export type Reservation =
-  | { answer: "reserved"; version: number }
-  | { answer: "exists"; asset: Asset }
-  | { answer: "busy" }
-  | { answer: "quota" };
-
-export type Commit = { ok: true; asset: Asset } | { ok: false };
-export type Removal = "deleted" | "notFound" | "conflict" | "busy";
-
-export type ReserveInput = { hash: string; size: number; type: AssetType; name: string; createdBy: string };
 
 /** What AxoAssetsDO needs from the Worker: R2, and the cached entrypoint to purge. */
 type AssetsEnv = { AXO_ASSETS: R2Bucket };
@@ -81,7 +72,8 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     this.releaseExpired(now);
     const row = this.row(input.hash);
     if (row?.state === "ready") {
-      // Every upload that succeeds raises the version, so an older delete can't remove it.
+      // Keep the complete receipt valid across deduplicated puts, but not across deletion.
+      this.sql.exec("UPDATE uploads SET version = version + 1 WHERE hash = ? AND version = ?", input.hash, row.version);
       this.sql.exec("UPDATE assets SET version = version + 1 WHERE hash = ?", input.hash);
       return { answer: "exists", asset: toAsset({ ...row, version: row.version + 1 }) };
     }

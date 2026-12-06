@@ -2,7 +2,8 @@ import { ASSET_LIMITS, assetDeleteSchema, assetHexSchema, INLINE_ASSET_TYPES, uu
 import { json, requireAccount, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
 import { serveUploads, uploadInput } from "./uploads";
-import type { AxoAssetsDO, Commit, Removal, Reservation, ReserveInput } from "../assets/assets-do";
+import type { AxoAssetsDO } from "../assets/assets-do";
+import type { Commit, Removal, Reservation, ReserveInput } from "../assets/reservation";
 import { assetKey, assetsDOName } from "../assets/keys";
 
 /**
@@ -161,11 +162,11 @@ async function upload(request: Request, env: AssetsEnvironment, ctx: ExecutionCo
   let stored = false;
   let mismatch = false;
   try {
-    await env.AXO_ASSETS.put(assetKey(who.accountId, hash), request.body, {
+    const object = await env.AXO_ASSETS.put(assetKey(who.accountId, hash), request.body, {
       sha256: hash,
       httpMetadata: { contentType: input.type },
     });
-    stored = true;
+    stored = object.size === size;
   } catch (error) {
     // R2 refuses bytes whose SHA-256 isn't the name; a short body fails too.
     mismatch = /sha|checksum|digest/i.test(String(error));

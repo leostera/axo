@@ -1,6 +1,7 @@
 import { ASSET_LIMITS, assetNameSchema, assetTypeOf } from "@axo/protocol";
 import { json } from "../auth/account-access";
-import type { AxoAssetsDO, ReserveInput } from "../assets/assets-do";
+import type { AxoAssetsDO } from "../assets/assets-do";
+import type { ReserveInput } from "../assets/reservation";
 import type { UploadAction } from "../assets/multipart";
 import { boundedBody } from "./body";
 
@@ -29,11 +30,11 @@ export async function serveUploads(request: Request, index: Uploads, who: Caller
     return input instanceof Response ? input : index.beginUpload(who.accountId, input);
   }
   const match = /^\/([a-f0-9-]{36})(?:\/(complete)|\/parts\/([1-9][0-9]{0,2}))?$/.exec(tail ?? "");
-  if (!match) return json({error: "No such upload"}, 404);
+  if (!match?.[1]) return json({error: "No such upload"}, 404);
   const [, id, complete, part] = match;
   const action: UploadAction = part ? {kind: "part", number: Number(part)} : complete ? {kind: "complete"} :
     {kind: request.method === "DELETE" ? "abort" : "status"};
   const allowed = part ? ["PUT"] : complete ? ["POST"] : ["DELETE", "GET"];
   if (!allowed.includes(request.method)) return json({error: "Method not allowed"}, 405, {Allow: allowed.join(", ")});
-  return index.uploadAction(who.accountId, hash, id!, action, part ? request.body : null, request.headers.get("Content-Length"));
+  return index.uploadAction(who.accountId, hash, id, action, part ? request.body : null, request.headers.get("Content-Length"));
 }

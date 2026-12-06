@@ -3,7 +3,7 @@ import { SHARE_LIMITS, type SharedImage, type SharedVideo, type SharedSnapshot }
 import { isVideo } from "./video-signatures";
 
 export type Media = { mimeType: SharedImage["mimeType"] | SharedVideo["mimeType"] | "text/html"; size: number };
-/** One charge and one immutable copy per hash. A hash cannot claim two types or sizes. */
+/** Count every distinct hash, charge bytes only for copies, and reject conflicting descriptions. */
 export function mediaOf(snapshot: SharedSnapshot): Map<string, Media> | null {
   const media = new Map<string, Media>();
   let bytes = 0;

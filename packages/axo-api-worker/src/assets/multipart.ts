@@ -1,5 +1,5 @@
 import { ASSET_LIMITS, type Asset } from "@axo/protocol";
-import type { Reservation, ReserveInput } from "./assets-do";
+import type { Reservation, ReserveInput } from "./reservation";
 import { assetKey } from "./keys";
 
 export type UploadAction = { kind: "part"; number: number } | { kind: "status" | "abort" | "complete" };
@@ -98,7 +98,7 @@ export class MultipartUploads {
     if ((await this.bucket.head(key))?.customMetadata?.uploadId !== session.id) await handle.complete(parts);
     const object = await this.bucket.get(key);
     if (!object || object.customMetadata?.uploadId !== session.id) throw new Error("Completed upload unavailable");
-    const digest = new (crypto as Crypto & {DigestStream: typeof DigestStream}).DigestStream("SHA-256");
+    const digest = new crypto.DigestStream("SHA-256");
     await object.body.pipeTo(digest);
     const actual = Array.from(new Uint8Array(await digest.digest), b => b.toString(16).padStart(2, "0")).join("");
     if (object.size !== session.size || actual !== session.hash) {

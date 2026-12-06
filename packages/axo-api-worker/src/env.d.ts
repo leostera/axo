@@ -22,6 +22,11 @@ interface Env {
   GOOGLE_CLIENT_SECRET: string;
 }
 
+// The Worker runs on workerd, but the combined Worker/Node test typecheck also includes DOM Crypto.
+interface Crypto {
+  DigestStream: typeof DigestStream;
+}
+
 declare namespace Cloudflare {
   /** `ctx.exports`: this Worker's module is the site's main module, which re-exports it. */
   interface GlobalProps {

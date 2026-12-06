@@ -18,8 +18,7 @@ function videoDisposition(name: string, mime: VideoMime) {
   return disposition + "; filename*=UTF-8''" + utf8;
 }
 
-/** Returns the identity of the object actually sniffed. The caller checks ownership via
- * the ready account index, and pins the copy to this version, even when resuming. */
+/** Inspect only a bounded prefix of the ready account object. Pin admission rechecks its index version after this R2 read. */
 export async function verifiedVideo(bucket: R2Bucket, accountId: string, hash: string, asset: Asset | null, mime: VideoMime, size: number) {
   if (!asset || size < 1 || size > ASSET_LIMITS.assetBytes || asset.size !== size) return null;
   // A deduplicated asset retains the first upload's private name. Its suffix is not
@@ -67,9 +66,9 @@ export async function readShareVideo(request: Request, env: Pick<Env, "PUBLIC_SE
   // Only manifests written after pin staging carry this server-owned marker and provenance.
   const pinned = manifest.customMetadata?.videos === "pinned";
   const principal = manifest.customMetadata?.principal;
-  if (pinned && !principal) return missing();
+  const key = pinned ? principal && assetKey(principal, hash.data) : shareVideoPrefix(id) + hash.data;
+  if (!key) return missing();
   const bucket = pinned ? env.AXO_ASSETS : env.PUBLIC_SESSIONS;
-  const key = pinned ? assetKey(principal!, hash.data) : shareVideoPrefix(id) + hash.data;
   const etag = `"${hash.data}"`;
   const range = requestedRange(request, video.size, etag);
   const headers = new Headers({
