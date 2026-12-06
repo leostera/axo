@@ -3,6 +3,7 @@ import Foundation
 
 /// How `AccountClient` fetches: `URLSession` in the app, a stub in tests.
 public protocol HTTPDataLoading: Sendable {
+  func upload(_ request: URLRequest, fromFile file: URL) async throws -> (Data, HTTPURLResponse)
   func load(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
   /// Like `load`, but fails with `HTTPBodyTooLarge` instead of holding a body longer than
   /// `maximumBytes`.
@@ -15,6 +16,12 @@ public struct HTTPBodyTooLarge: Error, Equatable {
 }
 
 extension HTTPDataLoading {
+  public func upload(_ request: URLRequest, fromFile file: URL) async throws -> (Data, HTTPURLResponse) {
+    var request = request
+    request.httpBodyStream = InputStream(url: file)
+    return try await load(request)
+  }
+
   /// For loaders whose bodies are already in memory, such as test stubs.
   public func load(_ request: URLRequest, maximumBytes: Int) async throws -> (Data, HTTPURLResponse) {
     let (data, response) = try await load(request)
@@ -24,6 +31,11 @@ extension HTTPDataLoading {
 }
 
 extension URLSession: HTTPDataLoading {
+  public func upload(_ request: URLRequest, fromFile file: URL) async throws -> (Data, HTTPURLResponse) {
+    let (data, response) = try await upload(for: request, fromFile: file)
+    return (data, try Self.http(response))
+  }
+
   public func load(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
     let (data, response) = try await data(for: request)
     return (data, try Self.http(response))

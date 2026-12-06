@@ -263,14 +263,14 @@ final class AppsClientTests: XCTestCase {
     }
   }
 
-  func testADownloadLargerThanAnyFileIsRefused() async throws {
-    let huge = DataLoader(body: Data(count: Attachment.maxBytes + 1))
+  func testADownloadLargerThanThePreviewLimitIsRefused() async throws {
+    let huge = DataLoader(body: Data(count: Attachment.singlePutBytes + 1))
     let assets = AssetsClient(tokens: StaticSessionToken(SessionToken.fixture()), loader: huge)
     do {
       _ = try await assets.download(hex: String(repeating: "ab", count: 32))
       XCTFail("a body over the limit is refused")
     } catch {
-      XCTAssertEqual(error as? AxoClientError, .invalidResponse("the asset is larger than any file can be"))
+      XCTAssertEqual(error as? AxoClientError, .invalidResponse("the asset is too large to preview"))
     }
   }
 

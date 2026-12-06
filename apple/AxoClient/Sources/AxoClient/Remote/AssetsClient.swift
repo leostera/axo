@@ -20,7 +20,10 @@ public struct Attachment: Codable, Equatable, Hashable, Sendable {
   /// The most one prompt carries.
   public static let maxPerPrompt = 8
   /// The most one file may be.
-  public static let maxBytes = 100 * 1024 * 1024
+  public static let maxBytes = 5 * 1024 * 1024 * 1024
+  public static let singlePutBytes = 100 * 1024 * 1024
+  public static let uploadPartBytes = 32 * 1024 * 1024
+  public static let sizeLimitMessage = "Files can be at most 5 GiB."
   /// Types the account keeps as they are; anything else is kept as `application/octet-stream`.
   public static let knownTypes: Set<String> = [
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "application/pdf", "text/plain",
@@ -67,7 +70,7 @@ public struct AssetsClient: Sendable {
 
   /// The bytes of the asset whose SHA-256 is `hex` (64 hex digits): a picture a tool came back
   /// with, kept in the account's assets. Only bytes that hash to `hex`, and no more than
-  /// `Attachment.maxBytes` of them, are ever returned.
+  /// 100 MiB (the in-memory preview limit), are ever returned.
   public func download(hex: String) async throws -> Data {
     guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
       throw AxoClientError.invalidResponse("not an asset's name")
@@ -77,7 +80,7 @@ public struct AssetsClient: Sendable {
     request = try await RelayCredentials.authorize(request, with: tokens)
     let (body, response): (Data, HTTPURLResponse)
     do {
-      (body, response) = try await loader.load(request, maximumBytes: Attachment.maxBytes)
+      (body, response) = try await loader.load(request, maximumBytes: Attachment.singlePutBytes)
     } catch is CancellationError {
       throw CancellationError()
     } catch let error as URLError where error.code == .cancelled {
@@ -85,7 +88,7 @@ public struct AssetsClient: Sendable {
     } catch let error as AxoClientError {
       throw error
     } catch is HTTPBodyTooLarge {
-      throw AxoClientError.invalidResponse("the asset is larger than any file can be")
+      throw AxoClientError.invalidResponse("the asset is too large to preview")
     } catch {
       throw RelayError.unreachable(error.localizedDescription)
     }
@@ -101,26 +104,44 @@ public struct AssetsClient: Sendable {
     }
   }
 
-  /// Uploads `data` as `name`; what a prompt names it by. The account answers at once if it
-  /// already has these bytes.
+  /// Small callers that already have bytes retain the original single-PUT API.
   public func upload(_ data: Data, name: String, mimeType: String) async throws -> Attachment {
-    guard data.count <= Attachment.maxBytes else {
-      throw AppsRefusal(status: 413, message: "Files can be at most 100 MB.")
+    guard data.count <= Attachment.singlePutBytes else {
+      throw AppsRefusal(status: 413, message: data.count > Attachment.maxBytes
+        ? Attachment.sizeLimitMessage : "Upload large attachments from a file.")
     }
     let hex = Self.hex(of: data)
-    let name = Attachment.safeName(name)
+    var request = assetRequest(hex: hex, name: name, mimeType: mimeType)
+    request.httpBody = data
+    let (body, _) = try await send(request)
+    return try keptAsset(body, hex: hex, size: data.count)
+  }
+
+  /// Retain the file upload across attempts: it remembers the multipart reservation.
+  public func upload(_ file: AssetFileUpload, name: String, mimeType: String) async throws -> Attachment {
+    try await file.perform(using: self, name: name, mimeType: mimeType)
+  }
+
+  func assetRequest(hex: String, name: String, mimeType: String) -> URLRequest {
     var request = URLRequest(url: endpoint.assetURL(hex: hex))
     request.httpMethod = "PUT"
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue(Attachment.storedType(mimeType), forHTTPHeaderField: "Content-Type")
     request.setValue(
-      name.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? "file",
+      Attachment.safeName(name).addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? "file",
       forHTTPHeaderField: "X-Axo-Asset-Name")
-    request.httpBody = data
-    request = try await RelayCredentials.authorize(request, with: tokens)
-    let (body, response): (Data, HTTPURLResponse)
+    return request
+  }
+
+  func send(_ request: URLRequest, fromFile: URL? = nil) async throws -> (Data, HTTPURLResponse) {
+    let request = try await RelayCredentials.authorize(request, with: tokens)
+    let body: Data, response: HTTPURLResponse
     do {
-      (body, response) = try await loader.load(request)
+      if let fromFile {
+        (body, response) = try await loader.upload(request, fromFile: fromFile)
+      } else {
+        (body, response) = try await loader.load(request)
+      }
     } catch is CancellationError {
       throw CancellationError()
     } catch let error as URLError where error.code == .cancelled {
@@ -132,24 +153,22 @@ public struct AssetsClient: Sendable {
     }
     struct Refusal: Decodable { let error: String }
     switch response.statusCode {
-    case 200..<300:
-      let kept: Attachment
-      do {
-        kept = try JSONDecoder().decode(Attachment.self, from: body)
-      } catch {
-        throw AxoClientError.invalidResponse("the account did not say what it kept")
-      }
-      // A prompt names the asset by what the account says it kept: it must be these bytes.
-      guard kept.asset == "sha256:\(hex)", kept.size == data.count else {
-        throw AxoClientError.invalidResponse("the account kept something other than this file")
-      }
-      return kept
-    case 401:
-      throw RelayError.signInRequired
+    case 200..<300: return (body, response)
+    case 401: throw RelayError.signInRequired
     default:
       let message = (try? JSONDecoder().decode(Refusal.self, from: body).error) ?? "Upload failed (\(response.statusCode))"
       throw AppsRefusal(status: response.statusCode, message: message)
     }
+  }
+
+  func keptAsset(_ body: Data, hex: String, size: Int) throws -> Attachment {
+    guard let kept = try? JSONDecoder().decode(Attachment.self, from: body) else {
+      throw AxoClientError.invalidResponse("the account did not say what it kept")
+    }
+    guard kept.asset == "sha256:\(hex)", kept.size == size else {
+      throw AxoClientError.invalidResponse("the account kept something other than this file")
+    }
+    return kept
   }
 
   private static func hex(of data: Data) -> String {
