@@ -109,6 +109,14 @@ test("single site serves landing/app assets and keeps account APIs fail-closed",
   assert.equal(missingShare.status, 404);
   const invalidShare = await fetch(`${url}/api/public-sessions/not-a-share-id`);
   assert.equal(invalidShare.status, 404);
+  // Video reads go to the public handler even without a configured account API.
+  const clip = `${url}/api/public-sessions/AAAAAAAAAAAAAAAAAAAAAA/videos/${"0".repeat(64)}`;
+  for (const method of ["GET", "HEAD"]) {
+    const missing = await fetch(clip, { method, headers: { Range: "bytes=0-3" } });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("Cache-Control"), "no-store");
+    assert.equal(await missing.text(), "");
+  }
 
   // `curl … /install | sh` gets a script that downloads this origin's Mac app.
   const install = await fetch(`${url}/install`);

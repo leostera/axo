@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   SHARE_LIMITS, SHARE_PUBLISH_METHOD, SHARE_LOOKUP_METHOD, accountShareListSchema, assetTypeOf,
   sharePublishResultSchema, type SharedVideo, type SharedSnapshot,
@@ -108,7 +109,9 @@ async function checkRangeRequests(url: URL, hash: string, mp4: Buffer) {
 }
 
 test("video copy checks private ownership, type, signature, size and full hash; only the live original is seekable", async t => {
-  const h = await harness();
+  // Exercise the production site's dispatch as well as the API Worker. The original
+  // Request must reach the public handler (including Range, If-Range and method).
+  const h = await harness({ entry: fileURLToPath(new URL("../../../sites/axo.leostera.dev/src/index.ts", import.meta.url)) });
   t.after(() => h.close());
   const owner = await host(h);
   const other = await host(h);
