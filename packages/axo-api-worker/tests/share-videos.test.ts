@@ -53,6 +53,9 @@ test("video MIME and bounded container recognition agree for real single-frame f
   }
   assert.equal(assetTypeOf("video/mpeg"), "application/octet-stream");
   const latin = (s: string) => Buffer.from(s, "latin1");
+  const m4v = latin("\x00\x00\x00\x14ftypM4V \x00\x00\x00\x00mp42");
+  assert.equal(videoHeader(m4v, "video/mp4"), true);
+  assert.equal(videoHeader(m4v, "video/quicktime"), false);
   for (const ftyp of [
     "\x00\x00\x00\x10ftypheicmp41", "\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mp41",
     "\x00\x00\x00\x14ftypisom\x00\x00\x00\x00heic", "\x00\x00\x00\x18ftypmp41\x00\x00\x00\x00mp41",
@@ -116,7 +119,7 @@ test("video copy checks private ownership, type, signature, size and full hash; 
   const owner = await host(h);
   const other = await host(h);
   const mp4 = await file("mp4"), mov = await file("mov"), webm = await file("webm");
-  const first = await upload(h, owner, mp4, "video/mp4", "application/octet-stream", "movie.M4V");
+  const first = await upload(h, owner, mp4, "video/mp4", "application/octet-stream", "original.bin");
   const second = await upload(h, owner, mov, "video/quicktime", "video/quicktime", "capture.mov");
   const third = await upload(h, owner, webm, "video/webm", "video/webm", "screen.webm");
   const body = snapshot([first.video, second.video, third.video]);
@@ -152,7 +155,7 @@ test("video copy checks private ownership, type, signature, size and full hash; 
   assert.ok(wire);
   const attachment = JSON.parse(Buffer.from(wire, "base64").toString());
   assert.equal(attachment.mimeType, "application/octet-stream");
-  assert.equal(attachment.name, "movie.M4V");
+  assert.equal(attachment.name, "original.bin");
   assert.equal((await fetch(new URL(first.url.pathname + "/delete", h.url), {method: "POST", headers: {
     ...owner.session.headers, "Content-Type": "application/json" }, body: JSON.stringify({version: 1})})).status, 200);
   const retry = await owner.publish(body), lookup = await owner.lookup(body.publicationId);

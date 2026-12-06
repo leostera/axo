@@ -11,10 +11,9 @@ const extension: Record<VideoMime, string> = {
  * the ready account index, and pins the copy to this version, even when resuming. */
 export async function verifiedVideo(bucket: R2Bucket, accountId: string, hash: string, asset: Asset | null, mime: VideoMime, size: number) {
   if (!asset || size < 1 || size > SHARE_LIMITS.mediaBytes || asset.size !== size) return null;
-  const name = asset.name.toLowerCase();
-  const legacy = asset.mimeType === "application/octet-stream" &&
-    (name.endsWith("." + extension[mime]) || (mime === "video/mp4" && name.endsWith(".m4v")));
-  if (!legacy && asset.mimeType !== mime) return null;
+  // A deduplicated asset retains the first upload's private name. Its suffix is not
+  // evidence for or against the container: sniff the actual bytes under this account.
+  if (asset.mimeType !== mime && asset.mimeType !== "application/octet-stream") return null;
   const prefix = await bucket.get(assetKey(accountId, hash), { range: { offset: 0, length: Math.min(VIDEO_HEADER_BYTES, size) } });
   if (!prefix || prefix.size !== size || !videoHeader(new Uint8Array(await prefix.arrayBuffer()), mime)) return null;
   return prefix.etag;
