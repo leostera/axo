@@ -23,7 +23,7 @@ TESTS = [
     "//packages/axo-web-app:composer_browser_test",
     "//packages/axo-web-app:slash_browser_test", "//packages/axo-web-app:elicitations_browser_test",
     "//packages/axo-web-app:sidebar_browser_test", "//packages/axo-web-app:webview_browser_test",
-    "//specs:recovery_test",
+    "//specs:recovery_test", "//specs:widgets_test", "//specs:widgets_conformance_test",
     "//bazel/publish:publish_test", "//bazel/publish:release_test",
     "//bazel/apple:distribution_preflight_test", "//tools/apple:test",
 ]

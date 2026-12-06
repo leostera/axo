@@ -1,0 +1,141 @@
+// RFD0092: one publication ID, one declared chart, one unrelated foreign chart.
+// R2 copies and the visible snapshot commit are independent actions. A lost response
+// changes client knowledge, not whether publication occurred. Bounds are symbolic:
+// this model does not prove hashes, byte quotas, host credentials, or browser isolation.
+const CHECK_OWNER: Bool;
+const REQUIRE_CONSENT: Bool;
+const COPY_BEFORE_COMMIT: Bool;
+const CHECK_MEMBERSHIP: Bool;
+const IDEMPOTENT: Bool;
+
+struct State {
+    approved: Bool,
+    copied: Bool,
+    copied_foreign: Bool,
+    committed: Bool,
+    deleted: Bool,
+    uncertain: Bool,
+    shown: Bool,
+    publications: Int,
+    leaked_foreign: Bool,
+    leaked_after_delete: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { approved: false, copied: false, copied_foreign: false,
+            committed: false, deleted: false, uncertain: false, shown: false,
+            publications: 0, leaked_foreign: false, leaked_after_delete: false }
+    }
+
+    action approve(self) -> State {
+        require !self.deleted;
+        Self { ..self, approved: true }
+    }
+
+    action copy_chart(self) -> State {
+        require self.approved && !self.deleted;
+        Self { ..self, copied: true }
+    }
+
+    action copy_foreign(self) -> State {
+        require self.approved && !self.deleted && !CHECK_OWNER;
+        Self { ..self, copied_foreign: true }
+    }
+
+    action commit(self) -> State {
+        require !self.deleted && self.publications == 0;
+        require self.approved || !REQUIRE_CONSENT;
+        require self.copied || !COPY_BEFORE_COMMIT;
+        Self { ..self, committed: true, publications: 1, uncertain: true }
+    }
+
+    action lose_reply(self) -> State {
+        require self.committed && !self.deleted;
+        Self { ..self, uncertain: true, shown: false }
+    }
+
+    // Same publication ID, never a new publication, even when the receipt was lost.
+    action retry_same_id(self) -> State {
+        require self.committed && !self.deleted && self.uncertain && self.publications < 2;
+        Self { ..self, publications: if IDEMPOTENT { self.publications } else { self.publications + 1 },
+            uncertain: false, shown: true }
+    }
+
+    // Read-only reconciliation: cannot reserve, copy, or create a publication.
+    action lookup(self) -> State {
+        require self.committed && !self.deleted && self.uncertain;
+        Self { ..self, uncertain: false, shown: true }
+    }
+
+    action revoke(self) -> State {
+        require self.committed;
+        Self { ..self, deleted: true }
+    }
+
+    action fetch_foreign(self) -> State {
+        require self.committed && !self.deleted;
+        Self { ..self, leaked_foreign: self.leaked_foreign || !CHECK_MEMBERSHIP }
+    }
+
+    action fetch_revoked(self) -> State {
+        require self.deleted;
+        // Membership includes the live snapshot, not just an orphaned copied blob.
+        Self { ..self, leaked_after_delete: self.leaked_after_delete || !CHECK_MEMBERSHIP }
+    }
+
+    action next(self) -> State {
+        any { self.approve(), self.copy_chart(), self.copy_foreign(), self.commit(),
+            self.lose_reply(), self.retry_same_id(), self.lookup(), self.revoke(),
+            self.fetch_foreign(), self.fetch_revoked() }
+    }
+
+    fn owner_only(self) -> Bool { !self.copied_foreign }
+    fn consent_before_publication(self) -> Bool { !self.committed || self.approved }
+    fn complete_before_visible(self) -> Bool { !self.committed || self.copied }
+    fn one_publication(self) -> Bool { self.publications <= 1 }
+    fn public_reads_are_scoped(self) -> Bool { !self.leaked_foreign && !self.leaked_after_delete }
+    fn shown_is_real(self) -> Bool { !self.shown || self.committed }
+}
+
+model publication {
+    const CHECK_OWNER = true;
+    const REQUIRE_CONSENT = true;
+    const COPY_BEFORE_COMMIT = true;
+    const CHECK_MEMBERSHIP = true;
+    const IDEMPOTENT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::owner_only, State::consent_before_publication,
+        State::complete_before_visible, State::one_publication,
+        State::public_reads_are_scoped, State::shown_is_real];
+    deadlock = false;
+}
+
+model foreign_asset_copy {
+    ..publication;
+    const CHECK_OWNER = false;
+    expect = invariant(State::owner_only);
+}
+model no_publication_consent {
+    ..publication;
+    const REQUIRE_CONSENT = false;
+    const COPY_BEFORE_COMMIT = false;
+    invariants = [State::consent_before_publication];
+    expect = invariant(State::consent_before_publication);
+}
+model snapshot_before_widgets {
+    ..publication;
+    const COPY_BEFORE_COMMIT = false;
+    expect = invariant(State::complete_before_visible);
+}
+model retry_creates_another_share {
+    ..publication;
+    const IDEMPOTENT = false;
+    expect = invariant(State::one_publication);
+}
+model public_asset_without_membership {
+    ..publication;
+    const CHECK_MEMBERSHIP = false;
+    expect = invariant(State::public_reads_are_scoped);
+}

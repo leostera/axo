@@ -35,6 +35,21 @@ vitest_bin.vitest_test(
     ] + glob(["*/*.spock", "conformance/**/*"]),
 )
 
+vitest_bin.vitest_test(
+    name = "widgets_conformance_test",
+    args = ["run", "--config", "specs/vitest.config.mts", "specs/conformance/shares/widgets.spock.test.ts"],
+    env = {"SPOCK_BIN": "$(rootpath :spock_binary)"},
+    data = [
+        ":spock_binary",
+        "spock.setup.ts",
+        "vitest.config.mts",
+        "shares/widgets.spock",
+        "conformance/shares/widgets.spock.test.ts",
+        "//:node_modules/vitest",
+        "//:node_modules/vitest-spock",
+    ],
+)
+
 # Stable entry points used by the platform release gates.
 [
     js_test(
@@ -48,6 +63,7 @@ vitest_bin.vitest_test(
         "push_test": ["elicitations/push.spock", "elicitations/notification-actions.spock", "elicitations/notification-replies.spock", "elicitations/account-access.spock"],
         "linux_sudo_input": ["elicitations/linux-sudo-input.spock"],
         "recovery_test": ["setup/restart-continuation.spock", "setup/pinned-sessions.spock"],
+        "widgets_test": ["shares/widgets.spock"],
         "tools_ask_spock_test": ["elicitations/tools-ask.spock"],
     }.items()
 ]
