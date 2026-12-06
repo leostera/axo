@@ -71,7 +71,7 @@ impl MarkerType {
             Self::Raster => extension(mime).is_some(),
             // Dedup keeps the first private filename. A canonical video marker can
             // resolve generic metadata, but only the Worker can verify the container.
-            Self::Video(expected) => mime == expected || mime == "application/octet-stream",
+            Self::Video(_) => mime == "application/octet-stream",
         }
     }
 }
@@ -515,8 +515,8 @@ mod tests {
                     )
                     .unwrap()
                 };
-                assert!(kind.accepts(&metadata(mime, name)));
-                assert!(kind.accepts(&metadata(expected, "original")));
+                assert!(kind == MarkerType::Video(expected));
+                assert!(kind.accepts(&metadata("application/octet-stream", name)));
                 assert!(kind.accepts(&metadata("application/octet-stream", "original.bin")));
                 assert!(!kind.accepts(&metadata("image/png", "screen.png")));
             }

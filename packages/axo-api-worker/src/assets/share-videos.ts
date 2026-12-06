@@ -24,7 +24,8 @@ export async function verifiedVideo(bucket: R2Bucket, accountId: string, hash: s
   if (!asset || size < 1 || size > SHARE_LIMITS.mediaBytes || asset.size !== size) return null;
   // A deduplicated asset retains the first upload's private name. Its suffix is not
   // evidence for or against the container: sniff the actual bytes under this account.
-  if (asset.mimeType !== mime && asset.mimeType !== "application/octet-stream") return null;
+  // Private video uploads stay generic so existing clients can deserialize them.
+  if (asset.mimeType !== "application/octet-stream") return null;
   const prefix = await bucket.get(assetKey(accountId, hash), { range: { offset: 0, length: Math.min(VIDEO_HEADER_BYTES, size) } });
   if (!prefix || prefix.size !== size || !videoHeader(new Uint8Array(await prefix.arrayBuffer()), mime)) return null;
   return prefix.etag;

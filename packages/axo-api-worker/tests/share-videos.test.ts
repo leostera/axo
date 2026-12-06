@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   SHARE_LIMITS, SHARE_PUBLISH_METHOD, SHARE_LOOKUP_METHOD, accountShareListSchema, assetTypeOf,
-  sharePublishResultSchema, type SharedVideo, type SharedSnapshot,
+  assetSchema, sharePublishResultSchema, type SharedVideo, type SharedSnapshot,
 } from "@axo/protocol";
 import { mediaOf } from "../src/assets/share-media-plan";
 import { videoHeader, type VideoMime } from "../src/assets/video-signatures";
@@ -39,7 +39,9 @@ async function upload(h: Harness, owner: Awaited<ReturnType<typeof host>>, bytes
   const hash = hex(bytes);
   const url = new URL(`api/v1/account/assets/${hash}`, h.url);
   const headers = { ...owner.session.headers, "Content-Type": privateType, "X-Axo-Asset-Name": name };
-  assert.equal((await fetch(url, { method: "PUT", body: new Uint8Array(bytes), headers })).status, 201);
+  const stored = await fetch(url, { method: "PUT", body: new Uint8Array(bytes), headers });
+  assert.equal(stored.status, 201);
+  assert.equal(assetSchema.parse(await stored.json()).mimeType, "application/octet-stream");
   return { url, hash, video: { asset: `sha256:${hash}`, mimeType, size: bytes.length, name: "redacted-video" } };
 }
 
@@ -47,7 +49,7 @@ test("video MIME and bounded container recognition agree for real single-frame f
   for (const ext of ["mp4", "webm", "mov"] as const) {
     const bytes = await file(ext);
     for (const mime of Object.values(mimeTypes)) {
-      assert.equal(assetTypeOf(mime), mime);
+      assert.equal(assetTypeOf(mime), "application/octet-stream");
       assert.equal(videoHeader(bytes, mime), mime === mimeTypes[ext]);
     }
   }

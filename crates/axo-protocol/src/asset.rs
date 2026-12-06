@@ -21,9 +21,6 @@ pub const ASSET_TYPES: &[&str] = &[
     "image/gif",
     "image/webp",
     "image/heic",
-    "video/mp4",
-    "video/webm",
-    "video/quicktime",
     "application/pdf",
     "text/plain",
     "text/html",
@@ -264,6 +261,13 @@ mod tests {
     }
 
     #[test]
+    fn private_video_attachments_round_trip_on_the_existing_wire() {
+        let wire = json!([{ "asset": HASH, "name": "screen.mov", "mimeType": "application/octet-stream", "size": 1234 }]);
+        let attachments: Attachments = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(attachments).unwrap(), wire);
+    }
+
+    #[test]
     fn names_that_could_escape_their_directory_are_refused() {
         for name in [
             "../x",
@@ -292,10 +296,14 @@ mod tests {
         assert!(attachment(&HASH.to_uppercase(), "image/png", 1).is_err());
         assert!(attachment(&HASH[..70], "image/png", 1).is_err());
         assert!(attachment(HASH.trim_start_matches("sha256:"), "image/png", 1).is_err());
-        for mime in ["video/mp4", "video/webm", "video/quicktime"] {
-            assert!(attachment(HASH, mime, 1).is_ok());
-        }
-        for mime in ["video/x-matroska", "video/mpeg", "image/svg+xml"] {
+        for mime in [
+            "video/mp4",
+            "video/webm",
+            "video/quicktime",
+            "video/x-matroska",
+            "video/mpeg",
+            "image/svg+xml",
+        ] {
             assert!(attachment(HASH, mime, 1).is_err());
         }
         assert!(attachment(HASH, "image/png", MAX_ASSET_BYTES + 1).is_err());
