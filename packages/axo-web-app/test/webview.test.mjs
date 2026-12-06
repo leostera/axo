@@ -113,7 +113,7 @@ test("a widget works inline, on the public edge-to-edge route and in a logged-ou
 
 test("one share card follows durable stages; only the approval inbox can approve", browserOptions, async () => {
   const chat = sid(3), operationId = sid(4);
-  const shareId = "AbCdEfGhIjKlMnOpQrStUv", url = `https://example.test/s/${shareId}/stars`;
+  const shareId = "AbCdEfGhIjKlMnOpQrStUv", url = `https://axo.leostera.dev/s/${shareId}/stars`;
   const cloud = await startCloud(new Map([[chat, [record(1, { role: "user", content: "Share these stars" })]]]), [listed(chat, "Share", 1)]);
   const app = await startApp(cloud);
   try {

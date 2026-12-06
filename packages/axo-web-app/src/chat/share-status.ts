@@ -24,10 +24,8 @@ export function parseShareStatus(data: Record<string, unknown> | null): ShareSta
 }
 
 function publicShareLink(value: unknown, shareId: unknown): string | null {
-  if (typeof value !== "string" || value.length > 2000) return null;
-  try {
-    const url = new URL(value);
-    const id = /^\/s\/([\w-]{22})(?:\/[^/]+)?\/?$/.exec(url.pathname)?.[1];
-    return url.protocol === "https:" && !url.username && !url.password && id && (shareId === undefined || shareId === id) ? url.href : null;
-  } catch { return null; }
+  if (typeof value !== "string" || value.length > 2000 || typeof shareId !== "string") return null;
+  // Match the publication receipt as written, before URL normalization can discard a port or path segments.
+  const match = /^https:\/\/axo\.leostera\.dev\/s\/([A-Za-z0-9_-]{22})(?:\/[a-z0-9-]+)?$/.exec(value);
+  return match?.[1] === shareId ? value : null;
 }

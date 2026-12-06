@@ -16,7 +16,7 @@ final class ChatTranscriptTests: XCTestCase {
   func testShareStagesCollapseAcrossReplayAndPageBoundaries() {
     let id = UUID().uuidString
     func stage(_ cursor: Int64, _ stage: String) -> ClientRecord {
-      ClientRecord(cursor: cursor, id: "e\(cursor)", line: #"{"type":"custom","customType":"axo_share_status","data":{"operationId":"\#(id)","stage":"\#(stage)","redacted":true,"url":"https://example.test/s/AbCdEfGhIjKlMnOpQrStUv","error":"Publication stopped."}} "#)
+      ClientRecord(cursor: cursor, id: "e\(cursor)", line: #"{"type":"custom","customType":"axo_share_status","data":{"operationId":"\#(id)","stage":"\#(stage)","redacted":true,"url":"https://axo.leostera.dev/s/AbCdEfGhIjKlMnOpQrStUv","shareId":"AbCdEfGhIjKlMnOpQrStUv","error":"Publication stopped."}} "#)
     }
     let preparing = stage(1, "preparing"), other = piRecord(2, message: #"{"role":"user","content":"Another message"}"#)
     let approval = stage(3, "awaitingApproval"), shared = stage(4, "shared")
@@ -25,7 +25,7 @@ final class ChatTranscriptTests: XCTestCase {
     transcript.append([approval, shared])
     XCTAssertEqual(transcript.messages.map(\.role), [.notice, .user])
     XCTAssertEqual(transcript.messages.first?.share?.stage, .shared)
-    XCTAssertEqual(transcript.messages.first?.share?.url?.host, "example.test")
+    XCTAssertEqual(transcript.messages.first?.share?.url?.host, "axo.leostera.dev")
     transcript.cut(keep: 3)
     XCTAssertEqual(transcript.messages.first?.share?.stage, .awaitingApproval)
     XCTAssertNil(transcript.messages.first?.share?.url)
@@ -37,6 +37,28 @@ final class ChatTranscriptTests: XCTestCase {
       XCTAssertEqual(transcript.messages.first?.share?.error, "Publication stopped.")
       XCTAssertNil(transcript.messages.first?.share?.url)
     }
+  }
+
+  func testSharedStatusOffersOnlyItsCanonicalPublicationLink() {
+    let id = "AbCdEfGhIjKlMnOpQrStUv"
+    let url = "https://axo.leostera.dev/s/\(id)/stars"
+    func status(_ link: String, shareID: String?) throws -> ShareStatus {
+      var data: [String: JSONValue] = [
+        "operationId": .string(UUID().uuidString), "stage": .string("shared"),
+        "redacted": .bool(true), "url": .string(link),
+      ]
+      data["shareId"] = shareID.map(JSONValue.string)
+      return try XCTUnwrap(ShareStatus(.object(data)))
+    }
+    XCTAssertEqual(try status(url, shareID: id).url?.absoluteString, url)
+    for link in [
+      "https://example.test/s/\(id)", "https://person@axo.leostera.dev/s/\(id)",
+      "https://axo.leostera.dev:443/s/\(id)", url + "?query", url + "#fragment", url + "/extra",
+    ] {
+      XCTAssertNil(try status(link, shareID: id).url)
+    }
+    XCTAssertNil(try status(url, shareID: nil).url)
+    XCTAssertNil(try status(url, shareID: String(repeating: "X", count: 22)).url)
   }
 
   func testCodexCustomCodeAndCommandsAreNotRenderedAsEscapedJSON() {

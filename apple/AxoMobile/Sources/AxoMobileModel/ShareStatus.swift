@@ -38,11 +38,10 @@ public struct ShareStatus: Equatable, Sendable {
   }
 
   private static func shareLink(_ value: String?, shareID: String?) -> URL? {
-    guard let value, value.count <= 2000, let url = URL(string: value), url.scheme == "https", url.host != nil,
-      url.user == nil, url.password == nil,
-      let match = url.path.wholeMatch(of: /\/s\/([A-Za-z0-9_-]{22})(?:\/[^\/]+)?\/?/),
-      shareID == nil || shareID == String(match.1)
+    guard let value, value.count <= 2000, let shareID,
+      let match = value.wholeMatch(of: #/https://axo\.leostera\.dev/s/([A-Za-z0-9_-]{22})(?:/[a-z0-9-]+)?/#),
+      String(match.1) == shareID
     else { return nil }
-    return url
+    return URL(string: value)
   }
 }

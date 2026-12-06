@@ -32,7 +32,7 @@ test("an agent page is sandboxed and cannot open a non-https URL", () => {
 
 test("share records replay into one status at the original position, not an assistant turn", () => {
   const operationId = "12345678-1234-1234-1234-123456789abc";
-  const shareId = "AbCdEfGhIjKlMnOpQrStUv", url = `https://example.test/s/${shareId}/stars`;
+  const shareId = "AbCdEfGhIjKlMnOpQrStUv", url = `https://axo.leostera.dev/s/${shareId}/stars`;
   const status = (cursor: number, stage: string, extra = {}) => ({ cursor, id: null, format: "pi/3",
     line: JSON.stringify({ type: "custom", customType: "axo_share_status", data: { operationId, stage, redacted: false, ...extra } }),
   });
@@ -53,8 +53,16 @@ test("share records replay into one status at the original position, not an assi
     assert.equal(transcript.messages[0]?.share?.error, "Could not reach host");
     assert.equal(transcript.messages[0]?.share?.url, null);
   }
-  transcript.append([status(transcript.lastCursor + 1, "shared", { url: "javascript:alert(1)", shareId })]);
-  assert.equal(transcript.messages[0]?.share?.url, null);
+  for (const forged of [
+    { url: url.replace("axo.leostera.dev", "example.test"), shareId },
+    { url: url.replace("https://", "https://person@"), shareId },
+    { url: url.replace(".dev/", ".dev:443/"), shareId },
+    { url: url + "?query", shareId }, { url: url + "#fragment", shareId },
+    { url: url + "/extra", shareId }, { url }, { url, shareId: "X".repeat(22) },
+  ]) {
+    transcript.append([status(transcript.lastCursor + 1, "shared", forged)]);
+    assert.equal(transcript.messages[0]?.share?.url, null);
+  }
 });
 
 test("terminal-only and untitled prompts never manufacture remote question cards", () => {
