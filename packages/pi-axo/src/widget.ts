@@ -16,12 +16,12 @@ const parameters = Type.Object({
   height: Type.Optional(Type.Integer({ minimum: 80, maximum: 2000, description: "Pixels to reserve before the page reports its height. Defaults to 320." })),
 });
 
-export interface WebviewStore {
-  (request: { sessionId: string; name: string; html?: string; path?: string }): Promise<unknown>;
+export interface WidgetStore {
+  (request: { sessionId: string; name: string; public: true; html?: string; path?: string }): Promise<unknown>;
 }
 
 /** Stores a page and returns the tool result clients render. No Axo credentials leave this process. */
-export async function showWebview(store: WebviewStore, sessionId: string, cwd: string, input: {
+export async function showWidget(store: WidgetStore, sessionId: string, cwd: string, input: {
   title?: unknown; alt?: unknown; html?: unknown; path?: unknown; height?: unknown;
 }): Promise<{ content: [{ type: "text"; text: string }]; details: Record<string, unknown> }> {
   const title = text(input.title, 120, "title");
@@ -36,7 +36,7 @@ export async function showWebview(store: WebviewStore, sessionId: string, cwd: s
     const bytes = await readFile(path);
     if (bytes.byteLength === 0 || bytes.byteLength > FILE_BYTES) throw new Error("path must be a file of at most 8 MiB.");
   }
-  const stored = await store({ sessionId, name: fileName(title), ...(html !== undefined ? { html } : { path }) });
+  const stored = await store({ sessionId, public: true, name: fileName(title), ...(html !== undefined ? { html } : { path }) });
   const attachment = asAttachment(stored);
   const details = {
     webview: 1,
@@ -47,20 +47,20 @@ export async function showWebview(store: WebviewStore, sessionId: string, cwd: s
     size: attachment.size,
   };
   return {
-    content: [{ type: "text", text: `Shown "${title}" (${formatSize(attachment.size)}): https://axo.leostera.dev/w/${attachment.asset}` }],
+    content: [{ type: "text", text: `Shown "${title}" (${formatSize(attachment.size)}): https://axo.leostera.dev/w/${attachment.asset.slice(7)}` }],
     details,
   };
 }
 
-export function registerWebviewTool(pi: ExtensionAPI, socket: string, sessionId: string): void {
+export function registerWidgetTool(pi: ExtensionAPI, socket: string, sessionId: string): void {
   pi.registerTool({
-    name: "webview",
-    label: "Show page",
-    description: "Show the person an interactive HTML page in the chat. Use the app's CSS variables. Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. The page cannot use storage or reach Axo.",
+    name: "widget",
+    label: "Show widget",
+    description: "Show a public interactive HTML widget. Anyone with its link can read it: do not include private information. Make it responsive on phone, tablet and desktop. Use host CSS variables (--fg, --bg, --muted, --accent, --border, --font, --mono, --radius), keyboard and touch controls, and at least 4.5:1 contrast for normal text in light and dark schemes. Respect reduced motion; read window.axoWidget.environment ({version:1,colorScheme:'light'|'dark',reducedMotion:boolean}) and update on the axo:environment event. Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. The page cannot use storage or reach Axo.",
     promptSnippet: "Show a diagram, chart or sketch as a self-contained HTML page.",
     parameters,
     async execute(_id, params, _signal, _onUpdate, context) {
-      return showWebview(
+      return showWidget(
         (request) => callAxod(socket, "axo.session.webview.store", request, STORE_TIMEOUT_MS),
         sessionId,
         context.cwd,

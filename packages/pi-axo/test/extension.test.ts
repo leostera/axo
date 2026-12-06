@@ -177,12 +177,13 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
     if (listedCommands.type !== "event") throw Error("expected command catalog");
 
     // Exercise the registered tool with both sockets live: the Pi bridge is not axod's RPC API.
-    const webview = tools.get("webview");
-    assert.ok(webview);
-    const shown = await webview.execute("page-1", { title: "Chart", alt: "A chart", html: "<p>chart</p>" }, undefined, undefined, context);
+    assert.equal(tools.has("webview"), false);
+    const widget = tools.get("widget");
+    assert.ok(widget);
+    const shown = await widget.execute("page-1", { title: "Chart", alt: "A chart", html: "<p>chart</p>" }, undefined, undefined, context);
     assert.deepEqual(uploads, [{
       jsonrpc: "2.0", id: 1, method: "axo.session.webview.store",
-      params: { sessionId: axoSessionId, name: "Chart.html", html: "<p>chart</p>" },
+      params: { sessionId: axoSessionId, public: true, name: "Chart.html", html: "<p>chart</p>" },
     }]);
     assert.equal(shown.details.asset, attachment.asset);
     assert.equal(shown.details.webview, 1);

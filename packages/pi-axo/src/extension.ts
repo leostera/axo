@@ -13,7 +13,7 @@ import { promptContent, showAttachmentLines, type PromptContent } from "./attach
 import type { ThinkingLevel } from "./pi-state.js";
 import { ResumeTurnControl } from "./resume-turn.js";
 import { PiElicitations } from "./elicitations.js";
-import { registerWebviewTool } from "./webview.js";
+import { registerWidgetTool } from "./widget.js";
 
 export interface AxoPiExtensionConfig {
   bridgeSocketPath: string;
@@ -74,7 +74,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   let context: ExtensionContext | undefined;
   let identity: PiSessionIdentity | undefined;
   registerNativeCommands(pi);
-  registerWebviewTool(pi, config.axodSocketPath, config.axoSessionId);
+  registerWidgetTool(pi, config.axodSocketPath, config.axoSessionId);
   const remote = new RemoteCommands({
     isIdle: () => context?.isIdle() ?? true,
     entries: () => context?.sessionManager.getEntries() ?? [],
