@@ -5,6 +5,7 @@ import { createServer as createNetServer } from "node:net";
 import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
+import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
 import { chromium } from "playwright-core";
 import { WebSocketServer } from "ws";
@@ -47,6 +48,7 @@ export async function freePort() {
  */
 export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts } = {}) {
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
+  const uploads = fakeAssetUploads();
   const modelSets = [];
   const prompts = [];
   let rejectNextModel = false;
@@ -58,7 +60,11 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const http = createHttpServer((request, response) => {
     response.setHeader("Content-Type", "application/json");
     if (request.url?.startsWith("/api/v1/account/apps")) return response.end(JSON.stringify({ apps: [] }));
-    // Every asset is the same one-pixel picture.
+    const assetRoute = /^\/api\/v1\/account\/assets\/([a-f0-9]{64})(?:\/(uploads(?:\/.*)?))?$/.exec(request.url);
+    if (assetRoute && (request.method !== "GET" || assetRoute[2])) {
+      return uploads.handle(request, response, assetRoute[1], assetRoute[2] ?? "").catch(error => response.destroy(error));
+    }
+    // Downloads in the rendering fixtures return a one-pixel picture.
     if (request.url?.startsWith("/api/v1/account/assets/")) {
       response.setHeader("Content-Type", "image/png");
       return response.end(Buffer.from(PIXEL, "base64"));
@@ -142,7 +148,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   });
   const send = (method, params) => { for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params })); };
   return {
-    http, wss, modelSets, prompts, answers,
+    http, wss, modelSets, prompts, answers, uploads,
     holdAnswers() { holdAnswers = true; },
     releaseAnswers() { holdAnswers = false; for (const reply of answerReplies.splice(0)) reply(); },
     ask(elicitation) { requests.set(elicitation.id, elicitation); send("axo.elicitation.requested", { hostId, elicitation }); },
@@ -217,7 +223,9 @@ export async function startApp(cloud, launchBrowser = () => chromium.launch({
       host: "127.0.0.1", port: appPort, strictPort: true,
       // Report browser errors without an overlay covering the app under test.
       hmr: { overlay: false },
-      fs: { allow: [resolve(siteRoot, "../.."), resolve(realpathSync(resolve(siteRoot, "index.html")), "../../..")] },
+      // Vite resolves a module Worker's URL to the real source, outside Bazel's runfiles symlinks.
+      fs: { allow: [resolve(siteRoot, "../.."), resolve(realpathSync(resolve(siteRoot, "index.html")), "../../.."),
+        ...(process.env.JS_BINARY__EXECROOT && process.env.JS_BINARY__BINDIR ? [resolve(process.env.JS_BINARY__EXECROOT, process.env.JS_BINARY__BINDIR, "packages/axo-web-app/src")] : [])] },
       proxy: { "/api": { target: `http://127.0.0.1:${apiPort}`, changeOrigin: true, ws: true } },
     },
     logLevel: "error",
@@ -231,6 +239,7 @@ export async function startApp(cloud, launchBrowser = () => chromium.launch({
       await vite.close();
       cloud.wss.close();
       cloud.http.close();
+      await cloud.uploads.close();
     },
   };
 }

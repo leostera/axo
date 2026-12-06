@@ -139,7 +139,7 @@ node_test(
     concurrency = 1,
     data = _BROWSER_DATA,
     tags = ["manual", "no-sandbox", "requires-browser"],
-    tests = ["test/composer-pills.test.mjs"],
+    tests = ["test/composer-pills.test.mjs", "test/composer-uploads.test.mjs"],
     tests_in_data = True,
 )
 
@@ -155,6 +155,7 @@ node_test(
     tests = [
         "test/browser.test.mjs",
         "test/composer-pills.test.mjs",
+        "test/composer-uploads.test.mjs",
         "test/dictation-navigation.test.mjs",
         "test/dictation-prewarm.test.mjs",
         "test/dictation-preview.test.mjs",
