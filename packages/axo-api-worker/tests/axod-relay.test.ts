@@ -94,10 +94,15 @@ test("an isolated axod pairs with an account, then the account drives it through
     const snapshot = {
       version: 1,
       title: "Relay share",
+      publicationId: crypto.randomUUID(),
       publishedAt: new Date().toISOString(),
       messages: [{ id: "m1", role: "user", text: "hello", timestamp: 1, tool: null, images: [] }],
     };
+    const lookup = () => localCall(socketPath, "axo.session.share.lookup", { publicationId: snapshot.publicationId });
+    assert.equal(await lookup(), null);
     const shared = (await localCall(socketPath, "axo.session.share", { snapshot })) as { shareId: string; url: string };
+    assert.deepEqual(await lookup(), shared);
+    assert.deepEqual(await localCall(socketPath, "axo.session.share", { snapshot }), shared);
     assert.equal(shared.url, `https://axo.leostera.dev/s/${shared.shareId}/relay-share`);
     const bucket = await api.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
     const stored = await bucket.get(`shares/${shared.shareId}.json`);

@@ -180,7 +180,11 @@ pub const PARITY: &[Parity] = &[
     ),
     row(
         method::SESSION_SHARE,
-        Remote::LocalOnly("this Mac publishes its own redacted conversation to the cloud"),
+        Remote::LocalOnly("this Mac publishes its own confirmed conversation to the cloud"),
+    ),
+    row(
+        method::SESSION_SHARE_LOOKUP,
+        Remote::LocalOnly("this Mac reconciles a share with its account"),
     ),
     row(
         method::APPS_LIST,

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { SHARE_LIMITS, SHARE_PUBLISH_METHOD, accountShareListSchema, sharePublishResultSchema, sharedSnapshotSchema, type SharedSnapshot } from "@axo/protocol";
+import { SHARE_LOOKUP_METHOD, SHARE_LIMITS, SHARE_PUBLISH_METHOD, accountShareListSchema, sharePublishResultSchema, sharedSnapshotSchema, type SharedSnapshot } from "@axo/protocol";
 import { buildSharedMessages, redactSnapshot } from "@axo/pi-axo/share";
 import { harness, signIn, type Harness } from "./harness";
 import { connectHost, pairHost } from "./account-support";
@@ -161,6 +163,89 @@ test("an account lists its shares and unpublishes one; another account cannot", 
   assert.equal(await bucket.head(`shares/${shareId}.json`), null, "unpublished");
   const after = accountShareListSchema.parse(await (await fetch(new URL("api/v1/account/shares", h.url), { headers: session.headers })).json());
   assert.deepEqual(after.shares, []);
+});
+
+test("confirmed widget copies are account-owned, immutable, idempotent and revoked with the share", async t => {
+  const h = await harness({
+    entry: fileURLToPath(new URL("../../../sites/axo.leostera.dev/src/index.ts", import.meta.url)),
+    outbound: request => new URL(request.url).pathname === "/" ? new Response("<html><head></head><body></body></html>") : undefined,
+  });
+  t.after(() => h.close());
+  const owner = await registeredDaemon(h);
+  const other = await registeredDaemon(h);
+  const html = "<p>immutable graph</p>";
+  const hash = createHash("sha256").update(html).digest("hex");
+  const page = { webview: 1 as const, asset: `sha256:${hash}`, size: Buffer.byteLength(html), title: "Graph", alt: "A plot", height: 320 };
+  const publicationId = crypto.randomUUID();
+  const message = { ...snapshot.messages[1]!, tool: { ...snapshot.messages[1]!.tool!, name: "widget", page } };
+  const withPage: SharedSnapshot = { ...snapshot, publicationId, redaction: "none", messages: [message] };
+  const publish = (caller: typeof owner, snap = withPage) => caller.daemon.call(SHARE_PUBLISH_METHOD, {
+    hostId: caller.hostId, hostGeneration: caller.hostGeneration, snapshot: snap,
+  });
+  const lookup = async (caller: typeof owner) => {
+    const reply = await caller.daemon.call(SHARE_LOOKUP_METHOD, { hostId: caller.hostId, hostGeneration: caller.hostGeneration, publicationId });
+    assert.ok("result" in reply);
+    return reply.result;
+  };
+  assert.equal(await lookup(owner), null, "lookup never creates");
+  const source = new URL(`api/v1/account/assets/${hash}`, h.url);
+  const stored = await fetch(source, { method: "PUT", body: html, headers: { ...owner.session.headers, "Content-Type": "text/html", "X-Axo-Asset-Name": "graph.html" } });
+  assert.equal(stored.status, 201);
+  assert.ok("error" in await publish(other), "knowing the hash of another account's widget is not enough");
+  const bucket = await h.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
+  const missingPage = { ...message, tool: { ...message.tool, page: { ...page, asset: `sha256:${"0".repeat(64)}` } } };
+  assert.ok("error" in await publish(owner, { ...withPage, messages: [message, missingPage] }));
+  assert.equal((await bucket.list()).objects.length, 0, "no manifest or readable partial publication");
+  assert.equal(await lookup(owner), null);
+  for (const redaction of ["redacted", undefined] as const)
+    assert.ok("error" in await publish(owner, { ...withPage, redaction }), "never implicitly share HTML as redacted");
+  const reply = await publish(owner);
+  assert.ok("result" in reply);
+  const result = sharePublishResultSchema.parse(reply.result);
+  assert.deepEqual(await lookup(owner), result);
+  assert.equal(await lookup(other), null, "publication IDs are account-scoped");
+  const removed = await fetch(new URL(source.pathname + "/delete", h.url), { method: "POST", headers: { ...owner.session.headers, "Content-Type": "application/json" }, body: JSON.stringify({ version: 1 }) });
+  assert.equal(removed.status, 200);
+  assert.ok("error" in await publish(owner, { ...withPage, title: "A different slug" }), "one ID cannot bind a second body");
+  // Recreate the backend state of an ambiguous put: a durable reservation, staged widget
+  // and no visible commit yet. A retry and the old writer must converge on one share.
+  const manifestKey = `shares/${result.shareId}.json`;
+  const originalBody = await (await bucket.get(manifestKey))!.text();
+  await bucket.delete(manifestKey);
+  assert.equal(await lookup(owner), null);
+  const again = await publish(owner);
+  await bucket.put(manifestKey, originalBody);
+  assert.equal((await bucket.list({ prefix: "shares/" })).objects.length, 1);
+  assert.ok("result" in again);
+  assert.deepEqual(again.result, result, "retry reconciles original result even after private deletion");
+  const url = new URL(`api/public-sessions/${result.shareId}/widgets/${hash}`, h.url);
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.match(response.headers.get("content-security-policy")!, /default-src 'none'; sandbox/);
+  assert.match(response.headers.get("content-disposition")!, /^attachment;/);
+  assert.equal(await response.text(), html);
+  assert.equal((await fetch(new URL(`api/public-widgets/${hash}`, h.url))).status, 404, "share confirmation doesn't publish a standalone widget");
+  const unreferenced = "0".repeat(64);
+  await bucket.put(`share-widgets/${result.shareId}/${unreferenced}`, "unreferenced object");
+  assert.equal((await fetch(new URL(unreferenced, url))).status, 404, "having an object is not enough");
+  const deleted = await fetch(new URL(`api/v1/account/shares/${result.shareId}/delete`, h.url), { method: "POST", headers: owner.session.headers });
+  assert.equal(deleted.status, 204);
+  assert.equal((await fetch(url)).status, 404);
+  assert.equal((await bucket.list({ prefix: "share-widgets/" })).objects.length, 0);
+  // An old in-flight writer can complete after delete. Raw objects, including a complete
+  // manifest, cannot override a revocation marker on any public read.
+  await bucket.put(manifestKey, originalBody);
+  await bucket.put(`share-widgets/${result.shareId}/${hash}`, html);
+  for (const path of [url.pathname, `/api/public-sessions/${result.shareId}`, `/s/${result.shareId}/graph`, `/s/${result.shareId}/graph.jsonl`]) {
+    const hidden = await fetch(new URL(path, h.url));
+    assert.equal(hidden.status, 404, path);
+    assert.equal(hidden.headers.get("cache-control"), "no-store");
+    await hidden.body?.cancel();
+  }
+  assert.equal(await lookup(owner), null);
+  assert.ok("error" in await publish(owner, { ...withPage, messages: snapshot.messages }), "an old retry cannot republish a revoked share");
+  assert.equal((await bucket.list({ prefix: "shares/" })).objects.length, 1, "no new share ID allocated");
 });
 
 test("a share published before the account kept a list is unpublished by its publisher only", async (t) => {

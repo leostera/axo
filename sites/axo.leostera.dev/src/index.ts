@@ -1,4 +1,4 @@
-import api from "@axo/api-worker";
+import api, { liveSnapshot } from "@axo/api-worker";
 import { installScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
 import { readStoredSnapshot, servableShare, sharePageHtml, shareRoute, transcriptResponse, type ShareRoute } from "./share-page.ts";
 
@@ -21,7 +21,7 @@ type WorkerEnvironment = Env & {
 };
 
 const SHARE_ID = /^[A-Za-z0-9_-]{22}$/;
-const SHARE_CACHE_CONTROL = "public, max-age=60, s-maxage=300";
+const SHARE_CACHE_CONTROL = "no-store";
 
 async function publicSessionSnapshot(request: Request, env: WorkerEnvironment): Promise<Response | null> {
   const { pathname } = new URL(request.url);
@@ -33,7 +33,7 @@ async function publicSessionSnapshot(request: Request, env: WorkerEnvironment): 
   const id = match[1];
   if (!SHARE_ID.test(id)) return new Response("Not found", { status: 404 });
 
-  const snapshot = await env.PUBLIC_SESSIONS.get(`shares/${id}.json`);
+  const snapshot = await liveSnapshot(env.PUBLIC_SESSIONS, id);
   if (!snapshot || !servableShare(snapshot)) return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
@@ -52,7 +52,7 @@ async function sharePage(request: Request, env: WorkerEnvironment, route: ShareR
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
-  const snapshot = await readStoredSnapshot(await env.PUBLIC_SESSIONS.get(`shares/${route.shareId}.json`));
+  const snapshot = await readStoredSnapshot(await liveSnapshot(env.PUBLIC_SESSIONS, route.shareId));
   if (route.kind === "transcript") {
     return snapshot
       ? transcriptResponse(route.shareId, snapshot, request.method)
@@ -95,6 +95,8 @@ export default {
     if (pathname.startsWith("/cdn/")) return await releaseArtifactResponse(request, env.CDN, pathname.slice("/cdn/".length));
     const share = shareRoute(pathname);
     if (share) return await sharePage(request, env, share);
+    if (pathname.startsWith("/api/public-widgets/") || /^\/api\/public-sessions\/[^/]+\/widgets\//.test(pathname))
+      return await api.fetch(request, env, executionContext);
     if (pathname.startsWith("/api/public-sessions/")) {
       return await publicSessionSnapshot(request, env) ?? new Response("Not found", { status: 404 });
     }

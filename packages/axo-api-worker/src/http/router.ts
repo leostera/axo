@@ -7,6 +7,7 @@ import { completeLogin, currentAccount, exchangeLoginCode, logout, startLogin } 
 import { createHostPairing, redeemHostPairing } from "../auth/pairing";
 import { revokeAccountHost, serveAccountHosts, serveAccountHTTPClient, upgradeAccountClient, upgradeHostClient, upgradeHostDaemon, upgradeHostPeers, upgradePeerHostClient } from "./account-hosts";
 import { deleteAccountShare, serveAccountShares } from "./shares";
+import { readWidget } from "../assets/widgets";
 import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
@@ -195,16 +196,20 @@ const assetsRoute = (route: AssetRoute) => (context: Context<Api>) =>
 app.all("/api/v1/account/assets", assetsRoute("list"));
 app.all("/api/v1/account/assets/:hash", assetsRoute("asset"));
 app.all("/api/v1/account/assets/:hash/delete", assetsRoute("delete"));
-app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash", context =>
+const hostAssetRoute = (publishWidget: boolean) => (context: Context<Api>) =>
   serveHostAssets(
     context.req.raw,
     context.env,
     context.executionCtx as ExecutionContext,
-    context.req.param("account"),
-    context.req.param("host"),
-    context.req.param("hash"),
-  ),
-);
+    context.req.param("account")!,
+    context.req.param("host")!,
+    context.req.param("hash")!,
+    publishWidget,
+  );
+app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash", hostAssetRoute(false));
+app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash/publish-widget", hostAssetRoute(true));
+app.all("/api/public-widgets/:hash", c => readWidget(c.req.raw, c.env, c.req.param("hash")));
+app.all("/api/public-sessions/:id/widgets/:hash", c => readWidget(c.req.raw, c.env, c.req.param("hash"), c.req.param("id")));
 // A Mac revokes a credential it stopped using, with that credential (RFD0074).
 app.all("/api/v1/accounts/:account/hosts/:host/credential/revoke", context =>
   revokeHostCredential(

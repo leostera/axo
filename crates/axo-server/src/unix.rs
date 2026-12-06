@@ -737,6 +737,23 @@ fn add_relay_methods(handler: &mut IoHandler, relay: Option<RelayContext>) {
 
     let context = relay.clone();
     handler.add_typed(
+        method::SESSION_SHARE_LOOKUP,
+        "expected {publicationId}",
+        move |request: rpc::LookupSessionShare| {
+            let context = context.clone();
+            async move {
+                let context = context
+                    .as_ref()
+                    .ok_or_else(|| internal_error("this Mac cannot reach its Axo account"))?;
+                share_call::<Option<rpc::SessionShared>>(
+                    context, SHARE_LOOKUP_METHOD, "publicationId", request.publication_id.into(),
+                ).await
+            }
+        },
+    );
+
+    let context = relay.clone();
+    handler.add_typed(
         method::SESSION_SHARE,
         "expected {snapshot}",
         move |request: rpc::ShareSession| {
@@ -745,7 +762,7 @@ fn add_relay_methods(handler: &mut IoHandler, relay: Option<RelayContext>) {
                 let context = context
                     .as_ref()
                     .ok_or_else(|| internal_error("this Mac cannot reach its Axo account"))?;
-                share_session(context, request.snapshot).await
+                share_call::<rpc::SessionShared>(context, SHARE_PUBLISH_METHOD, "snapshot", request.snapshot).await
             }
         },
     );
@@ -771,32 +788,37 @@ fn add_relay_methods(handler: &mut IoHandler, relay: Option<RelayContext>) {
 
 /// The cloud method that stores a shared conversation (`@axo/protocol`'s `SHARE_PUBLISH_METHOD`).
 const SHARE_PUBLISH_METHOD: &str = "axo.host.share.publish";
+const SHARE_LOOKUP_METHOD: &str = "axo.host.share.lookup";
 /// Storing a snapshot of up to 1.5 MiB; generous, since nothing else waits on it.
 const SHARE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Forwards a redacted conversation over the relay link, so the cloud publishes it under this
-/// Mac's account. No Cloudflare credentials are needed on the Mac.
-async fn share_session(
+/// Forwards a publish or read-only reconciliation through the current host channel.
+async fn share_call<T: serde::de::DeserializeOwned>(
     context: &RelayContext,
-    snapshot: serde_json::Value,
-) -> Result<rpc::SessionShared, RpcError> {
+    method: &str,
+    field: &str,
+    value: serde_json::Value,
+) -> Result<T, RpcError> {
     use axo_relay::{RelayCallError, RelayHost};
     let params = serde_json::json!({
         "hostId": context.host.identity().host_id,
         "hostGeneration": context.host.identity().host_generation,
-        "snapshot": snapshot,
+        (field): value,
     });
     let reply = context
         .channel
         .request(
-            SHARE_PUBLISH_METHOD,
+            method,
             params,
             axo_relay::Priority::Control,
             SHARE_PUBLISH_TIMEOUT,
         )
         .await
         .map_err(|error| {
-            log::warn!("event=share.publish_failed reason={error:?}");
+            log::warn!("event=share.call_failed method={method}");
+            if method == SHARE_LOOKUP_METHOD {
+                return internal_error("Axo could not check that publication");
+            }
             internal_error(match error {
                 RelayCallError::NotConnected => {
                     "this Mac is not connected to its Axo account; link it under Settings > Remote Access, or check that it is online"

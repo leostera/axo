@@ -1,4 +1,5 @@
 // Vite bundles the module graph; these named exports are the stable DO deployment identities.
+export { liveSnapshot } from "./assets/widgets";
 export { default } from "./http/router";
 export { AxoIdentityIndex } from "./auth/account";
 // Keep the Durable Object export name stable so existing account SQLite storage is reused.

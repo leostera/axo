@@ -2,7 +2,7 @@ import { deliverHostNoticeBatch } from "./host-notice-delivery";
 import type { PushRoute } from "./push/registry";
 import { questionDigest } from "./push/content";
 import { notificationTextInput, textInputDigest } from "./push/text-input";
-import type { ShareAdmission } from "./auth/account-manager";
+import type { ShareAccount } from "./axo-host-relay";
 import { signInLeaseMs, type SignIn } from "./auth/sign-in-lease";
 import {
   APPS_LIMITS,
@@ -119,15 +119,13 @@ type IndexRow = {
 };
 
 type ClientStub = { notify(hostId: string, notices: HostNotice[]): Promise<boolean> };
-type AccountStub = {
+type AccountStub = ShareAccount & {
   authorizeHost(hostId: string, credentialId: string, credential: string): Promise<boolean>;
   registerHost(registration: unknown, now: number): Promise<HostSnapshot>;
   touchHost(hostId: string, hostGeneration: string, now: number): Promise<{ acknowledged: true; lastSeenAt: string }>;
   appsCall(call: AppsCall): Promise<HostCommandOutcome>;
   clientHosts(): Promise<Array<{ hostId: string }>>;
-  admitShare(hostId: string, shareId: string, bytes: number, now: number): Promise<ShareAdmission>;
   confirmSignIn(signIn: SignIn, now: number, onHost?: string): Promise<boolean>;
-  forgetShare(shareId: string): Promise<void>;
 };
 
 /** The HostDO's schema, one step per change (RFD0032, Release P). */
@@ -357,14 +355,6 @@ export class AxoHostDO extends AxoHostRelay {
     const reply = await this.account().touchHost(hostId, hostGeneration, now);
     this.touched(hostGeneration, now, reply.lastSeenAt);
     return reply;
-  }
-
-  protected override async admitShare(hostId: string, shareId: string, bytes: number): Promise<ShareAdmission> {
-    return this.account().admitShare(hostId, shareId, bytes, Date.now());
-  }
-
-  protected override async forgetShare(shareId: string): Promise<void> {
-    await this.account().forgetShare(shareId);
   }
 
   private touched(hostGeneration: string, at: number, lastSeenAt: string): void {
@@ -1219,7 +1209,7 @@ export class AxoHostDO extends AxoHostRelay {
     return this.ctx.exports.AxoSessionDO.getByName(sessionDOName(accountId, hostId, sessionId));
   }
 
-  private account(): AccountStub {
+  protected override account(): AccountStub {
     return this.ctx.exports.AxoAccountDirectory.getByName(this.identity()!.account_id) as unknown as AccountStub;
   }
 

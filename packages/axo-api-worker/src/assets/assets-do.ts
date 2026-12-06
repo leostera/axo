@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ASSET_LIMITS, assetListSchema, type Asset, type AssetList, type AssetType } from "@axo/protocol";
+import { ownedWidget, publicWidgetKey } from "./widgets";
 import { assetCacheTag, assetKey } from "./keys";
 
 /**
@@ -49,6 +50,9 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
       hash TEXT PRIMARY KEY, size INTEGER NOT NULL, type TEXT NOT NULL, name TEXT NOT NULL,
       created_at INTEGER NOT NULL, created_by TEXT NOT NULL, state TEXT NOT NULL,
       version INTEGER NOT NULL, reserved_until INTEGER)`);
+    // Public copies survive private asset deletion. Count them independently so delete/upload
+    // cannot evade the account's bound on permanent publications.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS public_widgets (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, host_id TEXT NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS assets_by_time ON assets (state, created_at)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS late_purges (hash TEXT PRIMARY KEY, at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
@@ -96,6 +100,20 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     }
     this.sql.exec("UPDATE assets SET state = 'ready', reserved_until = NULL WHERE hash = ?", hash);
     return { ok: true, asset: toAsset({ ...row, state: "ready" }) };
+  }
+
+  async publishWidget(accountId: string, hostId: string, hash: string): Promise<"published" | "missing" | "quota"> {
+    const source = await ownedWidget(this.env.AXO_ASSETS, accountId, hash, await this.head(accountId, hash));
+    if (!source) return "missing";
+    const existing = this.sql.exec("SELECT 1 FROM public_widgets WHERE hash = ?", hash).toArray().length;
+    if (!existing) {
+      const usage = this.sql.exec<{ bytes: number; count: number }>("SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS count FROM public_widgets").one();
+      if (usage.bytes + source.size > ASSET_LIMITS.accountBytes || usage.count >= ASSET_LIMITS.accountAssets) return "quota";
+      this.sql.exec("INSERT INTO public_widgets VALUES (?, ?, ?)", hash, source.size, hostId);
+    }
+    // Reserve before writing. An interrupted put stays charged, and retrying the hash is free.
+    await this.env.AXO_ASSETS.put(publicWidgetKey(hash), source.body, { sha256: hash });
+    return "published";
   }
 
   /** A ready asset, or null. */

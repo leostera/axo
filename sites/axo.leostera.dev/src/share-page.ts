@@ -129,7 +129,7 @@ export function transcriptResponse(shareId: string, snapshot: SharedSnapshot, me
     headers: {
       "Content-Type": ATXF_MEDIA_TYPE,
       "Content-Disposition": `attachment; filename="${shareSlug(snapshot.title)}${ATXF_EXTENSION}"`,
-      "Cache-Control": "public, max-age=60, s-maxage=300",
+      "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Access-Control-Allow-Origin": "*",
     },

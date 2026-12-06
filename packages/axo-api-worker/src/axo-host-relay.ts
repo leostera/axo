@@ -22,18 +22,18 @@ import {
   splitMessage,
   type Decoded,
   type PartialStore,
-  SHARE_LIMITS,
+  SHARE_LOOKUP_METHOD,
+  shareLookupParamsSchema,
+  type SharedSnapshot,
   SHARE_PUBLISH_METHOD,
   sharePublishParamsSchema,
-  shareSlug,
   type SharePublishResult,
 } from "@axo/protocol";
 import { hostV1Methods, hostV1Results, type HostSnapshot } from "@axo/protocol/v1";
 import { UNOWNED_CLOSE, peerSchema, type Peer, type CallerContext, type Route } from "./relay/peer";
 import { recordApiEvent } from "./observability";
 import { boundReplies } from "./relay/replies";
-import { APP_ORIGIN } from "./auth/config";
-import type { ShareAdmission } from "./auth/account-manager";
+import type { Publication } from "./auth/account-shares";
 import type { z } from "zod";
 
 type HostRegistrationMethods = {
@@ -52,6 +52,11 @@ type HostRegistrationMethods = {
 export const DAEMON_FRAMES_PER_SECOND = 600;
 const byteLength = (raw: string) => new TextEncoder().encode(raw).byteLength;
 
+export type ShareAccount = {
+  publishShare(hostId: string, snapshot: SharedSnapshot): Promise<Publication>;
+  lookupShare(hostId: string, publicationId: string): Promise<SharePublishResult | null>;
+};
+
 /**
  * The Mac's socket to its HostDO: admission, negotiation, the lease that registration starts and
  * every frame renews, messages larger than a frame (RFD0016, Transport), and share publishing.
@@ -60,14 +65,6 @@ const byteLength = (raw: string) => new TextEncoder().encode(raw).byteLength;
  * A route is the lease of the Mac's current connection, one row per host. It is connection
  * state, not data: `reconcile` fences the route of a socket that did not survive a restart.
  */
-/** What a Mac is told when its share is refused. */
-const SHARE_REFUSALS: Record<Exclude<ShareAdmission, "admitted">, string> = {
-  invalid: "Invalid shared conversation",
-  tooLarge: `The conversation is too large to share (over ${SHARE_LIMITS.snapshotBytes} bytes)`,
-  full: "The account has as many shares as it may keep; unpublish some first",
-  limited: `The account has published ${SHARE_LIMITS.perHour} shares in the last hour; try again later`,
-};
-
 export abstract class AxoHostRelay extends DurableObject<Env> {
   private readonly rpc: JSONRPCServer<CallerContext>;
   constructor(ctx: DurableObjectState, env: Env) {
@@ -118,11 +115,12 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       socket.serializeAttachment(current);
       return {
         protocolVersion: 2,
-        methods: ["axo.host.register", "axo.host.heartbeat", SHARE_PUBLISH_METHOD, ...this.hostMethodNames()],
+        methods: ["axo.host.register", "axo.host.heartbeat", SHARE_PUBLISH_METHOD, SHARE_LOOKUP_METHOD, ...this.hostMethodNames()],
       };
     });
     typed.addMethod("axo.host.register", (params, caller) => this.registerHost(params, caller));
     typed.addMethod("axo.host.heartbeat", (params, caller) => this.heartbeatHost(params, caller));
+    server.addMethod(SHARE_LOOKUP_METHOD, (params, caller) => this.lookupShare(params, caller));
     server.addMethod(SHARE_PUBLISH_METHOD, (params, caller) => this.publishShare(params, caller));
     this.addHostMethods(server);
     return server;
@@ -204,10 +202,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   protected abstract presenceChanged(hostGeneration: string, status: "online" | "offline"): void;
   protected abstract storeHostRegistration(registration: unknown): Promise<HostSnapshot>;
   protected abstract storeHostHeartbeat(reference: unknown): Promise<{ acknowledged: true; lastSeenAt: string }>;
-  /** Makes room in the account's share quota for one of `bytes`, or says why not. */
-  protected abstract admitShare(hostId: string, shareId: string, bytes: number): Promise<ShareAdmission>;
-  /** Lets go of an admitted share whose write failed. */
-  protected abstract forgetShare(shareId: string): Promise<void>;
+  protected abstract account(): ShareAccount;
 
   // ─── The socket ────────────────────────────────────────────────────────────
 
@@ -403,32 +398,24 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
     return result;
   }
 
-  /**
-   * Publishes a conversation a host redacted (`/axo-share`): stores the snapshot in the
-   * public-sessions bucket under a new ID and answers with its public URL. The publishing
-   * identity and host are kept as object metadata, so a share can be traced and taken down.
-   */
+  private async lookupShare(params: unknown, { peer }: CallerContext): Promise<SharePublishResult | null> {
+    const route = this.admittedDaemon(peer);
+    const parsed = shareLookupParamsSchema.safeParse(params);
+    if (!parsed.success || !route.ready || parsed.data.hostId !== peer.machineId || parsed.data.hostGeneration !== route.generation)
+      throw new JSONRPCErrorException("Invalid share lookup", -32602);
+    return this.account().lookupShare(peer.machineId, parsed.data.publicationId);
+  }
+
   private async publishShare(params: unknown, { peer }: CallerContext): Promise<SharePublishResult> {
     const route = this.admittedDaemon(peer);
     const parsed = sharePublishParamsSchema.safeParse(params);
     if (!parsed.success || !route.ready || parsed.data.hostId !== peer.machineId || parsed.data.hostGeneration !== route.generation)
       throw new JSONRPCErrorException("Invalid shared conversation", -32602);
-    const shareId = newShareId();
-    const body = new TextEncoder().encode(JSON.stringify(parsed.data.snapshot));
-    const admission = await this.admitShare(peer.machineId, shareId, body.byteLength);
-    if (admission !== "admitted") throw new JSONRPCErrorException(SHARE_REFUSALS[admission], -32602);
-    try {
-      await this.env.PUBLIC_SESSIONS.put(`shares/${shareId}.json`, body, {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
-        customMetadata: { principal: peer.identity, hostId: peer.machineId, publishedAt: new Date().toISOString() },
-      });
-    } catch (error) {
-      await this.forgetShare(shareId);
-      throw error;
-    }
+    const outcome = await this.account().publishShare(peer.machineId, parsed.data.snapshot);
+    if ("refused" in outcome) throw new JSONRPCErrorException(outcome.refused, -32602);
     this.renewRoute(peer);
     recordApiEvent({ event: "share_published", messages: parsed.data.snapshot.messages.length });
-    return { shareId, url: `${APP_ORIGIN}/s/${shareId}/${shareSlug(parsed.data.snapshot.title)}` };
+    return { shareId: outcome.shareId, url: outcome.url };
   }
 
   protected renewRoute(peer: Peer): void {
@@ -567,10 +554,4 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
     await this.runScheduledWork();
     await this.schedule();
   }
-}
-
-/** 128 random bits, URL-safe: what makes a share link unguessable. */
-function newShareId(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }

@@ -78,6 +78,7 @@ node_test(
         ":node_modules/@axo/pi-axo",
         ":test_files",
         "//packages/axo-api:fixtures",
+        "//sites/axo.leostera.dev:app_files",
     ],
     tests = glob(
         ["tests/*.test.ts"],

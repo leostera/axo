@@ -68,6 +68,37 @@ test("html is stored but never served as a page on Axo's origin", async (t) => {
   assert.match(read.headers.get("content-security-policy") ?? "", /default-src 'none'/);
 });
 
+test("only an explicit publication by a paired host makes its account's ready HTML public", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const owner = await signIn(h);
+  const other = await signIn(h);
+  const ownHost = await pairHost(h, owner);
+  const otherHost = await pairHost(h, other);
+  const html = bytesOf("<p>new widget</p>");
+  const hash = hex(html);
+  const raw = () => fetch(new URL(`api/public-widgets/${hash}`, h.url));
+  const publish = (accountId: string, host: typeof ownHost, digest: string) => fetch(
+    new URL(`api/v1/accounts/${accountId}/hosts/${host.hostId}/assets/${digest}/publish-widget`, h.url), {
+      method: "POST", headers: { Authorization: `Bearer ${host.credential}`, "X-Axo-Credential-Id": host.credentialId },
+    });
+  assert.equal((await put(h, owner.headers, html, { type: "text/html", name: "page.html" })).status, 201);
+  assert.equal((await raw()).status, 404, "an HTML upload is not a public widget");
+  assert.equal((await publish(other.accountId, otherHost, hash)).status, 404, "never copy from another account");
+  assert.equal((await publish(owner.accountId, otherHost, hash)).status, 401);
+  const image = bytesOf("an image");
+  assert.equal((await put(h, owner.headers, image)).status, 201);
+  assert.equal((await publish(owner.accountId, ownHost, hex(image))).status, 404);
+  assert.equal((await raw()).status, 404);
+  assert.equal((await publish(owner.accountId, ownHost, hash)).status, 204);
+  const response = await raw();
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-disposition")!, /^attachment;/);
+  assert.match(response.headers.get("content-security-policy")!, /default-src 'none'; sandbox/);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), html);
+});
+
 test("another account can't read, list or delete an account's asset, even knowing its hash", async (t) => {
   const h = await harness();
   t.after(() => h.close());

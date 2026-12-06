@@ -16,6 +16,7 @@ import { assetKey, assetsDOName } from "../assets/keys";
 type AssetsStub = {
   reserve(accountId: string, input: ReserveInput): Promise<Reservation>;
   commit(accountId: string, hash: string, stored: boolean): Promise<Commit>;
+  publishWidget(accountId: string, hostId: string, hash: string): Promise<"published" | "missing" | "quota">;
   head(accountId: string, hash: string): Promise<Asset | null>;
   list(accountId: string, before: number | null, limit?: number): Promise<AssetList>;
   remove(accountId: string, hash: string, version: number): Promise<Removal>;
@@ -91,6 +92,7 @@ export async function serveHostAssets(
   rawAccountId: string,
   rawHostId: string,
   rawHash: string,
+  publishWidget = false,
 ): Promise<Response> {
   if (request.headers.has("Origin")) return json({ error: "Origin not allowed" }, 403);
   const accountId = uuid.safeParse(rawAccountId);
@@ -102,6 +104,13 @@ export async function serveHostAssets(
   if (!credential || !uuid.safeParse(credentialId).success) return json({ error: "Host authentication required" }, 401);
   const account = exportsOf(ctx).AxoAccountDirectory.getByName(accountId.data) as HostAuthorizer;
   if (!(await account.authorizeHost(hostId.data, credentialId, credential))) return json({ error: "Host authentication required" }, 401);
+  if (publishWidget) {
+    if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, { Allow: "POST" });
+    const result = await stub(ctx, accountId.data).publishWidget(accountId.data, hostId.data, hash.data);
+    if (result === "quota") return json({ error: "The account's public widgets are full" }, 413);
+    if (result === "missing") return json({ error: "No such widget" }, 404);
+    return new Response(null, { status: 204 });
+  }
   return serveAsset(request, env, ctx, { accountId: accountId.data, by: `host:${hostId.data}` }, hash.data);
 }
 

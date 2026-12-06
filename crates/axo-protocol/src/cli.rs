@@ -801,6 +801,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         method::ELICITATION_RESOLVE,
         "Only the person, through signed Axo.app or an authenticated account client, can answer",
     ),
+    (method::SESSION_SHARE_LOOKUP, "Pi reconciles its confirmed share before retrying"),
     (method::ASSETS_FETCH, "Restricted to axod's own binary"),
     (
         method::SESSION_WEBVIEW_STORE,

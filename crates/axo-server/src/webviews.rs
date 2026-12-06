@@ -34,6 +34,8 @@ pub(crate) fn register(methods: &mut IoHandler, core: Arc<Core>) {
 struct StoreWebview {
     session_id: SessionId,
     name: String,
+    #[serde(default)]
+    public: bool,
     html: Option<String>,
     path: Option<String>,
 }
@@ -70,6 +72,11 @@ async fn store(core: &Core, request: StoreWebview) -> Result<axo_protocol::asset
     let stored = axo_relay::assets::upload(&source, &bytes, name, mime)
         .await
         .map_err(|_| refused("the page could not be stored"))?;
+    if request.public {
+        axo_relay::assets::publish_widget(&source, &stored.asset)
+            .await
+            .map_err(|_| refused("the page was stored but publication was not confirmed"))?;
+    }
     log::info!(
         "event=assets.save type=text/html bytes={} outcome=stored",
         stored.size
@@ -121,6 +128,18 @@ fn refused(message: &str) -> RpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_store_requests_remain_private() {
+        let mut params = serde_json::json!({
+            "sessionId": "2bb63e1a-d10e-4c92-82d9-66be47d4e24e",
+            "name": "page.html",
+            "html": "<p>widget</p>"
+        });
+        assert!(!serde_json::from_value::<StoreWebview>(params.clone()).unwrap().public);
+        params["public"] = true.into();
+        assert!(serde_json::from_value::<StoreWebview>(params).unwrap().public);
+    }
 
     #[test]
     fn a_symlink_outside_the_session_folder_is_not_a_page() {

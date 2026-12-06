@@ -420,6 +420,20 @@ async fn upload_within(
     })
 }
 
+/// Publishes an already-uploaded widget from this account. The cloud rechecks the ready asset.
+pub async fn publish_widget(source: &AssetSource, asset: &AssetHash) -> io::Result<()> {
+    let mut url = source
+        .endpoint
+        .asset_url(source.account.account_id(), &source.host_id, &asset.hex());
+    url.path_segments_mut().expect("an HTTPS asset URL").push("publish-widget");
+    let headers = format!("{}Content-Length: 0\r\n", authorization(source).await?);
+    let stream = request(&url, "POST", &headers, &[], READ_TIMEOUT).await?;
+    match read_head(&mut BufReader::new(stream), READ_TIMEOUT).await?.status {
+        204 => Ok(()),
+        status => Err(io::Error::other(format!("widget publication answered HTTP {status}"))),
+    }
+}
+
 /// Writes `bytes` under `name` in the asset's folder, whole or not at all.
 async fn keep_copy(
     directory: &Path,
@@ -1057,6 +1071,24 @@ mod tests {
         let mut reader = BufReader::new(oversized.as_slice());
         let error = read_head(&mut reader, READ_TIMEOUT).await.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn widget_publication_requires_host_authorization_and_an_explicit_ack() {
+        let (origin, seen) = relay(vec![
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        let src = source(&origin, &temporary_directory());
+        let asset = AssetHash::from_digest([1; 32]);
+        assert!(publish_widget(&src, &asset).await.is_err());
+        publish_widget(&src, &asset).await.unwrap();
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.starts_with(&format!(
+            "POST /api/v1/accounts/{ACCOUNT}/hosts/{HOST}/assets/{}/publish-widget HTTP/1.1\r\n",
+            asset.hex()
+        )));
+        assert!(request.contains(&format!("X-Axo-Credential-Id: {CREDENTIAL}\r\n")));
     }
 
     #[tokio::test]

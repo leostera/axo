@@ -116,6 +116,7 @@ pub mod method {
     pub const RELAY_UNLINK: &str = "axo.relay.unlink";
     pub const RELAY_CONNECT: &str = "axo.relay.connect";
     pub const SESSION_SHARE: &str = "axo.session.share";
+    pub const SESSION_SHARE_LOOKUP: &str = "axo.session.share.lookup";
     /// Apps (RFD0016): forwarded unchanged to the account over the relay, so their names
     /// and parameters are those of `apps.schema.json`.
     pub const APPS_LIST: &str = "axo.apps.list";
@@ -188,6 +189,7 @@ pub mod method {
         RELAY_UNLINK,
         RELAY_CONNECT,
         SESSION_SHARE,
+        SESSION_SHARE_LOOKUP,
         APPS_LIST,
         APPS_SEARCH,
         APPS_RUN,
@@ -685,7 +687,7 @@ pub struct LinkHost {
     pub code: String,
 }
 
-/// Publishes a redacted conversation through this Mac's Axo account (`/axo-share`).
+/// Publishes a confirmed conversation through this Mac's Axo account (`/axo-share`).
 ///
 /// `snapshot` is passed through untouched: the cloud validates it (the `@axo/protocol` shared
 /// snapshot schema), stores it and picks its ID. Axod only adds which host is publishing.
@@ -693,6 +695,12 @@ pub struct LinkHost {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareSession {
     pub snapshot: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LookupSessionShare {
+    pub publication_id: String,
 }
 
 // Results.
