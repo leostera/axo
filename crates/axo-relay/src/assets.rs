@@ -47,13 +47,13 @@ use crate::link::AccountLink;
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes of an upload's body written at once, each within [`READ_TIMEOUT`].
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
-/// How long one attachment may take in all.
-const FETCH_DEADLINE: Duration = Duration::from_secs(5 * 60);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// How often the relay sweeps the folder while it is connected (RFD0074).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
-/// A temporary this old belongs to no live transfer: a fetch's deadline is five minutes.
-const STALE_DOWNLOAD: Duration = Duration::from_secs(60 * 60);
+/// Never reclaim a download within even the largest allowed fetch window.
+fn stale_download_age() -> Duration {
+    axo_protocol::asset::download_ceiling(MAX_ASSET_BYTES) + Duration::from_secs(60 * 60)
+}
 
 /// Held to read by every fetch and upload while it works in the folder, and to write by the
 /// sweep while it removes a copy, so a copy is never removed under a fetch that is using it.
@@ -116,9 +116,7 @@ pub async fn fetch_all(
     let mut fetched = Vec::new();
     for attachment in attachments.iter() {
         let started = Instant::now();
-        let outcome = tokio::time::timeout(FETCH_DEADLINE, fetch_one(source, attachment))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the asset took too long"))?;
+        let outcome = fetch_within(source, attachment, started, READ_TIMEOUT).await;
         log::info!(
             "event=assets.fetch hash={} bytes={} ms={} outcome={}",
             attachment.asset.hex(),
@@ -135,10 +133,23 @@ pub async fn fetch_all(
     Ok(fetched)
 }
 
+async fn fetch_within(
+    source: &AssetSource,
+    attachment: &Attachment,
+    started: Instant,
+    stall: Duration,
+) -> Result<(FetchedAttachment, bool), FetchError> {
+    let deadline = started + axo_protocol::asset::download_ceiling(attachment.size);
+    tokio::time::timeout_at(deadline.into(), fetch_one(source, attachment, stall))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the asset took too long"))?
+}
+
 /// One attachment, and whether it was already on this Mac.
 async fn fetch_one(
     source: &AssetSource,
     attachment: &Attachment,
+    stall: Duration,
 ) -> Result<(FetchedAttachment, bool), FetchError> {
     let folder = source.directory.join(attachment.asset.hex());
     let path = folder.join(attachment.name.as_str());
@@ -162,7 +173,7 @@ async fn fetch_one(
     }
     let temporary = folder.join(format!(".download-{}", axo_protocol::new_uuid_v4()?));
     let _cleanup = DownloadFile(temporary.clone());
-    let result = download(source, attachment, &temporary).await;
+    let result = download(source, attachment, &temporary, stall).await;
     match result {
         Ok(()) => {
             fs::rename(&temporary, &path).await?;
@@ -307,6 +318,7 @@ async fn download(
     source: &AssetSource,
     attachment: &Attachment,
     temporary: &Path,
+    stall: Duration,
 ) -> Result<(), FetchError> {
     let url = source.endpoint.asset_url(
         source.account.account_id(),
@@ -314,9 +326,8 @@ async fn download(
         &attachment.asset.hex(),
     );
     let headers = authorization(source).await?;
-    let deadline = Instant::now() + FETCH_DEADLINE;
     let mut file = private_file(temporary).await?;
-    let digest = get(&url, &headers, attachment.size, deadline, &mut file).await?;
+    let digest = get(&url, &headers, attachment.size, stall, &mut file).await?;
     file.sync_all().await?;
     if digest != attachment.asset {
         return Err(FetchError::Mismatch);
@@ -544,7 +555,7 @@ async fn remove_stale_downloads(folder: &Path) {
                     .modified()
                     .ok()
                     .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age > STALE_DOWNLOAD)
+                    .is_some_and(|age| age > stale_download_age())
         });
         if stale
             && entry
@@ -638,22 +649,22 @@ async fn get(
     url: &Url,
     extra_headers: &str,
     expected: u64,
-    deadline: Instant,
+    stall: Duration,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<axo_protocol::asset::AssetHash, FetchError> {
-    let mut stream = request(url, "GET", extra_headers, &[], READ_TIMEOUT).await?;
-    receive(&mut *stream, expected, deadline, out).await
+    let mut stream = request(url, "GET", extra_headers, &[], stall).await?;
+    receive(&mut *stream, expected, stall, out).await
 }
 
 /// Reads a GET's response: the body's bytes into `out`, checked against `expected`.
 async fn receive(
     stream: &mut dyn ReadWrite,
     expected: u64,
-    deadline: Instant,
+    stall: Duration,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<AssetHash, FetchError> {
     let mut reader = BufReader::new(stream);
-    let head = read_head(&mut reader, READ_TIMEOUT).await?;
+    let head = read_head(&mut reader, stall).await?;
     if head.status == 404 {
         return Err(FetchError::NotFound);
     }
@@ -664,7 +675,7 @@ async fn receive(
         hasher: Sha256::new(),
         written: 0,
         expected,
-        deadline,
+        stall,
         out,
     };
     if head.chunked {
@@ -759,7 +770,7 @@ struct Body<'a, W: AsyncWrite + Unpin> {
     hasher: Sha256,
     written: u64,
     expected: u64,
-    deadline: Instant,
+    stall: Duration,
     out: &'a mut W,
 }
 
@@ -770,11 +781,8 @@ impl<W: AsyncWrite + Unpin> Body<'_, W> {
         if self.written > self.expected || self.written > MAX_ASSET_BYTES {
             return Err(FetchError::Mismatch);
         }
-        if Instant::now() > self.deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "the asset took too long").into());
-        }
         self.hasher.update(bytes);
-        self.out.write_all(bytes).await?;
+        within_for(self.stall, self.out.write_all(bytes)).await?;
         Ok(())
     }
 }
@@ -787,7 +795,7 @@ async fn copy_exact<W: AsyncWrite + Unpin>(
     let mut buffer = vec![0_u8; 64 * 1024];
     while remaining > 0 {
         let want = remaining.min(buffer.len() as u64) as usize;
-        let read = within(reader.read(&mut buffer[..want])).await?;
+        let read = within_for(body.stall, reader.read(&mut buffer[..want])).await?;
         if read == 0 {
             return Err(FetchError::Mismatch);
         }
@@ -803,7 +811,7 @@ async fn copy_to_end<W: AsyncWrite + Unpin>(
 ) -> Result<(), FetchError> {
     let mut buffer = vec![0_u8; 64 * 1024];
     loop {
-        let read = within(reader.read(&mut buffer)).await?;
+        let read = within_for(body.stall, reader.read(&mut buffer)).await?;
         if read == 0 {
             return Ok(());
         }
@@ -817,7 +825,7 @@ async fn read_chunked<W: AsyncWrite + Unpin>(
 ) -> Result<(), FetchError> {
     loop {
         let mut line = String::new();
-        if within(reader.take(1025).read_line(&mut line)).await? == 0 || line.len() > 1024 {
+        if within_for(body.stall, reader.take(1025).read_line(&mut line)).await? == 0 || line.len() > 1024 {
             return Err(FetchError::Mismatch);
         }
         let size_text = line.trim().split(';').next().unwrap_or("");
@@ -828,7 +836,7 @@ async fn read_chunked<W: AsyncWrite + Unpin>(
         }
         copy_exact(reader, size, body).await?;
         let mut end = [0_u8; 2];
-        within(reader.read_exact(&mut end)).await?;
+        within_for(body.stall, reader.read_exact(&mut end)).await?;
         if &end != b"\r\n" {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed chunk").into());
         }
@@ -1058,7 +1066,7 @@ mod tests {
             .write(true)
             .open(&stale)
             .unwrap()
-            .set_modified(std::time::SystemTime::now() - 2 * STALE_DOWNLOAD)
+            .set_modified(std::time::SystemTime::now() - 2 * stale_download_age())
             .unwrap();
         let origin = account_with(vec![
             (deleted.clone(), vec![404]),
@@ -1102,13 +1110,84 @@ mod tests {
         );
     }
 
+    /// A GET whose response body arrives one chunk at a time. Delay the first chunk
+    /// too, so the same relay can model a connection that goes quiet after its headers.
+    fn trickling_download(bytes: Vec<u8>, delay: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if std::io::BufRead::read_line(&mut request, &mut line).unwrap() == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+            for part in bytes.chunks(16 * 1024) {
+                thread::sleep(delay);
+                if stream.write_all(part).is_err() {
+                    break;
+                }
+            }
+        });
+        origin
+    }
+
+    #[tokio::test]
+    async fn a_progressing_download_crosses_five_minutes_and_verifies_on_disk() {
+        let bytes = vec![7; 256 * 1024];
+        let wanted = attachments(&[(&bytes, "movie.mp4")]);
+        let directory = temporary_directory();
+        let origin = trickling_download(bytes.clone(), Duration::from_millis(50));
+        // Model the end of a transfer already 4:59.9 old, without a five-minute test.
+        let started = Instant::now() - Duration::from_millis(299_900);
+        let (fetched, cached) = fetch_within(
+            &source(&origin, &directory),
+            wanted.iter().next().unwrap(),
+            started,
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() > Duration::from_secs(300));
+        assert!(!cached);
+        assert_eq!(fs::read(fetched.path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stops_making_progress_times_out_without_installing_bytes() {
+        let bytes = b"movie";
+        let wanted = attachments(&[(bytes, "movie.mp4")]);
+        let directory = temporary_directory();
+        let origin = trickling_download(bytes.to_vec(), Duration::from_secs(1));
+        let attachment = wanted.iter().next().unwrap();
+        let result = fetch_within(
+            &source(&origin, &directory),
+            attachment,
+            Instant::now(),
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(matches!(result, Err(FetchError::Failed(e))
+            if e.kind() == io::ErrorKind::TimedOut && e.to_string() == "asset transfer stalled"));
+        assert_eq!(fs::read_dir(directory.join(attachment.asset.hex())).unwrap().count(), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_stalled_body_yields_the_runtime_until_its_remaining_bytes_arrive() {
         use tokio::io::AsyncWriteExt;
         let (mut client, mut server) = tokio::io::duplex(4096);
         let transfer = tokio::spawn(async move {
             let mut out = Vec::new();
-            let hash = receive(&mut client, 4, Instant::now() + FETCH_DEADLINE, &mut out)
+            let hash = receive(&mut client, 4, READ_TIMEOUT, &mut out)
                 .await
                 .unwrap();
             assert_eq!(out, b"abcd");

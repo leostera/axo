@@ -835,7 +835,9 @@ impl McpServer {
                 .call_within(
                     method::ASSETS_FETCH,
                     json!({ "attachments": [attachment] }),
-                    FILE_FETCH_TIMEOUT,
+                    // Let axod report stalls or its size-scaled ceiling before IPC times out.
+                    axo_protocol::asset::download_ceiling(attachment["size"].as_u64().unwrap_or(0))
+                        + Duration::from_secs(30),
                 )
                 .await;
             lines.push(file_line(
@@ -975,8 +977,6 @@ fn within_shown_budget(attachments: Vec<Value>) -> Vec<Value> {
 
 /// Files fetched onto this Mac from one script's result, at most.
 const MAX_FETCHED_FILES: usize = 8;
-/// How long one file may take to reach this Mac: a tool saves up to 32 MiB.
-const FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 /// What a script returns its assets as: `{ type: "image", attachment }`, a screenshot to show,
 /// or `{ type: "file", attachment }`, a file to put on this Mac.

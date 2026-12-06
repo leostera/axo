@@ -13,6 +13,15 @@ pub const MAX_ASSET_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const SINGLE_PUT_BYTES: u64 = 100 * 1024 * 1024;
 /// A multipart upload uses parts of this size, except for its final part.
 pub const UPLOAD_PART_BYTES: usize = 32 * 1024 * 1024;
+
+/// Overall backstop per download: five minutes for setup plus 1 s per 64 KiB.
+///
+/// This is not the network stall timer. A progressing 5 GiB transfer may take
+/// nearly 23 hours, but cannot retain a fetch slot indefinitely.
+pub fn download_ceiling(bytes: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(5 * 60 + bytes.min(MAX_ASSET_BYTES).div_ceil(64 * 1024))
+}
+
 /// Attachments on one prompt.
 pub const MAX_ATTACHMENTS: usize = 8;
 /// Bytes in an asset's file name.

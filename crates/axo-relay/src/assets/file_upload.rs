@@ -261,16 +261,20 @@ async fn small_json<T: DeserializeOwned>(
         hasher: Sha256::new(),
         written: 0,
         expected: 16 * 1024,
-        deadline: Instant::now() + READ_TIMEOUT,
+        stall: READ_TIMEOUT,
         out: &mut bytes,
     };
-    let transfer = if head.chunked {
-        read_chunked(&mut reader, &mut body).await
-    } else if let Some(size) = head.length {
-        copy_exact(&mut reader, size, &mut body).await
-    } else {
-        copy_to_end(&mut reader, &mut body).await
-    };
+    let transfer = tokio::time::timeout(READ_TIMEOUT, async {
+        if head.chunked {
+            read_chunked(&mut reader, &mut body).await
+        } else if let Some(size) = head.length {
+            copy_exact(&mut reader, size, &mut body).await
+        } else {
+            copy_to_end(&mut reader, &mut body).await
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("upload response timed out"))?;
     transfer.map_err(|_| io::Error::other("invalid upload response body"))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
