@@ -263,10 +263,10 @@ test("parallel uploads can't overshoot the quota: reservations count from the st
   const person = await signIn(h);
   assert.equal((await put(h, person.headers, bytesOf("first"))).status, 201);
   // Model 9,998 other valid reservations, together far beyond the former byte quota.
-  await h.restart(() => objectRows(h, "AxoAssetsDO", `
+  await h.restart(() => { objectRows(h, "AxoAssetsDO", `
     WITH RECURSIVE filler(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM filler WHERE n < 9998)
     INSERT INTO assets SELECT printf('%064x',n), 5368709120, 'application/octet-stream',
-      'large.bin', 1, 'test', 'reserved', 1, 9007199254740991 FROM filler`, true));
+      'large.bin', 1, 'test', 'reserved', 1, 9007199254740991 FROM filler`, true); });
   const results = await Promise.all([put(h, person.headers, bytesOf("one")), put(h, person.headers, bytesOf("two"))]);
   assert.deepEqual(results.map((response) => response.status).sort(), [201, 413]);
 });

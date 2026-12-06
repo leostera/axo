@@ -113,7 +113,7 @@ async function checkRangeRequests(url: URL, hash: string, mp4: Buffer) {
   }
 }
 
-test("video copy checks private ownership, type, signature, size and full hash; only the live original is seekable", async t => {
+test("video pins check private ownership, type, signature and size; only live members are seekable", async t => {
   // Exercise the production site's dispatch as well as the API Worker. The original
   // Request must reach the public handler (including Range, If-Range and method).
   const h = await harness({ entry: fileURLToPath(new URL("../../../sites/axo.leostera.dev/src/index.ts", import.meta.url)) });
@@ -136,26 +136,12 @@ test("video copy checks private ownership, type, signature, size and full hash; 
   for (const bad of [invalid.video, { ...first.video, size: 1 }, { ...first.video, mimeType: "video/webm" as const },
     { ...first.video, asset: "sha256:" + "0".repeat(64) }]) assert.ok("error" in await owner.publish(snapshot([bad])));
   assert.equal((await bucket.list()).objects.length, 0);
-  // Poison only the body, not the sniffed prefix or length; R2 must reject its SHA-256.
-  const corrupt = Buffer.from(mov);
-  corrupt[corrupt.length - 1] = corrupt.readUInt8(corrupt.length - 1) ^ 255;
-  const secondKey = `accounts/${owner.session.accountId}/${second.hash}`;
-  await source.put(secondKey, new Uint8Array(corrupt));
-  assert.ok("error" in await owner.publish(body));
-  const listed = accountShareListSchema.parse(await (await fetch(new URL("api/v1/account/shares", h.url), { headers: owner.session.headers })).json());
-  assert.equal(listed.shares.length, 1);
-  const [reservation] = listed.shares;
-  assert.ok(reservation);
-  const id = reservation.shareId;
-  const url = new URL(`api/public-sessions/${id}/videos/${first.hash}`, h.url);
-  const staged = `share-videos/${id}/${first.hash}`;
-  assert.ok(await bucket.head(staged));
-  assert.equal(await bucket.head(`shares/${id}.json`), null);
-  assert.equal((await fetch(url, { headers: { Range: "bytes=0-3" } })).status, 404);
-  await source.put(secondKey, new Uint8Array(mov));
   const reply = await owner.publish(body);
   assert.ok("result" in reply, JSON.stringify(reply));
-  assert.equal(sharePublishResultSchema.parse(reply.result).shareId, id);
+  const id = sharePublishResultSchema.parse(reply.result).shareId;
+  const url = new URL(`api/public-sessions/${id}/videos/${first.hash}`, h.url);
+  const staged = `share-videos/${id}/${first.hash}`;
+  assert.equal(await bucket.head(staged), null);
   // Legacy matching never changes the type or filename on the private original.
   const meta = await fetch(first.url, {method: "HEAD", headers: owner.session.headers});
   const wire = meta.headers.get("X-Axo-Attachment");
@@ -186,10 +172,37 @@ test("video copy checks private ownership, type, signature, size and full hash; 
   const unlisted = "0".repeat(64);
   await bucket.put(`share-videos/${id}/${unlisted}`, new Uint8Array(mp4));
   assert.equal((await fetch(new URL(unlisted, url), {headers: { Range: "bytes=0-0" }})).status, 404);
-  await bucket.delete(`share-videos/${id}/${second.hash}`);
-  assert.equal((await fetch(new URL(second.hash, url))).status, 404, "no fallback to the private original");
+  assert.equal((await fetch(first.url, { headers: owner.session.headers })).status, 404);
+  const another = await owner.publish(snapshot([second.video]));
+  assert.ok("result" in another);
+  const anotherId = sharePublishResultSchema.parse(another.result).shareId;
+  async function deletePrivate(item: typeof first) {
+    const headers = owner.session.headers;
+    const head = await fetch(item.url, {method: "HEAD", headers});
+    assert.equal((await fetch(new URL(item.url.pathname + "/delete", h.url), {method: "POST", headers: {
+      ...headers, "Content-Type": "application/json" }, body: JSON.stringify({version: Number(head.headers.get("X-Axo-Asset-Version"))})})).status, 200);
+  }
+  await deletePrivate(second);
+  await deletePrivate(third);
+  const revived = await fetch(third.url, {method: "PUT", headers: {...owner.session.headers,
+    "X-Axo-Asset-Name": "revived.webm"}, body: new Uint8Array(webm)});
+  assert.equal(revived.status, 200);
+  const listed = accountShareListSchema.parse(await (await fetch(new URL("api/v1/account/shares", h.url), { headers: owner.session.headers })).json());
+  assert.equal(listed.shares.length, 2);
   assert.equal((await fetch(new URL(`api/v1/account/shares/${id}/delete`, h.url), {method: "POST", headers: owner.session.headers})).status, 204);
   assert.equal((await bucket.list({ prefix: `share-videos/${id}/` })).objects.length, 0);
+  const objectKey = (hash: string) => `accounts/${owner.session.accountId}/${hash}`;
+  assert.equal(await source.head(objectKey(first.hash)), null, "last pin purges hidden bytes");
+  assert.ok(await source.head(objectKey(second.hash)), "second pin retains hidden bytes");
+  assert.ok(await source.head(objectKey(third.hash)), "revived asset remains ready");
+  assert.equal((await fetch(new URL(`api/v1/account/shares/${anotherId}/delete`, h.url), {method: "POST", headers: owner.session.headers})).status, 204);
+  assert.equal(await source.head(objectKey(second.hash)), null);
+  const legacyId = "A".repeat(22);
+  const legacyUrl = new URL(url.pathname.replace(id, legacyId), h.url);
+  await bucket.put(`shares/${legacyId}.json`, JSON.stringify(body), {customMetadata: {principal: owner.session.accountId}});
+  assert.equal((await fetch(legacyUrl)).status, 404, "legacy reads never fall back to private bytes");
+  await bucket.put(`share-videos/${legacyId}/${first.hash}`, new Uint8Array(mp4));
+  await checkRangeRequests(legacyUrl, first.hash, mp4);
   await bucket.put(`shares/${id}.json`, JSON.stringify(body));
   await bucket.put(staged, new Uint8Array(mp4));
   for (const method of ["GET", "HEAD"]) {

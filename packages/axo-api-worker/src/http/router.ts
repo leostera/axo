@@ -211,7 +211,7 @@ const hostAssetRoute = (publishWidget: boolean) => (context: Context<Api>) =>
 app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash", hostAssetRoute(false));
 app.all("/api/v1/accounts/:account/hosts/:host/assets/:hash/publish-widget", hostAssetRoute(true));
 app.all("/api/public-widgets/:hash", c => readWidget(c.req.raw, c.env, c.req.param("hash")));
-app.all("/api/public-sessions/:id/videos/:hash", c => readShareVideo(c.req.raw, c.env.PUBLIC_SESSIONS, c.req.param("id"), c.req.param("hash")));
+app.all("/api/public-sessions/:id/videos/:hash", c => readShareVideo(c.req.raw, c.env, c.req.param("id"), c.req.param("hash")));
 app.all("/api/public-sessions/:id/images/:hash", c => readShareImage(c.req.raw, c.env.PUBLIC_SESSIONS, c.req.param("id"), c.req.param("hash")));
 app.all("/api/public-sessions/:id/widgets/:hash", c => readWidget(c.req.raw, c.env, c.req.param("hash"), c.req.param("id")));
 // A Mac revokes a credential it stopped using, with that credential (RFD0074).

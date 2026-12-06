@@ -31,13 +31,6 @@ export async function verifiedVideo(bucket: R2Bucket, accountId: string, hash: s
   return prefix.etag;
 }
 
-export async function ownedVideo(bucket: R2Bucket, accountId: string, hash: string, asset: Asset | null, mime: VideoMime, size: number) {
-  const etag = await verifiedVideo(bucket, accountId, hash, asset, mime, size);
-  if (!etag) return null;
-  const source = await bucket.get(assetKey(accountId, hash), { onlyIf: { etagMatches: etag } });
-  return source && "body" in source && source.size === size ? source : null;
-}
-
 type Range = { offset: number; length: number };
 
 /** One byte range only. Ignore unknown units and multipart requests, returning the full
@@ -58,20 +51,25 @@ function requestedRange(request: Request, size: number, etag: string): Range | "
   return offset <= end ? { offset, length: end + 1 - offset } : "unsatisfiable";
 }
 
-export async function readShareVideo(request: Request, bucket: R2Bucket, id: string, rawHash: string) {
+export async function readShareVideo(request: Request, env: Pick<Env, "PUBLIC_SESSIONS" | "AXO_ASSETS">, id: string, rawHash: string) {
   const missing = () => new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
   if (request.method !== "GET" && request.method !== "HEAD")
     return new Response(null, { status: 405, headers: { Allow: "GET, HEAD", "Cache-Control": "no-store" } });
   const hash = assetHexSchema.safeParse(rawHash);
   if (!shareIdSchema.safeParse(id).success || !hash.success) return missing();
-  const manifest = await liveSnapshot(bucket, id);
+  const manifest = await liveSnapshot(env.PUBLIC_SESSIONS, id);
   if (!manifest || manifest.size > SHARE_LIMITS.snapshotBytes) return missing();
   const snapshot = sharedSnapshotSchema.safeParse(await manifest.json().catch(() => null));
   if (!snapshot.success) return missing();
   const video = snapshot.data.messages.flatMap(m => m.videos ?? []).find(v => v.asset === `sha256:${hash.data}`);
   if (!video) return missing();
 
-  const key = shareVideoPrefix(id) + hash.data;
+  // Only manifests written after pin staging carry this server-owned marker and provenance.
+  const pinned = manifest.customMetadata?.videos === "pinned";
+  const principal = manifest.customMetadata?.principal;
+  if (pinned && !principal) return missing();
+  const bucket = pinned ? env.AXO_ASSETS : env.PUBLIC_SESSIONS;
+  const key = pinned ? assetKey(principal!, hash.data) : shareVideoPrefix(id) + hash.data;
   const etag = `"${hash.data}"`;
   const range = requestedRange(request, video.size, etag);
   const headers = new Headers({

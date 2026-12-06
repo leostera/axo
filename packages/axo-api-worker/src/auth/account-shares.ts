@@ -2,7 +2,8 @@ import { SHARE_LIMITS, shareSlug, type AccountShare, type SharedSnapshot, type S
 import { accountAssets } from "../assets/store";
 import { revokedKey, shareImagePrefix, shareVideoPrefix, shareWidgetPrefix, snapshotKey } from "../assets/widgets";
 import { mediaOf } from "../assets/share-media-plan";
-import { ShareMediaCopies } from "../assets/share-media-staging";
+import { assetsDOName } from "../assets/keys";
+import { ShareMediaStaging } from "../assets/share-media-staging";
 import { APP_ORIGIN } from "./config";
 
 export type Publication = SharePublishResult | { refused: string };
@@ -59,18 +60,18 @@ export class AccountShares {
     if (previous && await bucket.head(snapshotKey(previous.share_id))) return result(previous);
 
     const assets = accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, accountId);
-    const copies = new ShareMediaCopies(this.env.AXO_ASSETS, accountId, assets);
+    const staging = new ShareMediaStaging(this.env.AXO_ASSETS, accountId, assets, this.ctx.exports.AxoAssetsDO.getByName(assetsDOName(accountId)));
     if (!previous) {
       // Reject bad references before reserving anything. Staging rechecks ownership.
       for (const [hash, item] of media) {
-        if (!await copies.available(hash, item)) return { refused: "Referenced media unavailable" };
+        if (!await staging.available(hash, item)) return { refused: "Referenced media unavailable" };
       }
     }
     const total = [...media.values()].reduce((a, b) => a + b.size, body.byteLength);
     const reservation = previous ?? this.reserve(hostId, snapshot, digest, total);
     if ("refused" in reservation) return reservation;
     for (const [hash, item] of media) {
-      if (!await copies.stage(bucket, reservation.share_id, hash, item, previous !== undefined))
+      if (!await staging.stage(bucket, reservation.share_id, hash, item, previous !== undefined))
         return { refused: "Referenced media unavailable" };
     }
     // A lost ack does not prove failure. Keep the reservation, its ID and staged bytes:
@@ -78,7 +79,7 @@ export class AccountShares {
     await bucket.put(snapshotKey(reservation.share_id), body, {
       sha256: digest,
       httpMetadata: { contentType: "application/json; charset=utf-8" },
-      customMetadata: { principal: accountId, hostId: reservation.host_id, publishedAt: new Date(reservation.published_at).toISOString() },
+      customMetadata: { videos: "pinned", principal: accountId, hostId: reservation.host_id, publishedAt: new Date(reservation.published_at).toISOString() },
     });
     return result(reservation);
   }
@@ -115,6 +116,7 @@ export class AccountShares {
     // An old confirmed request must not resurrect a share the person has since removed.
     this.sql.exec("INSERT OR IGNORE INTO revoked_publications SELECT publication_id FROM publications WHERE share_id = ?", id);
     await bucket.put(revokedKey(id), "");
+    await this.ctx.exports.AxoAssetsDO.getByName(assetsDOName(accountId)).unpinShare(accountId, id);
     await this.discard(id);
     return true;
   }

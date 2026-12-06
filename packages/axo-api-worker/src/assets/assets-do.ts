@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { ASSET_LIMITS, assetListSchema, type Asset, type AssetList, type AssetType } from "@axo/protocol";
+import { verifiedVideo } from "./share-videos";
+import type { VideoMime } from "./video-signatures";
 import { ownedWidget, publicWidgetKey } from "./widgets";
 import { assetCacheTag, assetKey } from "./keys";
 
@@ -11,7 +13,7 @@ import { assetCacheTag, assetKey } from "./keys";
  * deletes it and `deleted` after. Rows are kept when deleted so versions only grow.
  */
 
-type State = "reserved" | "ready" | "deleting" | "deleted";
+type State = "reserved" | "ready" | "deleting" | "hidden" | "deleted";
 type Row = {
   hash: string;
   size: number;
@@ -50,6 +52,8 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
       hash TEXT PRIMARY KEY, size INTEGER NOT NULL, type TEXT NOT NULL, name TEXT NOT NULL,
       created_at INTEGER NOT NULL, created_by TEXT NOT NULL, state TEXT NOT NULL,
       version INTEGER NOT NULL, reserved_until INTEGER)`);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS video_pins (share TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (share, hash))");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS pins_by_hash ON video_pins (hash)");
     // Public copies survive private asset deletion. Count them independently so delete/upload
     // cannot evade the account's bound on permanent publications.
     this.sql.exec("CREATE TABLE IF NOT EXISTS public_widgets (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, host_id TEXT NOT NULL)");
@@ -72,6 +76,11 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     const usage = this.usage();
     if (usage.assets >= ASSET_LIMITS.accountAssets)
       return { answer: "quota" };
+    if (row?.state === "hidden") {
+      // The verified bytes never moved. Preserve their metadata, and charge one ready asset again.
+      this.sql.exec("UPDATE assets SET state = 'ready', version = version + 1 WHERE hash = ?", input.hash);
+      return { answer: "exists", asset: toAsset({ ...row, version: row.version + 1 }) };
+    }
     const version = (row?.version ?? 0) + 1;
     this.sql.exec(`INSERT INTO assets (hash, size, type, name, created_at, created_by, state, version, reserved_until)
       VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)
@@ -116,6 +125,34 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     return "published";
   }
 
+  async pinVideo(accountId: string, share: string, hash: string, mime: VideoMime, size: number): Promise<boolean> {
+    this.bind(accountId);
+    if (this.sql.exec("SELECT 1 FROM video_pins WHERE share = ? AND hash = ?", share, hash).toArray().length) return true;
+    const asset = await this.head(accountId, hash);
+    if (!asset || !await verifiedVideo(this.env.AXO_ASSETS, accountId, hash, asset, mime, size)) return false;
+    // head/signature inspection crossed an R2 await. Only pin the same still-ready version.
+    const row = this.row(hash);
+    if (row?.state !== "ready" || row.version !== asset.version) return false;
+    this.sql.exec("INSERT OR IGNORE INTO video_pins VALUES (?, ?)", share, hash);
+    return true;
+  }
+
+  async unpinShare(accountId: string, share: string): Promise<void> {
+    this.bind(accountId);
+    const pins = this.sql.exec<{ hash: string }>("SELECT hash FROM video_pins WHERE share = ?", share).toArray();
+    for (const { hash } of pins) {
+      const row = this.row(hash);
+      const otherPin = this.sql.exec("SELECT 1 FROM video_pins WHERE hash = ? AND share != ? LIMIT 1", hash, share).toArray().length;
+      if (!otherPin && (row?.state === "hidden" || row?.state === "deleting")) {
+        // Keep the pin until R2 acknowledges deletion. A retry after a crash finishes this delete.
+        this.sql.exec("UPDATE assets SET state = 'deleting' WHERE hash = ?", hash);
+        await this.env.AXO_ASSETS.delete(assetKey(accountId, hash));
+        this.sql.exec("UPDATE assets SET state = 'deleted' WHERE hash = ?", hash);
+      }
+      this.sql.exec("DELETE FROM video_pins WHERE share = ? AND hash = ?", share, hash);
+    }
+  }
+
   /** A ready asset, or null. */
   async head(accountId: string, hash: string): Promise<Asset | null> {
     this.bind(accountId);
@@ -147,6 +184,19 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     if (row?.state === "deleting" || row?.state === "reserved") return "busy";
     if (row?.state !== "ready") return "notFound";
     if (row.version !== version) return "conflict";
+    if (this.sql.exec("SELECT 1 FROM video_pins WHERE hash = ? LIMIT 1", hash).toArray().length) {
+      this.sql.exec("UPDATE assets SET state = 'hidden' WHERE hash = ?", hash);
+    } else {
+      await this.deleteReadyObject(accountId, hash);
+    }
+    this.sql.exec("INSERT INTO late_purges (hash, at) VALUES (?, ?) ON CONFLICT (hash) DO UPDATE SET at = excluded.at",
+      hash, now + ASSET_LIMITS.latePurgeMs);
+    await this.schedule();
+    await this.purge(accountId, hash);
+    return "deleted";
+  }
+
+  private async deleteReadyObject(accountId: string, hash: string) {
     this.sql.exec("UPDATE assets SET state = 'deleting' WHERE hash = ?", hash);
     try {
       await this.env.AXO_ASSETS.delete(assetKey(accountId, hash));
@@ -155,11 +205,6 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
       throw error;
     }
     this.sql.exec("UPDATE assets SET state = 'deleted' WHERE hash = ? AND state = 'deleting'", hash);
-    this.sql.exec("INSERT INTO late_purges (hash, at) VALUES (?, ?) ON CONFLICT (hash) DO UPDATE SET at = excluded.at",
-      hash, now + ASSET_LIMITS.latePurgeMs);
-    await this.schedule();
-    await this.purge(accountId, hash);
-    return "deleted";
   }
 
   /** Releases reservations past their time, and runs the purges that are due. */
