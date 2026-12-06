@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { startApp, startCloud } from "./fake-cloud.mjs";
 import { createServer as createNetServer } from "node:net";
 import { once } from "node:events";
 import { realpathSync } from "node:fs";
@@ -40,6 +42,88 @@ const snapshot = {
 \]`].join("\n\n"), timestamp: 1_760_616_600_000, tool: null, images: [] },
   ],
 };
+
+test("a logged-out reader sees recorded reasoning and share-owned images in transcript order", { timeout: 60_000 }, async () => {
+  // A 1024 × 8 blue strip: wider than a phone, narrow enough to leave the next turn visible.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAABAAAAAAICAIAAADoYxqqAAAAR0lEQVR4nO3XQQ0AIBDAsNOMLEyCC3isSQXsu1n7AAAAEfO9AAAAeMYAAABAiAEAAIAQAwAAACEGAAAAQgwAAACEGAAAAAi5199j7jacW2IAAAAASUVORK5CYII=", "base64");
+  const hex = createHash("sha256").update(png).digest("hex");
+  const ref = name => ({ asset: `sha256:${hex}`, mimeType: "image/png", size: png.length, name });
+  const snapshotPath = `/api/public-sessions/${shareId}`;
+  const imagePath = `${snapshotPath}/images/${hex}`;
+  const heicHash = "e".repeat(64), heicPath = `${snapshotPath}/images/${heicHash}`;
+  const imageOnly = { id: "u", role: "user", text: "", images: [ref("before.png")], tool: null, timestamp: null };
+  const reasoning = { id: "a1", role: "thinking", text: "Compare **corners** near [redacted:example].", images: [], tool: null, timestamp: null };
+  const result = { ...bash("t", "inspect", ""), images: [ref("detail.png")] };
+  const reply = { id: "a2", role: "assistant", text: "The result", tool: null, timestamp: null, images: [
+    ref("after.png"), { name: "source.heic", mimeType: "image/heic", asset: `sha256:${heicHash}`, size: 4 },
+  ] };
+  let revoked = false;
+  let current = { ...snapshot, redaction: "redacted", messages: [imageOnly, reasoning, result, reply] };
+  const app = await startApp(await startCloud(new Map(), []));
+  try {
+    const page = await app.browser.newPage();
+    const unexpected = [];
+    // No sign-in and no private asset fixture: every image must come from this share.
+    await page.route("**/api/**", route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === snapshotPath) return route.fulfill({ json: current });
+      if (path === imagePath) return route.fulfill(revoked ? { status: 404 } : { contentType: "image/png", body: png });
+      if (path === heicPath) return route.fulfill({ contentType: "image/heic", body: Buffer.alloc(4) });
+      unexpected.push(path);
+      return route.abort();
+    });
+
+    for (const [width, scheme] of [[390,"dark"], [1280,"light"]]) {
+      current.redaction = scheme === "dark" ? "redacted" : "none";
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.setViewportSize({ width, height: 820 });
+      await page.goto(`${app.appUrl}/s/${shareId}/images`);
+      await page.getByText(/Image pixels are unchanged/).waitFor();
+      assert.match(await page.locator(".share-note").textContent(),
+        current.redaction === "redacted" ? /recorded reasoning were redacted/ : /Published without redaction/);
+      const turns = page.locator(".share-transcript > *");
+      assert.deepEqual(await turns.evaluateAll(nodes => nodes.map(node => node.tagName)), ["ARTICLE", "DETAILS", "DIV", "ARTICLE"]);
+      await turns.nth(1).locator("summary").click();
+      await turns.nth(1).getByText("corners", { exact: true }).waitFor();
+      if (current.redaction === "none") assert.match(await turns.nth(1).textContent(), /\[redacted:example\]/);
+      else assert.equal(await turns.nth(1).locator(".redacted").getAttribute("title"), "Redacted before sharing: example");
+      await turns.nth(1).locator("summary").click();
+      assert.ok(!(await turns.nth(1).getByText("corners", { exact: true }).isVisible()));
+      assert.equal(await page.locator(".share-user-text").count(), 0, "an image-only user has no empty bubble");
+      for (const [at, name] of [[0,"before.png"], [2,"detail.png"], [3,"after.png"]]) {
+        const image = turns.nth(at).getByRole("img", { name, exact: true });
+        await image.scrollIntoViewIfNeeded();
+        assert.equal(await image.getAttribute("src"), imagePath);
+        assert.equal(await image.evaluate(async img => { await img.decode(); return img.naturalWidth; }), 1024);
+        assert.ok((await image.boundingBox()).width <= width);
+      }
+      const fallback = page.getByRole("link", { name: "Download source.heic" });
+      await fallback.waitFor();
+      assert.equal(await fallback.getAttribute("href"), heicPath);
+      assert.equal(await fallback.getAttribute("download"), "source.heic");
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+
+    revoked = true;
+    await page.reload();
+    await page.getByRole("link", { name: "Download before.png" }).waitFor();
+    assert.equal(await page.locator("img[src^='/api/v1/account/']").count(), 0);
+
+    for (const bad of [{ ...ref("x.png"), url: "https://example.invalid/image" }, { ...ref("x.svg"), mimeType: "image/svg+xml" },
+      { ...ref("x.html"), mimeType: "text/html" }, { ...ref("x.png"), asset: "https://example.invalid/image" }]) {
+      current = { ...snapshot, messages: [{ ...imageOnly, images: [bad] }] };
+      await page.reload();
+      await page.getByRole("heading", { name: "This shared session isn’t available" }).waitFor();
+      assert.equal(await page.locator(".share-transcript img").count(), 0);
+    }
+    current = { ...snapshot, messages: [{ ...reasoning, signature: "opaque-provider-metadata" }] };
+    await page.reload();
+    await page.getByRole("heading", { name: "This shared session isn’t available" }).waitFor();
+    assert.deepEqual(unexpected, []);
+  } finally {
+    await app.close();
+  }
+});
 
 async function freePort() {
   const server = createNetServer();

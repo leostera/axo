@@ -1,109 +1,39 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
-import { Markdown, Redactable } from "./message-views.tsx";
-import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
+import { Markdown, Redactable, ShowRedactionMarkers } from "./message-views.tsx";
+import { sharedSnapshotSchema, type Attachment, type SharedSnapshot, type WebviewDetails } from "@axo/protocol";
 import { WidgetFrame } from "./widget-frame.tsx";
 import { Icon, toolIcon } from "./icons.tsx";
-import type { ToolActivity, ToolKind, ToolStatus } from "./transcript.ts";
+import type { ToolActivity } from "./transcript.ts";
 import "./shared-session.css";
 
-/**
- * A published conversation, as `/axo-share` writes it (packages/pi-axo/src/share.ts): already
- * redacted on the Mac. Markdown is parsed here, so the stored JSON stays plain text.
- */
-interface SharedSessionSnapshot {
-  readonly title: string;
-  readonly emoji: string | null;
-  readonly model: { readonly provider: string; readonly id: string; readonly name: string } | null;
-  readonly publishedAt: string;
-  readonly redaction: "none" | "redacted";
-  readonly messages: readonly SharedMessage[];
-}
+type SharedMessage = SharedSnapshot["messages"][number];
 
-type SharedMessage =
-  | { readonly id: string; readonly role: "user" | "assistant"; readonly text: string; readonly blocks: MarkdownBlock[]; readonly timestamp: number | null }
-  | { readonly id: string; readonly role: "tool"; readonly tool: ToolActivity; readonly timestamp: number | null };
-
-const toolKinds = new Set<ToolKind>(["shell", "edit", "file", "search", "generic"]);
-const toolStatuses = new Set<ToolStatus>(["running", "completed", "failed"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const optionalString = (value: unknown): value is string | null => value === null || typeof value === "string";
-
-function parseTool(value: unknown): ToolActivity | null | undefined {
-  if (value === null) return null;
-  if (!isRecord(value) || typeof value.name !== "string" || !toolKinds.has(value.kind as ToolKind) ||
-      !toolStatuses.has(value.status as ToolStatus) || typeof value.output !== "string" ||
-      typeof value.outputTruncated !== "boolean" || !optionalString(value.callId) ||
-      !optionalString(value.subtitle) || !optionalString(value.command)) return undefined;
-  const page = value.page === undefined ? null : webviewDetailsSchema.safeParse(value.page);
-  if (page && !page.success) return undefined;
-  return {
-    page: page?.data,
-    callId: value.callId, name: value.name, kind: value.kind as ToolKind, subtitle: value.subtitle,
-    command: value.command, status: value.status as ToolStatus, output: value.output, outputTruncated: value.outputTruncated,
-  };
-}
-
-function parseMessage(value: unknown): SharedMessage | null {
-  if (!isRecord(value) || typeof value.id !== "string" || typeof value.text !== "string" ||
-      !(value.timestamp === null || typeof value.timestamp === "number")) return null;
-  // Shared snapshots carry no images; anything else is not a snapshot this viewer wrote.
-  if (!Array.isArray(value.images) || value.images.length > 0) return null;
-  const tool = parseTool(value.tool);
-  if (tool === undefined) return null;
-  const { id, text, timestamp } = value;
-  switch (value.role) {
-    case "user":
-    case "assistant": return { id, role: value.role, text, blocks: parseMarkdown(text), timestamp };
-    case "tool": return tool ? { id, role: "tool", tool, timestamp } : null;
-    default: return null;
-  }
-}
-
-function parseModel(value: unknown): SharedSessionSnapshot["model"] | undefined {
-  if (value === undefined) return null;
-  if (!isRecord(value) || typeof value.provider !== "string" || typeof value.id !== "string" || typeof value.name !== "string") return undefined;
-  return { provider: value.provider, id: value.id, name: value.name };
-}
-
-export function parseSnapshot(value: unknown): SharedSessionSnapshot | null {
-  if (!isRecord(value) || value.version !== 1 || typeof value.title !== "string" ||
-      typeof value.publishedAt !== "string" || !Array.isArray(value.messages) ||
-      !(value.emoji === undefined || typeof value.emoji === "string")) return null;
-  const model = parseModel(value.model);
-  if (model === undefined || (value.redaction !== undefined && value.redaction !== "redacted" && value.redaction !== "none")) return null;
-  const messages = value.messages.map(parseMessage);
-  if (messages.some(message => message === null)) return null;
-  return {
-    title: value.title,
-    emoji: (value.emoji as string | undefined) ?? emojiFromTitleTool(messages as SharedMessage[]),
-    model,
-    publishedAt: value.publishedAt,
-    redaction: value.redaction ?? "redacted",
-    messages: messages as SharedMessage[],
-  };
+/** Both the inlined JSON and the anonymous API pass through the same schema as the publisher. */
+export function parseSnapshot(value: unknown): SharedSnapshot | null {
+  const parsed = sharedSnapshotSchema.safeParse(value);
+  if (!parsed.success) return null;
+  const { messages, emoji } = parsed.data;
+  if (messages.some(m => (m.role === "tool" && !m.tool) || (m.timestamp !== null && !Number.isFinite(new Date(m.timestamp).getTime())))) return null;
+  return { ...parsed.data, emoji: emoji ?? emojiFromTitleTool(messages) };
 }
 
 /** The title tool's own bookkeeping: drawn as the header, not as a step. */
 const TITLE_TOOL = "axo_set_title";
 
 /** Shares from before the emoji was published: the title tool said it ("Session named 🐫 …"). */
-function emojiFromTitleTool(messages: readonly SharedMessage[]): string | null {
+function emojiFromTitleTool(messages: readonly SharedMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
-    if (message.role !== "tool" || message.tool.name !== TITLE_TOOL) continue;
+    if (message.role !== "tool" || message.tool?.name !== TITLE_TOOL) continue;
     const emoji = /^Session (?:named|renamed to) (\S+) /u.exec(message.tool.output)?.[1];
     if (emoji && /\p{Extended_Pictographic}/u.test(emoji)) return emoji;
   }
-  return null;
+  return undefined;
 }
 
 /** The snapshot the Worker inlined into the page (sites/axo.leostera.dev/src/share-page.ts). */
-function inlinedSnapshot(shareId: string): SharedSessionSnapshot | null {
+function inlinedSnapshot(shareId: string): SharedSnapshot | null {
   const element = typeof document === "undefined" ? null : document.getElementById("axo-share-snapshot");
   if (!element?.textContent) return null;
   try {
@@ -116,29 +46,58 @@ function inlinedSnapshot(shareId: string): SharedSessionSnapshot | null {
 
 // ---- the conversation, as turns ----
 
-type Turn =
-  | { kind: "widget"; key: string; page: WebviewDetails }
-  | { kind: "user" | "assistant"; key: string; blocks: MarkdownBlock[]; timestamp: number | null }
-  | { kind: "steps"; key: string; tools: { key: string; tool: ToolActivity }[] };
+interface Picture {
+  name: string;
+  href: string;
+}
 
-function turnsOf(messages: readonly SharedMessage[]): Turn[] {
+interface Step {
+  key: string;
+  tool: ToolActivity;
+  pictures: Picture[];
+}
+
+type Turn =
+  | { kind: "widget"; key: string; page: WebviewDetails; pictures: Picture[] }
+  | { kind: "user" | "assistant" | "thinking"; key: string; blocks: MarkdownBlock[]; timestamp: number | null; pictures: Picture[] }
+  | { kind: "steps"; key: string; tools: Step[] };
+
+function turnsOf(messages: readonly SharedMessage[], shareId: string): Turn[] {
   const turns: Turn[] = [];
-  for (const message of messages) {
-    if (message.role === "tool") {
-      if (message.tool.name === TITLE_TOOL) continue;
-      if (message.tool.page && message.tool.status === "completed") {
-        turns.push({ kind: "widget", key: message.id, page: message.tool.page });
+  for (const { id: key, role, text, timestamp, tool, images } of messages) {
+    // Only an asset reference from the schema contributes to the path. Never load a URL from a transcript.
+    const pictures = images.map(({ asset, name }: Attachment) => ({ name, href: `/api/public-sessions/${shareId}/images/${asset.slice(7)}` }));
+    if (role === "tool") {
+      if (!tool || (tool.name === TITLE_TOOL && !pictures.length)) continue;
+      if (tool.page && tool.status === "completed") {
+        turns.push({ kind: "widget", key, page: tool.page, pictures });
         continue;
       }
       const last = turns[turns.length - 1];
-      const step = { key: message.id, tool: message.tool };
+      const step = { key, tool, pictures };
       if (last?.kind === "steps") last.tools.push(step);
-      else turns.push({ kind: "steps", key: message.id, tools: [step] });
+      else turns.push({ kind: "steps", key, tools: [step] });
     } else {
-      turns.push({ kind: message.role, key: message.id, blocks: message.blocks, timestamp: message.timestamp });
+      turns.push({ kind: role, key, blocks: parseMarkdown(text), timestamp, pictures });
     }
   }
   return turns;
+}
+
+/** HEIC support depends on the browser. Keep the original available if decoding fails. */
+function SharedPicture({ picture }: { picture: Picture }) {
+  const [failed, setFailed] = useState(false);
+  return failed
+    ? <a className="share-picture-download" download={picture.name} href={picture.href}>Download {picture.name}</a>
+    : <a className="share-picture" href={picture.href} target="_blank" rel="noopener noreferrer">
+        <img src={picture.href} alt={picture.name} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+      </a>;
+}
+
+function SharedPictures({ pictures }: { pictures: Picture[] }) {
+  return pictures.length ? <div className="share-pictures">
+    {pictures.map((picture, i) => <SharedPicture key={`${picture.href}:${i}`} picture={picture} />)}
+  </div> : null;
 }
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
@@ -174,7 +133,7 @@ function toolSummary(tool: ToolActivity): string {
   return input.split("\n").find(line => line.trim())?.trim() ?? "";
 }
 
-const ToolStep = memo(function ToolStep({ tool }: { tool: ToolActivity }) {
+const ToolStep = memo(function ToolStep({ tool, pictures }: Omit<Step, "key">) {
   const [full, setFull] = useState(false);
   const outputLines = lines(tool.output);
   const shown = full || outputLines <= OUTPUT_PREVIEW_LINES + 4
@@ -183,7 +142,7 @@ const ToolStep = memo(function ToolStep({ tool }: { tool: ToolActivity }) {
   const summary = toolSummary(tool);
   const input = tool.command ?? tool.subtitle;
   return (
-    <details className={`share-tool share-tool-${tool.status} share-tool-kind-${tool.kind}`}>
+    <><details className={`share-tool share-tool-${tool.status} share-tool-kind-${tool.kind}`}>
       <summary>
         <Icon name="chevronRight" size={14} />
         <span className="share-tool-icon"><Icon name={toolIcon(tool)} size={15} /></span>
@@ -192,7 +151,7 @@ const ToolStep = memo(function ToolStep({ tool }: { tool: ToolActivity }) {
         <span className="share-tool-meta">
           {tool.status === "failed" ? <span className="share-tool-failed">Failed</span>
             : tool.status === "running" ? <span>Running</span>
-              : outputLines ? plural(outputLines, "line") : "No output"}
+              : pictures.length ? plural(pictures.length, "image") : outputLines ? plural(outputLines, "line") : "No output"}
         </span>
       </summary>
       <div className="share-tool-body">
@@ -204,23 +163,23 @@ const ToolStep = memo(function ToolStep({ tool }: { tool: ToolActivity }) {
         ) : null}
         <section>
           <h4>Output</h4>
-          {tool.output ? <pre className="share-pre share-output"><Redactable text={shown} /></pre> : <p className="share-tool-empty">No output.</p>}
+          {tool.output ? <pre className="share-pre share-output"><Redactable text={shown} /></pre> : !pictures.length && <p className="share-tool-empty">No output.</p>}
           {shown !== tool.output ? (
             <button className="share-show-more" onClick={() => setFull(true)}>Show all {plural(outputLines, "line")}</button>
           ) : null}
           {tool.outputTruncated ? <p className="share-tool-empty">The output was cut short when it was shared.</p> : null}
         </section>
       </div>
-    </details>
+    </details><SharedPictures pictures={pictures} /></>
   );
 });
 
 /** Runs of this many steps or more start folded into one line, so the replies stay close together. */
 const FOLD_STEPS_FROM = 4;
 
-function Steps({ tools }: { tools: { key: string; tool: ToolActivity }[] }) {
-  const rows = <div className="share-steps-list">{tools.map(({ key, tool }) => <ToolStep key={key} tool={tool} />)}</div>;
-  if (tools.length < FOLD_STEPS_FROM) return rows;
+function Steps({ tools }: { tools: Step[] }) {
+  const rows = <div className="share-steps-list">{tools.map(({ key, ...step }) => <ToolStep key={key} {...step} />)}</div>;
+  if (tools.length < FOLD_STEPS_FROM || tools.some(step => step.pictures.length)) return rows;
   const counts = new Map<string, number>();
   for (const { tool } of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
   const failed = tools.filter(({ tool }) => tool.status === "failed").length;
@@ -241,7 +200,7 @@ function Steps({ tools }: { tools: { key: string; tool: ToolActivity }[] }) {
 
 // ---- the page ----
 
-function Header({ snapshot, turns }: { snapshot: SharedSessionSnapshot; turns: Turn[] }) {
+function Header({ snapshot, turns }: { snapshot: SharedSnapshot; turns: Turn[] }) {
   const times = snapshot.messages.map(message => message.timestamp).filter((at): at is number => at !== null);
   const took = times.length > 1 ? duration(Math.max(...times) - Math.min(...times)) : null;
   const toolCalls = turns.reduce((count, turn) => count + (turn.kind === "steps" ? turn.tools.length : turn.kind === "widget" ? 1 : 0), 0);
@@ -261,7 +220,8 @@ function Header({ snapshot, turns }: { snapshot: SharedSessionSnapshot; turns: T
       <p className="share-facts">{facts.flatMap((fact, at) => at ? [<span key={`dot${at}`} aria-hidden="true"> · </span>, fact] : [fact])}</p>
       <p className="share-note">
         <Icon name="info" size={14} />
-        A Pi session from Axo. {snapshot.redaction === "none" ? "Published without redaction." : "Secrets and private paths were redacted on the Mac before it was published."}
+        <span>A Pi session from Axo. {snapshot.redaction === "none" ? "Published without redaction." : "Text and any recorded reasoning were redacted before publication."}
+          {snapshot.messages.some(message => message.images.length > 0) && " Image pixels are unchanged."}</span>
       </p>
     </header>
   );
@@ -273,7 +233,8 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
       return (
         <article className="share-turn share-user">
           <div className="share-role"><span className="share-role-dot" />User <Time at={turn.timestamp} /></div>
-          <div className="share-user-text"><Markdown blocks={turn.blocks} /></div>
+          <SharedPictures pictures={turn.pictures} />
+          {turn.blocks.length > 0 && <div className="share-user-text"><Markdown blocks={turn.blocks} /></div>}
         </article>
       );
     case "assistant":
@@ -281,9 +242,15 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
         <article className="share-turn share-assistant">
           <div className="share-role"><span className="share-role-dot" />{assistantName} <Time at={turn.timestamp} /></div>
           <Markdown blocks={turn.blocks} />
+          <SharedPictures pictures={turn.pictures} />
         </article>
       );
-    case "widget": return <WidgetFrame page={turn.page} shareId={shareId} />;
+    case "thinking":
+      return <details className="share-turn share-reasoning">
+        <summary>Recorded reasoning <Time at={turn.timestamp} /></summary>
+        <Markdown blocks={turn.blocks} thinking />
+      </details>;
+    case "widget": return <div><WidgetFrame page={turn.page} shareId={shareId} /><SharedPictures pictures={turn.pictures} /></div>;
     case "steps":
       return <div className="share-turn share-steps-turn"><Steps tools={turn.tools} /></div>;
   }
@@ -334,7 +301,7 @@ function TopBar({ transcriptHref }: { transcriptHref: string }) {
 
 /** Read-only renderer for a published snapshot. It never connects to the account or host APIs. */
 export function SharedSession({ shareId }: { shareId: string }) {
-  const [snapshot, setSnapshot] = useState<SharedSessionSnapshot | null>(() => inlinedSnapshot(shareId));
+  const [snapshot, setSnapshot] = useState<SharedSnapshot | null>(() => inlinedSnapshot(shareId));
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -355,7 +322,7 @@ export function SharedSession({ shareId }: { shareId: string }) {
     if (snapshot) document.title = `${snapshot.emoji ? `${snapshot.emoji} ` : ""}${snapshot.title} · Axo`;
   }, [snapshot]);
 
-  const turns = useMemo(() => snapshot ? turnsOf(snapshot.messages) : [], [snapshot]);
+  const turns = useMemo(() => snapshot ? turnsOf(snapshot.messages, shareId) : [], [snapshot, shareId]);
   const transcriptHref = `${location.pathname.replace(/\/$/, "")}.jsonl`;
 
   if (failed) return <main className="share-state"><h1>This shared session isn’t available</h1><p>It may have been removed, or the link may be incorrect.</p></main>;
@@ -368,7 +335,9 @@ export function SharedSession({ shareId }: { shareId: string }) {
       <main className="share-column">
         <Header snapshot={snapshot} turns={turns} />
         <section className="share-transcript" aria-label="Conversation">
-          {turns.map(turn => <TurnView key={turn.key} turn={turn} shareId={shareId} assistantName={assistantName} />)}
+          <ShowRedactionMarkers.Provider value={snapshot.redaction !== "none"}>
+            {turns.map(turn => <TurnView key={turn.key} turn={turn} shareId={shareId} assistantName={assistantName} />)}
+          </ShowRedactionMarkers.Provider>
         </section>
         <footer className="share-footer">
           <span>Shared from <a href="/">Axo</a>, your agents on your Macs, from anywhere.</span>

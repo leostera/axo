@@ -44,6 +44,16 @@
 .share-steps-turn { padding-top: 16px; }
 .share-steps-turn + .share-steps-turn { padding-top: 8px; }
 
+/* Images stay with the message or tool that produced them; large originals never widen the page. */
+.share-pictures { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin: 8px 0; }
+.share-steps-list .share-pictures { padding: 0 12px; }
+.share-picture { display: inline-flex; max-width: 100%; }
+.share-picture img { display: block; max-width: 100%; max-height: 24rem; width: auto; height: auto; border-radius: 8px; }
+.share-picture-download { color: var(--text); overflow-wrap: anywhere; text-underline-offset: 2px; }
+.share-reasoning summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
+.share-reasoning time { margin-left: 4px; font-size: 13px; font-weight: 400; }
+.share-reasoning .markdown { margin: 4px 0; padding-left: 12px; border-left: 2px solid var(--separator); color: var(--text); overflow-wrap: anywhere; }
+
 .share-role { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--secondary); font-size: 13px; font-weight: 600; }
 .share-role time { color: var(--tertiary); font-weight: 400; font-variant-numeric: tabular-nums; }
 .share-role-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--secondary); }

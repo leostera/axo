@@ -53,9 +53,13 @@ function Spans({ spans }: { spans: InlineSpan[] }) {
 /** What `/axo-share` puts where it removed something: `[redacted:<kind>]` (packages/pi-axo/src/share.ts). */
 const REDACTED = /\[redacted:([^\]\s]{1,64})\]/g;
 
+/** In an as-is snapshot, a marker-shaped string is literal conversation text. */
+export const ShowRedactionMarkers = createContext(true);
+
 /** Text with each redaction drawn as a short marker; its kind is in the tooltip. */
 export function Redactable({ text }: { text: string }) {
-  if (!text.includes("[redacted:")) return <>{text}</>;
+  const showMarkers = useContext(ShowRedactionMarkers);
+  if (!showMarkers || !text.includes("[redacted:")) return <>{text}</>;
   const parts: ReactNode[] = [];
   let last = 0;
   for (const match of text.matchAll(REDACTED)) {
