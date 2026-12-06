@@ -1,5 +1,5 @@
 % Present terminal clipboard consent as a sheet, not with runModal().
-% docs/agent-guidance/axo-macos-native-apps/SKILL.md — Ghostty and AppKit boundary.
+% .agents/skills/axo-macos-native-apps/SKILL.md — Ghostty and AppKit boundary.
 % Other prompts (e.g. app upgrades) do not run in the clipboard callback path.
 clipboard_file("apple/AxoMac/Sources/AxoMac/Terminal/TerminalClipboard.swift").
 clipboard_file("apple/AxoMac/Sources/AxoMac/Terminal/GhosttyRuntime+Clipboard.swift").

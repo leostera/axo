@@ -1,5 +1,17 @@
-# Archived Axo agent skills
+# Axo agent guidance and tool coverage
 
-These files are reference material, **not auto-loaded project skills**. The 134 files formerly under `.agents/skills/` at commit `6939e65f` retain their relative names, contents and licenses here. Paths in the archived text refer to that original layout. See [SOURCES.md](SOURCES.md) for provenance.
+The still-needed skills are active in [`.agents/skills/`](../../.agents/skills/).
+Their 134 original files, licenses and relative links are preserved unchanged.
+See [skill sources](../../.agents/skills/SOURCES.md) for provenance.
 
-The root and [mobile](../../apple/AxoMobile/AGENTS.md) delivery policies remain active in their original locations. The [coverage report](../../.semguard/guidance-coverage.md) distinguishes the tested clipboard rule, existing checks, and decisions that still need a person, device or runtime test. Moving these skills does not turn their remaining recommendations into rules or authorize operational work.
+The person clarified that skills may stay when actual tools have not replaced
+their capabilities. None of the 11 reviewed skill families is fully replaced:
+release tools do not decide consent or verify every device, and static checks do
+not replace contextual SwiftUI, concurrency or performance work. The earlier
+blanket archive is therefore reversed; this directory is now just this index.
+
+The [coverage report](../../.semguard/guidance-coverage.md) distinguishes the tested
+clipboard guard, existing tools/tests and remaining skill responsibilities.
+SemGuard and its Pi integration stay enabled; a matching lint rule is not evidence
+that an entire skill has become unnecessary. Both `AGENTS.md` delivery policies
+remain unchanged. No personal/global skills or built-in instructions are modified.
