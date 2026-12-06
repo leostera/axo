@@ -120,7 +120,14 @@ async function serveAsset(request: Request, env: AssetsEnvironment, ctx: Executi
       return upload(request, env, ctx, who, hash);
     case "HEAD": {
       const asset = await stub(ctx, who.accountId).head(who.accountId, hash);
-      return new Response(null, { status: asset ? 200 : 404, headers: asset ? { ...privateNoStore, "X-Axo-Asset-Version": String(asset.version) } : privateNoStore });
+      if (!asset) return new Response(null, { status: 404, headers: privateNoStore });
+      const { asset: ref, name, size, mimeType } = asset;
+      const encoded = new TextEncoder().encode(JSON.stringify({ asset: ref, name, size, mimeType }));
+      return new Response(null, { headers: {
+        ...privateNoStore,
+        "X-Axo-Asset-Version": String(asset.version),
+        "X-Axo-Attachment": btoa(String.fromCharCode(...encoded)),
+      } });
     }
     case "GET":
       return read(ctx, who, hash);

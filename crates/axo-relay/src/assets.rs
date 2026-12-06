@@ -420,6 +420,19 @@ async fn upload_within(
     })
 }
 
+/// Exact metadata for a ready asset, through this Mac's authenticated account-scoped read.
+pub async fn attachment_metadata(source: &AssetSource, asset: AssetHash) -> io::Result<Attachment> {
+    let url = source.endpoint.asset_url(source.account.account_id(), &source.host_id, &asset.hex());
+    let stream = request(&url, "HEAD", &authorization(source).await?, &[], READ_TIMEOUT).await?;
+    let head = read_head(&mut BufReader::new(stream), READ_TIMEOUT).await?;
+    let unavailable = || io::Error::other("attachment metadata unavailable");
+    if head.status != 200 { return Err(unavailable()); }
+    let bytes = axo_protocol::base64::decode(&head.attachment.ok_or_else(unavailable)?)?;
+    let result: Attachment = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if result.asset != asset { return Err(unavailable()); }
+    Ok(result)
+}
+
 /// Publishes an already-uploaded widget from this account. The cloud rechecks the ready asset.
 pub async fn publish_widget(source: &AssetSource, asset: &AssetHash) -> io::Result<()> {
     let mut url = source
@@ -667,6 +680,7 @@ pub(crate) struct Head {
     pub(crate) status: u16,
     length: Option<u64>,
     chunked: bool,
+    attachment: Option<String>,
 }
 
 pub(crate) async fn read_head(
@@ -712,11 +726,14 @@ pub(crate) async fn read_head(
     let status = response.code.unwrap_or(0);
     let mut length = None;
     let mut chunked = false;
+    let mut attachment = None;
     for header in response.headers.iter() {
         if header.name.eq_ignore_ascii_case("content-length") {
             length = std::str::from_utf8(header.value)
                 .ok()
                 .and_then(|value| value.trim().parse().ok());
+        } else if header.name.eq_ignore_ascii_case("x-axo-attachment") {
+            attachment = std::str::from_utf8(header.value).ok().map(str::to_owned);
         } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
             chunked = std::str::from_utf8(header.value)
                 .is_ok_and(|value| value.to_ascii_lowercase().contains("chunked"));
@@ -726,6 +743,7 @@ pub(crate) async fn read_head(
         status,
         length,
         chunked,
+        attachment,
     })
 }
 
@@ -1071,6 +1089,23 @@ mod tests {
         let mut reader = BufReader::new(oversized.as_slice());
         let error = read_head(&mut reader, READ_TIMEOUT).await.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn marker_metadata_requires_matching_authenticated_attachment() {
+        let id = AssetHash::from_digest([7; 32]);
+        let wire = serde_json::json!({"asset":id,"mimeType":"image/png","name":"image.png","size":5275412});
+        let meta = axo_protocol::base64::encode(&serde_json::to_vec(&wire).unwrap());
+        let (origin, seen) = relay(vec![
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Axo-Attachment: {meta}\r\n\r\n").into_bytes(),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Axo-Attachment: {meta}\r\n\r\n").into_bytes(),
+        ]);
+        let src = source(&origin, &temporary_directory());
+        assert_eq!(attachment_metadata(&src, id).await.unwrap().size, 5275412);
+        assert!(attachment_metadata(&src, AssetHash::from_digest([8; 32])).await.is_err());
+        let first = &seen.lock().unwrap()[0];
+        assert!(first.starts_with(&format!("HEAD /api/v1/accounts/{ACCOUNT}/hosts/{HOST}/assets/{}", id.hex())));
+        assert!(first.contains(&format!("X-Axo-Credential-Id: {CREDENTIAL}\r\n")));
     }
 
     #[tokio::test]

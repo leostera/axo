@@ -116,6 +116,7 @@ pub mod method {
     pub const RELAY_UNLINK: &str = "axo.relay.unlink";
     pub const RELAY_CONNECT: &str = "axo.relay.connect";
     pub const SESSION_SHARE: &str = "axo.session.share";
+    pub const SESSION_SHARE_IMAGES_STORE: &str = "axo.session.share.images.store";
     pub const SESSION_SHARE_LOOKUP: &str = "axo.session.share.lookup";
     /// Apps (RFD0016): forwarded unchanged to the account over the relay, so their names
     /// and parameters are those of `apps.schema.json`.
@@ -190,6 +191,7 @@ pub mod method {
         RELAY_CONNECT,
         SESSION_SHARE,
         SESSION_SHARE_LOOKUP,
+        SESSION_SHARE_IMAGES_STORE,
         APPS_LIST,
         APPS_SEARCH,
         APPS_RUN,

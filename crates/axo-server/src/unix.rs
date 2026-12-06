@@ -39,6 +39,7 @@ mod session;
 mod sessions;
 mod settings;
 mod webviews;
+mod share_images;
 mod stop_notice;
 mod store;
 mod terminal_input;
@@ -548,6 +549,7 @@ impl Extension for Daemon {
         permissions::register(methods);
         timers::register(methods, Arc::clone(&self.core));
         webviews::register(methods, Arc::clone(&self.core));
+        share_images::register(methods, Arc::clone(&self.core));
         let core = Arc::clone(&self.core);
         add_health_method(methods, self.version, move || {
             core.ready.load(std::sync::atomic::Ordering::Acquire)

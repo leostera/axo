@@ -187,6 +187,10 @@ pub const PARITY: &[Parity] = &[
         Remote::LocalOnly("this Mac reconciles a share with its account"),
     ),
     row(
+        method::SESSION_SHARE_IMAGES_STORE,
+        Remote::LocalOnly("Pi selects image blocks from its own recorded Session"),
+    ),
+    row(
         method::APPS_LIST,
         Remote::LocalOnly(
             "a Session on this Mac reaches its account's apps; the cloud already holds them",
