@@ -23,6 +23,16 @@ export async function request(url: string, init: RequestInit): Promise<Response>
 
 type Reservation = { id: string; url: string; completing: boolean };
 
+async function receivedParts(reservation: Reservation, size: number, parts: number, signal: AbortSignal): Promise<Set<number>> {
+  const status = await (await request(reservation.url, { signal })).json();
+  if (status?.uploadId !== reservation.id || status.size !== size || status.parts !== parts ||
+    status.partBytes !== ASSET_LIMITS.uploadPartBytes || !Array.isArray(status.received) ||
+    !status.received.every((n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= parts)) {
+    throw new Error("Could not confirm which parts arrived. Try again.");
+  }
+  return new Set(status.received);
+}
+
 /** Lives with just one draft attachment; retries reuse its hash and reservation, never its bytes. */
 export class AssetTransfer {
   readonly controller = new AbortController();
@@ -43,14 +53,8 @@ export class AssetTransfer {
     if (this.reservation) {
       try {
         // A lost response to complete is ambiguous. Complete is idempotent; status need not survive commit.
-        if (this.reservation.completing) return await this.complete(progress);
-        const status = await (await request(this.reservation.url, { signal })).json();
-        if (status?.uploadId !== this.reservation.id || status.size !== file.size || status.parts !== parts ||
-          status.partBytes !== ASSET_LIMITS.uploadPartBytes || !Array.isArray(status.received) ||
-          !status.received.every((n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= parts)) {
-          throw new Error("Could not confirm which parts arrived. Try again.");
-        }
-        received = new Set(status.received);
+        if (this.reservation.completing) return await this.complete(this.reservation, progress);
+        received = await receivedParts(this.reservation, file.size, parts, signal);
       } catch (error) {
         if (!(error instanceof UploadError && error.status === 404)) throw error;
         this.reservation = undefined; // Expired; reserve again for the same verified hash.
@@ -71,11 +75,10 @@ export class AssetTransfer {
       const body = file.slice(offset, offset + ASSET_LIMITS.uploadPartBytes);
       await request(`${this.reservation.url}/parts/${part}`, { method: "PUT", body, signal });
     }
-    return this.complete(progress);
+    return this.complete(this.reservation, progress);
   }
 
-  private async complete(progress: (label: string) => void): Promise<Response> {
-    const reservation = this.reservation!;
+  private async complete(reservation: Reservation, progress: (label: string) => void): Promise<Response> {
     progress("Verifying upload…");
     reservation.completing = true;
     try {
@@ -84,6 +87,7 @@ export class AssetTransfer {
       return response;
     } catch (error) {
       if (error instanceof UploadError && error.code === "mismatch") this.reservation = undefined;
+      else if (error instanceof UploadError && error.status === 409) reservation.completing = false;
       throw error;
     }
   }
