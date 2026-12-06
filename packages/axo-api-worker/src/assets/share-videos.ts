@@ -7,6 +7,17 @@ const extension: Record<VideoMime, string> = {
   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
 };
 
+/** Use only the approved snapshot name, never a private asset's filename. The ASCII
+ * fallback keeps the verified container's suffix, even for a misleading public name. */
+function videoDisposition(name: string, mime: VideoMime) {
+  const disposition = `inline; filename="video.${extension[mime]}"`;
+  const suffix = name.slice(name.lastIndexOf(".")).toLowerCase();
+  const matches = suffix === "." + extension[mime] || (mime === "video/mp4" && suffix === ".m4v");
+  if (!matches || name.startsWith(".") || /[\p{Bidi_Control}\p{Cc}\p{Cs}]/u.test(name)) return disposition;
+  const utf8 = encodeURIComponent(name).replace(/['()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  return disposition + "; filename*=UTF-8''" + utf8;
+}
+
 /** Returns the identity of the object actually sniffed. The caller checks ownership via
  * the ready account index, and pins the copy to this version, even when resuming. */
 export async function verifiedVideo(bucket: R2Bucket, accountId: string, hash: string, asset: Asset | null, mime: VideoMime, size: number) {
@@ -65,7 +76,7 @@ export async function readShareVideo(request: Request, bucket: R2Bucket, id: str
   const headers = new Headers({
     "Accept-Ranges": "bytes",
     "Content-Type": video.mimeType,
-    "Content-Disposition": `inline; filename="video.${extension[video.mimeType]}"`,
+    "Content-Disposition": videoDisposition(video.name, video.mimeType),
     "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
     "Content-Length": String(video.size), ETag: etag,

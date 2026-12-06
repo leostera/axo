@@ -122,7 +122,12 @@ test("video copy checks private ownership, type, signature, size and full hash; 
   const first = await upload(h, owner, mp4, "video/mp4", "application/octet-stream", "original.bin");
   const second = await upload(h, owner, mov, "video/quicktime", "video/quicktime", "capture.mov");
   const third = await upload(h, owner, webm, "video/webm", "video/webm", "screen.webm");
-  const body = snapshot([first.video, second.video, third.video]);
+  // Download names come from the approved snapshot, not the first private upload.
+  const body = snapshot([
+    {...first.video, name: "Café (reviewer's cut).M4V"},
+    {...second.video, name: "capture.mov.exe"},
+    {...third.video, name: "screen.webm"},
+  ]);
   const { PUBLIC_SESSIONS: bucket, AXO_ASSETS: source } = await h.mf.getBindings<Pick<Env, "PUBLIC_SESSIONS" | "AXO_ASSETS">>();
   const invalid = await upload(h, owner, Buffer.from("not a WebM"), "video/webm", "application/octet-stream", "bad.webm");
   assert.ok("error" in await other.publish(body));
@@ -162,13 +167,17 @@ test("video copy checks private ownership, type, signature, size and full hash; 
   assert.ok("result" in retry && "result" in lookup);
   assert.deepEqual(retry.result, reply.result);
   assert.deepEqual(lookup.result, reply.result);
-  for (const [item, original] of [[first, mp4], [second, mov], [third, webm]] as const) {
+  for (const [item, original, disposition] of [
+    [first, mp4, `inline; filename="video.mp4"; filename*=UTF-8''Caf%C3%A9%20%28reviewer%27s%20cut%29.M4V`],
+    [second, mov, 'inline; filename="video.mov"'],
+    [third, webm, `inline; filename="video.webm"; filename*=UTF-8''screen.webm`],
+  ] as const) {
     const response = await fetch(new URL(item.hash, url));
     assert.equal(response.headers.get("content-type"), item.video.mimeType);
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.match(response.headers.get("content-security-policy") ?? "", /default-src 'none'/);
-    assert.match(response.headers.get("content-disposition") ?? "", /^inline; filename="video\./);
+    assert.equal(response.headers.get("content-disposition"), disposition);
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), original);
   }
   await checkRangeRequests(url, first.hash, mp4);
