@@ -103,6 +103,18 @@ test("recorded reasoning and user, assistant and tool images survive the downloa
   assert.ok(!download.includes("/api/v1/account/assets/"));
 });
 
+test("legacy empty assistant text still exports a valid content block", () => {
+  const empty = sharedSnapshotSchema.parse({
+    ...snapshot,
+    messages: [{ ...snapshot.messages[1], text: "" }],
+  });
+  const download = shareToAtxf(shareId, empty);
+  assert.equal(validateTranscript(download).ok, true);
+  const assistant = parseTranscript(download).records[1]!;
+  assert.ok(assistant.type === "message" && assistant.role === "assistant");
+  assert.deepEqual(assistant.content, [{ type: "text", text: "" }]);
+});
+
 test("image-only messages remain images, including downloadable HEIC", () => {
   const imageOnly = sharedSnapshotSchema.parse({
     ...snapshot,

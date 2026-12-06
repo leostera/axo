@@ -24,7 +24,7 @@ Later uses, each in its own change: screenshots from `codemode.computer.run` (RF
 
 - **Clients can't send a picture.** A prompt from the web or iOS is text, at most 16,000 bytes. A person away from the Mac can't show the agent a screenshot, a photo of a whiteboard, or a PDF.
 - **Big blobs have nowhere to go.** The pieces coming next all carry files: remote computer use returns screenshots, RFD0029's cards show one, an agent may hand the person a file. Today the only places are a 64 KB relay frame, a 1 MB script result, or a transcript line.
-- **Images in transcripts are inline base64.** One screenshot makes a multi-megabyte record that every client downloads with the transcript. Share links drop images altogether.
+- **Images in transcripts are inline base64.** One screenshot makes a multi-megabyte record that every client downloads with the transcript. Initial share links dropped images; [RFD0093](RFD0093-share-recorded-reasoning-and-images.md) preserves share-owned public copies.
 
 ## Guide-level explanation
 
@@ -182,5 +182,5 @@ A script in the account's cloud sandbox (RFD0016) returns at most 1 MiB, and app
 
 - **Transcripts:** should axod swap inline images for asset references when it syncs records (RFD0018), and put them back when a transcript comes back from the cloud (RFD0027)? That changes what the cloud's hashes cover.
 - **Thumbnails:** should the gateway serve resized images (Images binding) for lists and previews?
-- **Share links:** should a shared Session copy its images into a public asset namespace?
+- **Share links (resolved):** [RFD0093](RFD0093-share-recorded-reasoning-and-images.md) copies included images into a share-owned public namespace after specific person approval; generic account assets remain private.
 - **Quota numbers:** are 100 MiB per asset and 10 GiB per account right?

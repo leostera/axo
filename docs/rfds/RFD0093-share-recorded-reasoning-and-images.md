@@ -1,7 +1,7 @@
 # RFD0093 - Axo: recorded reasoning and images in shares
 
 - Feature Name: `share-recorded-reasoning-and-images`
-- Status: Draft
+- Status: Implemented
 - Author: leostera
 - Start Date: 2026-12-06
 - Document Type: Implementation design
@@ -47,7 +47,9 @@ Version 1 snapshots gain message role `thinking` and a nonempty-capable `images`
 array of validated attachment metadata: `{asset, name, mimeType, size}`. Existing
 snapshots with empty image arrays remain valid. Recorded text is ordered with
 assistant replies and calls; opaque provider signatures and encrypted/replay
-payloads are not publishable reasoning text. This feature does not fetch any
+payloads are not publishable reasoning text. Long recorded text is split into
+bounded consecutive pieces without truncation or splitting Unicode code points;
+the viewer rejoins only those continuation pieces. This feature does not fetch any
 reasoning absent from the persisted Session transcript.
 
 Image references are content-addressed SHA-256 assets, never arbitrary URLs, local

@@ -110,7 +110,9 @@ export function shareToAtxfRecords(shareId: string, snapshot: SharedSnapshot): J
     const calls: { id: string; tool: SharedTool; message: Message; time: string }[] = [];
     const content = pieces.flatMap((piece, at): Json[] => {
       if (!piece.tool) {
-        const text = piece.text ? [{ type: piece.role === "thinking" ? "reasoning" : "text", text: piece.text }] : [];
+        const text = piece.text || !piece.images.length
+          ? [{ type: piece.role === "thinking" ? "reasoning" : "text", text: piece.text }]
+          : [];
         return [...text, ...imageContent(shareId, piece)];
       }
       const id = unique(piece.tool.callId ?? `${entry}-call-${at}`);
