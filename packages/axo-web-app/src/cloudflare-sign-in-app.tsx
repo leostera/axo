@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { MascotSignIn } from "./mascot-sign-in";
 import { parseAuthenticatedSession, type AuthenticatedSession } from "./auth-session.ts";
+import { AgentPageRoute } from "./chat/webview-frame.tsx";
 
 const ChatApp = lazy(async () => {
   const module = await import("./chat/chat-app.tsx");
@@ -9,7 +10,7 @@ const ChatApp = lazy(async () => {
 
 const authBaseUrl = import.meta.env.VITE_AXO_AUTH_API_BASE_URL || window.location.origin;
 
-export function CloudflareSignInApp() {
+export function CloudflareSignInApp({ page }: { page?: string }) {
   const [session, setSession] = useState<AuthenticatedSession | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +67,7 @@ export function CloudflareSignInApp() {
   if (!loading && session) {
     return (
       <Suspense fallback={<main className="app-loading" role="status">Opening your chats…</main>}>
-        <ChatApp key={session.accountId} accountId={session.accountId} profile={session.profile} pairingUrl={pairingUrl} appsUrl={appsUrl} onSignOut={() => void signOut()} />
+        {page ? <AgentPageRoute asset={page} /> : <ChatApp key={session.accountId} accountId={session.accountId} profile={session.profile} pairingUrl={pairingUrl} appsUrl={appsUrl} onSignOut={() => void signOut()} />}
       </Suspense>
     );
   }

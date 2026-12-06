@@ -33,6 +33,8 @@ public struct ToolActivity: Equatable, Sendable {
   /// The pictures it came back with: those in its result (a read of an image), and image assets
   /// its output names (a computer tool's screenshot, which codemode prints as an attachment).
   public fileprivate(set) var images: [ChatImage] = []
+  /// An interactive page this tool stored. The app draws it instead of the tool card.
+  public fileprivate(set) var page: AgentPage?
 
   static func kind(of name: String) -> Kind {
     switch name {
@@ -49,6 +51,7 @@ public struct ToolActivity: Equatable, Sendable {
     output = result.output
     outputTruncated = result.truncated
     images = result.images
+    page = result.page
   }
 }
 
@@ -130,6 +133,7 @@ private struct ToolResult: Equatable, Sendable {
   let output: String
   var truncated = false
   var images: [ChatImage] = []
+  var page: AgentPage?
 }
 
 /// A picture in a message, as Pi recorded it, or one kept in the account's assets (RFD0030).
@@ -549,7 +553,8 @@ public struct ChatTranscript: Equatable, Sendable {
     let result = ToolResult(
       status: status, output: output,
       truncated: message["truncated"]?.boolValue == true,
-      images: own + ChatImage.assets(in: output, from: own.count))
+      images: own + ChatImage.assets(in: output, from: own.count),
+      page: AgentPage.parse(message["details"]))
     results[callID] = result
     toolOutput[callID] = nil
     if let index = messages.firstIndex(where: { $0.tool?.callID == callID }) {

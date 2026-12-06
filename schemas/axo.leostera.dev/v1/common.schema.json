@@ -19,7 +19,7 @@
         "asset": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f]+$" },
         "mimeType": {
-          "enum": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "application/pdf", "text/plain", "text/markdown", "text/csv", "application/json", "application/zip", "application/octet-stream"]
+          "enum": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "application/pdf", "text/plain", "text/html", "text/markdown", "text/csv", "application/json", "application/zip", "application/octet-stream"]
         },
         "size": { "type": "integer", "minimum": 0, "maximum": 104857600 }
       }

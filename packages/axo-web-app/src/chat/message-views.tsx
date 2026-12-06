@@ -6,6 +6,8 @@ import { pendingLabel } from "./pi-controls.ts";
 import { Icon } from "./icons.tsx";
 import { highlight } from "./highlight.ts";
 import { ToolCard } from "./tool-views.tsx";
+import { WebviewFrame } from "./webview-frame.tsx";
+import { webviewRoute } from "@axo/protocol";
 import type { ToolGroupPlace } from "./tool-groups.ts";
 import { noteRender } from "./render-count.ts";
 import type { InputFieldKind } from "@axo/protocol";
@@ -248,6 +250,9 @@ export const MessageView = memo(function MessageView({ message, working, live = 
     case "warning":
       return <div className={`message transcript-notice${message.role === "warning" ? " transcript-warning" : ""}${entering}`}>{message.text}</div>;
     case "tool":
+      if (message.tool?.page && message.tool.status === "completed") {
+        return <WebviewFrame page={message.tool.page} openHref={webviewRoute(message.tool.page.asset) ?? undefined} />;
+      }
       return message.tool ? <ToolCard tool={message.tool} working={working} enter={enter} group={group} /> : null;
   }
 });

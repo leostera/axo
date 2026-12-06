@@ -1060,3 +1060,12 @@ a.link:hover { text-decoration: underline; }
 .link-choice { padding-block: 10px; cursor: pointer; }
 .link-choice > svg { flex: none; margin-left: auto; color: var(--tertiary); }
 .link-waiting { gap: 10px; padding-block: 12px; }
+
+.agent-page { position: relative; margin: 8px 0 12px; }
+.agent-page figcaption { margin: 0 0 6px; color: var(--secondary); font-size: 12px; line-height: 1.3; }
+.agent-page iframe, .agent-page-fallback { display: block; width: 100%; border: 0; background: transparent; }
+.agent-page-fallback { color: var(--secondary); }
+.agent-page-open { position: absolute; top: 0; right: 0; color: var(--blue); font-size: 12px; opacity: 0; }
+.agent-page:hover .agent-page-open, .agent-page-open:focus { opacity: 1; }
+.agent-page-route { min-height: 100%; padding: 16px; background: var(--bg); color: var(--text); }
+.agent-page-route iframe { min-height: 70vh; }

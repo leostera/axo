@@ -12,12 +12,23 @@ import { conversationRows, levelsOf, matchingCommands, matchingModels, modelsByP
 import type { UploadAsset } from "../src/chat/assets.ts";
 import { safeFileName } from "../src/chat/assets.ts";
 import { appendTranscript, VoicePrompt, voiceMessages, waveformHeight, type DictationEngine } from "../src/chat/voice.ts";
-import { appsResults, type PiModel } from "@axo/protocol";
+import { appsResults, clampWebviewHeight, webviewDocument, webviewOpenUrl, type PiModel } from "@axo/protocol";
 import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+
+test("an agent page is sandboxed and cannot open a non-https URL", () => {
+  const document = webviewDocument("<p>graph</p>", { scheme: "dark", vars: { "--bg": "transparent" } });
+  assert.match(document, /default-src 'none'/);
+  assert.match(document, /cdn\.jsdelivr\.net/);
+  assert.equal(document.includes("</script><script>"), false);
+  assert.equal(webviewOpenUrl("https://example.com/a"), "https://example.com/a");
+  assert.equal(webviewOpenUrl("javascript:alert(1)"), null);
+  assert.equal(clampWebviewHeight(9_000, 320), 4_000);
+  assert.equal(clampWebviewHeight("tall", 320), 320);
+});
 
 test("terminal-only and untitled prompts never manufacture remote question cards", () => {
   for (const kind of ["select", "editor", "custom"] as const) {

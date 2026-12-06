@@ -92,7 +92,9 @@ struct ChatMessageView: View {
         .foregroundStyle(message.role == .notice ? .secondary : .primary)
         .frame(maxWidth: .infinity, alignment: .leading)
     case .tool:
-      if let tool = message.tool { ToolTranscriptView(tool: tool, piIsWorking: piIsWorking, group: group, opened: toolOpened) }
+      if let page = message.tool?.page, message.tool?.status == .completed {
+        WebviewBlock(page: page)
+      } else if let tool = message.tool { ToolTranscriptView(tool: tool, piIsWorking: piIsWorking, group: group, opened: toolOpened) }
     }
   }
 

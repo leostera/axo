@@ -1,3 +1,4 @@
+import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 
 /**
@@ -29,6 +30,8 @@ export interface ToolActivity {
    * output names (a computer tool's screenshot, which codemode prints as an attachment).
    */
   readonly images?: readonly ChatImage[];
+  /** An interactive page this tool stored. Rendered instead of the tool card. */
+  readonly page?: WebviewDetails | null;
 }
 
 /**
@@ -92,6 +95,7 @@ interface ToolResult {
   output: string;
   truncated: boolean;
   images: ChatImage[];
+  page?: WebviewDetails | null;
 }
 
 export function toolKind(name: string): ToolKind {
@@ -372,6 +376,7 @@ export class ChatTranscript {
       output,
       truncated: message.truncated === true,
       images: [...imagesIn(message.content), ...assetImagesIn(output)],
+      page: pageIn(message.details),
     };
     this.results.set(callId, result);
     this.toolOutput.delete(callId);
@@ -393,7 +398,12 @@ function isUserOrSystem(entry: Entry): boolean {
 }
 
 function filled(tool: ToolActivity, result: ToolResult): ToolActivity {
-  return { ...tool, status: result.status, output: result.output, outputTruncated: result.truncated, images: result.images };
+  return { ...tool, status: result.status, output: result.output, outputTruncated: result.truncated, images: result.images, page: result.page };
+}
+
+function pageIn(value: unknown): WebviewDetails | null {
+  const parsed = webviewDetailsSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 /** An image asset, named as an attachment is: `{"asset":"sha256:<hex>","mimeType":"image/…"}`. */

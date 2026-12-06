@@ -54,6 +54,20 @@ test("an upload is readable by its account, with the bytes and type it was store
   assert.equal((await get(h, person.headers, hex(bytes), "HEAD")).status, 200);
 });
 
+test("html is stored but never served as a page on Axo's origin", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const person = await signIn(h);
+  const bytes = bytesOf("<!doctype html><script>fetch('/api/auth/me',{credentials:'include'})</script>");
+  const uploaded = await put(h, person.headers, bytes, { name: "graph.html", type: "text/html" });
+  assert.equal(uploaded.status, 201, await uploaded.clone().text());
+  const read = await get(h, person.headers, hex(bytes));
+  assert.equal(read.headers.get("content-type"), "text/html");
+  assert.match(read.headers.get("content-disposition") ?? "", /^attachment;/);
+  assert.match(read.headers.get("content-security-policy") ?? "", /sandbox/);
+  assert.match(read.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+});
+
 test("another account can't read, list or delete an account's asset, even knowing its hash", async (t) => {
   const h = await harness();
   t.after(() => h.close());

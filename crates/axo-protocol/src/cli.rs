@@ -802,6 +802,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         "Only the person, through signed Axo.app or an authenticated account client, can answer",
     ),
     (method::ASSETS_FETCH, "Restricted to axod's own binary"),
+    (
+        method::SESSION_WEBVIEW_STORE,
+        "Pi's webview tool stores a page; not a general file upload",
+    ),
     (method::COMPUTER_INPUT, "Restricted protected-input channel"),
 ];
 

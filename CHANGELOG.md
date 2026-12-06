@@ -10,6 +10,10 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## Unreleased
 
+### Web, iPhone and iPad
+
+- An agent can show an interactive HTML page in the chat with `webview`. The page runs in a sandbox and cannot use Axo's sign-in. Sliders and graphs stay in the page; a click does not send a message.
+
 ### iPhone and iPad (build 94)
 
 - Once dictation is set up, the microphone starts before the speech model loads. Speak for up to ten minutes instead of 90 seconds; reaching the limit keeps the words as a draft.

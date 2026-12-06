@@ -268,6 +268,10 @@ pub const PARITY: &[Parity] = &[
         method::SESSION_BRIEF,
         Remote::LocalOnly("the system prompt of an agent running on this Mac"),
     ),
+    row(
+        method::SESSION_WEBVIEW_STORE,
+        Remote::LocalOnly("this Session's agent stores a page; clients read the asset themselves"),
+    ),
     row(method::AGENTS_LIST, Remote::Call("axo.remote.agents.list")),
 ];
 

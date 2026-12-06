@@ -38,6 +38,7 @@ mod scenarios;
 mod session;
 mod sessions;
 mod settings;
+mod webviews;
 mod stop_notice;
 mod store;
 mod terminal_input;
@@ -546,6 +547,7 @@ impl Extension for Daemon {
         add_protocol_negotiate_method(methods);
         permissions::register(methods);
         timers::register(methods, Arc::clone(&self.core));
+        webviews::register(methods, Arc::clone(&self.core));
         let core = Arc::clone(&self.core);
         add_health_method(methods, self.version, move || {
             core.ready.load(std::sync::atomic::Ordering::Acquire)

@@ -1,7 +1,7 @@
 # RFD0059 - Axo: Webviews
 
 - Feature Name: `axo-webviews`
-- Status: Draft
+- Status: Implemented (phase 1). Pages are fetched as attachment assets and drawn in a sandboxed frame; they are not served as documents on axo.leostera.dev. A separate content host is not provisioned. Clicks do not send messages.
 - Author: leostera
 - Start Date: 2026-11-15
 - Updated: 2026-11-17

@@ -59,6 +59,7 @@ export const ASSET_TYPES = [
   "image/heic",
   "application/pdf",
   "text/plain",
+  "text/html",
   "text/markdown",
   "text/csv",
   "application/json",

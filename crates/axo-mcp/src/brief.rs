@@ -103,6 +103,8 @@ const SESSIONS: &str = "- Sessions on this Mac: `whoami` (your own Session; \"se
 
 const ASKING: &str = "- Asking the person: `elicitation_request` asks them a yes-or-no question on their own devices and waits up to 5 minutes for the answer; when a tool or plugin requires confirmation, proceed only on \"accept\". Never ask for a password, login or one-time code in the chat.";
 
+const WEBVIEW: &str = "- To show a diagram, chart or sketch, call `webview` with a self-contained HTML page (`html`) or a file in this Session's folder (`path`), plus `title` and `alt`. Use the CSS variables `--fg`, `--bg`, `--muted`, `--accent`, `--border`, `--font`, `--mono` and `--radius`. Inline your own code; load libraries only from cdn.jsdelivr.net at an exact version with an integrity attribute. A page cannot use storage, reach Axo, or send a message.";
+
 #[cfg(target_os = "linux")]
 const COMPUTER: &str = "- This host’s apps: `computer({ tool, args })` reads a window with `get_window_state` and acts with `run_steps` or `run_script`; `computer_tools` gives supported schemas. GNOME capture/focus guards remain enforced. On Linux `request_input` accepts { target: { kind: \"sudo\", argv: [\"/absolute/program\", ...] } } for an explicitly approved noninteractive sudo command. The person enters any password on their own device; it goes only through sudo’s private askpass pipe, never a PTY or tool result. Only an exit receipt returns; command output is discarded. GUI form input also accepts { pid, window_id, fields: [{kind, label?}], submit? } with 64-bit AT-SPI accessibility window handles. Native field identity and browser origin must be verifiable; unconfirmed writes fail without keyboard/clipboard fallback. Screenshots are withheld after GUI fills and text redaction survives restart. Existing terminal prompts remain unsupported. Never ask for passwords in chat, pass them in arguments, or automatically retry an uncertain command.";
 #[cfg(not(target_os = "linux"))]
@@ -155,6 +157,7 @@ pub fn brief(reach: &Reach) -> String {
         introduction.to_string(),
         SESSIONS.into(),
         ASKING.into(),
+        WEBVIEW.into(),
     ];
     if reach.computer {
         lines.push(COMPUTER.into());
@@ -294,18 +297,19 @@ mod tests {
         });
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            &lines[..6],
+            &lines[..7],
             [
                 USER_PRECEDENCE,
                 INTRODUCTION,
                 SESSIONS,
                 ASKING,
+                WEBVIEW,
                 COMPUTER,
                 ACCOUNT
             ]
         );
         assert_eq!(
-            &lines[6..],
+            &lines[7..],
             [
                 "  Macs (`host`): \"studio\", \"cfbook\".",
                 "  Apps: `apps.gmail` (a@x.test), `apps.calendar` (no account signed in).",

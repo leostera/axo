@@ -23,6 +23,7 @@ pub const ASSET_TYPES: &[&str] = &[
     "image/heic",
     "application/pdf",
     "text/plain",
+    "text/html",
     "text/markdown",
     "text/csv",
     "application/json",
