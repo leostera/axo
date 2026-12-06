@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.102 (Mac app build 370, axod 114; iPhone and iPad build 96; web)
+
+- `widget` replaces the agent-facing `webview` tool. New widgets have public `/w/<hash>` links; historical private assets stay private. Standalone widgets fill the viewport with only a small floating **Built with Axo** badge.
+- Widget guidance covers responsive phone/tablet/desktop layouts, light/dark contrast, keyboard/touch accessibility and reduced motion. Drawing code can read `window.axoWidget.environment` and receive live `axo:environment` updates.
+- `/axo-share --no-redact` shares the ordinary conversation view without redaction-model calls and preserves immutable copies of its widgets. The existing redacted default explicitly omits widgets rather than claiming their code/data was scrubbed. Both modes require a person-approved public publication.
+- Sharing progress, approval, cancellation, errors and the final Open/Copy link now appear in web and iOS conversations. Interrupted publication is reconciled read-only by operation ID, never blindly published twice.
+- Shared widgets remain readable without sign-in or private-asset access; account ownership, byte quotas, complete-copy-before-publication, idempotency and revocation checks apply.
+
 ## 0.101 (Mac app build 369, axod 113; web)
 
 - Fix `webview` uploads: the Pi extension now calls axod's API socket, not its own control bridge. Invalid or unrelated RPC replies are refused explicitly.

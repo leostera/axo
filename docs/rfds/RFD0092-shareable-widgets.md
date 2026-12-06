@@ -1,7 +1,7 @@
 # RFD0092 - Axo: shareable widgets and visible sharing
 
 - Feature Name: `shareable-widgets`
-- Status: Accepted for implementation
+- Status: Implemented
 - Author: leostera
 - Start Date: 2026-12-06
 - Document Type: Implementation design
