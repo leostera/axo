@@ -62,9 +62,32 @@ type Turn =
   | { kind: "user" | "assistant" | "thinking"; key: string; blocks: MarkdownBlock[]; timestamp: number | null; pictures: Picture[] }
   | { kind: "steps"; key: string; tools: Step[] };
 
+/** Reassemble adjacent reasoning from one Pi entry before parsing Markdown. The public wire has
+ *  a per-row limit, so a thinking-part-N continuation can start in the middle of a word or fence. */
+function* joinReasoning(messages: readonly SharedMessage[]): Generator<SharedMessage> {
+  for (let i = 0; i < messages.length;) {
+    const start = i;
+    const first = messages[i++]!;
+    if (first.role === "thinking") {
+      const entry = first.id.replace(/#\d+$/, "");
+      while (i < messages.length) {
+        const next = messages[i]!;
+        if (next.role !== "thinking" || next.timestamp !== first.timestamp) break;
+        if (!/^thinking-part-\d+$/.test(next.id) && next.id.replace(/#\d+$/, "") !== entry) break;
+        i++;
+      }
+    }
+    if (i === start + 1) yield first;
+    else {
+      const parts = messages.slice(start, i);
+      yield { ...first, text: parts.map(p => p.text).join(""), images: parts.flatMap(p => p.images) };
+    }
+  }
+}
+
 function turnsOf(messages: readonly SharedMessage[], shareId: string): Turn[] {
   const turns: Turn[] = [];
-  for (const { id: key, role, text, timestamp, tool, images } of messages) {
+  for (const { id: key, role, text, timestamp, tool, images } of joinReasoning(messages)) {
     // Only an asset reference from the schema contributes to the path. Never load a URL from a transcript.
     const pictures = images.map(({ asset, name }: Attachment) => ({ name, href: `/api/public-sessions/${shareId}/images/${asset.slice(7)}` }));
     if (role === "tool") {
@@ -249,6 +272,7 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
       return <details className="share-turn share-reasoning">
         <summary>Recorded reasoning <Time at={turn.timestamp} /></summary>
         <Markdown blocks={turn.blocks} thinking />
+        <SharedPictures pictures={turn.pictures} />
       </details>;
     case "widget": return <div><WidgetFrame page={turn.page} shareId={shareId} /><SharedPictures pictures={turn.pictures} /></div>;
     case "steps":
@@ -256,9 +280,9 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
   }
 }
 
-/** Opens every folded step, or closes them all: the button, and `e` on the keyboard. */
-function toggleAllSteps(): boolean {
-  const all = [...document.querySelectorAll<HTMLDetailsElement>("details.share-steps, details.share-tool")];
+/** Opens every tool call and recorded reasoning fold, or closes them all: the button, and `e` on the keyboard. */
+function toggleAllFolds(): boolean {
+  const all = [...document.querySelectorAll<HTMLDetailsElement>(".share-transcript details")];
   const open = all.some(details => !details.open);
   for (const details of all) details.open = open;
   return open;
@@ -271,7 +295,7 @@ function TopBar({ transcriptHref }: { transcriptHref: string }) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "e" || event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.target instanceof HTMLElement && event.target.closest("input, textarea, [contenteditable]")) return;
-      setExpanded(toggleAllSteps());
+      setExpanded(toggleAllFolds());
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -286,7 +310,7 @@ function TopBar({ transcriptHref }: { transcriptHref: string }) {
       <a className="share-brand" href="/">axo</a>
       <span className="share-bar-label">Shared session</span>
       <span className="spacer" />
-      <button className="share-bar-button share-bar-wide" onClick={() => setExpanded(toggleAllSteps())} title="Expand or collapse every tool call (E)">
+      <button className="share-bar-button share-bar-wide" onClick={() => setExpanded(toggleAllFolds())} title="Expand or collapse all tool calls and recorded reasoning (E)">
         {expanded ? "Collapse all" : "Expand all"}
       </button>
       <button className="share-bar-button" onClick={() => void navigator.clipboard?.writeText(location.href).then(() => setCopied(true), () => {})}>

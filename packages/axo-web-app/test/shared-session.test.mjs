@@ -43,7 +43,7 @@ const snapshot = {
   ],
 };
 
-test("a logged-out reader sees recorded reasoning and share-owned images in transcript order", { timeout: 60_000 }, async () => {
+test("a logged-out reader sees recorded reasoning and share-owned images in transcript order", { timeout: 60_000 }, async t => {
   // A 1024 × 8 blue strip: wider than a phone, narrow enough to leave the next turn visible.
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAABAAAAAAICAIAAADoYxqqAAAAR0lEQVR4nO3XQQ0AIBDAsNOMLEyCC3isSQXsu1n7AAAAEfO9AAAAeMYAAABAiAEAAIAQAwAAACEGAAAAQgwAAACEGAAAAAi5199j7jacW2IAAAAASUVORK5CYII=", "base64");
   const hex = createHash("sha256").update(png).digest("hex");
@@ -103,6 +103,30 @@ test("a logged-out reader sees recorded reasoning and share-owned images in tran
       assert.equal(await fallback.getAttribute("download"), "source.heic");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
+
+    await t.test("a split word and its Markdown survive the reasoning wire boundary in one fold", async () => {
+      const saved = current;
+      const prefix = "a".repeat(39_995);
+      current = { ...snapshot, redaction: "none", messages: [
+        { ...reasoning, id: "entry#0", text: prefix + " **co" },
+        { ...reasoning, id: "thinking-part-1", text: "rners**", images: [ref("reasoning.png")] },
+        { ...reasoning, id: "other-entry#0", text: "Separate observation" },
+        result,
+      ] };
+      await page.reload();
+      await page.getByText(/Image pixels are unchanged/).waitFor();
+      const folds = page.locator("details.share-reasoning");
+      assert.equal(await folds.count(), 2, "a different entry with the same timestamp is still separate");
+      await page.getByRole("button", { name: "Expand all" }).click();
+      assert.equal(await page.locator(".share-transcript details:not([open])").count(), 0);
+      const content = folds.first().locator(".markdown");
+      assert.equal(await content.textContent(), prefix + " corners");
+      assert.equal(await content.locator("strong").textContent(), "corners");
+      await folds.first().getByRole("img", { name: "reasoning.png" }).waitFor();
+      await page.keyboard.press("e");
+      assert.equal(await page.locator(".share-transcript details[open]").count(), 0);
+      current = saved;
+    });
 
     revoked = true;
     await page.reload();
