@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.104 (Mac app build 372, axod 116; web)
+
+- Shared conversations retain MP4, WebM and MOV video attachments, including video-only turns and account-script file results. The public viewer has native playback and seeking controls, no autoplay, and original-file downloads when a codec cannot play.
+- Both sharing modes include videos unchanged; approval explicitly warns that frames, audio and embedded metadata are not redacted. Default text redaction includes video filenames.
+- Videos are verified, immutable, share-owned copies. Every full, ranged and HEAD read checks live membership and revocation; videos, images and widgets share the existing 32-asset/32-MiB budget. Missing or unsupported selected videos fail visibly.
+- Downloadable ATXF retains share-scoped video resources (assistant attachments use valid ATXF 0.1 links and resource metadata). Private asset wire types stay compatible with older clients; no mobile installation is needed for unchanged iPhone/iPad build 96.
+
 ## 0.103 (Mac app build 371, axod 115; web)
 
 - Shared conversations retain recorded reasoning and image attachments, including image-only turns and tool-result pictures. Long recorded reasoning is preserved without truncation and unfolds as one readable block.

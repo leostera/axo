@@ -1,7 +1,7 @@
 {
-  "version": "0.103",
+  "version": "0.104",
   "builds": {
-    "mac": 371,
+    "mac": 372,
     "phone": 96,
     "axod": 116
   },
