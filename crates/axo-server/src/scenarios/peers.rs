@@ -114,6 +114,26 @@ async fn other_macs_sessions_are_listed_but_never_as_this_macs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn listing_preserves_a_foreign_workspace_without_requiring_it_locally() {
+    let (fixture, _live) = following().await;
+    let index = fixture.directory.join("peers.json");
+    let mut listing: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let foreign = fixture.directory.join("not-a-local-directory");
+    assert!(!foreign.exists());
+    listing["sessions"][0]["metadata"]["workspaceState"] = json!({ "path": foreign });
+    fs::write(&index, serde_json::to_vec(&listing).unwrap()).unwrap();
+    let listed = fixture.core.peers.list(&fixture.core).unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].session.id.to_string(), SESSION);
+    assert_eq!(listed.sessions[0].session.folder, foreign);
+    assert!(
+        !foreign.exists(),
+        "listing does not create or repair remote directories"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pane_reads_on_from_its_cursor_and_starts_over_after_a_cut() {
     let (fixture, _live) = following().await;
     let mut mirror = Mirror::new(fixture.directory.join("sessions"));

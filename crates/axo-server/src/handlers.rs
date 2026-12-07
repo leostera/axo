@@ -331,7 +331,14 @@ impl Extension for Sessions {
             core,
             method::PEER_SESSIONS_LIST,
             "expected no parameters",
-            |core, _: rpc::NoParams| async move { core.peers.list(&core).map_err(internal_rpc_error) },
+            |core, _: rpc::NoParams| async move {
+                // Snapshot files and view locks must not occupy the shared async workers:
+                // otherwise unrelated health, brief and relay requests stop making progress.
+                tokio::task::spawn_blocking(move || core.peers.list(&core))
+                    .await
+                    .map_err(|_| internal_rpc_error(io::Error::other("peer listing worker ended")))?
+                    .map_err(internal_rpc_error)
+            },
         );
         add(
             handler,

@@ -120,13 +120,24 @@ fn status_of(value: &Value) -> Option<SessionStatus> {
     serde_json::from_value(value["status"].clone()).ok()
 }
 
-/// Where a remote pane starts: the Session's folder if this Mac has it too, else home.
-fn view_directory(value: &Value, home: &Path) -> PathBuf {
+/// A peer advertises its own filesystem, not ours. Listing it must never trigger local
+/// automount/network metadata lookups for a foreign path such as /home/name/project.
+fn listed_directory(value: &Value, home: &Path) -> PathBuf {
     value["metadata"]["workspaceState"]["path"]
         .as_str()
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.to_path_buf())
+}
+
+/// Only an actual local remote-view process needs a locally usable working directory.
+fn view_directory(value: &Value, home: &Path) -> PathBuf {
+    let directory = listed_directory(value, home);
+    if directory.is_dir() {
+        directory
+    } else {
+        home.to_path_buf()
+    }
 }
 
 fn not_found(what: &str) -> io::Error {
@@ -469,6 +480,62 @@ impl Peers {
     }
 }
 
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    use axo_ipc::Extension;
+    use jsonrpc_core::IoHandler;
+    use std::future::Future;
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_peer_view_lock_cannot_occupy_the_async_worker() {
+        let fixture = crate::test_support::Fixture::new().await;
+        let index = fixture.directory.join("peers.json");
+        std::fs::write(&index, br#"{"hosts":[],"sessions":[]}"#).unwrap();
+        Peers::attach(&fixture.core, axo_relay::peers::PeerLive::new(), index);
+        let core = Arc::clone(&fixture.core);
+        let (held, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let _views = lock(&core.peers.views);
+            held.send(()).unwrap();
+            // A regression has a finite failure: never strand a runtime in this fixture lock.
+            let _ = released.recv_timeout(Duration::from_secs(3));
+        });
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        let mut methods = IoHandler::new();
+        crate::handlers::Sessions(Arc::clone(&fixture.core)).register(&mut methods);
+        let mut listing = Box::pin(methods.handle_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"axo.peer.sessions.list","params":{}}"#,
+        ));
+        let started = Instant::now();
+        // Poll exactly once. Synchronous lock/file work here would block this sole worker;
+        // spawn_blocking must instead yield, while the foreign view lock remains held.
+        let pending =
+            std::future::poll_fn(|cx| Poll::Ready(listing.as_mut().poll(cx).is_pending())).await;
+        assert!(pending, "the RPC did blocking work instead of yielding");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let local = methods
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":2,"method":"axo.session.catalog","params":{}}"#,
+            )
+            .await
+            .unwrap();
+        let local: Value = serde_json::from_str(&local).unwrap();
+        assert!(local.get("error").is_none(), "{local}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "local requests waited for the peer lock"
+        );
+        release.send(()).unwrap();
+        owner.join().unwrap();
+        let listed: Value = serde_json::from_str(&listing.await.unwrap()).unwrap();
+        assert!(listed.get("error").is_none(), "{listed}");
+    }
+}
+
 fn record(core: &Core, views: &Views, listed: &Listed<'_>) -> PeerSession {
     let metadata = &listed.value["metadata"];
     let view = views.by_session.get(&listed.session_id);
@@ -493,7 +560,7 @@ fn record(core: &Core, views: &Views, listed: &Listed<'_>) -> PeerSession {
             created_at: metadata["createdAt"].as_i64().unwrap_or(0),
             status: status_of(listed.value).unwrap_or(SessionStatus::Ready),
             folder: view.map_or_else(
-                || view_directory(listed.value, &core.home),
+                || listed_directory(listed.value, &core.home),
                 |view| view.running.initial_pwd.clone(),
             ),
             shells,
