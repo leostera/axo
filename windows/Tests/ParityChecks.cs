@@ -77,6 +77,7 @@ static class ParityChecks
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="inspect-controls",attachments=new[]{image}});await Ready();
         string history=await History();assert(history.Contains("high")&&history.Contains("fixture")&&history.Contains("localImage"),"model, reasoning and a snapshotted image reach turn/start");
         await LargeAttachment(client, session, workspace, assert);
+        await Ready();
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="wait"});
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="steer marker",delivery="steer"});await Ready();assert((await History()).Contains("Steered: steer marker"),"steering reaches the observed active Codex turn");
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="wait"});
