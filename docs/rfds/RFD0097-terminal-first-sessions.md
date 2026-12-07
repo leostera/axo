@@ -1,7 +1,7 @@
 # RFD0097 - Axo: terminal-first Sessions
 
 - Feature Name: `terminal-first-sessions`
-- Status: Accepted (implementation in progress)
+- Status: Implemented (release qualification)
 - Author: leostera
 - Start Date: 2026-12-07
 - Document Type: Implementation design
