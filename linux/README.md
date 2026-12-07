@@ -127,7 +127,7 @@ python3 linux/smoke.py bazel-bin/crates/axod/axod
 python3 linux/smoke.py --bundled-resources /path/to/extracted/axod
 ```
 
-This checks health RPC, session creation, terminal input/output, session close, and clean SIGTERM shutdown. It does not validate a real Pi model turn or account linking.
+This checks health RPC, Session creation, refusal of terminal input from the outside driver, PTY input/output from an owned Session process, Session close, and clean SIGTERM shutdown. It uses the production caller-ancestry guard, not a test authorization override. It does not validate a real Pi model turn or account linking.
 
 Logs go into the specified server directory. The daemon defaults to private file-based host credentials on Linux; it does not use or emulate Apple's Keychain.
 
@@ -154,7 +154,7 @@ linux/computer-smoke.sh bazel-bin/crates/axo-computer/linux_desktop_smoke_test
 
 Pass the same CUDA repository options if testing a CUDA build. The launcher owns a private X11/D-Bus session and harmless GTK window; it never unlocks or reads the real desktop. It checks enumeration, accessibility, screenshot capture, edit/readback, a button action, stale-token rejection and lock changes during a script. Its test-only guard models that owned virtual session, not the host's logind session. This is **X11 evidence, not GNOME Wayland parity**. A separate ignored test verifies the actual locked-session refusal without capturing user content.
 
-`linux/check.sh` accepts additional Bazel options and checks the archive plus focused shared suites, including computer-use gates. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
+`linux/check.sh` accepts additional Bazel options and checks the archive plus focused shared suites, including computer-use gates. The serialized relay conformance suite has a separate 300-second budget because it includes a real heartbeat interval; the other shared suites retain their 120-second budget. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
 
 ## Native desktop prototype
 

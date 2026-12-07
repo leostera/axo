@@ -26,8 +26,10 @@ bazel test \
   //crates/axod:conformance_sessions \
   //crates/axod:conformance_account \
   //crates/axod:conformance_elicitations \
-  //crates/axod:conformance_relay \
   --jobs=8 --local_test_jobs=1 --test_env=RUST_TEST_THREADS=1 --test_timeout=120 "$@"
+# This serialized suite includes a real heartbeat interval, not a shortened fixture lease.
+bazel test //crates/axod:conformance_relay \
+  --jobs=8 --local_test_jobs=1 --test_env=RUST_TEST_THREADS=1 --test_timeout=300 "$@"
 staging=$(mktemp -d /tmp/axo-linux-runtime.XXXXXX)
 trap 'rm -rf "$staging"' EXIT
 tar -xzf bazel-bin/linux/axo-linux.tar.gz -C "$staging"

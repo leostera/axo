@@ -79,16 +79,23 @@ const MINIMUM_FREE_DISK: u64 = 10 << 30;
 /// curl stops a file past its size (counting what an earlier attempt left) or one that stalls,
 /// so a bad mirror can neither fill the disk nor hold the download lock forever (RFD0070).
 const DOWNLOAD_SCRIPT: &str = r#"set -eu
+file_size() {
+  case "$(/usr/bin/uname -s)" in
+    Linux) /usr/bin/stat -c %s "$1" ;;
+    Darwin) /usr/bin/stat -f %z "$1" ;;
+    *) echo "unsupported file-size platform" >&2; return 1 ;;
+  esac
+}
 cd "$1"; stall=$2; shift 2
 while [ $# -gt 0 ]; do
   file=$1 sha=$2 size=$3 url=$4; shift 4
   [ -f "$file" ] && continue
-  have=0; [ -f "$file.part" ] && have=$(/usr/bin/stat -f %z "$file.part")
+  have=0; [ -f "$file.part" ] && have=$(file_size "$file.part")
   [ "$have" -le "$size" ] || { rm -f "$file.part"; have=0; }
   /usr/bin/curl -fL --retry 3 --silent --show-error --connect-timeout 30 \
     --speed-limit 1024 --speed-time "$stall" --max-filesize $((size - have)) \
     -C - -o "$file.part" "$url" || { status=$?; [ "$status" -eq 63 ] && rm -f "$file.part"; exit "$status"; }
-  [ "$(/usr/bin/stat -f %z "$file.part")" -eq "$size" ] || { rm -f "$file.part"; echo "$file: size mismatch" >&2; exit 1; }
+  [ "$(file_size "$file.part")" -eq "$size" ] || { rm -f "$file.part"; echo "$file: size mismatch" >&2; exit 1; }
   echo "$sha  $file.part" | /usr/bin/shasum -a 256 -c - >/dev/null || { rm -f "$file.part"; echo "$file: checksum mismatch" >&2; exit 1; }
   mv "$file.part" "$file"
   echo "event=infer.model_downloaded file=$file"
@@ -796,7 +803,18 @@ mod tests {
 
     /// Runs the download script for one file of `bytes`, hashing to `abcd`'s, with a 2 s stall.
     fn download(url: &str, bytes: u64) -> (std::process::Output, PathBuf, Duration) {
+        download_with_partial(url, bytes, None)
+    }
+
+    fn download_with_partial(
+        url: &str,
+        bytes: u64,
+        partial: Option<&[u8]>,
+    ) -> (std::process::Output, PathBuf, Duration) {
         let models = run_directory();
+        if let Some(partial) = partial {
+            std::fs::write(models.join("model.gguf.part"), partial).unwrap();
+        }
         let started = Instant::now();
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -824,6 +842,44 @@ mod tests {
         let (output, models, _) = download(&url, 4);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(std::fs::read(models.join("model.gguf")).unwrap(), b"abcd");
+        std::fs::remove_dir_all(models).unwrap();
+    }
+
+    #[test]
+    fn a_partial_download_resumes_and_verifies_the_whole_file() {
+        let (url, _) = serve(|stream| {
+            stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/4\r\nConnection: close\r\n\r\ncd")?;
+            Ok(2)
+        });
+        let (output, models, _) = download_with_partial(&url, 4, Some(b"ab"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(models.join("model.gguf")).unwrap(), b"abcd");
+        assert!(!models.join("model.gguf.part").exists());
+        std::fs::remove_dir_all(models).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_partial_download_is_replaced_before_resuming() {
+        let (url, _) = serve(|stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd")?;
+            Ok(4)
+        });
+        let (output, models, _) = download_with_partial(&url, 4, Some(b"too large"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(models.join("model.gguf")).unwrap(), b"abcd");
+        std::fs::remove_dir_all(models).unwrap();
+    }
+
+    #[test]
+    fn a_download_with_the_right_size_but_wrong_hash_is_discarded() {
+        let (url, _) = serve(|stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabce")?;
+            Ok(4)
+        });
+        let (output, models, _) = download(&url, 4);
+        assert!(!output.status.success());
+        assert!(!models.join("model.gguf").exists());
+        assert!(!models.join("model.gguf.part").exists());
         std::fs::remove_dir_all(models).unwrap();
     }
 
