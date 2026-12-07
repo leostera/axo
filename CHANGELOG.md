@@ -11,9 +11,10 @@ What changed in each published version of Axo. Every publish raises the minor ve
 ## 0.106 (Linux and Windows previews, axod 118)
 
 - Refresh the native Linux and Windows builds from the current shared core. These remain platform previews, not full Mac feature parity.
+- Linux's full GTK runtime bundle keeps the matching desktop, Ghostty, daemon, CLI and helpers together, with complete file hashes, source/backend provenance and redistribution notices. CUDA stays explicit; headless and CPU test builds cannot silently replace an installed CUDA desktop runtime.
 - Linux model downloads use the correct native file-size command while retaining exact-size/hash verification and resumed downloads. Native smoke tests preserve terminal ownership checks; serialized relay checks retain the real heartbeat with an explicit bounded suite budget.
 - Windows file attachments can be up to 5 GiB. Copies stream through a bounded buffer into complete, content-hashed local snapshots, so queued messages retain their original files without loading them into RAM. Videos remain local file references for Codex, not inline images or public uploads.
-- Repair Windows native test/build integration for the current relay cancellation contract and wait for queued attachment turns before starting the next fixture turn.
+- Repair Windows native test/build integration for the current relay cancellation contract and wait for queued attachment turns before starting the next fixture turn. The explicit headless lane retains native Rust, ConPTY, DPAPI, relay and fake-Codex checks; it reports that desktop/computer-use checks were not run, without changing the production security guards. Failed builds cannot retain a stale installable manifest.
 - Mac, iPhone/iPad and production web behavior are unchanged; their existing releases are not republished or restarted for this update.
 
 ## 0.105 (Mac app build 373, axod 117; iPhone and iPad build 98; web)
