@@ -48,7 +48,10 @@ prompts/approvals/Stop, reconnect and durable command receipts. Real Codex requi
 
 For an SSH/non-desktop lane, use `./windows/build.ps1 -Test -Headless` (never `-Run`).
 This retains Rust, ConPTY, DPAPI, loopback relay and fake-Codex checks, but does not open desktop
-windows, enable computer use/Full Access, or exercise UI Automation/private forms. Skipped desktop
+windows, enable computer use/Full Access, or exercise UI Automation/private forms. Its test-only
+transport is restricted to a fresh `Axo-Test-<GUID>` pipe; it does not exercise the desktop's
+`CurrentUserOnly` owner check under SSH's administrator-owned token. The shipped transport and
+per-user pipe ACL remain unchanged. Skipped desktop
 checks are reported explicitly, including in the package manifest; this is not desktop acceptance.
 The default `-Test` lane still includes all desktop/computer-use checks.
 

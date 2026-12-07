@@ -50,7 +50,7 @@ var root = Path.Combine(Path.GetTempPath(), "axo-windows-test-" + Guid.NewGuid()
 var server = Path.Combine(root, "server"); var workspace = Path.Combine(root, "project with spaces ž");
 Directory.CreateDirectory(workspace);
 var pipe = "Axo-Test-" + Guid.NewGuid();
-var client = new DaemonClient(pipe);
+var client = new FixtureClient(pipe, headless);
 await using var relay = live ? null : await RelayFixture.StartAsync();
 Process? daemon = null;
 var daemonDiagnostics = new Queue<string>();
@@ -118,6 +118,8 @@ try
 {
     if(!live)
     {
+        FixtureClient.CheckScope(Assert);
+        if (headless) Console.WriteLine("NOT RUN (headless): desktop CurrentUserOnly transport; GUID-scoped fixture transport used");
         TranscriptLog.CheckProtocol(Assert);
         LaunchProfileChecks.Run(root, Assert);
         CodexWorkflowChecks.Run(Assert);
@@ -129,7 +131,7 @@ try
                 try
                 {
                     var application=new App();application.InitializeComponent();
-                    var settings=new SettingsWindow(client,new Preferences());
+                    var settings=new SettingsWindow(client.Desktop,new Preferences());
                     settings.Measure(new System.Windows.Size(740,580));settings.Arrange(new System.Windows.Rect(0,0,740,580));settings.Close();application.Shutdown();
                 }
                 catch(Exception error){viewError=error;}
@@ -260,7 +262,7 @@ try
         if (!commandWritten) await Task.Delay(100);
     }
     Assert(commandWritten,"embedded ConPTY runs PowerShell in the Unicode workspace");
-    var reattached=await new DaemonClient(pipe).CallAsync("axo.terminal.create",new{sessionId=id});
+    var reattached=await new FixtureClient(pipe, headless).CallAsync("axo.terminal.create",new{sessionId=id});
     Assert(reattached.GetProperty("processId").GetInt32()==ptyPid&&reattached.GetProperty("chunks").GetArrayLength()>0,"terminal reattachment replays output and preserves its process");
     var terminalOutput=string.Concat(reattached.GetProperty("chunks").EnumerateArray().Select(c=>System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(c.GetProperty("data").GetString()!))));
     Assert(terminalOutput.Contains("AXO_CONPTY_OK")&&terminalOutput.Contains("PS "),"shell prompt and command output use ConPTY even when the daemon's stdio is redirected");
@@ -272,7 +274,7 @@ try
     await client.CallAsync("axo.session.prompt", new { sessionId = id, text = "wait" });
     await Status(id, "working");
     Assert(await Fails("axo.session.prompt", new { sessionId = id, text = "second concurrent turn", delivery = "turn" }), "busy session refuses an explicit competing turn");
-    var newClient = new DaemonClient(pipe);
+    var newClient = new FixtureClient(pipe, headless);
     var list = await newClient.CallAsync("axo.session.list");
     Assert(list.GetProperty("sessions")[0].GetProperty("status").GetString() == "working", "session keeps working after client reconnection");
     await client.CallAsync("axo.session.interrupt", new { sessionId = id }); await Status(id, "ready");

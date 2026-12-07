@@ -38,7 +38,7 @@ static class ComputerChecks
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join(); return 0;
     }
 
-    public static async Task RunAsync(DaemonClient client, string daemonPath, string pipe, string session, RelayFixture relay, object target, Action<bool, string> assert)
+    public static async Task RunAsync(FixtureClient client, string daemonPath, string pipe, string session, RelayFixture relay, object target, Action<bool, string> assert)
     {
         var defaults = await client.CallAsync("axo.windows.settings");
         assert(!defaults.GetProperty("computerUseEnabled").GetBoolean() && !defaults.GetProperty("codexFullAccess").GetBoolean(), "computer use and unattended commands require explicit local opt-in");
@@ -186,7 +186,7 @@ static class ComputerChecks
         assert(!(await client.CallAsync("axo.computer.status")).GetProperty("available").GetBoolean(), "disabling computer use immediately revokes local and relay access");
     }
 
-    public static async Task LiveAsync(DaemonClient client, string session, Action<bool,string> assert)
+    public static async Task LiveAsync(FixtureClient client, string session, Action<bool,string> assert)
     {
         var ready = Path.Combine(Path.GetTempPath(), "axo-codex-computer-fixture-" + Guid.NewGuid() + ".json");
         var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Tests.exe")) { UseShellExecute = false };
@@ -238,7 +238,7 @@ static class ComputerChecks
         if (result.ValueKind == JsonValueKind.Array) foreach (var child in result.EnumerateArray()) { var found = FindToken(child, label); if (found.Length != 0) return found; }
         return "";
     }
-    static async Task<JsonElement> Question(DaemonClient client)
+    static async Task<JsonElement> Question(FixtureClient client)
     {
         for (var i = 0; i < 100; i++) { var pending = await client.CallAsync("axo.elicitation.list"); if (pending.GetProperty("elicitations").GetArrayLength() > 0) return pending.GetProperty("elicitations")[0].Clone(); await Task.Delay(25); }
         throw new Exception("No computer permission question");

@@ -6,7 +6,7 @@ using Axo;
 
 static class ParityChecks
 {
-    static async Task<JsonElement> Question(DaemonClient client)
+    static async Task<JsonElement> Question(FixtureClient client)
     {
         for(int n=0;n<150;n++){var all=await client.CallAsync("axo.elicitation.list");if(all.GetProperty("elicitations").GetArrayLength()>0)return all.GetProperty("elicitations")[0].Clone();await Task.Delay(25);}throw new Exception("Input form did not appear");
     }
@@ -17,7 +17,7 @@ static class ParityChecks
         await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new {id=id??question.GetProperty("id").GetString(),key=question.GetProperty("input").GetProperty("key").GetString(),values=new {values=new {f0="fixture secret phrase 5294",f1="fixture-password-5294"}}}));process.StandardInput.Close();
         string text=await process.StandardOutput.ReadToEndAsync();await process.WaitForExitAsync();return JsonDocument.Parse(text).RootElement.Clone();
     }
-    public static async Task SecureInput(DaemonClient client,RelayFixture relay,object target,string session,int pid,long window,string ready,Action<bool,string> assert)
+    public static async Task SecureInput(FixtureClient client,RelayFixture relay,object target,string session,int pid,long window,string ready,Action<bool,string> assert)
     {
         object request=new {sessionId=session,tool="request_input",args=new {pid,window_id=window,fields=new[]{new{kind="text",label="Fixture input"},new{kind="password",label="Fixture password"}}},timeoutMs=15000};
         File.Delete(ready+".filled");
@@ -66,7 +66,7 @@ static class ParityChecks
         assert((await waiting).GetProperty("isError").GetBoolean(),"disabling and re-enabling computer use cancels pending secret input");
     }
 
-    public static async Task Controls(DaemonClient client,string session,string workspace,Action<bool,string> assert)
+    public static async Task Controls(FixtureClient client,string session,string workspace,Action<bool,string> assert)
     {
         async Task Ready(){for(int n=0;n<150;n++){if((await client.CallAsync("axo.session.events.poll",new{sessionId=session})).GetProperty("status").GetString()=="ready")return;await Task.Delay(25);}throw new Exception("Control test did not settle");}
         async Task<string> History()=> (await client.CallAsync("axo.session.messages",new{sessionId=session})).ToString();
@@ -97,7 +97,7 @@ static class ParityChecks
         var snapshot=await client.CallAsync("axo.session.open",new{sessionId=session});assert(snapshot.GetProperty("layout").GetProperty("direction").GetString()=="down","the daemon persists the shared Mac layout format");
         await client.CallAsync("axo.terminal.close",new{sessionId=session,shellId=b});snapshot=await client.CallAsync("axo.session.open",new{sessionId=session});assert(snapshot.GetProperty("shells").GetArrayLength()==1&&snapshot.GetProperty("layout").GetProperty("kind").GetString()=="pane","closing one pane prunes the split and leaves the other shell running");
     }
-    private static async Task LargeAttachment(DaemonClient client, string session, string workspace, Action<bool,string> assert)
+    private static async Task LargeAttachment(FixtureClient client, string session, string workspace, Action<bool,string> assert)
     {
         // Inert bytes, not personal media or a model turn. Exercise the local path boundary.
         var video = Path.Combine(workspace, "synthetic-video.mp4");
