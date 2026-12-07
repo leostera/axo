@@ -111,10 +111,17 @@ def _llama_server_repository_impl(ctx):
         "compiledAccelerator": backend,
         "recognizedArchitectures": sorted(architectures),
     }))
+    ctx.file("licenses/llama.cpp/LICENSE", ctx.read("source/LICENSE"))
+    if backend == "cuda":
+        license_path = ctx.path(ctx.getenv("CUDA_PATH") + "/LICENSE")
+        if not license_path.exists:
+            fail("CUDA distribution requires the toolkit's LICENSE; do not omit its notices")
+        ctx.file("licenses/cuda/LICENSE", ctx.read(license_path))
     ctx.delete("source")
     ctx.file("BUILD.bazel", """package(default_visibility = ["//visibility:public"])
 
 exports_files(["axod-infer", "capabilities.json"])
+filegroup(name = "licenses", srcs = glob(["licenses/**"]))
 """)
 
 llama_server_repository = repository_rule(

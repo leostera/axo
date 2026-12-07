@@ -26,6 +26,11 @@ cc_import(name = "native", shared_library = "lib/libaxo-ghostty-gtk.so")
 cc_library(name = "bridge", deps = [":native"])
 exports_files(["runtime.marker"])
 filegroup(name = "runtime", srcs = glob(["lib/**", "share/**"]))
+filegroup(name = "licenses", srcs = ["source/LICENSE"] + glob([
+    "source/vendor/**/LICENSE*", "source/zig-pkg/**/LICENSE*",
+    "source/zig-pkg/**/LICENCE*", "source/zig-pkg/**/COPYING*",
+    "source/zig-pkg/**/NOTICE*", "source/zig-pkg/**/OFL.txt", "source/zig-pkg/**/FTL.TXT",
+], allow_empty = True))
 """)
 
 ghostty_gtk_repository = repository_rule(

@@ -24,6 +24,59 @@ sh_test(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
+sh_test(
+    name = "bundle_packager_test",
+    srcs = ["bundle_packager_test.sh"],
+    data = ["build_bundle.py", "build_bundle_test.py", "build_deb.py", "launch-desktop.sh"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# A separate full GTK artifact: never silently substitute the headless runtime.
+genrule(
+    name = "desktop_runtime",
+    srcs = [
+        ":runtime", "//linux/AxoDesktop:AxoDesktop", "@ghostty_gtk//:runtime",
+        "@ghostty_gtk//:runtime.marker", "@ghostty_gtk//:licenses",
+        "@llama_server//:capabilities.json", "@llama_server//:licenses",
+        "//assets:linux_icon_file", "launch-desktop.sh", "THIRD_PARTY_NOTICES.md",
+        "//third_party/cua:LICENSE.md", "//third_party/cua:THIRD_PARTY_NOTICES.md",
+    ],
+    outs = ["axo-linux-gtk.tar.gz"],
+    cmd = """
+        staging=$$(mktemp -d)
+        trap 'rm -rf "$$staging"' EXIT
+        tar -xzf "$(location :runtime)" -C "$$staging"
+        cp "$(location //linux/AxoDesktop:AxoDesktop)" "$$staging/AxoDesktop"
+        cp "$(location launch-desktop.sh)" "$$staging/launch-desktop"
+        cp "$(location @llama_server//:capabilities.json)" "$$staging/inference-capabilities.json"
+        ghostty=$$(dirname "$(location @ghostty_gtk//:runtime.marker)")
+        cp -RL "$$ghostty/lib" "$$staging/lib"
+        mkdir -p "$$staging/share"
+        cp -RL "$$ghostty/share/ghostty" "$$staging/share/ghostty"
+        cp -RL "$$ghostty/share/terminfo" "$$staging/share/terminfo"
+        cp "$(location //assets:linux_icon_file)" "$$staging/share/axo.png"
+        mkdir -p "$$staging/licenses/cua"
+        cp "$(location //third_party/cua:LICENSE.md)" "$$staging/licenses/cua/LICENSE.md"
+        cp "$(location //third_party/cua:THIRD_PARTY_NOTICES.md)" "$$staging/licenses/cua/THIRD_PARTY_NOTICES.md"
+        cp "$(location THIRD_PARTY_NOTICES.md)" "$$staging/licenses/THIRD_PARTY_NOTICES.md"
+        for file in $(locations @ghostty_gtk//:licenses); do
+            relative="$${file#*/source/}"
+            mkdir -p "$$staging/licenses/ghostty/$$(dirname "$$relative")"
+            cp "$$file" "$$staging/licenses/ghostty/$$relative"
+        done
+        for file in $(locations @llama_server//:licenses); do
+            relative="$${file#*/licenses/}"
+            mkdir -p "$$staging/licenses/$$(dirname "$$relative")"
+            cp "$$file" "$$staging/licenses/$$relative"
+        done
+        chmod 755 "$$staging/AxoDesktop" "$$staging/launch-desktop"
+        tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \\
+            -czf "$@" -C "$$staging" axo axod axod-infer axo-askpass AxoPi \\
+            AxoDesktop launch-desktop inference-capabilities.json lib share licenses
+    """,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
 # Runtime programs are installed together; axod locates its helpers beside itself.
 genrule(
     name = "runtime",

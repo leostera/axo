@@ -79,6 +79,69 @@ full dependency-resolution or VM/systemd-activation acceptance. No live service,
 account, credentials, unlock/reboot or host package installation is performed.
 See [RFD0090](../docs/rfds/RFD0090-linux-native-debian-installer.md).
 
+### Full GTK runtime bundle for an existing manual installation
+
+Do not replace an installed GTK app with the headless `.deb`. Build the desktop,
+matching daemon/CLI/helpers/Pi extension, Ghostty library/resources, launcher and
+icon as one artifact. Inventory the installed inference backend first: CPU is
+safe for isolated validation, not permission to downgrade an installed CUDA build.
+For an RTX 2080 Ti and an already available compatible toolkit:
+
+```sh
+bazel build //linux:desktop_runtime \
+  --repo_env=AXO_LLAMA_BACKEND=cuda --repo_env=AXO_CUDA_ARCHITECTURES=75 \
+  --repo_env=CUDA_PATH=/absolute/path/to/existing/cuda
+bazel test //linux:bundle_packager_test //linux:deb_packager_test //linux/AxoDesktop:unit_tests
+python3 linux/build_bundle.py build --source . \
+  --runtime bazel-bin/linux/axo-linux-gtk.tar.gz --accelerator cuda \
+  --output /absolute/path/to/artifacts
+python3 linux/build_bundle.py verify /path/to/downloaded/bundle.tar.gz \
+  --sha256 INDEPENDENTLY_PINNED_PUBLIC_SHA256 --accelerator cuda
+```
+
+Use the same repository/build-dependency options for related builds/tests. Local
+worktrees must add `--candidate`; the filename and provenance remain non-release-
+eligible. Verifying those local bytes also requires explicit `--candidate`;
+default verification refuses a non-release manifest. Release mode reuses the
+headless packager's clean-primary-main, fresh-origin and retention guards. The
+accelerator is explicit in both build and verification; metadata and the helper's
+ELF CUDA-driver dependency must agree.
+The version/build are checked against the daemon/CLI; GTK and every resource are
+identified by their complete file hashes, not an invented GTK version flag.
+
+Build and packaging workspaces are separate evidence. A coordinator may supply a
+raw runtime built in a clean concurrency worktree at the exact frozen release
+commit, retaining its existing compiler cache. Record that build workspace's full
+commit, clean status, explicit options, helper pin/config and input archive SHA256.
+Recheck that hash when the release packager consumes it from primary clean main at
+that same commit matching origin. Never label the cache build as a primary build,
+or treat this as permission to publish/install from a worktree.
+
+The manifested archive records every file's SHA256/size/mode, source commit,
+accelerator/runtime pin, and ELF dependencies/RUNPATHs. Its required `licenses/`
+contains Cua's license/notices, Ghostty's license/font/dependency notices, and the
+llama.cpp license. CUDA additionally requires the existing toolkit's license.
+Root project license/notice files, if supplied, are copied verbatim and listed;
+absence is recorded, never replaced with an invented license. Verification
+requires an independently pinned outer checksum, rejects incomplete/headless payloads, unsafe
+paths, links, special files, duplicates and altered/missing/extra files, and does
+not extract or execute the downloaded app. The bundle does not include GTK or
+other distribution libraries: inspect the recorded dependencies and build-prefix
+RUNPATHs on the target, and report unsupported/missing dependencies rather than
+silently installing prerequisites or claiming cross-distro portability.
+
+This is packaging, **not an installer or lifecycle authority**. It writes no units,
+CLI links, desktop entries, user data, shared latest pointer or service state.
+For the existing manual shape, the coordinator must deliberately retain the old
+runtime and integration files, update only the approved exact unit/link/desktop
+entry/icon targets, preserve the same user/HOME/state/socket/credentials, and keep
+an inactive desktop inactive. A daemon stop can end terminal processes: check
+busy/unknown work and scoped interruption consent, fence timeout escalation, and
+hold a stuck stop instead of force-killing. Verify the old process/cgroup ended
+before starting one replacement, then actual executable/version/build/readiness,
+relay identity and data preservation. Do not blindly replay a historical
+activation script or treat unpacking an archive as installation completion.
+
 ### CUDA
 
 Use a CUDA toolkit compatible with the host compiler and NVIDIA driver. It must include nvcc, headers, static cudart, cuBLAS/cuBLASLt and their static dependencies. Driver installation or a reboot is not part of this build. For an RTX 2080 Ti (compute capability 7.5):
