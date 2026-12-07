@@ -32,20 +32,15 @@ pub(super) fn snapshot(directory: &Path, path: &Path) -> io::Result<PathBuf> {
     }
     let cache = directory.join("attachments");
     std::fs::create_dir_all(&cache)?;
-    let temporary = Temporary(cache.join(format!(".snapshot-{}", axo_protocol::new_uuid_v4()?)));
-    let mut copy = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary.0)?;
-    let hash = copy_hashed(&mut source, &mut copy, MAX_ASSET_BYTES)?;
-    copy.sync_all()?;
-    drop(copy);
+    let mut temporary =
+        Temporary::create(cache.join(format!(".snapshot-{}", axo_protocol::new_uuid_v4()?)))?;
+    let hash = temporary.copy_from(&mut source, MAX_ASSET_BYTES)?;
     let folder = cache.join(hash.hex());
     std::fs::create_dir_all(&folder)?;
     let stored = folder.join(name.as_ref());
     // A hard link publishes the completed bytes without overwriting an existing
     // snapshot or exposing a partially written destination to another prompt.
-    match std::fs::hard_link(&temporary.0, &stored) {
+    match std::fs::hard_link(&temporary.path, &stored) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let mut existing = open_read_only(&stored)?;
@@ -90,11 +85,43 @@ fn copy_hashed(
     }
 }
 
-struct Temporary(PathBuf);
+struct Temporary {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Temporary {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        // Do not acquire cleanup ownership until exclusive creation succeeds.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    fn copy_from(&mut self, source: &mut impl Read, limit: u64) -> io::Result<AssetHash> {
+        // This method's local File closes on every return path, before the caller
+        // can publish the snapshot or drop its cleanup guard (Windows denies deletion).
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| invalid("Snapshot already closed"))?;
+        let hash = copy_hashed(source, &mut file, limit)?;
+        file.sync_all()?;
+        Ok(hash)
+    }
+}
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0) {
+        // Also cover a successfully created snapshot that was never copied.
+        drop(self.file.take());
+        if let Err(error) = std::fs::remove_file(&self.path) {
             if error.kind() != io::ErrorKind::NotFound {
                 log::warn!(
                     "event=attachment.snapshot_cleanup_failed error_kind={:?}",
@@ -126,6 +153,48 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn exclusive_creation_collision_preserves_the_file_we_do_not_own() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("existing-snapshot");
+        std::fs::write(&path, b"owned by another operation").unwrap();
+        let error = Temporary::create(path.clone()).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"owned by another operation");
+    }
+
+    #[test]
+    fn unused_guard_closes_its_deny_delete_handle_before_cleanup() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("unused-snapshot");
+        let temporary = Temporary::create(path.clone()).unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        drop(temporary);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_copy_closes_the_writer_and_removes_only_its_partial_snapshot() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("synthetic read failure"))
+            }
+        }
+        let fixture = Fixture::new();
+        let path = fixture.0.join("partial-snapshot");
+        let unowned = fixture.0.join("unowned");
+        std::fs::write(&unowned, b"untouched").unwrap();
+        let result = (|| {
+            let mut temporary = Temporary::create(path.clone())?;
+            let mut source = io::Cursor::new(b"partial").chain(Fails);
+            temporary.copy_from(&mut source, MAX_ASSET_BYTES)
+        })();
+        assert_eq!(result.unwrap_err().to_string(), "synthetic read failure");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&unowned).unwrap(), b"untouched");
     }
 
     #[test]
