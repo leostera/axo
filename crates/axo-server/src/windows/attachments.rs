@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 pub(super) fn snapshot(directory: &Path, path: &Path) -> io::Result<PathBuf> {
-    if !path.is_absolute() {
+    if !path.is_absolute() || !path.is_file() {
         return Err(invalid("Attachment must be an existing absolute file path"));
     }
     let name = path

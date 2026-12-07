@@ -487,9 +487,11 @@ mod tests {
     #[test]
     fn remote_calls_cannot_reach_local_permissions_or_act_on_a_stale_host() {
         let host = host();
+        let cancelled = AtomicBool::new(false);
         let local = answer(
             &host,
             json!({"id":1,"method":"axo.windows.settings.save","params":{}}),
+            &cancelled,
         )
         .unwrap();
         assert_eq!(local["error"]["code"], -32601);
@@ -497,6 +499,7 @@ mod tests {
             &host,
             json!({"id":4,"method":"axo.remote.agents.list",
             "params":{"target":{"hostId":"fixture","hostGeneration":"old"}}}),
+            &cancelled,
         )
         .unwrap();
         assert_eq!(stale_agents["error"]["code"], -32002);
@@ -504,12 +507,13 @@ mod tests {
             &host,
             json!({"id":5,"method":"axo.remote.agents.list",
             "params":{"target":{"hostId":"fixture","hostGeneration":"current"},"extra":true}}),
+            &cancelled,
         )
         .unwrap();
         assert_eq!(invalid_agents["error"]["code"], -32602);
-        let stale=answer(&host,json!({"id":2,"method":"axo.remote.session.create","params":{"target":{"hostId":"fixture","hostGeneration":"old"},"agent":"codex"}})).unwrap();
+        let stale=answer(&host,json!({"id":2,"method":"axo.remote.session.create","params":{"target":{"hostId":"fixture","hostGeneration":"old"},"agent":"codex"}}), &cancelled).unwrap();
         assert_eq!(stale["error"]["code"], -32002);
-        let unknown=answer(&host,json!({"id":3,"method":"axo.remote.session.create","params":{"target":{"hostId":"fixture","hostGeneration":"current"},"extra":true}})).unwrap();
+        let unknown=answer(&host,json!({"id":3,"method":"axo.remote.session.create","params":{"target":{"hostId":"fixture","hostGeneration":"current"},"extra":true}}), &cancelled).unwrap();
         assert_eq!(unknown["error"]["code"], -32602);
     }
     #[test]
@@ -534,10 +538,12 @@ mod tests {
     #[test]
     fn notifications_do_not_run_and_prompt_capacity_is_owned_by_the_host() {
         let host = host();
+        let cancelled = AtomicBool::new(false);
         assert!(
             answer(
                 &host,
-                json!({"method":"axo.remote.session.prompt","params":{}})
+                json!({"method":"axo.remote.session.prompt","params":{}}),
+                &cancelled,
             )
             .is_none()
         );
@@ -545,6 +551,7 @@ mod tests {
         let full = answer(
             &host,
             json!({"id":1,"method":"axo.remote.session.prompt","params":{}}),
+            &cancelled,
         )
         .unwrap();
         assert_eq!(full["error"]["code"], -32006);
