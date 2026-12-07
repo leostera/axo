@@ -221,6 +221,24 @@ final class AppUpgradeTests: XCTestCase {
     XCTAssertEqual(upgrade?.title, "Axo v0.4")
   }
 
+  func testRelaunchRequiresTheRequestedBuildAtThePinnedInstallationPath() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("axo-relaunch-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let installed = root.appendingPathComponent("Axo.app")
+    let update = root.appendingPathComponent("update.app")
+    try write(build: "372", to: installed)
+    try write(build: "373", to: update)
+    XCTAssertThrowsError(try AppUpgradeInstaller.relaunchURL(for: 373, installedAt: installed))
+    try AppUpgradeInstaller.swapIn(update, over: installed)
+    XCTAssertEqual(try AppUpgradeInstaller.relaunchURL(for: 373, installedAt: installed), installed)
+    let previous = root.appendingPathComponent(".Axo.app.previous")
+    XCTAssertThrowsError(try AppUpgradeInstaller.relaunchURL(for: 373, installedAt: previous),
+      "the moved old bundle is not the requested frontend, even when it remains launchable")
+    XCTAssertThrowsError(try AppUpgradeInstaller.relaunchURL(for: 372, installedAt: installed))
+    try FileManager.default.removeItem(at: installed)
+    XCTAssertThrowsError(try AppUpgradeInstaller.relaunchURL(for: 373, installedAt: installed))
+  }
+
   func testTheMenuNamesAnUpgradeByItsVersion() {
     XCTAssertEqual(AppUpgrade.published(release(build: 270, version: "0.3")).title, "Axo v0.3")
     XCTAssertEqual(AppUpgrade.installed(build: 271, axodBuild: nil, version: "0.4").title, "Axo v0.4")

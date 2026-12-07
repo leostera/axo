@@ -23,6 +23,9 @@ final class LaunchSplashGateTests: XCTestCase {
     XCTAssertEqual(
       LaunchSplashGate.attention(for: .newerDaemonRunning(running: 88, bundled: BuildNumber(87)!)),
       .newerDaemonRunning(running: 88))
+    XCTAssertEqual(LaunchSplashGate.attention(for: .appUpdateRequired), .appUpdateRequired)
+    XCTAssertEqual(LaunchSplashGate.Attention.appUpdateRequired.actionTitle, "Update Axo")
+    XCTAssertEqual(LaunchSplashGate.Attention.newerDaemonRunning(running: 88).actionTitle, "Update Axo")
     XCTAssertNil(LaunchSplashGate.attention(for: .starting))
     XCTAssertNil(LaunchSplashGate.attention(for: .updating))
   }

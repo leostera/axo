@@ -74,6 +74,73 @@ final class DaemonControllerTests: XCTestCase {
     }
   }
 
+  func testAHealthRecheckDetectsANewerDaemonWithoutRestartingIt() async throws {
+    let mac = FakeMac(running: 87)
+    let daemon = controller(mac, registered: definition)
+    _ = try await started(daemon)
+    mac.running = 88
+    daemon.checkHealth()
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(daemon.status, .newerDaemonRunning(running: 88, bundled: bundled))
+    XCTAssertEqual(daemon.health?.buildNumber, 88)
+    XCTAssertEqual(mac.restarts, 0)
+  }
+
+  func testAStaleLaunchdFailureNeverOverridesANewerHealthyDaemon() async throws {
+    let mac = FakeMac(running: 88)
+    mac.launchdFailure = true
+    let status = try await started(controller(mac, registered: otherCopy))
+    XCTAssertEqual(status, .newerDaemonRunning(running: 88, bundled: bundled))
+    XCTAssertEqual(mac.restarts, 0)
+  }
+
+  func testRegistrationNeverReplacesANewerHealthyDaemon() async throws {
+    let mac = FakeMac(running: 88)
+    mac.serviceStatus = .notRegistered
+    let status = try await started(controller(mac, registered: nil))
+    XCTAssertEqual(status, .newerDaemonRunning(running: 88, bundled: bundled))
+    XCTAssertEqual(mac.restarts, 0)
+  }
+
+  func testAReplacedBundleCannotManageTheDaemonFromItsOldBuild() async throws {
+    for installed in [UInt64(86), 88] {
+      let mac = FakeMac(running: 87)
+      mac.installed = installed
+      let daemon = controller(mac, registered: otherCopy)
+      let status = try await started(daemon)
+      XCTAssertEqual(status, .appUpdateRequired)
+      daemon.restartDaemon()
+      try await Task.sleep(for: .milliseconds(50))
+      XCTAssertEqual(daemon.status, .appUpdateRequired)
+      daemon.enableDaemon()
+      try await Task.sleep(for: .milliseconds(50))
+      XCTAssertEqual(daemon.status, .appUpdateRequired)
+      XCTAssertEqual(mac.restarts, 0, "never run build \(installed) while waiting for build 87")
+    }
+  }
+
+  func testABundleReplacedDuringAHealthCheckCannotRestartTheDaemon() async throws {
+    let mac = FakeMac(running: 86)
+    let daemon = controller(mac, registered: definition)
+    mac.onHealth = { mac.installed = 88 }
+    let status = try await started(daemon)
+    XCTAssertEqual(status, .appUpdateRequired)
+    XCTAssertEqual(mac.restarts, 0)
+  }
+
+  func testABundleReplacedDuringRestartDoesNotRetryOrReregister() async throws {
+    let mac = FakeMac(running: 88)
+    let daemon = controller(mac, registered: definition)
+    _ = try await started(daemon)
+    mac.onKickstart = { mac.installed = 88; mac.running = 88 }
+    daemon.restartDaemon()
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(daemon.status, .appUpdateRequired)
+    XCTAssertEqual(mac.kickstarts, 1)
+    XCTAssertEqual(mac.unregisters, 0)
+    XCTAssertEqual(mac.registers, 0)
+  }
+
   func testOnlyTheExplicitRestartMovesANewerAxodBack() async throws {
     let mac = FakeMac(running: 88)
     let daemon = controller(mac, registered: definition)
@@ -91,6 +158,11 @@ final class DaemonControllerTests: XCTestCase {
 private final class FakeMac {
   /// The build of the axod that answers; `nil` when none does.
   var running: UInt64?
+  var installed: UInt64 = 87
+  var serviceStatus: SMAppService.Status = .enabled
+  var launchdFailure = false
+  var onHealth: (() -> Void)?
+  var onKickstart: (() -> Void)?
   var kickstarts = 0
   var registers = 0
   var unregisters = 0
@@ -104,15 +176,19 @@ private final class FakeMac {
     return DaemonSystem(
       service: Service(mac: self),
       bundledDaemonBuild: { bundled },
+      installedDaemonBuild: { [unowned self] in BuildNumber(self.installed) },
       bundledDefinition: { definition },
       launchdState: { [unowned self] in
-        LaunchdJobState(isLoaded: true, isRunning: self.running != nil, lastExitCode: nil)
+        LaunchdJobState(isLoaded: true, isRunning: self.running != nil && !self.launchdFailure,
+          lastExitCode: self.launchdFailure ? 78 : nil)
       },
       kickstart: { [unowned self] in
         self.kickstarts += 1
         self.running = self.bundled
+        self.onKickstart?()
       },
       health: { [unowned self] _ in
+        self.onHealth?()
         guard let build = self.running else { throw AxoClientError.connectionFailed("no axod") }
         return DaemonHealth(version: "test", buildNumber: build, status: "ok")
       })
@@ -122,7 +198,7 @@ private final class FakeMac {
   final class Service: LoginItemService {
     unowned let mac: FakeMac
     init(mac: FakeMac) { self.mac = mac }
-    var status: SMAppService.Status { .enabled }
+    var status: SMAppService.Status { MainActor.assumeIsolated { mac.serviceStatus } }
     func register() throws {
       MainActor.assumeIsolated {
         mac.registers += 1

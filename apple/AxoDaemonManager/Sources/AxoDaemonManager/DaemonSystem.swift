@@ -18,6 +18,8 @@ struct DaemonSystem {
   var service: any LoginItemService
   /// This bundle's `AXODBuildNumber`; `nil` when it is missing or not a build number.
   var bundledDaemonBuild: () -> BuildNumber?
+  /// The helper build installed at this bundle's path now, bypassing Bundle's cached metadata.
+  var installedDaemonBuild: () -> BuildNumber?
   /// The definition this bundle would register; `nil` when its plist cannot be read.
   var bundledDefinition: () -> LaunchAgentDefinition?
   var launchdState: () async -> LaunchdJobState
@@ -33,6 +35,10 @@ struct DaemonSystem {
   @MainActor static let live = DaemonSystem(
     service: SMAppService.agent(plistName: servicePlistName),
     bundledDaemonBuild: { BuildNumber(bundleValue: Bundle.main.infoDictionary?["AXODBuildNumber"]) },
+    installedDaemonBuild: {
+      AppUpgradeInstaller.bundleBuild(of: Bundle.main.bundleURL, key: "AXODBuildNumber")
+        .flatMap { BuildNumber(bundleValue: String($0)) }
+    },
     bundledDefinition: {
       LaunchAgentDefinition.current(bundle: .main, plistName: servicePlistName, programPath: "Contents/Helpers/axod")
     },

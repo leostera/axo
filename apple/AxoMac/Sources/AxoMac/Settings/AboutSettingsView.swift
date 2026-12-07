@@ -34,6 +34,7 @@ struct AboutSettingsView: View {
     case .disabled: "Not enabled"
     case .failed(let message): "Unavailable — \(message)"
     case .newerDaemonRunning(let running, _): "Build \(running), newer than this Axo"
+    case .appUpdateRequired: "Finish updating Axo"
     }
   }
 

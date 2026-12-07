@@ -14,7 +14,8 @@ from common import Release, exclusive_json, git, private_directory, require, sou
 
 TESTS = [
     "//apple/AxoKit:AxoKitTests", "//apple/AxoSessionUI:AxoSessionUITests",
-    "//apple/AxoMac:AxoMacTests", "//apple/AxoClient:AxoClientTests", "//apple/AxoProtocol:AxoProtocolTests",
+    "//apple/AxoMac:AxoMacTests", "//apple/AxoDaemonManager:AxoDaemonManagerTests",
+    "//apple/AxoClient:AxoClientTests", "//apple/AxoProtocol:AxoProtocolTests",
     "//apple/AxoMobile:AxoMobileModelTests", "//apple/AxoWatchModel:AxoWatchModelTests",
     "//apple/AxoCompanion:AxoCompanionTests", "//packages/pi-axo:test",
     "//packages/pi-axo:typecheck_tests", "//packages/axo-web-app:test",
@@ -36,11 +37,17 @@ def parse_args(argv=None):
     parser.add_argument("--source", type=source_sha, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--repository", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--no-remote-cache", action="store_true",
+                        help="Build and test locally when the optional remote cache is unavailable")
     return parser.parse_args(argv)
 
 
-def artifact(repository, label):
-    output = subprocess.check_output(["bazel", "cquery", label, "--output=files"], cwd=repository, text=True)
+def bazel_command(args, *arguments):
+    return ["bazel", *arguments, *(["--remote_cache="] if args.no_remote_cache else [])]
+
+
+def artifact(repository, label, args):
+    output = subprocess.check_output(bazel_command(args, "cquery", label, "--output=files"), cwd=repository, text=True)
     paths = [repository / line for line in output.splitlines() if line.strip()]
     require(len(paths) == 1 and paths[0].is_file(), "Expected one real artifact, not a skipped target: " + label)
     return {"path": str(paths[0]), "sha256": hashlib.sha256(paths[0].read_bytes()).hexdigest()}
@@ -62,7 +69,7 @@ def main(argv=None):
 
     def bazel(*arguments):
         unchanged()
-        subprocess.run(["bazel", *arguments], cwd=repository, check=True)
+        subprocess.run(bazel_command(args, *arguments), cwd=repository, check=True)
 
     try:
         bazel("test", *TESTS, "--test_output=errors")
@@ -78,9 +85,9 @@ def main(argv=None):
               "--test_filter=AxoMobileDraftModelTests", "--local_test_jobs=1", "--test_output=errors")
         bazel("run", "//apple:xcodeproj")
         unchanged()
-        mac = artifact(repository, "//apple/AxoMac:Axo_zip")
-        mobile_output = subprocess.check_output(["bazel", "cquery", "//apple/AxoMobile:AxoMobile_ipa",
-                                                "--watchos_cpus=device_arm64", "--output=files"], cwd=repository, text=True)
+        mac = artifact(repository, "//apple/AxoMac:Axo_zip", args)
+        mobile_output = subprocess.check_output(bazel_command(args, "cquery", "//apple/AxoMobile:AxoMobile_ipa",
+                                                "--watchos_cpus=device_arm64", "--output=files"), cwd=repository, text=True)
         mobile_paths = [repository / line for line in mobile_output.splitlines() if line.strip()]
         require(len(mobile_paths) == 1 and mobile_paths[0].is_file(), "Missing full companion IPA")
         mobile = {"path": str(mobile_paths[0]), "sha256": hashlib.sha256(mobile_paths[0].read_bytes()).hexdigest()}

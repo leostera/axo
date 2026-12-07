@@ -82,7 +82,9 @@ struct GeneralSettingsView: View {
           Button("Check Status") {
             daemon.startIfNeeded()
           }
-        case .failed, .newerDaemonRunning:
+        case .newerDaemonRunning, .appUpdateRequired:
+          Button("Update Axo…") { AppUpgradeModel.shared.checkForUpdates() }
+        case .failed:
           Button("Retry daemon") {
             daemon.startIfNeeded()
           }

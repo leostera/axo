@@ -9,10 +9,21 @@ from pathlib import Path
 from common import Release, approved, exclusive_json, private_directory, source_sha, version_parts
 import install_mac
 import install_mobile
+import release_gates
 from inspect_permissions import summarize
 
 
 class ToolBoundaries(unittest.TestCase):
+    def test_local_release_gates_only_disable_the_optional_cache(self):
+        base = ["--source", "a" * 40, "--run-dir", "/private/release-check"]
+        normal = release_gates.parse_args(base)
+        local = release_gates.parse_args(base + ["--no-remote-cache"])
+        self.assertEqual(release_gates.bazel_command(normal, "test", "//example:test"),
+                         ["bazel", "test", "//example:test"])
+        self.assertEqual(release_gates.bazel_command(local, "test", "//example:test"),
+                         ["bazel", "test", "//example:test", "--remote_cache="])
+        self.assertIn("//apple/AxoDaemonManager:AxoDaemonManagerTests", release_gates.TESTS)
+
     def test_permission_owner_metadata_does_not_turn_a_denial_into_a_grant(self):
         helper = Path("/Applications/Axo.app/Contents/Helpers/axod")
         report = {"processId": 42, "developerTools": "notGranted", "credential": "never emit", "screenRecording": "future-state"}

@@ -17,6 +17,8 @@ public final class DaemonController {
     case failed(String)
     /// An axod newer than this app's is running and was left running: see `DaemonBuildChange`.
     case newerDaemonRunning(running: UInt64, bundled: BuildNumber)
+    /// The bundle was replaced after this process loaded it. Only the installed app may manage it.
+    case appUpdateRequired
 
     public var isRunning: Bool {
       if case .running = self { true } else { false }
@@ -31,6 +33,7 @@ public final class DaemonController {
       case .disabled: "axod: Disabled"
       case .failed: "axod: Unavailable"
       case .newerDaemonRunning: "axod: Newer Than This Axo"
+      case .appUpdateRequired: "Axo: Finish Updating"
       }
     }
 
@@ -43,7 +46,9 @@ public final class DaemonController {
       case .disabled: "Not enabled"
       case .failed(let message): "Unavailable — \(message)"
       case .newerDaemonRunning(let running, let bundled):
-        "Build \(running) is running, newer than this Axo’s build \(bundled). Open the newer Axo, or restart axod to use this one."
+        "Build \(running) is running, newer than this Axo’s build \(bundled). Update Axo; axod and its Sessions are left running."
+      case .appUpdateRequired:
+        "A different Axo is installed. Finish updating Axo before changing axod."
       }
     }
   }
@@ -115,15 +120,26 @@ public final class DaemonController {
   }
 
   /// Re-verifies a daemon the app believed was running, e.g. after the catalog stream failed.
-  /// A healthy probe changes nothing; otherwise the normal start path runs, which never restarts
-  /// a slow daemon on its own.
+  /// Reconcile the returned build too: an external update may have changed axod since startup.
+  /// A newer daemon is never restarted; a slow probe alone never authorizes a restart.
   public func checkHealth() {
     guard startTask == nil, status.isRunning else { return }
     startTask = Task {
       defer { startTask = nil }
       if let socketPath = try? makeSocketPath(),
-        (try? await system.health(socketPath)) != nil
+        let health = try? await system.health(socketPath),
+        let bundled = system.bundledDaemonBuild()
       {
+        do {
+          guard try canManageInstalledDaemon() else { return }
+          switch DaemonBuildChange.between(running: health.buildNumber, bundled: bundled) {
+          case .none: setRunning(health, buildNumber: bundled)
+          case .downgrade: keepNewerDaemon(health, bundled: bundled)
+          case .upgrade: await start()
+          }
+        } catch {
+          reportFailure(error)
+        }
         return
       }
       logger.warning("event=daemon.health_recheck_failed")
@@ -136,15 +152,16 @@ public final class DaemonController {
     guard startTask == nil else { return }
     startTask = Task {
       defer { startTask = nil }
-      setStatus(.updating)
       do {
+        guard try canManageInstalledDaemon() else { return }
+        setStatus(.updating)
         let daemonBuildNumber = try makeDaemonBuildNumber()
         guard
           let daemon = try await restartDaemon(at: try makeSocketPath(), expectedBuild: daemonBuildNumber)
         else { return }
         setRunning(daemon, buildNumber: daemonBuildNumber)
       } catch {
-        setStatus(.failed(error.localizedDescription))
+        reportFailure(error)
       }
     }
   }
@@ -156,12 +173,12 @@ public final class DaemonController {
   private func start() async {
     setStatus(.starting)
     do {
-      guard try ensureRegistered() else { return }
+      guard try await mayStartBundledDaemon(), try ensureRegistered() else { return }
       try await checkBuildAndRestartIfNeeded()
     } catch {
       logger.error(
         "event=daemon.start_failed reason=\(error.localizedDescription, privacy: .private)")
-      setStatus(.failed(error.localizedDescription))
+      reportFailure(error)
     }
   }
 
@@ -209,6 +226,7 @@ public final class DaemonController {
   private func registerFromExplicitUserAction() async {
     setStatus(.starting)
     do {
+      guard try await mayStartBundledDaemon() else { return }
       switch service.status {
       case .enabled:
         defaults.set(true, forKey: DaemonPreferenceKey.registrationSucceeded)
@@ -234,7 +252,7 @@ public final class DaemonController {
         throw DaemonControllerError.unknownServiceStatus
       }
     } catch {
-      setStatus(.failed(error.localizedDescription))
+      reportFailure(error)
     }
   }
 
@@ -284,10 +302,10 @@ public final class DaemonController {
       )
       // Another copy of Axo registered axod. If it was a newer one, its axod is still running and
       // registering this app's would downgrade it (and stop every terminal).
-      if !launchdState.isFailingToRun, let running = await probeDaemon(at: socketPath),
+      if let running = await probeDaemon(at: socketPath),
         case .downgrade = DaemonBuildChange.between(running: running.buildNumber, bundled: daemonBuildNumber)
       {
-        keepNewerDaemon(running: running.buildNumber, bundled: daemonBuildNumber)
+        keepNewerDaemon(running, bundled: daemonBuildNumber)
         return
       }
       setStatus(.updating)
@@ -310,8 +328,8 @@ public final class DaemonController {
     switch DaemonBuildChange.between(running: daemon.buildNumber, bundled: daemonBuildNumber) {
     case .none:
       setRunning(daemon, buildNumber: daemonBuildNumber)
-    case .downgrade(let running):
-      keepNewerDaemon(running: running, bundled: daemonBuildNumber)
+    case .downgrade:
+      keepNewerDaemon(daemon, bundled: daemonBuildNumber)
     case .upgrade:
       setStatus(.updating)
       guard
@@ -322,10 +340,50 @@ public final class DaemonController {
     }
   }
 
-  private func keepNewerDaemon(running: UInt64, bundled: BuildNumber) {
+  /// Cached build metadata must never drive lifecycle operations on a replaced bundle. Otherwise
+  /// kickstart launches the installed helper while this process keeps waiting for its old build.
+  private func canManageInstalledDaemon() throws -> Bool {
+    let bundled = try makeDaemonBuildNumber()
+    guard let installed = system.installedDaemonBuild() else {
+      throw DaemonControllerError.invalidDaemonBuild
+    }
+    guard installed == bundled else {
+      logger.warning(
+        "event=daemon.app_bundle_changed running=\(bundled.value, privacy: .public) installed=\(installed.value, privacy: .public)")
+      setStatus(.appUpdateRequired)
+      return false
+    }
+    return true
+  }
+
+  /// Check live daemon truth before registering anything, even if launchd's state is stale.
+  private func mayStartBundledDaemon() async throws -> Bool {
+    guard try canManageInstalledDaemon() else { return false }
+    let bundled = try makeDaemonBuildNumber()
+    let running = await probeDaemon(at: try makeSocketPath())
+    guard try canManageInstalledDaemon() else { return false }
+    if let running,
+      case .downgrade = DaemonBuildChange.between(running: running.buildNumber, bundled: bundled)
+    {
+      keepNewerDaemon(running, bundled: bundled)
+      return false
+    }
+    return true
+  }
+
+  private func keepNewerDaemon(_ health: DaemonHealth, bundled: BuildNumber) {
     logger.warning(
-      "event=daemon.newer_running running=\(running, privacy: .public) bundled=\(bundled.value, privacy: .public)")
-    setStatus(.newerDaemonRunning(running: running, bundled: bundled))
+      "event=daemon.newer_running running=\(health.buildNumber, privacy: .public) bundled=\(bundled.value, privacy: .public)")
+    if self.health != health { self.health = health }
+    setStatus(.newerDaemonRunning(running: health.buildNumber, bundled: bundled))
+  }
+
+  private func reportFailure(_ error: Error) {
+    if case DaemonControllerError.appBundleChanged = error {
+      setStatus(.appUpdateRequired)
+    } else {
+      setStatus(.failed(error.localizedDescription))
+    }
   }
 
   /// One health check, for whether an axod is up at all; `nil` when none answers.
@@ -338,6 +396,7 @@ public final class DaemonController {
     expectedBuild: BuildNumber,
     forceReregister: Bool = false
   ) async throws -> DaemonHealth? {
+    guard try canManageInstalledDaemon() else { return nil }
     let method =
       forceReregister
       ? .reregister
@@ -361,7 +420,9 @@ public final class DaemonController {
           "event=daemon.kickstart_failed reason=\(error.localizedDescription, privacy: .public)")
       }
     }
+    guard try canManageInstalledDaemon() else { return nil }
     try await service.unregister()
+    guard try canManageInstalledDaemon() else { return nil }
     do {
       try service.register()
     } catch {
@@ -415,8 +476,10 @@ public final class DaemonController {
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: Self.daemonStartupTimeout)
     while clock.now < deadline {
+      guard try canManageInstalledDaemon() else { throw DaemonControllerError.appBundleChanged }
       do {
         let health = try await system.health(socketPath)
+        guard try canManageInstalledDaemon() else { throw DaemonControllerError.appBundleChanged }
         if let expectedBuild, health.buildNumber != expectedBuild.value {
           try await Task.sleep(for: Self.healthPollInterval)
           continue
@@ -451,6 +514,7 @@ public final class DaemonController {
 }
 
 enum DaemonControllerError: Error, LocalizedError {
+  case appBundleChanged
   case invalidDaemonBuild
   case missingServiceDefinition
   case registrationDidNotComplete
@@ -461,6 +525,8 @@ enum DaemonControllerError: Error, LocalizedError {
 
   var errorDescription: String? {
     switch self {
+    case .appBundleChanged:
+      "A different Axo is installed; finish updating Axo before changing axod"
     case .invalidDaemonBuild:
       "the app bundle has no valid numeric axod build number"
     case .missingServiceDefinition:

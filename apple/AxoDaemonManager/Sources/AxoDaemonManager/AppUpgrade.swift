@@ -380,6 +380,15 @@ public enum AppUpgradeInstaller {
     try? FileManager.default.moveItem(at: staged, to: previous)
   }
 
+  /// Never replace the frontend by reopening an old/moved bundle while claiming the requested
+  /// update started. The caller pins the installation path before swapping the bundle.
+  public static func relaunchURL(for build: Int, installedAt bundle: URL) throws -> URL {
+    guard bundleBuild(of: bundle) == build else {
+      throw AppUpgradeError.install("the app at the installation path is not build \(build); check for updates again")
+    }
+    return bundle
+  }
+
   /// `CFBundleVersion` of the bundle on disk, as a number.
   public static func bundleBuild(of bundle: URL, key: String = "CFBundleVersion") -> Int? {
     let value = bundleInfo(of: bundle)?[key]

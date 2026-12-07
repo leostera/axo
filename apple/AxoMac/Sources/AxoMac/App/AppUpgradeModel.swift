@@ -44,7 +44,8 @@ final class AppUpgradeModel {
   private static let backgroundInterval: TimeInterval = 60
   private static let manualBackgroundInterval: TimeInterval = 60 * 60
 
-  private var bundle: URL { Bundle.main.bundleURL }
+  // Keep the installation destination across replacement; never follow the old bundle aside.
+  private let bundle = Bundle.main.bundleURL.standardizedFileURL
 
   /// This Axo as the About pane shows it: "Axo 0.2 (abc1234, build 269)".
   static var runningTitle: String {
@@ -306,24 +307,34 @@ final class AppUpgradeModel {
   /// The bundle on disk is `build` now: open a new instance of it, which replaces this one
   /// without asking (`--replace-running`) and hands over to launchd.
   func restart(into build: Int, automatically: Bool = false) {
+    let destination: URL
+    do {
+      destination = try AppUpgradeInstaller.relaunchURL(for: build, installedAt: bundle)
+    } catch {
+      reportRestartFailure(error, build: build, automatically: automatically)
+      return
+    }
     phase = .restarting(build: build)
     logger.info("event=upgrade.restart build=\(build, privacy: .public)")
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
     configuration.activates = !automatically
     configuration.arguments = [AppAgentController.replaceRunningArgument]
-    NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { [weak self] _, error in
+    NSWorkspace.shared.openApplication(at: destination, configuration: configuration) { [weak self] _, error in
       guard let error else { return }
       Task { @MainActor in
-        guard let self else { return }
-        self.phase = .idle
-        if automatically {
-          self.logger.error("event=upgrade.automatic_restart_failed build=\(build, privacy: .public) reason=\(error.localizedDescription, privacy: .public)")
-          self.automatic.reportRestartFailure(error.localizedDescription)
-        } else {
-          self.fail("Couldn’t start Axo build \(build)", error.localizedDescription)
-        }
+        self?.reportRestartFailure(error, build: build, automatically: automatically)
       }
+    }
+  }
+
+  private func reportRestartFailure(_ error: Error, build: Int, automatically: Bool) {
+    phase = .idle
+    logger.error("event=upgrade.restart_failed build=\(build, privacy: .public) reason=\(error.localizedDescription, privacy: .public)")
+    if automatically {
+      automatic.reportRestartFailure(error.localizedDescription)
+    } else {
+      fail("Couldn’t start Axo build \(build)", error.localizedDescription)
     }
   }
 
