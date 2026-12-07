@@ -8,13 +8,15 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
-## 0.107 (Mac app build 374, axod 119)
+## 0.107 (Mac app build 375, axod 120; Linux preview)
 
+- Closing or replacing a Mac terminal surface no longer waits for an unread input queue to drain. New macOS PTY masters are nonblocking before they are shared with Ghostty; child programs retain blocking standard streams and input errors stay visible.
+- Mac and Linux peer listings preserve another host's workspace metadata without checking that foreign path on the local filesystem. Snapshot files and view locks run off the shared async workers, so a slow peer read does not strand health, brief and catalog requests.
 - An older running Axo cannot register or restart a helper from a bundle replaced on disk. It stops waiting for its old helper build and offers to finish updating the app instead; Sessions and the newer daemon are left running.
 - Daemon health rechecks now detect build changes. A healthy newer daemon takes precedence over stale launchd failure state, including before initial registration, so opening an older app does not silently replace it.
 - The mismatch screen offers Update Axo rather than a daemon downgrade. Relaunches keep the installation destination across the swap and refuse a missing or wrong-build frontend.
 - Add mismatch and replacement-race regressions to the mandatory release gates. An unavailable optional remote cache can be bypassed by running the same gates locally, without skipping tests.
-- iPhone/iPad, Watch, Linux, Windows and web deliverables are unchanged and are not republished or restarted for this Mac repair.
+- The Linux preview carries the shared peer-read fix while preserving its full GTK/Ghostty/CUDA runtime. iPhone/iPad, Watch, Windows and web behavior are unchanged; those deliverables are not republished or restarted.
 
 ## 0.106 (Linux and Windows previews, axod 118)
 
