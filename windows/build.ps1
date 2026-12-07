@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Headless -and -not $Test) { throw '-Headless requires -Test; it selects the non-desktop integration lane.' }
+if ($Headless -and $Run) { throw '-Headless cannot be combined with -Run.' }
 $repo = Split-Path $PSScriptRoot -Parent
 Push-Location $repo
 try {
@@ -31,6 +32,10 @@ try {
     if ((& $git config --get core.longpaths) -ne 'true') {
         throw 'Enable Git long paths first: git config --global core.longpaths true'
     }
+    # Failed builds must not retain a previous manifest beside newly published bytes.
+    # This is generated candidate output, never an installed release or user state.
+    $manifestPath = Join-Path $repo 'dist/Axo-Windows/build-manifest.json'
+    if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath }
     $targets = @('//crates/axod:axod')
     $verb = 'build'
     if ($Test) {
