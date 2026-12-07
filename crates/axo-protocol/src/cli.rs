@@ -753,6 +753,11 @@ pub static OPERATIONS: &[Operation] = &[
 pub const EXCLUDED: &[(&str, &str)] = &[
     #[cfg(unix)]
     (
+        method::TERMINAL_AUTHORIZE,
+        "Interactive terminal attachment approval; never human-answer authority",
+    ),
+    #[cfg(unix)]
+    (
         method::SESSION_FORK_PLAN,
         "Native cross-host fork confirmation; the CLI forks locally",
     ),
@@ -801,9 +806,18 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         method::ELICITATION_RESOLVE,
         "Only the person, through signed Axo.app or an authenticated account client, can answer",
     ),
-    (method::SESSION_ATTACHMENT_STORE, "Pi attaches a private file from its own Session"),
-    (method::SESSION_SHARE_IMAGES_STORE, "Pi resolves images in its own recorded Session"),
-    (method::SESSION_SHARE_LOOKUP, "Pi reconciles its confirmed share before retrying"),
+    (
+        method::SESSION_ATTACHMENT_STORE,
+        "Pi attaches a private file from its own Session",
+    ),
+    (
+        method::SESSION_SHARE_IMAGES_STORE,
+        "Pi resolves images in its own recorded Session",
+    ),
+    (
+        method::SESSION_SHARE_LOOKUP,
+        "Pi reconciles its confirmed share before retrying",
+    ),
     (method::ASSETS_FETCH, "Restricted to axod's own binary"),
     (
         method::SESSION_WEBVIEW_STORE,

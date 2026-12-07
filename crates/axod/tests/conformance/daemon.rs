@@ -30,6 +30,53 @@ fn raw(axod: &Axod, line: &str) -> Value {
 const NOT_THAT_SESSION: i64 = -32099;
 
 #[test]
+fn terminal_authorization_preserves_managed_session_and_human_answer_boundaries() {
+    let axod = Axod::start();
+    let source = axod.new_session();
+    let target = axod.new_session();
+    let agent = axod.agent(&source["id"]);
+    assert_eq!(
+        agent.ok("axo.terminal.authorize", json!({"sessionId":source["id"]}))["accepted"],
+        true
+    );
+    assert_eq!(
+        agent
+            .err("axo.terminal.authorize", json!({"sessionId":target["id"]}))
+            .code,
+        NOT_THAT_SESSION
+    );
+    let created = agent.ok("axo.session.create", json!({}));
+    assert_eq!(
+        agent
+            .err("axo.terminal.authorize", json!({"sessionId":created["id"]}))
+            .code,
+        NOT_THAT_SESSION,
+        "creating another Session must not confer its attachment authority on a managed agent"
+    );
+    assert!(
+        axod.ok("axo.elicitation.list", json!({}))["elicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        axod.call(
+            "axo.elicitation.resolve",
+            json!({"elicitationId":"not-a-person","action":"accept"})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        axod.err(
+            "axo.terminal.authorize",
+            json!({"sessionId":"00000000-0000-4000-8000-000000000001"})
+        )
+        .code,
+        INVALID_PARAMS
+    );
+}
+
+#[test]
 fn negotiation_offers_every_method_and_only_version_2() {
     let axod = Axod::start();
     let negotiated = axod.ok("axo.protocol.negotiate", json!({ "protocolVersion": 2 }));

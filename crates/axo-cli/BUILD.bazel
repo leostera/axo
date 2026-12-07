@@ -11,7 +11,10 @@ rust_binary(
     rustc_env = {"MACOSX_DEPLOYMENT_TARGET": AXO["apple"]["macos_min"]},
     deps = [
         "//crates/axo-client:axo_client",
+        "//crates/axo-ipc:axo_ipc",
+        "//crates/axo-pty:axo_pty",
         "//crates/axo-protocol:axo_protocol",
+        "@crates//:libc",
         "@crates//:clap",
         "@crates//:serde",
         "@crates//:serde_json",
@@ -21,17 +24,26 @@ rust_binary(
 
 rust_test(name = "test", crate = ":axo", edition = "2024")
 
+rust_binary(
+    name = "terminal_fixture_supervisor",
+    testonly = True,
+    srcs = ["tests/terminal_supervisor.rs"],
+    edition = "2024",
+    deps = ["@crates//:libc"],
+)
+
 rust_test(
     name = "e2e_test",
-    srcs = ["tests/e2e.rs", "//crates/axod:conformance_support"],
+    srcs = ["tests/e2e.rs", "tests/interactive.rs", "//crates/axod:conformance_support"],
     crate_root = "tests/e2e.rs",
     edition = "2024",
-    data = [":axo", "//crates/axod:axod", "//crates/axod:fake_pi", "//crates/axo-server:pi_extension_fixture"],
+    data = [":axo", ":terminal_fixture_supervisor", "//crates/axod:axod", "//crates/axod:fake_pi", "//crates/axo-server:pi_extension_fixture"],
     env = {
         "AXO_CLI_BINARY": "$(rootpath :axo)",
+        "AXO_CLI_TERMINAL_SUPERVISOR": "$(rootpath :terminal_fixture_supervisor)",
         "AXOD_BINARY": "$(rootpath //crates/axod:axod)",
         "AXO_TEST_FAKE_PI": "$(rootpath //crates/axod:fake_pi)",
         "AXO_PI_EXTENSION_PATH": "$(rootpath //crates/axo-server:pi_extension_fixture)",
     },
-    deps = ["@crates//:serde_json", "@crates//:libc", "@crates//:tungstenite"],
+    deps = ["//crates/axo-pty:axo_pty", "@crates//:tokio", "@crates//:serde_json", "@crates//:libc", "@crates//:tungstenite"],
 )

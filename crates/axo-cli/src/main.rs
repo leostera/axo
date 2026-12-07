@@ -1,5 +1,6 @@
 //! A thin, same-user axod client. No daemon/runtime startup, credential reads, or cloud retries.
 mod installation;
+mod interactive;
 mod transport;
 use axo_protocol::cli::{Effect, OPERATIONS, Operation, Parameter, Projection, ValueKind};
 use axo_protocol::rpc::{self, method};
@@ -39,7 +40,7 @@ fn main() -> std::process::ExitCode {
     match run(&matches) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            if error.code != 0 {
+            if error.code != 0 && !error.message.is_empty() {
                 eprintln!("axo: {}", safe_diagnostic(&error.message));
             }
             std::process::ExitCode::from(error.code)
@@ -89,10 +90,8 @@ fn insert(command: Command, path: &[&'static str], leaf: Command) -> Command {
 }
 fn command() -> Command {
     let mut root = Command::new("axo")
-        .about("Control Axo Sessions and the local daemon")
+        .about("Start an Axo-managed Session in this terminal, or control existing Sessions")
         .version(env!("CARGO_PKG_VERSION"))
-        .subcommand_required(true)
-        .arg_required_else_help(true)
         .arg(
             Arg::new("socket")
                 .long("socket")
@@ -143,6 +142,11 @@ fn command() -> Command {
         }
         root = insert(root, op.path, leaf);
     }
+    root = root.subcommand(
+        Command::new("attach")
+            .about("Attach this terminal to an existing open Session; Ctrl-] then d detaches")
+            .arg(Arg::new("session").required(true).value_name("SESSION")),
+    );
     root = insert(
         root,
         &["daemon", "restart"],
@@ -475,8 +479,8 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
     if path == ["capabilities"] {
         return output(
             &json!({"catalogVersion":1,"scope":"compiled local CLI projections, not runtime authorization","commands":OPERATIONS,"excluded":axo_protocol::cli::EXCLUDED,
-            "adapters":["daemon restart","session watch","rpc methods","rpc call","cli install"],
-            "notImplemented":["local session stop/model/commands/continue","native AI CLI","direct computer CLI","interactive terminal attach","app upgrade CLI"]}),
+            "adapters":["default create-and-attach","attach","daemon restart","session watch","rpc methods","rpc call","cli install"],
+            "notImplemented":["local session stop/model/commands/continue","native AI CLI","direct computer CLI","app upgrade CLI"]}),
             true,
         );
     }
@@ -488,6 +492,9 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|e| Failure::transport(e.to_string()))?;
+    if path.is_empty() || path == ["attach"] {
+        return runtime.block_on(interactive::run(matches, &socket));
+    }
     if path == ["daemon", "restart"] {
         if socket != default_socket()? {
             return Err(Failure::input(

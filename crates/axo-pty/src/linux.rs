@@ -7,8 +7,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use crate::process::{OpenedPty, WindowSize};
 
 pub(crate) fn open_pty(size: WindowSize) -> io::Result<OpenedPty> {
-    // SAFETY: posix_openpt returns a new owned descriptor or -1; flags request atomic CLOEXEC.
-    let descriptor = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    // The owner establishes nonblocking input before any pump/client can share the master.
+    // The independent slave still has blocking standard streams.
+    // SAFETY: posix_openpt returns a new owned descriptor or -1; CLOEXEC is atomic.
+    let descriptor = unsafe {
+        libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
+    };
     if descriptor == -1 {
         return Err(io::Error::last_os_error());
     }

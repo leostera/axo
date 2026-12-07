@@ -44,6 +44,7 @@ mod share_images;
 mod stop_notice;
 mod store;
 mod terminal_input;
+mod terminal_clients;
 #[cfg(test)]
 mod test_support;
 mod timers;
@@ -274,7 +275,7 @@ pub fn serve_ipc(
         server_directory.join("peers.json"),
     );
     let _bridges = runtime.block_on(async {
-        attachments::listen(&core, stop.clone(), callers::may_type_into)?;
+        attachments::listen(&core, stop.clone(), terminal_clients::may_attach)?;
         let watched = watch_bridges(&core);
         sessions::restore(&core, previous_stop).await?;
         Ok::<_, io::Error>(watched)

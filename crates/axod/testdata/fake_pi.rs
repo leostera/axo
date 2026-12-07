@@ -753,6 +753,11 @@ fn main() {
     let events = uuid(2);
     thread::spawn(|| {
         let mut stdin = std::io::stdin();
+        if env("AXO_FAKE_PI_TERMINAL_PAUSE_INPUT").is_some() {
+            loop {
+                thread::park_timeout(Duration::from_secs(1));
+            }
+        }
         let mut buffer = [0u8; 4096];
         while let Ok(count) = stdin.read(&mut buffer) {
             if count == 0 {
@@ -762,8 +767,25 @@ fn main() {
                 "TYPED:{}\n",
                 String::from_utf8_lossy(&buffer[..count]).escape_debug()
             ));
+            if env("AXO_FAKE_PI_TERMINAL_ECHO").is_some() {
+                // Private CLI/PTY fixtures need the exact bytes, including non-UTF8 keys.
+                let mut output = std::io::stdout().lock();
+                let _ = output.write_all(&buffer[..count]);
+                let _ = output.flush();
+            }
         }
     });
+    if env("AXO_FAKE_PI_TERMINAL_FLOOD").is_some() {
+        thread::spawn(|| {
+            let mut output = std::io::stdout().lock();
+            for _ in 0..512 {
+                if output.write_all(&[b'x'; 8192]).is_err() {
+                    break;
+                }
+            }
+            let _ = output.flush();
+        });
+    }
     let startup = env("AXO_FAKE_PI_STARTUP_MS")
         .and_then(|ms| ms.parse().ok())
         .unwrap_or(100u64);

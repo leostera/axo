@@ -512,7 +512,8 @@ impl Extension for Sessions {
             method::SESSION_CREATE,
             "expected {folder} or {like}, or no parameters",
             |core, request: rpc::CreateSession| async move {
-                crate::sessions::create(&core, request)
+                let creator = crate::terminal_clients::creator(&core, &axo_ipc::peer::current());
+                let record = crate::sessions::create(&core, request)
                     .await
                     .map_err(|error| match error.kind() {
                         io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {
@@ -522,7 +523,20 @@ impl Extension for Sessions {
                             invalid_params("Axo cannot open that folder")
                         }
                         _ => internal_rpc_error(error),
-                    })
+                    })?;
+                if let Some(process) = creator {
+                    let _ = crate::terminal_clients::register(core, process, record.id).await;
+                }
+                Ok(record)
+            },
+        );
+        add(
+            handler,
+            core,
+            method::TERMINAL_AUTHORIZE,
+            "expected {sessionId}",
+            |core, request: rpc::SessionRef| async move {
+                crate::terminal_clients::authorize(core, request.session_id).await
             },
         );
         add(

@@ -1,11 +1,18 @@
 //! Real CLI -> isolated real daemon -> fake Pi. Never uses the person's socket or service.
+mod interactive;
 #[path = "../../axod/tests/support/mod.rs"]
 mod support;
 use serde_json::{Value, json};
 use std::process::{Command, Output, Stdio};
 use support::{Axod, runfile};
+fn cli_binary() -> std::path::PathBuf {
+    std::env::var_os("AXO_CLI_BINARY_OVERRIDE")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| runfile("AXO_CLI_BINARY"))
+}
 fn cli(daemon: &Axod, args: &[&str]) -> Output {
-    Command::new(runfile("AXO_CLI_BINARY"))
+    Command::new(cli_binary())
         .arg("--socket")
         .arg(daemon.socket())
         .arg("--json")

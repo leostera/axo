@@ -133,6 +133,11 @@ pub const PARITY: &[Parity] = &[
         method::TERMINAL_SCREEN,
         Remote::LocalOnly("clients show the conversation, not terminals"),
     ),
+    #[cfg(unix)]
+    row(
+        method::TERMINAL_AUTHORIZE,
+        Remote::LocalOnly("human approval is bound to an exact local terminal process"),
+    ),
     row(
         method::SESSION_PROMPT,
         Remote::Call("axo.remote.session.prompt"),

@@ -85,7 +85,7 @@ pub(crate) fn not_that_session() -> RpcError {
 }
 
 /// The process that connected, unless its pid now names a later one.
-fn caller_process(peer: &Peer) -> Option<ProcessIdentity> {
+pub(crate) fn caller_process(peer: &Peer) -> Option<ProcessIdentity> {
     let connected = peer.process()?;
     still_the_process(connected.pid, connected.connected_at)
 }

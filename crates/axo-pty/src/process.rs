@@ -510,8 +510,8 @@ pub fn signal(child: &WatchedChild, signal: libc::c_int) {
 }
 
 /// Writes input without changing the descriptor's shared flags. `timeout` bounds a readiness
-/// wait on an already-nonblocking descriptor, not an active blocking libc write. Pane owners
-/// must retire an exited Linux terminal to release such a write during teardown.
+/// wait on an already-nonblocking descriptor, not an active blocking libc write. New Unix
+/// masters establish that policy before sharing; exited Linux panes are still retired.
 pub fn write_all(fd: RawFd, mut bytes: &[u8], timeout: Duration) -> io::Result<()> {
     while !bytes.is_empty() {
         // SAFETY: bytes points to initialized memory and fd remains open for this call.
@@ -520,7 +520,7 @@ pub fn write_all(fd: RawFd, mut bytes: &[u8], timeout: Duration) -> io::Result<(
             let error = io::Error::last_os_error();
             match error.kind() {
                 io::ErrorKind::Interrupted => continue,
-                // macOS masters start nonblocking; never change flags after the owner shares them.
+                // Unix masters start nonblocking; never change flags after the owner shares them.
                 io::ErrorKind::WouldBlock => {
                     #[cfg(target_os = "linux")]
                     {
@@ -597,9 +597,8 @@ mod tests {
         (status, descriptor)
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_master_is_nonblocking_before_it_is_shared() {
+    fn master_is_nonblocking_before_it_is_shared() {
         let pty = open_pty(WindowSize::DEFAULT).unwrap();
         // SAFETY: these calls query descriptors owned by this private PTY fixture.
         let master_flags = unsafe { libc::fcntl(pty.master.as_raw_fd(), libc::F_GETFL) };
@@ -624,9 +623,8 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_full_terminal_input_reports_backpressure_without_blocking() {
+    fn full_terminal_input_reports_backpressure_without_blocking() {
         let pty = open_pty(WindowSize::DEFAULT).unwrap();
         let fd = pty.master.as_raw_fd();
         // Fail before any write on an old blocking master: a regression cannot strand libtest.
@@ -738,7 +736,7 @@ mod tests {
         let writer_master = process.master.try_clone().unwrap();
         let attachment = process.master.try_clone().unwrap();
         let before = descriptor_flags(&process.master);
-        assert_eq!(before.0 & libc::O_NONBLOCK, 0);
+        assert_ne!(before.0 & libc::O_NONBLOCK, 0);
         assert_ne!(before.1 & libc::FD_CLOEXEC, 0);
         assert_eq!(descriptor_flags(&writer_master), before);
         assert_eq!(descriptor_flags(&attachment), before);

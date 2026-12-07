@@ -33,6 +33,11 @@ bazel test //crates/axo-cli:test //crates/axo-cli:e2e_test
 ## Start here
 
 ```sh
+cd ~/project
+axo                         # Create and attach here; no picker or native window
+# Ctrl-] then d detaches; closing the terminal also leaves the Session running.
+axo attach <session-id>      # Reconnect after approval on an Axo device
+
 axo session list
 axo session create --folder .
 axo session create --like <session-id>
@@ -67,7 +72,9 @@ axo peer --help
 
 Included groups: Session list/catalog/show/whoami/create/close/reopen/rename/prompt/recover/brief/share; shells; terminal input/write/screen/resize; layouts; daemon settings; peer/host discovery and remote calls; apps list/search/run/log/add/remove; questions list/ask; relay link/status/unlink; and bounded Session event watching. Close archives a Session; reopen selects the most recently closed Session, not an arbitrary ID. Listings use the passive catalog and do not consume the app's pending resume focus.
 
-Native AI, direct computer commands, local agent stop/model/command APIs, message-free continuation, interactive terminal attach, app upgrade, shell completion, and the full descriptor/schema registry remain follow-up work. Use existing account codemode through `apps run` where appropriate; do not impersonate the relay or bypass computer-use gates to fabricate those commands.
+Bare `axo` requires foreground terminal input/output, an available registered daemon and no `--json`; it refuses nested implicit creation in a managed Session. Scripts keep using explicit `axo session create`. Signed Mac clients authenticate axod before sending requests. Only the creating process automatically receives attachment permission for its new Session. Reattaching an existing Session asks for scoped human approval; neither a CLI signature nor `--yes` grants human-answer authority. A new terminal requires a daemon with the terminal attachment authorization contract; old blocking PTY masters are rejected without changing their shared descriptor flags.
+
+Native AI, direct computer commands, local agent stop/model/command APIs, message-free continuation, app upgrade, shell completion, and the full descriptor/schema registry remain follow-up work. Use existing account codemode through `apps run` where appropriate; do not impersonate the relay or bypass computer-use gates to fabricate those commands.
 
 ## Automation contracts
 

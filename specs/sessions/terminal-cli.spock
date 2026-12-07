@@ -1,0 +1,123 @@
+// RFD0097. One CLI attempt, two symbolic input chunks; OS/transport timing is not modeled.
+struct State {
+    phase: Int, requests: Int, created: Int, receipt: Bool,
+    alive: Bool, attached: Bool, raw: Bool, killed: Bool,
+    input: Int, written: Int,
+}
+impl State {
+    action init() -> State {
+        State { phase: 0, requests: 0, created: 0, receipt: false,
+            alive: false, attached: false, raw: false, killed: false, input: 0, written: 0 }
+    }
+    action create(self) -> State {
+        require self.phase == 0;
+        Self { ..self, phase: 1, requests: self.requests + 1 }
+    }
+    action admitted(self) -> State {
+        require self.phase == 1;
+        Self { ..self, phase: 2, created: self.created + 1, receipt: true, alive: true }
+    }
+    action lostReceipt(self) -> State {
+        require self.phase == 2 && self.receipt;
+        Self { ..self, phase: 5, receipt: false }
+    }
+    action existing(self) -> State {
+        require self.phase == 0;
+        Self { ..self, phase: 2, receipt: true, alive: true }
+    }
+    action attach(self) -> State {
+        require self.phase == 2 && self.receipt && self.alive;
+        Self { ..self, phase: 3, attached: true, raw: true }
+    }
+    action readInput(self) -> State {
+        require self.attached && self.input < 2;
+        Self { ..self, input: self.input + 1 }
+    }
+    action writeInput(self) -> State {
+        require self.attached && self.written < self.input;
+        Self { ..self, written: self.written + 1 }
+    }
+    action detach(self) -> State {
+        require self.attached;
+        Self { ..self, phase: 4, attached: false, raw: false }
+    }
+    action retryLost(self) -> State {
+        require self.phase == 5;
+        Self { ..self, phase: 1, requests: self.requests + 1 }
+    }
+    action killOnDetach(self) -> State {
+        require self.attached;
+        Self { ..self, phase: 4, attached: false, raw: false, killed: true, alive: false }
+    }
+    action next(self) -> State {
+        any { self.create(), self.admitted(), self.lostReceipt(), self.existing(),
+              self.attach(), self.readInput(), self.writeInput(), self.detach() }
+    }
+    action unsafeRetry(self) -> State { any { self.next(), self.retryLost() } }
+    action unsafeDetach(self) -> State { any { self.next(), self.killOnDetach() } }
+    fn oneCreationAttempt(self) -> Bool { self.requests <= 1 && self.created <= 1 }
+    fn detachNeverStopsTheAgent(self) -> Bool { !self.killed }
+    fn rawOnlyWhileAttached(self) -> Bool { self.raw == self.attached }
+    fn noInventedOrDuplicatedInput(self) -> Bool { self.written <= self.input && self.input <= 2 }
+}
+model terminal_cli {
+    init = State::init; next = State::next;
+    invariants = [State::oneCreationAttempt, State::detachNeverStopsTheAgent,
+                  State::rawOnlyWhileAttached, State::noInventedOrDuplicatedInput];
+    deadlock = false;
+}
+model retry_after_lost_create {
+    ..terminal_cli; next = State::unsafeRetry; expect = invariant;
+}
+model stopping_on_detach {
+    ..terminal_cli; next = State::unsafeDetach; expect = invariant;
+}
+
+// Two process identities and Sessions. An attachment grant is not human authority.
+struct Authority {
+    grant: Bool, consent: Bool, creator: Bool, used: Bool, answered: Bool,
+    peerPid: Int, peerBirth: Int, peerSession: Int,
+    usedPid: Int, usedBirth: Int, usedSession: Int,
+}
+impl Authority {
+    action init() -> Authority {
+        Authority { grant:false, consent:false, creator:false, used:false, answered:false,
+            peerPid:1, peerBirth:1, peerSession:1, usedPid:0, usedBirth:0, usedSession:0 }
+    }
+    action create(self) -> Authority {
+        require !self.grant && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
+        Self {..self,grant:true,creator:true}
+    }
+    action accepted(self) -> Authority {
+        require !self.grant && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
+        Self {..self,grant:true,consent:true}
+    }
+    action child(self) -> Authority { require self.peerPid == 1; Self {..self,peerPid:2} }
+    action reusedPid(self) -> Authority { require self.peerBirth == 1; Self {..self,peerBirth:2} }
+    action foreignSession(self) -> Authority { require self.peerSession == 1; Self {..self,peerSession:2} }
+    action attach(self) -> Authority {
+        require self.grant && !self.used && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
+        Self {..self,used:true,usedPid:self.peerPid,usedBirth:self.peerBirth,usedSession:self.peerSession}
+    }
+    action weakIdentity(self) -> Authority {
+        require self.grant && !self.used;
+        Self {..self,used:true,usedPid:self.peerPid,usedBirth:self.peerBirth,usedSession:self.peerSession}
+    }
+    action answerAsPerson(self) -> Authority { require self.grant; Self {..self,answered:true} }
+    action next(self) -> Authority {
+        any {self.create(),self.accepted(),self.child(),self.reusedPid(),self.foreignSession(),self.attach()}
+    }
+    action unsafeIdentity(self) -> Authority { any {self.next(),self.weakIdentity()} }
+    action unsafePerson(self) -> Authority { any {self.next(),self.answerAsPerson()} }
+    fn exactScope(self) -> Bool {
+        !self.used || (self.usedPid == 1 && self.usedBirth == 1 && self.usedSession == 1)
+    }
+    fn receiptOrHuman(self) -> Bool { !self.grant || self.creator || self.consent }
+    fn notThePerson(self) -> Bool { !self.answered }
+}
+model terminal_authority {
+    init=Authority::init; next=Authority::next;
+    invariants=[Authority::exactScope,Authority::receiptOrHuman,Authority::notThePerson]; deadlock=false;
+}
+model pid_or_session_only_grant { ..terminal_authority; next=Authority::unsafeIdentity; expect=invariant; }
+model terminal_grant_answers_human_questions { ..terminal_authority; next=Authority::unsafePerson; expect=invariant; }

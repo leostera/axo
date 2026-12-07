@@ -63,6 +63,7 @@ vitest_bin.vitest_test(
         "push_test": ["elicitations/push.spock", "elicitations/notification-actions.spock", "elicitations/notification-replies.spock", "elicitations/account-access.spock"],
         "linux_sudo_input": ["elicitations/linux-sudo-input.spock"],
         "recovery_test": ["setup/restart-continuation.spock", "setup/pinned-sessions.spock"],
+        "cli_terminal_test": ["sessions/terminal-cli.spock"],
         "widgets_test": ["shares/widgets.spock"],
         "tools_ask_spock_test": ["elicitations/tools-ask.spock"],
     }.items()
