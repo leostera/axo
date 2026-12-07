@@ -138,6 +138,13 @@ pub const PARITY: &[Parity] = &[
         method::TERMINAL_AUTHORIZE,
         Remote::LocalOnly("human approval is bound to an exact local terminal process"),
     ),
+    #[cfg(unix)]
+    row(
+        method::TERMINAL_CREATE,
+        Remote::LocalOnly(
+            "creates a new external-terminal Session and scopes attachment to its creator",
+        ),
+    ),
     row(
         method::SESSION_PROMPT,
         Remote::Call("axo.remote.session.prompt"),

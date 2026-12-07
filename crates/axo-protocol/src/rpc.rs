@@ -108,6 +108,7 @@ pub mod method {
     pub const TERMINAL_WRITE: &str = "axo.terminal.write";
     pub const TERMINAL_SCREEN: &str = "axo.terminal.screen";
     pub const TERMINAL_AUTHORIZE: &str = "axo.terminal.authorize";
+    pub const TERMINAL_CREATE: &str = "axo.terminal.create";
     #[cfg(target_os = "linux")]
     pub const CLIENT_DESKTOP_OPEN: &str = "axo.client.desktop.open";
     pub const CLIENT_VIEWPORT_SET: &str = "axo.client.viewport.set";
@@ -182,6 +183,8 @@ pub mod method {
         TERMINAL_SCREEN,
         #[cfg(unix)]
         TERMINAL_AUTHORIZE,
+        #[cfg(unix)]
+        TERMINAL_CREATE,
         SESSION_PROMPT,
         SESSION_TIMER_CREATE,
         SESSION_TIMER_LIST,

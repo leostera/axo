@@ -102,7 +102,9 @@ async fn client(path: &Path) -> Result<Client, Failure> {
 
 async fn prepare(path: &Path, requested: Option<SessionId>) -> Result<SessionRecord, Failure> {
     let mut client = client(path).await?;
-    if !client.supports(rpc::method::TERMINAL_AUTHORIZE) {
+    if !client.supports(rpc::method::TERMINAL_AUTHORIZE)
+        || !client.supports(rpc::method::TERMINAL_CREATE)
+    {
         return Err(Failure::transport(
             "this daemon does not support external terminal Sessions yet; update Axo through its normal safe workflow. No Session was created",
         ));
@@ -131,7 +133,7 @@ async fn prepare(path: &Path, requested: Option<SessionId>) -> Result<SessionRec
         None => {
             let folder = std::fs::canonicalize(std::env::current_dir()?)?;
             client
-                .create_session(rpc::SessionLocation::InFolder(folder).into())
+                .create_terminal_session(rpc::SessionLocation::InFolder(folder).into())
                 .await
                 .map_err(|error| {
                     Failure::transport(format!(

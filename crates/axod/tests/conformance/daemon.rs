@@ -35,6 +35,32 @@ fn terminal_authorization_preserves_managed_session_and_human_answer_boundaries(
     let source = axod.new_session();
     let target = axod.new_session();
     let agent = axod.agent(&source["id"]);
+    let count = axod.sessions().len();
+    assert_eq!(
+        agent.err("axo.terminal.create", json!({})).code,
+        NOT_THAT_SESSION
+    );
+    assert_eq!(
+        axod.sessions().len(),
+        count,
+        "managed terminal creation must fail before mutation"
+    );
+    let terminal = axod.ok("axo.terminal.create", json!({}));
+    let pane = terminal["shells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["role"] == "pi")
+        .unwrap();
+    assert_eq!(
+        axod.err(
+            "axo.terminal.input",
+            json!({"sessionId":terminal["id"],"shellId":pane["id"],"sequence":1,"data":"eA=="})
+        )
+        .code,
+        NOT_THAT_SESSION,
+        "an attachment grant is not general RPC input authority"
+    );
     assert_eq!(
         agent.ok("axo.terminal.authorize", json!({"sessionId":source["id"]}))["accepted"],
         true

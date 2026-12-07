@@ -9,6 +9,24 @@ impl Client {
         &mut self,
         request: rpc::CreateSession,
     ) -> Result<SessionRecord, Error> {
+        self.create_session_using(rpc::method::SESSION_CREATE, request)
+            .await
+    }
+
+    /// Explicit external-terminal creation, with a grant only for its creating process.
+    pub async fn create_terminal_session(
+        &mut self,
+        request: rpc::CreateSession,
+    ) -> Result<SessionRecord, Error> {
+        self.create_session_using(rpc::method::TERMINAL_CREATE, request)
+            .await
+    }
+
+    async fn create_session_using(
+        &mut self,
+        method: &str,
+        request: rpc::CreateSession,
+    ) -> Result<SessionRecord, Error> {
         let source = match &request.location {
             rpc::SessionLocation::InFolder(path) if !path.is_absolute() => {
                 return Err(Error::Input(
@@ -20,7 +38,7 @@ impl Client {
         };
         let params = serde_json::to_value(request)
             .map_err(|_| Error::Input("Session creation parameters cannot be encoded".into()))?;
-        let record = self.call_typed(rpc::method::SESSION_CREATE, params).await?;
+        let record = self.call_typed(method, params).await?;
         let record = self.check_session_response(record)?;
         if source == Some(record.id) {
             return Err(

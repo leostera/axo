@@ -753,6 +753,11 @@ pub static OPERATIONS: &[Operation] = &[
 pub const EXCLUDED: &[(&str, &str)] = &[
     #[cfg(unix)]
     (
+        method::TERMINAL_CREATE,
+        "Bare interactive terminal creation; ordinary background creation grants no attachment",
+    ),
+    #[cfg(unix)]
+    (
         method::TERMINAL_AUTHORIZE,
         "Interactive terminal attachment approval; never human-answer authority",
     ),

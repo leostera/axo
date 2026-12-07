@@ -133,6 +133,21 @@ fn add<P, R, F, Fut>(
     });
 }
 
+async fn create_record(
+    core: &Arc<Core>,
+    request: rpc::CreateSession,
+) -> Result<axo_protocol::SessionRecord, RpcError> {
+    crate::sessions::create(core, request)
+        .await
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {
+                invalid_params(&error.to_string())
+            }
+            io::ErrorKind::PermissionDenied => invalid_params("Axo cannot open that folder"),
+            _ => internal_rpc_error(error),
+        })
+}
+
 impl Extension for Sessions {
     fn name(&self) -> &'static str {
         "sessions"
@@ -511,22 +526,18 @@ impl Extension for Sessions {
             core,
             method::SESSION_CREATE,
             "expected {folder} or {like}, or no parameters",
+            |core, request: rpc::CreateSession| async move { create_record(&core, request).await },
+        );
+        add(
+            handler,
+            core,
+            method::TERMINAL_CREATE,
+            "expected {folder} or {like}, or no parameters",
             |core, request: rpc::CreateSession| async move {
-                let creator = crate::terminal_clients::creator(&core, &axo_ipc::peer::current());
-                let record = crate::sessions::create(&core, request)
-                    .await
-                    .map_err(|error| match error.kind() {
-                        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {
-                            invalid_params(&error.to_string())
-                        }
-                        io::ErrorKind::PermissionDenied => {
-                            invalid_params("Axo cannot open that folder")
-                        }
-                        _ => internal_rpc_error(error),
-                    })?;
-                if let Some(process) = creator {
-                    let _ = crate::terminal_clients::register(core, process, record.id).await;
-                }
+                let creator = crate::terminal_clients::creator(&core, &axo_ipc::peer::current())
+                    .ok_or_else(crate::callers::not_that_session)?;
+                let record = create_record(&core, request).await?;
+                let _ = crate::terminal_clients::register(core, creator, record.id).await;
                 Ok(record)
             },
         );

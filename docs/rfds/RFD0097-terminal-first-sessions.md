@@ -91,8 +91,10 @@ An external CLI is not the person or a managed pane. A trusted listener check al
 cannot authorize its attachment. Never treat its signature, a fabricated PTY or
 self-reported context as signed-app/human authority.
 
-The creating external process receives a narrow in-memory attachment grant for
-only the newly created Session, bound to the kernel PID and birth time. A known
+Explicit `axo.terminal.create` reuses daemon Session creation and gives its external
+caller a narrow in-memory attachment grant for only that new Session, bound to
+kernel PID and birth time. Ordinary `axo.session.create` remains background creation
+and grants no attachment authority; existing unsigned-outsider regressions stay intact. A known
 managed caller never gains a foreign grant through creation. Bare `axo` therefore
 still creates and attaches without a chooser or approval dialog.
 
