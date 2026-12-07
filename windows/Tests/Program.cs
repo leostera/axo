@@ -53,6 +53,20 @@ var pipe = "Axo-Test-" + Guid.NewGuid();
 var client = new DaemonClient(pipe);
 await using var relay = live ? null : await RelayFixture.StartAsync();
 Process? daemon = null;
+var daemonDiagnostics = new Queue<string>();
+void RecordDaemonDiagnostic(object sender, DataReceivedEventArgs line)
+{
+    if (line.Data is null) return;
+    lock (daemonDiagnostics)
+    {
+        daemonDiagnostics.Enqueue(line.Data[..Math.Min(line.Data.Length, 2048)]);
+        while (daemonDiagnostics.Count > 32) daemonDiagnostics.Dequeue();
+    }
+}
+string DaemonDiagnostics()
+{
+    lock (daemonDiagnostics) return string.Join(Environment.NewLine, daemonDiagnostics);
+}
 int assertions = 0;
 void Assert(bool condition, string name) { if (!condition) throw new Exception("FAIL: " + name); assertions++; Console.WriteLine("PASS: " + name); }
 Process Start()
@@ -61,17 +75,25 @@ Process Start()
     foreach (var a in new[] { "--pipe", @"\\.\pipe\" + pipe, "--server-dir", server, "--codex", codexPath }) start.ArgumentList.Add(a);
     if(relay is not null){start.ArgumentList.Add("--relay-url");start.ArgumentList.Add(relay.Origin);}
     var process=Process.Start(start)!;
+    process.OutputDataReceived += RecordDaemonDiagnostic;
+    process.ErrorDataReceived += RecordDaemonDiagnostic;
     process.BeginOutputReadLine();process.BeginErrorReadLine();
     return process;
 }
 async Task Ready()
 {
+    Exception? lastFailure = null;
     for (int i = 0; i < 30; i++)
     {
         try { await client.CallAsync("axo.daemon.health"); return; }
-        catch { if (daemon!.HasExited) throw new Exception("Daemon failed to start: " + daemon.ExitCode); await Task.Delay(100); }
+        catch (Exception error) when (error is IOException or TimeoutException or OperationCanceledException)
+        {
+            lastFailure = error;
+            if (daemon!.HasExited) throw new Exception($"Fixture daemon exited with {daemon.ExitCode}: {DaemonDiagnostics()}", error);
+            await Task.Delay(100);
+        }
     }
-    throw new Exception("Daemon startup timed out");
+    throw new Exception("Fixture daemon startup timed out: " + DaemonDiagnostics(), lastFailure);
 }
 async Task<JsonElement> Status(string id, string expected)
 {
