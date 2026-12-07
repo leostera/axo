@@ -93,7 +93,7 @@ node_test(
     concurrency = 1,
     data = _BROWSER_DATA,
     tags = ["manual", "no-sandbox", "requires-browser"],
-    tests = ["test/shared-session.test.mjs", "test/markdown-math.test.mjs"],
+    tests = ["test/shared-session.test.mjs", "test/markdown-math.test.mjs", "test/markdown-links.test.mjs"],
     tests_in_data = True,
 )
 
@@ -165,6 +165,7 @@ node_test(
         "test/conversation.test.mjs",
         "test/shared-session.test.mjs",
         "test/markdown-math.test.mjs",
+        "test/markdown-links.test.mjs",
         "test/slash-menu.test.mjs",
         "test/tools.test.mjs",
         "test/webview.test.mjs",

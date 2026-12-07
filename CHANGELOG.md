@@ -8,6 +8,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## Web: automatic links (2026-12-07)
+
+- Plain HTTP/HTTPS URLs and `www.` addresses are clickable in live conversations and shared-session pages. Sentence punctuation stays outside the link; code and math remain literal, and explicit links do not contain nested links.
+- Web only. Native app builds and the Mac download remain unchanged.
+
 ## 0.107 (Mac app build 375, axod 120; Linux preview)
 
 - Closing or replacing a Mac terminal surface no longer waits for an unread input queue to drain. New macOS PTY masters are nonblocking before they are shared with Ghostty; child programs retain blocking standard streams and input errors stay visible.

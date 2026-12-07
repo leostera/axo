@@ -160,7 +160,7 @@ function fit(row: string[], columns: number): string[] {
 /**
  * A run of a line with one look: plain, code, math, or bold, italic and links holding runs of their
  * own (`**`x`**`, `[`file`](url)`). Links are kept for http and https only; any other target
- * (a relative path, `javascript:`) leaves just the label.
+ * (a relative path, `javascript:`) leaves just the label. Plain web URLs are linked too.
  */
 export type InlineSpan =
   | MathSpan
@@ -170,7 +170,34 @@ export type InlineSpan =
   | { kind: "emphasis"; children: InlineSpan[] }
   | { kind: "link"; children: InlineSpan[]; href: string };
 
-const inlinePattern = /\*\*(.+?)\*\*|__(.+?)__|\*([^*\s](?:[^*]*[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_]*[^_\s])?)_(?![\w])|(?<!\\)\[([^\]]+)\]\(([^)\s]+)\)/dg;
+const inlinePattern = /\*\*(.+?)\*\*|__(.+?)__|\*([^*\s](?:[^*]*[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_]*[^_\s])?)_(?![\w])|(?<!\\)\[([^\]]+)\]\(([^)\s]+)\)|(?<![\p{L}\p{N}_@:/\\])((?:https?:\/\/|www\.)[^\s<>"'`\uFFFC\u0000-\u0020\u007f]+)/dgiu;
+
+/** Keep sentence punctuation outside links, but retain balanced URL/IPv6 delimiters. */
+function webLink(source: string): { text: string; href: string } | undefined {
+  const closing = new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
+  const surplus = new Map([[")", 0], ["]", 0], ["}", 0]]);
+  for (const character of source) {
+    const close = closing.get(character);
+    if (close) surplus.set(close, surplus.get(close)! - 1);
+    else if (surplus.has(character)) surplus.set(character, surplus.get(character)! + 1);
+  }
+  let end = source.length;
+  while (end > 0) {
+    const last = source[end - 1]!;
+    if (/[.,;:!?]/.test(last)) end -= 1;
+    else if ((surplus.get(last) ?? 0) > 0) {
+      surplus.set(last, surplus.get(last)! - 1);
+      end -= 1;
+    } else break;
+  }
+  const text = source.slice(0, end);
+  const href = /^www\./i.test(text) ? `https://${text}` : text;
+  try {
+    const url = new URL(href);
+    if (!["http:", "https:"].includes(url.protocol) || !url.hostname) return;
+  } catch { return; }
+  return { href, text };
+}
 
 export function inlineSpans(text: string): InlineSpan[] {
   const { mask, atoms } = maskInline(text);
@@ -190,22 +217,31 @@ export function inlineSpans(text: string): InlineSpan[] {
     if (start < end) spans.push({ kind: "text", text: text.slice(start, end) });
   }
 
-  function parse(start: number, end: number): InlineSpan[] {
+  function parse(start: number, end: number, allowLinks = true): InlineSpan[] {
     const spans: InlineSpan[] = [];
     let last = start;
     for (const match of mask.slice(start, end).matchAll(inlinePattern)) {
-      const [whole, strong, strongAlt, emphasis, emphasisAlt, label] = match.indices!;
+      const [whole, strong, strongAlt, emphasis, emphasisAlt, label, , automatic] = match.indices!;
       const at = start + whole![0];
       const after = start + whole![1];
+      if (automatic) {
+        const link = allowLinks && webLink(text.slice(at, after));
+        if (link) {
+          appendPlain(spans, last, at);
+          spans.push({ kind: "link", href: link.href, children: [{ kind: "text", text: link.text }] });
+          last = at + link.text.length;
+        }
+        continue;
+      }
       const href = label && text.slice(start + match.indices![6]![0], start + match.indices![6]![1]);
       // The mask is for labels and prose, not link destinations.
       if (href && /[)\s]/.test(href)) continue;
       appendPlain(spans, last, at);
       const child = strong ?? strongAlt ?? emphasis ?? emphasisAlt ?? label!;
-      const children = parse(start + child[0], start + child[1]);
+      const children = parse(start + child[0], start + child[1], allowLinks && !label);
       if (strong || strongAlt) spans.push({ kind: "strong", children });
       else if (emphasis || emphasisAlt) spans.push({ kind: "emphasis", children });
-      else if (href && /^https?:\/\//i.test(href)) spans.push({ kind: "link", children, href });
+      else if (allowLinks && href && /^https?:\/\//i.test(href)) spans.push({ kind: "link", children, href });
       else spans.push(...children);
       last = after;
     }

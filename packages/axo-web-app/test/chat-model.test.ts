@@ -164,6 +164,39 @@ test("inline links are kept only for http and https; other targets leave the lab
   ]);
 });
 
+test("plain web URLs become links without swallowing prose punctuation", () => {
+  assert.deepEqual(inlineSpans("See https://example.com/docs?q=one&lang=en#here, then www.example.org."), [
+    { kind: "text", text: "See " },
+    { kind: "link", href: "https://example.com/docs?q=one&lang=en#here", children: [{ kind: "text", text: "https://example.com/docs?q=one&lang=en#here" }] },
+    { kind: "text", text: ", then " },
+    { kind: "link", href: "https://www.example.org", children: [{ kind: "text", text: "www.example.org" }] },
+    { kind: "text", text: "." },
+  ]);
+  for (const url of ["https://en.wikipedia.org/wiki/Function_(mathematics)", "http://localhost:3000/a_b", "https://example.com/a*b*c", "https://[::1]:8080/a"]) {
+    assert.deepEqual(inlineSpans("(" + url + ")."), [
+      { kind: "text", text: "(" },
+      { kind: "link", href: url, children: [{ kind: "text", text: url }] },
+      { kind: "text", text: ")." },
+    ], url);
+  }
+});
+
+test("automatic links preserve formatting, code and math without nesting anchors", () => {
+  assert.deepEqual(inlineSpans("**https://example.com/a_b**"), [
+    { kind: "strong", children: [{ kind: "link", href: "https://example.com/a_b", children: [{ kind: "text", text: "https://example.com/a_b" }] }] },
+  ]);
+  assert.deepEqual(inlineSpans("[https://label.example](https://target.example)"), [
+    { kind: "link", href: "https://target.example", children: [{ kind: "text", text: "https://label.example" }] },
+  ]);
+  assert.deepEqual(inlineSpans("`https://code.example` $https://math.example$"), [
+    { kind: "code", text: "https://code.example" }, { kind: "text", text: " " },
+    { kind: "math", text: "https://math.example", source: "$https://math.example$" },
+  ]);
+  for (const text of ["javascript:alert(1)", "javascript:https://example.com", "file:///tmp/example", "ftp://www.example.com", "name@www.example.com", "https://", "www."]) {
+    assert.deepEqual(inlineSpans(text), [{ kind: "text", text }], text);
+  }
+});
+
 test("bold and italics hold code and links, as replies write them", () => {
   assert.deepEqual(inlineSpans("**`agent` Worker** — *very* nice, snake_case_name stays"), [
     { kind: "strong", children: [{ kind: "code", text: "agent" }, { kind: "text", text: " Worker" }] },
