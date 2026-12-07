@@ -12,6 +12,7 @@ use support::Axod;
 
 const INVALID_PARAMS: i64 = -32602;
 const METHOD_NOT_FOUND: i64 = -32601;
+const NOT_CONNECTED: i64 = -32024;
 
 /// Sends raw bytes on a fresh connection and reads one response line.
 fn raw(axod: &Axod, line: &str) -> Value {
@@ -61,13 +62,23 @@ fn agents_lists_every_agent_with_its_capabilities() {
     let axod = Axod::start();
     let listed = axod.ok("axo.agents.list", json!({}));
     let agents = listed["agents"].as_array().expect("an agents array");
-    let names: Vec<&str> = agents.iter().filter_map(|agent| agent["agent"].as_str()).collect();
-    assert_eq!(names, ["pi", "codex", "opencode", "claude-code"], "{listed}");
+    let names: Vec<&str> = agents
+        .iter()
+        .filter_map(|agent| agent["agent"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["pi", "codex", "opencode", "claude-code"],
+        "{listed}"
+    );
     for agent in agents {
         let installed = agent["installed"].as_bool().expect("installed");
         assert_eq!(agent["version"].is_string(), installed, "{agent}");
         assert_eq!(agent["problem"].is_string(), !installed, "{agent}");
-        assert!(agent["capabilities"]["deliveries"]["followUp"].is_boolean(), "{agent}");
+        assert!(
+            agent["capabilities"]["deliveries"]["followUp"].is_boolean(),
+            "{agent}"
+        );
     }
     assert_eq!(agents[3]["capabilities"]["deliveries"]["steer"], false);
     let refused = axod.err("axo.agents.list", json!({ "surprise": true }));
@@ -78,7 +89,11 @@ fn agents_lists_every_agent_with_its_capabilities() {
 #[cfg(target_os = "linux")]
 fn desktop_launch_rejects_caller_supplied_programs_and_identity() {
     let axod = Axod::start();
-    for params in [json!({"program":"/bin/sh"}), json!({"pid":std::process::id()}), json!({"approved":true})] {
+    for params in [
+        json!({"program":"/bin/sh"}),
+        json!({"pid":std::process::id()}),
+        json!({"approved":true}),
+    ] {
         let refused = axod.err("axo.client.desktop.open", params);
         assert_eq!(refused.code, INVALID_PARAMS, "{refused:?}");
     }
@@ -207,6 +222,64 @@ fn runtime_timers_are_owned_cancellable_and_not_restored() {
         axod.agent(&session["id"])
             .ok("axo.session.timer.list", json!({"fromSessionId":owner}))["timers"],
         json!([])
+    );
+}
+
+#[test]
+fn session_media_requires_its_own_agent_and_refuses_unlinked_uploads() {
+    let axod = Axod::start();
+    let session = axod.new_session();
+    let other = axod.new_session();
+    let owner = &session["id"];
+    let attachment = json!({"sessionId":owner,"path":"fixture.txt"});
+    let images = json!({"sessionId":owner,"images":[{"entryId":"image-fixture","index":0}]});
+    let page = json!({"sessionId":owner,"name":"fixture.html","html":"<p>private fixture</p>"});
+    for refused in [
+        axod.err("axo.session.attachment.store", attachment.clone()),
+        axod.err("axo.session.share.images.store", images.clone()),
+        axod.err("axo.session.webview.store", page.clone()),
+        axod.agent(&other["id"])
+            .err("axo.session.attachment.store", attachment.clone()),
+        axod.agent(&other["id"])
+            .err("axo.session.share.images.store", images.clone()),
+        axod.agent(&other["id"])
+            .err("axo.session.webview.store", page.clone()),
+    ] {
+        assert_eq!(refused.code, NOT_THAT_SESSION, "{refused:?}");
+    }
+    // Fake Pi binds its transcript identity before its first turn creates the file.
+    // Pin a valid owned image record so this test reaches unlinked-upload admission,
+    // rather than weakening the production transcript/locator checks.
+    let transcript = std::path::Path::new(session["piSessionFile"].as_str().unwrap());
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let header = json!({"type":"session","version":3,"id":session["piSessionId"],"timestamp":"2026-12-07T00:00:00Z","cwd":session["folder"]});
+    let image = json!({"type":"message","id":"image-fixture","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jp1sAAAAASUVORK5CYII="}]}});
+    std::fs::write(transcript, format!("{header}\n{image}\n")).unwrap();
+    let agent = axod.agent(owner);
+    let outside = axod.directory.join("outside.txt");
+    std::fs::write(&outside, "synthetic private fixture").unwrap();
+    let refused = agent.err(
+        "axo.session.attachment.store",
+        json!({"sessionId":owner,"path":outside}),
+    );
+    assert_eq!(refused.code, INVALID_PARAMS);
+    assert_eq!(
+        refused.message,
+        "Attachment must be inside the Session folder"
+    );
+    std::fs::write(axod.home().join("fixture.txt"), "synthetic private fixture").unwrap();
+    let refused = agent.err("axo.session.attachment.store", attachment);
+    assert_eq!(refused.code, INVALID_PARAMS);
+    assert_eq!(refused.message, "Account is not connected");
+    let refused = agent.err("axo.session.share.images.store", images);
+    assert_eq!(refused.code, INVALID_PARAMS);
+    assert_eq!(refused.message, "Account is not connected");
+    let refused = agent.err("axo.session.webview.store", page);
+    assert_eq!(refused.code, NOT_CONNECTED);
+    assert!(refused.message.contains("not connected"));
+    assert_eq!(
+        std::fs::read_to_string(outside).unwrap(),
+        "synthetic private fixture"
     );
 }
 

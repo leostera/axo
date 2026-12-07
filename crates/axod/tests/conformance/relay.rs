@@ -1254,7 +1254,14 @@ fn the_local_bridge_resolves_its_own_published_snapshot_and_checks_the_peer_repl
     );
     let parent_bytes = axod.wait_for("the source reply and transcript to settle", || {
         let bytes = std::fs::read_to_string(parent_file).ok()?;
-        (bytes.contains("A real parent turn")
+        // Fake Pi may announce ready before its last JSONL write is complete. Pin a
+        // complete fixture snapshot, not a transient prefix of its assistant record.
+        let complete = bytes.ends_with('\n')
+            && bytes
+                .lines()
+                .all(|line| serde_json::from_str::<Value>(line).is_ok());
+        (complete
+            && bytes.contains("A real parent turn")
             && bytes.contains("\"role\":\"assistant\"")
             && the_session(&axod, &source)["status"] == "ready")
             .then_some(bytes)
@@ -1346,6 +1353,37 @@ fn the_local_bridge_resolves_its_own_published_snapshot_and_checks_the_peer_repl
     assert_eq!(std::fs::read_to_string(parent_file).unwrap(), parent_bytes);
     assert_eq!(logged(&axod, "STARTED:"), 1, "{}", axod.pi_log());
     assert_eq!(logged(&axod, "SENT:"), 1, "{}", axod.pi_log());
+}
+
+#[test]
+fn share_reconciliation_is_read_only_and_forwards_the_publication_identity() {
+    let hub = FakeHub::start();
+    let (axod, target) = linked(&hub, Pi::Fake);
+    hub.respond("axo.host.share.lookup", Answer::Result(Value::Null));
+    assert_eq!(
+        axod.ok(
+            "axo.session.share.lookup",
+            json!({"publicationId":"unpublished-fixture"})
+        ),
+        Value::Null
+    );
+    let request = hub.wait_for_request("axo.host.share.lookup");
+    assert_eq!(
+        request["params"],
+        json!({
+            "hostId":target["hostId"], "hostGeneration":target["hostGeneration"],
+            "publicationId":"unpublished-fixture"
+        })
+    );
+    let refused = axod.err(
+        "axo.session.share.lookup",
+        json!({"publicationId":"unpublished-fixture","approved":true}),
+    );
+    assert_eq!(refused.code, -32602);
+    assert!(
+        hub.received("axo.host.share.publish").is_empty(),
+        "lookup must not publish"
+    );
 }
 
 #[test]
