@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.107 (Mac app build 374, axod 118)
+
+- An older running Axo cannot register or restart a helper from a bundle replaced on disk. It stops waiting for its old helper build and offers to finish updating the app instead; Sessions and the newer daemon are left running.
+- Daemon health rechecks now detect build changes. A healthy newer daemon takes precedence over stale launchd failure state, including before initial registration, so opening an older app does not silently replace it.
+- The mismatch screen offers Update Axo rather than a daemon downgrade. Relaunches keep the installation destination across the swap and refuse a missing or wrong-build frontend.
+- Add mismatch and replacement-race regressions to the mandatory release gates. An unavailable optional remote cache can be bypassed by running the same gates locally, without skipping tests.
+- iPhone/iPad, Watch, Linux, Windows and web deliverables are unchanged and are not republished or restarted for this Mac repair.
+
 ## 0.106 (Linux and Windows previews, axod 118)
 
 - Refresh the native Linux and Windows builds from the current shared core. These remain platform previews, not full Mac feature parity.
