@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.106 (Linux and Windows previews, axod 118)
+
+- Refresh the native Linux and Windows builds from the current shared core. These remain platform previews, not full Mac feature parity.
+- Windows file attachments can be up to 5 GiB. Copies stream through a bounded buffer into complete, content-hashed local snapshots, so queued messages retain their original files without loading them into RAM. Videos remain local file references for Codex, not inline images or public uploads.
+- Repair Windows native test/build integration for the current relay cancellation contract and wait for queued attachment turns before starting the next fixture turn.
+- Mac, iPhone/iPad and production web behavior are unchanged; their existing releases are not republished or restarted for this update.
+
 ## 0.105 (Mac app build 373, axod 117; iPhone and iPad build 98; web)
 
 - Files can be up to 5 GiB (was 100 MiB). Web, iPhone/iPad and the Mac upload anything over 100 MiB in 32 MiB parts that resume after a dropped connection, read from disk rather than memory, and the cloud verifies the whole file's SHA-256 before storing it.

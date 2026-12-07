@@ -1,9 +1,9 @@
 {
-  "version": "0.105",
+  "version": "0.106",
   "builds": {
     "mac": 373,
     "phone": 98,
-    "axod": 117
+    "axod": 118
   },
   "apple": {
     "team": "RGH6S9S55G",
