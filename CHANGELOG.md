@@ -8,7 +8,7 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
-## 0.107 (Mac app build 374, axod 118)
+## 0.107 (Mac app build 374, axod 119)
 
 - An older running Axo cannot register or restart a helper from a bundle replaced on disk. It stops waiting for its old helper build and offers to finish updating the app instead; Sessions and the newer daemon are left running.
 - Daemon health rechecks now detect build changes. A healthy newer daemon takes precedence over stale launchd failure state, including before initial registration, so opening an older app does not silently replace it.
