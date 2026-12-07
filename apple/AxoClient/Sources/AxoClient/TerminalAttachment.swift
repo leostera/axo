@@ -8,7 +8,8 @@ import Foundation
 /// carries the replay followed by live output until the shell's PTY reaches end of file.
 /// `ptyDescriptor` is the PTY master, for input, resizing and termios/foreground queries only;
 /// reading it would steal output from Axod, and changing its file status flags would affect
-/// Axod's own descriptor because the open file description is shared.
+/// Axod's own descriptor because the open file description is shared. New macOS masters are
+/// made nonblocking by Axod before sharing, so Ghostty's kqueue writer remains cancellable.
 ///
 /// The attachment owns both descriptors until `close()`. Ghostty duplicates them when a surface
 /// adopts them, so callers close the attachment right after handing it over.

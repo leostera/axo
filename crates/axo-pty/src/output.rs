@@ -408,10 +408,10 @@ enum Read {
     Failed,
 }
 
-/// Reads what the master has now, without ever waiting for more. The master stays blocking
-/// (clients share its file description), so it is read only when poll says, at this moment,
-/// that there is something or that it hung up: a blocking read on a runtime worker would hold
-/// up every task queued behind it (the relay's, for one) until the shell printed again.
+/// Reads what the master has now, without ever waiting for more. Linux masters stay blocking,
+/// while macOS masters are created nonblocking before any client receives their description.
+/// In either case only read when poll reports data or hangup: a blocking read on a runtime
+/// worker would hold up unrelated tasks until the shell printed again.
 fn read_ready(fd: RawFd, buffer: &mut [u8]) -> Read {
     loop {
         if !has_more(fd) {

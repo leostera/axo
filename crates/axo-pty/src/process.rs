@@ -267,11 +267,30 @@ pub(crate) fn open_pty(size: WindowSize) -> io::Result<OpenedPty> {
     {
         return Err(step_error("TIOCSWINSZ"));
     }
+    // Set the master's policy while we are still its only owner. The embedded kqueue writer
+    // must be able to return WouldBlock, or surface teardown can join a thread stuck in write.
+    // The child uses the separate slave description, whose blocking behavior stays unchanged.
+    #[cfg(target_os = "macos")]
+    prepare_master_for_embedding(&master)?;
     Ok(OpenedPty {
         master,
         slave,
         device,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_master_for_embedding(master: &OwnedFd) -> io::Result<()> {
+    // SAFETY: the new master is owned here and has not been shared with a pump or client.
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(step_error("F_GETFL master"));
+    }
+    // SAFETY: only this newly-created master's status flags change; the slave is independent.
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(step_error("F_SETFL master"));
+    }
+    Ok(())
 }
 
 /// XNU's "redrive open" (`sys/errno.h`): the kernel lost a race allocating the PTY and gave up
@@ -501,7 +520,7 @@ pub fn write_all(fd: RawFd, mut bytes: &[u8], timeout: Duration) -> io::Result<(
             let error = io::Error::last_os_error();
             match error.kind() {
                 io::ErrorKind::Interrupted => continue,
-                // An attached client may have set O_NONBLOCK on the shared PTY file description.
+                // macOS masters start nonblocking; never change flags after the owner shares them.
                 io::ErrorKind::WouldBlock => {
                     #[cfg(target_os = "linux")]
                     {
@@ -576,6 +595,85 @@ mod tests {
         let descriptor = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFD) };
         assert!(status >= 0 && descriptor >= 0);
         (status, descriptor)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_master_is_nonblocking_before_it_is_shared() {
+        let pty = open_pty(WindowSize::DEFAULT).unwrap();
+        // SAFETY: these calls query descriptors owned by this private PTY fixture.
+        let master_flags = unsafe { libc::fcntl(pty.master.as_raw_fd(), libc::F_GETFL) };
+        let slave_flags = unsafe { libc::fcntl(pty.slave.as_raw_fd(), libc::F_GETFL) };
+        let close_flags = unsafe { libc::fcntl(pty.master.as_raw_fd(), libc::F_GETFD) };
+        assert!(master_flags >= 0 && slave_flags >= 0 && close_flags >= 0);
+        assert_ne!(
+            master_flags & libc::O_NONBLOCK,
+            0,
+            "kqueue writes must never enter a blocking syscall"
+        );
+        assert_eq!(
+            slave_flags & libc::O_NONBLOCK,
+            0,
+            "the child still gets blocking standard streams"
+        );
+        assert_ne!(close_flags & libc::FD_CLOEXEC, 0);
+        let attached = pty.master.try_clone().unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(attached.as_raw_fd(), libc::F_GETFL) },
+            master_flags
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_full_terminal_input_reports_backpressure_without_blocking() {
+        let pty = open_pty(WindowSize::DEFAULT).unwrap();
+        let fd = pty.master.as_raw_fd();
+        // Fail before any write on an old blocking master: a regression cannot strand libtest.
+        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(before & libc::O_NONBLOCK, 0);
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        let mut settings = unsafe { settings.assume_init() };
+        unsafe { libc::cfmakeraw(&mut settings) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(pty.slave.as_raw_fd(), libc::TCSANOW, &settings) },
+            0
+        );
+        let chunk = [b'x'; 16 * 1024];
+        let mut written = 0usize;
+        loop {
+            assert!(
+                written < 4 * 1024 * 1024,
+                "the private input queue never filled"
+            );
+            let count = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
+            assert!(count > 0);
+            written += count as usize;
+        }
+        assert!(written > 0);
+        // XNU may add internal status bits after the first write. Compare the shared flags
+        // immediately around write_all, not before the fixture filled its input queue.
+        // SAFETY: fd remains owned by this private master throughout both queries.
+        let full_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(full_flags & libc::O_NONBLOCK, 0);
+        let started = Instant::now();
+        let error = write_all(fd, b"late", Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) }, full_flags);
     }
 
     #[cfg(target_os = "linux")]

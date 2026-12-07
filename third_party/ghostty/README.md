@@ -15,7 +15,11 @@ reader, so a surface must not spawn a process or read the PTY itself:
   live bytes). End of file is reported as a child exit.
 - Input, resizes and termios/foreground queries go to `external_pty_fd`, the
   PTY master Axod passed over `SCM_RIGHTS`. Its file status flags are never
-  changed, because the open file description is shared with Axod.
+  changed by the surface, because the open file description is shared with Axod.
+  Axod creates macOS masters nonblocking before sharing them: libxev's kqueue
+  writer otherwise enters a blocking `write`, preventing its stop notification
+  from being processed and hanging the UI's surface-free join. The slave kept
+  by the terminal program remains blocking. Linux's master policy is unchanged.
 - The surface duplicates both descriptors; the caller keeps the originals.
 - `initial_width`/`initial_height` (pixels) replace the 800x600 placeholder a
   surface starts with. The output stream is parsed as soon as the surface

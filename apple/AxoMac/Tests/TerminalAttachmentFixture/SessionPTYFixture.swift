@@ -5,7 +5,7 @@ import Foundation
 /// axod's real attach socket from the process tree the daemon started for this Session.
 struct SessionPTYFixture: Codable {
   enum Operation: String, Codable {
-    case app, exit, command, unlaidOut, replay, hidden, reject
+    case app, exit, command, unlaidOut, replay, hidden, reject, backpressure
   }
 
   static let success = "AXO_SESSION_PTY_FIXTURE_OK"

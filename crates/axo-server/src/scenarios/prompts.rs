@@ -471,6 +471,8 @@ async fn blocked_input_scenario() {
     let terminal = pane(&record, PaneRole::Terminal);
     // A paste larger than a PTY holds for a program that doesn't read it.
     let paste = large_terminal_paste();
+    #[cfg(target_os = "macos")]
+    let input_started = Instant::now();
     let stuck = {
         let core = std::sync::Arc::clone(&fixture.core);
         tokio::spawn(async move { ops::write_input(&core, record.id, terminal, 0, paste).await })
@@ -497,6 +499,7 @@ async fn blocked_input_scenario() {
     .expect("another pane and its Session must remain responsive")
     .unwrap();
 
+    #[cfg(not(target_os = "macos"))]
     let started = Instant::now();
     let refused = tokio::time::timeout(
         TERMINAL_INPUT_WRITE_TIMEOUT + Duration::from_secs(2),
@@ -511,8 +514,27 @@ async fn blocked_input_scenario() {
     .await
     .expect("the waiting writer must respect its turn deadline")
     .unwrap_err();
-    assert_eq!(refused.kind(), io::ErrorKind::TimedOut, "{refused}");
-    assert!(started.elapsed() >= TERMINAL_INPUT_WRITE_TIMEOUT);
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(refused.kind(), io::ErrorKind::TimedOut, "{refused}");
+        assert!(started.elapsed() >= TERMINAL_INPUT_WRITE_TIMEOUT);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The nonblocking owner now times out the first write itself. It did not complete,
+        // so the waiting sequence 1 must be refused, not consumed after sequence 0 failed.
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+        assert!(input_started.elapsed() >= TERMINAL_INPUT_WRITE_TIMEOUT);
+        // Ticket release wakes the waiter before Tokio necessarily marks its predecessor's
+        // JoinHandle finished. Allow that scheduling turn, but never an unbounded write.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !stuck.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refused predecessor must settle without closing its pane");
+    }
 
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -525,6 +547,9 @@ async fn blocked_input_scenario() {
         .await
         .expect("the stuck write ended with its pane")
         .unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    #[cfg(not(target_os = "macos"))]
     assert!(ended.is_err());
     sessions::stop(&fixture.core).await;
 }

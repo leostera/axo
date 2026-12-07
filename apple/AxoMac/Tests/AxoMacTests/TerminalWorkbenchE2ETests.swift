@@ -29,6 +29,7 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
     case .unlaidOut: try await unlaidOut(shell)
     case .replay: try await replay(shell)
     case .hidden: try await hidden(shell)
+    case .backpressure: try await backpressuredSurface(shell)
     case .reject:
       XCTAssertThrowsError(try attach(to: shell)) {
         XCTAssertEqual($0 as? TerminalAttachmentError, .rejected(.notAllowed))
@@ -143,6 +144,61 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       let shell = try terminal(in: sessionID, of: model)
       try await daemon.run(.unlaidOut, for: shell, in: model)
     }
+  }
+
+  func testFreeingASurfaceWithBackpressuredInputDoesNotBlockTheMainThread() async throws {
+    try await withWorkbench { model, daemon in
+      let sessionID = try XCTUnwrap(model.selectedSessionID)
+      let shell = try terminal(in: sessionID, of: model)
+      // The existing finite Session worker bounds a broken surface-free join in its own process.
+      try await daemon.run(.backpressure, for: shell, in: model)
+      await model.refresh()
+      XCTAssertNotNil(model.shell(for: shell.id), "freeing the view never closes the daemon's pane")
+    }
+  }
+
+  private func backpressuredSurface(_ shell: TerminalShell) async throws {
+    let probe = try attach(to: shell)
+    defer { probe.close() }
+    // The real private shell becomes a program with blocking stdin that never reads it.
+    let ready = Data("AXO_BACKPRESSURE_READY".utf8)
+    try type("stty raw -echo; printf 'AXO_' && printf 'BACKPRESSURE_READY'; exec /bin/sleep 30\n", into: probe)
+    var received = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    let readyDeadline = ContinuousClock.now + .seconds(5)
+    while received.range(of: ready) == nil {
+      guard ContinuousClock.now < readyDeadline else { throw FixtureFailure(message: "the unread-input fixture never became ready") }
+      var poller = pollfd(fd: probe.outputDescriptor, events: Int16(POLLIN), revents: 0)
+      guard poll(&poller, 1, 100) > 0 else { continue }
+      let count = read(probe.outputDescriptor, &buffer, buffer.count)
+      guard count > 0 else { throw FixtureFailure(message: "the unread-input fixture ended") }
+      received.append(contentsOf: buffer[..<count])
+    }
+    let runtime = GhosttyRuntime()
+    XCTAssertNil(runtime.errorMessage)
+    let (_, view) = runtime.surfaces.presentation(
+      for: shell, initialSize: CGSize(width: 800, height: 600), onFocus: {},
+      onStatusChange: { _ in }, onSplit: { _ in }, onClose: {})
+    let attachDeadline = ContinuousClock.now + .seconds(5)
+    while view.surface == nil || view.connection != .connected {
+      if let failure = view.connection.failureMessage { throw FixtureFailure(message: failure) }
+      guard ContinuousClock.now < attachDeadline else { throw FixtureFailure(message: "the backpressure surface never attached") }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let surface = try XCTUnwrap(view.surface)
+    let paste = [UInt8](repeating: UInt8(ascii: "x"), count: 128 * 1024)
+    paste.withUnsafeBytes { bytes in
+      ghostty_surface_text(surface, bytes.baseAddress!.assumingMemoryBound(to: CChar.self), UInt(bytes.count))
+    }
+    // Let the writer reach the full queue. An old blocking master then strands the join;
+    // the outer finite worker fails rather than hanging the developer's XCTest process.
+    try await Task.sleep(for: .milliseconds(300))
+    let started = ContinuousClock.now
+    runtime.reconcileSurfaces(with: [])
+    XCTAssertLessThan(ContinuousClock.now - started, .seconds(1))
+    XCTAssertNil(view.surface)
+    XCTAssertNotEqual(fcntl(probe.ptyDescriptor, F_GETFL) & O_NONBLOCK, 0,
+      "the surface must preserve the owner's nonblocking master policy")
   }
 
   private func unlaidOut(_ shell: TerminalShell) async throws {
@@ -357,7 +413,7 @@ final class TerminalWorkbenchE2ETests: XCTestCase {
       window.contentView = host
       defer { window.close() }
 
-      func settle() {
+      @MainActor func settle() {
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         CATransaction.flush()
