@@ -178,15 +178,15 @@ function webLink(source: string): { text: string; href: string } | undefined {
   const surplus = new Map([[")", 0], ["]", 0], ["}", 0]]);
   for (const character of source) {
     const close = closing.get(character);
-    if (close) surplus.set(close, surplus.get(close)! - 1);
-    else if (surplus.has(character)) surplus.set(character, surplus.get(character)! + 1);
+    if (close) surplus.set(close, (surplus.get(close) ?? 0) - 1);
+    else if (surplus.has(character)) surplus.set(character, (surplus.get(character) ?? 0) + 1);
   }
   let end = source.length;
   while (end > 0) {
-    const last = source[end - 1]!;
+    const last = source.charAt(end - 1);
     if (/[.,;:!?]/.test(last)) end -= 1;
     else if ((surplus.get(last) ?? 0) > 0) {
-      surplus.set(last, surplus.get(last)! - 1);
+      surplus.set(last, (surplus.get(last) ?? 0) - 1);
       end -= 1;
     } else break;
   }
