@@ -24,6 +24,19 @@ class ToolBoundaries(unittest.TestCase):
                          ["bazel", "test", "//example:test", "--remote_cache="])
         self.assertIn("//apple/AxoDaemonManager:AxoDaemonManagerTests", release_gates.TESTS)
 
+    def test_local_cache_option_stays_before_program_arguments(self):
+        args = SimpleNamespace(no_remote_cache=True)
+        self.assertEqual(release_gates.bazel_command(args, "run", "//example:program", "--", "argument"),
+                         ["bazel", "run", "//example:program", "--remote_cache=", "--", "argument"])
+
+    def test_local_generator_disables_the_nested_cache_without_changing_normal_generation(self):
+        normal = SimpleNamespace(no_remote_cache=False)
+        local = SimpleNamespace(no_remote_cache=True)
+        self.assertEqual(release_gates.xcodeproj_arguments(normal), ["run", "//apple:xcodeproj"])
+        self.assertEqual(release_gates.bazel_command(local, *release_gates.xcodeproj_arguments(local)),
+                         ["bazel", "run", "//apple:xcodeproj", "--remote_cache=", "--",
+                          "--config=generator", "build --remote_cache= $_GENERATOR_LABEL_"])
+
     def test_permission_owner_metadata_does_not_turn_a_denial_into_a_grant(self):
         helper = Path("/Applications/Axo.app/Contents/Helpers/axod")
         report = {"processId": 42, "developerTools": "notGranted", "credential": "never emit", "screenRecording": "future-state"}

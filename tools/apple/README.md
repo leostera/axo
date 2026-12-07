@@ -28,7 +28,7 @@ SOURCE=$(git rev-parse HEAD)
 python3 tools/apple/release_gates.py --source "$SOURCE" --run-dir "$PRIVATE_BUILD_RUN"
 ```
 
-The gate runs Mac/mobile/Watch/companion/client tests, daemon/recovery tests, web menu/elicitation/browser tests, tooling checks, the signed full-family APNs gate, phone/tablet slash-menu UI tests and Xcode generation. It records `build-evidence.json` with the source, version/builds and SHA-256 of the actual Mac ZIP and full companion IPA. It rejects dirty/changing source and missing/skipped artifacts. Retain completed evidence; use a fresh directory for a new run. If the optional remote cache is unavailable, `--no-remote-cache` runs the same gates locally; it never skips tests or changes release/signing requirements.
+The gate runs Mac/mobile/Watch/companion/client tests, daemon/recovery tests, web menu/elicitation/browser tests, tooling checks, the signed full-family APNs gate, phone/tablet slash-menu UI tests and Xcode generation. It records `build-evidence.json` with the source, version/builds and SHA-256 of the actual Mac ZIP and full companion IPA. It rejects dirty/changing source and missing/skipped artifacts. Retain completed evidence; use a fresh directory for a new run. If the optional remote cache is unavailable, `--no-remote-cache` runs the same gates locally, including the Xcode generator's nested Bazel command; it never skips tests, edits global credentials/configuration or changes release/signing requirements.
 
 ## Sign and notarize the Mac app
 

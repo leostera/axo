@@ -43,7 +43,18 @@ def parse_args(argv=None):
 
 
 def bazel_command(args, *arguments):
-    return ["bazel", *arguments, *(["--remote_cache="] if args.no_remote_cache else [])]
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    cache = ["--remote_cache="] if args.no_remote_cache else []
+    return ["bazel", *arguments[:separator], *cache, *arguments[separator:]]
+
+
+def xcodeproj_arguments(args):
+    command = ["run", "//apple:xcodeproj"]
+    if args.no_remote_cache:
+        # rules_xcodeproj starts another Bazel. Forward the same local-cache choice
+        # through its supported generator command, not a global rc/credential edit.
+        command += ["--", "--config=generator", "build --remote_cache= $_GENERATOR_LABEL_"]
+    return command
 
 
 def artifact(repository, label, args):
@@ -83,7 +94,7 @@ def main(argv=None):
               "--test_filter=AxoMobileSlashMenuTests", "--local_test_jobs=1", "--test_output=errors")
         bazel("test", "//apple/AxoMobile:AxoMobileRegressionUITests", "//apple/AxoMobile:AxoMobileTabletUITests",
               "--test_filter=AxoMobileDraftModelTests", "--local_test_jobs=1", "--test_output=errors")
-        bazel("run", "//apple:xcodeproj")
+        bazel(*xcodeproj_arguments(args))
         unchanged()
         mac = artifact(repository, "//apple/AxoMac:Axo_zip", args)
         mobile_output = subprocess.check_output(bazel_command(args, "cquery", "//apple/AxoMobile:AxoMobile_ipa",
