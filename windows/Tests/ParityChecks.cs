@@ -76,6 +76,7 @@ static class ParityChecks
         string image=Path.Combine(workspace,"attachment.png");await File.WriteAllBytesAsync(image,Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="));
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="inspect-controls",attachments=new[]{image}});await Ready();
         string history=await History();assert(history.Contains("high")&&history.Contains("fixture")&&history.Contains("localImage"),"model, reasoning and a snapshotted image reach turn/start");
+        await LargeAttachment(client, session, workspace, assert);
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="wait"});
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="steer marker",delivery="steer"});await Ready();assert((await History()).Contains("Steered: steer marker"),"steering reaches the observed active Codex turn");
         await client.CallAsync("axo.session.prompt",new{sessionId=session,text="wait"});
@@ -95,6 +96,42 @@ static class ParityChecks
         var snapshot=await client.CallAsync("axo.session.open",new{sessionId=session});assert(snapshot.GetProperty("layout").GetProperty("direction").GetString()=="down","the daemon persists the shared Mac layout format");
         await client.CallAsync("axo.terminal.close",new{sessionId=session,shellId=b});snapshot=await client.CallAsync("axo.session.open",new{sessionId=session});assert(snapshot.GetProperty("shells").GetArrayLength()==1&&snapshot.GetProperty("layout").GetProperty("kind").GetString()=="pane","closing one pane prunes the split and leaves the other shell running");
     }
+    private static async Task LargeAttachment(DaemonClient client, string session, string workspace, Action<bool,string> assert)
+    {
+        // Inert bytes, not personal media or a model turn. Exercise the local path boundary.
+        var video = Path.Combine(workspace, "synthetic-video.mp4");
+        await using (var output = File.Create(video))
+        {
+            var block = new byte[64 * 1024];
+            Array.Fill(block, (byte)0x5a);
+            for (int n = 0; n < 1601; n++) await output.WriteAsync(block);
+        }
+        string hash;
+        await using (var source = File.OpenRead(video)) hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(source));
+        var stored = Path.Combine(Path.GetDirectoryName(workspace)!, "server", "attachments", hash, Path.GetFileName(video));
+        await client.CallAsync("axo.session.prompt", new { sessionId = session, text = "wait" });
+        var receipt = await client.CallAsync("axo.session.prompt", new { sessionId = session, text = "inspect-controls", delivery = "followUp", attachments = new[] { video } });
+        var queue = await client.CallAsync("axo.session.queue", new { sessionId = session });
+        var entry = queue.GetProperty("messages").EnumerateArray().Single(m => m.GetProperty("commandId").GetString() == receipt.GetProperty("commandId").GetString());
+        var input = entry.GetProperty("prompt").GetProperty("input")[1];
+        assert(input.GetProperty("type").GetString() == "text" && input.GetProperty("text").GetString()!.Contains(stored), "video above 100 MiB queues as a private local path, not inline bytes or an image");
+        await File.WriteAllTextAsync(video, "edited after enqueue");
+        await using (var copy = File.OpenRead(stored))
+            assert(Convert.ToHexStringLower(await SHA256.HashDataAsync(copy)) == hash && copy.Length > 100 * 1024 * 1024, "queued video preserves the exact snapshotted bytes after source edits");
+        await client.CallAsync("axo.session.interrupt", new { sessionId = session });
+        for (int n = 0; n < 200; n++)
+        {
+            var messages = await client.CallAsync("axo.session.messages", new { sessionId = session });
+            if (messages.GetProperty("messages").EnumerateArray().Any(m => m.GetProperty("text").GetString()!.Contains(hash)))
+            {
+                assert(true, "fake Codex receives the completed queued video path");
+                return;
+            }
+            await Task.Delay(25);
+        }
+        throw new Exception("Queued attachment did not reach fake Codex");
+    }
+
     public static void Installation(string scratch,Action<bool,string> assert)
     {
         string source=Path.Combine(scratch,"package");Directory.CreateDirectory(source);

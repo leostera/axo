@@ -2,6 +2,7 @@
 //! with a Codex app-server agent and a per-user named-pipe transport. Apple-only extensions
 //! are deliberately absent from negotiation. No listener is exposed to the network.
 mod agents;
+mod attachments;
 mod computer;
 mod controls;
 mod credentials;

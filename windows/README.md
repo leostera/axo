@@ -46,6 +46,12 @@ The integration suite uses a deterministic Codex stand-in and a loopback HTTP/We
 it makes no model requests. It exercises real ConPTY, DPAPI, authentication, uploads, remote
 prompts/approvals/Stop, reconnect and durable command receipts. Real Codex requires its own sign-in.
 
+For an SSH/non-desktop lane, use `./windows/build.ps1 -Test -Headless` (never `-Run`).
+This retains Rust, ConPTY, DPAPI, loopback relay and fake-Codex checks, but does not open desktop
+windows, enable computer use/Full Access, or exercise UI Automation/private forms. Skipped desktop
+checks are reported explicitly, including in the package manifest; this is not desktop acceptance.
+The default `-Test` lane still includes all desktop/computer-use checks.
+
 `bazel build //...` still includes the Apple apps and is not the Windows build entry point.
 The Windows slice does not fetch/build Ghostty, the Metal inference sidecar, or Apple frameworks.
 The current unified crate dependency resolver still resolves Cua's pinned sources.
@@ -56,7 +62,10 @@ The current unified crate dependency resolver still resolves Cua's pinned source
 2. Send a message. Output streams into the conversation; command output and file activity appear
    while it runs. Use **Stop** to interrupt a turn. The composer’s **⋯** menu offers model/reasoning,
    queued messages, steering and interrupt-and-send. **+** attaches files (up to eight); images go
-   to Codex as images and other files as local path references. Attachments are snapshotted on send.
+   to Codex as images and other files as local path references. Attachments are snapshotted on send
+   with bounded streaming/hash verification, up to 5 GiB per file. Only completed private snapshots
+   reach Codex or the follow-up queue; later source edits cannot change queued bytes. A file open
+   for writing must be closed before attaching it.
 3. **Terminal → New Session in Recent Folder** (**Ctrl+Shift+N**) creates another Session in a recent folder.
    The sidebar lists Sessions across folders, grouped as Pinned, Active and Earlier.
 4. The workbench shows the Codex pane and an embedded PowerShell terminal side by side. **Split Right**

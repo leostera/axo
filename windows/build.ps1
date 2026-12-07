@@ -1,10 +1,12 @@
 param(
     [string]$BazelRoot = "$($env:SystemDrive)\axo-bazel",
     [switch]$Test,
+    [switch]$Headless,
     [switch]$ForkCodex,
     [switch]$Run
 )
 $ErrorActionPreference = 'Stop'
+if ($Headless -and -not $Test) { throw '-Headless requires -Test; it selects the non-desktop integration lane.' }
 $repo = Split-Path $PSScriptRoot -Parent
 Push-Location $repo
 try {
@@ -59,14 +61,16 @@ try {
     Copy-Item -LiteralPath 'third_party/cua/THIRD_PARTY_NOTICES.md' -Destination 'dist/Axo-Windows/licenses/Cua-THIRD_PARTY_NOTICES.md' -Force
     Copy-Item -LiteralPath 'windows/README.md' -Destination 'dist/Axo-Windows/README.md' -Force
     if ($Test) {
-        & $dotnet run --project windows/Tests/Tests.csproj -c Release -- 'bazel-bin\crates\axod\axod.exe' 'bazel-bin\crates\axo-agent\fake_codex.exe'
+        $testArguments = @('bazel-bin\crates\axod\axod.exe', 'bazel-bin\crates\axo-agent\fake_codex.exe')
+        if ($Headless) { $testArguments += '--headless' }
+        & $dotnet run --project windows/Tests/Tests.csproj -c Release -- @testArguments
         if ($LASTEXITCODE -ne 0) { throw 'Windows integration tests failed.' }
     }
     $packageRoot = (Resolve-Path 'dist/Axo-Windows').Path
     $packageFiles = @(Get-ChildItem -LiteralPath $packageRoot -File -Recurse | Where-Object { $_.Name -ne 'build-manifest.json' } | Sort-Object FullName | ForEach-Object {
         [ordered]@{ path = [IO.Path]::GetRelativePath($packageRoot, $_.FullName).Replace('\','/'); bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
     })
-    $manifest = [ordered]@{ version = "$($buildConfig.version).0"; axodBuild = $buildConfig.builds.axod; gitCommit = "$revision"; signature = 'NotSigned'; tests = $(if ($Test) { 'Windows Rust and integration checks passed' } else { 'Not run by this build' }); files = $packageFiles }
+    $manifest = [ordered]@{ version = "$($buildConfig.version).0"; axodBuild = $buildConfig.builds.axod; gitCommit = "$revision"; signature = 'NotSigned'; tests = $(if ($Test -and $Headless) { 'Windows Rust and headless integration checks passed; desktop/computer-use checks not run' } elseif ($Test) { 'Windows Rust and integration checks passed' } else { 'Not run by this build' }); files = $packageFiles }
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $packageRoot 'build-manifest.json') -Encoding utf8
     Write-Host "Built $(Join-Path $repo 'dist\Axo-Windows\Axo.exe')"
     if ($Run) { Start-Process -FilePath (Join-Path $repo 'dist\Axo-Windows\Axo.exe') }

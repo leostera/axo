@@ -25,7 +25,8 @@ if (args.Length == 2 && args[0] == "--untrusted-permissions")
     }
     Console.WriteLine($"Refused {refused}/2 unauthorized requests"); return refused == 2 ? 0 : 1;
 }
-if (args.Length < 2 || args.Length > 3) throw new ArgumentException("Usage: Tests <axod.exe> <fake_codex.exe> OR <axod.exe> <codex.exe> --live");
+if (args.Length < 2 || args.Length > 3) throw new ArgumentException("Usage: Tests <axod.exe> <fake_codex.exe> [--headless] OR <axod.exe> <codex.exe> --live");
+if (args.Length == 3 && args[2] is not ("--live" or "--headless")) throw new ArgumentException("Unknown integration test lane");
 // The process peer check uses the actual connected image, not a JSON role. Run
 // tests as the desktop in a private bundle; Tests.exe remains the tool peer.
 if (!string.Equals(Path.GetFileName(Environment.ProcessPath), "Axo.exe", StringComparison.OrdinalIgnoreCase))
@@ -37,12 +38,13 @@ if (!string.Equals(Path.GetFileName(Environment.ProcessPath), "Axo.exe", StringC
     }
     File.Copy(Path.Combine(AppContext.BaseDirectory, "Tests.exe"), Path.Combine(bundle, "Axo.exe"), true);
     File.Copy(Path.GetFullPath(args[0]), Path.Combine(bundle, "axod.exe"), true);
-    if(args.Length != 3)File.Copy(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(args[0])!,"../axo-seal/seal_fixture.exe")),Path.Combine(bundle,"seal_fixture.exe"));
+    if(args.Length != 3 || args[2] != "--live")File.Copy(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(args[0])!,"../axo-seal/seal_fixture.exe")),Path.Combine(bundle,"seal_fixture.exe"));
     var launch = new ProcessStartInfo(Path.Combine(bundle, "Axo.exe")) { UseShellExecute = false };
     launch.ArgumentList.Add(Path.Combine(bundle, "axod.exe")); launch.ArgumentList.Add(Path.GetFullPath(args[1])); if (args.Length == 3) launch.ArgumentList.Add(args[2]);
     using var runner = Process.Start(launch)!; await runner.WaitForExitAsync(); return runner.ExitCode;
 }
 var live = args.Length == 3 && args[2] == "--live";
+var headless = args.Length == 3 && args[2] == "--headless";
 var daemonPath = Path.GetFullPath(args[0]); var codexPath = Path.GetFullPath(args[1]);
 var root = Path.Combine(Path.GetTempPath(), "axo-windows-test-" + Guid.NewGuid());
 var server = Path.Combine(root, "server"); var workspace = Path.Combine(root, "project with spaces ž");
@@ -97,19 +99,23 @@ try
         TranscriptLog.CheckProtocol(Assert);
         LaunchProfileChecks.Run(root, Assert);
         CodexWorkflowChecks.Run(Assert);
-        Exception? viewError=null;
-        var views=new Thread(()=>
+        if (!headless)
         {
-            try
+            Exception? viewError=null;
+            var views=new Thread(()=>
             {
-                var application=new App();application.InitializeComponent();
-                var settings=new SettingsWindow(client,new Preferences());
-                settings.Measure(new System.Windows.Size(740,580));settings.Arrange(new System.Windows.Rect(0,0,740,580));settings.Close();application.Shutdown();
-            }
-            catch(Exception error){viewError=error;}
-        });
-        views.SetApartmentState(ApartmentState.STA);views.Start();
-        Assert(views.Join(TimeSpan.FromSeconds(15))&&viewError is null,"native Settings and segmented appearance picker compose with the shipped WPF resources" + (viewError is null?"":": "+viewError.Message));
+                try
+                {
+                    var application=new App();application.InitializeComponent();
+                    var settings=new SettingsWindow(client,new Preferences());
+                    settings.Measure(new System.Windows.Size(740,580));settings.Arrange(new System.Windows.Rect(0,0,740,580));settings.Close();application.Shutdown();
+                }
+                catch(Exception error){viewError=error;}
+            });
+            views.SetApartmentState(ApartmentState.STA);views.Start();
+            Assert(views.Join(TimeSpan.FromSeconds(15))&&viewError is null,"native Settings and segmented appearance picker compose with the shipped WPF resources" + (viewError is null?"":": "+viewError.Message));
+        }
+        else Console.WriteLine("NOT RUN (headless): WPF Settings composition");
         ParityChecks.Installation(root,Assert);
         var vt=new VtScreen();vt.Resize(12,3);string? reply=null;vt.Reply+=text=>reply=text;
         vt.Feed("hello\r\x1b[2K\x1b[3");vt.Feed("1mworld\x1b[0m\x1b[6n");
@@ -339,7 +345,13 @@ try
     var transcriptText=await File.ReadAllTextAsync(desktopTranscript.GetProperty("path").GetString()!);
     Assert(transcriptText.Contains("RICH_TOOL_OUTPUT")&&transcriptText.Contains("Checking the owned fixture before editing."),"desktop history uses the same durable rich transcript as relay sync");
     await ParityChecks.Controls(client,id,workspace,Assert);
-    await ComputerChecks.RunAsync(client, daemonPath, pipe, id, relay, target, Assert);
+    if (!headless) await ComputerChecks.RunAsync(client, daemonPath, pipe, id, relay, target, Assert);
+    else
+    {
+        Console.WriteLine("NOT RUN (headless): native computer use, private forms, and computer permission checks");
+        var settings = await client.CallAsync("axo.windows.settings");
+        Assert(!settings.GetProperty("computerUseEnabled").GetBoolean() && !settings.GetProperty("codexFullAccess").GetBoolean(), "headless lane never enables computer use or Full Access");
+    }
     var stopCommand=Guid.NewGuid().ToString();
     await relay.CallAsync("axo.remote.session.prompt",new{target,sessionId=id,text="wait",commandId=stopCommand});await Status(id,"working");
     var queuedRemoteCommand=Guid.NewGuid().ToString();
@@ -424,14 +436,18 @@ try
     var second = await client.CallAsync("axo.session.create", new { like = id, agent = "codex" });
     Assert(second.GetProperty("id").GetString() != id, "sessions receive distinct Axo UUIDs");
     Assert(second.GetProperty("folder").GetString() == workspace, "creating a Session like another preserves its folder");
-    // A genuine native PowerShell window is opened, then closed by session shutdown.
-    var terminal = await client.CallAsync("axo.terminal.open", new { sessionId = id });
-    Assert(terminal.GetProperty("processId").GetInt32() > 0, "daemon opens an interactive terminal in the workspace");
+    if (!headless)
+    {
+        // A genuine native PowerShell window is opened, then closed by session shutdown.
+        var terminal = await client.CallAsync("axo.terminal.open", new { sessionId = id });
+        Assert(terminal.GetProperty("processId").GetInt32() > 0, "daemon opens an interactive terminal in the workspace");
+    }
+    else Console.WriteLine("NOT RUN (headless): external terminal window");
     await client.CallAsync("axo.session.close", new { sessionId = id });
     await client.CallAsync("axo.daemon.stop");
     await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
     Assert(daemon.ExitCode == 0, "graceful shutdown acknowledges its request and exits cleanly");
-    Console.WriteLine($"All {assertions} Windows integration checks passed.");
+    Console.WriteLine($"All {assertions} Windows {(headless ? "headless " : "")}integration checks passed.");
 }
 finally
 {

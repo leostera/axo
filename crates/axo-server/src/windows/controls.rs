@@ -108,34 +108,8 @@ impl Backend {
             input.push(json!({"type":"text","text":text}));
         }
         for path in paths {
-            if !path.is_absolute() || !path.is_file() {
-                return Err(invalid("Attachment must be an existing absolute file path"));
-            }
-            let mut file = std::fs::File::open(path)?;
-            use std::io::Read;
-            let mut bytes = vec![];
-            file.by_ref()
-                .take(axo_protocol::asset::SINGLE_PUT_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > axo_protocol::asset::SINGLE_PUT_BYTES {
-                return Err(invalid("Attachment exceeds 100 MiB"));
-            }
-            use sha2::{Digest, Sha256};
-            let hash = axo_protocol::asset::AssetHash::from_digest(Sha256::digest(&bytes).into());
-            let name = path
-                .file_name()
-                .ok_or_else(|| invalid("Attachment filename missing"))?
-                .to_string_lossy()
-                .to_string();
-            if !safe_name(&name) {
-                return Err(invalid("Attachment filename is not supported on Windows"));
-            }
-            let folder = self.directory.join("attachments").join(hash.hex());
-            std::fs::create_dir_all(&folder)?;
-            let stored = folder.join(&name);
-            if !stored.exists() {
-                std::fs::write(&stored, &bytes)?;
-            }
+            let stored = super::attachments::snapshot(&self.directory, path)?;
+            let name = stored.file_name().unwrap().to_string_lossy();
             let extension = path
                 .extension()
                 .unwrap_or_default()
