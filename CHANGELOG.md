@@ -8,11 +8,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
-## 0.108 (Mac app build 376, axod 121; Linux preview)
+## 0.108 (Mac app build 377, axod 122; Linux preview)
 
 - Type `axo` in an external terminal to create an Axo-managed Pi Session in that directory and attach immediately. No picker, native window, competing daemon or separate agent runtime. Existing CLI commands remain available.
 - Ctrl-] then d, closing the terminal or terminating the CLI detaches without stopping the Session. Replay, live output, terminal resizing and suspend/resume use the daemon's existing PTY. `axo attach <session-id>` reconnects after scoped approval on an Axo device.
-- Terminal attachment permission names one Session and one kernel process identity, never human-answer authority or descendants. Signed Mac clients authenticate axod before sending requests; old daemon contracts fail before Session creation. Noninteractive/JSON and implicit nested starts fail without mutation.
+- Explicit terminal creation grants attachment only to that new Session's creating process. Ordinary background Session creation grants none; existing unsigned-outsider regressions remain intact. Attachment permission never grants human-answer authority or descendants. Signed Mac clients authenticate axod before sending requests; old daemon contracts fail before Session creation. Noninteractive/JSON and implicit nested starts fail without mutation.
 - New Linux PTY masters are nonblocking before sharing, matching Mac ownership. Bounded forwarding and input-progress deadlines keep blocked programs from trapping the client; unread agent-intended keys are discarded with notice rather than replayed into the parent shell.
 - Complete private media conformance fixtures and snapshot only complete fake-Pi JSONL records. Script-gate unit tests use explicit fake host guards, retaining production lock/preflight checks and adding a closed-guard regression.
 - Mac bundle/CLI and the full Linux GTK/Ghostty/CUDA runtime are affected. Windows, iPhone/iPad, Watch and web are unchanged and are not republished or restarted for this update.
