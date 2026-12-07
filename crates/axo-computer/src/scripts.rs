@@ -24,6 +24,14 @@ use crate::gate::{Gate, Verdict};
 
 /// The registry scripts run in, over `driver`'s tools.
 pub(crate) fn registry(driver: Arc<ToolRegistry>, gate: &'static Gate) -> Arc<ToolRegistry> {
+    registry_with_guard(driver, gate, crate::imp::invocation_guard())
+}
+
+fn registry_with_guard(
+    driver: Arc<ToolRegistry>,
+    gate: &'static Gate,
+    host_guard: cua_driver_core::tool::InvocationGuard,
+) -> Arc<ToolRegistry> {
     let mut scripts = ToolRegistry::new();
     let definitions: Vec<ToolDef> = driver
         .iter_defs()
@@ -39,7 +47,7 @@ pub(crate) fn registry(driver: Arc<ToolRegistry>, gate: &'static Gate) -> Arc<To
     }
     scripts.register_script_tool();
     // The same lock and preflight checks as the driver's registry, before the script runs.
-    scripts.set_invocation_guard(crate::imp::invocation_guard());
+    scripts.set_invocation_guard(host_guard);
     let scripts = Arc::new(scripts);
     scripts.init_self_weak();
     scripts
@@ -133,7 +141,10 @@ mod tests {
             Self: 'async_trait,
         {
             let name = self.definition.name.clone();
-            self.calls.lock().unwrap().push((name.clone(), args.clone()));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((name.clone(), args.clone()));
             Box::pin(async move {
                 match name.as_str() {
                     "get_window_state" => ToolResult::text("[1] AXButton \"Send\"\n[2] AXButton \"Cancel\"\nTo: me@example.com")
@@ -159,7 +170,13 @@ mod tests {
     fn scripts() -> (Arc<ToolRegistry>, Calls) {
         let calls: Calls = Arc::default();
         let mut driver = ToolRegistry::new();
-        for name in ["get_window_state", "click", "press_key", "type_text", "list_windows", "list_apps",
+        for name in [
+            "get_window_state",
+            "click",
+            "press_key",
+            "type_text",
+            "list_windows",
+            "list_apps",
             #[cfg(target_os = "linux")]
             "input_targets",
         ] {
@@ -179,7 +196,11 @@ mod tests {
         let driver = Arc::new(driver);
         driver.init_self_weak();
         let gate: &'static Gate = Box::leak(Box::new(Gate::new(None)));
-        (registry(driver, gate), calls)
+        // This driver contains only inert fake tools. Its host is explicitly unlocked;
+        // a real-machine lock must not hide whether the action gate actually ran.
+        let host_guard: cua_driver_core::tool::InvocationGuard =
+            Arc::new(|_| Box::pin(async { None }));
+        (registry_with_guard(driver, gate, host_guard), calls)
     }
 
     fn run(registry: &ToolRegistry, script: &str) -> ToolResult {
@@ -208,7 +229,12 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|(name, _)| name == "click")
-            .map(|(_, args)| args["element_token"].as_str().unwrap_or_default().to_owned())
+            .map(|(_, args)| {
+                args["element_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect()
     }
 
@@ -224,8 +250,41 @@ mod tests {
                return word;"#,
         );
         assert_eq!(result.is_error, Some(true), "{}", text(&result));
-        assert!(text(&result).contains("needs the person"), "{}", text(&result));
+        assert!(
+            text(&result).contains("needs the person"),
+            "{}",
+            text(&result)
+        );
         assert!(clicked(&calls).is_empty(), "Send was clicked");
+    }
+
+    #[test]
+    fn a_closed_host_guard_refuses_scripts_before_any_fake_driver_action() {
+        let mut driver = ToolRegistry::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        driver.register(Box::new(Fake {
+            definition: ToolDef {
+                name: "click".into(),
+                description: "inert fixture".into(),
+                input_schema: json!({"type":"object"}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+            calls: Arc::clone(&calls),
+        }));
+        let gate: &'static Gate = Box::leak(Box::new(Gate::new(None)));
+        let host_guard: cua_driver_core::tool::InvocationGuard =
+            Arc::new(|_| Box::pin(async { Some("private fixture host is locked".into()) }));
+        let scripts = registry_with_guard(Arc::new(driver), gate, host_guard);
+        let result = run(
+            &scripts,
+            r#"await cua.call("click", {pid:42,window_id:7,element_token:"s9:2"});"#,
+        );
+        assert_eq!(result.is_error, Some(true));
+        assert!(text(&result).contains("private fixture host is locked"));
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -260,7 +319,13 @@ mod tests {
             r#"await cua.call("press_key", { pid: 42, window_id: 7, key: String.fromCharCode(114, 101, 45, 116, 117, 114, 110) });"#,
         );
         assert_eq!(result.is_error, Some(true), "{}", text(&result));
-        assert!(calls.lock().unwrap().iter().all(|(name, _)| name != "press_key"));
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(name, _)| name != "press_key")
+        );
     }
 
     #[test]
@@ -268,8 +333,11 @@ mod tests {
     fn input_discovery_is_redacted_before_a_script_can_transform_it() {
         crate::filled::remember("me@example.com");
         let (scripts, calls) = scripts();
-        let result = run(&scripts, r#"const read = await cua.call("input_targets", { pid: 65536 });
-            return JSON.stringify(read).split("").reverse().join("");"#);
+        let result = run(
+            &scripts,
+            r#"const read = await cua.call("input_targets", { pid: 65536 });
+            return JSON.stringify(read).split("").reverse().join("");"#,
+        );
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let returned: String = text(&result).chars().rev().collect();
         assert!(!returned.contains("me@example.com"), "{returned}");
