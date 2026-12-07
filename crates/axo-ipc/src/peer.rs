@@ -89,6 +89,54 @@ pub async fn as_relay<F: Future>(request: F) -> F::Output {
     scope(Peer::Relay, request).await
 }
 
+/// Authenticate a local terminal listener without granting this client any caller privilege.
+/// Signed macOS builds require the same certificate and axod identifier (RFD0077).
+/// Unsigned development and Linux retain same-user local trust, never signed-app authority.
+pub fn verify_axod_listener(socket: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let denied = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the local listener is not trusted axod",
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the kernel writes at most length into this correctly sized ucred buffer.
+        if unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                credentials.as_mut_ptr().cast(),
+                &mut length,
+            )
+        } != 0
+            || length as usize != std::mem::size_of::<libc::ucred>()
+        {
+            return Err(denied());
+        }
+        // SAFETY: successful getsockopt initialized every byte, and geteuid has no preconditions.
+        if unsafe { credentials.assume_init().uid != libc::geteuid() } {
+            return Err(denied());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: both pointers are initialized uid/gid storage for this connected socket.
+        if unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } != 0
+            || uid != unsafe { libc::geteuid() }
+        {
+            return Err(denied());
+        }
+        platform::verify_listener(socket).ok_or_else(denied)?;
+    }
+    Ok(())
+}
+
 impl Peer {
     /// The peer of a connected Unix socket.
     pub fn of(stream: &tokio::net::UnixStream) -> Self {
@@ -173,7 +221,7 @@ mod platform {
         ) -> OSStatus;
     }
 
-    pub(super) fn audit_token(stream: &tokio::net::UnixStream) -> Option<[u8; 32]> {
+    pub(super) fn audit_token(stream: &impl AsRawFd) -> Option<[u8; 32]> {
         let mut token = [0u8; 32];
         let mut length = token.len() as libc::socklen_t;
         // SAFETY: LOCAL_PEERTOKEN writes an audit_token_t (32 bytes) into a buffer of that size.
@@ -202,6 +250,40 @@ mod platform {
         SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE)
             .and_then(|code| code.check_validity(Flags::NONE, &requirement))
             .is_ok()
+    }
+
+    pub(super) fn verify_listener(socket: std::os::fd::BorrowedFd<'_>) -> Option<()> {
+        let own = own_requirement()?;
+        // Like the native client, a cdhash-only ad-hoc build has no certificate identity.
+        if own.starts_with("cdhash ") {
+            return Some(());
+        }
+        let requirement = daemon_requirement(own)?.parse::<SecRequirement>().ok()?;
+        let token = CFData::from_buffer(&audit_token(&socket)?);
+        let mut attributes = GuestAttributes::new();
+        attributes.set_audit_token(token.as_concrete_TypeRef());
+        SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE)
+            .and_then(|code| code.check_validity(Flags::NONE, &requirement))
+            .ok()
+    }
+
+    #[test]
+    fn listener_requirement_preserves_the_full_signing_certificate_policy() {
+        let own = "identifier \"axo\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM\"";
+        assert_eq!(
+            daemon_requirement(own).unwrap(),
+            "identifier \"axod\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM\""
+        );
+        assert!(daemon_requirement("anchor apple generic").is_none());
+        assert!(daemon_requirement("identifier \"axo\" and ").is_none());
+    }
+
+    fn daemon_requirement(own: &str) -> Option<String> {
+        let (_, certificate) = own.strip_prefix("identifier ")?.split_once(" and ")?;
+        if certificate.is_empty() {
+            return None;
+        }
+        Some(format!("identifier \"axod\" and {certificate}"))
     }
 
     /// This process's designated requirement, as text: who "the same program" is.
@@ -315,6 +397,16 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn listener_check_rejects_a_non_socket_before_treating_it_as_a_daemon() {
+        use std::os::fd::AsFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            verify_axod_listener(file.as_fd()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[tokio::test]
     async fn a_socket_peer_names_the_process_that_connected() {
         let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();

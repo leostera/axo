@@ -52,12 +52,21 @@ pub struct Client {
 }
 impl Client {
     pub async fn connect(path: &Path) -> Result<Self, Error> {
+        Self::connect_checked(path, |_| Ok(())).await
+    }
+
+    /// Authenticate the connected listener before negotiation or any request is sent.
+    pub async fn connect_checked(
+        path: &Path,
+        check: impl FnOnce(&UnixStream) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(path))
             .await
             .map_err(|_| transport("axod connection timed out; open Axo or check --socket"))?
             .map_err(|_| {
                 transport("cannot reach axod; open Axo and enable the daemon, or pass --socket")
             })?;
+        check(&stream)?;
         Ok(Self {
             stream: Some(BufReader::new(stream)),
             next_id: 0,

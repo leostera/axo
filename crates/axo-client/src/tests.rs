@@ -24,6 +24,38 @@ async fn reply(server: &mut BufReader<UnixStream>, value: Value) {
 }
 
 #[tokio::test]
+async fn rejected_listener_receives_no_negotiation_or_request_bytes() {
+    let path = std::env::temp_dir().join(format!(
+        "axo-client-check-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    });
+    assert!(matches!(
+        Client::connect_checked(&path, |_| Err(Error::Transport(
+            "untrusted listener".into()
+        )))
+        .await,
+        Err(Error::Transport(_))
+    ));
+    server.await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn mismatched_or_ambiguous_replies_poison_the_connection() {
     for response in [
         json!({"jsonrpc":"2.0","id":999,"result":{}}),

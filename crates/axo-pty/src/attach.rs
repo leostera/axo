@@ -413,7 +413,7 @@ pub fn connect(socket_path: &Path, shell_id: i64) -> io::Result<Attachment> {
 /// Opens one attachment: request, header and PTY descriptor. Replay and live output follow on
 /// `Attachment::control`.
 pub fn open(socket_path: &Path, shell_id: i64) -> io::Result<Attachment> {
-    match open_request(socket_path, shell_id, AttachVersion::V2)? {
+    match open_request(socket_path, shell_id, AttachVersion::V2, |_| Ok(()))? {
         OpenedAttachment::Legacy(attachment) => Ok(attachment),
         OpenedAttachment::Snapshot { .. } => Err(io::Error::other("unexpected attachment version")),
     }
@@ -422,13 +422,25 @@ pub fn open(socket_path: &Path, shell_id: i64) -> io::Result<Attachment> {
 /// Opens v3 and reads its bounded replay off the UI thread. An old daemon's
 /// refusal is explicit: never downgrade to an inferred grid or a new subprocess.
 pub fn open_snapshot(socket_path: &Path, shell_id: i64) -> io::Result<PreparedAttachment> {
-    let opened = open_request(socket_path, shell_id, AttachVersion::V3).map_err(|error| {
-        let context = match error.kind() {
-            io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::WouldBlock => "snapshot attach v3",
-            _ => "snapshot attach v3 (requires updated axod)",
-        };
-        io::Error::new(error.kind(), format!("{context}: {error}"))
-    })?;
+    open_snapshot_checked(socket_path, shell_id, |_| Ok(()))
+}
+
+/// Validate the listener before sending even the shell ID or receiving a descriptor.
+pub fn open_snapshot_checked(
+    socket_path: &Path,
+    shell_id: i64,
+    check: impl FnOnce(&UnixStream) -> io::Result<()>,
+) -> io::Result<PreparedAttachment> {
+    let opened =
+        open_request(socket_path, shell_id, AttachVersion::V3, check).map_err(|error| {
+            let context = match error.kind() {
+                io::ErrorKind::PermissionDenied
+                | io::ErrorKind::NotFound
+                | io::ErrorKind::WouldBlock => "snapshot attach v3",
+                _ => "snapshot attach v3 (requires updated axod)",
+            };
+            io::Error::new(error.kind(), format!("{context}: {error}"))
+        })?;
     match opened {
         OpenedAttachment::Snapshot { attachment, size } => attachment.prepare_at(size),
         OpenedAttachment::Legacy(_) => Err(io::Error::other("snapshot metadata is required")),
@@ -447,6 +459,7 @@ fn open_request(
     socket_path: &Path,
     shell_id: i64,
     version: AttachVersion,
+    check: impl FnOnce(&UnixStream) -> io::Result<()>,
 ) -> io::Result<OpenedAttachment> {
     if shell_id <= 0 {
         return Err(io::Error::new(
@@ -455,6 +468,7 @@ fn open_request(
         ));
     }
     let mut control = UnixStream::connect(socket_path)?;
+    check(&control)?;
     control.set_read_timeout(Some(Duration::from_secs(5)))?;
     control
         .set_write_timeout(Some(Duration::from_secs(5)))
@@ -830,6 +844,28 @@ mod tests {
         drop(control);
         server.join().unwrap();
         std::fs::remove_file(socket_path).unwrap();
+    }
+
+    #[test]
+    fn rejected_listener_receives_no_snapshot_request_or_pane_identity() {
+        let (listener, path) = listener();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Rejected clients close immediately. No setsockopt on an already closed peer:
+            // Darwin may reject that option with EINVAL before the EOF assertion.
+            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let error = open_snapshot_checked(&path, 731, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted listener",
+            ))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     fn accept_test_attachment(listener: &UnixListener) -> UnixStream {

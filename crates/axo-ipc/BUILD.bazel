@@ -10,10 +10,10 @@ rust_library(
         "//crates/axo-protocol:axo_protocol",
         "@crates//:jsonrpc-core",
         "@crates//:log",
+        "@crates//:libc",
     ] + select({
         "@platforms//os:macos": [
             "@crates//:core-foundation",
-            "@crates//:libc",
             "@crates//:security-framework",
         ],
         "//conditions:default": [],
