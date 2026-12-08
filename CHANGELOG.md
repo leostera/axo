@@ -8,6 +8,15 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.109 (Mac app build 378, axod 123; Linux preview)
+
+- `axo resume` returns to the latest open Session created in exactly the current folder, without creating another or silently reopening archived history. Same-second creations are ordered correctly, independently of last activity.
+- `axo attach` without an ID offers a bounded fuzzy picker over open Sessions' names, titles, IDs and folders. Selection and resume retain scoped approval on an Axo device; cancellation restores the terminal and creates nothing.
+- `axo session import <path>` copies a Pi JSONL transcript into a new Session in this folder and attaches. `--json` or redirected output imports without attaching. Relative paths, symlinks and spaces work; invalid headers or entries fail before a Session starts, and source files are preserved.
+- `/axo-import` now hands an attached external terminal to its imported conversation. The original Session, agent and history survive. Only the exact importing terminal's process grant moves; unrelated GUI focus, child processes and agents cannot redirect it or gain human-answer authority.
+- Checked event subscriptions authenticate both sockets before sending requests. Existing queue bounds, nonblocking I/O, signal handling, raw-mode restoration and no-replay behavior remain in place.
+- Mac bundle/CLI and the full Linux GTK/Ghostty/CUDA runtime are affected; unchanged Windows, iPhone/iPad, Watch and web clients are not republished or restarted.
+
 ## 0.108 (Mac app build 377, axod 122; Linux preview)
 
 - Type `axo` in an external terminal to create an Axo-managed Pi Session in that directory and attach immediately. No picker, native window, competing daemon or separate agent runtime. Existing CLI commands remain available.
