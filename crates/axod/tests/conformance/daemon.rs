@@ -288,11 +288,6 @@ fn a_terminal_follows_only_its_own_sessions_import() {
         true,
         "handed on without asking the person"
     );
-    assert_eq!(
-        axod.ok("axo.terminal.authorize", json!({"sessionId": attached}))["accepted"],
-        true,
-        "the importing Session stays attachable"
-    );
     for agent in [axod.agent(&attached), axod.agent(&other)] {
         assert_eq!(
             agent.ok("axo.terminal.follow", json!({"sessionId": attached})),
@@ -306,7 +301,15 @@ fn a_terminal_follows_only_its_own_sessions_import() {
     axod.wait_for_pi(&json!({"id": imported}));
     let chained = import_from(&imported);
     assert_eq!(follow(&imported)["id"], chained);
-    assert_eq!(follow(&attached)["id"], imported);
+    assert_eq!(
+        follow(&attached),
+        Value::Null,
+        "the grant moved on with the terminal"
+    );
+    assert_eq!(
+        axod.ok("axo.terminal.authorize", json!({"sessionId": chained}))["accepted"],
+        true
+    );
     assert_eq!(std::fs::read_to_string(&source).unwrap(), PI_HISTORY);
     assert!(
         axod.ok("axo.elicitation.list", json!({}))["elicitations"]

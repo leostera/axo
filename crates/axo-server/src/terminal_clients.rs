@@ -58,50 +58,34 @@ impl TerminalClients {
         grants
     }
 
-    /// `previous`'s Pi imported `imported`: each process already granted `previous` gets
-    /// `imported` too, marked as handed on from it, and keeps `previous`. Answers how many.
+    /// `previous`'s Pi imported `imported`: each process granted `previous` has that grant
+    /// moved to `imported`, marked as handed on from it. Replacing keeps the table bounded:
+    /// an import never needs room, so it never leaves a terminal behind at the limit. The
+    /// terminal's live attachment is unaffected (admission is checked once, at attach).
+    /// Answers how many were handed on.
     // Called on the blocking pool.
     fn hand_on(&self, previous: SessionId, imported: SessionId) -> usize {
         let mut grants = self.forget_exited();
-        let grantees: Vec<_> = grants
-            .iter()
-            .filter(|g| g.session == previous)
-            .map(|g| g.process)
-            .collect();
-        let mut handed_on = 0;
-        for process in grantees {
-            if grants
-                .iter()
-                .any(|g| g.process == process && g.session == imported)
-            {
-                continue;
-            }
-            if grants.len() == LIMIT {
-                log::warn!("event=terminal.grant_not_handed_on session_id={imported} reason=limit");
-                break;
-            }
-            grants.push(Grant {
+        let mut handed_on = Vec::new();
+        for grant in grants.iter_mut().filter(|g| g.session == previous) {
+            *grant = Grant {
                 session: imported,
-                process,
+                process: grant.process,
                 imported_from: Some(previous),
-            });
-            handed_on += 1;
+            };
+            handed_on.push(grant.process);
         }
-        handed_on
+        // A process that already held `imported` keeps one grant for it: the handed-on one.
+        grants.retain(|g| {
+            g.session != imported || g.imported_from.is_some() || !handed_on.contains(&g.process)
+        });
+        handed_on.len()
     }
 
-    /// The Session most recently imported from `previous` while `process` held `previous`.
+    /// The Session imported from `previous` while `process` held `previous`.
     fn imported_from(&self, process: ProcessIdentity, previous: SessionId) -> Option<SessionId> {
-        let grants = lock(&self.0);
-        if !grants
+        lock(&self.0)
             .iter()
-            .any(|g| g.process == process && g.session == previous)
-        {
-            return None;
-        }
-        grants
-            .iter()
-            .rev()
             .find(|g| g.process == process && g.imported_from == Some(previous))
             .map(|g| g.session)
     }
@@ -220,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_grantee_of_the_importing_session_follows_its_import_and_keeps_its_own_grant() {
+    fn only_a_grantee_of_the_importing_session_follows_its_import_and_its_grant_moves() {
         let grants = TerminalClients::default();
         let process = ProcessIdentity::of(std::process::id()).unwrap();
         let later = ProcessIdentity {
@@ -229,23 +213,21 @@ mod tests {
         };
         let [a, b, c, unrelated] = [1u128, 2, 3, 4].map(SessionId::from_u128);
         assert!(grants.grant(process, a));
+        assert!(grants.grant(process, unrelated));
         assert_eq!(
             grants.imported_from(process, a),
             None,
             "creation hands nothing on"
         );
-        assert_eq!(
-            grants.hand_on(unrelated, b),
-            0,
-            "no grantee, nothing handed on"
-        );
+        assert_eq!(grants.hand_on(c, b), 0, "no grantee, nothing handed on");
         assert!(!grants.permits(process, b));
         assert_eq!(grants.hand_on(a, b), 1);
-        assert!(
-            grants.permits(process, a),
-            "the importing Session stays attachable"
-        );
         assert!(grants.permits(process, b));
+        assert!(
+            !grants.permits(process, a),
+            "the grant moved, it did not grow"
+        );
+        assert!(grants.permits(process, unrelated), "other grants stay");
         assert_eq!(grants.imported_from(process, a), Some(b));
         assert_eq!(
             grants.imported_from(later, a),
@@ -254,10 +236,23 @@ mod tests {
         );
         assert_eq!(grants.imported_from(process, b), None);
         assert_eq!(grants.imported_from(process, unrelated), None);
-        assert_eq!(grants.hand_on(a, b), 0, "an import is handed on once");
+        assert_eq!(grants.hand_on(a, c), 0, "an import is handed on once");
         // A chain: each import follows from the Session the terminal is on now.
         assert_eq!(grants.hand_on(b, c), 1);
         assert_eq!(grants.imported_from(process, b), Some(c));
+        assert!(grants.permits(process, c) && !grants.permits(process, b));
+        assert_eq!(lock(&grants.0).len(), 2);
+    }
+
+    #[test]
+    fn a_process_already_holding_the_import_keeps_one_handed_on_grant() {
+        let grants = TerminalClients::default();
+        let process = ProcessIdentity::of(std::process::id()).unwrap();
+        let [a, b] = [1u128, 2].map(SessionId::from_u128);
+        assert!(grants.grant(process, b));
+        assert!(grants.grant(process, a));
+        assert_eq!(grants.hand_on(a, b), 1);
+        assert_eq!(lock(&grants.0).len(), 1);
         assert_eq!(grants.imported_from(process, a), Some(b));
     }
 
@@ -279,15 +274,20 @@ mod tests {
     }
 
     #[test]
-    fn handing_on_never_exceeds_the_limit() {
+    fn handing_on_needs_no_room_at_the_limit() {
         let grants = TerminalClients::default();
         let process = ProcessIdentity::of(std::process::id()).unwrap();
         for session in 0..LIMIT as u128 {
             assert!(grants.grant(process, SessionId::from_u128(session + 1)));
         }
-        let imported = SessionId::from_u128(LIMIT as u128 + 1);
-        assert_eq!(grants.hand_on(SessionId::from_u128(1), imported), 0);
-        assert_eq!(grants.imported_from(process, SessionId::from_u128(1)), None);
+        let mut previous = SessionId::from_u128(1);
+        for next in 0..3 * LIMIT as u128 {
+            let imported = SessionId::from_u128(LIMIT as u128 + next + 1);
+            assert_eq!(grants.hand_on(previous, imported), 1);
+            assert_eq!(grants.imported_from(process, previous), Some(imported));
+            assert!(grants.permits(process, imported));
+            previous = imported;
+        }
         assert_eq!(lock(&grants.0).len(), LIMIT);
     }
 }
