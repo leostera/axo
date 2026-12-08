@@ -227,11 +227,20 @@ pub struct EventStream {
 }
 impl EventStream {
     pub async fn open(path: &Path, params: Value) -> Result<Self, Error> {
+        Self::open_checked(path, params, |_| Ok(())).await
+    }
+
+    /// Authenticate both sockets before negotiation or subscription parameters leave them.
+    pub async fn open_checked(
+        path: &Path,
+        params: Value,
+        check: impl Fn(&UnixStream) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         // Stream opening is the first request on its connection. Negotiate separately.
-        let mut probe = Client::connect(path).await?;
+        let mut probe = Client::connect_checked(path, &check).await?;
         probe.negotiate().await?;
         drop(probe);
-        let mut client = Client::connect(path).await?;
+        let mut client = Client::connect_checked(path, &check).await?;
         let acknowledgement = tokio::time::timeout(
             Duration::from_secs(5),
             client.exchange("axo.session.events.stream", params),

@@ -207,3 +207,81 @@ async fn cancelling_creation_after_dispatch_closes_without_replay() {
     assert!(client.stream.is_none());
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn import_validates_the_owned_copy_and_never_replays_bad_or_lost_receipts() {
+    for variant in 0..7 {
+        let (mut client, mut server) = pair();
+        client.methods = vec![rpc::method::TERMINAL_IMPORT.into()];
+        let mut result = record();
+        result["piSessionFile"] = json!("/tmp/owned-copy.jsonl");
+        match variant {
+            0 => {}
+            1 => result["piSessionFile"] = json!("/tmp/source.jsonl"),
+            2 => result["piSessionFile"] = Value::Null,
+            3 => result["piSessionFile"] = json!("relative.jsonl"),
+            4 => result["folder"] = json!("/tmp/other-folder"),
+            5 => result["agent"] = json!("codex"),
+            6 => {} // Admitted import whose reply is lost.
+            _ => unreachable!(),
+        }
+        let task = tokio::spawn(async move {
+            let call = request(&mut server).await;
+            assert_eq!(call["method"], rpc::method::TERMINAL_IMPORT);
+            assert_eq!(
+                call["params"],
+                json!({
+                    "sourcePath":"/tmp/source.jsonl", "folder":"/tmp/fixture"
+                })
+            );
+            if variant == 6 {
+                return;
+            }
+            reply(
+                &mut server,
+                json!({"jsonrpc":"2.0","id":call["id"],"result":result}),
+            )
+            .await;
+            if variant != 0 {
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            }
+        });
+        let imported = client
+            .import_terminal_session(rpc::ImportTerminalSession {
+                source_path: "/tmp/source.jsonl".into(),
+                folder: "/tmp/fixture".into(),
+            })
+            .await;
+        if variant == 0 {
+            assert_eq!(imported.unwrap().id, sid());
+        } else {
+            assert!(imported.is_err(), "variant {variant}");
+            assert!(client.stream.is_none(), "variant {variant}");
+        }
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn import_relative_paths_fail_without_sending_a_request() {
+    for (source, folder) in [
+        ("relative.jsonl", "/tmp/fixture"),
+        ("/tmp/source.jsonl", "relative"),
+    ] {
+        let (mut client, mut server) = pair();
+        client.methods = vec![rpc::method::TERMINAL_IMPORT.into()];
+        assert!(matches!(
+            client
+                .import_terminal_session(rpc::ImportTerminalSession {
+                    source_path: source.into(),
+                    folder: folder.into()
+                })
+                .await,
+            Err(Error::Input(_))
+        ));
+        assert_eq!(
+            server.get_mut().try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

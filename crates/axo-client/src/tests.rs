@@ -56,6 +56,55 @@ async fn rejected_listener_receives_no_negotiation_or_request_bytes() {
 }
 
 #[tokio::test]
+async fn checked_event_stream_authenticates_both_connections_before_sending() {
+    for reject_at in [0, 1] {
+        let path = std::env::temp_dir().join(format!(
+            "axo-event-check-{}-{}-{reject_at}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            if reject_at == 1 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let r = request(&mut stream).await;
+                assert_eq!(r["method"], method::PROTOCOL_NEGOTIATE);
+                reply(&mut stream, json!({"jsonrpc":"2.0","id":r["id"],"result":{"protocolVersion":rpc::PROTOCOL_VERSION,"methods":["axo.session.events.stream"]}})).await;
+            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0; 1]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let result =
+            EventStream::open_checked(&path, json!({"sessionId":"private-identity"}), |_| {
+                if checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == reject_at {
+                    Err(transport("untrusted listener"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::SeqCst),
+            reject_at + 1
+        );
+        server.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn mismatched_or_ambiguous_replies_poison_the_connection() {
     for response in [
         json!({"jsonrpc":"2.0","id":999,"result":{}}),

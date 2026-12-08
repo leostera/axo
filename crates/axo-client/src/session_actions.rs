@@ -22,6 +22,36 @@ impl Client {
             .await
     }
 
+    /// Import once into an owned copy; the original transcript is never resumed in place.
+    pub async fn import_terminal_session(
+        &mut self,
+        request: rpc::ImportTerminalSession,
+    ) -> Result<SessionRecord, Error> {
+        if !request.source_path.is_absolute() || !request.folder.is_absolute() {
+            return Err(Error::Input(
+                "import source and Session folder must be absolute paths".into(),
+            ));
+        }
+        let source = request.source_path.clone();
+        let folder = request.folder.clone();
+        let params = serde_json::to_value(request)
+            .map_err(|_| Error::Input("import paths cannot be encoded".into()))?;
+        let record = self
+            .call_typed(rpc::method::TERMINAL_IMPORT, params)
+            .await?;
+        let record = self.check_session_response(record)?;
+        let owned_copy = record
+            .pi_session_file
+            .as_deref()
+            .is_some_and(|path| path.is_absolute() && path != source);
+        if record.folder != folder || !record.agent.is_pi() || !owned_copy {
+            return Err(self.invalid_response(
+                "import returned no owned Pi transcript or a different Session folder",
+            ));
+        }
+        Ok(record)
+    }
+
     async fn create_session_using(
         &mut self,
         method: &str,

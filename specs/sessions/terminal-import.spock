@@ -1,0 +1,63 @@
+// RFD0098. Two external process identities, original Session 1, import 2, unrelated focus 3.
+// Transport timing, Pi JSONL and filesystem preservation are covered by real-daemon tests.
+struct Import {
+    imported: Bool, followed: Bool, duplicated: Bool,
+    pid: Int, birth: Int, focus: Int, viewing: Int, grants: Int,
+    usedPid: Int, usedBirth: Int, originalAlive: Bool, successorAlive: Bool,
+}
+impl Import {
+    action init() -> Import {
+        Import { imported:false, followed:false, duplicated:false,
+            pid:1, birth:1, focus:1, viewing:1, grants:1,
+            usedPid:0, usedBirth:0, originalAlive:true, successorAlive:false }
+    }
+    action import(self) -> Import {
+        require !self.imported;
+        // The daemon links this exact owner's original to its completed import.
+        Self {..self, imported:true, successorAlive:true}
+    }
+    action focusElsewhere(self) -> Import { Self {..self, focus:3} }
+    action child(self) -> Import { require self.pid == 1; Self {..self, pid:2} }
+    action reusePid(self) -> Import { require self.birth == 1; Self {..self, birth:2} }
+    action follow(self) -> Import {
+        require self.imported && !self.followed && self.pid == 1 && self.birth == 1;
+        Self {..self, followed:true, viewing:2, usedPid:self.pid, usedBirth:self.birth}
+    }
+    action weakFollow(self) -> Import {
+        require self.imported && !self.followed;
+        Self {..self, followed:true, viewing:2, usedPid:self.pid, usedBirth:self.birth}
+    }
+    action followFocus(self) -> Import {
+        require self.focus == 3 && !self.followed;
+        Self {..self, followed:true, viewing:self.focus, usedPid:self.pid, usedBirth:self.birth}
+    }
+    action accumulate(self) -> Import {
+        require self.imported && !self.duplicated;
+        Self {..self, duplicated:true, grants:self.grants + 1}
+    }
+    action stopOriginal(self) -> Import {
+        require self.followed;
+        Self {..self, originalAlive:false}
+    }
+    action next(self) -> Import {
+        any {self.import(), self.focusElsewhere(), self.child(), self.reusePid(), self.follow()}
+    }
+    action unsafeIdentity(self) -> Import { any {self.next(), self.weakFollow()} }
+    action unsafeFocus(self) -> Import { any {self.next(), self.followFocus()} }
+    action unsafeGrowth(self) -> Import { any {self.next(), self.accumulate()} }
+    action unsafeLifetime(self) -> Import { any {self.next(), self.stopOriginal()} }
+    fn scopedSuccessor(self) -> Bool {
+        !self.followed || (self.imported && self.viewing == 2 && self.usedPid == 1 && self.usedBirth == 1)
+    }
+    fn boundedGrantTransfer(self) -> Bool { self.grants == 1 }
+    fn agentsSurviveHandoff(self) -> Bool { self.originalAlive && (!self.imported || self.successorAlive) }
+}
+model terminal_import {
+    init=Import::init; next=Import::next;
+    invariants=[Import::scopedSuccessor,Import::boundedGrantTransfer,Import::agentsSurviveHandoff];
+    deadlock=false;
+}
+model import_handoff_ignores_birth_or_pid { ..terminal_import; next=Import::unsafeIdentity; expect=invariant; }
+model gui_focus_redirects_terminal { ..terminal_import; next=Import::unsafeFocus; expect=invariant; }
+model imports_accumulate_grants { ..terminal_import; next=Import::unsafeGrowth; expect=invariant; }
+model handoff_stops_original { ..terminal_import; next=Import::unsafeLifetime; expect=invariant; }

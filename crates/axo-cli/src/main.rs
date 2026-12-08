@@ -145,7 +145,18 @@ fn command() -> Command {
     root = root.subcommand(
         Command::new("attach")
             .about("Attach this terminal to an existing open Session; Ctrl-] then d detaches")
-            .arg(Arg::new("session").required(true).value_name("SESSION")),
+            .arg(Arg::new("session").value_name("SESSION")),
+    );
+    root = root.subcommand(
+        Command::new("resume")
+            .about("Attach to the latest open Session created in this folder; never creates one"),
+    );
+    root = insert(
+        root,
+        &["session", "import"],
+        Command::new("import")
+            .about("Import a Pi JSONL transcript and attach; --json imports without attaching")
+            .arg(Arg::new("source").required(true).value_name("PATH")),
     );
     root = insert(
         root,
@@ -479,7 +490,7 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
     if path == ["capabilities"] {
         return output(
             &json!({"catalogVersion":1,"scope":"compiled local CLI projections, not runtime authorization","commands":OPERATIONS,"excluded":axo_protocol::cli::EXCLUDED,
-            "adapters":["default create-and-attach","attach","daemon restart","session watch","rpc methods","rpc call","cli install"],
+            "adapters":["default create-and-attach","resume latest in cwd","attach with optional search","session import","daemon restart","session watch","rpc methods","rpc call","cli install"],
             "notImplemented":["local session stop/model/commands/continue","native AI CLI","direct computer CLI","app upgrade CLI"]}),
             true,
         );
@@ -492,7 +503,8 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|e| Failure::transport(e.to_string()))?;
-    if path.is_empty() || path == ["attach"] {
+    if path.is_empty() || path == ["attach"] || path == ["resume"] || path == ["session", "import"]
+    {
         return runtime.block_on(interactive::run(matches, &socket));
     }
     if path == ["daemon", "restart"] {

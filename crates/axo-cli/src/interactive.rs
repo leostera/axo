@@ -1,6 +1,8 @@
 //! External terminals render an existing daemon-owned PTY; this client owns no agent process.
 use super::Failure;
-use axo_client::{Client, LocalCatalog};
+#[path = "picker.rs"]
+mod picker;
+use axo_client::{Client, EventStream, LocalCatalog};
 use axo_protocol::{Availability, PaneRole, SessionId, SessionRecord, ShellId, ShellRecord, rpc};
 use axo_pty::{attach, process::WindowSize};
 use clap::ArgMatches;
@@ -9,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{SignalKind, signal};
@@ -21,26 +23,77 @@ const ENTER: &[u8] = b"\x1b[?1049h\x1b[H";
 const LEAVE: &[u8] =
     b"\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u\x1b[0m\x1b[?25h\x1b[?1049l";
 
+enum Intent {
+    Create,
+    Attach(Option<SessionId>),
+    Resume,
+    Import(PathBuf),
+}
+impl Intent {
+    fn parse(matches: &ArgMatches) -> Result<Self, Failure> {
+        if let Some(attach) = matches.subcommand_matches("attach") {
+            let id = attach
+                .get_one::<String>("session")
+                .map(|s| super::sid(s))
+                .transpose()?
+                .map(|s| SessionId::parse(&s).expect("sid validated"));
+            return Ok(Self::Attach(id));
+        }
+        if matches.subcommand_matches("resume").is_some() {
+            return Ok(Self::Resume);
+        }
+        if let Some(import) = matches
+            .subcommand_matches("session")
+            .and_then(|s| s.subcommand_matches("import"))
+        {
+            let source =
+                std::fs::canonicalize(import.get_one::<String>("source").expect("required path"))?;
+            if !source.is_file() {
+                return Err(Failure::input(
+                    "import needs a Pi JSONL file, not a directory",
+                ));
+            }
+            return Ok(Self::Import(source));
+        }
+        Ok(Self::Create)
+    }
+}
+
 pub(super) async fn run(matches: &ArgMatches, path: &Path) -> Result<(), Failure> {
-    if matches.get_flag("json") || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    let intent = Intent::parse(matches)?;
+    let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if matches!(intent, Intent::Create | Intent::Import(_))
+        && std::env::var_os("AXO_SESSION_ID").is_some()
+    {
+        return Err(Failure::input(
+            "already inside an Axo Session; use an external terminal to create/import, or /axo-import inside this Session",
+        ));
+    }
+    if let Intent::Import(source) = &intent {
+        if matches.get_flag("json") || !tty {
+            let timeout = Duration::from_millis(
+                matches
+                    .get_one::<u64>("timeout-ms")
+                    .copied()
+                    .unwrap_or(60_000),
+            );
+            let record = tokio::time::timeout(timeout, import(path, source))
+                .await
+                .map_err(|_| uncertain("import timed out"))??;
+            return super::output(
+                &serde_json::to_value(record).expect("Session record serializes"),
+                matches.get_flag("json"),
+            );
+        }
+    }
+    if matches.get_flag("json") || !tty {
         return Err(Failure::input(
             "interactive axo needs a terminal on stdin/stdout and no --json; use axo session create for scripts",
         ));
     }
-    let requested = matches
-        .subcommand_matches("attach")
-        .and_then(|m| m.get_one::<String>("session"))
-        .map(|value| super::sid(value))
-        .transpose()?
-        .map(|value| SessionId::parse(&value).expect("sid validated"));
-    if requested.is_none() && std::env::var_os("AXO_SESSION_ID").is_some() {
-        return Err(Failure::input(
-            "already inside an Axo Session; use an external terminal for bare axo, or explicitly attach to your own Session",
-        ));
-    }
     let terminal = Terminal::open()?;
     let report = terminal.file.try_clone()?;
-    let result = start(matches, path, requested, terminal).await;
+    let result = start(matches, path, intent, terminal).await;
     result.map_err(|mut error| {
         let message = format!("\r\naxo: {}\r\n", super::safe_diagnostic(&error.message));
         // Never fall back to inherited blocking stderr when a renderer has stopped reading.
@@ -53,54 +106,97 @@ pub(super) async fn run(matches: &ArgMatches, path: &Path) -> Result<(), Failure
 async fn start(
     matches: &ArgMatches,
     path: &Path,
-    requested: Option<SessionId>,
-    terminal: Terminal,
+    intent: Intent,
+    mut terminal: Terminal,
 ) -> Result<(), Failure> {
-    if let Some(id) = requested {
-        terminal.notice(&format!(
-            "Waiting for permission to attach to Session {id}; answer on an Axo device.\r\n"
-        ));
-    }
     let timeout = Duration::from_millis(
         matches
             .get_one::<u64>("timeout-ms")
             .copied()
-            .unwrap_or(if requested.is_some() { 300_000 } else { 60_000 }),
+            .unwrap_or(300_000),
     );
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let prepared = tokio::select! {
-        result = tokio::time::timeout(timeout, prepare(path, requested)) => result
+        result = tokio::time::timeout(timeout, prepare(path, intent, &mut terminal)) => result
             .map_err(|_| Failure::transport("Session startup timed out; creation may have run. Check axo session list before retrying"))??,
-        _ = interrupt.recv() => return Err(Failure { code: 130, message: "startup interrupted; creation may have run. Check axo session list before retrying".into() }),
+        _ = interrupt.recv() => return Err(startup_interrupted(libc::SIGINT)),
+        _ = terminate.recv() => return Err(startup_interrupted(libc::SIGTERM)),
+        _ = hangup.recv() => return Err(startup_interrupted(libc::SIGHUP)),
     };
-    let id = prepared.id;
-    terminal.notice(&format!(
-        "Axo Session {id}\r\nDetach: Ctrl-] then d. Reattach: axo attach {id}\r\n"
-    ));
-    let result = tokio::select! {
+    tokio::select! {
         result = attach_and_run(path, prepared, terminal) => result,
-        _ = interrupt.recv() => Err(Failure { code: 130, message: "terminal detached".into() }),
-    };
-    result.map_err(|mut error| {
-        error.message.push_str(&format!(
-            "\nSession {id} was not closed. Reattach: axo attach {id}"
-        ));
-        error
-    })
+        _ = interrupt.recv() => Err(detached_by_signal(libc::SIGINT)),
+        _ = terminate.recv() => Err(detached_by_signal(libc::SIGTERM)),
+        _ = hangup.recv() => Err(detached_by_signal(libc::SIGHUP)),
+    }
+}
+
+fn detached_by_signal(number: i32) -> Failure {
+    Failure {
+        code: (128 + number) as u8,
+        message: "terminal detached; Sessions keep running".into(),
+    }
+}
+
+fn startup_interrupted(number: i32) -> Failure {
+    let mut failure = detached_by_signal(number);
+    failure.message =
+        "startup interrupted; creation may have run. Check axo session list before retrying".into();
+    failure
+}
+
+fn verify_listener(stream: &tokio::net::UnixStream) -> Result<(), axo_client::Error> {
+    axo_ipc::peer::verify_axod_listener(stream.as_fd())
+        .map_err(|_| axo_client::Error::Transport("the local listener is not trusted axod".into()))
 }
 
 async fn client(path: &Path) -> Result<Client, Failure> {
-    let mut client = Client::connect_checked(path, |stream| {
-        axo_ipc::peer::verify_axod_listener(stream.as_fd()).map_err(|_| {
-            axo_client::Error::Transport("the local listener is not trusted axod".into())
-        })
-    })
+    let mut client = Client::connect_checked(path, verify_listener)
     .await.map_err(|error| Failure::transport(format!("{error}; check axo daemon status or open Axo once to complete daemon setup. This command never starts or restarts axod")))?;
     client.negotiate().await?;
     Ok(client)
 }
 
-async fn prepare(path: &Path, requested: Option<SessionId>) -> Result<SessionRecord, Failure> {
+use rpc::method::{TERMINAL_FOLLOW, TERMINAL_IMPORT, TERMINAL_LATEST};
+
+fn wire_path(path: &Path) -> Result<&str, Failure> {
+    path.to_str()
+        .ok_or_else(|| Failure::input("Session and transcript paths must be valid UTF-8"))
+}
+
+fn uncertain(reason: &str) -> Failure {
+    Failure::transport(format!(
+        "{reason}; creation may have run. Check axo session list before retrying"
+    ))
+}
+
+async fn import(path: &Path, source: &Path) -> Result<SessionRecord, Failure> {
+    let mut client = client(path).await?;
+    if !client.supports(TERMINAL_IMPORT) {
+        return Err(Failure::transport(
+            "this daemon does not support terminal import; update Axo. No Session was created",
+        ));
+    }
+    let folder = std::fs::canonicalize(std::env::current_dir()?)?;
+    client
+        .import_terminal_session(rpc::ImportTerminalSession {
+            source_path: source.to_owned(),
+            folder,
+        })
+        .await
+        .map_err(|error| uncertain(&format!("import failed: {error}")))
+}
+
+async fn prepare(
+    path: &Path,
+    intent: Intent,
+    terminal: &mut Terminal,
+) -> Result<SessionRecord, Failure> {
+    if let Intent::Import(source) = &intent {
+        return import(path, source).await;
+    }
     let mut client = client(path).await?;
     if !client.supports(rpc::method::TERMINAL_AUTHORIZE)
         || !client.supports(rpc::method::TERMINAL_CREATE)
@@ -109,16 +205,55 @@ async fn prepare(path: &Path, requested: Option<SessionId>) -> Result<SessionRec
             "this daemon does not support external terminal Sessions yet; update Axo through its normal safe workflow. No Session was created",
         ));
     }
-    let record = match requested {
-        Some(id) => {
-            let record = LocalCatalog::load(&mut client)
-                .await?
-                .session(id)
-                .cloned()
-                .ok_or_else(|| Failure {
-                    code: 4,
-                    message: "that Session is not open; no Session was created".into(),
-                })?;
+    let selected = match intent {
+        Intent::Attach(id) => {
+            let catalog = LocalCatalog::load(&mut client).await?;
+            let id = match id {
+                Some(id) => id,
+                None => picker::choose(terminal, catalog.sessions()).await?,
+            };
+            Some(catalog.session(id).cloned().ok_or_else(|| Failure {
+                code: 4,
+                message: "that Session is not open; no Session was created".into(),
+            })?)
+        }
+        Intent::Resume => {
+            if !client.supports(TERMINAL_LATEST) {
+                return Err(Failure::transport(
+                    "this daemon does not support folder resume; update Axo. No Session was created",
+                ));
+            }
+            let folder = std::fs::canonicalize(std::env::current_dir()?)?;
+            let record: Option<SessionRecord> = client
+                .call_typed(
+                    TERMINAL_LATEST,
+                    serde_json::json!({"folder":wire_path(&folder)?}),
+                )
+                .await?;
+            let record = record.ok_or_else(|| Failure {
+                code: 4,
+                message: "no open Session was created in this folder; run axo to create one".into(),
+            })?;
+            if record.folder != folder {
+                return Err(Failure::transport(
+                    "daemon returned a Session in another folder",
+                ));
+            }
+            let catalog = LocalCatalog::try_from(rpc::SessionCatalog {
+                sessions: vec![record],
+                archived: vec![],
+            })?;
+            Some(catalog.sessions()[0].clone())
+        }
+        Intent::Create => None,
+        Intent::Import(_) => unreachable!("handled before connecting"),
+    };
+    let record = match selected {
+        Some(record) => {
+            let id = record.id;
+            terminal.notice(&format!(
+                "Waiting for permission to attach to Session {id}; answer on an Axo device.\r\n"
+            ));
             let accepted: rpc::WriteAccepted = client
                 .call_typed(
                     rpc::method::TERMINAL_AUTHORIZE,
@@ -201,14 +336,106 @@ async fn resize(
     }).await.map_err(|_| Failure::transport("terminal resize outcome is uncertain; no automatic retry"))?
 }
 
+struct Follow {
+    updates: mpsc::Receiver<Result<SessionRecord, Failure>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+impl Drop for Follow {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+async fn follow(path: &Path, session: SessionId) -> Result<Option<Follow>, Failure> {
+    let mut client = client(path).await?;
+    if !client.supports(TERMINAL_FOLLOW) {
+        return Ok(None);
+    }
+    let mut events = EventStream::open_checked(
+        path,
+        serde_json::json!({"includeTerminalOutput":false}),
+        verify_listener,
+    )
+    .await?;
+    let (send, updates) = mpsc::channel(1);
+    let worker = tokio::spawn(async move {
+        let result = async {
+            // Subscribe before checking: an import between those two operations cannot be lost.
+            loop {
+                let next: Option<SessionRecord> = client
+                    .call_typed(TERMINAL_FOLLOW, serde_json::json!({"sessionId":session}))
+                    .await?;
+                if let Some(record) = next {
+                    if record.id == session {
+                        return Err(Failure::transport("daemon returned a self handoff"));
+                    }
+                    let catalog = LocalCatalog::try_from(rpc::SessionCatalog {
+                        sessions: vec![record],
+                        archived: vec![],
+                    })?;
+                    return Ok(catalog.sessions()[0].clone());
+                }
+                loop {
+                    let batch = tokio::select! {
+                        result = events.next() => result?,
+                        _ = send.closed() => return Err(Failure::transport("terminal detached")),
+                    };
+                    if batch.lagged()
+                        || batch
+                            .events()
+                            .iter()
+                            .any(|event| matches!(event, axo_protocol::Event::SessionFocus { .. }))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        .await;
+        let _ = send.send(result).await;
+    });
+    Ok(Some(Follow { updates, worker }))
+}
+
 async fn attach_and_run(
     path: &Path,
     record: SessionRecord,
     mut terminal: Terminal,
 ) -> Result<(), Failure> {
-    let record = ready(path, record).await?;
+    let mut record = ready(path, record).await?;
     loop {
-        match attach_once(path, &record, terminal).await? {
+        terminal.notice(&format!(
+            "Axo Session {}\r\nDetach: Ctrl-] then d. Reattach: axo attach {}\r\n",
+            record.id, record.id
+        ));
+        let mut following = follow(path, record.id).await?;
+        let result = tokio::select! {
+            result = attach_once(path, &record, terminal) => result,
+            next = async {
+                match &mut following {
+                    Some(watch) => watch.updates.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match next {
+                Some(Ok(next)) => Ok(End::Switch(Box::new(next))),
+                Some(Err(error)) => Err(error),
+                None => Err(Failure::transport("Session handoff subscription ended; reconnect explicitly")),
+            }
+        };
+        drop(following);
+        let ended = result.map_err(|mut error| {
+            error.message.push_str(&format!(
+                "\nSession {} was not closed. Reattach: axo attach {}",
+                record.id, record.id
+            ));
+            error
+        })?;
+        match ended {
+            End::Switch(next) => {
+                record = ready(path, *next).await?;
+                terminal = Terminal::open()?;
+                terminal.notice("Switched to the imported conversation; original history and source file preserved.\r\n");
+            }
             End::Resume => {
                 terminal = Terminal::open()?;
             }
@@ -304,6 +531,7 @@ async fn attach_once(
 }
 
 enum End {
+    Switch(Box<SessionRecord>),
     Detached,
     StreamEnded,
     Resume,

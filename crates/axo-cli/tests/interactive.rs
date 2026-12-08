@@ -280,6 +280,227 @@ fn pi(session: &Value) -> &Value {
         .unwrap()
 }
 
+fn linked_echo() -> (support::hub::FakeHub, support::Axod, Value) {
+    let hub = support::hub::FakeHub::start();
+    let daemon = support::Axod::with(support::Options {
+        relay_url: Some(hub.url()),
+        env: vec![
+            ("AXO_FAKE_PI_TERMINAL_ECHO".into(), "1".into()),
+            ("AXO_FAKE_PI_TERMINAL_IMPORT".into(), "1".into()),
+        ],
+        ..Default::default()
+    });
+    daemon.ok(
+        "axo.relay.link",
+        serde_json::json!({"code":support::hub::CODE}),
+    );
+    hub.wait_until_connected();
+    let registration = hub.wait_for_request("axo.host.register");
+    let target = serde_json::json!({"hostId":registration["params"]["hostId"],"hostGeneration":registration["params"]["hostGeneration"]});
+    (hub, daemon, target)
+}
+
+fn approve_attachment(
+    daemon: &support::Axod,
+    hub: &support::hub::FakeHub,
+    target: &Value,
+    expected: &str,
+) {
+    let question = daemon.wait_for("scoped terminal permission", || {
+        daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
+            .as_array()?
+            .first()
+            .cloned()
+    });
+    assert_eq!(question["sessionId"], expected);
+    hub.ok(
+        "axo.elicitation.resolve",
+        serde_json::json!({"target":target,"elicitationId":question["id"],"action":"accept"}),
+    );
+}
+
+#[test]
+fn resume_finds_latest_created_in_cwd_without_creating_or_replacing_the_agent() {
+    let (hub, daemon, target) = linked_echo();
+    let folder = daemon.home().join("resume-project");
+    std::fs::create_dir(&folder).unwrap();
+    let old = daemon.ok("axo.session.create", serde_json::json!({"folder":folder}));
+    let newest = daemon.ok("axo.session.create", serde_json::json!({"folder":folder}));
+    daemon.wait_for_pi(&newest);
+    let elsewhere = daemon.ok(
+        "axo.session.create",
+        serde_json::json!({"folder":daemon.home()}),
+    );
+    let id = newest["id"].as_str().unwrap();
+    let pid = pi(&newest)["processId"].clone();
+    let mut terminal = Terminal::start(&daemon, &folder, &["resume"]);
+    approve_attachment(&daemon, &hub, &target, id);
+    terminal.sees(format!("Axo Session {id}").as_bytes());
+    terminal.ready();
+    terminal.send(b"resumed-same-process");
+    terminal.sees(b"resumed-same-process");
+    terminal.send(b"\x1dd");
+    assert!(terminal.exit().success());
+    terminal.restored();
+    assert_eq!(daemon.sessions().len(), 3);
+    assert_eq!(
+        pi(&daemon
+            .sessions()
+            .into_iter()
+            .find(|s| s["id"] == id)
+            .unwrap())["processId"],
+        pid
+    );
+    assert_ne!(old["id"], newest["id"]);
+    assert_ne!(elsewhere["id"], newest["id"]);
+    let empty = daemon.home().join("empty-project");
+    std::fs::create_dir(&empty).unwrap();
+    let mut none = Terminal::start(&daemon, &empty, &["resume"]);
+    assert_eq!(none.exit().code(), Some(4));
+    none.restored();
+    assert_eq!(daemon.sessions().len(), 3);
+}
+
+#[test]
+fn attach_picker_searches_before_authorizing_and_cancel_restores_terminal_without_mutation() {
+    let (hub, daemon, target) = linked_echo();
+    daemon.ok(
+        "axo.session.create",
+        serde_json::json!({"folder":daemon.home(),"name":"database migration"}),
+    );
+    let wanted = daemon.ok(
+        "axo.session.create",
+        serde_json::json!({"folder":daemon.home(),"name":"Frontend search target"}),
+    );
+    daemon.wait_for_pi(&wanted);
+    let mut picker = Terminal::start(&daemon, &daemon.home(), &["attach"]);
+    picker.sees(b"Search: ");
+    picker.send(b"Frntsrch\r");
+    let id = wanted["id"].as_str().unwrap();
+    approve_attachment(&daemon, &hub, &target, id);
+    picker.sees(format!("Axo Session {id}").as_bytes());
+    picker.send(b"picker-attached");
+    picker.sees(b"picker-attached");
+    picker.send(b"\x1dd");
+    assert!(picker.exit().success());
+    picker.restored();
+    picker.no_typeahead();
+    let mut cancelled = Terminal::start(&daemon, &daemon.home(), &["attach"]);
+    cancelled.sees(b"Search: ");
+    cancelled.send(b"unmatched-name\x03");
+    assert_eq!(cancelled.exit().code(), Some(130));
+    cancelled.restored();
+    cancelled.no_typeahead();
+    assert_eq!(daemon.sessions().len(), 2);
+    assert!(
+        daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn import_source(daemon: &support::Axod) -> (std::path::PathBuf, String) {
+    let source = daemon.home().join("original transcript.jsonl");
+    let bytes = concat!(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"11111111-1111-4111-8111-111111111111\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/original\"}\n",
+        "{\"type\":\"message\",\"id\":\"entry\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"retained-import-history\"}],\"timestamp\":1767225601000}}\n"
+    ).to_owned();
+    std::fs::write(&source, &bytes).unwrap();
+    (source, bytes)
+}
+
+#[test]
+fn cli_import_copies_history_and_attaches_without_a_second_creation_or_permission_prompt() {
+    let (_hub, daemon, _target) = linked_echo();
+    let folder = daemon.home().join("import-project");
+    std::fs::create_dir(&folder).unwrap();
+    let (source, bytes) = import_source(&daemon);
+    let mut terminal = Terminal::start(
+        &daemon,
+        &folder,
+        &["session", "import", "../original transcript.jsonl"],
+    );
+    terminal.ready();
+    terminal.sees(b"Axo Session ");
+    let sessions = daemon.sessions();
+    assert_eq!(sessions.len(), 1);
+    let imported = &sessions[0];
+    assert_eq!(
+        std::path::Path::new(imported["folder"].as_str().unwrap()),
+        folder.canonicalize().unwrap()
+    );
+    let copy = std::path::Path::new(imported["piSessionFile"].as_str().unwrap());
+    assert_ne!(copy, source);
+    assert!(
+        std::fs::read_to_string(copy)
+            .unwrap()
+            .contains("retained-import-history")
+    );
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), bytes);
+    terminal.send(b"imported-agent-input");
+    terminal.sees(b"imported-agent-input");
+    terminal.send(b"\x1dd");
+    assert!(terminal.exit().success());
+    terminal.restored();
+    assert_eq!(daemon.sessions().len(), 1);
+    assert!(
+        daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn slash_import_moves_the_same_external_terminal_to_the_imported_conversation_without_destroying_either()
+ {
+    let (_hub, daemon, _target) = linked_echo();
+    let folder = daemon.home().join("slash-import-project");
+    std::fs::create_dir(&folder).unwrap();
+    let (source, bytes) = import_source(&daemon);
+    let mut terminal = Terminal::start(&daemon, &folder, &[]);
+    terminal.ready();
+    // Raw PTY admission can precede Pi's extension startup; wait for the command owner.
+    let original = daemon.wait_for_pi(&daemon.sessions()[0]);
+    terminal.send(format!("/axo-import \"{}\"\r", source.display()).as_bytes());
+    let imported = daemon.wait_for("slash import creates owned successor", || {
+        daemon
+            .sessions()
+            .into_iter()
+            .find(|s| s["id"] != original["id"])
+    });
+    terminal.sees(b"Switched to the imported conversation");
+    terminal.sees(format!("Axo Session {}", imported["id"].as_str().unwrap()).as_bytes());
+    terminal.send(b"input-after-import-handoff");
+    terminal.sees(b"input-after-import-handoff");
+    terminal.send(b"\x1dd");
+    assert!(terminal.exit().success());
+    terminal.restored();
+    terminal.no_typeahead();
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), bytes);
+    assert!(
+        std::fs::read_to_string(imported["piSessionFile"].as_str().unwrap())
+            .unwrap()
+            .contains("retained-import-history")
+    );
+    assert_eq!(daemon.sessions().len(), 2);
+    assert_eq!(
+        pi(&daemon
+            .sessions()
+            .into_iter()
+            .find(|s| s["id"] == original["id"])
+            .unwrap())["processId"],
+        pi(&original)["processId"]
+    );
+    assert!(
+        daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn bare_axo_creates_once_in_cwd_and_detach_reattaches_the_same_live_agent() {
     let hub = support::hub::FakeHub::start();
