@@ -181,6 +181,47 @@ async fn an_imported_transcript_is_copied_without_touching_the_source_and_throug
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_import_validates_every_entry_and_keeps_their_bytes_or_leaves_nothing() {
+    let fixture = Fixture::new().await;
+    let directory = &fixture.directory;
+    let header = "{\"type\":\"session\",\"version\":3,\"id\":\"source-id\",\"cwd\":\"/work\"}\n";
+    let copy = |name: &str, entries: &str| {
+        let source = directory.join(format!("{name}.jsonl"));
+        let destination = directory.join(format!("{name}-copy.jsonl"));
+        let original = format!("{header}{entries}");
+        fs::write(&source, &original).unwrap();
+        let copied = sessions::copy_pi_transcript(&source, &destination, Path::new("/target"));
+        assert_eq!(fs::read_to_string(&source).unwrap(), original, "{name}");
+        copied.map(|()| fs::read_to_string(&destination).unwrap())
+    };
+    for (name, entries) in [
+        ("second-line", "not json\n{\"type\":\"message\"}\n"),
+        (
+            "later-line",
+            "{\"type\":\"message\"}\n{\"type\":\n{\"type\":\"message\"}\n",
+        ),
+        (
+            "truncated-tail",
+            "{\"type\":\"message\"}\n{\"type\":\"message\",\"id\"",
+        ),
+        ("not-an-object", "42\n"),
+        ("two-in-one-line", "{\"a\":1}{\"b\":2}\n"),
+    ] {
+        let error = copy(name, entries).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+        assert!(
+            !directory.join(format!("{name}-copy.jsonl")).exists(),
+            "{name}: no partial copy is left"
+        );
+    }
+    // Entries keep their exact bytes; a whole final entry without its newline gets one.
+    let entries = "{ \"type\" : \"message\", \"text\":\"\\u00e9 ✓\" }\n\n{\"type\":\"message\"}";
+    let copied = copy("valid", entries).unwrap();
+    assert_eq!(copied.split_once('\n').unwrap().1, format!("{entries}\n"));
+    assert_eq!(copy("header-only", "").unwrap().lines().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn closing_a_session_stops_its_processes_and_forgets_it() {
     let fixture = Fixture::new().await;
     let record = fixture.new_session().await;

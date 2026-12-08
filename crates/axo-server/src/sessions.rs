@@ -224,8 +224,8 @@ pub(crate) async fn create(
 }
 
 /// Copies the Pi transcript at `source_path` into a new Session in `folder`, leaving the source
-/// unchanged. A missing or malformed source, or a folder that is not a directory, fails before
-/// anything is created.
+/// unchanged. A missing source, a malformed header or entry, or a folder that is not a
+/// directory, fails before a Session or Pi exists, and leaves no copy behind.
 pub(crate) async fn import_file(
     core: &Arc<Core>,
     request: rpc::ImportTerminalSession,
@@ -489,7 +489,7 @@ fn copy_transcript(
                 line.clear();
             }
         } else {
-            io::copy(&mut reader, &mut output)?;
+            copy_pi_entries(&mut reader, &mut output)?;
         }
         output.sync_all()
     })();
@@ -497,6 +497,36 @@ fn copy_transcript(
         let _ = fs::remove_file(destination);
     }
     result
+}
+
+/// An import's entries after its header, up to the length the source had when opened: each
+/// non-blank line must be one whole JSON object, or the import fails (its caller removes the
+/// partial copy) rather than becoming a Session with a corrupt or truncated history. Bytes are
+/// copied as read; only a final entry without its newline gets one, so Pi's next append starts
+/// a line of its own.
+fn copy_pi_entries(reader: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
+    let mut line = Vec::new();
+    let mut number = 1usize;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        number += 1;
+        let entry = line.strip_suffix(b"\n").unwrap_or(&line);
+        if !entry.iter().all(u8::is_ascii_whitespace)
+            && serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(entry).is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Import source line {number} is not a Pi entry"),
+            ));
+        }
+        output.write_all(&line)?;
+        if !line.ends_with(b"\n") {
+            output.write_all(b"\n")?;
+        }
+    }
 }
 
 /// Whether the Pi `runtime_id` still runs for `session_id`.

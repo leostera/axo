@@ -164,11 +164,19 @@ fn terminal_import_copies_a_whole_transcript_for_its_external_caller_only() {
     std::fs::write(&not_a_session, "{\"type\":\"message\",\"id\":\"1\"}\n").unwrap();
     let empty = sources.join("empty.jsonl");
     std::fs::write(&empty, "").unwrap();
+    let (header, _) = PI_HISTORY.split_once('\n').unwrap();
+    let malformed_entry = sources.join("malformed-entry.jsonl");
+    std::fs::write(&malformed_entry, format!("{header}\nnot json\n")).unwrap();
+    let truncated = sources.join("truncated.jsonl");
+    let cut = PI_HISTORY.len() - 20;
+    std::fs::write(&truncated, &PI_HISTORY[..cut]).unwrap();
     for refused in [
         import(&sources.join("missing.jsonl")),
         import(&malformed),
         import(&not_a_session),
         import(&empty),
+        import(&malformed_entry),
+        import(&truncated),
         import(&sources),
         json!({"sourcePath": "pi.jsonl", "folder": folder}),
         json!({"sourcePath": source, "folder": source}),
