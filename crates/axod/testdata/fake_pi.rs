@@ -19,6 +19,8 @@
 //!   tests can read what reached Pi.
 //! - A sent `/axo-import <path>` is pi-axo's confirmed command: it publishes
 //!   `session.import.requested` for that path and starts no turn (`IMPORT:` in the log).
+//!   With `AXO_FAKE_PI_TERMINAL_IMPORT` set, a line `/axo-import <path>` typed into its
+//!   terminal and ended by Enter does the same, so tests can type it through a real PTY.
 //!
 //! - It exits when its lifeline (`AXO_LIFELINE_FD`) ends, as pi-axo does: axod has gone.
 //!
@@ -246,6 +248,43 @@ fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) 
     };
     if let Some(prompt) = next {
         run_turn(pi, session, stream, TurnInput::User(prompt));
+    }
+}
+
+#[cfg(test)]
+mod typed_line_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_import_line_ended_by_enter_is_an_import() {
+        let mut line = TypedLine::default();
+        assert!(
+            line.feed(b"/axo-import /tmp/a b.jsonl").is_empty(),
+            "not yet entered"
+        );
+        assert_eq!(line.feed(b"\r"), vec!["/tmp/a b.jsonl".to_owned()]);
+        assert_eq!(
+            line.feed(b"hello\r/axo-import /x.jsonl\n/axo-import \r/axo-importx /y\r"),
+            vec!["/x.jsonl".to_owned()]
+        );
+        let relative = line.feed(b"/axo-import rel.jsonl\r");
+        assert_eq!(
+            relative,
+            vec![
+                PathBuf::from(working_directory())
+                    .join("rel.jsonl")
+                    .display()
+                    .to_string()
+            ]
+        );
+        let mut long = b"/axo-import /".to_vec();
+        long.extend(std::iter::repeat_n(b'x', TypedLine::LIMIT));
+        long.push(b'\r');
+        assert!(
+            line.feed(&long).is_empty(),
+            "an overlong line is dropped whole"
+        );
+        assert_eq!(line.feed(b"/axo-import /z\r"), vec!["/z".to_owned()]);
     }
 }
 
@@ -488,6 +527,49 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
                 json!({ "accepted": false, "reason": "invalid" }),
             ),
         }
+    }
+}
+
+/// The line typed into Pi's terminal so far, for `AXO_FAKE_PI_TERMINAL_IMPORT`: a line
+/// `/axo-import <path>` ended by Enter is pi-axo's confirmed command. A line longer than
+/// pi-axo accepts is dropped whole, never truncated into another path.
+#[derive(Default)]
+struct TypedLine {
+    bytes: Vec<u8>,
+    overflowed: bool,
+}
+
+impl TypedLine {
+    const LIMIT: usize = "/axo-import ".len() + 4096;
+
+    /// Takes typed bytes; answers the source of each import command they complete, made
+    /// absolute against Pi's working directory as pi-axo does.
+    fn feed(&mut self, typed: &[u8]) -> Vec<String> {
+        let mut sources = Vec::new();
+        for &byte in typed {
+            if byte != b'\r' && byte != b'\n' {
+                if self.bytes.len() < Self::LIMIT {
+                    self.bytes.push(byte);
+                } else {
+                    self.overflowed = true;
+                }
+                continue;
+            }
+            let bytes = std::mem::take(&mut self.bytes);
+            if std::mem::take(&mut self.overflowed) {
+                continue;
+            }
+            let source = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|line| line.strip_prefix("/axo-import "))
+                .map(str::trim)
+                .filter(|path| !path.is_empty() && !path.contains('\0'));
+            if let Some(source) = source {
+                let source = PathBuf::from(working_directory()).join(source);
+                sources.push(source.display().to_string());
+            }
+        }
+        sources
     }
 }
 
@@ -769,7 +851,11 @@ fn main() {
     let pi = Arc::new(Mutex::new(Pi::default()));
     let session = uuid(1);
     let events = uuid(2);
-    thread::spawn(|| {
+    let typed_imports = env("AXO_FAKE_PI_TERMINAL_IMPORT")
+        .is_some()
+        .then(|| (Arc::clone(&pi), events.clone()));
+    thread::spawn(move || {
+        let mut line = TypedLine::default();
         let mut stdin = std::io::stdin();
         if env("AXO_FAKE_PI_TERMINAL_PAUSE_INPUT").is_some() {
             loop {
@@ -790,6 +876,17 @@ fn main() {
                 let mut output = std::io::stdout().lock();
                 let _ = output.write_all(&buffer[..count]);
                 let _ = output.flush();
+            }
+            if let Some((pi, events)) = &typed_imports {
+                for source in line.feed(&buffer[..count]) {
+                    log(&format!("IMPORT:{source}\n"));
+                    // Reaches axod only once the bridge is authenticated, as pi-axo's would.
+                    pi.lock().unwrap().publish(
+                        events,
+                        "session.import.requested",
+                        json!({ "sourcePath": source }),
+                    );
+                }
             }
         }
     });
