@@ -623,6 +623,49 @@ mod tests {
         );
     }
 
+    /// Writes into a master no one reads until the terminal takes nothing more, and answers how
+    /// much it took. A first `EAGAIN` only says the master's buffer is full: Linux then moves it
+    /// into the line discipline asynchronously, which frees room again. Only rounds that take
+    /// nothing after letting that settle, twice in a row, show the whole input path saturated.
+    fn saturate_unread_input(fd: RawFd) -> usize {
+        const SETTLE: Duration = Duration::from_millis(25);
+        let chunk = [b'x'; 16 * 1024];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut written, mut settled_empty_rounds) = (0usize, 0);
+        while settled_empty_rounds < 2 {
+            assert!(
+                written < 4 * 1024 * 1024 && Instant::now() < deadline,
+                "the private input queue never filled ({written} bytes)"
+            );
+            let mut round = 0usize;
+            loop {
+                // SAFETY: writes from a live buffer to the fixture's own nonblocking master.
+                let count = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+                if count < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+                assert!(count > 0);
+                round += count as usize;
+                if written + round >= 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            written += round;
+            settled_empty_rounds = if round == 0 {
+                settled_empty_rounds + 1
+            } else {
+                0
+            };
+            std::thread::sleep(SETTLE);
+        }
+        written
+    }
+
     #[test]
     fn full_terminal_input_reports_backpressure_without_blocking() {
         let pty = open_pty(WindowSize::DEFAULT).unwrap();
@@ -641,25 +684,7 @@ mod tests {
             unsafe { libc::tcsetattr(pty.slave.as_raw_fd(), libc::TCSANOW, &settings) },
             0
         );
-        let chunk = [b'x'; 16 * 1024];
-        let mut written = 0usize;
-        loop {
-            assert!(
-                written < 4 * 1024 * 1024,
-                "the private input queue never filled"
-            );
-            let count = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-                break;
-            }
-            assert!(count > 0);
-            written += count as usize;
-        }
+        let written = saturate_unread_input(fd);
         assert!(written > 0);
         // XNU may add internal status bits after the first write. Compare the shared flags
         // immediately around write_all, not before the fixture filled its input queue.
