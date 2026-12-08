@@ -285,6 +285,14 @@ mod typed_line_tests {
             "an overlong line is dropped whole"
         );
         assert_eq!(line.feed(b"/axo-import /z\r"), vec!["/z".to_owned()]);
+        assert_eq!(
+            line.feed(b"/axo-import \"/a dir/b c.jsonl\"\r/axo-import '/d e.jsonl'\r"),
+            vec!["/a dir/b c.jsonl".to_owned(), "/d e.jsonl".to_owned()]
+        );
+        assert!(
+            line.feed(b"/axo-import \"\"\r").is_empty(),
+            "nothing quoted"
+        );
     }
 }
 
@@ -563,6 +571,17 @@ impl TypedLine {
                 .ok()
                 .and_then(|line| line.strip_prefix("/axo-import "))
                 .map(str::trim)
+                // pi-axo takes one whole path in matching double or single quotes.
+                .map(|path| {
+                    ['"', '\'']
+                        .iter()
+                        .find_map(|quote| {
+                            path.strip_prefix(*quote)?
+                                .strip_suffix(*quote)
+                                .filter(|inner| !inner.contains(*quote))
+                        })
+                        .unwrap_or(path)
+                })
                 .filter(|path| !path.is_empty() && !path.contains('\0'));
             if let Some(source) = source {
                 let source = PathBuf::from(working_directory()).join(source);
