@@ -106,28 +106,6 @@ relay identity, human answers or grants to descendants. PID reuse never inherits
 grant. The bounded grant table prunes dead processes outside its lock on the
 blocking pool. No token is put in transcripts, environment or storage.
 
-Explicit `axo.terminal.import` (`{sourcePath, folder}`, both absolute) is
-`axo.terminal.create` for an existing Pi transcript: it refuses a managed caller
-before reading anything, copies the whole JSONL through the same import path as
-pi-axo's `/axo-import` (source left unchanged, only the header's `cwd` rewritten),
-fails a missing, empty or non-Pi source without creating a Session or a transcript,
-and grants its external caller attachment to only the new Session.
-
-When an open Session's current Pi runs `/axo-import`, axod hands each external
-process already granted that Session a grant for the imported one, recorded as
-imported from it, before publishing `session.focus`. The process keeps its old
-grant. `axo.terminal.follow` (`{sessionId}`) answers the open Session most recently
-imported from that Session while this exact process birth held it, else `null`.
-Global focus, another Session's import, a managed caller or another process never
-moves a terminal; a CLI checks follow on its own Session when focus arrives and
-once when it starts watching. Chained imports follow from each current Session.
-
-`axo.terminal.latest` (`{folder}`, absolute; axod canonicalizes it) answers the
-open local Session created last in exactly that folder, or `null`. It orders by
-`created_at` (whole seconds) then insertion `rowid`, never by Session ID or recent
-messages, and reads only: no grant, wake or mutation. Resume then authorizes as
-`axo attach` does.
-
 ## Validation and rollout
 
 Model lifecycle, uncertain creation and detach ownership in
