@@ -122,6 +122,27 @@ impl AsRawFd for WriterLock {
     }
 }
 
+/// Waits, boundedly, until the lock `is_running` probes is free: a killed holder lets go once
+/// it is reaped, and a process another test forks meanwhile holds a copy until it execs
+/// (`liveness_follows_the_writer_lock_without_creating_it`). Fails naming `what` otherwise.
+#[cfg(test)]
+pub(crate) fn wait_for_release(what: &str, is_running: impl Fn() -> io::Result<bool>) {
+    wait_for_release_within(what, Duration::from_secs(10), is_running);
+}
+
+#[cfg(test)]
+fn wait_for_release_within(
+    what: &str,
+    timeout: Duration,
+    is_running: impl Fn() -> io::Result<bool>,
+) {
+    let deadline = Instant::now() + timeout;
+    while is_running().unwrap() {
+        assert!(Instant::now() < deadline, "{what}: the lock stayed held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +213,27 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert!(started.elapsed() >= FORK_EXEC_WINDOW);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_release_rides_out_a_late_release_and_fails_on_a_held_lock() {
+        let directory = crate::test_directory();
+        let session_file = directory.join("session.jsonl");
+        let writer = WriterLock::acquire(&session_file).unwrap();
+        let releasing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        wait_for_release("released late", || WriterLock::is_held(&session_file));
+        releasing.join().unwrap();
+        let _held = WriterLock::acquire_within(&session_file, Duration::from_secs(2)).unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            wait_for_release_within("held", Duration::from_millis(100), || {
+                WriterLock::is_held(&session_file)
+            })
+        });
+        assert!(failed.is_err(), "a lock still held must fail the wait");
         fs::remove_dir_all(directory).unwrap();
     }
 

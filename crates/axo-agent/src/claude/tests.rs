@@ -171,6 +171,7 @@ async fn prompts_are_typed_hooks_are_reported_and_the_conversation_resumes() {
     link.await.unwrap();
     until_log(&directory, "exit").await;
     drop((pty, writer_lock));
+    crate::lock::wait_for_release("the exited Claude let go", || paths.is_running());
 
     // The conversation Claude wrote is resumed by the next launch.
     assert!(transcript_exists(&directory.join(".claude"), &conversation));

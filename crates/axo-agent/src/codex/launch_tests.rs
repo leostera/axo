@@ -88,7 +88,7 @@ async fn a_new_session_starts_a_server_a_written_thread_and_the_tui_on_it() {
     );
     assert!(paths.is_running().unwrap());
     stop(process);
-    assert!(!paths.is_running().unwrap(), "the lock goes with the server");
+    crate::lock::wait_for_release("the lock goes with the server", || paths.is_running());
     clean(&directory);
 }
 
@@ -117,6 +117,7 @@ async fn a_second_codex_for_the_session_is_refused_while_the_first_runs() {
     let refused = start_server(&launch, &lifeline, nothing_while_running).err().unwrap();
     assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
     stop(process);
+    crate::lock::wait_for_release("the first Codex let go", || launch.paths.is_running());
     // Once it is gone the socket it left is cleared and the next one starts.
     let (lock, server) = start_server(&launch, &lifeline, nothing_while_running).unwrap();
     drop((server, lock));
