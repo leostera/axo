@@ -626,13 +626,13 @@ mod tests {
     /// Writes into a master no one reads until the terminal takes nothing more, and answers how
     /// much it took. A first `EAGAIN` only says the master's buffer is full: Linux then moves it
     /// into the line discipline asynchronously, which frees room again. Only rounds that take
-    /// nothing after letting that settle, twice in a row, show the whole input path saturated.
+    /// nothing after letting that settle, three in a row, show the whole input path saturated.
     fn saturate_unread_input(fd: RawFd) -> usize {
-        const SETTLE: Duration = Duration::from_millis(25);
+        const SETTLE: Duration = Duration::from_millis(50);
         let chunk = [b'x'; 16 * 1024];
         let deadline = Instant::now() + Duration::from_secs(5);
         let (mut written, mut settled_empty_rounds) = (0usize, 0);
-        while settled_empty_rounds < 2 {
+        while settled_empty_rounds < 3 {
             assert!(
                 written < 4 * 1024 * 1024 && Instant::now() < deadline,
                 "the private input queue never filled ({written} bytes)"
