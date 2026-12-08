@@ -544,6 +544,58 @@ impl Extension for Sessions {
         add(
             handler,
             core,
+            method::TERMINAL_IMPORT,
+            "expected {sourcePath, folder}, both absolute",
+            |core, request: rpc::ImportTerminalSession| async move {
+                // A managed caller is refused before anything is read or created.
+                let creator = crate::terminal_clients::creator(&core, &axo_ipc::peer::current())
+                    .ok_or_else(crate::callers::not_that_session)?;
+                let record = crate::sessions::import_file(&core, request).await.map_err(
+                    |error| match error.kind() {
+                        io::ErrorKind::InvalidInput
+                        | io::ErrorKind::InvalidData
+                        | io::ErrorKind::NotFound => invalid_params(&error.to_string()),
+                        io::ErrorKind::PermissionDenied => {
+                            invalid_params("Axo cannot read that transcript or open that folder")
+                        }
+                        _ => internal_rpc_error(error),
+                    },
+                )?;
+                let _ = crate::terminal_clients::register(core, creator, record.id).await;
+                Ok(record)
+            },
+        );
+        add(
+            handler,
+            core,
+            method::TERMINAL_FOLLOW,
+            "expected {sessionId}",
+            |core, request: rpc::SessionRef| async move {
+                Ok(crate::terminal_clients::follow(&core, request.session_id))
+            },
+        );
+        add(
+            handler,
+            core,
+            method::TERMINAL_LATEST,
+            "expected {folder}, absolute",
+            |core, request: rpc::FolderRef| async move {
+                crate::sessions::latest_in_folder(&core, &request.folder)
+                    .await
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {
+                            invalid_params(&error.to_string())
+                        }
+                        io::ErrorKind::PermissionDenied => {
+                            invalid_params("Axo cannot open that folder")
+                        }
+                        _ => internal_rpc_error(error),
+                    })
+            },
+        );
+        add(
+            handler,
+            core,
             method::TERMINAL_AUTHORIZE,
             "expected {sessionId}",
             |core, request: rpc::SessionRef| async move {

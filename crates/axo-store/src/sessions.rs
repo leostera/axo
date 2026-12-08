@@ -317,6 +317,28 @@ pub fn reopen_archived_session(database: &mut Connection, id: SessionId) -> io::
 
 /// The number in a new Session's default name ("Session N"): one more than the open Sessions
 /// in its folder.
+/// The open Sessions in exactly `folder`, the last created first. `created_at` has whole
+/// seconds, so ties go to the row inserted later (`rowid`), never to Session IDs, which carry
+/// no order, nor to recent messages.
+pub fn open_sessions_in_folder_latest_first(
+    database: &Connection,
+    folder: &Path,
+) -> io::Result<Vec<SessionId>> {
+    let mut statement = database
+        .prepare(
+            "SELECT id FROM sessions WHERE state = 'open' AND initial_pwd = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )
+        .map_err(io::Error::other)?;
+    statement
+        .query_map(params![folder.to_string_lossy()], |row| {
+            stored_session_id(row.get::<_, String>(0)?)
+        })
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)
+}
+
 pub fn next_session_ordinal(database: &Connection, folder: &Path) -> io::Result<i64> {
     database
         .query_row(
@@ -345,7 +367,9 @@ pub struct NewSession<'a> {
 /// The agent a new Session runs, for good (RFD0072), with what only that agent has.
 #[derive(Clone, Copy, Debug)]
 pub enum NewAgent<'a> {
-    Pi { bridge_socket: &'a BridgeSocketPath },
+    Pi {
+        bridge_socket: &'a BridgeSocketPath,
+    },
     /// An agent other than Pi: nothing of Pi's is recorded for it.
     Other(AgentKind),
 }
@@ -520,6 +544,60 @@ mod tests {
     use axo_protocol::new_uuid_v4;
 
     #[test]
+    fn the_latest_open_session_in_a_folder_is_the_last_created_even_within_one_second() {
+        let database = database();
+        let insert = |id: &str, folder: &str, state: &str, created_at: i64, message: i64| {
+            database
+                .execute(
+                    "INSERT INTO sessions (id, initial_pwd, state, created_at, last_message_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, folder, state, created_at, message],
+                )
+                .unwrap();
+            SessionId::parse(id).unwrap()
+        };
+        let older = insert(
+            "00000000-0000-4000-8000-00000000000a",
+            "/w",
+            "open",
+            99,
+            500,
+        );
+        // Born in the same second, in reverse UUID order, with older last messages.
+        let first = insert(
+            "ffffffff-ffff-4fff-bfff-fffffffffff1",
+            "/w",
+            "open",
+            100,
+            400,
+        );
+        let second = insert("00000000-0000-4000-8000-000000000001", "/w", "open", 100, 1);
+        insert(
+            "00000000-0000-4000-8000-000000000002",
+            "/w",
+            "archived",
+            101,
+            600,
+        );
+        insert(
+            "00000000-0000-4000-8000-000000000003",
+            "/w/x",
+            "open",
+            102,
+            700,
+        );
+        assert_eq!(
+            open_sessions_in_folder_latest_first(&database, Path::new("/w")).unwrap(),
+            vec![second, first, older]
+        );
+        assert!(
+            open_sessions_in_folder_latest_first(&database, Path::new("/elsewhere"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn session_writes_apply_only_to_open_sessions() {
         let database = database();
         let open = insert_session(&database, "open");
@@ -664,7 +742,9 @@ mod tests {
                 transcript: Path::new("/h.jsonl"),
                 pane_id: "pane",
                 split_id: &split,
-                agent: NewAgent::Pi { bridge_socket: &socket },
+                agent: NewAgent::Pi {
+                    bridge_socket: &socket,
+                },
             },
         )
         .unwrap();
@@ -703,7 +783,10 @@ mod tests {
         let pi = open_pi_session(database, session).unwrap();
         assert_eq!(pi.session_file.as_deref(), Some(Path::new("/h.jsonl")));
         assert_eq!(pi.bridge_socket_path.as_deref(), Some(socket.as_str()));
-        assert_eq!(open_session_agent(database, session).unwrap(), (AgentKind::Pi, None));
+        assert_eq!(
+            open_session_agent(database, session).unwrap(),
+            (AgentKind::Pi, None)
+        );
     }
 
     #[test]
@@ -725,22 +808,41 @@ mod tests {
         )
         .unwrap()
         .session_id;
-        assert_eq!(open_session_agent(database, session).unwrap(), (AgentKind::Codex, None));
+        assert_eq!(
+            open_session_agent(database, session).unwrap(),
+            (AgentKind::Codex, None)
+        );
         // Nothing of Pi's: no bridge socket, and none is made up for it at the next open.
-        assert_eq!(open_pi_session(database, session).unwrap().bridge_socket_path, None);
+        assert_eq!(
+            open_pi_session(database, session)
+                .unwrap()
+                .bridge_socket_path,
+            None
+        );
         crate::ensure_pi_bridge_socket_paths(database, Path::new("/tmp")).unwrap();
-        assert_eq!(open_pi_session(database, session).unwrap().bridge_socket_path, None);
+        assert_eq!(
+            open_pi_session(database, session)
+                .unwrap()
+                .bridge_socket_path,
+            None
+        );
         assert!(crate::pi_bridge_sockets(database).unwrap().is_empty());
         bind_agent_conversation(database, session, "thread-1").unwrap();
         bind_agent_conversation(database, session, "thread-1").unwrap();
-        assert!(bind_agent_conversation(database, session, "thread-2").is_err(), "it never changes");
+        assert!(
+            bind_agent_conversation(database, session, "thread-2").is_err(),
+            "it never changes"
+        );
         assert_eq!(
             open_session_agent(database, session).unwrap(),
             (AgentKind::Codex, Some("thread-1".into()))
         );
         // A row from before RFD0072 reads as Pi; an agent this axod does not know is an error.
         database
-            .execute("UPDATE sessions SET agent = 'gemini' WHERE id = ?1", params![session.to_string()])
+            .execute(
+                "UPDATE sessions SET agent = 'gemini' WHERE id = ?1",
+                params![session.to_string()],
+            )
             .unwrap();
         assert_eq!(
             open_session_agent(database, session).unwrap_err().kind(),

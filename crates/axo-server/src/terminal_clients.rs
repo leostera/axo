@@ -3,7 +3,7 @@ use crate::core::{Core, lock};
 use axo_agent::process::ProcessIdentity;
 use axo_ipc::peer::Peer;
 use axo_protocol::{
-    SessionId,
+    SessionId, SessionRecord,
     elicitation::{Asker, ElicitationAction, RequestElicitation},
     rpc,
 };
@@ -14,23 +14,19 @@ const LIMIT: usize = 256;
 struct Grant {
     session: SessionId,
     process: ProcessIdentity,
+    /// The Session whose Pi imported this one with `/axo-import` while `process` held a grant
+    /// for it. Only such a handed-on grant is followed; creation and approval set none.
+    imported_from: Option<SessionId>,
 }
 #[derive(Default)]
 pub(crate) struct TerminalClients(Mutex<Vec<Grant>>);
 impl TerminalClients {
     // Called on the blocking pool. Never hold this mutex while querying OS process metadata.
     fn grant(&self, process: ProcessIdentity, session: SessionId) -> bool {
-        let snapshot = lock(&self.0).clone();
-        let dead: Vec<_> = snapshot
-            .iter()
-            .filter(|g| !g.process.is_running())
-            .map(|g| g.process)
-            .collect();
         if !process.is_running() {
             return false;
         }
-        let mut grants = lock(&self.0);
-        grants.retain(|g| !dead.contains(&g.process));
+        let mut grants = self.forget_exited();
         if grants
             .iter()
             .any(|g| g.process == process && g.session == session)
@@ -40,9 +36,76 @@ impl TerminalClients {
         if grants.len() == LIMIT {
             return false;
         }
-        grants.push(Grant { session, process });
+        grants.push(Grant {
+            session,
+            process,
+            imported_from: None,
+        });
         true
     }
+
+    /// Drops the grants of processes that have exited, and returns the rest still locked.
+    // Called on the blocking pool: queries every grantee's process outside the lock.
+    fn forget_exited(&self) -> std::sync::MutexGuard<'_, Vec<Grant>> {
+        let snapshot = lock(&self.0).clone();
+        let exited: Vec<_> = snapshot
+            .iter()
+            .filter(|g| !g.process.is_running())
+            .map(|g| g.process)
+            .collect();
+        let mut grants = lock(&self.0);
+        grants.retain(|g| !exited.contains(&g.process));
+        grants
+    }
+
+    /// `previous`'s Pi imported `imported`: each process already granted `previous` gets
+    /// `imported` too, marked as handed on from it, and keeps `previous`. Answers how many.
+    // Called on the blocking pool.
+    fn hand_on(&self, previous: SessionId, imported: SessionId) -> usize {
+        let mut grants = self.forget_exited();
+        let grantees: Vec<_> = grants
+            .iter()
+            .filter(|g| g.session == previous)
+            .map(|g| g.process)
+            .collect();
+        let mut handed_on = 0;
+        for process in grantees {
+            if grants
+                .iter()
+                .any(|g| g.process == process && g.session == imported)
+            {
+                continue;
+            }
+            if grants.len() == LIMIT {
+                log::warn!("event=terminal.grant_not_handed_on session_id={imported} reason=limit");
+                break;
+            }
+            grants.push(Grant {
+                session: imported,
+                process,
+                imported_from: Some(previous),
+            });
+            handed_on += 1;
+        }
+        handed_on
+    }
+
+    /// The Session most recently imported from `previous` while `process` held `previous`.
+    fn imported_from(&self, process: ProcessIdentity, previous: SessionId) -> Option<SessionId> {
+        let grants = lock(&self.0);
+        if !grants
+            .iter()
+            .any(|g| g.process == process && g.session == previous)
+        {
+            return None;
+        }
+        grants
+            .iter()
+            .rev()
+            .find(|g| g.process == process && g.imported_from == Some(previous))
+            .map(|g| g.session)
+    }
+
     pub(crate) fn permits(&self, process: ProcessIdentity, session: SessionId) -> bool {
         lock(&self.0)
             .iter()
@@ -66,6 +129,27 @@ pub(crate) async fn register(
     tokio::task::spawn_blocking(move || core.terminal_clients.grant(process, session))
         .await
         .unwrap_or(false)
+}
+
+/// After `previous`'s current Pi imported `imported` (`/axo-import`), the external terminals
+/// already granted `previous` may attach to `imported` too. Never anyone else.
+pub(crate) async fn hand_on(core: Arc<Core>, previous: SessionId, imported: SessionId) -> usize {
+    tokio::task::spawn_blocking(move || core.terminal_clients.hand_on(previous, imported))
+        .await
+        .unwrap_or(0)
+}
+
+/// `axo.terminal.follow`: the open Session `previous`'s Pi imported while this exact external
+/// process held `previous`, so a terminal attached to it moves along. Nothing for anyone else:
+/// not global focus, not managed callers, not other processes.
+pub(crate) fn follow(core: &Core, previous: SessionId) -> Option<SessionRecord> {
+    let peer = axo_ipc::peer::current();
+    let process = crate::callers::caller_process(&peer)?;
+    let imported = core.terminal_clients.imported_from(process, previous)?;
+    if !core.registry.contains(imported) || crate::callers::session_of(core, &peer).is_some() {
+        return None;
+    }
+    core.catalog.record(imported)
 }
 
 /// An existing Session requires an explicit human answer, bound to this exact process birth.
@@ -133,5 +217,77 @@ mod tests {
             },
             a
         ));
+    }
+
+    #[test]
+    fn only_a_grantee_of_the_importing_session_follows_its_import_and_keeps_its_own_grant() {
+        let grants = TerminalClients::default();
+        let process = ProcessIdentity::of(std::process::id()).unwrap();
+        let later = ProcessIdentity {
+            started: process.started + 1,
+            ..process
+        };
+        let [a, b, c, unrelated] = [1u128, 2, 3, 4].map(SessionId::from_u128);
+        assert!(grants.grant(process, a));
+        assert_eq!(
+            grants.imported_from(process, a),
+            None,
+            "creation hands nothing on"
+        );
+        assert_eq!(
+            grants.hand_on(unrelated, b),
+            0,
+            "no grantee, nothing handed on"
+        );
+        assert!(!grants.permits(process, b));
+        assert_eq!(grants.hand_on(a, b), 1);
+        assert!(
+            grants.permits(process, a),
+            "the importing Session stays attachable"
+        );
+        assert!(grants.permits(process, b));
+        assert_eq!(grants.imported_from(process, a), Some(b));
+        assert_eq!(
+            grants.imported_from(later, a),
+            None,
+            "another process birth"
+        );
+        assert_eq!(grants.imported_from(process, b), None);
+        assert_eq!(grants.imported_from(process, unrelated), None);
+        assert_eq!(grants.hand_on(a, b), 0, "an import is handed on once");
+        // A chain: each import follows from the Session the terminal is on now.
+        assert_eq!(grants.hand_on(b, c), 1);
+        assert_eq!(grants.imported_from(process, b), Some(c));
+        assert_eq!(grants.imported_from(process, a), Some(b));
+    }
+
+    #[test]
+    fn an_exited_process_is_neither_granted_nor_handed_on() {
+        let grants = TerminalClients::default();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let process = ProcessIdentity::of(child.id()).unwrap();
+        let [a, b] = [1u128, 2].map(SessionId::from_u128);
+        assert!(grants.grant(process, a));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(grants.hand_on(a, b), 0);
+        assert!(!grants.permits(process, a), "its grant went with it");
+        assert!(!grants.grant(process, b));
+    }
+
+    #[test]
+    fn handing_on_never_exceeds_the_limit() {
+        let grants = TerminalClients::default();
+        let process = ProcessIdentity::of(std::process::id()).unwrap();
+        for session in 0..LIMIT as u128 {
+            assert!(grants.grant(process, SessionId::from_u128(session + 1)));
+        }
+        let imported = SessionId::from_u128(LIMIT as u128 + 1);
+        assert_eq!(grants.hand_on(SessionId::from_u128(1), imported), 0);
+        assert_eq!(grants.imported_from(process, SessionId::from_u128(1)), None);
+        assert_eq!(lock(&grants.0).len(), LIMIT);
     }
 }

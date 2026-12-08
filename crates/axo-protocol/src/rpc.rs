@@ -109,6 +109,13 @@ pub mod method {
     pub const TERMINAL_SCREEN: &str = "axo.terminal.screen";
     pub const TERMINAL_AUTHORIZE: &str = "axo.terminal.authorize";
     pub const TERMINAL_CREATE: &str = "axo.terminal.create";
+    /// Imports a Pi transcript as a new Session that only its external caller may attach to.
+    pub const TERMINAL_IMPORT: &str = "axo.terminal.import";
+    /// The Session an external terminal's own attachment moved to when its Session's Pi ran
+    /// `/axo-import`, if any.
+    pub const TERMINAL_FOLLOW: &str = "axo.terminal.follow";
+    /// The open local Session created last in exactly one folder, for a terminal to resume.
+    pub const TERMINAL_LATEST: &str = "axo.terminal.latest";
     #[cfg(target_os = "linux")]
     pub const CLIENT_DESKTOP_OPEN: &str = "axo.client.desktop.open";
     pub const CLIENT_VIEWPORT_SET: &str = "axo.client.viewport.set";
@@ -185,6 +192,12 @@ pub mod method {
         TERMINAL_AUTHORIZE,
         #[cfg(unix)]
         TERMINAL_CREATE,
+        #[cfg(unix)]
+        TERMINAL_IMPORT,
+        #[cfg(unix)]
+        TERMINAL_FOLLOW,
+        #[cfg(unix)]
+        TERMINAL_LATEST,
         SESSION_PROMPT,
         SESSION_TIMER_CREATE,
         SESSION_TIMER_LIST,
@@ -592,6 +605,85 @@ impl From<CreateSession> for CreateSessionWire {
             name: create.name,
             // Pi is left unsaid, so a request reads as it did before other agents.
             agent: Some(create.agent).filter(|agent| *agent != crate::agent::AgentKind::Pi),
+        }
+    }
+}
+
+/// One folder, by its absolute path (`axo.terminal.latest`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "FolderRefWire", into = "FolderRefWire")]
+pub struct FolderRef {
+    pub folder: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FolderRefWire {
+    folder: PathBuf,
+}
+
+impl TryFrom<FolderRefWire> for FolderRef {
+    type Error = InvalidParam;
+
+    fn try_from(wire: FolderRefWire) -> Result<Self, InvalidParam> {
+        if !wire.folder.is_absolute() {
+            return Err(InvalidParam("a Session's folder must be an absolute path"));
+        }
+        Ok(Self {
+            folder: wire.folder,
+        })
+    }
+}
+
+impl From<FolderRef> for FolderRefWire {
+    fn from(folder: FolderRef) -> Self {
+        Self {
+            folder: folder.folder,
+        }
+    }
+}
+
+/// `axo.terminal.import`: copies the Pi transcript at `source_path` (absolute, left unchanged)
+/// into a new Session in `folder` (absolute, an existing directory).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    try_from = "ImportTerminalSessionWire",
+    into = "ImportTerminalSessionWire"
+)]
+pub struct ImportTerminalSession {
+    pub source_path: PathBuf,
+    pub folder: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImportTerminalSessionWire {
+    source_path: PathBuf,
+    folder: PathBuf,
+}
+
+impl TryFrom<ImportTerminalSessionWire> for ImportTerminalSession {
+    type Error = InvalidParam;
+
+    fn try_from(wire: ImportTerminalSessionWire) -> Result<Self, InvalidParam> {
+        if !wire.source_path.is_absolute() {
+            return Err(InvalidParam("an import's source path must be absolute"));
+        }
+        if !wire.folder.is_absolute() {
+            return Err(InvalidParam("a Session's folder must be an absolute path"));
+        }
+        Ok(Self {
+            source_path: wire.source_path,
+            folder: wire.folder,
+        })
+    }
+}
+
+impl From<ImportTerminalSession> for ImportTerminalSessionWire {
+    fn from(import: ImportTerminalSession) -> Self {
+        Self {
+            source_path: import.source_path,
+            folder: import.folder,
         }
     }
 }
@@ -1159,6 +1251,42 @@ mod tests {
             let wire = serde_json::to_value(&create).unwrap();
             assert_eq!(parse(wire).unwrap(), create);
         }
+    }
+
+    #[test]
+    fn a_terminal_import_names_an_absolute_source_and_folder_and_nothing_else() {
+        let parse = |value| serde_json::from_value::<ImportTerminalSession>(value);
+        let source = format!("{FOLDER}/session.jsonl");
+        let import = parse(json!({ "sourcePath": source, "folder": FOLDER })).unwrap();
+        assert_eq!(import.source_path, PathBuf::from(&source));
+        assert_eq!(import.folder, PathBuf::from(FOLDER));
+        assert_eq!(
+            serde_json::to_value(&import).unwrap(),
+            json!({ "sourcePath": source, "folder": FOLDER })
+        );
+        assert!(parse(json!({ "sourcePath": source })).is_err());
+        assert!(parse(json!({ "folder": FOLDER })).is_err());
+        assert!(parse(json!({ "sourcePath": source, "folder": FOLDER, "name": "x" })).is_err());
+        assert!(parse(json!({ "source_path": source, "folder": FOLDER })).is_err());
+        let relative = parse(json!({ "sourcePath": "session.jsonl", "folder": FOLDER }));
+        assert!(relative.unwrap_err().to_string().contains("absolute"));
+        let relative = parse(json!({ "sourcePath": source, "folder": "tmp" }));
+        assert!(relative.unwrap_err().to_string().contains("absolute"));
+    }
+
+    #[test]
+    fn a_folder_reference_is_one_absolute_folder_and_nothing_else() {
+        let parse = |value| serde_json::from_value::<FolderRef>(value);
+        let folder = parse(json!({ "folder": FOLDER })).unwrap();
+        assert_eq!(folder.folder, PathBuf::from(FOLDER));
+        assert_eq!(
+            serde_json::to_value(&folder).unwrap(),
+            json!({ "folder": FOLDER })
+        );
+        assert!(parse(json!({})).is_err());
+        assert!(parse(json!({ "folder": FOLDER, "sessionId": SID })).is_err());
+        let relative = parse(json!({ "folder": "tmp" })).unwrap_err();
+        assert!(relative.to_string().contains("absolute"), "{relative}");
     }
 
     #[test]

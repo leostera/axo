@@ -145,6 +145,23 @@ pub const PARITY: &[Parity] = &[
             "creates a new external-terminal Session and scopes attachment to its creator",
         ),
     ),
+    #[cfg(unix)]
+    row(
+        method::TERMINAL_IMPORT,
+        Remote::LocalOnly(
+            "imports a local transcript file and scopes attachment to its external caller",
+        ),
+    ),
+    #[cfg(unix)]
+    row(
+        method::TERMINAL_FOLLOW,
+        Remote::LocalOnly("follows an exact local terminal process's own attachment grant"),
+    ),
+    #[cfg(unix)]
+    row(
+        method::TERMINAL_LATEST,
+        Remote::LocalOnly("resolves a local folder for a terminal on this Mac"),
+    ),
     row(
         method::SESSION_PROMPT,
         Remote::Call("axo.remote.session.prompt"),

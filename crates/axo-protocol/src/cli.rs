@@ -758,6 +758,21 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ),
     #[cfg(unix)]
     (
+        method::TERMINAL_IMPORT,
+        "Interactive transcript import; `session import` adapts it by hand to attach",
+    ),
+    #[cfg(unix)]
+    (
+        method::TERMINAL_FOLLOW,
+        "Attachment handoff for an attached terminal; never a standalone command",
+    ),
+    #[cfg(unix)]
+    (
+        method::TERMINAL_LATEST,
+        "Terminal resume lookup; `resume` adapts it by hand before authorizing",
+    ),
+    #[cfg(unix)]
+    (
         method::TERMINAL_AUTHORIZE,
         "Interactive terminal attachment approval; never human-answer authority",
     ),

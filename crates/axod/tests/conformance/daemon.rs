@@ -102,6 +102,264 @@ fn terminal_authorization_preserves_managed_session_and_human_answer_boundaries(
     );
 }
 
+/// Every Pi transcript file under `directory`, but those in `except`.
+fn transcripts(directory: &std::path::Path, except: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.starts_with(except) {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A Pi transcript whose history an import must keep, byte for byte after its header.
+const PI_HISTORY: &str = concat!(
+    r#"{"type":"session","version":3,"id":"0b3f6a52-2c1d-4e7f-9a8b-5c6d7e8f9a0b","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/elsewhere"}"#,
+    "\n",
+    r#"{"type":"message","id":"00000001","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"keep me ✓"}],"timestamp":0}}"#,
+    "\n",
+    r#"{"type":"message","id":"00000002","parentId":"00000001","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"kept"}]}}"#,
+    "\n",
+);
+
+#[test]
+fn terminal_import_copies_a_whole_transcript_for_its_external_caller_only() {
+    let axod = Axod::start();
+    let sources = axod.directory.join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let source = sources.join("pi.jsonl");
+    std::fs::write(&source, PI_HISTORY).unwrap();
+    let folder = axod.home();
+    let import = |path: &std::path::Path| json!({"sourcePath": path, "folder": folder});
+    let managed = axod.new_session();
+    let agent = axod.agent(&managed["id"]);
+    let count = axod.sessions().len();
+    let before = transcripts(&axod.directory, &sources);
+
+    assert_eq!(
+        agent.err("axo.terminal.import", import(&source)).code,
+        NOT_THAT_SESSION,
+        "a managed caller is refused before anything is created"
+    );
+    let malformed = sources.join("malformed.jsonl");
+    std::fs::write(&malformed, "not json\n{\"type\":\"message\"}\n").unwrap();
+    let not_a_session = sources.join("message.jsonl");
+    std::fs::write(&not_a_session, "{\"type\":\"message\",\"id\":\"1\"}\n").unwrap();
+    let empty = sources.join("empty.jsonl");
+    std::fs::write(&empty, "").unwrap();
+    for refused in [
+        import(&sources.join("missing.jsonl")),
+        import(&malformed),
+        import(&not_a_session),
+        import(&empty),
+        import(&sources),
+        json!({"sourcePath": "pi.jsonl", "folder": folder}),
+        json!({"sourcePath": source, "folder": source}),
+        json!({"sourcePath": source, "folder": sources.join("missing")}),
+        json!({"sourcePath": source}),
+        json!({"sourcePath": source, "folder": folder, "name": "x"}),
+    ] {
+        assert_eq!(
+            axod.err("axo.terminal.import", refused.clone()).code,
+            INVALID_PARAMS,
+            "{refused}"
+        );
+    }
+    assert_eq!(axod.sessions().len(), count, "nothing was created");
+    assert_eq!(
+        transcripts(&axod.directory, &sources),
+        before,
+        "no orphan transcript"
+    );
+
+    let imported = axod.ok("axo.terminal.import", import(&source));
+    assert_eq!(
+        imported["folder"],
+        json!(std::fs::canonicalize(&folder).unwrap())
+    );
+    let listed = axod.wait_for_pi(&imported);
+    assert_eq!(axod.sessions().len(), count + 1);
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        PI_HISTORY,
+        "the source is left unchanged"
+    );
+    let copied = std::fs::read_to_string(listed["piSessionFile"].as_str().unwrap()).unwrap();
+    let (header, history) = copied.split_once('\n').unwrap();
+    assert_eq!(history, PI_HISTORY.split_once('\n').unwrap().1);
+    let header: Value = serde_json::from_str(header).unwrap();
+    assert_eq!(header["id"], "0b3f6a52-2c1d-4e7f-9a8b-5c6d7e8f9a0b");
+    assert_eq!(header["cwd"], imported["folder"]);
+
+    // The importer may attach to that Session without asking the person, and only attach.
+    assert_eq!(
+        axod.ok(
+            "axo.terminal.authorize",
+            json!({"sessionId": imported["id"]})
+        )["accepted"],
+        true
+    );
+    assert!(
+        axod.ok("axo.elicitation.list", json!({}))["elicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let pi = support::pane(&imported, "pi");
+    assert_eq!(
+        axod.err(
+            "axo.terminal.input",
+            json!({"sessionId":imported["id"],"shellId":pi["id"],"sequence":1,"data":"eA=="})
+        )
+        .code,
+        NOT_THAT_SESSION,
+        "an attachment grant is not general RPC input authority"
+    );
+    assert_eq!(
+        agent
+            .err(
+                "axo.terminal.authorize",
+                json!({"sessionId": imported["id"]})
+            )
+            .code,
+        NOT_THAT_SESSION,
+        "the import's grant is its caller's alone"
+    );
+}
+
+#[test]
+fn a_terminal_follows_only_its_own_sessions_import() {
+    let axod = Axod::start();
+    let sources = axod.directory.join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let source = sources.join("pi.jsonl");
+    std::fs::write(&source, PI_HISTORY).unwrap();
+    let follow = |session: &Value| axod.ok("axo.terminal.follow", json!({"sessionId": session}));
+    let mut events = axod.subscribe(json!({ "includeTerminalOutput": false }));
+    let mut import_from = |session: &Value| {
+        let prompt = format!("/axo-import {}", source.display());
+        axod.ok(
+            "axo.session.prompt",
+            json!({"sessionId": session, "text": prompt}),
+        );
+        let imported = events.wait_for("the import's focus", |event| {
+            (event["type"] == "session.focus").then(|| event["sessionId"].clone())
+        });
+        assert_ne!(&imported, session);
+        imported
+    };
+
+    let attached = axod.ok("axo.terminal.create", json!({}));
+    let attached = axod.wait_for_pi(&attached)["id"].clone();
+    let other = axod.new_session()["id"].clone();
+    assert_eq!(follow(&attached), Value::Null, "nothing imported yet");
+
+    // Another Session's import focuses clients, and moves no terminal.
+    let unrelated = import_from(&other);
+    assert_eq!(follow(&attached), Value::Null);
+    assert_eq!(
+        follow(&other),
+        Value::Null,
+        "this process holds no grant for it"
+    );
+    assert_eq!(follow(&unrelated), Value::Null);
+
+    let imported = import_from(&attached);
+    assert_eq!(follow(&attached)["id"], imported);
+    assert_eq!(
+        axod.ok("axo.terminal.authorize", json!({"sessionId": imported}))["accepted"],
+        true,
+        "handed on without asking the person"
+    );
+    assert_eq!(
+        axod.ok("axo.terminal.authorize", json!({"sessionId": attached}))["accepted"],
+        true,
+        "the importing Session stays attachable"
+    );
+    for agent in [axod.agent(&attached), axod.agent(&other)] {
+        assert_eq!(
+            agent.ok("axo.terminal.follow", json!({"sessionId": attached})),
+            Value::Null,
+            "a managed caller follows nothing"
+        );
+    }
+    assert_eq!(follow(&imported), Value::Null);
+
+    // Imports chain from whichever Session the terminal is on now.
+    axod.wait_for_pi(&json!({"id": imported}));
+    let chained = import_from(&imported);
+    assert_eq!(follow(&imported)["id"], chained);
+    assert_eq!(follow(&attached)["id"], imported);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), PI_HISTORY);
+    assert!(
+        axod.ok("axo.elicitation.list", json!({}))["elicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_latest_session_in_a_folder_is_the_last_created_open_one_there() {
+    let axod = Axod::start();
+    // Not canonical (`/tmp` is `/private/tmp` on macOS): axod resolves it as Sessions' folders.
+    let folder = axod.directory.join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let latest = || axod.ok("axo.terminal.latest", json!({ "folder": folder }));
+    assert_eq!(latest(), Value::Null, "no Session there yet");
+    let first = axod.ok("axo.session.create", json!({ "folder": folder }));
+    let second = axod.ok("axo.session.create", json!({ "folder": folder }));
+    axod.ok("axo.session.create", json!({}));
+    assert_eq!(latest()["id"], second["id"]);
+
+    // A newer message does not make an older Session the latest created.
+    let first = axod.wait_for_pi(&first);
+    let mut events = axod.subscribe(json!({ "sessionId": first["id"] }));
+    axod.ok(
+        "axo.session.prompt",
+        json!({ "sessionId": first["id"], "text": "newest message" }),
+    );
+    events.wait_for("the turn to end", |event| {
+        (event["type"] == "pi.event" && event["name"] == "agent.end").then_some(())
+    });
+    assert_eq!(latest()["id"], second["id"]);
+    let count = axod.sessions().len();
+    assert_eq!(latest()["id"], second["id"], "asking again creates nothing");
+    assert_eq!(axod.sessions().len(), count);
+
+    axod.ok("axo.session.close", json!({ "sessionId": second["id"] }));
+    assert_eq!(latest()["id"], first["id"], "only open Sessions");
+    for refused in [
+        json!({ "folder": "work" }),
+        json!({ "folder": folder.join("missing") }),
+        json!({}),
+        json!({ "folder": folder, "like": first["id"] }),
+    ] {
+        assert_eq!(
+            axod.err("axo.terminal.latest", refused.clone()).code,
+            INVALID_PARAMS,
+            "{refused}"
+        );
+    }
+}
+
 #[test]
 fn negotiation_offers_every_method_and_only_version_2() {
     let axod = Axod::start();

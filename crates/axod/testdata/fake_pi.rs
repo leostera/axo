@@ -17,6 +17,8 @@
 //! - Everything it is typed (its PTY, raw) and sent is appended to `AXO_FAKE_PI_LOG`, if set, as
 //!   `TYPED:`, `SENT:`, `DELIVERY:`, `STOPPED:`, `ATTACHED:`, `MODEL:` and `STARTED:` lines, so
 //!   tests can read what reached Pi.
+//! - A sent `/axo-import <path>` is pi-axo's confirmed command: it publishes
+//!   `session.import.requested` for that path and starts no turn (`IMPORT:` in the log).
 //!
 //! - It exits when its lifeline (`AXO_LIFELINE_FD`) ends, as pi-axo does: axod has gone.
 //!
@@ -381,6 +383,22 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
             }
             "send" => {
                 let prompt = action["text"].as_str().unwrap_or_default().to_owned();
+                // pi-axo's confirmed `/axo-import <path>` command, without a turn. A prompt
+                // from a local program arrives labelled, so the command is its last line.
+                if let Some(source) = prompt
+                    .lines()
+                    .last()
+                    .and_then(|line| line.strip_prefix("/axo-import "))
+                {
+                    log(&format!("IMPORT:{source}\n"));
+                    answer(&mut stream, &record, json!({ "accepted": true }));
+                    pi.lock().unwrap().publish(
+                        &events,
+                        "session.import.requested",
+                        json!({ "sourcePath": source }),
+                    );
+                    continue;
+                }
                 if let Some(id) = action["commandId"].as_str() {
                     if !pi.lock().unwrap().commands.insert(id.to_owned()) {
                         answer(&mut stream, &record, json!({ "accepted": true }));

@@ -198,6 +198,11 @@ fn new_session_folder(core: &Core, request: &rpc::CreateSession) -> io::Result<P
         }
         rpc::SessionLocation::AtHome => core.home.clone(),
     };
+    canonical_folder(&folder)
+}
+
+/// An existing directory, canonical, so Sessions in one folder share one path.
+fn canonical_folder(folder: &Path) -> io::Result<PathBuf> {
     let folder = folder.canonicalize()?;
     if !folder.is_dir() {
         return Err(io::Error::new(
@@ -216,6 +221,41 @@ pub(crate) async fn create(
 ) -> io::Result<SessionRecord> {
     let folder = new_session_folder(core, &request)?;
     create_in(core, folder, Transcript::New, request.name, request.agent).await
+}
+
+/// Copies the Pi transcript at `source_path` into a new Session in `folder`, leaving the source
+/// unchanged. A missing or malformed source, or a folder that is not a directory, fails before
+/// anything is created.
+pub(crate) async fn import_file(
+    core: &Arc<Core>,
+    request: rpc::ImportTerminalSession,
+) -> io::Result<SessionRecord> {
+    let folder = canonical_folder(&request.folder)?;
+    create_in(
+        core,
+        folder,
+        Transcript::Import(request.source_path),
+        None,
+        axo_agent::AgentKind::Pi,
+    )
+    .await
+}
+
+/// The open local Session created last in exactly `folder` (canonical). Reads only: wakes,
+/// grants and changes nothing.
+pub(crate) async fn latest_in_folder(
+    core: &Arc<Core>,
+    folder: &Path,
+) -> io::Result<Option<SessionRecord>> {
+    let folder = canonical_folder(folder)?;
+    let latest_first = core
+        .store
+        .read(move |database| axo_store::open_sessions_in_folder_latest_first(database, &folder))
+        .await?;
+    Ok(latest_first
+        .into_iter()
+        .filter(|id| core.registry.contains(*id))
+        .find_map(|id| core.catalog.record(id)))
 }
 
 pub(crate) enum Transcript {
@@ -514,6 +554,13 @@ async fn import_now(
         axo_agent::AgentKind::Pi,
     )
     .await?;
+    // Before clients hear of it: an external terminal attached to the requester follows only
+    // the grant handed on here, never the focus itself.
+    let handed_on = crate::terminal_clients::hand_on(Arc::clone(core), requester, session.id).await;
+    log::info!(
+        "event=session.imported session_id={} requester_session_id={requester} terminal_grants={handed_on}",
+        session.id
+    );
     core.events.publish(Event::SessionFocus {
         session_id: session.id,
     });
