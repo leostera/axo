@@ -129,6 +129,53 @@ impl TerminalInput {
     }
 }
 
+#[cfg(test)]
+impl TerminalInput {
+    /// Writes into this pane's master, outside any turn, until the whole unread input path
+    /// takes nothing more, and answers how much it took. A first `EAGAIN` only says the
+    /// master's own buffer is full: Linux moves it into the line discipline later, which frees
+    /// room again, and a write that then makes progress restarts its readiness timeout. Only
+    /// rounds that take nothing after letting that settle, three in a row, show it saturated.
+    pub(crate) fn saturate_for_test(&self) -> usize {
+        const SETTLE: Duration = Duration::from_millis(50);
+        const MOST: usize = 4 * 1024 * 1024;
+        let chunk = [b"x".repeat(99), b"\n".to_vec()].concat().repeat(160);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut written, mut settled_empty_rounds) = (0usize, 0);
+        while settled_empty_rounds < 3 {
+            assert!(
+                written < MOST && Instant::now() < deadline,
+                "the pane's input never filled ({written} bytes)"
+            );
+            let mut round = 0usize;
+            while written + round < MOST {
+                // SAFETY: writes from a live buffer to this input's own nonblocking master.
+                let count = unsafe {
+                    libc::write(self.master.as_raw_fd(), chunk.as_ptr().cast(), chunk.len())
+                };
+                if count < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+                    break;
+                }
+                assert!(count > 0);
+                round += count as usize;
+            }
+            written += round;
+            settled_empty_rounds = if round == 0 {
+                settled_empty_rounds + 1
+            } else {
+                0
+            };
+            std::thread::sleep(SETTLE);
+        }
+        written
+    }
+}
+
 /// Hands the turn on when the write ends, even by a panic.
 struct Turn<'a>(&'a TerminalInput);
 

@@ -53,6 +53,16 @@ pub(crate) async fn set_layout(core: &Core, id: SessionId, layout: Layout) -> io
         .await?
 }
 
+/// A pane's input, for fixtures that fill its queue directly.
+#[cfg(test)]
+pub(crate) async fn input_for_test(
+    core: &Core,
+    id: SessionId,
+    shell_id: ShellId,
+) -> io::Result<Arc<TerminalInput>> {
+    input(core, id, shell_id).await
+}
+
 /// The input of a pane: one of this Mac's Sessions', or a remote pane.
 async fn input(core: &Core, id: SessionId, shell_id: ShellId) -> io::Result<Arc<TerminalInput>> {
     if let Some(input) = core.peers.input(id, shell_id) {

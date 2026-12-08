@@ -423,6 +423,7 @@ fn stopping_axod_ends_a_blocked_input_writer() {
         let fixture = Fixture::new().await;
         let record = fixture.new_session().await;
         let terminal = pane(&record, PaneRole::Terminal);
+        saturate_input(&fixture, record.id, terminal).await;
         let stuck = {
             let core = std::sync::Arc::clone(&fixture.core);
             tokio::spawn(async move {
@@ -458,6 +459,19 @@ fn run_bounded_input_scenario(name: &str, scenario: impl std::future::Future<Out
     }
 }
 
+/// Fills the pane's unread input until it takes nothing more, so the scenario's paste makes no
+/// progress at all. Without this, Linux frees room after the first `EAGAIN` and a write that
+/// then progresses restarts its timeout, so it outlives the waiting writer's own deadline.
+async fn saturate_input(fixture: &Fixture, id: SessionId, terminal: axo_protocol::ShellId) {
+    let input = ops::input_for_test(&fixture.core, id, terminal)
+        .await
+        .unwrap();
+    let filled = tokio::task::spawn_blocking(move || input.saturate_for_test())
+        .await
+        .unwrap();
+    assert!(filled > 0);
+}
+
 fn large_terminal_paste() -> TerminalBytes {
     TerminalBytes::from_base64(&axo_protocol::base64::encode(
         &[b"x".repeat(99), b"\n".to_vec()].concat().repeat(480),
@@ -469,7 +483,8 @@ async fn blocked_input_scenario() {
     let fixture = Fixture::new().await;
     let record = fixture.new_session().await;
     let terminal = pane(&record, PaneRole::Terminal);
-    // A paste larger than a PTY holds for a program that doesn't read it.
+    // A program that doesn't read has a full input queue: a paste makes no progress.
+    saturate_input(&fixture, record.id, terminal).await;
     let paste = large_terminal_paste();
     let input_started = Instant::now();
     let stuck = {
