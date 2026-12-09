@@ -28,51 +28,18 @@ check() {
 check CFBundleVersion "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" "$build"
 check AXODBuildNumber "$(/usr/libexec/PlistBuddy -c 'Print :AXODBuildNumber' "$plist")" "$axod_build"
 check LSMinimumSystemVersion "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" "$macos_min"
-for executable in "$app/Contents/MacOS/Axo" "$app/Contents/Helpers/axod" "$app/Contents/Helpers/axo" "$app/Contents/Helpers/axod-infer"; do
+for executable in "$app/Contents/MacOS/Axo" "$app/Contents/Helpers/axod" "$app/Contents/Helpers/axo"; do
   check "minos of ${executable##*/}" "$(xcrun vtool -show-build "$executable" | awk '/minos/ { print $2; exit }')" "$macos_min"
 done
-if [[ "$native" == mlx ]]; then
-  if cmp "${7:?expected original MLX Metal resource}" "$app/Contents/Resources/MLX/mlx.metallib"; then
-    echo "ok: MLX Metal resource unchanged by release packaging"
-  else
-    echo "FAIL: MLX Metal resource was modified" >&2
+for helper in axod-infer axod-infer-mlx axod-infer-coreml; do
+  if [[ -e "$app/Contents/Helpers/$helper" ]]; then
+    echo "FAIL: inference helper $helper is still bundled" >&2
     failures=$((failures + 1))
   fi
-  helper="$app/Contents/Helpers/axod-infer-mlx"
-  for resource in "$helper" "$app/Contents/Resources/MLX/mlx.metallib" "$app/Contents/Resources/ThirdParty/MLX-third-party-notices.txt"; do
-    if [[ ! -s "$resource" ]]; then
-      echo "FAIL: missing native MLX component: $resource" >&2
-      failures=$((failures + 1))
-    fi
-  done
-  check "minos of axod-infer-mlx" "$(xcrun vtool -show-build "$helper" | awk '/minos/ { print $2; exit }')" "$macos_min"
-  check "MLX signing identifier" "$(codesign -dv "$helper" 2>&1 | awk -F= '/^Identifier=/ { print $2 }')" dev.leostera.axo.infer.mlx
-  if [[ "$team" != - ]]; then
-    check "MLX worker team" "$(codesign -dv --verbose=4 "$helper" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
-  fi
-  if capabilities=$("$helper" --capabilities); then
-    check "packaged native MLX device" "$(printf '%s' "$capabilities" | /usr/bin/plutil -extract available raw -o - -)" true
-  else
-    echo "FAIL: packaged native MLX capability query cannot run" >&2
-    failures=$((failures + 1))
-  fi
-fi
-coreml="$app/Contents/Helpers/axod-infer-coreml"
-if [[ ! -s "$coreml" ]]; then
-  echo "FAIL: missing native Core ML worker" >&2
+done
+if [[ -e "$app/Contents/Resources/MLX" ]]; then
+  echo "FAIL: MLX resources are still bundled" >&2
   failures=$((failures + 1))
-else
-  check "minos of axod-infer-coreml" "$(xcrun vtool -show-build "$coreml" | awk '/minos/ { print $2; exit }')" "$macos_min"
-  check "Core ML signing identifier" "$(codesign -dv "$coreml" 2>&1 | awk -F= '/^Identifier=/ { print $2 }')" dev.leostera.axo.infer.coreml
-  if [[ "$team" != - ]]; then
-    check "Core ML worker team" "$(codesign -dv --verbose=4 "$coreml" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
-  fi
-  if capabilities=$("$coreml" --capabilities); then
-    check "packaged native Core ML devices" "$(printf '%s' "$capabilities" | /usr/bin/plutil -extract available raw -o - -)" true
-  else
-    echo "FAIL: packaged native Core ML capability query cannot run" >&2
-    failures=$((failures + 1))
-  fi
 fi
 check "axod --version" "$("$app/Contents/Helpers/axod" --version | sed -n 's/.*(build \([0-9]*\)).*/\1/p')" "$axod_build"
 check "CLI signing identifier" "$(codesign -dv "$app/Contents/Helpers/axo" 2>&1 | awk -F= '/^Identifier=/ { print $2 }')" dev.leostera.axo.cli
@@ -103,7 +70,6 @@ if [[ "$team" != - ]]; then
   check "app's team" "$(codesign -dv --verbose=4 "$app" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
   check "CLI team" "$(codesign -dv --verbose=4 "$app/Contents/Helpers/axo" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
   check "axod's team" "$(codesign -dv --verbose=4 "$app/Contents/Helpers/axod" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
-  check "axod-infer's team" "$(codesign -dv --verbose=4 "$app/Contents/Helpers/axod-infer" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
 fi
 # Audit every shipped native file, not just today’s known helper names. Resources are not
 # native symbol tables; dynamic exports/Swift reflection data are intentionally retained.

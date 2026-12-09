@@ -192,15 +192,9 @@ spock_repository = use_repo_rule("//specs:spock_repository.bzl", "spock_reposito
 spock_repository(name = "spock_cli")
 
 # The local decision side-car, llama.cpp's llama-server, pinned (see the file).
+# Linux bundles still ship llama.cpp; nothing on macOS fetches it.
 llama_server_repository = use_repo_rule("//third_party/llama.cpp:repository.bzl", "llama_server_repository")
 llama_server_repository(name = "llama_server")
-
-# Only selected by native MLX targets on macOS/arm64; other platforms never fetch it.
-mlx_repository = use_repo_rule("//third_party/mlx:repository.bzl", "mlx_repository")
-mlx_repository(name = "mlx")
-
-ghostty_repository = use_repo_rule("//:ghostty_repository.bzl", "ghostty_repository")
-ghostty_repository(name = "ghostty")
 
 ghostty_vt_repository = use_repo_rule("//:ghostty_vt_repository.bzl", "ghostty_vt_repository")
 ghostty_vt_repository(name = "ghostty_vt")

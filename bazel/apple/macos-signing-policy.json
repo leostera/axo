@@ -6,9 +6,6 @@
     "Contents/Frameworks/RiveRuntime.framework/Versions/A/RiveRuntime",
     "Contents/Helpers/axo",
     "Contents/Helpers/axod",
-    "Contents/Helpers/axod-infer",
-    "Contents/Helpers/axod-infer-coreml",
-    "Contents/Helpers/axod-infer-mlx",
     "Contents/MacOS/Axo"
   ],
   "bundles": [

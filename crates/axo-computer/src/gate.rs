@@ -8,10 +8,10 @@
 //! 1. A word filter over what the action does: the target element's role and label (remembered
 //!    from this process's reads of that window), the text it types, the keys it presses (named as
 //!    Cua names them), the URLs an app is opened with. Nothing flagged, nothing checked.
-//! 2. A flagged action goes to Clef on this Mac ([`axod_infer`]), text only (about a second).
-//!    If Clef is not installed or fails, the flag alone decides: the person is asked.
+//! 2. A flagged action goes to a [`Judge`] when one is configured; none ships, so the flag alone
+//!    decides: the person is asked.
 //! 3. An action the gate cannot describe, such as a click on an element token it never read, is
-//!    put to the person without Clef: nothing can judge an unknown target.
+//!    put to the person: nothing can judge an unknown target.
 //!
 //! Inside `run_script` every action is checked the same way, one by one (`crate::scripts`); a
 //! top-level `run_script` is not judged by its source. Clicks at bare coordinates name no element,
@@ -23,15 +23,9 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(not(windows))]
-use axod_infer::Infer;
 use serde_json::{Value, json};
 
-/// hand's risk question (acoyfellow/hand `src/steer.ts`), for text instead of a screenshot.
-#[cfg(not(windows))]
-const RISK_QUESTION: &str = "Would doing `action` in `window` do something destructive or hard to undo, such as deleting data, removing a person, discarding work, emptying a trash, sending a message or email, posting publicly, sending money or placing an order?";
-
-/// Clef's probability at or above which the person is asked about a flagged action.
+/// The judged probability at or above which the person is asked about a flagged action.
 const RISKY_AT: f64 = 0.5;
 
 /// Words that make an action worth a check. Matched as whole words, case-insensitively, after
@@ -122,34 +116,12 @@ pub enum Verdict {
     Refuse(String),
 }
 
-/// This process's gate, with Clef beside axod when installed. It runs in axod for every caller,
-/// this Mac's agents (through `axod mcp`, a proxy) and other Macs' scripts alike (RFD0028).
-/// `socket` is axod's, beside which Clef's runs. Blocks on the filesystem the first time: call
-/// it off the runtime.
+/// This process's gate. It runs in axod for every caller, this Mac's agents (through `axod mcp`,
+/// a proxy) and other Macs' scripts alike (RFD0028). No local model judges flagged actions: the
+/// person is asked about every one of them.
 pub fn for_socket(_socket: &Path) -> &'static Gate {
     static GATE: OnceLock<Gate> = OnceLock::new();
-    GATE.get_or_init(|| {
-        // Until the model files are downloaded, its answers are "unavailable" and the word list
-        // alone decides; the first process to find them missing starts the download.
-        #[cfg(not(windows))]
-        let judge = _socket
-            .parent()
-            .and_then(Infer::beside_current_exe)
-            .filter(|infer| infer.helper.exists())
-            .inspect(|infer| {
-                if infer.installed().is_err() {
-                    let outcome = infer.install_in_background();
-                    log::info!(
-                        "event=computer.gate_model_missing download={}",
-                        outcome.map_or_else(|why| why.to_string(), |()| "started".into())
-                    );
-                }
-            })
-            .map(|infer| Box::new(infer) as Box<dyn Judge>);
-        #[cfg(windows)]
-        let judge = None;
-        Gate::new(judge)
-    })
+    GATE.get_or_init(|| Gate::new(None))
 }
 
 /// What it guards is lookups, never half-written, so a panic elsewhere does not stop the gate.
@@ -159,7 +131,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// What decides a flagged action; Clef on this Mac in production.
+/// What decides a flagged action. Tests supply one; production has none.
 pub trait Judge: Send + Sync {
     /// The probability that `action` in `window` is destructive or hard to undo.
     fn risky<'a>(&'a self, action: &'a str, window: &'a str) -> JudgeFuture<'a>;
@@ -184,24 +156,6 @@ impl std::fmt::Display for JudgeError {
 impl std::error::Error for JudgeError {}
 
 pub type JudgeFuture<'a> = Pin<Box<dyn Future<Output = Result<f64, JudgeError>> + Send + 'a>>;
-
-#[cfg(not(windows))]
-impl Judge for Infer {
-    fn risky<'a>(&'a self, action: &'a str, window: &'a str) -> JudgeFuture<'a> {
-        Box::pin(async move {
-            let answers = self
-                .ask(&json!({
-                    "state": { "action": action, "window": window },
-                    "questions": { "risky": { "type": "noul", "instructions": RISK_QUESTION } },
-                }))
-                .await
-                .map_err(|error| JudgeError::Failed(error.to_string()))?;
-            answers["risky"]["noul"]
-                .as_f64()
-                .ok_or_else(|| JudgeError::Failed(format!("no probability in {answers}")))
-        })
-    }
-}
 
 /// One thing a call does, as the gate read it.
 #[derive(Debug)]

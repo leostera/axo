@@ -113,18 +113,11 @@ copy_to_directory(
     root_paths = ["packages/pi-axo/dist"],
 )
 
-config_setting(
-    name = "apple_silicon_inference",
-    constraint_values = ["@platforms//os:macos", "@platforms//cpu:aarch64"],
-)
-
 _APP_CONTENTS = {
     ":launch_agent_plist": "Library/LaunchAgents",
     ":app_agent_plist": "Library/LaunchAgents",
     "//crates/axod/release": "Helpers",
     "//crates/axo-cli/release": "Helpers",
-    "@llama_server//:axod-infer": "Helpers",
-    "//crates/axod-infer/release:coreml": "Helpers",
     ":AxoPi": "Resources/AxoPi",
     "//third_party/ghostty:terminfo": "Resources",
 }
@@ -139,14 +132,7 @@ macos_application(
     infoplists = ["Info.plist", "@axo_config//:mac.plist"],
     minimum_os_version = AXO["apple"]["macos_min"],
     version = ":build_version",
-    additional_contents = select({
-        ":apple_silicon_inference": _APP_CONTENTS | {
-            "//crates/axod-infer/release": "Helpers",
-            "@mlx//:mlx.metallib": "Resources/MLX",
-            "@mlx//:MLX-third-party-notices.txt": "Resources/ThirdParty",
-        },
-        "//conditions:default": _APP_CONTENTS,
-    }),
+    additional_contents = _APP_CONTENTS,
     deps = [":AxoMacMain"],
 )
 
@@ -185,14 +171,8 @@ sh_test(
         str(AXO["builds"]["axod"]),
         AXO["apple"]["macos_min"],
         AXO["apple"]["team"] if CAN.sign else "-",
-    ] + select({
-        ":apple_silicon_inference": ["mlx", "$(rootpath @mlx//:mlx.metallib)"],
-        "//conditions:default": [],
-    }),
-    data = [":Axo"] + select({
-        ":apple_silicon_inference": ["@mlx//:mlx.metallib"],
-        "//conditions:default": [],
-    }),
+    ],
+    data = [":Axo"],
     # codesign must see the bundle itself, not the sandbox's per-file symlinks to it.
     tags = ["no-sandbox"],
 )

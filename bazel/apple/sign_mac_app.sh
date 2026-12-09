@@ -40,16 +40,6 @@ sign_all() {
     "$app/Contents/Helpers/axod" || return 1
   /usr/bin/codesign --force --sign "$id" --identifier dev.leostera.axo.cli "$@" \
     "$app/Contents/Helpers/axo" || return 1
-  /usr/bin/codesign --force --sign "$id" --identifier dev.leostera.axo.infer "$@" \
-    "$app/Contents/Helpers/axod-infer" || return 1
-  if [[ -f "$app/Contents/Helpers/axod-infer-mlx" ]]; then
-    /usr/bin/codesign --force --sign "$id" --identifier dev.leostera.axo.infer.mlx "$@" \
-      "$app/Contents/Helpers/axod-infer-mlx" || return 1
-  fi
-  if [[ -f "$app/Contents/Helpers/axod-infer-coreml" ]]; then
-    /usr/bin/codesign --force --sign "$id" --identifier dev.leostera.axo.infer.coreml "$@" \
-      "$app/Contents/Helpers/axod-infer-coreml" || return 1
-  fi
   for framework in "$app"/Contents/Frameworks/*.framework; do
     [[ -e "$framework" ]] || continue
     # Vendor frameworks must use the app's team for hardened-runtime library validation.

@@ -225,39 +225,6 @@ node_test(
     tsx = True,
 )
 
-config_setting(
-    name = "apple_silicon_inference",
-    constraint_values = ["@platforms//os:macos", "@platforms//cpu:aarch64"],
-)
-
-config_setting(
-    name = "macos_inference",
-    constraint_values = ["@platforms//os:macos"],
-)
-
-# Explicit opt-in: real HF models/tasks through codemode, without production deployment.
-node_test(
-    name = "ai_smoke_test",
-    timeout = "long",
-    concurrency = 1,
-    data = _DEPS + [
-        ":node_modules/tsx",
-        ":test_files",
-        "//crates/axod",
-    ] + select({
-        ":apple_silicon_inference": ["//crates/axod-infer:axod-infer-mlx"],
-        "//conditions:default": [],
-    }) + select({
-        ":macos_inference": ["//crates/axod-infer:axod-infer-coreml"],
-        "//conditions:default": [],
-    }),
-    env = {"AXOD_BINARY": "../../crates/axod/axod"},
-    tags = ["manual", "no-sandbox"],
-    tests = ["tests/ai-e2e.test.ts"],
-    tests_in_data = True,
-    tsx = True,
-)
-
 # A Worker relaying to a real axod, for the phone's end-to-end test (//apple/AxoMobile:AxoMobileEndToEndTests).
 # AXOD_BINARY is set by whoever runs it.
 js_binary(

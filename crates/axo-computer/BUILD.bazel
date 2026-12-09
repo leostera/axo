@@ -14,7 +14,6 @@ rust_library(
         "@crates//:zeroize",
     ] + select({
         "@platforms//os:macos": [
-            "//crates/axod-infer:axod_infer",
             "@crates//:core-foundation",
             "@crates//:cua-driver-core",
             "@crates//:cursor-overlay",
@@ -22,7 +21,6 @@ rust_library(
             "@crates//:tokio",
         ],
         "@platforms//os:linux": [
-            "//crates/axod-infer:axod_infer",
             "@crates//:cua-driver-core",
             "@crates//:libc",
             "@crates//:platform-linux",
