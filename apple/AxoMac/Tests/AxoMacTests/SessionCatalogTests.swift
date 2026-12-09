@@ -19,7 +19,7 @@ final class SessionCatalogTests: XCTestCase {
     ])
     XCTAssertEqual(catalog.sessions.map(\.id), [1, 2, 3])
     XCTAssertEqual(catalog.session(for: 1)?.name, "new")
-    XCTAssertEqual(catalog.shellsByID.keys.sorted(), [11, 20, 30])
+    XCTAssertEqual(catalog.session(for: 1)?.shells.map(\.id), [11])
   }
 
   func testUpsertInsertsInOrderOrReplacesInPlace() {
@@ -31,8 +31,7 @@ final class SessionCatalogTests: XCTestCase {
     catalog.upsert(session(3, [31], name: "renamed"))
     XCTAssertEqual(catalog.sessions.map(\.id), [0, 1, 3, 4, 9])
     XCTAssertEqual(catalog.session(for: 3)?.name, "renamed")
-    XCTAssertEqual(catalog.session(containing: 31)?.id, 3)
-    XCTAssertNil(catalog.session(containing: 30))
+    XCTAssertEqual(catalog.session(for: 3)?.shells.map(\.id), [31])
   }
 
   func testLookupsMissForAbsentSessions() {
@@ -43,13 +42,8 @@ final class SessionCatalogTests: XCTestCase {
     XCTAssertNil(SessionCatalog().session(for: 1))
   }
 
-  func testRemovingAndReplacingShellsTouchOnlyOpenSessions() {
-    var catalog = SessionCatalog([session(1, [10]), session(2, [20])])
-    catalog.replaceShells(of: 2, with: [shell(20), shell(21)])
-    catalog.replaceShells(of: 7, with: [shell(70)])
-    XCTAssertEqual(catalog.session(for: 2)?.shells.map(\.id), [20, 21])
-    XCTAssertNil(catalog.session(for: 7))
-
+  func testRemovingTouchesOnlyOpenSessionsAndReturnsACopy() {
+    let catalog = SessionCatalog([session(1, [10]), session(2, [20])])
     let removed = catalog.removing([1, 7])
     XCTAssertEqual(removed.sessions.map(\.id), [2])
     XCTAssertEqual(catalog.sessions.map(\.id), [1, 2], "removing returns a copy")

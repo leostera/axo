@@ -55,7 +55,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case .general: "gearshape"
     case .appearance: "paintbrush"
     case .permissions: "checkmark.shield"
-    case .sessions: "sidebar.left"
+    case .sessions: "moon.zzz"
     case .agent: "terminal"
     case .remoteAccess: "network"
     case .about: "info.circle"
@@ -65,9 +65,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
   var daemon: DaemonController
-  var sessions: TerminalSessionsModel
+  var sessions: SessionsModel
   var sleepPrevention: SleepPreventionController
-  let ghostty: GhosttyRuntime
   let settingsClient: AxodSettingsClient?
   var remoteAccess: RemoteAccessModel
   @Binding var selection: SettingsSection
@@ -98,7 +97,6 @@ struct SettingsView: View {
           GeneralSettingsView(
             daemon: daemon,
             settingsClient: settingsClient,
-            ghostty: ghostty,
             sleepPrevention: sleepPrevention
           )
         case .appearance:
@@ -114,7 +112,7 @@ struct SettingsView: View {
           }
           .onChange(of: daemon.status) { _, _ in Task { await AppSetupModel.shared.refresh(force: true) } }
         case .sessions:
-          SessionsSettingsView(sessions: sessions, daemon: daemon, settingsClient: settingsClient)
+          Form { IdlePiLimitsSection(daemon: daemon, client: settingsClient) }.formStyle(.grouped)
         case .agent:
           AgentSettingsView(daemon: daemon, sessions: sessions, settingsClient: settingsClient)
         case .remoteAccess:
@@ -150,30 +148,12 @@ private struct AppearanceSettingsView: View {
 
 private struct AgentSettingsView: View {
   var daemon: DaemonController
-  var sessions: TerminalSessionsModel
+  var sessions: SessionsModel
   let settingsClient: AxodSettingsClient?
 
   var body: some View {
     Form {
       SystemPromptSection()
-
-      Section("Recovery") {
-        Toggle(
-          "Automatically restart unavailable Pi sessions",
-          isOn: Binding(
-            get: { sessions.automaticallyRestartUnavailablePi },
-            set: { sessions.setAutomaticPiRestartEnabled($0) }
-          )
-        )
-        .accessibilityIdentifier("auto-restart-unavailable-pi-toggle")
-
-        Text(
-          "Axo retries recovery only when Pi reports it is idle or its transcript is unowned. It never force-stops a Pi automatically; if the state is uncertain, Restart Pi remains available."
-        )
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-      }
 
       Section("Default Agent") {
         Picker("Agent for new local sessions", selection: Binding(

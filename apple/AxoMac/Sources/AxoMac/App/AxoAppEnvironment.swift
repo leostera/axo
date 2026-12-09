@@ -5,33 +5,27 @@ import Foundation
 /// `AxoMacTestHost` entry target (Sources/AxoMacTestHost) supplies fixture launch modes.
 @MainActor
 struct AxoAppEnvironment {
-  var sessions: TerminalSessionsModel
+  var sessions: SessionsModel
   /// Whether Axod is reachable; read under observation tracking, so it must read observable state.
   var daemonIsRunning: @MainActor () -> Bool
   /// Re-verifies the daemon when the catalog stream keeps failing.
   var daemonUnreachable: @MainActor () -> Void = {}
   /// Whether to register/connect the installed LaunchAgent helper.
   var startsDaemon = true
-  /// Whether launching opens the terminal window automatically.
-  var opensTerminalWindow = true
-  /// Whether that opening goes through the launch splash, which waits for Axod and the catalog.
-  var showsLaunchSplash = true
-  /// Extra setup once the terminal window exists (fixtures only).
-  var prepareTerminalWindow: @MainActor (TerminalSessionsModel, GhosttyRuntime) async -> Void = {
-    _, _ in
-  }
+  /// Whether launching opens the Sessions window automatically.
+  var opensSessionsWindow = true
 
   /// Launch argument for unattended starts (login, a launchd restart): Axod and the menu bar
-  /// item come up, the terminal window stays closed until asked for, unless the Axo the person
+  /// item come up, the Sessions window stays closed until asked for, unless the Axo the person
   /// opened handed over to this one (`AppLaunchHandover`).
   static let backgroundLaunchArgument = "--background"
 
   static func production(daemon: DaemonController) -> AxoAppEnvironment {
     var environment = AxoAppEnvironment(
-      sessions: TerminalSessionsModel(),
+      sessions: SessionsModel(),
       daemonIsRunning: { daemon.status.isRunning },
       daemonUnreachable: { daemon.checkHealth() })
-    environment.opensTerminalWindow =
+    environment.opensSessionsWindow =
       !ProcessInfo.processInfo.arguments.contains(backgroundLaunchArgument)
       || AppLaunchHandover.showTerminalRequested
     return environment

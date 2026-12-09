@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// The app's heavy start-up work (libghostty, the Rive Dock icon, registering and connecting to
-/// Axod), held back until the launch splash has drawn its first frame, so Axo is on screen
-/// before anything else boots. Runs exactly once.
+/// The app's start-up work (the Rive Dock icon, registering and connecting to Axod). Runs
+/// exactly once.
 @MainActor
 enum LaunchBoot {
   private static var work: (() -> Void)?

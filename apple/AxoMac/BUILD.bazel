@@ -11,7 +11,6 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "Info.plist",
-    "AxoUITest-Info.plist",
     "Resources/dev.leostera.axo.axod.plist",
     "Resources/dev.leostera.axo.app.plist",
 ])
@@ -25,7 +24,6 @@ AXO_MAC_DEPS = [
     "//apple/AxoMascot",
     "//apple/AxoSearch:AxoSearch",
     "//apple/AxoSessionUI",
-    "@ghostty//:GhosttyKit",
 ]
 
 # All app code, compiled once and shared by the shipped app, the fixture app and unit tests.
@@ -56,26 +54,9 @@ swift_library(
     deps = [":AxoMac", ":AxoMascotRive"],
 )
 
-# The fixture app's @main entry plus self-test and UI-automation launch modes, for
-# AxoUITestApp only. Uses `@testable import AxoMac`, so it builds in non-optimized modes only.
-swift_library(
-    name = "AxoMacTestHost",
-    module_name = "AxoMacTestHost",
-    srcs = glob(["Sources/AxoMacTestHost/*.swift"]) + ["Tests/TerminalAttachmentFixture/SessionPTYFixture.swift"],
-    copts = ["-swift-version", "5"],
-    deps = AXO_MAC_DEPS + [":AxoMac"],
-)
-
 swift_test(
     name = "AxoMacTests",
-    srcs = glob(
-        ["Tests/AxoMacTests/*.swift"],
-        # These need a live daemon, packaged app or UI runner; see their own targets.
-        exclude = [
-            "Tests/AxoMacTests/TerminalAppE2ETests.swift",
-            "Tests/AxoMacTests/TerminalWorkbenchE2ETests.swift",
-        ],
-    ),
+    srcs = glob(["Tests/AxoMacTests/*.swift"]),
     copts = ["-swift-version", "5"],
     data = ["Resources/dev.leostera.axo.axod.plist", "//assets:macos_icon_file"],
     env = {
@@ -101,101 +82,6 @@ macos_unit_test(
     bundle_id = AXO["apple"]["bundle_ids"]["mac_mascot_tests"],
     minimum_os_version = AXO["apple"]["macos_min"],
     deps = [":AxoMascotRiveTestsLib"],
-)
-
-swift_test(
-    name = "TerminalWorkbenchE2ETests",
-    srcs = [
-        "Tests/AxoMacTests/TerminalWorkbenchE2ETests.swift",
-        "Tests/TerminalAttachmentFixture/SessionPTYFixture.swift",
-    ],
-    copts = ["-swift-version", "5"],
-    data = [
-        "//crates/axo-server:pi_extension_fixture",
-        "//crates/axod:axod",
-        "Tests/TerminalAttachmentFixture/fixture-pi.sh",
-    ],
-    env = {
-        "AXOD_TEST_BINARY": "$(rootpath //crates/axod:axod)",
-        "AXO_PI_EXTENSION_PATH": "$(rootpath //crates/axo-server:pi_extension_fixture)",
-        "AXO_TEST_PI_EXECUTABLE": "$(rootpath Tests/TerminalAttachmentFixture/fixture-pi.sh)",
-    },
-    deps = [
-        ":AxoMac",
-        "//apple/AxoDaemonManager",
-    ],
-    # Each test starts its own axod fixture, so shards run in parallel; rules_swift's runner
-    # assigns tests to shards round-robin.
-    shard_count = 3,
-    tags = ["no-sandbox"],
-    timeout = "moderate",
-)
-
-swift_library(
-    name = "AxoVisualUITestsLib",
-    testonly = True,
-    srcs = glob(["Tests/AxoVisualUITests/*.swift"]),
-    copts = ["-swift-version", "5"],
-    deps = [":AxoMac"],
-)
-
-macos_ui_test(
-    name = "AxoVisualUITests",
-    bundle_id = AXO["apple"]["bundle_ids"]["mac_visual_tests"],
-    minimum_os_version = AXO["apple"]["macos_min"],
-    test_host = ":AxoUITestApp",
-    resources = ["//crates/axod:axod", "//assets:brand_catalog"],
-    deps = [":AxoVisualUITestsLib"],
-    tags = ["manual", "no-sandbox"],
-    timeout = "long",
-)
-
-sh_test(
-    name = "AxoVisualUITestsBazel",
-    srcs = ["run_visual_ui_test.sh"],
-    data = ["//apple:xcodeproj", "//:MODULE.bazel", "//crates/axod:axod"],
-    env = {
-        "AXO_UI_AXOD_RUNFILE": "$(rlocationpath //crates/axod:axod)",
-        "AXO_XCODEPROJ_RUNNER": "$(rlocationpath //apple:xcodeproj)",
-        "AXO_WORKSPACE_MODULE": "$(rlocationpath //:MODULE.bazel)",
-    },
-    env_inherit = [
-        "AXO_UI_TEST_ONLY",
-        "BAZEL_REAL",
-        "BAZELISK_SKIP_WRAPPER",
-        "DEVELOPER_DIR",
-        "HOME",
-        "PATH",
-        "TMPDIR",
-    ],
-    # It drives the real desktop: run it by name, with Axo closed and the screen unlocked.
-    tags = [
-        "manual",
-        "no-sandbox",
-        "requires-mac-ui",
-    ],
-    timeout = "long",
-    target_compatible_with = ["@platforms//os:macos"],
-)
-
-swift_test(
-    name = "AxoAppSelfTestTests",
-    srcs = ["Tests/AxoMacTests/TerminalAppE2ETests.swift"],
-    copts = ["-swift-version", "5"],
-    data = [
-        ":AxoUITestApp",
-        "//bazel/apple:strip_mac_app.sh",
-        "//crates/axo-server:pi_extension_fixture",
-        "Tests/TerminalAttachmentFixture/fixture-pi.sh",
-    ],
-    env = {
-        "AXO_APP_BUNDLE_ZIP": "$(rootpath :AxoUITestApp)",
-        "AXO_TEST_STRIP_SCRIPT": "$(rootpath //bazel/apple:strip_mac_app.sh)",
-        "AXO_PI_EXTENSION_PATH": "$(rootpath //crates/axo-server:pi_extension_fixture)",
-        "AXO_TEST_PI_EXECUTABLE": "$(rootpath Tests/TerminalAttachmentFixture/fixture-pi.sh)",
-    },
-    tags = ["no-sandbox"],
-    timeout = "short",
 )
 
 # The app's version and build number come from config.json (RFD0021).
@@ -240,8 +126,7 @@ _APP_CONTENTS = {
     "@llama_server//:axod-infer": "Helpers",
     "//crates/axod-infer/release:coreml": "Helpers",
     ":AxoPi": "Resources/AxoPi",
-    "@ghostty//:resources": "Resources",
-    "@ghostty//:terminfo": "Resources",
+    "//third_party/ghostty:terminfo": "Resources",
 }
 
 macos_application(
@@ -312,19 +197,3 @@ sh_test(
     tags = ["no-sandbox"],
 )
 
-macos_application(
-    name = "AxoUITestApp",
-    bundle_id = AXO["apple"]["bundle_ids"]["mac_ui_tests"],
-    bundle_name = "Axo",
-    executable_name = "Axo",
-    infoplists = ["AxoUITest-Info.plist"],
-    minimum_os_version = AXO["apple"]["macos_min"],
-    version = ":build_version",
-    additional_contents = {
-        ":launch_agent_plist": "Library/LaunchAgents",
-        "//crates/axod:axod": "Helpers",
-        "@ghostty//:resources": "Resources",
-        "@ghostty//:terminfo": "Resources",
-    },
-    deps = [":AxoMacTestHost"],
-)

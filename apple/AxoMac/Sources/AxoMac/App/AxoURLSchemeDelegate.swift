@@ -19,11 +19,10 @@ final class AxoURLSchemeDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  /// A Dock click with no window open brings the terminal back through the splash; SwiftUI's
-  /// own handling would open a window scene directly. Opening Axo.app while this Axo runs lands
+  /// A Dock click with no window open shows the Sessions window. Opening Axo.app while this Axo runs lands
   /// here too, so it is also where a newer Axo installed over this one is offered.
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-    if !hasVisibleWindows { TerminalReopenRequests.shared.request() }
+    if !hasVisibleWindows { SessionsWindowRequests.shared.request() }
     InstalledUpdateCheck.offerRestartIfUpdated()
     return false
   }
@@ -41,7 +40,7 @@ final class AxoURLSchemeDelegate: NSObject, NSApplicationDelegate {
         forName: AppAgentController.showTerminalNotification, object: nil, queue: .main
       ) { _ in
         MainActor.assumeIsolated {
-          TerminalReopenRequests.shared.request()
+          SessionsWindowRequests.shared.request()
           NSApp.activate(ignoringOtherApps: true)
         }
       })

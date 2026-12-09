@@ -1,1 +1,10 @@
 exports_files(glob(["*.patch"]))
+
+# Compiled xterm-ghostty terminfo (`tic -x`) from the pinned Ghostty commit in ghostty_pin.bzl.
+# Pi runs with TERM=xterm-ghostty; axod points TERMINFO here. Vendored so the Mac app no longer
+# builds GhosttyKit just to ship two small files.
+filegroup(
+    name = "terminfo",
+    srcs = glob(["terminfo/**"]),
+    visibility = ["//visibility:public"],
+)

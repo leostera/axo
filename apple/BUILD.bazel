@@ -21,7 +21,6 @@ xcodeproj(
         "//apple/AxoMobile:AxoMobileApp",
         "//apple/AxoWatch:AxoWatchApp",
         "//apple/AxoMobile:AxoMobileModelTests",
-        "//apple/AxoMac:AxoUITestApp",
         "//apple/AxoProtocol:AxoProtocolTests",
         "//apple/AxoClient:AxoClientTests",
         "//apple/AxoCompanion:AxoCompanionTests",
@@ -31,9 +30,6 @@ xcodeproj(
         "//apple/AxoMascot:AxoMascotTests",
         "//apple/AxoDaemonManager:AxoDaemonManagerTests",
         "//apple/AxoMac:AxoMacTests",
-        "//apple/AxoMac:TerminalWorkbenchE2ETests",
-        "//apple/AxoMac:AxoVisualUITests",
-        "//apple/AxoMac:AxoAppSelfTestTests",
     ] + (["//apple/AxoMobile:AxoMobileDevice"] if CAN.phone_device else []),
     visibility = ["//apple:__subpackages__"],
 )

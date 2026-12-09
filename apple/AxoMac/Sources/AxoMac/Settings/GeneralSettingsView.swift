@@ -5,26 +5,9 @@ import SwiftUI
 struct GeneralSettingsView: View {
   var daemon: DaemonController
   let settingsClient: AxodSettingsClient?
-  var ghostty: GhosttyRuntime
   var sleepPrevention: SleepPreventionController
   var upgrades: AppUpgradeModel = .shared
   @State private var isConfirmingRestart = false
-
-  private var scrollSensitivityPosition: Binding<Double> {
-    Binding(
-      get: { TerminalScrollSensitivity.sliderPosition(for: ghostty.scrollSensitivity) },
-      set: {
-        ghostty.setScrollSensitivity(
-          TerminalScrollSensitivity.multiplier(atSliderPosition: $0)
-        )
-      }
-    )
-  }
-
-  private var displayedScrollSensitivity: String {
-    let value = TerminalScrollSensitivity.boundedMultiplier(ghostty.scrollSensitivity)
-    return "\(value.formatted(.number.precision(.fractionLength(1))))×"
-  }
 
   var body: some View {
     Form {
@@ -32,25 +15,6 @@ struct GeneralSettingsView: View {
 
       AppUpdateSettingsSection(automatic: upgrades.automatic, canCheck: upgrades.phase == .idle,
         setEnabled: upgrades.setAutomaticUpdates, check: { upgrades.checkForUpdates() })
-
-      Section("Terminal") {
-        VStack(alignment: .leading, spacing: 8) {
-          Slider(value: scrollSensitivityPosition, in: 0...1) {
-            Text("Scroll sensitivity")
-          }
-          .accessibilityValue(Text(displayedScrollSensitivity))
-
-          HStack {
-            Text("0.1×")
-            Spacer()
-            Text("1.0×")
-            Spacer()
-            Text("3.0×")
-          }
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        }
-      }
 
       Section("Power") {
         Toggle(

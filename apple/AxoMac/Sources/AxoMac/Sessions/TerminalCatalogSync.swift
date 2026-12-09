@@ -1,7 +1,7 @@
 import AxoProtocol
 import Foundation
 
-/// Keeps `TerminalSessionsModel` synchronized with Axod through one catalog subscription.
+/// Keeps `SessionsModel` synchronized with Axod through one catalog subscription.
 ///
 /// Opens the event stream before listing so no change between the listing and the first event
 /// is lost, then applies events as axod pushes them. A lagged or ended stream, a daemon restart
@@ -12,7 +12,7 @@ final class TerminalCatalogSync {
   /// Consecutive failures after which the daemon itself is re-verified.
   static let unreachableThreshold = 3
 
-  private let sessions: TerminalSessionsModel
+  private let sessions: SessionsModel
   private let remoteAccess: RemoteAccessModel?
   private let client: AxodClient
   private let minimumBackoff: Duration
@@ -23,7 +23,7 @@ final class TerminalCatalogSync {
   /// - Parameter onUnreachable: called once per outage, after `unreachableThreshold` consecutive
   ///   failures, so the daemon lifecycle owner can re-check health.
   init(
-    sessions: TerminalSessionsModel,
+    sessions: SessionsModel,
     remoteAccess: RemoteAccessModel? = nil,
     client: AxodClient,
     minimumBackoff: Duration = .milliseconds(250),
@@ -47,7 +47,7 @@ final class TerminalCatalogSync {
   }
 
   /// Stops the stream. The catalog is no longer live: a `.live` left from this Axod must not
-  /// stand for the next one (the splash would reveal the terminal before it is connected).
+  /// stand for the next one.
   func stop() {
     task?.cancel()
     task = nil
