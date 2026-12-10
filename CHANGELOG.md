@@ -10,7 +10,9 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## 0.111 (Mac app build 380, axod 125)
 
-- `axo attach`, `axo resume`, the attach picker and opening a Session from ⌥Space, Spotlight or the Sessions window now attach immediately. Axo no longer asks you on a device before a terminal on the same Mac attaches to one of its open Sessions.
+- `axo attach`, `axo resume`, the attach picker and opening a Session from the panel or Spotlight now attach immediately. Axo no longer asks you on a device before a terminal on the same Mac attaches to one of its open Sessions.
+- The Sessions window is now a Spotlight-style panel, centered on the main screen. Press ⌥Space anywhere, click the Dock icon or use the menu to see recent Sessions with their status. Type to find one, or press Return when nothing matches to start a new Session named after what you typed. ⌘Return always starts a new one, and clicking elsewhere closes the panel.
+- New Sessions started from Axo.app (the panel, the menu or Spotlight) always start in your home folder. `axo --name=<name>` names the Session bare `axo` creates.
 - Unchanged: an agent inside one Session still cannot attach to another, attaching never answers your questions, and risky actions still ask you on an Axo device (RFD0100).
 - Mac only. Windows, Linux, iPhone/iPad, Watch and web are unchanged and are not republished.
 

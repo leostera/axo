@@ -3,9 +3,9 @@ import AxoProtocol
 import CoreSpotlight
 import UniformTypeIdentifiers
 
-/// Puts this Mac's open Sessions, and a "New Axo Session in …" entry per folder they work in,
-/// into Spotlight. Choosing one hands Axo an activity (`open(_:)`): a Session opens in Ghostty,
-/// a folder starts a Session there. Only names and folders are indexed, never transcripts.
+/// Puts this Mac's open Sessions, and one "New Axo Session" entry, into Spotlight. Choosing one
+/// hands Axo an activity (`open(_:)`): a Session opens in Ghostty, the entry starts a Session in
+/// the home folder. Only names and folders are indexed, never transcripts.
 @MainActor
 final class SpotlightSessions {
   static let shared = SpotlightSessions()
@@ -13,25 +13,22 @@ final class SpotlightSessions {
   /// The app's model, for activities that arrive through the application delegate.
   static weak var sessions: SessionsModel?
   private var indexed: [String: String] = [:]
+  private var replacedPreviousLaunch = false
 
   func update(_ sessions: [TerminalSession]) {
     var items: [String: CSSearchableItem] = [:]
-    var folders: Set<String> = []
     for session in sessions {
       let attributes = CSSearchableItemAttributeSet(contentType: .item)
       attributes.title = "\(session.emoji.map { "\($0) " } ?? "")\(session.displayName)"
       attributes.contentDescription = "Axo Session in \(session.folder)"
       attributes.keywords = ["axo", "session", session.folderName]
       items["session:\(session.id.rawValue)"] = item("session:\(session.id.rawValue)", attributes)
-      folders.insert(session.folder)
     }
-    for folder in folders {
-      let attributes = CSSearchableItemAttributeSet(contentType: .folder)
-      attributes.title = "New Axo Session in \((folder as NSString).lastPathComponent)"
-      attributes.contentDescription = folder
-      attributes.keywords = ["axo", "new", "session"]
-      items["folder:\(folder)"] = item("folder:\(folder)", attributes)
-    }
+    let new = CSSearchableItemAttributeSet(contentType: .item)
+    new.title = "New Axo Session"
+    new.contentDescription = "Start a Session in your home folder"
+    new.keywords = ["axo", "new", "session"]
+    items["new"] = item("new", new)
     // Only what changed: Spotlight reindexing is not free, and Sessions report status often.
     let signature = items.mapValues { "\($0.attributeSet.title ?? "")|\($0.attributeSet.contentDescription ?? "")" }
     guard signature != indexed else { return }
@@ -39,6 +36,16 @@ final class SpotlightSessions {
     let changed = items.filter { indexed[$0.key] != signature[$0.key] }.map(\.value)
     indexed = signature
     let index = CSSearchableIndex.default()
+    guard replacedPreviousLaunch else {
+      // A previous launch's entries (closed Sessions, older per-folder items) are unknown here:
+      // replace the whole domain once, then only what changed.
+      replacedPreviousLaunch = true
+      let all = Array(items.values)
+      index.deleteSearchableItems(withDomainIdentifiers: [Self.domain]) { _ in
+        index.indexSearchableItems(all)
+      }
+      return
+    }
     if !removed.isEmpty { index.deleteSearchableItems(withIdentifiers: Array(removed)) }
     if !changed.isEmpty { index.indexSearchableItems(changed) }
   }
@@ -56,8 +63,9 @@ final class SpotlightSessions {
     else { return false }
     if let raw = id.stripPrefix("session:"), let sessionID = SessionID(rawValue: raw) {
       sessions.openInTerminal(sessionID)
-    } else if let folder = id.stripPrefix("folder:") {
-      sessions.startSession(inFolder: URL(fileURLWithPath: folder))
+    } else if id == "new" || id.hasPrefix("folder:") {
+      // Older indexes still hold per-folder entries; every new Session starts at home now.
+      sessions.startSession(named: nil)
     }
     return true
   }

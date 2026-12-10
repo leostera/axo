@@ -37,19 +37,25 @@ An experiment (`exp/headless-axo`) measured both removals from 0.109, each built
 
 ## Guide
 
-- **Menu bar.** Requests (approvals), daemon status and updates, *Find Session… ⌥Space*,
-  *Sessions…*, *Open in Ghostty* for recent Sessions, Settings, Quit.
-- **⌥Space** anywhere opens Quick Open: type to fuzzy-find open Sessions by name, folder, ID or
-  emoji, or "New Session in <folder>" for every folder this Mac already works in, or pick a
-  folder. Return opens the choice in Ghostty; Escape closes.
-- **Spotlight** finds the same entries: an open Session ("🖥️ axo: resume and import") or
-  "New Axo Session in axo". Choosing one does what Quick Open does.
-- **Sessions window** (Dock click, menu): open Sessions, status, waiting questions; double-click
-  opens in Ghostty, the context menu copies the attach command.
+- **Menu bar.** Requests (approvals), daemon status and updates, *Sessions… ⌥Space*,
+  *New Session*, *Open in Ghostty* for recent Sessions, Settings, Quit.
+- **The Sessions panel** (⌥Space anywhere, a Dock click, the menu) works like Spotlight: a
+  borderless panel centered on the main screen, a little above the middle, over every app and
+  Space. It lists open Sessions most recent first, with status and waiting questions. Typing
+  fuzzy-finds by name, folder, ID or emoji; the last row is always *New Session*, named after
+  what was typed, so when nothing matches Return starts one. ⌘Return starts one regardless.
+  Return opens the selection in Ghostty; Escape or clicking elsewhere closes it; the context
+  menu copies the attach command. It replaced the first Sessions window.
+- **New Sessions start in the home folder**, wherever they are started in the app (panel,
+  menu, Spotlight). `axo` in a terminal still starts in that terminal's folder. A typed name
+  reaches `axo --name=<name>` as one argument; Ghostty runs it directly, never through a shell.
+- **Spotlight** finds open Sessions ("🖥️ axo: resume and import") and one "New Axo Session".
+  Choosing one does what the panel does. The first index after launch replaces the whole
+  domain, so entries from earlier versions (per-folder "New Axo Session in …") go away.
 
 Opening an existing Session runs `axo attach <id>` in a new Ghostty window, which attaches
-without asking (RFD0100); a new Session runs `axo` in the folder, which creates and attaches without
-asking (RFD0097). Without Ghostty installed, Axo says so; `axo` works in any terminal.
+without asking (RFD0100); a new Session runs `axo` in the home folder, which creates and
+attaches without asking (RFD0097). Without Ghostty installed, Axo says so; `axo` works in any terminal.
 
 ## Reference
 

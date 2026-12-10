@@ -27,10 +27,10 @@ final class AxoURLSchemeDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  /// A Dock click with no window open shows the Sessions window. Opening Axo.app while this Axo runs lands
-  /// here too, so it is also where a newer Axo installed over this one is offered.
+  /// A Dock click shows the Sessions panel. Opening Axo.app while this Axo runs lands here too,
+  /// so it is also where a newer Axo installed over this one is offered.
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-    if !hasVisibleWindows { SessionsWindowRequests.shared.request() }
+    QuickOpen.shared.show()
     InstalledUpdateCheck.offerRestartIfUpdated()
     return false
   }
@@ -48,8 +48,7 @@ final class AxoURLSchemeDelegate: NSObject, NSApplicationDelegate {
         forName: AppAgentController.showTerminalNotification, object: nil, queue: .main
       ) { _ in
         MainActor.assumeIsolated {
-          SessionsWindowRequests.shared.request()
-          NSApp.activate(ignoringOtherApps: true)
+          QuickOpen.shared.show()
         }
       })
     observers.append(

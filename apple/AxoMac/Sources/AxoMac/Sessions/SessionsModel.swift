@@ -127,13 +127,21 @@ final class SessionsModel {
     defaults.set(agent.rawValue, forKey: "defaultCodingAgent")
   }
 
-  /// Starts `axo` in the person's terminal, in `folder`. The CLI creates the Session itself,
-  /// so it may attach without asking (RFD0097).
-  func startSession(inFolder folder: URL) {
-    report(TerminalLauncher.run(["axo"], in: folder))
+  /// Starts `axo` in the person's terminal, in their home folder, as every new Session from the
+  /// app does. `name` goes to the CLI as one argument, never through a shell.
+  func startSession(named name: String?) {
+    report(
+      TerminalLauncher.run(
+        Self.newSessionArguments(named: name),
+        in: FileManager.default.homeDirectoryForCurrentUser))
   }
 
-  /// Attaches the person's terminal to an open Session; Axod asks them to approve it.
+  static func newSessionArguments(named name: String?) -> [String] {
+    ["axo"] + (name.map { ["--name=\($0)"] } ?? [])
+  }
+
+  /// Attaches the person's terminal to an open Session, without a question on this Mac
+  /// (RFD0100).
   func openInTerminal(_ sessionID: SessionID) {
     guard let session = catalog.session(for: sessionID) else { return }
     report(

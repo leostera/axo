@@ -17,7 +17,7 @@ Resolve paths from the Axo root (`../../..`). Deliver with [packaging](../axo-ma
 
 | Folder | Contents |
 | --- | --- |
-| `App/` | `AxoApp<Launch>` (scenes, menus), `AxoAppEnvironment` + `AxoLaunchMode`, `AxoCompanion` (app-lifetime coordination: catalog sync, Remote Access, Spotlight), `SessionsWindow`, `QuickOpen` (⌥Space panel), `SpotlightSessions`, `TerminalLauncher`, `QuestionsPanel`, setup, updates, the floating Axo, `ObservationLoop`, `AxoPreferenceKey`, pairing/URL routing, sleep prevention. |
+| `App/` | `AxoApp<Launch>` (scenes, menus), `AxoAppEnvironment` + `AxoLaunchMode`, `AxoCompanion` (app-lifetime coordination: catalog sync, Remote Access, Spotlight), `QuickOpen` (the Spotlight-like Sessions panel: ⌥Space, Dock click, menu), `SpotlightSessions`, `TerminalLauncher`, `QuestionsPanel`, setup, updates, the floating Axo, `ObservationLoop`, `AxoPreferenceKey`, pairing/URL routing, sleep prevention. |
 | `Sessions/` | `SessionsModel` (the catalog, most recent first; starting and opening Sessions in the terminal), `SessionCatalog` (open Sessions, sorted and unique by ID), `ElicitationsModel`, `AxodClient` protocol and socket implementation, `TerminalCatalogSync` (event subscription). |
 | `Settings/` | Settings views, `RemoteAccessModel` (fed by `relay.status` events) and `DaemonCommandSettingSection`. Settings talk to Axod only through `AxodSettingsClient`. |
 

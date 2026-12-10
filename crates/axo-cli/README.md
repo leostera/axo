@@ -39,6 +39,7 @@ axo                         # Create and attach here; no picker or native window
 axo resume                  # Latest open Session created in exactly this folder
 axo attach                  # Fuzzy-search names, titles, IDs and folders
 axo attach <session-id>      # Reconnect to an open Session on this Mac
+axo --name="fix login"       # Create, named, in this folder, and attach
 axo session import './old chat.jsonl'  # Preserve source; copy into a new Session and attach
 axo --json session import ./old.jsonl  # Import without attaching; print the Session record
 

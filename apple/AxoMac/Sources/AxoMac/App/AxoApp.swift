@@ -65,13 +65,6 @@ struct AxoApp<Launch: AxoLaunchMode>: App {
     }
     .menuBarExtraStyle(.menu)
 
-    Window("Sessions", id: SessionsWindowRequests.windowID) {
-      SessionsWindow(sessions: sessions, elicitations: sessions.elicitations)
-        .preferredColorScheme(appearanceTheme.colorScheme)
-    }
-    .defaultSize(width: 420, height: 480)
-    .commands { AxoApplicationCommands(settingsSection: $settingsSection) }
-
     Window("Settings", id: "settings") {
       SettingsView(
         daemon: daemon,
@@ -88,6 +81,7 @@ struct AxoApp<Launch: AxoLaunchMode>: App {
     .windowResizability(.contentMinSize)
     .defaultSize(width: 1020, height: 960)
     .defaultPosition(.center)
+    .commands { AxoApplicationCommands(settingsSection: $settingsSection) }
   }
 }
 
@@ -99,7 +93,6 @@ private struct AxoMenuBarLabel: View {
   @Binding var settingsSection: SettingsSection
   let opensSessionsWindow: Bool
   @State private var didOpenWindow = false
-  private let reopenRequests = SessionsWindowRequests.shared
 
   var body: some View {
     Label {
@@ -119,7 +112,7 @@ private struct AxoMenuBarLabel: View {
         FloatingAxos.shared.mark = { [mascot] in mascot.menuBarImage }
         if !didOpenWindow {
           didOpenWindow = true
-          if opensSessionsWindow { openWindow(id: SessionsWindowRequests.windowID) }
+          if opensSessionsWindow { QuickOpen.shared.show() }
         }
         if pairingLink.pendingCode != nil {
           openPairingSettings()
@@ -127,10 +120,6 @@ private struct AxoMenuBarLabel: View {
       }
       .onChange(of: pairingLink.routeRevision) {
         openPairingSettings()
-      }
-      .onChange(of: reopenRequests.revision) {
-        openWindow(id: SessionsWindowRequests.windowID)
-        NSApp.activate(ignoringOtherApps: true)
       }
   }
 
@@ -189,11 +178,8 @@ private struct AxoMenu: View {
 
     Divider()
 
-    Button("Find Session…  ⌥Space") { QuickOpen.shared.show() }
-    Button("Sessions…") {
-      openWindow(id: SessionsWindowRequests.windowID)
-      NSApp.activate(ignoringOtherApps: true)
-    }
+    Button("Sessions…  ⌥Space") { showPanel() }
+    Button("New Session") { sessions.startSession(named: nil) }
     if !sessions.sessions.isEmpty {
       Menu("Open in Ghostty") {
         ForEach(sessions.sessions.prefix(10)) { session in
@@ -226,6 +212,12 @@ private struct AxoMenu: View {
     .keyboardShortcut("q")
   }
 
+  /// After the menu closes, so the panel takes the keyboard and stays.
+  private func showPanel() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+      MainActor.assumeIsolated { QuickOpen.shared.show() }
+    }
+  }
 }
 
 /// A stable action label; the download window shows the captured release version.

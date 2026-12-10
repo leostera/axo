@@ -19,7 +19,7 @@ enum AppSetupLive {
       try AppPermissionGuide.shared.show(item: item,
         executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/axod"),
         recheck: recheck, granted: granted)
-    }, openTerminal: { SessionsWindowRequests.shared.request() },
+    }, openTerminal: { QuickOpen.shared.show() },
       restartDaemon: { daemon?.restartDaemon() }, openPairing: { PairingLinkRouter.shared.showSettings() })
   }
 

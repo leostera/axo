@@ -114,6 +114,12 @@ fn command() -> Command {
                 .help("Explicitly confirm disruptive local commands; never approves questions"),
         )
         .arg(
+            Arg::new("name")
+                .long("name")
+                .value_name("NAME")
+                .help("Name the Session bare `axo` creates (1–80 characters)"),
+        )
+        .arg(
             Arg::new("timeout-ms")
                 .long("timeout-ms")
                 .global(true)
@@ -487,6 +493,11 @@ fn output(value: &Value, json_output: bool) -> Result<(), Failure> {
 }
 fn run(matches: &ArgMatches) -> Result<(), Failure> {
     let (path, leaf) = selection(matches);
+    if !path.is_empty() && matches.get_one::<String>("name").is_some() {
+        return Err(Failure::input(
+            "--name names the Session bare `axo` creates; it does not apply to subcommands",
+        ));
+    }
     if path == ["capabilities"] {
         return output(
             &json!({"catalogVersion":1,"scope":"compiled local CLI projections, not runtime authorization","commands":OPERATIONS,"excluded":axo_protocol::cli::EXCLUDED,

@@ -4,50 +4,77 @@ import AxoSearch
 import Carbon.HIToolbox
 import SwiftUI
 
-/// One thing Quick Open can do.
+/// One row of the Sessions panel.
 enum QuickOpenItem: Identifiable, Equatable {
   /// Attach Ghostty to an open Session.
   case session(TerminalSession)
-  /// Start a Session in a folder this Mac already works in.
-  case newSession(folder: String)
-  /// Start a Session in a folder the person picks.
-  case chooseFolder
+  /// Start a Session in the home folder, named after what was typed, if anything.
+  case newSession(name: String?)
 
   var id: String {
     switch self {
     case .session(let session): "session:\(session.id.rawValue)"
-    case .newSession(let folder): "folder:\(folder)"
-    case .chooseFolder: "choose"
+    case .newSession: "new"
     }
   }
 
-  var document: SearchDocument {
+  var title: String {
     switch self {
-    case .session(let session):
-      SearchDocument(
-        title: session.displayName, subtitle: session.folder,
-        keywords: [session.id.rawValue, session.emoji ?? "", "session"])
-    case .newSession(let folder):
-      SearchDocument(
-        title: "New Session in \((folder as NSString).lastPathComponent)", subtitle: folder,
-        keywords: ["new", "start", "create"])
-    case .chooseFolder:
-      SearchDocument(title: "New Session in Folder…", keywords: ["new", "start", "create", "folder"])
+    case .session(let session): session.displayName
+    case .newSession(let name?): "New Session “\(name)”"
+    case .newSession(nil): "New Session"
     }
   }
 
-  /// Open Sessions most recent first, then one new-Session entry per folder they work in.
-  static func all(for sessions: [TerminalSession]) -> [QuickOpenItem] {
-    var folders: [String] = []
-    for session in sessions where !folders.contains(session.folder) { folders.append(session.folder) }
-    return sessions.map(QuickOpenItem.session) + folders.map { .newSession(folder: $0) } + [.chooseFolder]
+  var subtitle: String {
+    switch self {
+    case .session(let session): session.folderName
+    case .newSession: "in your home folder"
+    }
+  }
+
+  /// Open Sessions most recent first, narrowed by `query`, then a new Session named after it.
+  /// With nothing found, the new Session is the only row, so Return starts it.
+  static func results(for sessions: [TerminalSession], query: String) -> [QuickOpenItem] {
+    let name = TypedSessionName.from(query)
+    let found =
+      name == nil
+      ? sessions
+      : SearchIndex(sessions, document: \.searchDocument).search(SearchQuery(query)).map(\.item)
+    return found.map(QuickOpenItem.session) + [.newSession(name: name)]
   }
 }
 
-/// A Spotlight-like panel over every Axo window and app: type to find a Session or a folder.
+extension TerminalSession {
+  fileprivate var searchDocument: SearchDocument {
+    SearchDocument(
+      title: displayName, subtitle: folder, keywords: [id.rawValue, emoji ?? "", "session"])
+  }
+}
+
+/// A Session name typed by the person, as axod accepts it: trimmed, no control characters, at
+/// most 80 UTF-16 units. Nil when nothing remains.
+enum TypedSessionName {
+  static func from(_ text: String) -> String? {
+    let cleaned = String(
+      String.UnicodeScalarView(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return nil }
+    var name = ""
+    for character in cleaned where name.utf16.count + String(character).utf16.count <= 80 {
+      name.append(character)
+    }
+    return name.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+}
+
+/// Spotlight for Sessions: centered on the main screen over every app, recent Sessions first.
+/// Type to narrow them; Return opens the selection in Ghostty, or starts a new Session named
+/// after the text when nothing matches. ⌥Space anywhere, a Dock click and the menu show it.
 @MainActor
-final class QuickOpen {
+final class QuickOpen: NSObject, NSWindowDelegate {
   static let shared = QuickOpen()
+  static let size = NSSize(width: 680, height: 460)
   private var panel: NSPanel?
   private var hotKey: EventHotKeyRef?
   private var handler: EventHandlerRef?
@@ -75,57 +102,67 @@ final class QuickOpen {
 
   func show() {
     guard let sessions else { return }
-    let panel = NSPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 620, height: 380),
-      styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+    close()
+    let panel = SpotlightPanel(
+      contentRect: NSRect(origin: .zero, size: Self.size),
+      styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
       backing: .buffered, defer: false)
-    panel.titleVisibility = .hidden
-    panel.titlebarAppearsTransparent = true
-    panel.isMovableByWindowBackground = true
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
     panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.hidesOnDeactivate = false
     panel.isReleasedWhenClosed = false
+    panel.delegate = self
     panel.contentView = NSHostingView(
       rootView: QuickOpenView(
-        items: QuickOpenItem.all(for: sessions.sessions),
+        sessions: sessions,
         choose: { [weak self] item in self?.perform(item) },
         cancel: { [weak self] in self?.close() }))
-    if let screen = NSScreen.main {
-      let frame = screen.visibleFrame
-      panel.setFrameOrigin(NSPoint(x: frame.midX - 310, y: frame.maxY - frame.height * 0.28 - 380))
-    }
-    self.panel?.orderOut(nil)
+    panel.setFrameOrigin(Self.origin(for: Self.size, on: (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame))
     self.panel = panel
     NSApp.activate(ignoringOtherApps: true)
     panel.makeKeyAndOrderFront(nil)
+    panel.invalidateShadow()
+  }
+
+  /// Centered horizontally, and a little above center like Spotlight.
+  static func origin(for size: NSSize, on screen: NSRect?) -> NSPoint {
+    guard let screen else { return .zero }
+    return NSPoint(
+      x: (screen.midX - size.width / 2).rounded(),
+      y: (screen.midY - size.height / 2 + screen.height * 0.08).rounded())
   }
 
   func close() {
+    panel?.delegate = nil
     panel?.orderOut(nil)
     panel = nil
+  }
+
+  /// Like Spotlight, it goes away as soon as you click elsewhere.
+  func windowDidResignKey(_ notification: Notification) {
+    close()
   }
 
   private func perform(_ item: QuickOpenItem) {
     close()
     guard let sessions else { return }
     switch item {
-    case .session(let session):
-      sessions.openInTerminal(session.id)
-    case .newSession(let folder):
-      sessions.startSession(inFolder: URL(fileURLWithPath: folder))
-    case .chooseFolder:
-      let open = NSOpenPanel()
-      open.canChooseDirectories = true
-      open.canChooseFiles = false
-      open.prompt = "Start Session"
-      NSApp.activate(ignoringOtherApps: true)
-      if open.runModal() == .OK, let folder = open.url { sessions.startSession(inFolder: folder) }
+    case .session(let session): sessions.openInTerminal(session.id)
+    case .newSession(let name): sessions.startSession(named: name)
     }
   }
 }
 
+/// A borderless panel still takes the keyboard.
+private final class SpotlightPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+}
+
 struct QuickOpenView: View {
-  let items: [QuickOpenItem]
+  var sessions: SessionsModel
   let choose: (QuickOpenItem) -> Void
   let cancel: () -> Void
   @State private var query = ""
@@ -133,37 +170,56 @@ struct QuickOpenView: View {
   @FocusState private var focused: Bool
 
   private var results: [QuickOpenItem] {
-    SearchIndex(items, document: \.document).search(SearchQuery(query)).map(\.item)
+    QuickOpenItem.results(for: sessions.sessions, query: query)
   }
 
   var body: some View {
+    let results = self.results
     VStack(spacing: 0) {
-      HStack(spacing: 10) {
-        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("Find a Session or start one…", text: $query)
+      HStack(spacing: 12) {
+        Image(systemName: "magnifyingglass").font(.title2).foregroundStyle(.secondary)
+        TextField("Find a Session, or type to start one", text: $query)
           .textFieldStyle(.plain)
-          .font(.title3)
+          .font(.system(size: 24))
           .focused($focused)
-          .onSubmit(submit)
+          .onSubmit { submit(results) }
       }
-      .padding(14)
-      Divider()
+      .padding(.horizontal, 20)
+      .padding(.vertical, 16)
+      Divider().padding(.horizontal, 14)
       ScrollViewReader { proxy in
-        List(Array(results.enumerated()), id: \.element.id) { index, item in
-          QuickOpenRow(item: item, selected: index == selection)
-            .id(index)
-            .contentShape(Rectangle())
-            .onTapGesture { choose(item) }
-            .listRowBackground(index == selection ? Color.accentColor.opacity(0.18) : Color.clear)
+        ScrollView {
+          LazyVStack(spacing: 2) {
+            ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
+              QuickOpenRow(
+                item: item, selected: index == selection,
+                asking: asking(item))
+                .id(index)
+                .contentShape(Rectangle())
+                .onTapGesture { choose(item) }
+                .contextMenu { contextMenu(for: item) }
+            }
+          }
+          .padding(8)
         }
-        .listStyle(.plain)
         .onChange(of: selection) { _, index in proxy.scrollTo(index) }
       }
-      Divider()
-      Text("↩ open in Ghostty   esc close")
-        .font(.caption).foregroundStyle(.secondary).padding(6)
+      if let message = footer {
+        Text(message).font(.caption).foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 20).padding(.bottom, 8)
+      }
+      HStack {
+        Text("↩ open   ⌘↩ new Session   esc close")
+      }
+      .font(.caption).foregroundStyle(.secondary).padding(.bottom, 10)
     }
-    .background(.regularMaterial)
+    .frame(width: QuickOpen.size.width, height: QuickOpen.size.height)
+    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 22, style: .continuous)
+        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
     .onAppear { focused = true }
     .onChange(of: query) { selection = 0 }
     .onKeyPress(.downArrow) { move(1) }
@@ -171,6 +227,35 @@ struct QuickOpenView: View {
     .onKeyPress(.escape) {
       cancel()
       return .handled
+    }
+    .onKeyPress(.return, phases: .down) { press in
+      guard press.modifiers.contains(.command) else { return .ignored }
+      choose(.newSession(name: TypedSessionName.from(query)))
+      return .handled
+    }
+  }
+
+  private var footer: String? {
+    if let error = sessions.errorMessage { return error }
+    switch sessions.catalogConnection {
+    case .live: return nil
+    case .connecting: return "Connecting to axod…"
+    case .reconnecting(let reason): return "Reconnecting to axod: \(reason)"
+    }
+  }
+
+  private func asking(_ item: QuickOpenItem) -> Bool {
+    if case .session(let session) = item { return sessions.elicitations.asking.contains(session.id) }
+    return false
+  }
+
+  @ViewBuilder private func contextMenu(for item: QuickOpenItem) -> some View {
+    if case .session(let session) = item {
+      Button("Open in Ghostty") { choose(item) }
+      Button("Copy Attach Command") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("axo attach \(session.id.rawValue)", forType: .string)
+      }
     }
   }
 
@@ -181,8 +266,7 @@ struct QuickOpenView: View {
     return .handled
   }
 
-  private func submit() {
-    let results = self.results
+  private func submit(_ results: [QuickOpenItem]) {
     guard results.indices.contains(selection) else { return }
     choose(results[selection])
   }
@@ -191,27 +275,63 @@ struct QuickOpenView: View {
 private struct QuickOpenRow: View {
   let item: QuickOpenItem
   let selected: Bool
+  let asking: Bool
 
   var body: some View {
-    HStack(spacing: 10) {
-      icon.frame(width: 22)
-      VStack(alignment: .leading, spacing: 1) {
-        Text(item.document.title).lineLimit(1)
-        if !item.document.subtitle.isEmpty {
-          Text(item.document.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            .truncationMode(.head)
+    HStack(spacing: 12) {
+      icon.font(.title2).frame(width: 32)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(item.title).font(.system(size: 16)).lineLimit(1)
+        Text(item.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+          .truncationMode(.head)
+      }
+      Spacer()
+      if case .session(let session) = item {
+        if asking {
+          Image(systemName: "bell.badge.fill").foregroundStyle(.orange)
+            .accessibilityLabel("Waiting for you")
         }
+        Circle().fill(SessionStatusStyle.color(session.status)).frame(width: 8, height: 8)
+          .accessibilityLabel(SessionStatusStyle.label(session.status))
+      } else {
+        Text("⌘↩").font(.caption).foregroundStyle(.secondary)
       }
     }
-    .padding(.vertical, 3)
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .fill(selected ? Color.primary.opacity(0.12) : .clear))
   }
 
   @ViewBuilder private var icon: some View {
     switch item {
     case .session(let session):
       if let emoji = session.emoji { Text(emoji) } else { Image(systemName: "bubble.left") }
-    case .newSession: Image(systemName: "plus.circle")
-    case .chooseFolder: Image(systemName: "folder.badge.plus")
+    case .newSession: Image(systemName: "plus.circle.fill").foregroundStyle(.secondary)
+    }
+  }
+}
+
+/// How a Session's status reads in lists.
+enum SessionStatusStyle {
+  static func color(_ status: TerminalSessionStatus?) -> Color {
+    switch status {
+    case .working: .blue
+    case .needsAttention: .orange
+    case .unavailable: .red
+    case .starting: .gray
+    case .ready, .none: .green
+    }
+  }
+
+  static func label(_ status: TerminalSessionStatus?) -> String {
+    switch status {
+    case .working: "Working"
+    case .needsAttention: "Needs attention"
+    case .unavailable: "Unavailable"
+    case .starting: "Starting"
+    case .ready, .none: "Ready"
     }
   }
 }

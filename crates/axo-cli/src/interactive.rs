@@ -25,7 +25,7 @@ const LEAVE: &[u8] =
     b"\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u\x1b[0m\x1b[?25h\x1b[?1049l";
 
 enum Intent {
-    Create,
+    Create(Option<rpc::SessionName>),
     Attach(Option<SessionId>),
     Resume,
     Import(PathBuf),
@@ -56,14 +56,19 @@ impl Intent {
             }
             return Ok(Self::Import(source));
         }
-        Ok(Self::Create)
+        let name = matches
+            .get_one::<String>("name")
+            .map(|name| rpc::SessionName::parse(name.clone()))
+            .transpose()
+            .map_err(|error| Failure::input(error.to_string()))?;
+        Ok(Self::Create(name))
     }
 }
 
 pub(super) async fn run(matches: &ArgMatches, path: &Path) -> Result<(), Failure> {
     let intent = Intent::parse(matches)?;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if matches!(intent, Intent::Create | Intent::Import(_))
+    if matches!(intent, Intent::Create(_) | Intent::Import(_))
         && std::env::var_os("AXO_SESSION_ID").is_some()
     {
         return Err(Failure::input(
@@ -206,6 +211,7 @@ async fn prepare(
             "this daemon does not support external terminal Sessions yet; update Axo through its normal safe workflow. No Session was created",
         ));
     }
+    let mut name = None;
     let selected = match intent {
         Intent::Attach(id) => {
             let catalog = LocalCatalog::load(&mut client).await?;
@@ -246,7 +252,10 @@ async fn prepare(
             })?;
             Some(catalog.sessions()[0].clone())
         }
-        Intent::Create => None,
+        Intent::Create(requested) => {
+            name = requested;
+            None
+        }
         Intent::Import(_) => unreachable!("handled before connecting"),
     };
     let record = match selected {
@@ -275,8 +284,10 @@ async fn prepare(
         }
         None => {
             let folder = std::fs::canonicalize(std::env::current_dir()?)?;
+            let mut request: rpc::CreateSession = rpc::SessionLocation::InFolder(folder).into();
+            request.name = name;
             client
-                .create_terminal_session(rpc::SessionLocation::InFolder(folder).into())
+                .create_terminal_session(request)
                 .await
                 .map_err(|error| {
                     Failure::transport(format!(

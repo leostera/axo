@@ -574,6 +574,28 @@ fn bare_axo_creates_once_in_cwd_and_detach_reattaches_the_same_live_agent() {
 }
 
 #[test]
+fn bare_axo_names_the_session_it_creates_and_refuses_bad_names_before_creating() {
+    let (_hub, daemon, _target) = linked_echo();
+    let folder = daemon.home().join("named-project");
+    std::fs::create_dir(&folder).unwrap();
+    for refused in [&["--name= padded "][..], &["--name="], &["--name=ok", "resume"]] {
+        let mut terminal = Terminal::start(&daemon, &folder, refused);
+        assert_eq!(terminal.exit().code(), Some(2), "{refused:?}");
+        terminal.restored();
+    }
+    assert!(daemon.sessions().is_empty(), "nothing created for a refused name");
+    // As Axo.app passes it: one argv element, never through a shell.
+    let mut terminal = Terminal::start(&daemon, &folder, &["--name=fix the \"login\" bug; $(true)"]);
+    terminal.ready();
+    let sessions = daemon.sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["manualName"], "fix the \"login\" bug; $(true)");
+    terminal.send(b"\x1dd");
+    assert!(terminal.exit().success());
+    terminal.restored();
+}
+
+#[test]
 fn noninteractive_default_and_json_never_create_a_session() {
     let daemon = support::Axod::start();
     assert_eq!(cli(&daemon, &[]).status.code(), Some(2));
