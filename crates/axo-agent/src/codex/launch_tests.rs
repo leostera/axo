@@ -143,6 +143,8 @@ async fn a_server_an_earlier_axod_left_is_killed_and_its_session_launches() {
     assert_eq!(unsafe { libc::waitpid(leftover.pid as i32, std::ptr::null_mut(), 0) }, leftover.pid as i32);
     assert!(!leftover.is_running(), "the leftover was killed");
     drop((server, lock));
+    // The guard holds the lock until it exits, after the drop returns.
+    crate::lock::wait_for_release("the second server let go", || launch.paths.is_running());
     // A holder axod does not know is never signalled.
     let holder = WriterLock::acquire(&launch.paths.lock_base).unwrap();
     launch.previous = None;
