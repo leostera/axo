@@ -22,7 +22,6 @@
   },
   "workspaces": [
     "assets",
-    "axp",
     "packages/*",
     "sites/*",
     "docs/explainers/remote-access"

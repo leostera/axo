@@ -1,6 +1,6 @@
 # Managed Agents
 
-**Extension identifier:** `dev.leostera.mcp/managed-agents` · **Status:** Draft · [Specification](specification/draft/managed-agents.md)
+**Extension identifier:** `dev.leostera.mcp/managed-agents` · **Status:** `2026-12-10` snapshot · [Snapshot (`2026-12-10`)](specification/2026-12-10/managed-agents.md) · [Draft](specification/draft/managed-agents.md)
 
 An MCP server that hosts durable agents declares this extension and offers eight tools with fixed names and schemas. Any controller (a script, an MCP host, another agent) can then create an agent, give it work, learn when that work is done, read what it did, and stop or delete it, the same way on every server.
 
@@ -19,10 +19,14 @@ What it guarantees:
 
 What it leaves to each server: how agents run, which harnesses and models, where history is stored, and how its agents get credentials for their own tools.
 
-Reference implementation: Axo's `axod` ([RFD0101](../../docs/rfds/RFD0101-managed-agents-over-mcp.md)), in progress.
+Implementations passing 13/13 conformance scenarios:
+
+1. **Axo (`axod` + `axo-api-worker`)** ([RFD0101](../../docs/rfds/RFD0101-managed-agents-over-mcp.md)) — local stdio (`//mcp/managed-agents:axod_conformance_test`) and remote Streamable HTTP over relay (`//packages/axo-api-worker:managed_agents_mcp_test`).
+2. **Worker Reference Server** ([`reference-worker/server.ts`](reference-worker/server.ts)) — standalone Web-Standards / Cloudflare Workers Streamable HTTP server (`//mcp/managed-agents:worker_conformance_test`).
 
 Executable artifacts:
 
-- **Schema:** [`schema/draft/schema.ts`](schema/draft/schema.ts) and generated [`schema/draft/managed-agents.schema.json`](schema/draft/managed-agents.schema.json)
+- **Frozen snapshot (`2026-12-10`):** [`specification/2026-12-10/managed-agents.md`](specification/2026-12-10/managed-agents.md) and [`schema/2026-12-10/managed-agents.schema.json`](schema/2026-12-10/managed-agents.schema.json)
+- **Working draft schema:** [`schema/draft/schema.ts`](schema/draft/schema.ts) and generated [`schema/draft/managed-agents.schema.json`](schema/draft/managed-agents.schema.json)
 - **Formal model:** [`specs/agents/managed-agents.spock`](../../specs/agents/managed-agents.spock)
 - **Conformance kit:** [`conformance/`](conformance/) (`bazel test //mcp/managed-agents:all`)

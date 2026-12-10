@@ -8,9 +8,17 @@ js_library(
     srcs = [
         "README.md",
         "specification/draft/managed-agents.md",
+        "specification/2026-12-10/managed-agents.md",
         "schema/draft/schema.ts",
         "schema/draft/managed-agents.schema.json",
+        "schema/2026-12-10/schema.ts",
+        "schema/2026-12-10/managed-agents.schema.json",
     ],
+)
+
+js_library(
+    name = "reference_worker_lib",
+    srcs = ["reference-worker/server.ts"],
 )
 
 js_library(
@@ -51,6 +59,19 @@ node_test(
     tsx = True,
     data = [
         ":conformance_lib",
+        ":spec",
+        "//:node_modules/tsx",
+        "//:node_modules/zod",
+    ],
+)
+
+node_test(
+    name = "worker_conformance_test",
+    tests = ["tests/worker-conformance.test.ts"],
+    tsx = True,
+    data = [
+        ":conformance_lib",
+        ":reference_worker_lib",
         ":spec",
         "//:node_modules/tsx",
         "//:node_modules/zod",

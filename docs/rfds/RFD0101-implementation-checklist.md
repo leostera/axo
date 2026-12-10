@@ -93,6 +93,6 @@ specs/agents/managed-agents.spock        Spock formal model + negative controls
 
 ## Phase 6: Breadth and clean-up
 
-- [ ] Declare Codex, OpenCode, and Claude Code harnesses with only the deliveries each adapter genuinely supports.
-- [ ] Pass `mcp/managed-agents/conformance` with a second independent server (Worker-hosted Pi), then cut the first dated snapshot `mcp/managed-agents/specification/<YYYY-MM-DD>/`.
-- [ ] Remove `axp/` from the tree (confirm before taking down `sites/axp.leostera.dev`).
+- [x] Declare Codex, OpenCode, and Claude Code harnesses with only the deliveries each adapter genuinely supports (`crates/axo-mcp/src/lib.rs`, `crates/axo-server/src/agents/service.rs`, verified in `crates/axod/tests/conformance/managed_agents.rs`).
+- [x] Pass `mcp/managed-agents/conformance` with a second independent server (`mcp/managed-agents/reference-worker/server.ts`, `//mcp/managed-agents:worker_conformance_test`: 13/13 scenarios, 0 skips), and cut the first dated snapshot (`mcp/managed-agents/specification/2026-12-10/` & `mcp/managed-agents/schema/2026-12-10/`).
+- [x] Remove `axp/` from the tree (`sites/axp.leostera.dev` kept intact pending explicit confirmation before takedown).

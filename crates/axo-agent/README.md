@@ -1,6 +1,6 @@
 # axo-agent
 
-Everything axod knows about running a coding agent for a Session. The goal is one crate that launches, supervises and steers any agent (Pi, Codex, Claude Code, OpenCode) and turns its session into ATXF records, so nothing above it knows which agent runs; see RFD0072 and AXP's `agent` extension (`axp/extensions/agent.md`). Pi, Codex, OpenCode and Claude Code all have adapters.
+Everything axod knows about running a coding agent for a Session. The goal is one crate that launches, supervises and steers any agent (Pi, Codex, Claude Code, OpenCode) and turns its session into ATXF records, so nothing above it knows which agent runs; see RFD0072 and RFD0101 (`dev.leostera.mcp/managed-agents`). Pi, Codex, OpenCode and Claude Code all have adapters.
 
 Today it holds Pi processes for axod: launching Pi for a Session, the transcript writer lock that proves whether one is alive, its bridge socket, the bridge protocol and its async link, and the lifeline that ends a Pi when axod does (RFD0041). It knows nothing of the catalog; callers decide which Pi to launch and what its events mean.
 

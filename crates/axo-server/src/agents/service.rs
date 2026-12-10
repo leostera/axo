@@ -241,6 +241,17 @@ fn to_prompt_delivery(delivery: Delivery) -> PromptDelivery {
     }
 }
 
+/// Whether `kind`'s adapter genuinely supports `delivery` (RFD0072 / RFD0101 Phase 6).
+pub(crate) fn supports_delivery(kind: AgentKind, delivery: Delivery) -> bool {
+    let caps = kind.capabilities().deliveries;
+    match delivery {
+        Delivery::Turn => true,
+        Delivery::FollowUp => caps.follow_up,
+        Delivery::Steer => caps.steer,
+        Delivery::Interrupt => caps.interrupt,
+    }
+}
+
 pub(crate) async fn list(
     core: &Arc<Core>,
     principal: &Principal,
@@ -401,13 +412,13 @@ pub(crate) async fn create(
     let idem_key = IdempotencyKey::parse(params.idempotency_key)
         .map_err(|e| ManagedError::new(ErrorCode::Unsupported, e.0))?;
 
-    // Phase 2 supports Pi only; other harnesses land in Phase 6.
-    if params.harness != "pi" {
-        return Err(ManagedError::new(
+    // Phase 6: Accept every harness Axo's agent crate implements (pi, codex, opencode, claude-code).
+    let agent_kind: AgentKind = params.harness.parse().map_err(|_| {
+        ManagedError::new(
             ErrorCode::Unsupported,
             format!("unsupported harness: {}", params.harness),
-        ));
-    }
+        )
+    })?;
     if params.model.is_some() {
         return Err(ManagedError::new(
             ErrorCode::Unsupported,
@@ -554,10 +565,22 @@ pub(crate) async fn create(
         folder,
         sessions::Transcript::New,
         session_name,
-        AgentKind::Pi,
+        agent_kind,
     )
     .await
-    .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+    .map_err(|e| {
+        let missing_harness = e.kind() == std::io::ErrorKind::NotFound
+            || e.get_ref()
+                .and_then(|inner| inner.downcast_ref::<axo_agent::discovery::DiscoveryError>())
+                .is_some()
+            || e.to_string().contains("is not installed");
+        let code = if missing_harness {
+            ErrorCode::AgentUnavailable
+        } else {
+            ErrorCode::Internal
+        };
+        ManagedError::new(code, e.to_string())
+    })?;
 
     let owner_result = {
         let principal = principal.clone();
@@ -621,6 +644,25 @@ pub(crate) async fn prompt(
                 "requestId was already used with different text or delivery",
             )),
         };
+    }
+
+    // Check per-harness delivery support BEFORE recording anything (§5.4 / Phase 6).
+    if let Some(record) = core.catalog.record(session_id)
+        && !supports_delivery(record.agent, delivery)
+    {
+        return Err(ManagedError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "harness '{}' does not support delivery '{}'",
+                record.agent.as_str(),
+                match delivery {
+                    Delivery::FollowUp => "followUp",
+                    Delivery::Steer => "steer",
+                    Delivery::Turn => "turn",
+                    Delivery::Interrupt => "interrupt",
+                }
+            ),
+        ));
     }
 
     // Check agent status BEFORE recording anything (§5.4: refused never recorded).

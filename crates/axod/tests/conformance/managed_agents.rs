@@ -1069,3 +1069,110 @@ fn mcp_2026_discover_and_tasks_extension_work_end_to_end() {
         "{cancelled}"
     );
 }
+
+#[test]
+fn multi_harness_capabilities_and_delivery_enforcement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stub_dir = support::fresh_directory("claude-stub");
+    let claude_stub = stub_dir.join("claude");
+    std::fs::write(
+        &claude_stub,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.1.0\"; exit 0; fi\nsleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut options = support::Options::default();
+    options.env.push((
+        "AXO_CLAUDE_CODE_EXECUTABLE".to_owned(),
+        claude_stub.display().to_string(),
+    ));
+    options.env.push((
+        "AXO_CODEX_EXECUTABLE".to_owned(),
+        stub_dir.join("missing-codex").display().to_string(),
+    ));
+
+    let axod = Axod::with(options);
+    let workspace = axod.home().display().to_string();
+    let mut mcp = UnboundMcp::start(&axod);
+
+    // 1. server/discover advertises Pi, Codex, OpenCode, and Claude Code with exact deliveries.
+    let discovered = mcp.request(
+        "server/discover",
+        json!({
+            "protocolVersion": "2026-07-28",
+            "capabilities": {},
+            "clientInfo": { "name": "phase6-test", "version": "1" }
+        }),
+    );
+    let harnesses = discovered["result"]["capabilities"]["extensions"]
+        ["dev.leostera.mcp/managed-agents"]["harnesses"]
+        .as_array()
+        .expect("harnesses array");
+    let find_deliveries = |id: &str| -> Vec<String> {
+        harnesses
+            .iter()
+            .find(|h| h["id"] == id)
+            .unwrap_or_else(|| panic!("missing harness {id} in {harnesses:?}"))["deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(find_deliveries("pi"), vec!["followUp", "steer", "turn", "interrupt"]);
+    assert_eq!(find_deliveries("codex"), vec!["followUp", "steer", "turn", "interrupt"]);
+    assert_eq!(find_deliveries("opencode"), vec!["followUp", "steer", "turn", "interrupt"]);
+    assert_eq!(find_deliveries("claude-code"), vec!["followUp", "turn"]);
+
+    // 2. Requesting a declared harness whose binary is missing returns `agentUnavailable`.
+    let missing_code = mcp.err_code(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p6-missing-codex-0001",
+            "harness": "codex",
+            "workspace": &workspace,
+        }),
+    );
+    assert_eq!(missing_code, "agentUnavailable");
+
+    // 3. Creating a claude-code agent succeeds and reports harness = "claude-code".
+    let created = mcp.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p6-claude-agent-00001",
+            "harness": "claude-code",
+            "name": "claude-worker",
+            "workspace": &workspace,
+        }),
+    );
+    assert_eq!(created["agent"]["harness"], "claude-code", "{created}");
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Unsupported deliveries (`steer`, `interrupt`) on claude-code are refused with `unsupported`
+    //    and NEVER recorded in the submissions ledger.
+    let steer_code = mcp.err_code(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p6-unsupported-req-01",
+            "text": "try steering claude",
+            "delivery": "steer",
+        }),
+    );
+    assert_eq!(steer_code, "unsupported");
+
+    let interrupt_code = mcp.err_code(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p6-unsupported-req-01",
+            "text": "try interrupting claude",
+            "delivery": "interrupt",
+        }),
+    );
+    assert_eq!(interrupt_code, "unsupported");
+
+    let _ = std::fs::remove_dir_all(&stub_dir);
+}

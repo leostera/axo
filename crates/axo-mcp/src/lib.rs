@@ -138,13 +138,29 @@ pub fn task_summary_item(submission: &Value) -> Value {
 }
 
 fn managed_agents_capabilities() -> Value {
-    json!({
-        "harnesses": [
-            {
-                "id": "pi",
-                "deliveries": ["followUp", "steer", "turn", "interrupt"]
+    let harnesses: Vec<Value> = axo_protocol::agent::AgentKind::ALL
+        .iter()
+        .map(|kind| {
+            let caps = kind.capabilities().deliveries;
+            let mut deliveries = Vec::new();
+            if caps.follow_up {
+                deliveries.push("followUp");
             }
-        ],
+            if caps.steer {
+                deliveries.push("steer");
+            }
+            deliveries.push("turn");
+            if caps.interrupt {
+                deliveries.push("interrupt");
+            }
+            json!({
+                "id": kind.as_str(),
+                "deliveries": deliveries,
+            })
+        })
+        .collect();
+    json!({
+        "harnesses": harnesses,
         "isolation": "none",
         "workspaces": "path",
         "delete": ["archive"],
