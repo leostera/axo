@@ -39,6 +39,9 @@ pub use types::{
 /// The MCP extension identifier (SEP-2133).
 pub const EXTENSION_ID: &str = "dev.leostera.mcp/managed-agents";
 
+/// The MCP Tasks extension identifier (§8).
+pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
+
 /// Specification §13 normative limits.
 pub mod limits {
     pub const ID_MIN_LEN: usize = 1;

@@ -193,6 +193,66 @@ impl Extension for ManagedAgents {
                 }
             },
         );
+
+        let core = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MANAGED_TASK_GET,
+            "expected {taskId}",
+            move |params: Value| {
+                let core = Arc::clone(&core);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let result = match serde_json::from_value::<service::TaskParams>(params) {
+                        Ok(req) => service::task_get(&core, &principal, req).await,
+                        Err(e) => Err(ManagedError::new(
+                            ErrorCode::UnknownSubmission,
+                            e.to_string(),
+                        )),
+                    };
+                    Ok(envelope(result))
+                }
+            },
+        );
+
+        let core = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MANAGED_TASK_CANCEL,
+            "expected {taskId}",
+            move |params: Value| {
+                let core = Arc::clone(&core);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let result = match serde_json::from_value::<service::TaskParams>(params) {
+                        Ok(req) => service::task_cancel(&core, &principal, req).await,
+                        Err(e) => Err(ManagedError::new(
+                            ErrorCode::UnknownSubmission,
+                            e.to_string(),
+                        )),
+                    };
+                    Ok(envelope(result))
+                }
+            },
+        );
+
+        let core = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MANAGED_TASK_LIST,
+            "expected task list params",
+            move |params: Value| {
+                let core = Arc::clone(&core);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let result = match serde_json::from_value::<service::TaskListParams>(params) {
+                        Ok(req) => service::task_list(&core, &principal, req).await,
+                        Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+                    };
+                    Ok(envelope(result))
+                }
+            },
+        );
     }
 }
 

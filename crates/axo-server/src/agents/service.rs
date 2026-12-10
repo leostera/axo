@@ -96,6 +96,18 @@ pub(crate) struct DeleteParams {
     pub(crate) mode: DeleteMode,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskParams {
+    pub(crate) task_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskListParams {
+    pub(crate) limit: Option<usize>,
+}
+
 /// Formats a Unix epoch timestamp in seconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 pub(crate) fn format_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
@@ -1039,6 +1051,113 @@ pub(crate) async fn delete(
 
     let archived = find_agent(core, session_id).await?;
     Ok(json!({ "agent": archived }))
+}
+
+/// Reads an MCP Task (`taskId == submissionId`) backed directly by `submissions` (§8).
+pub(crate) async fn task_get(
+    core: &Arc<Core>,
+    principal: &Principal,
+    params: TaskParams,
+) -> Result<Value, ManagedError> {
+    let sub_id = ManagedId::parse(params.task_id)
+        .map_err(|_| ManagedError::new(ErrorCode::UnknownSubmission, "unknown task"))?;
+    let id_clone = sub_id.clone();
+    let row = core
+        .store
+        .call(move |db| axo_store::get_submission_by_id(db, &id_clone))
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
+        .ok_or_else(|| ManagedError::new(ErrorCode::UnknownSubmission, "unknown task"))?;
+
+    // §10.1: Enforce agent visibility so another principal cannot probe task IDs.
+    ensure_visible(core, principal, row.session_id)
+        .await
+        .map_err(|_| ManagedError::new(ErrorCode::UnknownSubmission, "unknown task"))?;
+
+    reconcile_session(core, row.session_id, ReconcileReason::Progress).await;
+    let id_clone = sub_id.clone();
+    let latest = core
+        .store
+        .call(move |db| axo_store::get_submission_by_id(db, &id_clone))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(row);
+    Ok(json!({ "submission": submission_row_to_wire(&latest) }))
+}
+
+/// Cancels an MCP Task (`taskId == submissionId`), delegating to [`cancel`] (§8).
+pub(crate) async fn task_cancel(
+    core: &Arc<Core>,
+    principal: &Principal,
+    params: TaskParams,
+) -> Result<Value, ManagedError> {
+    let sub_id = ManagedId::parse(params.task_id.clone())
+        .map_err(|_| ManagedError::new(ErrorCode::UnknownSubmission, "unknown task"))?;
+    let id_clone = sub_id.clone();
+    let row = core
+        .store
+        .call(move |db| axo_store::get_submission_by_id(db, &id_clone))
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
+        .ok_or_else(|| ManagedError::new(ErrorCode::UnknownSubmission, "unknown task"))?;
+
+    ensure_visible(core, principal, row.session_id)
+        .await
+        .map_err(|_| ManagedError::new(ErrorCode::UnknownSubmission, "unknown task"))?;
+
+    let _ = cancel(
+        core,
+        principal,
+        CancelParams {
+            agent_id: row.session_id.to_string(),
+            submission_id: Some(params.task_id),
+        },
+    )
+    .await?;
+
+    let id_clone = sub_id.clone();
+    let latest = core
+        .store
+        .call(move |db| axo_store::get_submission_by_id(db, &id_clone))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(row);
+    Ok(json!({ "submission": submission_row_to_wire(&latest) }))
+}
+
+/// Lists recent MCP Tasks visible to `principal` (§8).
+pub(crate) async fn task_list(
+    core: &Arc<Core>,
+    principal: &Principal,
+    params: TaskListParams,
+) -> Result<Value, ManagedError> {
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    let owned_filter: Option<HashSet<SessionId>> = if principal.can_see(None) {
+        None
+    } else {
+        let p = principal.clone();
+        let ids = core
+            .store
+            .call(move |db| axo_store::list_session_ids_owned_by(db, &p))
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        Some(ids.into_iter().collect())
+    };
+    let fetch_limit = if owned_filter.is_some() { 500 } else { limit };
+    let rows = core
+        .store
+        .call(move |db| axo_store::list_recent_submissions(db, fetch_limit))
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+    let submissions: Vec<Submission> = rows
+        .iter()
+        .filter(|r| owned_filter.as_ref().is_none_or(|owned| owned.contains(&r.session_id)))
+        .take(limit)
+        .map(submission_row_to_wire)
+        .collect();
+    Ok(json!({ "submissions": submissions }))
 }
 
 async fn transcript_path_for(core: &Arc<Core>, session_id: SessionId) -> Option<PathBuf> {

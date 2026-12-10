@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axo_ipc::stop::Stop;
-use axo_managed_agents::{Delivery, SubmissionError, SubmissionReply, SubmissionState};
+use axo_managed_agents::{Delivery, ManagedId, SubmissionError, SubmissionReply, SubmissionState};
 use axo_protocol::{Event, EventScope, PaneRole, SessionId, SessionStatus, ShellActivity};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -22,10 +22,14 @@ use tokio::sync::Notify;
 use crate::core::Core;
 use crate::events::Subscriber;
 
-/// Coordinates wakeups for `agents_submission { waitMs }` whenever any submission changes state.
+/// Coordinates wakeups for `agents_submission { waitMs }` whenever any submission changes state,
+/// and tracks open submission IDs inherited across a daemon restart so startup reconciliation can
+/// settle them cleanly once their restored session reaches idle without ever cancelling fresh
+/// post-restart prompts.
 #[derive(Default)]
 pub(crate) struct SubmissionTracker {
     changed: Notify,
+    restored_open: Mutex<HashSet<ManagedId>>,
 }
 
 impl SubmissionTracker {
@@ -35,6 +39,24 @@ impl SubmissionTracker {
 
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.changed.notified()
+    }
+
+    pub(crate) fn mark_restored_open(&self, ids: impl IntoIterator<Item = ManagedId>) {
+        if let Ok(mut guard) = self.restored_open.lock() {
+            guard.extend(ids);
+        }
+    }
+
+    pub(crate) fn is_restored_open(&self, id: &ManagedId) -> bool {
+        self.restored_open
+            .lock()
+            .is_ok_and(|guard| guard.contains(id))
+    }
+
+    pub(crate) fn clear_restored_open(&self, id: &ManagedId) {
+        if let Ok(mut guard) = self.restored_open.lock() {
+            guard.remove(id);
+        }
     }
 }
 
@@ -264,6 +286,7 @@ pub(crate) async fn reconcile_session(
                     }
                 } else if ev.followed_by_later_turn
                     || (reason == ReconcileReason::TurnEnded && !is_working)
+                    || (!is_working && core.submissions.is_restored_open(&sub.id))
                 {
                     let id = sub.id.clone();
                     if let Ok(true) = core
@@ -279,6 +302,7 @@ pub(crate) async fn reconcile_session(
                         })
                         .await
                     {
+                        core.submissions.clear_restored_open(&sub.id);
                         any_changed = true;
                         continue;
                     }
@@ -344,6 +368,8 @@ pub(crate) async fn reconcile_on_startup(core: &Arc<Core>) {
             return;
         }
     };
+    core.submissions
+        .mark_restored_open(open.iter().map(|row| row.id.clone()));
     let session_ids: HashSet<SessionId> = open.into_iter().map(|row| row.session_id).collect();
     for session_id in session_ids {
         reconcile_session(core, session_id, ReconcileReason::Startup).await;
@@ -422,7 +448,7 @@ async fn session_runtime_info(
     if let Some(record) = core.catalog.record(session_id) {
         let is_working = matches!(
             record.status,
-            SessionStatus::Working | SessionStatus::NeedsAttention
+            SessionStatus::Starting | SessionStatus::Working | SessionStatus::NeedsAttention
         );
         return (record.pi_session_file, is_working, false);
     }

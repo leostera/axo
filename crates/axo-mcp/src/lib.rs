@@ -31,6 +31,9 @@ mod calls;
 
 /// The MCP revision this server implements; newer clients negotiate down to it.
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+const MCP_PROTOCOL_VERSION_2026: &str = "2026-07-28";
+const TASK_TTL_MS: u64 = 86_400_000;
+const TASK_POLL_INTERVAL_MS: u64 = 1_000;
 /// A prompt can wait for Pi's bridge for a few seconds; nothing else takes this long.
 const AXOD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tool calls an agent may have running at once (`McpServer::serve`).
@@ -67,6 +70,60 @@ const MANAGED_AGENT_TOOLS: &[&str] = &[
 
 fn is_managed_agent_tool(name: &str) -> bool {
     MANAGED_AGENT_TOOLS.contains(&name)
+}
+
+fn managed_extensions_block() -> Value {
+    json!({
+        axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(),
+        axo_managed_agents::TASKS_EXTENSION_ID: {}
+    })
+}
+
+fn is_terminal_submission_state(state: &str) -> bool {
+    matches!(state, "completed" | "cancelled" | "failed" | "dropped")
+}
+
+fn create_task_result(submission: &Value) -> Value {
+    let state = submission["state"].as_str().unwrap_or("queued");
+    json!({
+        "resultType": "task",
+        "taskId": submission["id"],
+        "status": if is_terminal_submission_state(state) { "completed" } else { "working" },
+        "createdAt": submission["createdAt"],
+        "lastUpdatedAt": submission["updatedAt"],
+        "ttlMs": TASK_TTL_MS,
+        "pollIntervalMs": TASK_POLL_INTERVAL_MS,
+    })
+}
+
+fn task_get_result(submission: &Value) -> Value {
+    let state = submission["state"].as_str().unwrap_or("queued");
+    if is_terminal_submission_state(state) {
+        let structured = json!({ "submission": submission });
+        json!({
+            "resultType": "complete",
+            "taskId": submission["id"],
+            "status": "completed",
+            "result": {
+                "structuredContent": structured,
+                "content": [{ "type": "text", "text": structured.to_string() }],
+            }
+        })
+    } else {
+        create_task_result(submission)
+    }
+}
+
+fn task_summary_item(submission: &Value) -> Value {
+    let state = submission["state"].as_str().unwrap_or("queued");
+    json!({
+        "taskId": submission["id"],
+        "status": if is_terminal_submission_state(state) { "completed" } else { "working" },
+        "createdAt": submission["createdAt"],
+        "lastUpdatedAt": submission["updatedAt"],
+        "ttlMs": TASK_TTL_MS,
+        "pollIntervalMs": TASK_POLL_INTERVAL_MS,
+    })
 }
 
 fn managed_agents_capabilities() -> Value {
@@ -876,13 +933,23 @@ impl McpServer {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "experimental": {
-                        axo_managed_agents::EXTENSION_ID: managed_agents_capabilities()
-                    }
+                    "experimental": managed_extensions_block(),
                 },
                 "serverInfo": { "name": "axo", "version": BUILD_NUMBER },
                 "instructions": self.instructions().await,
             })),
+            "server/discover" => Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION_2026,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "extensions": managed_extensions_block(),
+                },
+                "serverInfo": { "name": "axo", "version": BUILD_NUMBER },
+                "instructions": self.instructions().await,
+            })),
+            "tasks/get" => self.handle_task_get(id, &params).await,
+            "tasks/cancel" => self.handle_task_cancel(id, &params).await,
+            "tasks/list" => self.handle_task_list(id, &params).await,
             "ping" => Ok(json!({})),
             "tools/list" => {
                 // The account's apps go into the descriptions of the tools that reach
@@ -931,7 +998,9 @@ impl McpServer {
             return tool_error(&format!("unknown tool {name}"));
         };
         if is_managed_agent_tool(tool.name) {
-            return self.call_managed_agent_tool(tool, arguments).await;
+            let want_task = tool.name == "agents_prompt"
+                && params.get("task").is_some_and(|v| !v.is_null());
+            return self.call_managed_agent_tool(tool, arguments, want_task).await;
         }
         match tool.name {
             COMPUTER => return self.call_computer(&arguments).await,
@@ -985,6 +1054,7 @@ impl McpServer {
         &self,
         tool: &Tool,
         arguments: Map<String, Value>,
+        want_task: bool,
     ) -> Value {
         let Some(method) = tool.method else {
             return managed_tool_error(axo_managed_agents::ManagedError::new(
@@ -1005,6 +1075,11 @@ impl McpServer {
                     })
                 } else if let Some(ok) = envelope.get("ok") {
                     log::info!("event=mcp.tool_called tool={} outcome=ok", tool.name);
+                    if want_task
+                        && let Some(submission) = ok.get("submission")
+                    {
+                        return create_task_result(submission);
+                    }
                     json!({
                         "structuredContent": ok,
                         "content": [{ "type": "text", "text": ok.to_string() }],
@@ -1021,6 +1096,57 @@ impl McpServer {
                 message,
             )),
         }
+    }
+
+    async fn handle_task_get(&self, id: &Value, params: &Value) -> Result<Value, Value> {
+        let Some(task_id) = params.get("taskId").and_then(Value::as_str) else {
+            return Err(error_response(id, -32602, "missing taskId"));
+        };
+        let envelope = self
+            .call(method::MANAGED_TASK_GET, json!({ "taskId": task_id }))
+            .await
+            .map_err(|ToolError(msg)| error_response(id, -32603, &msg))?;
+        if let Some(err) = envelope.get("error") {
+            let msg = err["message"].as_str().unwrap_or("unknown task");
+            return Err(error_response(id, -32602, msg));
+        }
+        let submission = &envelope["ok"]["submission"];
+        Ok(task_get_result(submission))
+    }
+
+    async fn handle_task_cancel(&self, id: &Value, params: &Value) -> Result<Value, Value> {
+        let Some(task_id) = params.get("taskId").and_then(Value::as_str) else {
+            return Err(error_response(id, -32602, "missing taskId"));
+        };
+        let envelope = self
+            .call(method::MANAGED_TASK_CANCEL, json!({ "taskId": task_id }))
+            .await
+            .map_err(|ToolError(msg)| error_response(id, -32603, &msg))?;
+        if let Some(err) = envelope.get("error") {
+            let msg = err["message"].as_str().unwrap_or("unknown task");
+            return Err(error_response(id, -32602, msg));
+        }
+        let submission = &envelope["ok"]["submission"];
+        Ok(task_get_result(submission))
+    }
+
+    async fn handle_task_list(&self, id: &Value, params: &Value) -> Result<Value, Value> {
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50);
+        let envelope = self
+            .call(method::MANAGED_TASK_LIST, json!({ "limit": limit }))
+            .await
+            .map_err(|ToolError(msg)| error_response(id, -32603, &msg))?;
+        if let Some(err) = envelope.get("error") {
+            let msg = err["message"].as_str().unwrap_or("task list failed");
+            return Err(error_response(id, -32603, msg));
+        }
+        let tasks: Vec<Value> = envelope["ok"]["submissions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(task_summary_item)
+            .collect();
+        Ok(json!({ "tasks": tasks }))
     }
 
     /// Replaces `"self"` and names this Session as a prompt's sender.

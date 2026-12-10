@@ -81,8 +81,8 @@ specs/agents/managed-agents.spock        Spock formal model + negative controls
 
 ## Phase 4: MCP `2026-07-28` and Tasks
 
-- [ ] Support both `2025-06-18` (`initialize` + `capabilities.experimental`) and `2026-07-28` (`server/discover` + `capabilities.extensions`) in `axo-mcp`.
-- [ ] Implement `io.modelcontextprotocol/tasks` for `agents_prompt` backed directly by the `submissions` table (`taskId == submissionId`).
+- [x] Support both `2025-06-18` (`initialize` + `capabilities.experimental`) and `2026-07-28` (`server/discover` + `capabilities.extensions`) in `axo-mcp`.
+- [x] Implement `io.modelcontextprotocol/tasks` for `agents_prompt` backed directly by the `submissions` table (`taskId == submissionId`).
 
 ## Phase 5: Remote MCP over relay
 

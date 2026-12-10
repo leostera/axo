@@ -241,16 +241,13 @@ test("dev.leostera.mcp/managed-agents conformance suite passes against real axod
       `axod conformance failures:\n${JSON.stringify(failures, null, 2)}\naxod stderr:\n${axodStderr}\npi log:\n${existsSync(join(root, "pi.log")) ? readFileSync(join(root, "pi.log"), "utf8") : ""}`,
     );
 
-    // Phase 3 does not implement MCP Tasks (Phase 4) yet, so only `mcp-tasks-extension` may skip.
-    const unexpectedSkips = result.results.filter(
-      (r) => r.status === "skipped" && r.name !== "mcp-tasks-extension",
+    // All 13/13 conformance scenarios (including MCP 2026-07-28 server/discover & Tasks) MUST pass with 0 skips!
+    assert.equal(
+      result.skipped,
+      0,
+      `unexpected skips:\n${JSON.stringify(result.results.filter((r) => r.status === "skipped"), null, 2)}`,
     );
-    assert.deepEqual(
-      unexpectedSkips,
-      [],
-      `unexpected skips:\n${JSON.stringify(unexpectedSkips, null, 2)}`,
-    );
-    assert.ok(result.passed >= 12, `expected >=12 passed scenarios, got ${result.passed}`);
+    assert.ok(result.passed >= 13, `expected >=13 passed scenarios, got ${result.passed}`);
   } finally {
     await primary?.close().catch(() => {});
     await sessionOther?.close().catch(() => {});

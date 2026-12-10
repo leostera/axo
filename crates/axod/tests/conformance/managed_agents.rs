@@ -232,6 +232,25 @@ fn direct_rpc_methods_cover_all_managed_agents_endpoints() {
     );
     assert_eq!(cancel["ok"]["stopped"], false, "{cancel}");
 
+    let task_got = axod.ok("axo.managed.task.get", json!({ "taskId": &sub_id }));
+    assert_eq!(task_got["ok"]["submission"]["id"], sub_id, "{task_got}");
+
+    let task_listed = axod.ok("axo.managed.task.list", json!({ "limit": 10 }));
+    assert!(
+        task_listed["ok"]["submissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == sub_id),
+        "{task_listed}"
+    );
+
+    let task_cancelled = axod.ok("axo.managed.task.cancel", json!({ "taskId": &sub_id }));
+    assert_eq!(
+        task_cancelled["ok"]["submission"]["state"], "completed",
+        "{task_cancelled}"
+    );
+
     let deleted = axod.ok(
         "axo.managed.delete",
         json!({ "agentId": &agent_id, "mode": "archive" }),
@@ -611,7 +630,7 @@ fn killing_axod_mid_turn_settles_submission_from_transcript_on_restart() {
     );
     let state = settled["submission"]["state"].as_str().unwrap();
     assert!(
-        matches!(state, "completed" | "failed" | "dropped"),
+        matches!(state, "completed" | "cancelled" | "failed" | "dropped"),
         "expected terminal state after restart reconciliation, got: {settled}"
     );
     if state == "completed" {
@@ -964,5 +983,89 @@ fn cancel_history_delete_and_session_ownership_attenuation_work_end_to_end() {
             .iter()
             .any(|a| a["id"] == child_id),
         "{b_list}"
+    );
+}
+
+#[test]
+fn mcp_2026_discover_and_tasks_extension_work_end_to_end() {
+    let axod = Axod::with(Options {
+        env: vec![("AXO_FAKE_PI_TEST_COMMANDS".into(), "1".into())],
+        ..Options::default()
+    });
+    let workspace = axod.home().display().to_string();
+    let mut mcp = UnboundMcp::start(&axod);
+
+    // 1. Verify MCP 2026-07-28 `server/discover` declares both extensions under `capabilities.extensions`.
+    let discovered = mcp.request(
+        "server/discover",
+        json!({
+            "protocolVersion": "2026-07-28",
+            "capabilities": { "extensions": { "io.modelcontextprotocol/tasks": {} } },
+            "clientInfo": { "name": "phase4-test", "version": "1" }
+        }),
+    );
+    assert_eq!(discovered["result"]["protocolVersion"], "2026-07-28", "{discovered}");
+    let exts = &discovered["result"]["capabilities"]["extensions"];
+    assert!(exts["dev.leostera.mcp/managed-agents"].is_object(), "{discovered}");
+    assert!(exts["io.modelcontextprotocol/tasks"].is_object(), "{discovered}");
+
+    // 2. Verify MCP 2025-06-18 `initialize` also declares both under `capabilities.experimental`.
+    let exp = &mcp.init_result["capabilities"]["experimental"];
+    assert!(exp["dev.leostera.mcp/managed-agents"].is_object());
+    assert!(exp["io.modelcontextprotocol/tasks"].is_object());
+
+    // 3. Create an agent and send a held prompt as an MCP Task (`task: {}`).
+    let created = mcp.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p4-tasks-agent-000001",
+            "harness": "pi",
+            "name": "tasks-worker",
+            "workspace": &workspace,
+        }),
+    );
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    wait_for_agent_pi(&axod, &agent_id);
+
+    let task_resp = mcp.request(
+        "tools/call",
+        json!({
+            "name": "agents_prompt",
+            "arguments": {
+                "agentId": &agent_id,
+                "requestId": "p4-task-prompt-req-01",
+                "text": "[hold] task turn",
+                "delivery": "followUp",
+            },
+            "task": {},
+        }),
+    );
+    assert_eq!(task_resp["result"]["resultType"], "task", "{task_resp}");
+    let task_id = task_resp["result"]["taskId"].as_str().unwrap().to_owned();
+    assert_eq!(task_resp["result"]["status"], "working", "{task_resp}");
+
+    // 4. `tasks/get` reports working; `tasks/list` includes it.
+    let got = mcp.request("tasks/get", json!({ "taskId": &task_id }));
+    assert_eq!(got["result"]["resultType"], "task", "{got}");
+    assert_eq!(got["result"]["status"], "working", "{got}");
+
+    let listed = mcp.request("tasks/list", json!({ "limit": 20 }));
+    assert!(
+        listed["result"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["taskId"] == task_id),
+        "{listed}"
+    );
+
+    // 5. `tasks/cancel` cancels the underlying submission and returns a completed task with `cancelled` submission.
+    let cancelled = mcp.request("tasks/cancel", json!({ "taskId": &task_id }));
+    assert_eq!(cancelled["result"]["resultType"], "complete", "{cancelled}");
+    assert_eq!(cancelled["result"]["status"], "completed", "{cancelled}");
+    assert_eq!(
+        cancelled["result"]["result"]["structuredContent"]["submission"]["state"],
+        "cancelled",
+        "{cancelled}"
     );
 }

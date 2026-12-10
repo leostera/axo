@@ -249,6 +249,46 @@ pub fn get_submission(
         .map_err(io::Error::other)
 }
 
+/// Looks up a submission by its global ID alone (for MCP `tasks/get` and `tasks/cancel`, where
+/// `taskId == submissionId`; callers MUST still check visibility on the returned `session_id`).
+pub fn get_submission_by_id(
+    database: &Connection,
+    id: &ManagedId,
+) -> io::Result<Option<SubmissionRow>> {
+    database
+        .query_row(
+            "SELECT id, session_id, principal, request_id, fingerprint, delivery,
+                    command_id, state, reply, error, created_at, updated_at
+             FROM submissions
+             WHERE id = ?1",
+            params![id.as_str()],
+            parse_submission_row,
+        )
+        .optional()
+        .map_err(io::Error::other)
+}
+
+/// Lists recent submissions (newest first) for `tasks/list`, bounded by `limit`.
+pub fn list_recent_submissions(
+    database: &Connection,
+    limit: usize,
+) -> io::Result<Vec<SubmissionRow>> {
+    let mut stmt = database
+        .prepare(
+            "SELECT id, session_id, principal, request_id, fingerprint, delivery,
+                    command_id, state, reply, error, created_at, updated_at
+             FROM submissions
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )
+        .map_err(io::Error::other)?;
+    let rows = stmt
+        .query_map(params![limit as i64], parse_submission_row)
+        .map_err(io::Error::other)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)
+}
+
 pub fn find_submission_by_request_id(
     database: &Connection,
     principal: &Principal,

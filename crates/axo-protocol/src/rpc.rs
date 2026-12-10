@@ -171,6 +171,9 @@ pub mod method {
     pub const MANAGED_HISTORY: &str = "axo.managed.history";
     pub const MANAGED_CANCEL: &str = "axo.managed.cancel";
     pub const MANAGED_DELETE: &str = "axo.managed.delete";
+    pub const MANAGED_TASK_GET: &str = "axo.managed.task.get";
+    pub const MANAGED_TASK_CANCEL: &str = "axo.managed.task.cancel";
+    pub const MANAGED_TASK_LIST: &str = "axo.managed.task.list";
 
     /// Everything a version-1 client may call (negotiation itself excluded).
     pub const ADVERTISED: &[&str] = &[
@@ -255,6 +258,9 @@ pub mod method {
         MANAGED_HISTORY,
         MANAGED_CANCEL,
         MANAGED_DELETE,
+        MANAGED_TASK_GET,
+        MANAGED_TASK_CANCEL,
+        MANAGED_TASK_LIST,
     ];
 }
 
