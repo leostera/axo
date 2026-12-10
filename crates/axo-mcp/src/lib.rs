@@ -45,11 +45,9 @@ const SELF: &str = "self";
 const INSTRUCTIONS: &str = r#"Axo runs this agent inside a Session: a Pi conversation (the "pi" pane) with a terminal pane beside it, working in a folder. These tools see and drive every Session on this Mac.
 
 - `whoami` returns this agent's own Session, including its panes' shell IDs.
-- Anywhere a tool takes a Session ID (`sessionId`, `like`), "self" means this agent's own Session. `self({})` returns only `{sessionId}`. `sendAfter({text,delayMs,sessionId?,delivery?})` and `sendInterval({text,intervalMs,sessionId?,delivery?})` schedule agent messages (default target self, delivery followUp). Timers live only in this axod runtime: no persistence or missed-tick bursts. `listTimers` lists your active timers; `cancelTimer({timerId})` cancels future ticks, not already admitted messages. Existing prompt limits apply.
-- `session_catalog` lists open Sessions (with their panes) and archived ones. Each has `piSessionFile`, the absolute path of its Pi transcript: a JSONL file, one JSON record per line. Records with `"type":"message"` carry `message.role` ("user", "assistant", "toolResult") and `message.content`, a list of blocks such as `{"type":"text","text":...}`. Search and read transcripts with ordinary tools, e.g. `rg -l -i "backoff" <files>`, or `jq -r 'select(.type=="message" and .message.role=="user") | .message.content[]? | select(.type=="text") | .text' <file>`. A file may not exist if Pi never wrote to it.
-- `session_prompt` sends a message to a Session's agent, including this one ("self"). `delivery`: "followUp" (default; after its current turn), "steer" (after its current tool calls) or "turn" (only if idle). Prompts from an agent are limited: at most 30 a minute, 10 of them to "self"; a prompt refused (busy, queue full, no Pi) does not count. A Pi still starting is waited for a few seconds: the answer says it was delivered, or why not (`dropped` if that Pi stopped first). `queued: true` means it still waits for Pi to come up and is sent when it does.
+- Anywhere a tool takes a Session ID (`sessionId`), "self" means this agent's own Session. `self({})` returns only `{sessionId}`. `sendAfter({text,delayMs,sessionId?,delivery?})` and `sendInterval({text,intervalMs,sessionId?,delivery?})` schedule agent messages (default target self, delivery followUp). Timers live only in this axod runtime: no persistence or missed-tick bursts. `listTimers` lists your active timers; `cancelTimer({timerId})` cancels future ticks, not already admitted messages. Existing prompt limits apply.
+- `agents_*` implement `dev.leostera.mcp/managed-agents`: `agents_create({idempotencyKey,harness,name?,workspace?})` starts a child agent inside your workspace; `agents_list` and `agents_get` inspect agents you created; `agents_prompt({agentId,requestId,text,delivery?})` sends a message at most once (`followUp`, `steer`, `turn`, or `interrupt`); `agents_submission({agentId,submissionId,waitMs?})` reads or waits for its outcome; `agents_history({agentId,from?,cursor?,limit?})` reads conversation messages; `agents_cancel({agentId,submissionId?})` stops a running or queued submission; `agents_delete({agentId,mode:"archive"})` archives an agent while keeping its history readable.
 - `terminal_write` types text into one of your own Session's panes (another Session's are refused; prompt it instead): end a command with "\r" to run it; "\u0003" is Ctrl-C. `terminal_screen` reads a pane's screen and scrollback as plain text.
-- `session_create({name?,folder?,like?})` starts a new Session (Pi plus a terminal), optionally with a fixed name, in a folder: `folder` (an absolute path), `like` (another Session's folder; "self" for this one's), or with neither the home directory.
 - `apps_*` reach this person's Axo account, if this Mac is linked to one. The account's Macs are reached by name: `codemode.hosts.list()` lists them (name, online, whether computer use works there), `codemode.bash.run({ host, command })` runs a command on one, and `codemode.computer.run({ host, tool, args, confirm? })` drives its apps like the `computer` tool, asking the person when an action needs them; screenshots come back as `{ type: "image", attachment }`, and returning them from the script shows them to you. Files are kept in the account's assets, never inline: `codemode.apps.gmail.save_attachment({ account, id, partId })` and `save_message`, and `codemode.apps.drive.save_file`, answer `{ type: "file", attachment, url }`; returning that from the script puts the file on this Mac under `~/.axo/assets/<hash>/<name>` and tells you the path, and `codemode.assets.read({ asset, offset, length })` reads any asset in ranges. `host` is a name from `hosts.list()` or "self". `apps_add` adds a remote MCP server (give the person its `signInUrl` if it needs sign-in). Apps Axo provides, such as Gmail, are reached as `codemode.apps.<app>.<tool>({ account, ... })`: every call names the account to act as, one of the app's signed-in accounts, e.g. `codemode.apps.gmail.search_messages({ account: "me@example.com", query: "is:unread" })`. A call to an app with no account signed in fails with a sign-in link to give the person; they add accounts in the Axo app under Apps. `apps_run` runs a JavaScript async function in the cloud where `codemode.<service>.<tool>(input)` calls a tool, e.g. `async () => (await codemode.bash.run({ host: "studio", command: "uptime" })).stdout`; `apps_search` finds tools by `query` (e.g. "wise balance") with their inputs and answers, or runs a function over `codemode.tools()`; `apps_list` lists the apps and their accounts; `apps_log` shows recent calls. Inside a script, tools answer plain values: never `JSON.parse` them. A call that fails with "may have run" is not retried for you: check before running it again. apps_run accepts optional limits {timeoutMs,maxToolCalls,maxConcurrentCalls,maxOutputBytes} within server ceilings; await every tool call, since unawaited work is cancelled where supported and already-dispatched actions may have run. A script may run for up to 5 minutes: when calling `apps_run` from a codemode script, raise that script's timeout (first line `// @options: {"timeout_ms": 330000}`) if the work is slow.
 - `computer` sees and operates this Mac's apps (computer use), in the background where possible: read a window with `get_window_state` (elements plus a screenshot), act with `run_steps` (it can report what changed), or run a JavaScript `run_script` for loops and checks. `computer_tools` gives each tool's schema; `get_guide` explains the approach. Prefer an app's own CLI, MCP server or connection when there is one. It acts as the person in their real apps: an action that may send, post, pay or delete is checked on this Mac, and the person is asked on their own devices before it runs; pass `confirm: true` to have them asked about any call. You cannot approve for them. Read back what you typed. Never ask the person for a password, login or one-time code in the chat, and never type one yourself: call `request_input` ({ pid, window_id, fields: [{ kind, label? }], submit? }), and they fill it in on their own device; it goes into the app without passing through you, and reads show it as •••• (filled by you). `screenshot` captures the whole screen.
 - Every tool here answers JSON in `structuredContent`, typed by its output schema: in a codemode script, `(await tools.mcp__axo__apps_run({ code })).structuredContent.result` is the script's return value as is. `content` repeats it as text for display: never `JSON.parse` it.
@@ -62,6 +60,9 @@ const MANAGED_AGENT_TOOLS: &[&str] = &[
     "agents_create",
     "agents_prompt",
     "agents_submission",
+    "agents_history",
+    "agents_cancel",
+    "agents_delete",
 ];
 
 fn is_managed_agent_tool(name: &str) -> bool {
@@ -164,6 +165,54 @@ fn agents_submission_output() -> Value {
         json!({ "submission": managed_submission_schema() }),
         &["submission"],
     )
+}
+
+fn managed_history_item_schema() -> Value {
+    object_schema(
+        json!({
+            "id": { "type": "string" },
+            "at": { "type": "string" },
+            "kind": { "type": "string", "enum": ["user", "assistant", "tool_call", "tool_result", "notice"] },
+            "submissionId": { "type": "string" },
+            "text": { "type": "string" },
+            "truncated": { "type": "boolean" },
+            "tool": object_schema(
+                json!({
+                    "callId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "input": {},
+                    "output": { "type": "string" },
+                    "isError": { "type": "boolean" }
+                }),
+                &["callId", "name"],
+            )
+        }),
+        &["id", "at", "kind"],
+    )
+}
+
+fn agents_history_output() -> Value {
+    object_schema(
+        json!({
+            "items": { "type": "array", "items": managed_history_item_schema() },
+            "nextCursor": { "type": "string" }
+        }),
+        &["items"],
+    )
+}
+
+fn agents_cancel_output() -> Value {
+    object_schema(
+        json!({
+            "stopped": { "type": "boolean" },
+            "submission": managed_submission_schema()
+        }),
+        &["stopped"],
+    )
+}
+
+fn agents_delete_output() -> Value {
+    object_schema(json!({ "agent": managed_agent_schema() }), &[])
 }
 
 /// One MCP tool and the Axod method it calls.
@@ -270,32 +319,6 @@ const TOOLS: &[Tool] = &[
         read_only: true,
         destructive: false,
     },
-    Tool {
-        name: "session_catalog",
-        method: Some(method::SESSION_CATALOG),
-        description: "Every Session on this Mac: `sessions` (open, with panes) and `archived`, each with `piSessionFile`, its transcript.",
-        properties: || json!({}),
-        required: &[],
-        output: None,
-        read_only: true,
-        destructive: false,
-    },
-    Tool {
-        name: "session_create",
-        method: Some(method::SESSION_CREATE),
-        description: "Starts a new Session (Pi beside a terminal). Optional name sets manualName before startup and is preserved over automatic Pi titles. Choose folder, like, or neither for home.",
-        properties: || {
-            json!({
-                "name": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Explicit Session name, 1–80 UTF-16 units; no surrounding whitespace or control characters. Preserved over automatic titles." },
-                "folder": { "type": "string", "description": "An absolute path to an existing directory." },
-                "like": { "type": "string", "description": "A Session ID, or \"self\": the new Session starts in its folder." }
-            })
-        },
-        required: &[],
-        output: None,
-        read_only: false,
-        destructive: false,
-    },
     #[cfg(unix)]
     Tool {
         name: "session_ping",
@@ -323,26 +346,6 @@ const TOOLS: &[Tool] = &[
         description: "Renames a Session.",
         properties: || json!({ "sessionId": session_id_schema(), "name": { "type": "string" } }),
         required: &["sessionId", "name"],
-        output: None,
-        read_only: false,
-        destructive: false,
-    },
-    Tool {
-        name: "session_prompt",
-        method: Some(method::SESSION_PROMPT),
-        description: "Sends a message to a Session's agent, as if a person typed it. Returns whether it waits for Pi to start.",
-        properties: || {
-            json!({
-                "sessionId": session_id_schema(),
-                "text": { "type": "string", "description": format!("1 to {MAX_PROMPT_BYTES} bytes.") },
-                "delivery": {
-                    "type": "string",
-                    "enum": ["followUp", "steer", "turn"],
-                    "description": "If the agent is working: after its turn (followUp, default), after its current tool calls (steer), or refuse (turn)."
-                }
-            })
-        },
-        required: &["sessionId", "text"],
         output: None,
         read_only: false,
         destructive: false,
@@ -595,6 +598,54 @@ const TOOLS: &[Tool] = &[
         output: Some(agents_submission_output),
         read_only: true,
         destructive: false,
+    },
+    Tool {
+        name: "agents_history",
+        method: Some(method::MANAGED_HISTORY),
+        description: "Read an agent's conversation history one page at a time (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string" },
+                "from": { "type": "string", "enum": ["start", "end"] },
+                "cursor": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "format": { "type": "string" }
+            })
+        },
+        required: &["agentId"],
+        output: Some(agents_history_output),
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "agents_cancel",
+        method: Some(method::MANAGED_CANCEL),
+        description: "Stop a running or queued submission, or stop the currently running turn when submissionId is omitted (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string" },
+                "submissionId": { "type": "string" }
+            })
+        },
+        required: &["agentId"],
+        output: Some(agents_cancel_output),
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "agents_delete",
+        method: Some(method::MANAGED_DELETE),
+        description: "Archive a hosted agent, stopping it and dropping queued submissions while keeping history readable (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string" },
+                "mode": { "type": "string", "enum": ["archive", "erase"] }
+            })
+        },
+        required: &["agentId", "mode"],
+        output: Some(agents_delete_output),
+        read_only: false,
+        destructive: true,
     },
     Tool {
         name: COMPUTER,
@@ -1139,7 +1190,7 @@ impl McpServer {
     /// (RFD0072). Codex and Claude Code get it at launch instead.
     async fn instructions(&self) -> String {
         if self.session_id.is_none() {
-            return "Axo managed-agents MCP server (dev.leostera.mcp/managed-agents). Use agents_list, agents_get, agents_create, agents_prompt, and agents_submission to manage hosted agents on this Mac.".to_owned();
+            return "Axo managed-agents MCP server (dev.leostera.mcp/managed-agents). Use agents_list, agents_get, agents_create, agents_prompt, agents_submission, agents_history, agents_cancel, and agents_delete to manage hosted agents on this Mac.".to_owned();
         }
         let listed = self
             .call_within(
@@ -2408,18 +2459,23 @@ mod tests {
     #[test]
     fn self_and_the_sender_are_filled_in() {
         let server = serving(IoHandler::new());
-        let prompt = TOOLS
+        let timer = TOOLS
             .iter()
-            .find(|tool| tool.name == "session_prompt")
+            .find(|tool| tool.name == "sendAfter")
             .unwrap();
-        let arguments = json!({ "sessionId": "self", "text": "hi", "fromSessionId": 99 });
+        let arguments = json!({ "sessionId": "self", "text": "hi", "delayMs": 1000, "fromSessionId": 99 });
         let resolved = server
-            .resolve(prompt, arguments.as_object().unwrap().clone())
+            .resolve(timer, arguments.as_object().unwrap().clone())
             .ok()
             .unwrap();
         assert_eq!(
             Value::Object(resolved),
-            json!({ "sessionId": SID, "text": "hi", "fromSessionId": SID })
+            json!({
+                "sessionId": SID,
+                "text": "hi",
+                "timing": { "kind": "after", "milliseconds": 1000 },
+                "fromSessionId": SID
+            })
         );
     }
 

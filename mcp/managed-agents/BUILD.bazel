@@ -49,3 +49,21 @@ node_test(
         "//:node_modules/zod",
     ],
 )
+
+node_test(
+    name = "axod_conformance_test",
+    tests = ["tests/axod-conformance.test.ts"],
+    tsx = True,
+    data = [
+        ":conformance_lib",
+        ":spec",
+        "//crates/axod:axod",
+        "//crates/axod:fake_pi",
+        "//:node_modules/tsx",
+        "//:node_modules/zod",
+    ],
+    env = {
+        "AXOD_BINARY": "$(rootpath //crates/axod:axod)",
+        "AXO_TEST_FAKE_PI": "$(rootpath //crates/axod:fake_pi)",
+    },
+)

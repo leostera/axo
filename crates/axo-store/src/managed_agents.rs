@@ -309,6 +309,26 @@ pub fn list_open_submissions(database: &Connection) -> io::Result<Vec<Submission
         .map_err(io::Error::other)
 }
 
+pub fn list_submissions_for_session(
+    database: &Connection,
+    session_id: SessionId,
+) -> io::Result<Vec<SubmissionRow>> {
+    let mut stmt = database
+        .prepare(
+            "SELECT id, session_id, principal, request_id, fingerprint, delivery,
+                    command_id, state, reply, error, created_at, updated_at
+             FROM submissions
+             WHERE session_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(io::Error::other)?;
+    let rows = stmt
+        .query_map(params![session_id.to_string()], parse_submission_row)
+        .map_err(io::Error::other)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)
+}
+
 pub fn list_open_submissions_for_session(
     database: &Connection,
     session_id: SessionId,

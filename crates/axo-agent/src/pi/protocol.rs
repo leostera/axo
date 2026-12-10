@@ -97,6 +97,8 @@ pub enum Action<'a> {
     /// newest entry the client held, or the receipt of one of its own prompts. Otherwise answers
     /// `idle`; an idle Pi also says again that it is.
     Stop(&'a StopTarget),
+    /// Stops whatever turn is currently running without touching queued prompts (RFD0101).
+    Cancel,
     /// Switches this Session's model, thinking level, or both (RFD0033). Pi answers `invalid`
     /// for a model it does not have and `unavailable` for one it has no credentials for.
     SetModel {

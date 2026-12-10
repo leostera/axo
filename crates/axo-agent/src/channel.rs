@@ -23,6 +23,7 @@ pub(crate) enum Action {
         attachments: Vec<FetchedAttachment>,
     },
     Stop(StopTarget),
+    Cancel,
     ResumeTurn,
     Shutdown,
     SetModel {
@@ -78,6 +79,10 @@ impl LinkCommands {
         timeout: Duration,
     ) -> io::Result<CommandResult> {
         self.command(Action::Stop(stop), timeout).await
+    }
+
+    pub async fn cancel_turn(&self, timeout: Duration) -> io::Result<CommandResult> {
+        self.command(Action::Cancel, timeout).await
     }
 
     pub async fn resume_turn(&self, timeout: Duration) -> io::Result<CommandResult> {

@@ -547,6 +547,13 @@ impl<'a> Connection<'a> {
                     Ok(())
                 }
             },
+            Action::Cancel => match thread.plan_cancel() {
+                StopPlan::Interrupt { turn_id } => self.interrupt(thread, &turn_id, Some(reply)).await,
+                StopPlan::Idle => {
+                    let _ = reply.send(Ok(CommandResult::Rejected(RejectReason::Idle)));
+                    Ok(())
+                }
+            },
             // Codex has no message-free continuation (RFD0058 asks for an explicit refusal).
             Action::ResumeTurn => {
                 let _ = reply.send(Ok(CommandResult::Rejected(RejectReason::Unavailable)));

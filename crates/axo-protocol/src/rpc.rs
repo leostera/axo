@@ -168,6 +168,9 @@ pub mod method {
     pub const MANAGED_CREATE: &str = "axo.managed.create";
     pub const MANAGED_PROMPT: &str = "axo.managed.prompt";
     pub const MANAGED_SUBMISSION: &str = "axo.managed.submission";
+    pub const MANAGED_HISTORY: &str = "axo.managed.history";
+    pub const MANAGED_CANCEL: &str = "axo.managed.cancel";
+    pub const MANAGED_DELETE: &str = "axo.managed.delete";
 
     /// Everything a version-1 client may call (negotiation itself excluded).
     pub const ADVERTISED: &[&str] = &[
@@ -249,6 +252,9 @@ pub mod method {
         MANAGED_CREATE,
         MANAGED_PROMPT,
         MANAGED_SUBMISSION,
+        MANAGED_HISTORY,
+        MANAGED_CANCEL,
+        MANAGED_DELETE,
     ];
 }
 

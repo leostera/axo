@@ -1,27 +1,34 @@
-//! Service operations for the Phase 2 managed-agents vertical slice (RFD0101):
-//! `agents_list`, `agents_get`, `agents_create`, `agents_prompt`, and `agents_submission`.
+//! Service operations for `dev.leostera.mcp/managed-agents` (RFD0101):
+//! `agents_list`, `agents_get`, `agents_create`, `agents_prompt`, `agents_submission`,
+//! `agents_history`, `agents_cancel`, and `agents_delete`.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axo_agent::AgentKind;
 use axo_managed_agents::{
-    Agent, AgentName, AgentStatus, Delivery, ErrorCode, Fingerprint, IdempotencyKey,
-    IdempotencyResolution, ListCursor, ManagedError, ManagedId, Principal, Submission,
-    SubmissionState, limits, resolve_idempotency,
+    Agent, AgentName, AgentStatus, DeleteMode, Delivery, ErrorCode, Fingerprint, HistoryCursor,
+    HistoryDirection, IdempotencyKey, IdempotencyResolution, ListCursor, ManagedError, ManagedId,
+    Principal, Submission, SubmissionState, check_visible, limits, resolve_idempotency,
 };
-use axo_protocol::commands::CommandId;
+use axo_protocol::commands::{CommandId, StopTarget};
 use axo_protocol::rpc::{ArchivedSessionRecord, PromptDelivery, PromptText, SessionName};
 use axo_protocol::{Availability, PaneRole, SessionId, SessionRecord, SessionStatus, new_uuid_v4};
 use axo_store::{NewSubmission, SubmissionRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::agents::history;
 use crate::agents::tracker::{ReconcileReason, reconcile_session};
 use crate::core::Core;
+use crate::ops;
 use crate::session::prompts::{self, Origin, PromptError, QUEUED_PROMPT_WAIT};
 use crate::sessions;
+
+/// Maximum child agents a single Session principal may own at once (§10.2 / §10.3).
+const MAX_CHILDREN_PER_SESSION: usize = 16;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +70,30 @@ pub(crate) struct SubmissionParams {
     pub(crate) agent_id: String,
     pub(crate) submission_id: String,
     pub(crate) wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoryParams {
+    pub(crate) agent_id: String,
+    pub(crate) from: Option<HistoryDirection>,
+    pub(crate) cursor: Option<String>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CancelParams {
+    pub(crate) agent_id: String,
+    pub(crate) submission_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteParams {
+    pub(crate) agent_id: String,
+    pub(crate) mode: DeleteMode,
 }
 
 /// Formats a Unix epoch timestamp in seconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -200,7 +231,7 @@ fn to_prompt_delivery(delivery: Delivery) -> PromptDelivery {
 
 pub(crate) async fn list(
     core: &Arc<Core>,
-    _principal: &Principal,
+    principal: &Principal,
     params: ListParams,
 ) -> Result<Value, ManagedError> {
     let limit = params.limit.unwrap_or(limits::LIST_LIMIT_DEFAULT);
@@ -222,10 +253,23 @@ pub(crate) async fn list(
         .as_ref()
         .is_some_and(|statuses| statuses.contains(&AgentStatus::Archived));
 
+    let owned_filter: Option<HashSet<SessionId>> = if principal.can_see(None) {
+        None
+    } else {
+        let principal = principal.clone();
+        let ids = core
+            .store
+            .call(move |db| axo_store::list_session_ids_owned_by(db, &principal))
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        Some(ids.into_iter().collect())
+    };
+
     let mut items: Vec<(Agent, i64)> = core
         .catalog
         .records()
         .iter()
+        .filter(|r| owned_filter.as_ref().is_none_or(|owned| owned.contains(&r.id)))
         .map(session_record_to_agent)
         .collect();
 
@@ -235,7 +279,12 @@ pub(crate) async fn list(
             .call(|db| axo_store::read_archived_sessions(db))
             .await
             .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
-        items.extend(archived.iter().map(archived_record_to_agent));
+        items.extend(
+            archived
+                .iter()
+                .filter(|r| owned_filter.as_ref().is_none_or(|owned| owned.contains(&r.id)))
+                .map(archived_record_to_agent),
+        );
     }
 
     if let Some(statuses) = &params.status {
@@ -280,14 +329,40 @@ pub(crate) async fn list(
 
 pub(crate) async fn get(
     core: &Arc<Core>,
-    _principal: &Principal,
+    principal: &Principal,
     params: GetParams,
 ) -> Result<Value, ManagedError> {
     let Some(session_id) = SessionId::parse(&params.agent_id) else {
         return Err(ManagedError::new(ErrorCode::UnknownAgent, "No such agent."));
     };
-    let agent = find_agent(core, session_id).await?;
+    let agent = find_visible_agent(core, principal, session_id).await?;
     Ok(json!({ "agent": agent }))
+}
+
+/// Enforces §10.1 visibility before loading an agent; unseen agents always return `unknownAgent`.
+async fn ensure_visible(
+    core: &Arc<Core>,
+    principal: &Principal,
+    session_id: SessionId,
+) -> Result<(), ManagedError> {
+    if principal.can_see(None) {
+        return Ok(());
+    }
+    let owner = core
+        .store
+        .call(move |db| axo_store::find_agent_owner_by_session(db, session_id))
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+    check_visible(principal, owner.as_ref().map(|o| &o.principal))
+}
+
+async fn find_visible_agent(
+    core: &Arc<Core>,
+    principal: &Principal,
+    session_id: SessionId,
+) -> Result<Agent, ManagedError> {
+    ensure_visible(core, principal, session_id).await?;
+    find_agent(core, session_id).await
 }
 
 async fn find_agent(core: &Arc<Core>, session_id: SessionId) -> Result<Agent, ManagedError> {
@@ -342,6 +417,27 @@ pub(crate) async fn create(
         None => None,
     };
 
+    // §10.2: Child agent attenuation when a Session creates another agent.
+    let parent_workspace: Option<PathBuf> = match principal {
+        Principal::Session {
+            session_id: parent_id,
+        } => {
+            let parent_sid = SessionId::parse(parent_id).ok_or_else(|| {
+                ManagedError::new(ErrorCode::Forbidden, "calling Session ID is invalid")
+            })?;
+            let parent_record = core.catalog.record(parent_sid).ok_or_else(|| {
+                ManagedError::new(ErrorCode::Forbidden, "calling Session is not open")
+            })?;
+            Some(
+                parent_record
+                    .folder
+                    .canonicalize()
+                    .unwrap_or(parent_record.folder),
+            )
+        }
+        _ => None,
+    };
+
     let folder = match &params.workspace {
         Some(raw) => {
             let path = PathBuf::from(raw);
@@ -349,6 +445,17 @@ pub(crate) async fn create(
                 return Err(ManagedError::new(
                     ErrorCode::Unsupported,
                     "workspace must be an absolute path",
+                ));
+            }
+            let normalized = path
+                .canonicalize()
+                .unwrap_or_else(|_| normalize_lexical(&path));
+            if let Some(parent_ws) = &parent_workspace
+                && !normalized.starts_with(parent_ws)
+            {
+                return Err(ManagedError::new(
+                    ErrorCode::Forbidden,
+                    "child agent workspace must be within its creator's workspace",
                 ));
             }
             let canonical = path.canonicalize().map_err(|_| {
@@ -360,9 +467,17 @@ pub(crate) async fn create(
                     "workspace must be a directory",
                 ));
             }
+            if let Some(parent_ws) = &parent_workspace
+                && !canonical.starts_with(parent_ws)
+            {
+                return Err(ManagedError::new(
+                    ErrorCode::Forbidden,
+                    "child agent workspace must be within its creator's workspace",
+                ));
+            }
             canonical
         }
-        None => core.home.clone(),
+        None => parent_workspace.unwrap_or_else(|| core.home.clone()),
     };
 
     let fingerprint = Fingerprint::for_create(
@@ -399,6 +514,27 @@ pub(crate) async fn create(
                 "idempotencyKey was already used for a different request",
             )),
         };
+    }
+
+    // §10.2 / §10.3: Bound how many open child agents a Session principal may create.
+    if matches!(principal, Principal::Session { .. }) {
+        let p = principal.clone();
+        let owned = core
+            .store
+            .call(move |db| axo_store::list_session_ids_owned_by(db, &p))
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        let live_children = owned
+            .into_iter()
+            .filter(|id| core.catalog.record(*id).is_some())
+            .count();
+        if live_children >= MAX_CHILDREN_PER_SESSION {
+            return Err(ManagedError::new(
+                ErrorCode::LimitExceeded,
+                format!("session may own at most {MAX_CHILDREN_PER_SESSION} active child agents"),
+            )
+            .with_limit("agents"));
+        }
     }
 
     let record = sessions::create_in(
@@ -451,6 +587,10 @@ pub(crate) async fn prompt(
     let delivery = params.delivery.unwrap_or(Delivery::FollowUp);
     let fingerprint = Fingerprint::for_prompt(&params.text, delivery);
 
+    // §10.1: Enforce agent visibility BEFORE checking ledger or status so unseen agents always
+    // return `unknownAgent`.
+    let agent = find_visible_agent(core, principal, session_id).await?;
+
     // §7.2: Check idempotency ledger first.
     if let Some(existing) = lookup_submission(core, principal, session_id, &request_id).await? {
         return match resolve_idempotency(&existing.fingerprint, &fingerprint) {
@@ -471,8 +611,7 @@ pub(crate) async fn prompt(
         };
     }
 
-    // Check agent existence & status BEFORE recording anything (§5.4: refused never recorded).
-    let agent = find_agent(core, session_id).await?;
+    // Check agent status BEFORE recording anything (§5.4: refused never recorded).
     match agent.status {
         AgentStatus::Archived => {
             return Err(ManagedError::new(ErrorCode::Archived, "Agent is archived."));
@@ -520,6 +659,12 @@ pub(crate) async fn prompt(
     )
     .map_err(|e| ManagedError::new(ErrorCode::Internal, e))?;
 
+    let initial_state = if delivery == Delivery::Turn {
+        SubmissionState::Running
+    } else {
+        SubmissionState::Queued
+    };
+
     // §7.2: Record durably in SQLite BEFORE dispatching to Pi.
     let insert_result = {
         let sub_id = sub_id.clone();
@@ -539,7 +684,7 @@ pub(crate) async fn prompt(
                         fingerprint: &fingerprint,
                         delivery,
                         command_id: &command_id,
-                        initial_state: SubmissionState::Queued,
+                        initial_state,
                     },
                 )
             })
@@ -594,6 +739,40 @@ pub(crate) async fn prompt(
         return Err(map_prompt_error(err));
     }
 
+    // §6: An accepted `interrupt` cancels any submission currently running on this agent.
+    if delivery == Delivery::Interrupt {
+        let new_id = row.id.clone();
+        let open = core
+            .store
+            .call(move |db| axo_store::list_open_submissions_for_session(db, session_id))
+            .await
+            .unwrap_or_default();
+        let mut cancelled_any = false;
+        for other in open {
+            if other.id != new_id && other.state == SubmissionState::Running {
+                let id = other.id.clone();
+                if let Ok(true) = core
+                    .store
+                    .call(move |db| {
+                        axo_store::transition_submission(
+                            db,
+                            &id,
+                            SubmissionState::Cancelled,
+                            None,
+                            None,
+                        )
+                    })
+                    .await
+                {
+                    cancelled_any = true;
+                }
+            }
+        }
+        if cancelled_any {
+            core.submissions.notify();
+        }
+    }
+
     // Reconcile immediately in case Pi already wrote its `axo.command` receipt synchronously.
     reconcile_session(core, session_id, ReconcileReason::Progress).await;
     let latest = {
@@ -610,7 +789,7 @@ pub(crate) async fn prompt(
 
 pub(crate) async fn submission(
     core: &Arc<Core>,
-    _principal: &Principal,
+    principal: &Principal,
     params: SubmissionParams,
 ) -> Result<Value, ManagedError> {
     let Some(session_id) = SessionId::parse(&params.agent_id) else {
@@ -626,8 +805,8 @@ pub(crate) async fn submission(
         );
     }
 
-    // Verify agent exists first (§5.5 / §10.1).
-    let _ = find_agent(core, session_id).await?;
+    // Verify agent exists and is visible first (§5.5 / §10.1).
+    let _ = find_visible_agent(core, principal, session_id).await?;
 
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
@@ -654,6 +833,238 @@ pub(crate) async fn submission(
         let step = remaining.min(Duration::from_millis(100));
         let _ = tokio::time::timeout(step, notified).await;
     }
+}
+
+pub(crate) async fn history(
+    core: &Arc<Core>,
+    principal: &Principal,
+    params: HistoryParams,
+) -> Result<Value, ManagedError> {
+    let Some(session_id) = SessionId::parse(&params.agent_id) else {
+        return Err(ManagedError::new(ErrorCode::UnknownAgent, "No such agent."));
+    };
+    if let Some(format) = params.format.as_deref()
+        && format != "messages"
+    {
+        return Err(ManagedError::new(
+            ErrorCode::Unsupported,
+            format!("unsupported history format: {format}"),
+        ));
+    }
+    let limit = params.limit.unwrap_or(limits::HISTORY_LIMIT_DEFAULT);
+    if limit == 0 || limit > limits::HISTORY_LIMIT_MAX {
+        return Err(ManagedError::new(
+            ErrorCode::LimitExceeded,
+            format!("limit must be between 1 and {}", limits::HISTORY_LIMIT_MAX),
+        )
+        .with_limit("historyLimit"));
+    }
+    let cursor = params
+        .cursor
+        .as_deref()
+        .map(|raw| {
+            HistoryCursor::decode(raw)
+                .map_err(|e| ManagedError::new(ErrorCode::Unsupported, e.0))
+        })
+        .transpose()?;
+    let from = params.from.unwrap_or(HistoryDirection::End);
+
+    let _ = find_visible_agent(core, principal, session_id).await?;
+
+    let transcript = transcript_path_for(core, session_id).await;
+    let subs = core
+        .store
+        .call(move |db| axo_store::list_submissions_for_session(db, session_id))
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+    let sub_by_cmd: HashMap<String, ManagedId> = subs
+        .into_iter()
+        .map(|row| (row.command_id.as_str().to_ascii_lowercase(), row.id))
+        .collect();
+
+    let all_items = match transcript {
+        Some(path) => tokio::task::spawn_blocking(move || history::read_messages(&path, &sub_by_cmd))
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let (items, next_cursor) = history::paginate(all_items, from, cursor, limit);
+    let mut out = json!({ "items": items });
+    if let Some(next_cursor) = next_cursor {
+        out["nextCursor"] = json!(next_cursor);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn cancel(
+    core: &Arc<Core>,
+    principal: &Principal,
+    params: CancelParams,
+) -> Result<Value, ManagedError> {
+    let Some(session_id) = SessionId::parse(&params.agent_id) else {
+        return Err(ManagedError::new(ErrorCode::UnknownAgent, "No such agent."));
+    };
+    let agent = find_visible_agent(core, principal, session_id).await?;
+
+    if let Some(raw_sub_id) = params.submission_id {
+        let sub_id = ManagedId::parse(raw_sub_id)
+            .map_err(|_| ManagedError::new(ErrorCode::UnknownSubmission, "No such submission."))?;
+        reconcile_session(core, session_id, ReconcileReason::Progress).await;
+        let id_clone = sub_id.clone();
+        let row = core
+            .store
+            .call(move |db| axo_store::get_submission(db, session_id, &id_clone))
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                ManagedError::new(ErrorCode::UnknownSubmission, "No such submission.")
+            })?;
+
+        // §5.7: Terminal submissions are a safe no-op and NEVER stop any newer turn.
+        if row.state.is_terminal() {
+            return Ok(json!({
+                "stopped": false,
+                "submission": submission_row_to_wire(&row),
+            }));
+        }
+        if agent.status == AgentStatus::Archived {
+            return Ok(json!({
+                "stopped": false,
+                "submission": submission_row_to_wire(&row),
+            }));
+        }
+
+        let target = StopTarget::new(None, None, vec![row.command_id.clone()])
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e))?;
+        let stopped = ops::stop_turn(core, session_id, target)
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::AgentUnavailable, e.to_string()))?;
+
+        if stopped {
+            let id_clone = row.id.clone();
+            let _ = core
+                .store
+                .call(move |db| {
+                    axo_store::transition_submission(
+                        db,
+                        &id_clone,
+                        SubmissionState::Cancelled,
+                        None,
+                        None,
+                    )
+                })
+                .await;
+            core.submissions.notify();
+        } else {
+            reconcile_session(core, session_id, ReconcileReason::Progress).await;
+        }
+
+        let id_clone = row.id.clone();
+        let latest = core
+            .store
+            .call(move |db| axo_store::get_submission(db, session_id, &id_clone))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(row);
+        return Ok(json!({
+            "stopped": stopped,
+            "submission": submission_row_to_wire(&latest),
+        }));
+    }
+
+    // §5.7: Untargeted cancel stops whatever turn is currently running, leaving queued prompts queued.
+    if agent.status == AgentStatus::Archived {
+        return Ok(json!({ "stopped": false }));
+    }
+    reconcile_session(core, session_id, ReconcileReason::Progress).await;
+    // Snapshot which submissions were running BEFORE sending cancel so a queued submission that
+    // starts immediately after the abort is never marked cancelled.
+    let running_before: Vec<ManagedId> = core
+        .store
+        .call(move |db| axo_store::list_open_submissions_for_session(db, session_id))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.state == SubmissionState::Running)
+        .map(|row| row.id)
+        .collect();
+    let stopped = ops::cancel_turn(core, session_id)
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::AgentUnavailable, e.to_string()))?;
+    if stopped {
+        for id in running_before {
+            let _ = core
+                .store
+                .call(move |db| {
+                    axo_store::transition_submission(
+                        db,
+                        &id,
+                        SubmissionState::Cancelled,
+                        None,
+                        None,
+                    )
+                })
+                .await;
+        }
+        core.submissions.notify();
+    }
+    Ok(json!({ "stopped": stopped }))
+}
+
+pub(crate) async fn delete(
+    core: &Arc<Core>,
+    principal: &Principal,
+    params: DeleteParams,
+) -> Result<Value, ManagedError> {
+    let Some(session_id) = SessionId::parse(&params.agent_id) else {
+        return Err(ManagedError::new(ErrorCode::UnknownAgent, "No such agent."));
+    };
+    if params.mode != DeleteMode::Archive {
+        return Err(ManagedError::new(
+            ErrorCode::Unsupported,
+            "only archive delete mode is declared by this server",
+        ));
+    }
+    let agent = find_visible_agent(core, principal, session_id).await?;
+    if agent.status == AgentStatus::Archived {
+        // §5.8: Deleting an already-archived agent with `archive` is idempotent.
+        return Ok(json!({ "agent": agent }));
+    }
+
+    ops::close_session(core, session_id)
+        .await
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+    reconcile_session(core, session_id, ReconcileReason::Archived).await;
+
+    let archived = find_agent(core, session_id).await?;
+    Ok(json!({ "agent": archived }))
+}
+
+async fn transcript_path_for(core: &Arc<Core>, session_id: SessionId) -> Option<PathBuf> {
+    if let Some(record) = core.catalog.record(session_id) {
+        return record.pi_session_file;
+    }
+    core.store
+        .call(move |db| axo_store::read_archived_sessions(db))
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|r| r.id == session_id))
+        .and_then(|r| r.pi_session_file)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 async fn lookup_submission(

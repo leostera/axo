@@ -29,6 +29,8 @@ import { parseAttachments, type PromptAttachment } from "./attachments.js";
 export const RECEIPT_ENTRY = "axo.command";
 /** A client's prompt, accepted and waiting for Pi: `{commandId, delivery, text, attachments}`. */
 export const QUEUED_ENTRY = "axo.command.queued";
+/** Tombstone for a queued prompt cancelled before it started: `{commandId}` (RFD0101). */
+export const CANCELLED_ENTRY = "axo.command.cancelled";
 
 /** How many prompts may wait for Pi at once; more are refused as busy. */
 export const MAX_HELD_PROMPTS = 32;
@@ -61,6 +63,7 @@ export interface RemoteCommandPi {
   entries(): readonly SessionEntry[];
   appendReceipt(receipt: CommandReceipt): void;
   appendQueued(command: QueuedCommand): void;
+  appendCancelled(receipt: CommandReceipt): void;
   /**
    * Hands `prompt` to Pi: as a new turn, or as a steer of the running one. A prompt starts a
    * run; an extension command (`/axo-share`) runs without one.
@@ -111,16 +114,20 @@ export class RemoteCommands {
    */
   restore(): void {
     const receipts = new Set<string>();
+    const cancelled = new Set<string>();
     const queued: HeldPrompt[] = [];
     for (const entry of this.pi.entries()) {
       const commandId = receiptOf(entry);
       if (commandId !== null) receipts.add(commandId);
+      const cancelledId = cancelledOf(entry);
+      if (cancelledId !== null) cancelled.add(cancelledId);
       const command = queuedOf(entry);
       if (command !== null) queued.push(command);
     }
     for (const commandId of receipts) this.seen.add(commandId);
+    for (const commandId of cancelled) this.seen.add(commandId);
     for (const command of queued) {
-      if (receipts.has(command.commandId) || this.isHeld(command.commandId)) continue;
+      if (receipts.has(command.commandId) || cancelled.has(command.commandId) || this.isHeld(command.commandId)) continue;
       this.seen.add(command.commandId);
       this.held.push(command);
     }
@@ -157,11 +164,25 @@ export class RemoteCommands {
   }
 
   stop(request: StopRequest): StopOutcome {
+    const commandIds = new Set(request.commandIds ?? []);
+    if (commandIds.size > 0) {
+      const dequeued: HeldPrompt[] = [];
+      this.held = this.held.filter(command => {
+        if (commandIds.has(command.commandId)) {
+          dequeued.push(command);
+          return false;
+        }
+        return true;
+      });
+      for (const command of dequeued) {
+        this.pi.appendCancelled({ commandId: command.commandId });
+      }
+      if (dequeued.length > 0) return "stopped";
+    }
     if (this.pi.isIdle()) return "idle";
     const entries = this.pi.entries();
     // A run this extension did not see start (it was reloaded mid-run) began at the last user record.
     const run = entries.slice(this.turnStart ?? Math.max(0, entries.findLastIndex(isUserMessage)));
-    const commandIds = new Set(request.commandIds ?? []);
     const seen = run.some(entry =>
       (request.turnId !== undefined && isUserMessage(entry) && entry.id === request.turnId)
       || (request.seen !== undefined && entry.id === request.seen)
@@ -253,6 +274,12 @@ export class RemoteCommands {
 
 function receiptOf(entry: SessionEntry): string | null {
   if (entry.type !== "custom" || entry.customType !== RECEIPT_ENTRY) return null;
+  const data = entry.data as Partial<CommandReceipt> | undefined;
+  return typeof data?.commandId === "string" ? data.commandId : null;
+}
+
+function cancelledOf(entry: SessionEntry): string | null {
+  if (entry.type !== "custom" || entry.customType !== CANCELLED_ENTRY) return null;
   const data = entry.data as Partial<CommandReceipt> | undefined;
   return typeof data?.commandId === "string" ? data.commandId : null;
 }

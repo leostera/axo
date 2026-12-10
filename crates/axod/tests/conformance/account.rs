@@ -166,7 +166,7 @@ fn an_unlinked_sessions_brief_leaves_the_account_out() {
             ),
         "{brief}"
     );
-    assert!(brief.contains("`session_prompt`"), "{brief}");
+    assert!(brief.contains("`agents_prompt`"), "{brief}");
     assert!(brief.contains("`elicitation_request`"), "{brief}");
     assert!(!brief.contains("apps_run"), "{brief}");
     assert!(!brief.contains("account, if this Mac is linked"), "{brief}");

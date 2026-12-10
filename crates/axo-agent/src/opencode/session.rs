@@ -120,6 +120,14 @@ impl Session {
         plan
     }
 
+    pub fn plan_cancel(&self) -> StopPlan {
+        if self.working {
+            StopPlan::Interrupt
+        } else {
+            StopPlan::Idle
+        }
+    }
+
     /// A stop ends the running execution only when it names a prompt that went to it, or names
     /// none of axod's (a turn the person started in the TUI); a stop for a prompt whose
     /// execution ended is refused, so it cannot stop newer work.

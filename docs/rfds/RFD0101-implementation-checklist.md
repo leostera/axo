@@ -72,12 +72,12 @@ specs/agents/managed-agents.spock        Spock formal model + negative controls
 
 ## Phase 3: Full local surface + clean cutover
 
-- [ ] Implement `agents_history` (`messages` pages from transcript, tagging user items with `submissionId` via `axo.command` receipt).
-- [ ] Implement `agents_cancel`: `StopTarget` for running turns, queued dequeue + `axo.command.cancelled` tombstone in `pi-axo`, and stop-running-only path when `submissionId` is omitted.
-- [ ] Implement `agents_delete` (`mode: "archive"`), dropping queued submissions as `dropped` and keeping history readable.
-- [ ] Enforce ownership & attenuation: a Session sees only what it created; child Sessions stay inside its folder, harnesses, and limits; unseen agents return `unknownAgent`.
-- [ ] Remove `session_create`, `session_prompt`, `session_catalog` (and evaluate `session_ping`) from `axo-mcp`; rewrite agent brief. Keep `whoami`, `self`, `terminal_*`, `apps_*`, `computer`, and timers.
-- [ ] Run `mcp/managed-agents/conformance` against local `axod` over stdio.
+- [x] Implement `agents_history` (`messages` pages from transcript, tagging user items with `submissionId` via `axo.command` receipt).
+- [x] Implement `agents_cancel`: `StopTarget` for running turns, queued dequeue + `axo.command.cancelled` tombstone in `pi-axo`, and stop-running-only path when `submissionId` is omitted.
+- [x] Implement `agents_delete` (`mode: "archive"`), dropping queued submissions as `dropped` and keeping history readable.
+- [x] Enforce ownership & attenuation: a Session sees only what it created; child Sessions stay inside its folder, harnesses, and limits; unseen agents return `unknownAgent`.
+- [x] Remove `session_create`, `session_prompt`, `session_catalog` (and evaluate `session_ping` — kept as Pi health/wake helper) from `axo-mcp`; rewrite agent brief. Keep `whoami`, `self`, `terminal_*`, `apps_*`, `computer`, and timers.
+- [x] Run `mcp/managed-agents/conformance` against local `axod` over stdio.
 
 ## Phase 4: MCP `2026-07-28` and Tasks
 

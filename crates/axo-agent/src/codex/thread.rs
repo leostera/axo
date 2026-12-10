@@ -245,6 +245,15 @@ impl Thread {
         }
     }
 
+    pub fn plan_cancel(&self) -> StopPlan {
+        match self.active.as_ref().and_then(|active| active.id.as_ref()) {
+            Some(turn_id) => StopPlan::Interrupt {
+                turn_id: turn_id.clone(),
+            },
+            None => StopPlan::Idle,
+        }
+    }
+
     /// Whether a stop names the active turn, and so what it becomes.
     pub fn plan_stop(&self, stop: &StopTarget) -> StopPlan {
         let Some(active) = &self.active else {

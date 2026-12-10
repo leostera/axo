@@ -219,7 +219,7 @@ impl Link {
                 SendPlan::Held => (Ok(CommandResult::Accepted), Observed::default(), false),
                 SendPlan::Reject(reason) => rejected(reason),
             },
-            Action::Stop(_) => match session.plan_stop() {
+            Action::Stop(_) | Action::Cancel => match session.plan_stop() {
                 (StopPlan::Escape, observed) => match self.write(ESCAPE.to_vec()).await {
                     Ok(()) => {
                         if observed.next.is_some() {

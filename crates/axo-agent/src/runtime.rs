@@ -159,6 +159,16 @@ impl AgentCommands {
         }
     }
 
+    /// Stops whatever turn is currently running, leaving queued prompts queued (RFD0101).
+    pub async fn cancel_turn(&self, timeout: Duration) -> io::Result<CommandResult> {
+        match self {
+            AgentCommands::Pi(link) => link.cancel_turn(timeout).await,
+            AgentCommands::Codex(link)
+            | AgentCommands::OpenCode(link)
+            | AgentCommands::ClaudeCode(link) => link.cancel_turn(timeout).await,
+        }
+    }
+
     /// Continues interrupted work without a message (RFD0058). A lost receipt is not retried.
     pub async fn resume_turn(&self, timeout: Duration) -> io::Result<CommandResult> {
         match self {

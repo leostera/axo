@@ -1,6 +1,7 @@
 //! Coding-agent discovery (`axo.agents.list`, RFD0072) and the managed-agents service
 //! (`dev.leostera.mcp/managed-agents`, RFD0101).
 
+pub(crate) mod history;
 pub(crate) mod service;
 pub(crate) mod tracker;
 
@@ -133,6 +134,60 @@ impl Extension for ManagedAgents {
                             ErrorCode::UnknownSubmission,
                             e.to_string(),
                         )),
+                    };
+                    Ok(envelope(result))
+                }
+            },
+        );
+
+        let core = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MANAGED_HISTORY,
+            "expected history params",
+            move |params: Value| {
+                let core = Arc::clone(&core);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let result = match serde_json::from_value::<service::HistoryParams>(params) {
+                        Ok(req) => service::history(&core, &principal, req).await,
+                        Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+                    };
+                    Ok(envelope(result))
+                }
+            },
+        );
+
+        let core = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MANAGED_CANCEL,
+            "expected cancel params",
+            move |params: Value| {
+                let core = Arc::clone(&core);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let result = match serde_json::from_value::<service::CancelParams>(params) {
+                        Ok(req) => service::cancel(&core, &principal, req).await,
+                        Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+                    };
+                    Ok(envelope(result))
+                }
+            },
+        );
+
+        let core = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MANAGED_DELETE,
+            "expected delete params",
+            move |params: Value| {
+                let core = Arc::clone(&core);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let result = match serde_json::from_value::<service::DeleteParams>(params) {
+                        Ok(req) => service::delete(&core, &principal, req).await,
+                        Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
                     };
                     Ok(envelope(result))
                 }

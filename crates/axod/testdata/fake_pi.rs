@@ -70,6 +70,8 @@ struct Pi {
     sequence: u64,
     /// The running turn: the id of its user record.
     turn: Option<String>,
+    /// CommandIds belonging to the running turn (the starter plus any joined steers).
+    turn_commands: Vec<String>,
     queued: Vec<(String, Option<String>)>,
     commands: HashSet<String>,
     last_entry: Option<String>,
@@ -205,7 +207,9 @@ fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) 
         let mut pi = pi.lock().unwrap();
         let turn = match input {
             TurnInput::User { text, command_id } => {
+                pi.turn_commands.clear();
                 if let Some(command_id) = command_id {
+                    pi.turn_commands.push(command_id.clone());
                     pi.record(
                         session,
                         json!({
@@ -220,7 +224,10 @@ fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) 
                 pi.publish(stream, "message.end", json!({ "message": user }));
                 turn
             }
-            TurnInput::Resume => format!("resume-{}", pi.sequence),
+            TurnInput::Resume => {
+                pi.turn_commands.clear();
+                format!("resume-{}", pi.sequence)
+            }
         };
         pi.turn = Some(turn.clone());
         pi.publish(stream, "agent.start", json!({}));
@@ -231,20 +238,61 @@ fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) 
         );
         turn
     };
-    let lasts = env("AXO_FAKE_PI_TURN_MS")
-        .and_then(|ms| ms.parse().ok())
-        .unwrap_or(0u64);
+    let test_commands = env("AXO_FAKE_PI_TEST_COMMANDS").as_deref() == Some("1");
+    let hold = test_commands && prompt.contains("[hold]");
+    let wants_tool = test_commands && prompt.contains("[tool]");
+    let lasts = if hold {
+        15_000u64
+    } else {
+        env("AXO_FAKE_PI_TURN_MS")
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(0u64)
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(lasts);
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
         if pi.lock().unwrap().turn.as_deref() != Some(turn.as_str()) {
             return; // Stopped.
         }
+        if hold
+            && let (Some(dir), Some(axo_session)) =
+                (env("AXO_FAKE_PI_RELEASE_DIR"), env("AXO_SESSION_ID"))
+        {
+            let marker = PathBuf::from(dir).join(format!("{axo_session}.release"));
+            if marker.exists() {
+                let _ = fs::remove_file(&marker);
+                break;
+            }
+        }
     }
     let next = {
         let mut pi = pi.lock().unwrap();
         if pi.turn.as_deref() != Some(turn.as_str()) {
             return;
+        }
+        if wants_tool {
+            let call_id = format!("call_{}", pi.entries + 1);
+            let tool_call = json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "id": call_id,
+                    "name": "echo",
+                    "arguments": { "prompt": prompt }
+                }]
+            });
+            pi.record(session, json!({ "type": "message", "message": tool_call }));
+            let tool_result = json!({
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "toolName": "echo",
+                "isError": false,
+                "content": [{ "type": "text", "text": "echo-ok" }]
+            });
+            pi.record(
+                session,
+                json!({ "type": "message", "message": tool_result }),
+            );
         }
         let reply = format!("Done: {prompt}");
         pi.record(
@@ -254,6 +302,7 @@ fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) 
         pi.publish(stream, "message.end", json!({ "message": text(&reply) }));
         pi.publish(stream, "agent.end", json!({}));
         pi.turn = None;
+        pi.turn_commands.clear();
         if pi.queued.is_empty() {
             // Nothing follows: Pi has settled, as it says once no queued message is left.
             pi.publish(stream, "agent.settled", json!({}));
@@ -496,6 +545,48 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
                     log(&format!("ATTACHED:{attachments}\n"));
                 }
                 if working {
+                    if delivery == Some("steer") {
+                        let mut state = pi.lock().unwrap();
+                        if let Some(command_id) = command_id {
+                            state.turn_commands.push(command_id.clone());
+                            state.record(
+                                &session,
+                                json!({
+                                    "type": "custom",
+                                    "customType": "axo.command",
+                                    "data": { "commandId": command_id }
+                                }),
+                            );
+                        }
+                        let user = json!({ "role": "user", "content": [{ "type": "text", "text": prompt }], "timestamp": 0 });
+                        state.record(&session, json!({ "type": "message", "message": user }));
+                        state.publish(&events, "message.end", json!({ "message": user }));
+                        drop(state);
+                        answer(&mut stream, &record, json!({ "accepted": true }));
+                        continue;
+                    }
+                    if delivery == Some("interrupt") {
+                        let mut state = pi.lock().unwrap();
+                        state.turn = None;
+                        state.turn_commands.clear();
+                        state.publish(&events, "agent.end", json!({}));
+                        drop(state);
+                        answer(&mut stream, &record, json!({ "accepted": true }));
+                        let (pi, session, events) =
+                            (Arc::clone(&pi), session.clone(), events.clone());
+                        thread::spawn(move || {
+                            run_turn(
+                                &pi,
+                                &session,
+                                &events,
+                                TurnInput::User {
+                                    text: prompt,
+                                    command_id,
+                                },
+                            )
+                        });
+                        continue;
+                    }
                     pi.lock().unwrap().queued.push((prompt, command_id));
                     answer(&mut stream, &record, json!({ "accepted": true }));
                     continue;
@@ -514,17 +605,123 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
                     )
                 });
             }
-            "stop" => {
-                let turn = action["turnId"].as_str().unwrap_or_default();
-                let mut state = pi.lock().unwrap();
-                if state.turn.as_deref() == Some(turn) {
-                    state.turn = None;
-                    state.queued.clear();
+            "cancel" => {
+                let next = {
+                    let mut state = pi.lock().unwrap();
+                    if state.turn.is_none() {
+                        drop(state);
+                        answer(
+                            &mut stream,
+                            &record,
+                            json!({ "accepted": false, "reason": "idle" }),
+                        );
+                        continue;
+                    }
+                    let turn = state.turn.take().unwrap_or_default();
+                    state.turn_commands.clear();
                     state.publish(&events, "agent.end", json!({}));
-                    state.publish(&events, "agent.settled", json!({}));
+                    let next = if state.queued.is_empty() {
+                        state.publish(&events, "agent.settled", json!({}));
+                        None
+                    } else {
+                        Some(state.queued.remove(0))
+                    };
                     drop(state);
                     log(&format!("STOPPED:{turn}\n"));
                     answer(&mut stream, &record, json!({ "accepted": true }));
+                    next
+                };
+                if let Some((prompt, command_id)) = next {
+                    let (pi, session, events) = (Arc::clone(&pi), session.clone(), events.clone());
+                    thread::spawn(move || {
+                        run_turn(
+                            &pi,
+                            &session,
+                            &events,
+                            TurnInput::User {
+                                text: prompt,
+                                command_id,
+                            },
+                        )
+                    });
+                }
+            }
+            "stop" => {
+                let turn_id = action["turnId"].as_str();
+                let command_ids: Vec<String> = action["commandIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let mut state = pi.lock().unwrap();
+                // 1. Dequeue matching queued commands with a tombstone, leaving running turn alone.
+                if !command_ids.is_empty() {
+                    let mut dequeued = Vec::new();
+                    state.queued.retain(|(_, cid)| {
+                        if let Some(cid) = cid
+                            && command_ids.iter().any(|wanted| wanted == cid)
+                        {
+                            dequeued.push(cid.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !dequeued.is_empty() {
+                        for cid in dequeued {
+                            state.record(
+                                &session,
+                                json!({
+                                    "type": "custom",
+                                    "customType": "axo.command.cancelled",
+                                    "data": { "commandId": cid }
+                                }),
+                            );
+                        }
+                        drop(state);
+                        answer(&mut stream, &record, json!({ "accepted": true }));
+                        continue;
+                    }
+                }
+                // 2. Stop running turn only if turnId or commandIds match it.
+                let matches_turn = turn_id.is_some_and(|t| state.turn.as_deref() == Some(t))
+                    || command_ids
+                        .iter()
+                        .any(|cid| state.turn_commands.iter().any(|active| active == cid));
+                if matches_turn {
+                    let stopped_turn = state.turn.take().unwrap_or_default();
+                    state.turn_commands.clear();
+                    state.publish(&events, "agent.end", json!({}));
+                    // Preserve legacy behavior when called via turnId only vs starting next queued.
+                    let next = if turn_id.is_some() && command_ids.is_empty() {
+                        state.queued.clear();
+                        state.publish(&events, "agent.settled", json!({}));
+                        None
+                    } else if state.queued.is_empty() {
+                        state.publish(&events, "agent.settled", json!({}));
+                        None
+                    } else {
+                        Some(state.queued.remove(0))
+                    };
+                    drop(state);
+                    log(&format!("STOPPED:{stopped_turn}\n"));
+                    answer(&mut stream, &record, json!({ "accepted": true }));
+                    if let Some((prompt, command_id)) = next {
+                        let (pi, session, events) =
+                            (Arc::clone(&pi), session.clone(), events.clone());
+                        thread::spawn(move || {
+                            run_turn(
+                                &pi,
+                                &session,
+                                &events,
+                                TurnInput::User {
+                                    text: prompt,
+                                    command_id,
+                                },
+                            )
+                        });
+                    }
                 } else {
                     drop(state);
                     answer(

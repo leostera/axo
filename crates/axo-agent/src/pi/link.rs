@@ -56,6 +56,7 @@ enum OwnedAction {
         attachments: Vec<axo_protocol::asset::FetchedAttachment>,
     },
     Stop(StopTarget),
+    Cancel,
     ResumeTurn,
     Elicitation {
         id: String,
@@ -88,6 +89,7 @@ impl OwnedAction {
                 attachments,
             },
             Self::Stop(stop) => Action::Stop(stop),
+            Self::Cancel => Action::Cancel,
             Self::Shutdown => Action::Shutdown,
             Self::ResumeTurn => Action::ResumeTurn,
             Self::Elicitation {
@@ -163,6 +165,11 @@ impl LinkCommands {
         timeout: Duration,
     ) -> io::Result<CommandResult> {
         self.command(OwnedAction::Stop(stop), timeout).await
+    }
+
+    /// Stops whatever turn is currently running without touching queued prompts (RFD0101).
+    pub async fn cancel_turn(&self, timeout: Duration) -> io::Result<CommandResult> {
+        self.command(OwnedAction::Cancel, timeout).await
     }
 
     /// Starts a turn without injecting a message. A lost receipt is not retried.

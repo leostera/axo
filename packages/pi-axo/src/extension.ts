@@ -6,7 +6,13 @@ import { parsePiSessionIdentity, type PiControlCommand, type PiSessionIdentity }
 import { installAxoSessionNaming } from "./title.js";
 import { registerShareCommand } from "./share-command.js";
 import { messageEvent, ProgressThrottle, toolEvent, turnEndEvent } from "./events.js";
-import { QUEUED_ENTRY, RECEIPT_ENTRY, RemoteCommands, type ClientPrompt } from "./remote-commands.js";
+import {
+  CANCELLED_ENTRY,
+  QUEUED_ENTRY,
+  RECEIPT_ENTRY,
+  RemoteCommands,
+  type ClientPrompt,
+} from "./remote-commands.js";
 import { modelList, piState } from "./pi-state.js";
 import { nativeCommandCatalog, nativeCommandText, registerNativeCommands } from "./native-commands.js";
 import { registerAttachTool } from "./attach-tool.js";
@@ -82,6 +88,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
     entries: () => context?.sessionManager.getEntries() ?? [],
     appendReceipt: receipt => pi.appendEntry(RECEIPT_ENTRY, receipt),
     appendQueued: command => pi.appendEntry(QUEUED_ENTRY, command),
+    appendCancelled: receipt => pi.appendEntry(CANCELLED_ENTRY, receipt),
     prompt: (prompt: ClientPrompt, as) => {
       let content: PromptContent;
       try {

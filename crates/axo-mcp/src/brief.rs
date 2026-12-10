@@ -99,7 +99,7 @@ const DIRECT_INTRODUCTION: &str = "You run inside Axo, as the agent of one of it
 
 const INTRODUCTION: &str = "You run inside Axo, as the agent of one of its Sessions. Call Axo's tools from a codemode script as `tools.mcp__axo__<tool>(args)`; each answers JSON in `structuredContent`. These are the ones to reach for first; `describeNamespace(\"axo\")` has the full guide.";
 
-const SESSIONS: &str = "- Sessions on this Mac: `whoami` (your own Session; \"self\" works wherever a Session ID goes), `session_catalog` (open and archived Sessions, with the path of each one's Pi transcript), `session_prompt`, `self` (current Session ID), `sendAfter` and `sendInterval` (runtime-only messages; `listTimers` lists them and `cancelTimer` cancels future ticks), `session_create` (optional `name` is fixed before startup), `terminal_write` and `terminal_screen` (type into your own Session's terminal panes, and read any Session's).";
+const SESSIONS: &str = "- Sessions & agents on this Mac: `whoami` (your own Session; \"self\" works wherever a Session ID goes), `self` (current Session ID), `sendAfter` and `sendInterval` (runtime-only messages; `listTimers` lists them and `cancelTimer` cancels future ticks), `terminal_write` and `terminal_screen` (type into your own Session's terminal panes, and read any Session's). Manage child agents with `agents_create` (within your workspace), `agents_list`, `agents_get`, `agents_prompt`, `agents_submission`, `agents_history`, `agents_cancel`, and `agents_delete`.";
 
 const ASKING: &str = "- Asking the person: `elicitation_request` asks them a yes-or-no question on their own devices and waits up to 5 minutes for the answer; when a tool or plugin requires confirmation, proceed only on \"accept\". Never ask for a password, login or one-time code in the chat.";
 
@@ -407,9 +407,14 @@ mod tests {
         let offered: Vec<&str> = crate::TOOLS.iter().map(|tool| tool.name).collect();
         for named in [
             "whoami",
-            "session_catalog",
-            "session_prompt",
-            "session_create",
+            "agents_list",
+            "agents_get",
+            "agents_create",
+            "agents_prompt",
+            "agents_submission",
+            "agents_history",
+            "agents_cancel",
+            "agents_delete",
             "terminal_write",
             "terminal_screen",
             "elicitation_request",

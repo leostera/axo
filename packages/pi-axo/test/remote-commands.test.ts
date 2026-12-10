@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
+  CANCELLED_ENTRY,
   MAX_HELD_PROMPTS,
   QUEUED_ENTRY,
   RECEIPT_ENTRY,
@@ -35,6 +36,7 @@ function fakePi(entries: SessionEntry[] = []) {
     entries: () => pi.log,
     appendReceipt: (receipt: CommandReceipt) => custom(RECEIPT_ENTRY, receipt),
     appendQueued: (command: QueuedCommand) => custom(QUEUED_ENTRY, command),
+    appendCancelled: (receipt: CommandReceipt) => custom(CANCELLED_ENTRY, receipt),
     prompt: (prompt: ClientPrompt, as: "turn" | "steer"): "run" | "command" => {
       if (prompt.text.startsWith("/axo-")) return "command";
       (as === "steer" ? pi.steers : pi.asked).push(prompt.text);
@@ -362,4 +364,28 @@ test("turn delivery refuses when busy without recording commandId, and succeeds 
   // Retrying the exact same commandId succeeds because the busy refusal was not recorded.
   assert.equal(send(remote, second, "only when idle", "turn"), "taken");
   assert.deepEqual(pi.asked, ["only when idle"]);
+});
+
+test("stopping a queued commandId dequeues it with a tombstone, leaves the running turn alone, and survives restore", () => {
+  const pi = fakePi();
+  const remote = new RemoteCommands(pi);
+  assert.equal(send(remote, first, "first", "followUp"), "taken");
+  runStarts(pi, remote);
+  assert.equal(send(remote, second, "cancel me", "followUp"), "held");
+  assert.equal(send(remote, third, "keep me", "followUp"), "held");
+
+  // Cancelling the queued `second` does NOT abort `first` and writes a tombstone.
+  assert.equal(remote.stop({ commandIds: [second] }), "stopped");
+  assert.equal(pi.aborts, 0);
+  assert.ok(pi.log.some(e => e.type === "custom" && e.customType === CANCELLED_ENTRY && (e.data as CommandReceipt).commandId === second));
+
+  // Restarting restores only `third`, never replaying the tombstoned `second`.
+  const next = fakePi(pi.log);
+  const restarted = new RemoteCommands(next);
+  restarted.restore();
+  restarted.resume();
+  assert.deepEqual(next.asked, ["keep me"]);
+  // Late duplicate of cancelled `second` is ignored.
+  assert.equal(send(restarted, second, "cancel me", "followUp"), "taken");
+  assert.deepEqual(next.asked, ["keep me"]);
 });

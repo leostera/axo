@@ -395,6 +395,18 @@ pub(crate) async fn stop(link: &AgentCommands, stop: &StopTarget) -> Result<bool
     }
 }
 
+/// Stops whatever turn is currently running without touching queued prompts (RFD0101).
+pub(crate) async fn cancel(link: &AgentCommands) -> Result<bool, PromptError> {
+    match link.cancel_turn(PROMPT_ANSWER_TIMEOUT).await {
+        Ok(CommandResult::Accepted) => Ok(true),
+        Ok(CommandResult::Rejected(RejectReason::Idle)) => Ok(false),
+        Ok(CommandResult::Rejected(reason)) => Err(PromptError::Unavailable(
+            format!("{reason:?}").to_lowercase(),
+        )),
+        Err(error) => Err(PromptError::Unavailable(error.to_string())),
+    }
+}
+
 pub(crate) fn refusal(error: &PromptError) -> &'static str {
     match error {
         PromptError::Invalid(_) => "invalid",

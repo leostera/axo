@@ -318,6 +318,16 @@ impl Link<'_> {
                 }),
                 StopPlan::Idle => Ok(CommandResult::Rejected(RejectReason::Idle)),
             },
+            Action::Cancel => match session.plan_cancel() {
+                StopPlan::Interrupt => self.client.interrupt(id).await.map(|interrupted| {
+                    if interrupted {
+                        CommandResult::Accepted
+                    } else {
+                        CommandResult::Rejected(RejectReason::Idle)
+                    }
+                }),
+                StopPlan::Idle => Ok(CommandResult::Rejected(RejectReason::Idle)),
+            },
             // OpenCode has no message-free continuation axod can name (RFD0058 asks for an
             // explicit refusal).
             Action::ResumeTurn => Ok(CommandResult::Rejected(RejectReason::Unavailable)),

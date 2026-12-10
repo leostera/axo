@@ -86,7 +86,7 @@ fn only_a_sessions_own_processes_open_its_tools() {
 }
 
 #[test]
-fn an_agent_finds_itself_and_the_sessions_around_it() {
+fn an_agent_finds_itself_and_lists_its_child_agents() {
     let axod = Axod::start();
     let (session, id) = first_session(&axod);
     let mut mcp = Mcp::start(&axod, &id);
@@ -98,15 +98,9 @@ fn an_agent_finds_itself_and_the_sessions_around_it() {
         "{me}"
     );
 
-    let catalog = mcp.ok("session_catalog", json!({}));
-    assert!(
-        catalog["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["id"] == session["id"]),
-        "{catalog}"
-    );
+    // Session sees only agents it created (§10.1): initially empty.
+    let listed = mcp.ok("agents_list", json!({}));
+    assert_eq!(listed["agents"].as_array().unwrap().len(), 0, "{listed}");
     assert_eq!(mcp.close().code(), Some(0));
 }
 
@@ -199,43 +193,65 @@ fn an_agent_starts_names_and_prompts_another_session() {
     let axod = Axod::start();
     let (_, id) = first_session(&axod);
     let mut mcp = Mcp::start(&axod, &id);
-    let other = mcp.ok(
-        "session_create",
-        json!({ "like": "self", "name": "Preset helper" }),
+    let created = mcp.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "agent-create-helper-01",
+            "harness": "pi",
+            "name": "Preset helper",
+        }),
     );
-    assert_eq!(other["manualName"], "Preset helper");
-    let other_id = other["id"].clone();
-    assert_ne!(other_id, json!(id));
+    assert_eq!(created["created"], true, "{created}");
+    let other_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(other_id, id);
     let mine = axod
         .sessions()
         .into_iter()
         .find(|s| s["id"] == json!(id))
         .unwrap();
-    assert_eq!(other["folder"], mine["folder"], "beside this one");
+    let other = axod
+        .sessions()
+        .into_iter()
+        .find(|s| s["id"] == json!(other_id))
+        .unwrap();
+    assert_eq!(other["manualName"], "Preset helper");
+    assert_eq!(other["folder"], mine["folder"], "defaults to parent folder");
     mcp.ok(
         "session_rename",
-        json!({ "sessionId": other_id, "name": "Helper" }),
+        json!({ "sessionId": &other_id, "name": "Helper" }),
     );
     axod.wait_for_pi(&other);
     let prompted = mcp.ok(
-        "session_prompt",
-        json!({ "sessionId": other_id, "text": "help me" }),
+        "agents_prompt",
+        json!({
+            "agentId": &other_id,
+            "requestId": "agent-prompt-helper-01",
+            "text": "help me",
+        }),
     );
-    assert_eq!(prompted["accepted"], true, "{prompted}");
+    let sub_id = prompted["submission"]["id"].as_str().unwrap().to_owned();
     // An agent's prompt reaches Pi saying which Session sent it.
     axod.wait_for("the prompt to reach the other Pi", || {
         let log = axod.pi_log();
         (log.contains(&format!("SENT:[From Axo Session {id}")) && log.contains("help me"))
             .then_some(())
     });
+    let settled = mcp.ok(
+        "agents_submission",
+        json!({ "agentId": &other_id, "submissionId": &sub_id, "waitMs": 10_000 }),
+    );
+    assert_eq!(settled["submission"]["state"], "completed", "{settled}");
     let listed = axod
         .sessions()
         .into_iter()
-        .find(|s| s["id"] == other_id)
+        .find(|s| s["id"] == json!(other_id))
         .unwrap();
     assert_eq!(listed["manualName"], "Helper");
 
-    let empty = mcp.err("session_prompt", json!({ "sessionId": "self", "text": "" }));
+    let empty = mcp.err(
+        "agents_prompt",
+        json!({ "agentId": &other_id, "requestId": "agent-prompt-empty-01", "text": "" }),
+    );
     assert!(!empty.is_empty());
 }
 
@@ -263,10 +279,11 @@ fn ping_defaults_to_self_and_leaves_an_active_pi_alone() {
 fn fork_defaults_to_self_and_copies_history_into_an_independent_session() {
     let axod = Axod::start();
     let (parent, id) = first_session(&axod);
+    axod.wait_for_pi(&parent);
     let mut mcp = Mcp::start(&axod, &id);
     let mut events = axod.subscribe(json!({"sessionId": id}));
     let seed = "MCP fork history fixture";
-    let prompted = mcp.ok("session_prompt", json!({"sessionId":"self", "text":seed}));
+    let prompted = axod.ok("axo.session.prompt", json!({"sessionId": &id, "text": seed}));
     assert_eq!(prompted["accepted"], true, "{prompted}");
     events.wait_for("the parent turn to finish", |event| {
         (event["type"] == "pi.event" && event["name"] == "agent.end").then_some(())
@@ -665,5 +682,20 @@ fn a_session_can_manage_agents_over_managed_agents_tools() {
         reply.contains("hello from parent session") && reply.contains(&id),
         "expected provenance + reply, got: {reply}"
     );
+
+    let history = mcp.ok("agents_history", json!({ "agentId": &worker_id, "from": "start" }));
+    assert!(history["items"].as_array().unwrap().len() >= 2, "{history}");
+
+    let cancel = mcp.ok(
+        "agents_cancel",
+        json!({ "agentId": &worker_id, "submissionId": &submission_id }),
+    );
+    assert_eq!(cancel["stopped"], false, "{cancel}");
+
+    let archived = mcp.ok(
+        "agents_delete",
+        json!({ "agentId": &worker_id, "mode": "archive" }),
+    );
+    assert_eq!(archived["agent"]["status"], "archived", "{archived}");
 }
 

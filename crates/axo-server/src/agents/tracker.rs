@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axo_ipc::stop::Stop;
-use axo_managed_agents::{SubmissionError, SubmissionReply, SubmissionState};
+use axo_managed_agents::{Delivery, SubmissionError, SubmissionReply, SubmissionState};
 use axo_protocol::{Event, EventScope, PaneRole, SessionId, SessionStatus, ShellActivity};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -38,12 +38,14 @@ impl SubmissionTracker {
     }
 }
 
-/// Summary of what a Pi transcript JSONL records for each `axo.command` receipt.
+/// Summary of what a Pi transcript JSONL records for each `axo.command` receipt and tombstone.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptCommandSummary {
     /// Last assistant text written in the turn that owns `commandId`, if any, plus whether a
-    /// subsequent turn (another `axo.command` receipt) has already begun after it.
+    /// subsequent turn (another non-steer `axo.command` receipt) has already begun after it.
     pub(crate) commands: HashMap<String, CommandTurnEvidence>,
+    /// CommandIds explicitly cancelled while queued (`axo.command.cancelled` tombstone).
+    pub(crate) cancelled: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -52,10 +54,16 @@ pub(crate) struct CommandTurnEvidence {
     pub(crate) followed_by_later_turn: bool,
 }
 
-/// Scans a Pi JSONL transcript file and extracts receipt + assistant-reply evidence per `commandId`.
+/// Scans a Pi JSONL transcript file and extracts receipt, cancellation tombstone, and
+/// assistant-reply evidence per `commandId`.
 ///
-/// Tolerates missing files and partial trailing lines cleanly.
-pub(crate) fn inspect_transcript(path: &Path) -> TranscriptCommandSummary {
+/// `deliveries` maps lowercase `commandId` to its [`Delivery`] mode so only `Delivery::Steer`
+/// joins an open turn; any non-steer command starts a new turn and marks prior commands as
+/// followed by a later turn. Tolerates missing files and partial trailing lines cleanly.
+pub(crate) fn inspect_transcript(
+    path: &Path,
+    deliveries: &HashMap<String, Delivery>,
+) -> TranscriptCommandSummary {
     let Ok(file) = File::open(path) else {
         return TranscriptCommandSummary::default();
     };
@@ -73,31 +81,46 @@ pub(crate) fn inspect_transcript(path: &Path) -> TranscriptCommandSummary {
             continue;
         };
         let entry_type = entry["type"].as_str().unwrap_or_default();
-        if entry_type == "custom" && entry["customType"].as_str() == Some("axo.command") {
-            if let Some(cmd_id) = entry["data"]["commandId"].as_str() {
-                let cmd_id = cmd_id.to_ascii_lowercase();
-                if saw_assistant_in_current_turn {
-                    // A new command after an assistant reply starts a new turn; mark earlier ones followed.
-                    for prev in current_turn_commands.drain(..) {
-                        if let Some(ev) = summary.commands.get_mut(&prev) {
-                            ev.followed_by_later_turn = true;
-                        }
-                    }
-                    saw_assistant_in_current_turn = false;
+        if entry_type == "custom" {
+            let custom_type = entry["customType"].as_str();
+            if custom_type == Some("axo.command.cancelled") {
+                if let Some(cmd_id) = entry["data"]["commandId"].as_str() {
+                    summary.cancelled.insert(cmd_id.to_ascii_lowercase());
                 }
-                summary.commands.entry(cmd_id.clone()).or_default();
-                current_turn_commands.push(cmd_id);
+                continue;
             }
-            continue;
+            if custom_type == Some("axo.command") {
+                if let Some(cmd_id) = entry["data"]["commandId"].as_str() {
+                    let cmd_id = cmd_id.to_ascii_lowercase();
+                    let is_steer = deliveries.get(&cmd_id) == Some(&Delivery::Steer);
+                    // Only a steer joins an in-progress turn that hasn't produced its final reply;
+                    // any other command (followUp/turn/interrupt) starts a fresh turn.
+                    if saw_assistant_in_current_turn || (!current_turn_commands.is_empty() && !is_steer)
+                    {
+                        for prev in current_turn_commands.drain(..) {
+                            if let Some(ev) = summary.commands.get_mut(&prev) {
+                                ev.followed_by_later_turn = true;
+                            }
+                        }
+                        saw_assistant_in_current_turn = false;
+                    }
+                    summary.commands.entry(cmd_id.clone()).or_default();
+                    current_turn_commands.push(cmd_id);
+                }
+                continue;
+            }
         }
         if entry_type == "message" {
             let role = entry["message"]["role"].as_str().unwrap_or_default();
             if role == "assistant" {
                 let text = extract_text(&entry["message"]["content"]);
-                saw_assistant_in_current_turn = true;
-                for cmd_id in &current_turn_commands {
-                    if let Some(ev) = summary.commands.get_mut(cmd_id) {
-                        ev.last_assistant_text = Some(text.clone());
+                // Ignore toolCall-only assistant messages with no text blocks.
+                if !text.is_empty() {
+                    saw_assistant_in_current_turn = true;
+                    for cmd_id in &current_turn_commands {
+                        if let Some(ev) = summary.commands.get_mut(cmd_id) {
+                            ev.last_assistant_text = Some(text.clone());
+                        }
                     }
                 }
             } else if role == "user" && saw_assistant_in_current_turn {
@@ -162,9 +185,13 @@ pub(crate) async fn reconcile_session(
         _ => return,
     };
 
+    let deliveries: HashMap<String, Delivery> = open
+        .iter()
+        .map(|row| (row.command_id.as_str().to_ascii_lowercase(), row.delivery))
+        .collect();
     let (transcript_path, is_working, is_archived) = session_runtime_info(core, session_id).await;
     let evidence = match transcript_path {
-        Some(path) => tokio::task::spawn_blocking(move || inspect_transcript(&path))
+        Some(path) => tokio::task::spawn_blocking(move || inspect_transcript(&path, &deliveries))
             .await
             .unwrap_or_default(),
         None => TranscriptCommandSummary::default(),
@@ -183,6 +210,20 @@ pub(crate) async fn reconcile_session(
         let cmd_key = sub.command_id.as_str();
         let mut current_state = sub.state;
 
+        if evidence.cancelled.contains(cmd_key) {
+            let id = sub.id.clone();
+            if let Ok(true) = core
+                .store
+                .call(move |db| {
+                    axo_store::transition_submission(db, &id, SubmissionState::Cancelled, None, None)
+                })
+                .await
+            {
+                any_changed = true;
+                continue;
+            }
+        }
+
         if let Some(ev) = evidence.commands.get(cmd_key) {
             if current_state == SubmissionState::Queued {
                 let id = sub.id.clone();
@@ -197,30 +238,50 @@ pub(crate) async fn reconcile_session(
                     any_changed = true;
                 }
             }
-            if current_state == SubmissionState::Running
-                && let Some(reply_text) = &ev.last_assistant_text
-                && (turn_settled || ev.followed_by_later_turn)
+            if current_state == SubmissionState::Running && (turn_settled || ev.followed_by_later_turn)
             {
-                let id = sub.id.clone();
-                let reply = SubmissionReply {
-                    text: reply_text.clone(),
-                    truncated: None,
-                };
-                if let Ok(true) = core
-                    .store
-                    .call(move |db| {
-                        axo_store::transition_submission(
-                            db,
-                            &id,
-                            SubmissionState::Completed,
-                            Some(&reply),
-                            None,
-                        )
-                    })
-                    .await
+                if let Some(reply_text) = &ev.last_assistant_text {
+                    let id = sub.id.clone();
+                    let reply = SubmissionReply {
+                        text: reply_text.clone(),
+                        truncated: None,
+                    };
+                    if let Ok(true) = core
+                        .store
+                        .call(move |db| {
+                            axo_store::transition_submission(
+                                db,
+                                &id,
+                                SubmissionState::Completed,
+                                Some(&reply),
+                                None,
+                            )
+                        })
+                        .await
+                    {
+                        any_changed = true;
+                        continue;
+                    }
+                } else if ev.followed_by_later_turn
+                    || (reason == ReconcileReason::TurnEnded && !is_working)
                 {
-                    any_changed = true;
-                    continue;
+                    let id = sub.id.clone();
+                    if let Ok(true) = core
+                        .store
+                        .call(move |db| {
+                            axo_store::transition_submission(
+                                db,
+                                &id,
+                                SubmissionState::Cancelled,
+                                None,
+                                None,
+                            )
+                        })
+                        .await
+                    {
+                        any_changed = true;
+                        continue;
+                    }
                 }
             }
         }
@@ -407,7 +468,10 @@ mod tests {
             + "\n{partial-truncated-line";
         std::fs::write(&path, body).unwrap();
 
-        let summary = inspect_transcript(&path);
+        let summary = inspect_transcript(
+            &path,
+            &HashMap::from([("cmd-steer".to_owned(), Delivery::Steer)]),
+        );
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(

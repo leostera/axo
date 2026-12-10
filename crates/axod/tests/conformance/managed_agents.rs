@@ -219,6 +219,24 @@ fn direct_rpc_methods_cover_all_managed_agents_endpoints() {
         reply.starts_with("Done:") && reply.ends_with("ping direct rpc"),
         "{settled}"
     );
+
+    let history = axod.ok("axo.managed.history", json!({ "agentId": &agent_id, "from": "start" }));
+    assert!(
+        history["ok"]["items"].as_array().unwrap().len() >= 2,
+        "{history}"
+    );
+
+    let cancel = axod.ok(
+        "axo.managed.cancel",
+        json!({ "agentId": &agent_id, "submissionId": &sub_id }),
+    );
+    assert_eq!(cancel["ok"]["stopped"], false, "{cancel}");
+
+    let deleted = axod.ok(
+        "axo.managed.delete",
+        json!({ "agentId": &agent_id, "mode": "archive" }),
+    );
+    assert_eq!(deleted["ok"]["agent"]["status"], "archived", "{deleted}");
 }
 
 #[test]
@@ -233,7 +251,7 @@ fn unbound_mcp_advertises_extension_and_runs_end_to_end_lifecycle() {
     assert_eq!(ext["isolation"], "none", "{ext}");
     assert_eq!(ext["workspaces"], "path", "{ext}");
 
-    // 2. Unbound LocalUser server exposes ONLY managed-agents tools (no Session-only tools)
+    // 2. Unbound LocalUser server exposes ONLY the 8 managed-agents tools (no Session-only tools)
     let tools = mcp.tools();
     assert_eq!(
         tools,
@@ -243,6 +261,9 @@ fn unbound_mcp_advertises_extension_and_runs_end_to_end_lifecycle() {
             "agents_create",
             "agents_prompt",
             "agents_submission",
+            "agents_history",
+            "agents_cancel",
+            "agents_delete",
         ],
         "{tools:?}"
     );
@@ -600,4 +621,348 @@ fn killing_axod_mid_turn_settles_submission_from_transcript_on_restart() {
             "expected original or resumed turn reply, got: {settled}"
         );
     }
+}
+
+#[test]
+fn cancel_history_delete_and_session_ownership_attenuation_work_end_to_end() {
+    let axod = Axod::with(Options {
+        env: vec![("AXO_FAKE_PI_TEST_COMMANDS".into(), "1".into())],
+        ..Options::default()
+    });
+    let sub_dir = axod.home().join("child-dir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let workspace = axod.home().display().to_string();
+
+    let mut mcp = UnboundMcp::start(&axod);
+
+    // 1. Cancel semantics: queued dequeue, running stop, stale cancel, untargeted cancel.
+    let created = mcp.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p3-cancel-agent-00001",
+            "harness": "pi",
+            "name": "cancel-worker",
+            "workspace": &workspace,
+        }),
+    );
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    wait_for_agent_pi(&axod, &agent_id);
+
+    let s1 = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p3-cancel-hold-s1-001",
+            "text": "[hold] first turn",
+            "delivery": "followUp",
+        }),
+    )["submission"]
+        .clone();
+    let s1_id = s1["id"].as_str().unwrap().to_owned();
+
+    // Wait until s1 is running.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let st = mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &s1_id }),
+        );
+        if st["submission"]["state"] == "running" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let s2 = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p3-cancel-queued-s2-1",
+            "text": "queued-cancel-me",
+            "delivery": "followUp",
+        }),
+    )["submission"]
+        .clone();
+    let s2_id = s2["id"].as_str().unwrap().to_owned();
+
+    // Cancel queued s2: MUST NOT stop running s1.
+    let cancel_q = mcp.ok(
+        "agents_cancel",
+        json!({ "agentId": &agent_id, "submissionId": &s2_id }),
+    );
+    assert_eq!(cancel_q["stopped"], true, "{cancel_q}");
+    assert_eq!(cancel_q["submission"]["state"], "cancelled", "{cancel_q}");
+    let s1_still_running = mcp.ok(
+        "agents_submission",
+        json!({ "agentId": &agent_id, "submissionId": &s1_id }),
+    );
+    assert_eq!(
+        s1_still_running["submission"]["state"], "running",
+        "{s1_still_running}"
+    );
+
+    // Cancel running s1.
+    let cancel_r = mcp.ok(
+        "agents_cancel",
+        json!({ "agentId": &agent_id, "submissionId": &s1_id }),
+    );
+    assert_eq!(cancel_r["stopped"], true, "{cancel_r}");
+    assert_eq!(cancel_r["submission"]["state"], "cancelled", "{cancel_r}");
+
+    // Start s3 (held) + queue s4; stale cancel on s1 MUST NOT stop s3!
+    let s3_id = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p3-cancel-hold-s3-001",
+            "text": "[hold] third turn",
+            "delivery": "followUp",
+        }),
+    )["submission"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let st = mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &s3_id }),
+        );
+        if st["submission"]["state"] == "running" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let stale = mcp.ok(
+        "agents_cancel",
+        json!({ "agentId": &agent_id, "submissionId": &s1_id }),
+    );
+    assert_eq!(stale["stopped"], false, "{stale}");
+    assert_eq!(
+        mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &s3_id })
+        )["submission"]["state"],
+        "running"
+    );
+
+    let s4_id = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p3-cancel-queued-s4-1",
+            "text": "[tool] after untargeted cancel",
+            "delivery": "followUp",
+        }),
+    )["submission"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Untargeted cancel stops s3 and lets s4 run to completion with tool_call/tool_result!
+    let untargeted = mcp.ok("agents_cancel", json!({ "agentId": &agent_id }));
+    assert_eq!(untargeted["stopped"], true, "{untargeted}");
+    assert_eq!(
+        mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &s3_id, "waitMs": 5_000 })
+        )["submission"]["state"],
+        "cancelled"
+    );
+    assert_eq!(
+        mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &s4_id, "waitMs": 10_000 })
+        )["submission"]["state"],
+        "completed"
+    );
+
+    // 2. History pagination (forward == backward) + tool_call/tool_result + submissionId tagging.
+    let mut forward_ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut args = json!({ "agentId": &agent_id, "from": "start", "limit": 2 });
+        if let Some(c) = &cursor {
+            args["cursor"] = json!(c);
+        }
+        let page = mcp.ok("agents_history", args);
+        for item in page["items"].as_array().unwrap() {
+            forward_ids.push(item["id"].as_str().unwrap().to_owned());
+        }
+        cursor = page.get("nextCursor").and_then(Value::as_str).map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut backward_pages: Vec<Vec<String>> = Vec::new();
+    cursor = None;
+    for _ in 0..20 {
+        let mut args = json!({ "agentId": &agent_id, "from": "end", "limit": 2 });
+        if let Some(c) = &cursor {
+            args["cursor"] = json!(c);
+        }
+        let page = mcp.ok("agents_history", args);
+        backward_pages.insert(
+            0,
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].as_str().unwrap().to_owned())
+                .collect(),
+        );
+        cursor = page.get("nextCursor").and_then(Value::as_str).map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let backward_ids: Vec<String> = backward_pages.into_iter().flatten().collect();
+    assert_eq!(forward_ids, backward_ids);
+
+    let full_history = mcp.ok(
+        "agents_history",
+        json!({ "agentId": &agent_id, "from": "start", "limit": 50 }),
+    );
+    let items = full_history["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["kind"] == "user" && i["submissionId"] == s4_id),
+        "expected user item tagged with s4 submissionId: {full_history}"
+    );
+    let tool_call = items.iter().find(|i| i["kind"] == "tool_call").unwrap();
+    let tool_result = items.iter().find(|i| i["kind"] == "tool_result").unwrap();
+    assert_eq!(tool_call["tool"]["callId"], tool_result["tool"]["callId"]);
+
+    // 3. Delete (archive): drops queued submissions, keeps history readable, rejects prompts with archived, remembers idempotencyKey.
+    let _hold = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p3-archive-hold-0001",
+            "text": "[hold] archive while queued",
+            "delivery": "followUp",
+        }),
+    );
+    let q_drop_id = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "p3-archive-queued-01",
+            "text": "will be dropped on archive",
+            "delivery": "followUp",
+        }),
+    )["submission"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let archived = mcp.ok(
+        "agents_delete",
+        json!({ "agentId": &agent_id, "mode": "archive" }),
+    );
+    assert_eq!(archived["agent"]["status"], "archived", "{archived}");
+    // Idempotent second archive
+    let archived_again = mcp.ok(
+        "agents_delete",
+        json!({ "agentId": &agent_id, "mode": "archive" }),
+    );
+    assert_eq!(archived_again["agent"]["status"], "archived");
+    // Queued submission dropped
+    assert_eq!(
+        mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &q_drop_id })
+        )["submission"]["state"],
+        "dropped"
+    );
+    // History stays readable; prompt rejected with `archived`; create idempotency key remembered!
+    assert!(
+        !mcp.ok("agents_history", json!({ "agentId": &agent_id, "from": "start" }))["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        mcp.err_code(
+            "agents_prompt",
+            json!({ "agentId": &agent_id, "requestId": "p3-after-archive-001", "text": "too late" })
+        ),
+        "archived"
+    );
+    let replay = mcp.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p3-cancel-agent-00001",
+            "harness": "pi",
+            "name": "cancel-worker",
+            "workspace": &workspace,
+        }),
+    );
+    assert_eq!(replay["created"], false, "{replay}");
+    assert_eq!(replay["agent"]["id"], agent_id, "{replay}");
+
+    // 4. Session ownership & child attenuation (§10.1 & §10.2).
+    let sess_a = axod.ok(
+        "axo.session.create",
+        json!({ "folder": sub_dir.display().to_string() }),
+    );
+    let sess_a_id = sess_a["id"].as_str().unwrap().to_owned();
+    let sess_b = axod.ok(
+        "axo.session.create",
+        json!({ "folder": sub_dir.display().to_string() }),
+    );
+    let sess_b_id = sess_b["id"].as_str().unwrap().to_owned();
+    let mut mcp_a = support::Mcp::start(&axod, &sess_a_id);
+    let mut mcp_b = support::Mcp::start(&axod, &sess_b_id);
+
+    // Session A cannot see agents it did not create (returns unknownAgent, never forbidden).
+    let hidden = mcp_a.tool("agents_get", json!({ "agentId": &agent_id }));
+    assert_eq!(hidden["isError"], true, "{hidden}");
+    assert_eq!(
+        hidden["structuredContent"]["error"]["code"], "unknownAgent",
+        "{hidden}"
+    );
+
+    // Session A CAN create a child inside its own folder, CANNOT escape to parent folder!
+    let escaped = mcp_a.tool(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p3-escape-attempt-01",
+            "harness": "pi",
+            "workspace": &workspace,
+        }),
+    );
+    assert_eq!(escaped["isError"], true, "{escaped}");
+    assert_eq!(
+        escaped["structuredContent"]["error"]["code"], "forbidden",
+        "{escaped}"
+    );
+
+    let child = mcp_a.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "p3-child-in-subdir-1",
+            "harness": "pi",
+            "workspace": sub_dir.display().to_string(),
+        }),
+    );
+    let child_id = child["agent"]["id"].as_str().unwrap().to_owned();
+
+    // Session B CANNOT see Session A's child!
+    let b_snoop = mcp_b.tool("agents_get", json!({ "agentId": &child_id }));
+    assert_eq!(b_snoop["isError"], true, "{b_snoop}");
+    assert_eq!(
+        b_snoop["structuredContent"]["error"]["code"], "unknownAgent",
+        "{b_snoop}"
+    );
+    let b_list = mcp_b.ok("agents_list", json!({}));
+    assert!(
+        !b_list["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == child_id),
+        "{b_list}"
+    );
 }

@@ -215,6 +215,16 @@ pub(crate) async fn stop_turn(core: &Core, id: SessionId, stop: StopTarget) -> i
     Ok(stopped)
 }
 
+/// Stops whatever turn is currently running on `id`, leaving queued prompts queued (RFD0101).
+pub(crate) async fn cancel_turn(core: &Core, id: SessionId) -> io::Result<bool> {
+    let link = handle(core, id)?
+        .with(|session| session.pi_stop_link())
+        .await??;
+    let stopped = prompts::cancel(&link).await.map_err(io::Error::from)?;
+    log::info!("event=session.pi_turn_cancel session_id={id} stopped={stopped}");
+    Ok(stopped)
+}
+
 pub(crate) async fn pi_commands(core: &Core, id: SessionId) -> io::Result<Vec<PiCommandInfo>> {
     handle(core, id)?
         .with(|session| session.pi_commands())
