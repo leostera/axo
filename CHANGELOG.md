@@ -8,6 +8,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.112 (Mac app build 381, axod 126)
+
+- Opening a Session that already has a terminal attached brings that terminal forward instead of opening another one, from the panel (⌥Space), the menu, Spotlight or a question's notification. Windows Axo opened come back exactly; for `axo attach` typed into a terminal app with several windows, that app comes forward. If no terminal is attached, a new Ghostty window opens as before.
+- Mac only. Windows, Linux, iPhone/iPad, Watch and web are unchanged and are not republished.
+
 ## 0.111 (Mac app build 380, axod 125)
 
 - `axo attach`, `axo resume`, the attach picker and opening a Session from the panel or Spotlight now attach immediately. Axo no longer asks you on a device before a terminal on the same Mac attaches to one of its open Sessions.
