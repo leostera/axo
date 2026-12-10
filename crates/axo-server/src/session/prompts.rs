@@ -11,7 +11,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use axo_agent::{AgentCommands, CommandResult, QueuedDelivery, RejectReason};
-use axo_ipc::peer::{Peer, Signer};
+use axo_ipc::peer::Peer;
+use axo_managed_agents::Principal;
 use axo_protocol::SessionId;
 use axo_protocol::asset::FetchedAttachment;
 use axo_protocol::commands::{CommandId, StopTarget};
@@ -53,6 +54,16 @@ pub(crate) enum Origin {
 }
 
 impl Origin {
+    /// Derives prompt provenance from a managed-agents [`Principal`] (RFD0101).
+    pub(crate) fn from_principal(principal: &Principal) -> Self {
+        match principal {
+            Principal::Person => Self::Person,
+            Principal::Session { session_id } => SessionId::parse(session_id)
+                .map_or(Self::LocalProgram, Self::Session),
+            Principal::LocalUser | Principal::Remote { .. } => Self::LocalProgram,
+        }
+    }
+
     /// The origin of a local `axo.session.prompt` from `peer`, which runs in `caller`'s Session
     /// if any: that Session, which a sender it names must be; else the person only if `peer` is
     /// the signed Axo.app. Anything else is a local program, whatever it claims.
@@ -61,13 +72,13 @@ impl Origin {
         peer: &Peer,
         caller: Option<SessionId>,
     ) -> Result<Self, PromptError> {
-        match (from_session_id, caller) {
-            (Some(named), Some(caller)) if named == caller => Ok(Self::Session(caller)),
-            (Some(_), _) => Err(PromptError::NotThatSession),
-            (None, Some(caller)) => Ok(Self::Session(caller)),
-            (None, None) if peer.is(Signer::AxoApp) => Ok(Self::Person),
-            (None, None) => Ok(Self::LocalProgram),
+        if let Some(named) = from_session_id
+            && caller != Some(named)
+        {
+            return Err(PromptError::NotThatSession);
         }
+        let principal = crate::callers::local_principal(peer, caller);
+        Ok(Self::from_principal(&principal))
     }
 
     /// Whose allowance a prompt from here uses; the person has no limit.
@@ -469,6 +480,29 @@ mod tests {
         // The account's calls never come as a local request; were one to, it is not the person.
         assert_eq!(
             Origin::of_local_request(None, &Peer::Relay, None).unwrap(),
+            Origin::LocalProgram
+        );
+    }
+
+    #[test]
+    fn origin_derives_from_principal() {
+        let me = SessionId::from_u128(42);
+        assert_eq!(Origin::from_principal(&Principal::Person), Origin::Person);
+        assert_eq!(
+            Origin::from_principal(&Principal::LocalUser),
+            Origin::LocalProgram
+        );
+        assert_eq!(
+            Origin::from_principal(&Principal::Session {
+                session_id: me.to_string(),
+            }),
+            Origin::Session(me)
+        );
+        assert_eq!(
+            Origin::from_principal(&Principal::Remote {
+                account_id: "acct_1".to_owned(),
+                client_id: "mcpfs".to_owned(),
+            }),
             Origin::LocalProgram
         );
     }

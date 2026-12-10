@@ -129,14 +129,55 @@ pub fn initialize_database(database: &mut Connection) -> rusqlite::Result<()> {
     if integer_keyed {
         rekey_sessions_by_uuid(&transaction)?;
     }
+    ensure_managed_agent_tables(&transaction)?;
     ensure_session_indexes(&transaction)?;
 
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()
 }
 
-/// The catalog's schema version (`PRAGMA user_version`). Version 9 keys Sessions by UUID.
-pub const SCHEMA_VERSION: i64 = 9;
+/// The catalog's schema version (`PRAGMA user_version`).
+/// Version 9 keys Sessions by UUID; version 10 adds `agent_owners` and `submissions` (RFD0101).
+pub const SCHEMA_VERSION: i64 = 10;
+
+/// Managed-agents ledger tables (RFD0101). Created after any pre-v9 UUID rekey so their
+/// foreign keys always reference the UUID-keyed `sessions(id)` table.
+fn ensure_managed_agent_tables(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_owners (
+            session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+            principal TEXT NOT NULL,
+            idempotency_key TEXT,
+            fingerprint TEXT,
+            created_at INTEGER NOT NULL,
+            CHECK ((idempotency_key IS NULL) = (fingerprint IS NULL))
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS agent_owners_by_principal_key
+            ON agent_owners(principal, idempotency_key)
+            WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS agent_owners_by_principal
+            ON agent_owners(principal, created_at);
+        CREATE TABLE IF NOT EXISTS submissions (
+            id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL REFERENCES sessions(id),
+            principal TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            delivery TEXT NOT NULL CHECK (delivery IN ('followUp', 'steer', 'turn', 'interrupt')),
+            command_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'cancelled', 'failed', 'dropped')),
+            reply TEXT,
+            error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE (principal, session_id, request_id)
+        );
+        CREATE INDEX IF NOT EXISTS submissions_by_session_state
+            ON submissions(session_id, state, created_at);
+        CREATE INDEX IF NOT EXISTS submissions_by_command_id
+            ON submissions(session_id, command_id);",
+    )
+}
 
 fn ensure_session_indexes(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(

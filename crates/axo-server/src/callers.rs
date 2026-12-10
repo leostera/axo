@@ -24,6 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axo_agent::process::ProcessIdentity;
 use axo_ipc::peer::{Peer, Signer};
+use axo_managed_agents::Principal;
 use axo_protocol::SessionId;
 use axo_protocol::rpc::error_code;
 use jsonrpc_core::{Error as RpcError, ErrorCode};
@@ -53,6 +54,40 @@ pub(crate) fn act_as(core: &Core, peer: &Peer, claimed: SessionId) -> Result<(),
 /// Whether `peer` is the person: the signed Axo.app here, or the account through the relay.
 pub(crate) fn is_the_person(peer: &Peer) -> bool {
     matches!(peer, Peer::Relay) || peer.is(Signer::AxoApp)
+}
+
+/// Classifies a request entering axod into a managed-agents [`Principal`] (RFD0073, RFD0101).
+///
+/// - A process under a Session's pane (or its agent server) is [`Principal::Session`].
+/// - The signed Axo.app or the account through the relay is [`Principal::Person`].
+/// - Any other local process on the socket is [`Principal::LocalUser`].
+#[allow(dead_code)] // Wired into `agents/` in Phase 2 (RFD0101).
+pub(crate) fn principal_of(core: &Core, peer: &Peer) -> Principal {
+    if let Some(session_id) = session_of(core, peer) {
+        return Principal::Session {
+            session_id: session_id.to_string(),
+        };
+    }
+    if is_the_person(peer) {
+        return Principal::Person;
+    }
+    Principal::LocalUser
+}
+
+/// Classifies a local-socket caller whose Session ancestry (`caller`) has already been resolved.
+///
+/// On a local socket, only the signed `AxoApp` speaks as [`Principal::Person`]; a `Peer::Relay`
+/// is never elevated to `Person` on a local-only request path.
+pub(crate) fn local_principal(peer: &Peer, caller: Option<SessionId>) -> Principal {
+    if let Some(session_id) = caller {
+        return Principal::Session {
+            session_id: session_id.to_string(),
+        };
+    }
+    if peer.is(Signer::AxoApp) {
+        return Principal::Person;
+    }
+    Principal::LocalUser
 }
 
 /// Pane control: the person or the Session's own processes, plus Linux's exact
@@ -290,5 +325,18 @@ mod tests {
         );
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn local_principal_classifies_sessions_and_local_users_without_elevating_relay() {
+        let session = SessionId::from_u128(7);
+        assert_eq!(
+            local_principal(&Peer::default(), Some(session)),
+            Principal::Session {
+                session_id: session.to_string(),
+            }
+        );
+        assert_eq!(local_principal(&Peer::default(), None), Principal::LocalUser);
+        assert_eq!(local_principal(&Peer::Relay, None), Principal::LocalUser);
     }
 }

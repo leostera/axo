@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use axo_protocol::SessionId;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::schema::SCHEMA_VERSION;
+/// The schema version at which Sessions were rekeyed from integers to UUIDs (RFD0017).
+const UUID_REKEY_SCHEMA_VERSION: i64 = 9;
 
 /// Where `open` keeps a copy of a catalog before rekeying it by UUID, next to the catalog.
 pub fn pre_uuid_backup_path(path: &Path) -> PathBuf {
@@ -29,7 +30,7 @@ pub(crate) fn back_up_before_uuid_rekey(
         |row| row.get(0),
     )?;
     let backup = pre_uuid_backup_path(path);
-    if version >= SCHEMA_VERSION || !has_sessions || backup.exists() {
+    if version >= UUID_REKEY_SCHEMA_VERSION || !has_sessions || backup.exists() {
         return Ok(());
     }
     database.execute("VACUUM INTO ?1", params![backup.to_string_lossy()])?;
@@ -273,6 +274,7 @@ pub fn ensure_session_layout_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::SCHEMA_VERSION;
     use crate::DATABASE_FILE;
     use crate::schema::{initialize_database, open};
     use crate::sessions::read_open_sessions;

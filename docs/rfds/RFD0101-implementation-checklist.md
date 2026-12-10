@@ -56,11 +56,11 @@ specs/agents/managed-agents.spock        Spock formal model + negative controls
 
 ## Phase 1: Domain and storage (internal, behaviour unchanged)
 
-- [ ] New pure crate `crates/axo-managed-agents` with unit + property tests (ids, fingerprints, cursor round-trips, state machine, access & attenuation rules, error codes with retry hints).
-- [ ] Store migrations in `crates/axo-store`:
+- [x] New pure crate `crates/axo-managed-agents` with unit + property tests (ids, fingerprints, cursor round-trips, state machine, access & attenuation rules, error codes with retry hints).
+- [x] Store migrations in `crates/axo-store`:
   - `submissions(id, session_id, principal, request_id, fingerprint, delivery, command_id, state, reply, error, created_at, updated_at)` with `UNIQUE(principal, session_id, request_id)`.
   - `agent_owners(session_id, principal, idempotency_key, fingerprint, created_at)` retaining idempotency keys across `archive`.
-- [ ] Refactor `crates/axo-server/src/callers.rs` to return `Principal` (`Person`, `Session`, `LocalUser`, `Remote(account, client)`) and derive `prompts.rs::Origin` from it.
+- [x] Refactor `crates/axo-server/src/callers.rs` to return `Principal` (`Person`, `Session`, `LocalUser`, `Remote(account, client)`) and derive `prompts.rs::Origin` from it.
 
 ## Phase 2: First vertical slice (local + Pi)
 

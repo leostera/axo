@@ -15,11 +15,13 @@
 //! | `metadata` | `daemon_metadata`: settings, host identity, viewport |
 //! | `host_link` | The host's link to an Axo account |
 //! | `host_retired_credentials` | Credentials the host stopped using, until revoked and deleted (RFD0074) |
+//! | `managed_agents` | `agent_owners` and `submissions` ledgers (RFD0101) |
 //! | `sync` | `relay_sync`: cloud transcript cursors (RFD0018, RFD0027) |
 //! | `rows` | Parsed IDs, lifecycle states, timestamps, row-count checks |
 
 mod host_link;
 pub mod coding;
+mod managed_agents;
 mod metadata;
 mod migrations;
 mod pi;
@@ -33,6 +35,7 @@ mod sync;
 mod test_support;
 
 pub use host_link::*;
+pub use managed_agents::*;
 pub use metadata::*;
 pub use migrations::*;
 pub use pi::*;

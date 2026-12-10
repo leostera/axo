@@ -8,6 +8,7 @@ rust_library(
     edition = "2024",
     deps = [
         "//crates/axo-agent:axo_agent",
+        "//crates/axo-managed-agents:axo_managed_agents",
         "//crates/axo-protocol:axo_protocol",
         "@crates//:log",
         "@crates//:rusqlite",
