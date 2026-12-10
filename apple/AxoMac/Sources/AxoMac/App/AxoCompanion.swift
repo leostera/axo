@@ -22,7 +22,10 @@ final class AxoCompanion {
         sessions: sessions, remoteAccess: remoteAccess, client: $0,
         onUnreachable: daemonUnreachable)
     }
+    QuickOpen.shared.install(sessions: sessions)
+    SpotlightSessions.sessions = sessions
     observations = [
+      ObservationLoop.observe({ sessions.sessions }) { SpotlightSessions.shared.update($0) },
       ObservationLoop.observe(daemonIsRunning) { [weak self] connected in
         guard let self else { return }
         if connected {

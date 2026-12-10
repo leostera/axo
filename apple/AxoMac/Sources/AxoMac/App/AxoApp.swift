@@ -189,6 +189,7 @@ private struct AxoMenu: View {
 
     Divider()
 
+    Button("Find Session…  ⌥Space") { QuickOpen.shared.show() }
     Button("Sessions…") {
       openWindow(id: SessionsWindowRequests.windowID)
       NSApp.activate(ignoringOtherApps: true)

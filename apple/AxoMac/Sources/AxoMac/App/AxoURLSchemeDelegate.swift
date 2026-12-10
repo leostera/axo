@@ -13,6 +13,14 @@ final class AxoURLSchemeDelegate: NSObject, NSApplicationDelegate {
     AppUpgradeModel.shared.start()
   }
 
+  /// A Session or folder chosen in Spotlight.
+  func application(
+    _ application: NSApplication, continue userActivity: NSUserActivity,
+    restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+  ) -> Bool {
+    SpotlightSessions.open(userActivity)
+  }
+
   func application(_ application: NSApplication, open urls: [URL]) {
     for url in urls {
       _ = PairingLinkRouter.shared.receive(url)
