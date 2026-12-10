@@ -8,6 +8,15 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.110 (Mac app build 379, axod 124)
+
+- Axo.app is now a menu bar companion. Work happens in your own terminal with `axo`, `axo attach` and `axo resume`; the app no longer draws terminals. It keeps approvals, setup and permissions, Settings, Remote Access pairing and updates, plus a Sessions window.
+- Press ⌥Space anywhere to find an open Session by name, folder, ID or emoji, or start one in a folder you already work in. Return opens it in Ghostty. Spotlight finds the same Sessions and folders (names and folders only, never conversation content).
+- Local models are gone: the llama.cpp, MLX and Core ML helpers and their resources are no longer shipped, and `ai.*` requests are refused. Computer use now asks you about every action its risk filter flags.
+- The download drops from about 82 MB to about 21 MB, and the app from 246 MiB to 52 MiB on disk. Building it no longer compiles GhosttyKit.
+- No longer in the Mac app: renaming, closing and reopening Sessions, other Macs' Sessions, choosing Codex or Claude Code for a new Session, cloning from GitHub, pins, sidebar grouping and automatic Pi restarts. Sessions, transcripts and downloaded model files are untouched.
+- Mac only. Windows, Linux, iPhone/iPad, Watch and web are unchanged and are not republished.
+
 ## 0.109 (Mac app build 378, axod 123; Linux preview)
 
 - `axo resume` returns to the latest open Session created in exactly the current folder, without creating another or silently reopening archived history. Same-second creations are ordered correctly, independently of last activity.
