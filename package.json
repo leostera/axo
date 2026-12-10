@@ -18,7 +18,7 @@
     "tsx": "^4.20.0",
     "typescript": "^7.0.2",
     "vitest": "4.1.12",
-    "vitest-spock": "0.6.0"
+    "vitest-spock": "0.15.0"
   },
   "workspaces": [
     "assets",

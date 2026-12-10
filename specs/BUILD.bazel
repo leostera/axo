@@ -16,7 +16,7 @@ js_test(
     name = "spock_test",
     entry_point = "check-spock.mjs",
     chdir = "specs",
-    data = [":spock_binary"] + glob(["*/*.spock"]),
+    data = [":spock_binary", "check-spock-reports.mjs"] + glob(["*/*.spock"]),
     timeout = "long",
 )
 
@@ -50,6 +50,12 @@ vitest_bin.vitest_test(
     ],
 )
 
+js_test(
+    name = "spock_reports_test",
+    entry_point = "check-spock-reports.test.mjs",
+    data = ["check-spock-reports.mjs"],
+)
+
 # Stable entry points used by the platform release gates.
 [
     js_test(
@@ -57,7 +63,7 @@ vitest_bin.vitest_test(
         entry_point = "check-spock.mjs",
         chdir = "specs",
         args = specs,
-        data = [":spock_binary"] + specs,
+        data = [":spock_binary", "check-spock-reports.mjs"] + specs,
     )
     for name, specs in {
         "push_test": ["elicitations/push.spock", "elicitations/notification-actions.spock", "elicitations/notification-replies.spock", "elicitations/account-access.spock"],

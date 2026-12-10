@@ -46,8 +46,8 @@ importers:
         specifier: 4.1.12
         version: 4.1.12(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
       vitest-spock:
-        specifier: 0.6.0
-        version: 0.6.0(vitest@4.1.12(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.15.0
+        version: 0.15.0(vitest@4.1.12(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)))
 
   assets: {}
 
@@ -4627,8 +4627,8 @@ packages:
       vite:
         optional: true
 
-  vitest-spock@0.6.0:
-    resolution: {integrity: sha512-9DChPWr0/gnIXtNikYt3Hvbcn2euzuMbjZu2EE6xUKcGvYm81/qhg09MxzocWQNWWJAGWWWo1I9Wzt8dQ87g9g==}
+  vitest-spock@0.15.0:
+    resolution: {integrity: sha512-j83Y1He3U4zykUM2THGyvFTzDEvGn3bXmQXCkVBqWNR4iNQF6YByNpBJDBw8GG4DbrzWjEAo3eAMCu/wGMo2nA==}
     engines: {node: '>=18'}
     peerDependencies:
       vitest: '>=2.0.0'
@@ -9634,7 +9634,7 @@ snapshots:
     optionalDependencies:
       vite: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
 
-  vitest-spock@0.6.0(vitest@4.1.12(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))):
+  vitest-spock@0.15.0(vitest@4.1.12(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))):
     optionalDependencies:
       vitest: 4.1.12(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 

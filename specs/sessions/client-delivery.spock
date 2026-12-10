@@ -102,7 +102,7 @@ fn append_missing(held: Seq<Record>, incoming: Seq<Record>) -> Seq<Record> {
     if incoming.len() == 0 { held }
     else {
         let r = incoming.head();
-        let next = if any i in (0..held.len()) { held[i].cursor == r.cursor } { held } else { held.push(r) };
+        let next = if exists i in (0..held.len()) { held[i].cursor == r.cursor } { held } else { held.push(r) };
         append_missing(next, incoming.tail())
     }
 }

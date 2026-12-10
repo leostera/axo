@@ -181,7 +181,7 @@ impl State {
     fn one_started_per_class(self) -> Bool {
         all p: Priority {
             {self.queue[i].message for i in 0..self.queue.len()
-                if self.queue[i].priority == p && any j in 0..self.started.len() {
+                if self.queue[i].priority == p && exists j in 0..self.started.len() {
                     self.started[j] == self.queue[i].message
                 }}.len() <= 1
         }

@@ -139,7 +139,7 @@ impl State {
             else { self.host.rows };
         Self { ..self, host: Host { ..self.host, socket, rows, frames: [Welcome], read: None,
             opening: false, open_keep: None, blocked: false },
-            stale_row_survived_hello: any k in rows.keys() { k != socket } }
+            stale_row_survived_hello: exists k in rows.keys() { k != socket } }
     }
 
     fn drop_socket(self, forced: Bool) -> State {

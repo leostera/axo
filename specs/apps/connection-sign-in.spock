@@ -149,7 +149,7 @@ impl State {
         require self.codes.len() < APPROVALS;
         require self.attempts.len() < 2;
         let i = choose n in (0..2) { !(n in self.attempts.keys()) };
-        require any q: Person { self.browsers[q].page == Some(f) };
+        require exists q: Person { self.browsers[q].page == Some(f) };
         require let Some(client) = self.flows[f].client;
         let code = self.codes.len();
         let browser = self.browsers[p];

@@ -40,7 +40,7 @@ struct Mac {
     socket_drops: Int,
 }
 struct Host { socket: Int, round: Int, known: Bool, archived: Bool, version: Int }
-struct Cloud { exists: Bool, epoch: Int, records: Seq<Line> }
+struct Cloud { present: Bool, epoch: Int, records: Seq<Line> }
 struct State {
     mac: Mac,
     host: Host,
@@ -83,7 +83,7 @@ impl State {
                 epoch: 0, next_line: 0, in_flight: 0, keep: 0, meta_pending: false,
                 version: 1, writes: 0, db_resets: 0, socket_drops: 0 },
             host: Host { socket: 0, round: 0, known: PRELOADED, archived: false, version: 0 },
-            cloud: Cloud { exists: PRELOADED, epoch: 1, records: if PRELOADED { lines } else { [] } } }
+            cloud: Cloud { present: PRELOADED, epoch: 1, records: if PRELOADED { lines } else { [] } } }
     }
 
     fn send(self, leg: Leg, socket: Int, frame: Frame) -> State {
@@ -160,12 +160,12 @@ impl State {
         s.start_handshake()
     }
 
-    fn receive_head(self, round: Int, exists: Bool, epoch: Int, chain: Seq<Line>) -> State {
+    fn receive_head(self, round: Int, present: Bool, epoch: Int, chain: Seq<Line>) -> State {
         let a = self.mac;
         if a.round != round || a.phase != Handshake { self }
-        else if !exists || starts_with(a.lines, chain) {
+        else if !present || starts_with(a.lines, chain) {
             let s = Self { ..self, mac: Mac { ..a, phase: Uploading, epoch, next_line: chain.len(),
-                cursor: if exists { Some(chain) } else { a.cursor } } };
+                cursor: if present { Some(chain) } else { a.cursor } } };
             s.pump()
         } else {
             let s = Self { ..self, mac: Mac { ..a, phase: Searching } };
@@ -188,7 +188,7 @@ impl State {
         if socket != a.socket { self }
         else {
             match frame {
-                HeadIs(round, exists, epoch, chain) => self.receive_head(round, exists, epoch, chain),
+                HeadIs(round, present, epoch, chain) => self.receive_head(round, present, epoch, chain),
                 Chains(round, chain) => self.receive_chains(round, chain),
                 CutDone(round, epoch) => {
                     if round == a.round && a.phase == Truncating {
@@ -244,14 +244,14 @@ impl State {
         else if from < count && cloud.records[from] != line { self.send(SessionToHost, socket, Rejected(Conflict)) }
         else {
             let records = if from == count { cloud.records.push(line) } else { cloud.records };
-            let s = Self { ..self, cloud: Cloud { ..cloud, exists: true, records } };
+            let s = Self { ..self, cloud: Cloud { ..cloud, present: true, records } };
             s.send(SessionToHost, socket, Committed(prefix(records, from + 1)))
         }
     }
     fn to_session(self, socket: Int, frame: Frame) -> State {
         let c = self.cloud;
         match frame {
-            Head(round) => self.send(SessionToHost, socket, HeadIs(round, c.exists, c.epoch, c.records)),
+            Head(round) => self.send(SessionToHost, socket, HeadIs(round, c.present, c.epoch, c.records)),
             ReadChains(round) => self.send(SessionToHost, socket, Chains(round, c.records)),
             Append(epoch, from, line) => self.store(socket, epoch, from, line),
             Cut(round, kept) => {

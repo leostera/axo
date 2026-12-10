@@ -104,7 +104,7 @@ impl Session {
         !self.refused && (self.next_segment() != None || self.outbox != None || self.stored_unread != None)
     }
     fn arm_for_work(self) -> Session { Self { ..self, alarm: self.alarm || self.has_work() } }
-    fn has_refused_line(self) -> Bool { any c in self.lines.keys() { is_refused(self.lines[c]) } }
+    fn has_refused_line(self) -> Bool { exists c in self.lines.keys() { is_refused(self.lines[c]) } }
     fn key(self, segment: Segment) -> Key { key(self.generation, segment) }
     fn body(self, segment: Segment) -> Body {
         match segment {
@@ -444,8 +444,8 @@ impl State {
                 matches_at(restore(self.bucket, e.generation, e.epoch), e.cursor, e.line) }
     }
     fn objects_never_change(self, after: State) -> Bool {
-        let corrupt = any k in after.bucket.keys() {
-            match after.bucket[k] { Native(lines) => any i in 0..lines.len() { lines[i] == Corrupt }, _ => false }
+        let corrupt = exists k in after.bucket.keys() {
+            match after.bucket[k] { Native(lines) => exists i in 0..lines.len() { lines[i] == Corrupt }, _ => false }
         };
         (all k in self.bucket.keys() { k in after.bucket.keys() && self.bucket[k] == after.bucket[k] }) &&
             (corrupt || !after.session.refused)

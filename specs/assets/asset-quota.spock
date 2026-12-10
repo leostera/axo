@@ -109,7 +109,7 @@ impl State {
     }
 
     fn has_reservations(self) -> Bool {
-        any h: Hash { self.assets[h] == Reserved }
+        exists h: Hash { self.assets[h] == Reserved }
     }
 
     fn quiet(self) -> Bool {
@@ -129,7 +129,7 @@ impl State {
     fn ok_means_kept(self) -> Bool {
         all r: Request {
             self.uploads[r].stage != Answered(true) ||
-            any h: Hash { self.uploads[r].hash == Some(h) && self.assets[h] == Ready }
+            exists h: Hash { self.uploads[r].hash == Some(h) && self.assets[h] == Ready }
         }
     }
 }

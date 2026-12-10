@@ -93,7 +93,7 @@ impl State {
 
     // The timer is optional in the legacy cancellation model, not a fair action.
     action expire(self) -> State {
-        require any a: Agent { self.connections[a].question == Pending };
+        require exists a: Agent { self.connections[a].question == Pending };
         Self { connections: { a -> if self.connections[a].question == Pending {
             State::settle(self.connections[a], Cancelled)
         } else { self.connections[a] } for a: Agent } }

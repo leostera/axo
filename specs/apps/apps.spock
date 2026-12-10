@@ -422,7 +422,7 @@ impl State {
     fn grants_only_from_their_account(self) -> Bool {
         all i in (0..self.mcp.len()) {
             let call = self.mcp[i];
-            any j in (0..self.log.len()) { self.log[j].id == call.id && self.log[j].account == call.grant }
+            exists j in (0..self.log.len()) { self.log[j].id == call.id && self.log[j].account == call.grant }
         }
     }
     fn grants_stay_in_the_cloud(self) -> Bool { all h: Host { self.daemons[h].grant == None } }
@@ -445,7 +445,7 @@ impl State {
     }
     fn apps_state_stays_in_the_account(self) -> Bool { self.ingress.copied_runs == {} }
     fn sessions_get_an_answer() -> Temporal {
-        leads_to(|s: State| any r in s.runs.keys() { s.runs[r].pending },
+        leads_to(|s: State| exists r in s.runs.keys() { s.runs[r].pending },
             |s: State| all r in s.runs.keys() { !s.runs[r].pending })
     }
 }
