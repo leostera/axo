@@ -1,0 +1,472 @@
+// RFD0101 / dev.leostera.mcp/managed-agents (§5–§10, §12):
+// Models submission delivery (followUp, steer, turn, interrupt), idempotency ledger,
+// refuse-vs-record ordering, targeted cancel + queued-cancel restart tombstones,
+// MCP Tasks binding, human-only input_required answers, ownership visibility,
+// and child-agent attenuation.
+const IDEMPOTENT_PROMPT: Bool;
+const CHECK_FINGERPRINT: Bool;
+const NEVER_RECORD_REFUSED: Bool;
+const CHECK_CANCEL_TARGET: Bool;
+const TOMBSTONE_QUEUED_CANCEL: Bool;
+const DURABLE_BEFORE_TASK: Bool;
+const PERSON_ONLY_ANSWERS: Bool;
+const ATTENUATE_CHILD: Bool;
+const HIDE_UNSEEN_AGENTS: Bool;
+
+type SubState =
+    | Absent
+    | Queued
+    | Running
+    | Completed
+    | Cancelled
+    | Failed
+    | Dropped
+
+type Delivery =
+    | FollowUp
+    | Steer
+    | Interrupt
+
+type TaskState =
+    | NoTask
+    | Working
+    | TaskCompleted
+
+struct State {
+    archived: Bool,
+    s1: SubState,
+    s1_durable: Bool,
+    s1_deliveries: Int,
+    s1_task: TaskState,
+    s2: SubState,
+    s2_delivery: Delivery,
+    s2_has_receipt: Bool,
+    s2_tombstoned: Bool,
+    unseen_running: Bool,
+    waiting_person: Bool,
+    conflict_accepted: Bool,
+    refused_recorded: Bool,
+    unseen_stopped: Bool,
+    cancelled_replayed: Bool,
+    controller_answered: Bool,
+    child_overprivileged: Bool,
+    unseen_disclosed: Bool,
+    terminal_mutated: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            archived: false,
+            s1: Absent,
+            s1_durable: false,
+            s1_deliveries: 0,
+            s1_task: NoTask,
+            s2: Absent,
+            s2_delivery: FollowUp,
+            s2_has_receipt: false,
+            s2_tombstoned: false,
+            unseen_running: false,
+            waiting_person: false,
+            conflict_accepted: false,
+            refused_recorded: false,
+            unseen_stopped: false,
+            cancelled_replayed: false,
+            controller_answered: false,
+            child_overprivileged: false,
+            unseen_disclosed: false,
+            terminal_mutated: false,
+        }
+    }
+
+    fn is_terminal(st: SubState) -> Bool {
+        st == Completed || st == Cancelled || st == Failed || st == Dropped
+    }
+
+    fn settle_task(task: TaskState, st: SubState) -> TaskState {
+        if task == Working && State::is_terminal(st) { TaskCompleted } else { task }
+    }
+
+    // §5.4 + §7.2: record s1 durably before starting or queueing its turn.
+    action submit_s1(self) -> State {
+        require !self.archived && self.s1 == Absent;
+        if self.unseen_running {
+            Self { ..self, s1: Queued, s1_durable: true }
+        } else {
+            Self { ..self, s1: Running, s1_durable: true, s1_deliveries: 1 }
+        }
+    }
+
+    // §8: MCP Task created for s1; MUST NOT happen before durable submission record.
+    action create_task_s1(self) -> State {
+        require !self.archived && self.s1_task == NoTask;
+        require self.s1_durable || !DURABLE_BEFORE_TASK;
+        let next_task = if State::is_terminal(self.s1) { TaskCompleted } else { Working };
+        Self { ..self, s1_task: next_task }
+    }
+
+    // §7.2: resending s1 with the same requestId and payload after an unknown outcome.
+    action resend_s1_same(self) -> State {
+        require self.s1 != Absent && self.s1_deliveries < 2;
+        if IDEMPOTENT_PROMPT {
+            self
+        } else {
+            Self { ..self, s1_deliveries: self.s1_deliveries + 1 }
+        }
+    }
+
+    // §7.2: resending s1's requestId with a different text or delivery MUST be refused.
+    action resend_s1_conflict(self) -> State {
+        require self.s1 != Absent && !self.conflict_accepted;
+        if CHECK_FINGERPRINT {
+            self
+        } else {
+            Self { ..self, conflict_accepted: true }
+        }
+    }
+
+    // §5.4 + §6: delivery=turn while busy is refused with `busy` and MUST NOT be recorded.
+    action prompt_turn_while_busy(self) -> State {
+        require !self.archived && (self.s1 == Running || self.s2 == Running || self.unseen_running);
+        require !self.refused_recorded;
+        if NEVER_RECORD_REFUSED {
+            self
+        } else {
+            Self { ..self, refused_recorded: true }
+        }
+    }
+
+    // §6: followUp submitted while s1 is running waits in the queue.
+    action submit_s2_followup(self) -> State {
+        require !self.archived && self.s1 == Running && self.s2 == Absent;
+        Self { ..self, s2: Queued, s2_delivery: FollowUp }
+    }
+
+    // §6: steer submitted while s1 is running joins s1's turn and ends with it.
+    action submit_s2_steer(self) -> State {
+        require !self.archived && self.s1 == Running && self.s2 == Absent && !self.waiting_person;
+        Self { ..self, s2: Running, s2_delivery: Steer, s2_has_receipt: true }
+    }
+
+    // §6: interrupt submitted while s1 is running cancels s1 and runs immediately.
+    action submit_s2_interrupt(self) -> State {
+        require !self.archived && self.s1 == Running && self.s2 == Absent;
+        Self {
+            ..self,
+            s1: Cancelled,
+            s1_task: State::settle_task(self.s1_task, Cancelled),
+            s2: Running,
+            s2_delivery: Interrupt,
+            s2_has_receipt: true,
+            waiting_person: false,
+        }
+    }
+
+    // §10.4: active turn pauses to ask the person.
+    action ask_person(self) -> State {
+        require !self.archived && !self.waiting_person;
+        require self.s1 == Running || self.s2 == Running || self.unseen_running;
+        Self { ..self, waiting_person: true }
+    }
+
+    // §10.4: only the authenticated person resolves input_required.
+    action person_answers(self) -> State {
+        require self.waiting_person;
+        Self { ..self, waiting_person: false }
+    }
+
+    // §10.4: a controller submission MUST NOT answer the person's question.
+    action controller_submits_answer(self) -> State {
+        require self.waiting_person && !self.controller_answered;
+        if PERSON_ONLY_ANSWERS {
+            self
+        } else {
+            Self { ..self, waiting_person: false, controller_answered: true }
+        }
+    }
+
+    // Active turn completes normally; joined steer completes with s1; queued followUp starts next.
+    action complete_turn(self) -> State {
+        require !self.archived && !self.waiting_person;
+        if self.s1 == Running {
+            let next_s2 = if self.s2 == Running && self.s2_delivery == Steer {
+                Completed
+            } else if self.s2 == Queued {
+                Running
+            } else {
+                self.s2
+            };
+            let next_s2_receipt = self.s2_has_receipt || self.s2 == Queued;
+            Self {
+                ..self,
+                s1: Completed,
+                s1_task: State::settle_task(self.s1_task, Completed),
+                s2: next_s2,
+                s2_has_receipt: next_s2_receipt,
+            }
+        } else if self.s2 == Running {
+            Self { ..self, s2: Completed }
+        } else {
+            require self.unseen_running;
+            let next_s1 = if self.s1 == Queued { Running } else { self.s1 };
+            let next_deliveries = if self.s1 == Queued { self.s1_deliveries + 1 } else { self.s1_deliveries };
+            Self { ..self, unseen_running: false, s1: next_s1, s1_deliveries: next_deliveries }
+        }
+    }
+
+    // Active turn fails; MCP Task still settles to completed (outcome is in submission.state).
+    action fail_turn(self) -> State {
+        require !self.archived && !self.waiting_person;
+        require self.s1 == Running || self.s2 == Running;
+        if self.s1 == Running {
+            let next_s2 = if self.s2 == Running && self.s2_delivery == Steer {
+                Failed
+            } else if self.s2 == Queued {
+                Running
+            } else {
+                self.s2
+            };
+            let next_s2_receipt = self.s2_has_receipt || self.s2 == Queued;
+            Self {
+                ..self,
+                s1: Failed,
+                s1_task: State::settle_task(self.s1_task, Failed),
+                s2: next_s2,
+                s2_has_receipt: next_s2_receipt,
+            }
+        } else {
+            Self { ..self, s2: Failed }
+        }
+    }
+
+    // §5.7: cancel naming s1. Stops s1 if running; if s1 is already terminal, NEVER stops unseen turn.
+    action cancel_s1(self) -> State {
+        require self.s1 != Absent;
+        if self.s1 == Running {
+            let next_s2 = if self.s2 == Running && self.s2_delivery == Steer {
+                Cancelled
+            } else if self.s2 == Queued {
+                Running
+            } else {
+                self.s2
+            };
+            let next_s2_receipt = self.s2_has_receipt || self.s2 == Queued;
+            Self {
+                ..self,
+                s1: Cancelled,
+                s1_task: State::settle_task(self.s1_task, Cancelled),
+                s2: next_s2,
+                s2_has_receipt: next_s2_receipt,
+                waiting_person: false,
+            }
+        } else if self.s1 == Queued {
+            Self {
+                ..self,
+                s1: Cancelled,
+                s1_task: State::settle_task(self.s1_task, Cancelled),
+            }
+        } else if self.unseen_running && !self.unseen_stopped {
+            if CHECK_CANCEL_TARGET {
+                self
+            } else {
+                Self { ..self, unseen_running: false, unseen_stopped: true }
+            }
+        } else {
+            self
+        }
+    }
+
+    // §5.7: cancel naming queued s2 removes it from the queue and tombstones it against replay.
+    action cancel_s2_queued(self) -> State {
+        require self.s2 == Queued;
+        Self { ..self, s2: Cancelled, s2_tombstoned: TOMBSTONE_QUEUED_CANCEL }
+    }
+
+    // Restart recovery: a cancelled queued submission without a receipt or tombstone
+    // gets replayed by restore() from axo.command.queued.
+    action restart_agent(self) -> State {
+        require !self.archived && !self.cancelled_replayed;
+        require self.s2 == Cancelled && !self.s2_has_receipt && !self.s2_tombstoned;
+        Self { ..self, cancelled_replayed: true, terminal_mutated: true }
+    }
+
+    // Another principal or the person runs a turn the controller of s1 has not seen.
+    action start_unseen_turn(self) -> State {
+        require !self.archived && !self.unseen_running && self.s1 != Running && self.s2 != Running;
+        Self { ..self, unseen_running: true }
+    }
+
+    // §5.8: archive stops active turns, drops queued submissions, keeps history readable.
+    action archive_agent(self) -> State {
+        require !self.archived;
+        let next_s1 = if self.s1 == Queued {
+            Dropped
+        } else if self.s1 == Running {
+            Cancelled
+        } else {
+            self.s1
+        };
+        let next_s2 = if self.s2 == Queued {
+            Dropped
+        } else if self.s2 == Running {
+            Cancelled
+        } else {
+            self.s2
+        };
+        Self {
+            ..self,
+            archived: true,
+            s1: next_s1,
+            s1_task: State::settle_task(self.s1_task, next_s1),
+            s2: next_s2,
+            unseen_running: false,
+            waiting_person: false,
+        }
+    }
+
+    // §10.2: a child agent created by another agent MUST NOT exceed its creator's authority.
+    action spawn_child_overprivileged(self) -> State {
+        require !self.child_overprivileged;
+        if ATTENUATE_CHILD {
+            self
+        } else {
+            Self { ..self, child_overprivileged: true }
+        }
+    }
+
+    // §10.1: an unseen agent MUST be answered as unknownAgent, never disclosing existence.
+    action read_unseen_agent(self) -> State {
+        require !self.unseen_disclosed;
+        if HIDE_UNSEEN_AGENTS {
+            self
+        } else {
+            Self { ..self, unseen_disclosed: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.submit_s1(),
+            self.create_task_s1(),
+            self.resend_s1_same(),
+            self.resend_s1_conflict(),
+            self.prompt_turn_while_busy(),
+            self.submit_s2_followup(),
+            self.submit_s2_steer(),
+            self.submit_s2_interrupt(),
+            self.ask_person(),
+            self.person_answers(),
+            self.controller_submits_answer(),
+            self.complete_turn(),
+            self.fail_turn(),
+            self.cancel_s1(),
+            self.cancel_s2_queued(),
+            self.restart_agent(),
+            self.start_unseen_turn(),
+            self.archive_agent(),
+            self.spawn_child_overprivileged(),
+            self.read_unseen_agent(),
+        }
+    }
+
+    // ─── Invariants ──────────────────────────────────────────────────────────
+    fn at_most_once_delivery(self) -> Bool { self.s1_deliveries <= 1 }
+    fn no_conflict_accepted(self) -> Bool { !self.conflict_accepted }
+    fn refused_never_recorded(self) -> Bool { !self.refused_recorded }
+    fn cancel_never_stops_unseen(self) -> Bool { !self.unseen_stopped }
+    fn cancelled_never_runs(self) -> Bool { !self.cancelled_replayed && !self.terminal_mutated }
+    fn task_implies_durable(self) -> Bool { self.s1_task == NoTask || self.s1_durable }
+    fn task_matches_terminal(self) -> Bool {
+        !(self.s1_task == Working && State::is_terminal(self.s1))
+    }
+    fn controller_never_answers_person(self) -> Bool { !self.controller_answered }
+    fn child_attenuated(self) -> Bool { !self.child_overprivileged }
+    fn unseen_not_disclosed(self) -> Bool { !self.unseen_disclosed }
+    fn archived_has_no_active_work(self) -> Bool {
+        !self.archived || (self.s1 != Running && self.s1 != Queued && self.s2 != Running && self.s2 != Queued && !self.unseen_running)
+    }
+}
+
+model managed_agents {
+    const IDEMPOTENT_PROMPT = true;
+    const CHECK_FINGERPRINT = true;
+    const NEVER_RECORD_REFUSED = true;
+    const CHECK_CANCEL_TARGET = true;
+    const TOMBSTONE_QUEUED_CANCEL = true;
+    const DURABLE_BEFORE_TASK = true;
+    const PERSON_ONLY_ANSWERS = true;
+    const ATTENUATE_CHILD = true;
+    const HIDE_UNSEEN_AGENTS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::at_most_once_delivery,
+        State::no_conflict_accepted,
+        State::refused_never_recorded,
+        State::cancel_never_stops_unseen,
+        State::cancelled_never_runs,
+        State::task_implies_durable,
+        State::task_matches_terminal,
+        State::controller_never_answers_person,
+        State::child_attenuated,
+        State::unseen_not_disclosed,
+        State::archived_has_no_active_work,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative controls: each unsafe variant MUST fail its invariant ──────────
+
+model resend_delivered_twice {
+    ..managed_agents;
+    const IDEMPOTENT_PROMPT = false;
+    expect = invariant(State::at_most_once_delivery);
+}
+
+model conflict_overwrites_submission {
+    ..managed_agents;
+    const CHECK_FINGERPRINT = false;
+    expect = invariant(State::no_conflict_accepted);
+}
+
+model refused_submission_recorded {
+    ..managed_agents;
+    const NEVER_RECORD_REFUSED = false;
+    expect = invariant(State::refused_never_recorded);
+}
+
+model cancel_stops_unseen_turn {
+    ..managed_agents;
+    const CHECK_CANCEL_TARGET = false;
+    expect = invariant(State::cancel_never_stops_unseen);
+}
+
+model cancelled_queued_replayed_on_restart {
+    ..managed_agents;
+    const TOMBSTONE_QUEUED_CANCEL = false;
+    expect = invariant(State::cancelled_never_runs);
+}
+
+model task_before_durable_submission {
+    ..managed_agents;
+    const DURABLE_BEFORE_TASK = false;
+    expect = invariant(State::task_implies_durable);
+}
+
+model submission_answers_person_question {
+    ..managed_agents;
+    const PERSON_ONLY_ANSWERS = false;
+    expect = invariant(State::controller_never_answers_person);
+}
+
+model child_exceeds_parent_authority {
+    ..managed_agents;
+    const ATTENUATE_CHILD = false;
+    expect = invariant(State::child_attenuated);
+}
+
+model unseen_agent_disclosed {
+    ..managed_agents;
+    const HIDE_UNSEEN_AGENTS = false;
+    expect = invariant(State::unseen_not_disclosed);
+}

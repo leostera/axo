@@ -154,7 +154,7 @@ type SubmissionState =
 
 `queued` and `running` are the only non-terminal states. A submission in a terminal state never changes again.
 
-`reply` is the last assistant message of the turn that ended the submission, as plain text. A server MAY truncate it, and MUST then set `truncated: true`. The whole turn is in the history (§9).
+`reply` is the last assistant message of the turn that ended the submission, as plain text. A server MAY truncate it, and MUST then set `truncated: true`. When a `steer` submission joins a running turn, it ends together with that turn (sharing that turn's final `reply` if it completes, or ending `cancelled`/`failed` with the turn). The whole turn is in the history (§9).
 
 ### 4.3 History item
 
@@ -308,7 +308,7 @@ How a submission joins the conversation. A server MUST support at least one deli
 
 ### 7.1 Creating agents
 
-A server MUST remember each `(principal, idempotencyKey)` pair `agents_create` accepted, with a fingerprint of the request's other inputs, for at least 24 hours or as long as the agent exists, whichever is longer.
+A server MUST remember each `(principal, idempotencyKey)` pair `agents_create` accepted, with a fingerprint of the request's other inputs, for at least 24 hours or as long as the agent exists, whichever is longer (including while the agent is `archived`).
 
 - The same pair with the same fingerprint answers the same agent with `created: false`, and creates nothing.
 - The same pair with a different fingerprint is refused with `idempotencyConflict`.

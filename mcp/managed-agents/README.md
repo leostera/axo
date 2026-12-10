@@ -20,3 +20,9 @@ What it guarantees:
 What it leaves to each server: how agents run, which harnesses and models, where history is stored, and how its agents get credentials for their own tools.
 
 Reference implementation: Axo's `axod` ([RFD0101](../../docs/rfds/RFD0101-managed-agents-over-mcp.md)), in progress.
+
+Executable artifacts:
+
+- **Schema:** [`schema/draft/schema.ts`](schema/draft/schema.ts) and generated [`schema/draft/managed-agents.schema.json`](schema/draft/managed-agents.schema.json)
+- **Formal model:** [`specs/agents/managed-agents.spock`](../../specs/agents/managed-agents.spock)
+- **Conformance kit:** [`conformance/`](conformance/) (`bazel test //mcp/managed-agents:all`)

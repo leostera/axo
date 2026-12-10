@@ -1,0 +1,51 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("//bazel/js:defs.bzl", "node_test")
+
+package(default_visibility = ["//visibility:public"])
+
+js_library(
+    name = "spec",
+    srcs = [
+        "README.md",
+        "specification/draft/managed-agents.md",
+        "schema/draft/schema.ts",
+        "schema/draft/managed-agents.schema.json",
+    ],
+)
+
+js_library(
+    name = "conformance_lib",
+    srcs = [
+        "conformance/client.ts",
+        "conformance/fake-server.ts",
+        "conformance/suite.ts",
+        "conformance/cli.ts",
+    ],
+    deps = [
+        ":spec",
+        "//:node_modules/zod",
+    ],
+)
+
+node_test(
+    name = "schema_test",
+    tests = ["tests/schema.test.ts"],
+    tsx = True,
+    data = [
+        ":spec",
+        "//:node_modules/tsx",
+        "//:node_modules/zod",
+    ],
+)
+
+node_test(
+    name = "conformance_test",
+    tests = ["tests/conformance.test.ts"],
+    tsx = True,
+    data = [
+        ":conformance_lib",
+        ":spec",
+        "//:node_modules/tsx",
+        "//:node_modules/zod",
+    ],
+)
