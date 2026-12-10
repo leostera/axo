@@ -161,15 +161,18 @@ model three_searches {
     const SEARCHES = 3;
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model search_waits_for_refresh {
     ..tool_lists;
     const WAIT_FOR_REFRESH = true;
+    properties = [];
     expect = step_property(State::search_never_waits);
 }
 
 model notification_during_refresh_is_ignored {
     ..tool_lists;
     const IGNORE_NOTIFICATION = true;
+    properties = [];
     expect = step_property(State::notification_queues_refresh);
 }
 

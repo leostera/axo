@@ -405,14 +405,17 @@ model resnapshot_after_cut {
     const ALLOW_CUT = true;
     const FAULTS = 0;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model matches_receipts_by_text {
     ..remote_sessions;
     const COMMAND_RECEIPTS = false;
+    properties = [];
     expect = invariant(State::delivered_means_landed);
 }
 model executes_duplicate_prompt {
     ..remote_sessions;
     const DEDUPE_COMMANDS = false;
+    properties = [];
     expect = invariant(State::prompt_lands_once);
 }
 model never_retries_unknown {
@@ -423,20 +426,24 @@ model never_retries_unknown {
 model returns_unknown_prompt {
     ..remote_sessions;
     const UNKNOWN_STAYS_UNKNOWN = false;
+    properties = [];
     expect = invariant(State::returned_never_lands);
 }
 model steers_pi_queue {
     ..remote_sessions;
     const OWN_QUEUE = false;
+    properties = [];
     expect = invariant(State::remote_prompts_stay_remote);
 }
 model stops_current_turn {
     ..remote_sessions;
     const STOP_NAMES_TURN = false;
+    properties = [];
     expect = invariant(State::stop_ends_the_turn_shown);
 }
 model tails_across_cut {
     ..resnapshot_after_cut;
     const RESTART_ON_CUT = false;
+    properties = [];
     expect = invariant(State::pane_shows_the_log);
 }

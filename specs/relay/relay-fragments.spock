@@ -212,15 +212,18 @@ model relay_fragments {
 }
 
 // The source's existential property: a counterexample is the delivery witness.
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model message_reaches_parser {
     ..relay_fragments;
     invariants = [State::no_message_reaches_parser];
+    properties = [];
     expect = invariant(State::no_message_reaches_parser);
 }
 
 model accepts_oversized {
     ..relay_fragments;
     const VALIDATE_FRAGMENTS = false;
+    properties = [];
     expect = invariant(State::partials_bounded);
 }
 

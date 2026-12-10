@@ -292,13 +292,16 @@ model no_apps {
     ..account_gateway;
     const HAD_APPS = false;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model deletes_at_export {
     ..account_gateway;
     const DELETE_ON_CONFIRMED_HEAD = false;
+    properties = [];
     expect = invariant(State::credentials_never_lost);
 }
 model revoked_host_still_runs {
     ..account_gateway;
     const HOST_REFUSES_REVOKED = false;
+    properties = [];
     expect = invariant(State::revoked_macs_run_nothing_new);
 }

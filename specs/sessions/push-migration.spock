@@ -269,8 +269,10 @@ model delayed_hello_takes_over {
     const NEWER_CONNECTION_WINS = false;
     expect = property(State::keeps_hearing);
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model new_fields_on_old_wire {
     ..old_tab;
     const FROZEN_WIRE = false;
+    properties = [];
     expect = invariant(State::never_broken);
 }

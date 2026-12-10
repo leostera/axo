@@ -149,20 +149,24 @@ model quota {
     fairness = [weakly_fair(State::drain)];
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model count_at_commit {
     ..quota;
     const COUNT_RESERVATIONS = false;
+    properties = [];
     expect = invariant(State::quota_held);
 }
 
 model alarm_does_not_release {
     ..quota;
     const RELEASE_ABANDONED = false;
+    properties = [];
     expect = invariant(State::reservations_end);
 }
 
 model late_commit_reports_success {
     ..quota;
     const ACCEPT_LATE_COMMIT = true;
+    properties = [];
     expect = invariant(State::ok_means_kept);
 }

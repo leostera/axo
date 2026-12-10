@@ -340,6 +340,7 @@ model archive_one_line {
 // Legacy defaults for writes, reconnects, resets, and loss. Even with no
 // speculative timeouts, an old Appended can zero in_flight for a new append
 // that is then lost. The original unordered model cannot pass this invariant.
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model legacy_unordered_stale_ack {
     ..archive_one_line;
     const HISTORY = 0;
@@ -347,6 +348,7 @@ model legacy_unordered_stale_ack {
     const EARLY_TIMEOUTS = 0;
     const WRITES = 2;
     const ALLOW_REWRITE = true;
+    properties = [];
     expect = invariant(State::synced_once_quiet);
 }
 model legacy_unordered_backfill {
@@ -355,6 +357,7 @@ model legacy_unordered_backfill {
     const WRITES = 1;
     const SOCKET_DROPS = 1;
     const DB_RESETS = 0;
+    properties = [];
     expect = invariant(State::synced_once_quiet);
 }
 model legacy_unordered_existing_copy {
@@ -363,6 +366,7 @@ model legacy_unordered_existing_copy {
     const WRITES = 0;
     const SOCKET_DROPS = 0;
     const DB_RESETS = 1;
+    properties = [];
     expect = invariant(State::synced_once_quiet);
 }
 // An old cut can arrive after a retry commits the replacement, then a
@@ -370,6 +374,7 @@ model legacy_unordered_existing_copy {
 model legacy_unordered_delayed_cut {
     ..legacy_unordered_existing_copy;
     const HISTORY = 1;
+    properties = [];
     expect = invariant(State::acked_means_committed);
 }
 // Check liveness separately: safety fails first in the other legacy checks.
@@ -380,10 +385,12 @@ model legacy_unordered_upload_stall {
     const DB_RESETS = 0;
     // The two known safety violations are checked in their own models.
     invariants = [State::cloud_holds_only_what_was_written, State::missing_means_archived];
+    properties = [State::upload_completes];
     expect = property(State::upload_completes);
 }
 model broken_forget_archived_row {
     ..archive_one_line;
     const KEEP_ARCHIVED_ROW = false;
+    properties = [];
     expect = step_property(State::never_deleted_for_the_host);
 }

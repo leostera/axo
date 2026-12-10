@@ -131,9 +131,11 @@ model host_lease {
         weakly_fair(State::expire)];
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model refuses_replacement {
     ..host_lease;
     const NEWEST_WINS = false;
+    properties = [];
     expect = invariant(State::reconnects_are_never_refused);
 }
 

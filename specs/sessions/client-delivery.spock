@@ -617,14 +617,17 @@ model no_rpc_retry {
     const RETRY_AT_ONCE = false;
     expect = property(State::catches_up);
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model ignores_ack_backpressure {
     ..live_delivery;
     const WAIT_FOR_ACK = false;
+    properties = [];
     expect = invariant(State::one_batch_outstanding);
 }
 model progress_lingers_after_commit {
     ..streaming_progress;
     const CLEAR_PROGRESS = false;
+    properties = [];
     expect = invariant(State::progress_ends_with_its_record);
 }
 model prompt_has_no_timeout {

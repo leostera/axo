@@ -95,15 +95,18 @@ model script_runtime {
     fairness = [weakly_fair(State::kill_and_reap)];
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model deadline_releases_live_process {
     ..script_runtime;
     const RELEASE_ON_DEADLINE = true;
+    properties = [];
     expect = invariant(State::ownership_until_quiescence);
 }
 
 model script_reconfigures_judge {
     ..script_runtime;
     const SHARE_JUDGE = true;
+    properties = [];
     expect = invariant(State::judge_is_independent);
 }
 

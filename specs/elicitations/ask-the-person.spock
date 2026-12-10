@@ -267,9 +267,16 @@ model safe {
     deadlock = false;
 }
 
-model no_peer_check { ..safe; const PEER_CHECK = false; expect = invariant(State::onlyThePersonAnswers); }
-model unsealed { ..safe; const SEALED_VALUES = false; expect = invariant(State::cardNeverInTheCloud); }
-model receipt_with_value { ..safe; const RECEIPT_ONLY = false; expect = invariant(State::cardNeverReachesTheAgent); }
-model unbound_page { ..safe; const BOUND_TARGET = false; expect = invariant(State::onlyIntoThePageShown); }
-model late_hiding { ..safe; const HIDE_BEFORE_FILL = false; expect = invariant(State::cardNeverReachesTheAgent); }
-model no_redaction { ..safe; const REDACTION = false; expect = invariant(State::cardNeverReachesTheAgent); }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
+model no_peer_check { ..safe; const PEER_CHECK = false; properties = [];
+    expect = invariant(State::onlyThePersonAnswers); }
+model unsealed { ..safe; const SEALED_VALUES = false; properties = [];
+    expect = invariant(State::cardNeverInTheCloud); }
+model receipt_with_value { ..safe; const RECEIPT_ONLY = false; properties = [];
+    expect = invariant(State::cardNeverReachesTheAgent); }
+model unbound_page { ..safe; const BOUND_TARGET = false; properties = [];
+    expect = invariant(State::onlyIntoThePageShown); }
+model late_hiding { ..safe; const HIDE_BEFORE_FILL = false; properties = [];
+    expect = invariant(State::cardNeverReachesTheAgent); }
+model no_redaction { ..safe; const REDACTION = false; properties = [];
+    expect = invariant(State::cardNeverReachesTheAgent); }

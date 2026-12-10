@@ -208,8 +208,14 @@ model safe {
     deadlock = false;
 }
 
-model approval_argument { ..safe; const NO_APPROVAL_ARGUMENTS = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
-model confirm_approves { ..safe; const CONFIRM_ASKS = false; invariants = [State::confirmOnlyAsks]; expect = invariant(State::confirmOnlyAsks); }
-model misrouted_answer { ..safe; const ANSWER_TO_ASKER = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
-model ungated_script { ..safe; const SCRIPT_ACTIONS_GATED = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
-model unbound_or_reused_answer { ..safe; const ONCE_AND_BOUND = false; expect = invariant(State::everyGatedRunIsLeosAnswer); }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
+model approval_argument { ..safe; const NO_APPROVAL_ARGUMENTS = false; properties = [];
+    expect = invariant(State::everyGatedRunIsLeosAnswer); }
+model confirm_approves { ..safe; const CONFIRM_ASKS = false; invariants = [State::confirmOnlyAsks]; properties = [];
+    expect = invariant(State::confirmOnlyAsks); }
+model misrouted_answer { ..safe; const ANSWER_TO_ASKER = false; properties = [];
+    expect = invariant(State::everyGatedRunIsLeosAnswer); }
+model ungated_script { ..safe; const SCRIPT_ACTIONS_GATED = false; properties = [];
+    expect = invariant(State::everyGatedRunIsLeosAnswer); }
+model unbound_or_reused_answer { ..safe; const ONCE_AND_BOUND = false; properties = [];
+    expect = invariant(State::everyGatedRunIsLeosAnswer); }

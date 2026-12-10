@@ -362,48 +362,58 @@ model prompt_attachments {
     const LEO_UPLOADS = 3;
     const PROMPTS = true;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model shared_cache_key {
     ..account_cache_isolation;
     const CACHE_ACCOUNT = false;
+    properties = [];
     expect = invariant(State::no_cross_account_reads);
 }
 model accepts_forged_bytes {
     ..account_cache_isolation;
     const CHECK_HASH = false;
+    properties = [];
     expect = invariant(State::bytes_match_names);
 }
 model shared_object_key {
     ..account_object_isolation;
     const R2_ACCOUNT = false;
+    properties = [];
     expect = invariant(State::ready_means_stored);
 }
 model caches_misses {
     ..cache_and_delete;
     const NO_STORE_MISSES = false;
+    properties = [];
     expect = invariant(State::uploads_are_visible);
 }
 model accepts_stale_delete {
     ..cache_and_delete;
     const CHECK_VERSION = false;
+    properties = [];
     expect = invariant(State::uploads_are_visible);
 }
 model reuses_before_unstore {
     ..cache_and_delete;
     const WAIT_FOR_UNSTORE = false;
+    properties = [];
     expect = invariant(State::ready_means_stored);
 }
 model no_second_purge {
     ..cache_and_delete;
     const PURGE_AGAIN = false;
+    properties = [];
     expect = invariant(State::deleted_stays_deleted);
 }
 model reads_outlast_second_purge {
     ..cache_and_delete;
     const READS_END_IN_TIME = false;
+    properties = [];
     expect = invariant(State::deleted_stays_deleted);
 }
 model delivers_partial_prompt {
     ..prompt_attachments;
     const ALL_OR_NOTHING = false;
+    properties = [];
     expect = invariant(State::all_attachments_or_none);
 }

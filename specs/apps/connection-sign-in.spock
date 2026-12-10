@@ -384,28 +384,34 @@ model two_accounts {
     const ADDS = 1;
     const APPROVALS = 1;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model accepts_foreign_cookie {
     ..two_accounts;
     const CHECK_COOKIE = false;
+    properties = [];
     expect = invariant(State::grant_matches_its_account);
 }
 model stores_plain_secret {
     ..manual_registration;
     const SEAL_SECRETS = false;
+    properties = [];
     expect = invariant(State::secrets_are_sealed);
 }
 model sends_token_to_browser {
     ..sign_in_and_retry;
     const KEEP_TOKENS_PRIVATE = false;
+    properties = [];
     expect = invariant(State::tokens_stay_in_the_cloud);
 }
 model redeem_twice {
     ..sign_in_and_retry;
     const SINGLE_REDEMPTION = false;
+    properties = [];
     expect = invariant(State::codes_redeemed_once);
 }
 model stale_refresh_overwrites_grant {
     ..sign_in_and_retry;
     const HONOR_GENERATION = false;
+    properties = [];
     expect = step_property(State::stale_refresh_cannot_replace_grant);
 }

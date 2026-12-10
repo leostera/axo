@@ -263,9 +263,11 @@ model index_left_behind {
     ..sync_from_index;
     const INITIAL_RECORDS = 1;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model read_quiet_head {
     ..quiet_reconnect;
     const ANSWER_FROM_INDEX = false;
+    properties = [];
     expect = step_property(State::quiet_handshakes_ask_nothing);
 }
 model trust_during_write {

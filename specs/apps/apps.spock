@@ -511,52 +511,62 @@ model concurrent_sessions {
     const FLAPS = 0;
     const ALLOW_UNPAIR = false;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model cross_account_bash {
     ..apps;
     const CHECK_CONNECTION = false;
     const CHECK_HOST_ACCOUNT = false;
+    properties = [];
     expect = invariant(State::bash_only_on_own_macs);
 }
 model wrong_grant {
     ..apps;
     const ACCOUNT_GRANTS = false;
+    properties = [];
     expect = invariant(State::grants_only_from_their_account);
 }
 model grant_on_mac {
     ..apps;
     const PRIVATE_GRANTS = false;
+    properties = [];
     expect = invariant(State::grants_stay_in_the_cloud);
 }
 model retries_mcp {
     ..apps;
     const RETRY_MCP = true;
+    properties = [];
     expect = invariant(State::no_third_party_call_runs_twice);
 }
 model dispatch_to_unpaired_mac {
     ..apps;
     const CHECK_REVOKED = false;
+    properties = [];
     expect = invariant(State::revoked_macs_run_nothing_new);
 }
 model permits_a_third_call {
     ..apps;
     const SCRIPTS = {ThreeBash};
     const CALL_LIMIT = 3;
+    properties = [];
     expect = invariant(State::scripts_stay_within_limit);
 }
 model retries_bash {
     ..apps;
     const RETRY_BASH = true;
+    properties = [];
     expect = invariant(State::no_command_runs_twice);
 }
 model command_without_log {
     ..apps;
     const SCRIPTS = {StudioBash};
     const LOG_CALLS = false;
+    properties = [];
     expect = invariant(State::every_call_is_logged);
 }
 model socket_owner_copies_runs {
     ..apps;
     const INGRESS_COPIES_RUN = true;
+    properties = [];
     expect = invariant(State::apps_state_stays_in_the_account);
 }
 model session_has_no_deadline {

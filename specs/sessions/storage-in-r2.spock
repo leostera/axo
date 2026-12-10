@@ -486,10 +486,12 @@ model storage_in_r2 {
 }
 model preexisting_transcript { ..storage_in_r2; const BACKFILL = true; }
 // Reachability is checked by demanding a counterexample to its negation.
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model restored_after_cut {
     ..storage_in_r2;
     invariants = [State::no_record_lost, State::reads_are_faithful, State::segments_are_faithful,
         State::never_forgotten, State::not_restored_after_cut];
+    properties = [];
     expect = invariant(State::not_restored_after_cut);
 }
 model no_outbox {
@@ -497,16 +499,22 @@ model no_outbox {
     const OUTBOX = false;
     invariants = [State::segments_are_faithful];
     step_properties = [];
+    properties = [];
     expect = invariant(State::segments_are_faithful);
 }
-model discard_cut_lines { ..storage_in_r2; const CUT_KEEPS_UNSTORED = false; expect = invariant(State::no_record_lost); }
-model no_alarm_rearm { ..storage_in_r2; const ONE_ALARM = false; expect = invariant(State::never_forgotten); }
-model no_commit_alarm { ..storage_in_r2; const COMMIT_ARMS = false; expect = invariant(State::never_forgotten); }
-model reused_keys { ..storage_in_r2; const GENERATIONS = false; expect = step_property(State::objects_never_change); }
+model discard_cut_lines { ..storage_in_r2; const CUT_KEEPS_UNSTORED = false; properties = [];
+    expect = invariant(State::no_record_lost); }
+model no_alarm_rearm { ..storage_in_r2; const ONE_ALARM = false; properties = [];
+    expect = invariant(State::never_forgotten); }
+model no_commit_alarm { ..storage_in_r2; const COMMIT_ARMS = false; properties = [];
+    expect = invariant(State::never_forgotten); }
+model reused_keys { ..storage_in_r2; const GENERATIONS = false; properties = [];
+    expect = step_property(State::objects_never_change); }
 model drop_before_reading {
     ..storage_in_r2;
     const READ_BACK_BEFORE_DROP = false;
     invariants = [State::reads_are_faithful, State::no_record_lost];
+    properties = [];
     expect = invariant(State::reads_are_faithful);
 }
 model no_checkpoint { ..storage_in_r2; const CHECKPOINTS = false; expect = property(State::translation_catches_up); }

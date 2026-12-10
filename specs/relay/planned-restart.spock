@@ -318,9 +318,11 @@ model unplanned_crash {
     const CRASH_ONLY = true;
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model skips_goodbye {
     ..planned_restart;
     const ANNOUNCE_RESTART = false;
+    properties = [];
     expect = invariant(State::planned_stops_look_planned);
 }
 model restart_without_grace {
@@ -331,5 +333,6 @@ model restart_without_grace {
 model accepts_stale_presence {
     ..planned_restart;
     const NOTICES_IN_ORDER = false;
+    properties = [];
     expect = step_property(State::presence_never_goes_back);
 }

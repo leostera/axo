@@ -516,14 +516,17 @@ model one_record { ..safe; const SEED = 1; }
 model two_records { ..safe; const SEED = 2; }
 model cached_head { ..two_records; const TAB_HAS_SEED = true; }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model read_after_append {
     ..cached_head;
     const PUSH_FROM_APPEND = false;
+    properties = [];
     expect = invariant(State::readsOnlyAfterForgetting);
 }
 model read_at_head {
     ..cached_head;
     const OPEN_AT_HEAD = false;
+    properties = [];
     expect = step_property(State::opensAtHeadReadNothing);
 }
 model no_retry {
@@ -534,6 +537,7 @@ model no_retry {
 model stale_open {
     ..two_records;
     const STALE_READS_ARE_REDONE = false;
+    properties = [];
     expect = invariant(State::noStaleOpen);
 }
 model no_cut_recovery {
@@ -544,15 +548,18 @@ model no_cut_recovery {
 model unfenced_head {
     ..safe;
     const FENCE_ON_VERIFY = false;
+    properties = [];
     expect = invariant(State::verifiedHeadFencesOldWrites);
 }
 model unswept_rows {
     ..safe;
     const SWEEP_STALE_ROWS = false;
+    properties = [];
     expect = invariant(State::helloSweepsRows);
 }
 model stale_progress {
     ..one_record;
     const TAB_DROPS_RECORDED_PROGRESS = false;
+    properties = [];
     expect = invariant(State::progressEndsWithItsRecord);
 }

@@ -247,8 +247,14 @@ model safe {
     deadlock = false;
 }
 
-model unsealed { ..safe; const SEALED_CALLBACKS = false; expect = invariant(State::codeNeverInTheCloud); }
-model unchecked_connection { ..safe; const OWNER_ON_CONNECT = false; expect = invariant(State::codeOnlyToTheOpener); }
-model not_once { ..safe; const ONCE = false; expect = invariant(State::oneCallbackPerRequest); }
-model current_holder_as_opener { ..safe; const OPENER_FROM_OUTPUT = false; expect = invariant(State::codeOnlyToTheOpener); }
-model callback_in_result { ..safe; const OUTCOME_ONLY = false; expect = invariant(State::codeOnlyToTheOpener); }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
+model unsealed { ..safe; const SEALED_CALLBACKS = false; properties = [];
+    expect = invariant(State::codeNeverInTheCloud); }
+model unchecked_connection { ..safe; const OWNER_ON_CONNECT = false; properties = [];
+    expect = invariant(State::codeOnlyToTheOpener); }
+model not_once { ..safe; const ONCE = false; properties = [];
+    expect = invariant(State::oneCallbackPerRequest); }
+model current_holder_as_opener { ..safe; const OPENER_FROM_OUTPUT = false; properties = [];
+    expect = invariant(State::codeOnlyToTheOpener); }
+model callback_in_result { ..safe; const OUTCOME_ONLY = false; properties = [];
+    expect = invariant(State::codeOnlyToTheOpener); }

@@ -232,18 +232,22 @@ model archived_in_the_cloud {
     properties = [State::reopen_opens];
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model evict_unconfirmed {
     ..archived_in_the_cloud;
     const CONFIRMED_WHOLE = false;
+    properties = [];
     expect = invariant(State::nothing_lost);
 }
 model delete_before_recording {
     ..archived_in_the_cloud;
     const RECORD_BEFORE_DELETE = false;
+    properties = [];
     expect = invariant(State::deleted_is_recorded);
 }
 model evict_while_reopening {
     ..archived_in_the_cloud;
     const KEEP_WHILE_REOPENING = false;
+    properties = [];
     expect = invariant(State::reopen_not_undone);
 }

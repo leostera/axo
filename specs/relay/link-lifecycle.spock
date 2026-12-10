@@ -89,9 +89,11 @@ model unlink {
     properties = [State::owner_finishes_without_receipt];
 }
 
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model early_ack {
     ..unlink;
     const ACK_ON_COMMIT = true;
+    properties = [];
     expect = invariant(State::success_means_unlinked);
 }
 

@@ -188,14 +188,17 @@ model stored_before_atxf {
     ..atxf_records;
     init = State::init_before_atxf;
 }
+// Safety counterexamples stop before liveness; positive models retain progress checks.
 model resume_without_read_back {
     ..atxf_records;
     const READ_BACK = false;
+    properties = [];
     expect = invariant(State::faithful);
 }
 model cut_without_reset {
     ..atxf_records;
     const CUTS_RESTART = false;
+    properties = [];
     expect = invariant(State::faithful);
 }
 model missing_alarm {
