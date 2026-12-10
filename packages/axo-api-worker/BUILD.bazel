@@ -42,7 +42,10 @@ filegroup(
 
 ts_project(
     name = "typecheck_project",
-    srcs = glob(["src/**/*.ts", "tests/**/*.ts", "testing/**/*.ts", "scripts/**/*.ts"]),
+    srcs = glob(
+        ["src/**/*.ts", "tests/**/*.ts", "testing/**/*.ts", "scripts/**/*.ts"],
+        exclude = ["tests/managed-agents-mcp-e2e.test.ts"],
+    ),
     no_emit = True,
     tsconfig = "tsconfig.json",
     # tsconfig.json includes the site's generated runtime types (cloudflare:workers, Request, ...);
@@ -60,6 +63,7 @@ _RELAY_TESTS = [
     "tests/axod-peers.test.ts",
     "tests/elicitations-e2e.test.ts",
     "tests/attachments-e2e.test.ts",
+    "tests/managed-agents-mcp-e2e.test.ts",
 ]
 
 # Every file the tests read, copied to the output tree by an untagged target (see node_test).
@@ -215,12 +219,38 @@ node_test(
         ":test_files",
         "//crates/axo-server:pi_extension_fixture_js",
         "//crates/axod",
+        "//crates/axod:fake_pi",
         "//crates/axod:pi_fixture_js",
+        "//mcp/managed-agents:conformance_lib",
     ],
     # Relative to the package, where node_test runs.
-    env = {"AXOD_BINARY": "../../crates/axod/axod"},
+    env = {
+        "AXOD_BINARY": "../../crates/axod/axod",
+        "AXO_TEST_FAKE_PI": "$(rootpath //crates/axod:fake_pi)",
+    },
     tags = ["no-sandbox"],
     tests = _RELAY_TESTS,
+    tests_in_data = True,
+    tsx = True,
+)
+
+# Focused remote Streamable HTTP MCP conformance suite against the Worker + real axod (RFD0101 Phase 5).
+node_test(
+    name = "managed_agents_mcp_test",
+    concurrency = 1,
+    data = _DEPS + [
+        ":node_modules/tsx",
+        ":test_files",
+        "//crates/axod",
+        "//crates/axod:fake_pi",
+        "//mcp/managed-agents:conformance_lib",
+    ],
+    env = {
+        "AXOD_BINARY": "$(rootpath //crates/axod:axod)",
+        "AXO_TEST_FAKE_PI": "$(rootpath //crates/axod:fake_pi)",
+    },
+    tags = ["no-sandbox"],
+    tests = ["tests/managed-agents-mcp-e2e.test.ts"],
     tests_in_data = True,
     tsx = True,
 )

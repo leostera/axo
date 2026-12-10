@@ -86,10 +86,10 @@ specs/agents/managed-agents.spock        Spock formal model + negative controls
 
 ## Phase 5: Remote MCP over relay
 
-- [ ] Expose per-host Streamable HTTP MCP endpoint with OAuth on `packages/axo-api-worker`.
-- [ ] Forward opaque `axo.remote.mcp` frames with caller identity over the existing host relay socket.
-- [ ] Handle `axo.remote.mcp` in `axod` via `axo-mcp` as a `Remote` principal (never elevating to `Person` for RFD0077 answers unless authenticated as the person).
-- [ ] Mount in `mcpfs` as `servers/axo` and pass conformance over HTTP.
+- [x] Expose per-host Streamable HTTP MCP endpoint with OAuth (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `POST /api/v1/account/hosts/:host/mcp`) on `packages/axo-api-worker`.
+- [x] Forward opaque `axo.remote.mcp` frames with caller identity over the existing host relay socket.
+- [x] Handle `axo.remote.mcp` in `axod` via `axo-mcp` definitions & `agents::service` as a `Remote(account, client)` principal (never elevating to `Person` for RFD0077 answers).
+- [x] Pass `mcp/managed-agents/conformance` over Streamable HTTP against the Worker + real `axod` (`//packages/axo-api-worker:managed_agents_mcp_test`: 13/13 scenarios, 0 skips). *(Note: mounting live in `mcpfs` as `servers/axo` awaits production deploy.)*
 
 ## Phase 6: Breadth and clean-up
 

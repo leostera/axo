@@ -812,6 +812,40 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   /**
+   * Forwards one opaque MCP JSON-RPC 2.0 frame (`axo.remote.mcp`) to the paired host daemon as
+   * `Principal::Remote { account_id, client_id }` (RFD0101 Phase 5).
+   *
+   * Targets the live `(host_id, host_generation)` on the active daemon socket and sends once
+   * with no retry: callers retry with their idempotency `requestId` when `retry: "unknown"`.
+   */
+  async mcpCall(input: {
+    accountId: string;
+    clientId: string;
+    frame: unknown;
+    deadlineMs: number;
+  }): Promise<HostCommandOutcome> {
+    const identity = this.identity();
+    const active = identity ? this.active(identity.host_id) : undefined;
+    if (!identity || !active || !active.route.ready || !active.route.generation) {
+      recordApiEvent({ event: "host_call", outcome: "offline" });
+      return { error: { code: -32005, message: "Host offline; nothing sent" } };
+    }
+    return this.callHost({
+      method: "axo.remote.mcp",
+      params: {
+        target: {
+          hostId: identity.host_id,
+          hostGeneration: active.route.generation,
+        },
+        accountId: input.accountId,
+        clientId: input.clientId,
+        frame: input.frame,
+      },
+      deadlineMs: input.deadlineMs,
+    });
+  }
+
+  /**
    * An `axo.apps.*` call from the daemon goes to the account unchanged, and its outcome
    * back to the daemon. It is awaited without holding the socket: other messages keep flowing
    * while a slow one (an execute) runs.

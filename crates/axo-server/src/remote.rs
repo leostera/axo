@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axo_ipc::peer::Caller;
 use axo_ipc::{Extension, Only, TypedMethods};
+use axo_managed_agents::{ErrorCode, ManagedError, Principal};
 use axo_protocol::commands::{CommandId, EntryId, StopTarget};
 use axo_protocol::rpc::error_code::{
     BUSY, INVALID_PARAMS, NOT_FOUND, REFUSED, STALE_HOST, TIMED_OUT,
@@ -422,6 +423,292 @@ impl Extension for Remote {
                 })
             },
         );
+        // Remote MCP (`dev.leostera.mcp/managed-agents`, RFD0101 Phase 5): accepts an opaque
+        // MCP JSON-RPC 2.0 frame forwarded over the relay with caller identity, answers using
+        // `axo_mcp`'s canonical managed-agents definitions and `crate::agents::service` under
+        // `Principal::Remote { account_id, client_id }` (never elevating to `Principal::Person`).
+        add(
+            handler,
+            core,
+            "axo.remote.mcp",
+            |core, request: RemoteMcpParams| async move {
+                if request.account_id.is_empty()
+                    || request.client_id.is_empty()
+                    || request.account_id.contains(':')
+                    || request.client_id.contains(':')
+                {
+                    return Err(invalid());
+                }
+                let principal = Principal::Remote {
+                    account_id: request.account_id,
+                    client_id: request.client_id,
+                };
+                Ok(handle_remote_mcp(&core, &principal, &request.frame).await)
+            },
+        );
+    }
+}
+
+async fn handle_remote_mcp(core: &Arc<Core>, principal: &Principal, frame: &Value) -> Value {
+    let Some(id) = frame.get("id") else {
+        return serde_json::json!({ "accepted": true });
+    };
+    let method = frame["method"].as_str().unwrap_or_default();
+    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+    let response = match method {
+        "initialize" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": axo_mcp::MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "experimental": axo_mcp::managed_extensions_block(),
+                },
+                "serverInfo": { "name": "axo", "version": axo_mcp::server_version() },
+            }
+        }),
+        "server/discover" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": axo_mcp::MCP_PROTOCOL_VERSION_2026,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "extensions": axo_mcp::managed_extensions_block(),
+                },
+                "serverInfo": { "name": "axo", "version": axo_mcp::server_version() },
+            }
+        }),
+        "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "tools": axo_mcp::managed_agent_tool_declarations() },
+        }),
+        "tools/call" => remote_mcp_tool_call(core, principal, id, &params).await,
+        "tasks/get" => remote_mcp_task_get(core, principal, id, &params).await,
+        "tasks/cancel" => remote_mcp_task_cancel(core, principal, id, &params).await,
+        "tasks/list" => remote_mcp_task_list(core, principal, id, &params).await,
+        other => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") },
+        }),
+    };
+    serde_json::json!({ "response": response })
+}
+
+async fn remote_mcp_tool_call(
+    core: &Arc<Core>,
+    principal: &Principal,
+    id: &Value,
+    params: &Value,
+) -> Value {
+    use crate::agents::service;
+
+    let name = params["name"].as_str().unwrap_or_default();
+    let args = match params.get("arguments") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::Null) | None => serde_json::json!({}),
+        Some(_) => {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": "arguments must be an object" },
+            });
+        }
+    };
+    let task_mode = params.get("task").is_some_and(Value::is_object);
+
+    let result: Result<Value, ManagedError> = match name {
+        "agents_list" => match serde_json::from_value::<service::ListParams>(args) {
+            Ok(req) => service::list(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+        },
+        "agents_get" => match serde_json::from_value::<service::GetParams>(args) {
+            Ok(req) => service::get(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::UnknownAgent, e.to_string())),
+        },
+        "agents_create" => match serde_json::from_value::<service::CreateParams>(args) {
+            Ok(req) => service::create(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+        },
+        "agents_prompt" => match serde_json::from_value::<service::PromptParams>(args) {
+            Ok(req) => service::prompt(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+        },
+        "agents_submission" => match serde_json::from_value::<service::SubmissionParams>(args) {
+            Ok(req) => service::submission(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::UnknownSubmission, e.to_string())),
+        },
+        "agents_history" => match serde_json::from_value::<service::HistoryParams>(args) {
+            Ok(req) => service::history(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+        },
+        "agents_cancel" => match serde_json::from_value::<service::CancelParams>(args) {
+            Ok(req) => service::cancel(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+        },
+        "agents_delete" => match serde_json::from_value::<service::DeleteParams>(args) {
+            Ok(req) => service::delete(core, principal, req).await,
+            Err(e) => Err(ManagedError::new(ErrorCode::Unsupported, e.to_string())),
+        },
+        other => {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": format!("unknown tool: {other}") },
+            });
+        }
+    };
+
+    match result {
+        Ok(ok) => {
+            if name == "agents_prompt" && task_mode {
+                let Some(submission) = ok.get("submission") else {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "missing submission in agents_prompt reply" },
+                    });
+                };
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": axo_mcp::create_task_result(submission),
+                });
+            }
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": ok.to_string() }],
+                    "structuredContent": ok,
+                },
+            })
+        }
+        Err(error) => {
+            let envelope = serde_json::json!({ "error": error });
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": true,
+                    "content": [{ "type": "text", "text": envelope.to_string() }],
+                    "structuredContent": envelope,
+                },
+            })
+        }
+    }
+}
+
+async fn remote_mcp_task_get(
+    core: &Arc<Core>,
+    principal: &Principal,
+    id: &Value,
+    params: &Value,
+) -> Value {
+    let Some(task_id) = params["taskId"].as_str().filter(|s| !s.is_empty()) else {
+        return serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "taskId is required" },
+        });
+    };
+    match crate::agents::service::task_get(
+        core,
+        principal,
+        crate::agents::service::TaskParams {
+            task_id: task_id.to_owned(),
+        },
+    )
+    .await
+    {
+        Ok(ok) => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": axo_mcp::task_get_result(&ok["submission"]),
+        }),
+        Err(err) => {
+            let code = if err.code == ErrorCode::UnknownSubmission { -32602 } else { -32603 };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": err.message },
+            })
+        }
+    }
+}
+
+async fn remote_mcp_task_cancel(
+    core: &Arc<Core>,
+    principal: &Principal,
+    id: &Value,
+    params: &Value,
+) -> Value {
+    let Some(task_id) = params["taskId"].as_str().filter(|s| !s.is_empty()) else {
+        return serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "taskId is required" },
+        });
+    };
+    match crate::agents::service::task_cancel(
+        core,
+        principal,
+        crate::agents::service::TaskParams {
+            task_id: task_id.to_owned(),
+        },
+    )
+    .await
+    {
+        Ok(ok) => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": axo_mcp::task_get_result(&ok["submission"]),
+        }),
+        Err(err) => {
+            let code = if err.code == ErrorCode::UnknownSubmission { -32602 } else { -32603 };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": err.message },
+            })
+        }
+    }
+}
+
+async fn remote_mcp_task_list(
+    core: &Arc<Core>,
+    principal: &Principal,
+    id: &Value,
+    params: &Value,
+) -> Value {
+    let limit = params["limit"].as_u64().map(|n| n as usize);
+    match crate::agents::service::task_list(
+        core,
+        principal,
+        crate::agents::service::TaskListParams { limit },
+    )
+    .await
+    {
+        Ok(ok) => {
+            let tasks = ok["submissions"]
+                .as_array()
+                .map(|items| items.iter().map(axo_mcp::task_summary_item).collect::<Vec<_>>())
+                .unwrap_or_default();
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tasks": tasks },
+            })
+        }
+        Err(err) => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": err.message },
+        }),
     }
 }
 
@@ -611,6 +898,11 @@ impl ForkPlanParams {
 params! {
     AgentsParams {}
     AgentModelsParams { agent: axo_agent::AgentKind }
+    RemoteMcpParams {
+        account_id: String,
+        client_id: String,
+        frame: Value,
+    }
     SessionTargetParams { session_id: SessionId }
     ForkPlanParams {
         source_host_id: String,

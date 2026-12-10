@@ -13,6 +13,11 @@ import { readWidget } from "../assets/widgets";
 import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
+import {
+  serveHostManagedAgentsMcp,
+  serveOAuthAuthorizationServer,
+  serveOAuthProtectedResource,
+} from "./managed-agents-mcp";
 
 type Api = { Bindings: Env };
 const app = new Hono<Api>();
@@ -64,6 +69,11 @@ app.use("/api/v1/*", corsMiddleware);
 
 // What is live, for continuous delivery's check after a deploy (tools/cd). No account, no storage.
 app.get("/api/health", () => Response.json({ ok: true, build: BUILD }, { headers: { "Cache-Control": "no-store" } }));
+
+// OAuth 2.0 discovery for MCP clients (RFC 9728 + RFC 8414, RFD0101 Phase 5).
+app.all("/.well-known/oauth-protected-resource", context => serveOAuthProtectedResource(context.req.raw));
+app.all("/.well-known/oauth-protected-resource/*", context => serveOAuthProtectedResource(context.req.raw));
+app.all("/.well-known/oauth-authorization-server", context => serveOAuthAuthorizationServer(context.req.raw));
 
 app.all("/api/auth/cloudflare/start", context =>
   startLogin(
@@ -245,6 +255,16 @@ app.all("/api/v1/account/client", context =>
 
 app.all("/api/v1/account/hosts/:host/client", context =>
   upgradeHostClient(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    context.req.param("host"),
+  ),
+);
+
+app.all("/api/v1/account/hosts/:host/mcp", context =>
+  serveHostManagedAgentsMcp(
     context.req.raw,
     context.env,
     authExports((context.executionCtx as ExecutionContext).exports),

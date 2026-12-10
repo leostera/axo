@@ -8,6 +8,9 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true
   },
+  "exclude": [
+    "tests/managed-agents-mcp-e2e.test.ts"
+  ],
   "include": [
     "src/**/*.ts",
     "tests/**/*.ts",

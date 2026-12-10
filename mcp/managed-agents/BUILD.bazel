@@ -21,6 +21,13 @@ js_library(
         "conformance/suite.ts",
         "conformance/cli.ts",
     ],
+    types = [
+        "conformance/client.ts",
+        "conformance/fake-server.ts",
+        "conformance/suite.ts",
+        "conformance/cli.ts",
+        "schema/draft/schema.ts",
+    ],
     deps = [
         ":spec",
         "//:node_modules/zod",

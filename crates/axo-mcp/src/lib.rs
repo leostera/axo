@@ -30,8 +30,13 @@ pub mod brief;
 mod calls;
 
 /// The MCP revision this server implements; newer clients negotiate down to it.
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
-const MCP_PROTOCOL_VERSION_2026: &str = "2026-07-28";
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const MCP_PROTOCOL_VERSION_2026: &str = "2026-07-28";
+
+/// The axod build version reported in MCP `serverInfo.version`.
+pub fn server_version() -> &'static str {
+    BUILD_NUMBER
+}
 const TASK_TTL_MS: u64 = 86_400_000;
 const TASK_POLL_INTERVAL_MS: u64 = 1_000;
 /// A prompt can wait for Pi's bridge for a few seconds; nothing else takes this long.
@@ -72,18 +77,24 @@ fn is_managed_agent_tool(name: &str) -> bool {
     MANAGED_AGENT_TOOLS.contains(&name)
 }
 
-fn managed_extensions_block() -> Value {
+pub fn managed_extensions_block() -> Value {
     json!({
         axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(),
         axo_managed_agents::TASKS_EXTENSION_ID: {}
     })
 }
 
+/// Tool declarations for the `dev.leostera.mcp/managed-agents` surface (used by both unbound
+/// local `axod mcp` and remote `axo.remote.mcp`).
+pub fn managed_agent_tool_declarations() -> Vec<Value> {
+    offered_tools(false).map(tool_declaration).collect()
+}
+
 fn is_terminal_submission_state(state: &str) -> bool {
     matches!(state, "completed" | "cancelled" | "failed" | "dropped")
 }
 
-fn create_task_result(submission: &Value) -> Value {
+pub fn create_task_result(submission: &Value) -> Value {
     let state = submission["state"].as_str().unwrap_or("queued");
     json!({
         "resultType": "task",
@@ -96,7 +107,7 @@ fn create_task_result(submission: &Value) -> Value {
     })
 }
 
-fn task_get_result(submission: &Value) -> Value {
+pub fn task_get_result(submission: &Value) -> Value {
     let state = submission["state"].as_str().unwrap_or("queued");
     if is_terminal_submission_state(state) {
         let structured = json!({ "submission": submission });
@@ -114,7 +125,7 @@ fn task_get_result(submission: &Value) -> Value {
     }
 }
 
-fn task_summary_item(submission: &Value) -> Value {
+pub fn task_summary_item(submission: &Value) -> Value {
     let state = submission["state"].as_str().unwrap_or("queued");
     json!({
         "taskId": submission["id"],
