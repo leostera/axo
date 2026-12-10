@@ -98,6 +98,9 @@ and grants no attachment authority; existing unsigned-outsider regressions stay 
 managed caller never gains a foreign grant through creation. Bare `axo` therefore
 still creates and attaches without a chooser or approval dialog.
 
+*Superseded by [RFD0100](RFD0100-attach-on-this-mac-without-asking.md): a terminal on this
+Mac outside every Session is granted without asking; the rest of this section stands.*
+
 A new `axo attach` process requests `axo.terminal.authorize` and waits for the
 person's explicit Axo-device approval. That answer authorizes this process and
 Session only. Managed callers retain own-Session attachment and cannot enroll for

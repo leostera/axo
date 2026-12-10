@@ -1,7 +1,7 @@
 # RFD0098 - Axo: CLI resume and transcript import
 
 - Feature Name: `cli-resume-and-transcript-import`
-- Status: Implemented (unreleased; qualification in progress)
+- Status: Implemented (released in 0.109; attachment approval superseded by RFD0100)
 - Author: leostera
 - Start Date: 2026-12-08
 - Document Type: Implementation snapshot

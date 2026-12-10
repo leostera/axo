@@ -1,7 +1,7 @@
 # RFD0099 - Axo: a menu bar companion instead of a terminal app
 
 - Feature Name: `mac-menu-bar-companion`
-- Status: Implemented (unreleased; qualification in progress)
+- Status: Implemented (released in 0.110)
 - Author: leostera
 - Start Date: 2026-12-09
 - Document Type: Implementation snapshot
@@ -47,8 +47,8 @@ An experiment (`exp/headless-axo`) measured both removals from 0.109, each built
 - **Sessions window** (Dock click, menu): open Sessions, status, waiting questions; double-click
   opens in Ghostty, the context menu copies the attach command.
 
-Opening an existing Session runs `axo attach <id>` in a new Ghostty window, which asks for
-approval as before; a new Session runs `axo` in the folder, which creates and attaches without
+Opening an existing Session runs `axo attach <id>` in a new Ghostty window, which attaches
+without asking (RFD0100); a new Session runs `axo` in the folder, which creates and attaches without
 asking (RFD0097). Without Ghostty installed, Axo says so; `axo` works in any terminal.
 
 ## Reference
