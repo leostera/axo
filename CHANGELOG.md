@@ -8,6 +8,12 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.111 (Mac app build 380, axod 125)
+
+- `axo attach`, `axo resume`, the attach picker and opening a Session from ⌥Space, Spotlight or the Sessions window now attach immediately. Axo no longer asks you on a device before a terminal on the same Mac attaches to one of its open Sessions.
+- Unchanged: an agent inside one Session still cannot attach to another, attaching never answers your questions, and risky actions still ask you on an Axo device (RFD0100).
+- Mac only. Windows, Linux, iPhone/iPad, Watch and web are unchanged and are not republished.
+
 ## 0.110 (Mac app build 379, axod 124)
 
 - Axo.app is now a menu bar companion. Work happens in your own terminal with `axo`, `axo attach` and `axo resume`; the app no longer draws terminals. It keeps approvals, setup and permissions, Settings, Remote Access pairing and updates, plus a Sessions window.
