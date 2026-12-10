@@ -1,12 +1,15 @@
 //! Narrow external-terminal attachment grants, never signed-app/person or agent authority.
+//!
+//! A terminal on this Mac is the person's (RFD0100): any process of the person's own user
+//! that runs in no Session attaches to an open local Session without asking. Such a process
+//! could already create a Session and attach to it, read transcripts on disk and run Pi
+//! itself, so a question would protect nothing it could not reach anyway. What stays
+//! narrow: a Session's own processes never attach to another Session; a grant is bound to
+//! one process birth and Session, is not general RPC input, and never answers questions.
 use crate::core::{Core, lock};
 use axo_agent::process::ProcessIdentity;
 use axo_ipc::peer::Peer;
-use axo_protocol::{
-    SessionId, SessionRecord,
-    elicitation::{Asker, ElicitationAction, RequestElicitation},
-    rpc,
-};
+use axo_protocol::{SessionId, SessionRecord, rpc};
 use std::sync::{Arc, Mutex};
 
 const LIMIT: usize = 256;
@@ -136,7 +139,9 @@ pub(crate) fn follow(core: &Core, previous: SessionId) -> Option<SessionRecord> 
     core.catalog.record(imported)
 }
 
-/// An existing Session requires an explicit human answer, bound to this exact process birth.
+/// `axo.terminal.authorize`: a Session's own processes may attach only to it; any other
+/// process of this user on this Mac is granted the open local Session without a question,
+/// bound to its exact process birth.
 pub(crate) async fn authorize(
     core: Arc<Core>,
     session: SessionId,
@@ -155,17 +160,6 @@ pub(crate) async fn authorize(
         } else {
             Err(crate::callers::not_that_session())
         };
-    }
-    if core.terminal_clients.permits(process, session) {
-        return Ok(rpc::WriteAccepted { accepted: true });
-    }
-    let outcome = core.questions.request(core.as_ref(),RequestElicitation {
-        session_id: session, title: Some("Allow terminal attachment".into()),
-        message: format!("Allow terminal process {} to read and type into Session {session}? This permits this process only, until it exits; it does not authorize other Sessions or human answers.",process.pid),
-        asked_by: Asker::Agent,
-    },std::time::Duration::from_millis(axo_protocol::elicitation::TIMEOUT_MS)).await?;
-    if outcome.action != ElicitationAction::Accept || !core.registry.contains(session) {
-        return Err(crate::callers::not_that_session());
     }
     if !register(core, process, session).await {
         return Err(crate::handlers::invalid_params(

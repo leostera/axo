@@ -73,24 +73,32 @@ model stopping_on_detach {
     ..terminal_cli; next = State::unsafeDetach; expect = invariant;
 }
 
-// Two process identities and Sessions. An attachment grant is not human authority.
+// Two process identities and Sessions. A process of the person's user on this Mac that runs
+// in no Session attaches without asking (RFD0100); a Session's own processes never gain
+// another Session's attachment. An attachment grant is exact and is not human authority.
 struct Authority {
-    grant: Bool, consent: Bool, creator: Bool, used: Bool, answered: Bool,
+    grant: Bool, managed: Bool, grantedManaged: Bool, used: Bool, answered: Bool,
     peerPid: Int, peerBirth: Int, peerSession: Int,
     usedPid: Int, usedBirth: Int, usedSession: Int,
 }
 impl Authority {
     action init() -> Authority {
-        Authority { grant:false, consent:false, creator:false, used:false, answered:false,
+        Authority { grant:false, managed:false, grantedManaged:false, used:false, answered:false,
             peerPid:1, peerBirth:1, peerSession:1, usedPid:0, usedBirth:0, usedSession:0 }
     }
-    action create(self) -> Authority {
-        require !self.grant && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
-        Self {..self,grant:true,creator:true}
+    // The caller runs under another Session's pane.
+    action insidePane(self) -> Authority {
+        require !self.grant && !self.managed;
+        Self {..self,managed:true}
     }
-    action accepted(self) -> Authority {
-        require !self.grant && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
-        Self {..self,grant:true,consent:true}
+    // Creating, importing or attaching from a terminal outside every Session.
+    action local(self) -> Authority {
+        require !self.grant && !self.managed && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
+        Self {..self,grant:true,grantedManaged:false}
+    }
+    action managedGrant(self) -> Authority {
+        require !self.grant && self.managed && self.peerPid == 1 && self.peerBirth == 1 && self.peerSession == 1;
+        Self {..self,grant:true,grantedManaged:true}
     }
     action child(self) -> Authority { require self.peerPid == 1; Self {..self,peerPid:2} }
     action reusedPid(self) -> Authority { require self.peerBirth == 1; Self {..self,peerBirth:2} }
@@ -105,19 +113,21 @@ impl Authority {
     }
     action answerAsPerson(self) -> Authority { require self.grant; Self {..self,answered:true} }
     action next(self) -> Authority {
-        any {self.create(),self.accepted(),self.child(),self.reusedPid(),self.foreignSession(),self.attach()}
+        any {self.insidePane(),self.local(),self.child(),self.reusedPid(),self.foreignSession(),self.attach()}
     }
     action unsafeIdentity(self) -> Authority { any {self.next(),self.weakIdentity()} }
     action unsafePerson(self) -> Authority { any {self.next(),self.answerAsPerson()} }
+    action unsafeManaged(self) -> Authority { any {self.next(),self.managedGrant()} }
     fn exactScope(self) -> Bool {
         !self.used || (self.usedPid == 1 && self.usedBirth == 1 && self.usedSession == 1)
     }
-    fn receiptOrHuman(self) -> Bool { !self.grant || self.creator || self.consent }
+    fn outsideEverySession(self) -> Bool { !self.grant || !self.grantedManaged }
     fn notThePerson(self) -> Bool { !self.answered }
 }
 model terminal_authority {
     init=Authority::init; next=Authority::next;
-    invariants=[Authority::exactScope,Authority::receiptOrHuman,Authority::notThePerson]; deadlock=false;
+    invariants=[Authority::exactScope,Authority::outsideEverySession,Authority::notThePerson]; deadlock=false;
 }
 model pid_or_session_only_grant { ..terminal_authority; next=Authority::unsafeIdentity; expect=invariant; }
 model terminal_grant_answers_human_questions { ..terminal_authority; next=Authority::unsafePerson; expect=invariant; }
+model managed_session_attaches_elsewhere { ..terminal_authority; next=Authority::unsafeManaged; expect=invariant; }

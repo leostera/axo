@@ -30,7 +30,7 @@ fn raw(axod: &Axod, line: &str) -> Value {
 const NOT_THAT_SESSION: i64 = -32099;
 
 #[test]
-fn terminal_authorization_preserves_managed_session_and_human_answer_boundaries() {
+fn local_terminals_attach_without_asking_but_managed_sessions_never_attach_elsewhere() {
     let axod = Axod::start();
     let source = axod.new_session();
     let target = axod.new_session();
@@ -78,6 +78,24 @@ fn terminal_authorization_preserves_managed_session_and_human_answer_boundaries(
             .code,
         NOT_THAT_SESSION,
         "creating another Session must not confer its attachment authority on a managed agent"
+    );
+    // A process of this user on this Mac in no Session attaches without asking (RFD0100).
+    for session in [&source["id"], &target["id"], &created["id"]] {
+        assert_eq!(
+            axod.ok("axo.terminal.authorize", json!({"sessionId":session}))["accepted"],
+            true
+        );
+    }
+    let target = axod.wait_for_pi(&target);
+    let target_pi = support::pane(&target, "pi");
+    assert_eq!(
+        axod.err(
+            "axo.terminal.input",
+            json!({"sessionId":target["id"],"shellId":target_pi["id"],"sequence":1,"data":"eA=="})
+        )
+        .code,
+        NOT_THAT_SESSION,
+        "an attachment grant without asking is still not general RPC input authority"
     );
     assert!(
         axod.ok("axo.elicitation.list", json!({}))["elicitations"]

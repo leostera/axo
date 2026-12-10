@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 
 const QUEUE_LIMIT: usize = 64 * 1024;
 const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTHORIZE_NOTICE_AFTER: Duration = Duration::from_millis(750);
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[H";
 const LEAVE: &[u8] =
     b"\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u\x1b[0m\x1b[?25h\x1b[?1049l";
@@ -251,17 +252,24 @@ async fn prepare(
     let record = match selected {
         Some(record) => {
             let id = record.id;
-            terminal.notice(&format!(
-                "Waiting for permission to attach to Session {id}; answer on an Axo device.\r\n"
-            ));
-            let accepted: rpc::WriteAccepted = client
-                .call_typed(
-                    rpc::method::TERMINAL_AUTHORIZE,
-                    serde_json::json!({"sessionId":id}),
-                )
-                .await?;
+            // A terminal on this Mac attaches without asking (RFD0100). Only an older axod
+            // still asks the person; say so if it is taking that long, never up front.
+            let authorize = client.call_typed::<rpc::WriteAccepted>(
+                rpc::method::TERMINAL_AUTHORIZE,
+                serde_json::json!({"sessionId":id}),
+            );
+            tokio::pin!(authorize);
+            let accepted = tokio::select! {
+                accepted = &mut authorize => accepted,
+                () = tokio::time::sleep(AUTHORIZE_NOTICE_AFTER) => {
+                    terminal.notice(&format!(
+                        "Waiting for axod to allow attaching to Session {id}; an older axod asks on an Axo device.\r\n"
+                    ));
+                    authorize.await
+                }
+            }?;
             if !accepted.accepted {
-                return Err(Failure::transport("terminal attachment was not approved"));
+                return Err(Failure::transport("axod refused this terminal attachment"));
             }
             record
         }

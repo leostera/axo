@@ -300,28 +300,21 @@ fn linked_echo() -> (support::hub::FakeHub, support::Axod, Value) {
     (hub, daemon, target)
 }
 
-fn approve_attachment(
-    daemon: &support::Axod,
-    hub: &support::hub::FakeHub,
-    target: &Value,
-    expected: &str,
-) {
-    let question = daemon.wait_for("scoped terminal permission", || {
+/// A terminal on this Mac attaches without asking the person anything (RFD0100), even with
+/// a linked account whose devices could answer.
+fn asked_nothing(daemon: &support::Axod) {
+    assert!(
         daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
-            .as_array()?
-            .first()
-            .cloned()
-    });
-    assert_eq!(question["sessionId"], expected);
-    hub.ok(
-        "axo.elicitation.resolve",
-        serde_json::json!({"target":target,"elicitationId":question["id"],"action":"accept"}),
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "attaching on this Mac must not ask the person"
     );
 }
 
 #[test]
 fn resume_finds_latest_created_in_cwd_without_creating_or_replacing_the_agent() {
-    let (hub, daemon, target) = linked_echo();
+    let (_hub, daemon, _target) = linked_echo();
     let folder = daemon.home().join("resume-project");
     std::fs::create_dir(&folder).unwrap();
     let old = daemon.ok("axo.session.create", serde_json::json!({"folder":folder}));
@@ -334,9 +327,9 @@ fn resume_finds_latest_created_in_cwd_without_creating_or_replacing_the_agent() 
     let id = newest["id"].as_str().unwrap();
     let pid = pi(&newest)["processId"].clone();
     let mut terminal = Terminal::start(&daemon, &folder, &["resume"]);
-    approve_attachment(&daemon, &hub, &target, id);
     terminal.sees(format!("Axo Session {id}").as_bytes());
     terminal.ready();
+    asked_nothing(&daemon);
     terminal.send(b"resumed-same-process");
     terminal.sees(b"resumed-same-process");
     terminal.send(b"\x1dd");
@@ -363,7 +356,7 @@ fn resume_finds_latest_created_in_cwd_without_creating_or_replacing_the_agent() 
 
 #[test]
 fn attach_picker_searches_before_authorizing_and_cancel_restores_terminal_without_mutation() {
-    let (hub, daemon, target) = linked_echo();
+    let (_hub, daemon, _target) = linked_echo();
     daemon.ok(
         "axo.session.create",
         serde_json::json!({"folder":daemon.home(),"name":"database migration"}),
@@ -377,8 +370,8 @@ fn attach_picker_searches_before_authorizing_and_cancel_restores_terminal_withou
     picker.sees(b"Search: ");
     picker.send(b"Frntsrch\r");
     let id = wanted["id"].as_str().unwrap();
-    approve_attachment(&daemon, &hub, &target, id);
     picker.sees(format!("Axo Session {id}").as_bytes());
+    asked_nothing(&daemon);
     picker.send(b"picker-attached");
     picker.sees(b"picker-attached");
     picker.send(b"\x1dd");
@@ -515,7 +508,7 @@ fn bare_axo_creates_once_in_cwd_and_detach_reattaches_the_same_live_agent() {
     );
     hub.wait_until_connected();
     let registration = hub.wait_for_request("axo.host.register");
-    let target = serde_json::json!({"hostId":registration["params"]["hostId"],"hostGeneration":registration["params"]["hostGeneration"]});
+    let _target = serde_json::json!({"hostId":registration["params"]["hostId"],"hostGeneration":registration["params"]["hostGeneration"]});
     let folder = daemon.home().join("project");
     std::fs::create_dir(&folder).unwrap();
     let mut terminal = Terminal::start(&daemon, &folder, &[]);
@@ -568,28 +561,9 @@ fn bare_axo_creates_once_in_cwd_and_detach_reattaches_the_same_live_agent() {
     assert_eq!(daemon.sessions().len(), 1);
     assert_eq!(pi(&daemon.sessions()[0])["processId"], pid);
     let mut second = Terminal::start(&daemon, &folder, &["attach", id]);
-    let question = daemon.wait_for("a scoped terminal permission question", || {
-        daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
-            .as_array()?
-            .first()
-            .cloned()
-    });
-    assert_eq!(question["sessionId"], id);
-    assert!(
-        daemon
-            .call(
-                "axo.elicitation.resolve",
-                serde_json::json!({"elicitationId":question["id"],"action":"accept"})
-            )
-            .is_err(),
-        "terminal grant must not imply human-answer authority"
-    );
-    hub.ok(
-        "axo.elicitation.resolve",
-        serde_json::json!({"target":target,"elicitationId":question["id"],"action":"accept"}),
-    );
     second.ready();
     second.sees(b"replay-marker");
+    asked_nothing(&daemon);
     assert_eq!(daemon.sessions().len(), 1);
     assert_eq!(pi(&daemon.sessions()[0])["processId"], pid);
     // A hangup detaches this renderer, not the daemon's agent.
@@ -764,47 +738,30 @@ fn an_older_daemon_contract_cannot_create_an_unattachable_session() {
 }
 
 #[test]
-fn declined_and_cancelled_attachment_requests_never_grant_control() {
-    let hub = support::hub::FakeHub::start();
-    let daemon = support::Axod::with(support::Options {
-        relay_url: Some(hub.url()),
-        ..Default::default()
-    });
-    daemon.ok(
-        "axo.relay.link",
-        serde_json::json!({"code":support::hub::CODE}),
-    );
-    hub.wait_until_connected();
-    let registration = hub.wait_for_request("axo.host.register");
-    let target = serde_json::json!({"hostId":registration["params"]["hostId"],"hostGeneration":registration["params"]["hostGeneration"]});
+fn attaching_on_this_mac_asks_nothing_and_interrupting_it_changes_nothing() {
+    let (_hub, daemon, _target) = linked_echo();
     let session = daemon.new_session();
     let id = session["id"].as_str().unwrap();
-    let mut declined = Terminal::start(&daemon, &daemon.home(), &["attach", id]);
-    let pending = || {
-        daemon.ok("axo.elicitation.list", serde_json::json!({}))["elicitations"]
-            .as_array()
-            .unwrap()
-            .clone()
-    };
-    let question = daemon.wait_for("terminal permission question", || {
-        pending().first().cloned()
-    });
-    hub.ok(
-        "axo.elicitation.resolve",
-        serde_json::json!({"target":target,"elicitationId":question["id"],"action":"decline"}),
-    );
-    assert_eq!(declined.exit().code(), Some(4));
-    declined.restored();
-    let mut cancelled = Terminal::start(&daemon, &daemon.home(), &["attach", id]);
-    daemon.wait_for("a new permission question", || pending().first().cloned());
-    cancelled.signal(libc::SIGINT);
-    assert_eq!(cancelled.exit().code(), Some(130));
-    cancelled.restored();
-    daemon.wait_for("disconnected question withdrawn", || {
-        pending().is_empty().then_some(())
-    });
+    let session = daemon.wait_for_pi(&session);
+    let mut first = Terminal::start(&daemon, &daemon.home(), &["attach", id]);
+    first.ready();
+    first.send(b"attached-without-asking");
+    first.sees(b"attached-without-asking");
+    asked_nothing(&daemon);
+    first.send(b"\x1dd");
+    assert!(first.exit().success());
+    first.restored();
+    // A second terminal process gets its own attachment, again without a question.
+    let mut second = Terminal::start(&daemon, &daemon.home(), &["attach", id]);
+    second.ready();
+    asked_nothing(&daemon);
+    second.signal(libc::SIGINT);
+    assert_eq!(second.exit().code(), Some(130));
+    second.restored();
+    assert_eq!(daemon.sessions().len(), 1);
     assert_eq!(
         pi(&daemon.sessions()[0])["processId"],
-        pi(&session)["processId"]
+        pi(&session)["processId"],
+        "attaching and detaching never replace the agent"
     );
 }
