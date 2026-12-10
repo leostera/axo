@@ -37,14 +37,6 @@ bazel test //apple/AxoMobile:AxoMobileUITests --test_filter=AxoMobileUITests/tes
 bazel run //apple/AxoMobile:record_snapshots   # after reviewing a change, accept the new screenshots
 ```
 
-The native Mac visual UI suite is interactive and requires an unlocked desktop, Xcode UI Automation authorization, Axo closed, and macOS 14 or later:
-
-```sh
-bazel test //apple/AxoMac:AxoVisualUITestsBazel --test_output=all
-```
-
-The visual suite drives a real terminal surface. Do not run it in a locked session or bypass macOS's UI Automation authorization. Its screenshots and test results are written to local temporary/Bazel output directories.
-
 ### Adding a dependency
 
 Bazel gives each target only what its `BUILD.bazel` lists, so a dependency goes in two places:

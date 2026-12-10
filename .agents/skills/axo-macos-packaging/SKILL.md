@@ -9,7 +9,7 @@ Resolve paths from the Axo root (`../../..`). **Every `bazel build` puts the sig
 
 ## The package
 
-- One signed `dist/Axo.app` built from `//apple/AxoMac:AxoApp` (the `AxoMacMain` entry over the `AxoMac` library; never `AxoMacTestHost`). It embeds `Contents/Helpers/axod`, the Pi extension at `Contents/Resources/AxoPi/`, Ghostty resources/terminfo and the per-user LaunchAgent plist `dev.leostera.axo.axod.plist`. Vanilla Pi is an external runtime dependency.
+- One signed `dist/Axo.app` built from `//apple/AxoMac:AxoApp` (the `AxoMacMain` entry over the `AxoMac` library). It embeds `Contents/Helpers/axod` and `axo`, the Pi extension at `Contents/Resources/AxoPi/`, the vendored xterm-ghostty terminfo and the per-user LaunchAgent plist `dev.leostera.axo.axod.plist`. Vanilla Pi is an external runtime dependency.
 - Signed with the team's Apple Development or Developer ID identity (`apple.team` in `config.json`), hardened runtime and secure timestamp; not notarized. Without one the build signs ad hoc and says so in `bazel-bin/report.txt`, but launchd needs a real signature for the helper. App and helper share a team.
 - The bundled axod is `//crates/axod/release`: axod rebuilt in `opt` mode (`opt-level=3`) and stripped of symbols (`bazel/rust/release.bzl`), about a quarter of the development build's size. Tests and `//crates/axod` stay in `fastbuild` (`opt-level=0`). Its unstripped binary is the `unstripped` output group, for reading panic addresses with `atos`.
 - Minimum macOS is `apple.macos_min` in `config.json` (14.0) for both executables; `//apple/AxoMac:package_test` checks it, the build numbers, the team and the signature against config.
