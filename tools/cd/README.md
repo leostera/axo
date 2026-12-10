@@ -8,7 +8,6 @@ with Cloudflare Workers Builds. Nothing else deploys them.
 | Service | Worker | Serves | Config | Deploys on changes to (`service_paths` in `common.sh`) |
 |---|---|---|---|---|
 | Axo web, API and relay | `axo-public-app` | `axo.leostera.dev` | `sites/axo.leostera.dev/cloudflare.config.ts` | `sites/axo.leostera.dev`, `packages/axo-api-worker`, `packages/axo-api`, `packages/axo-web-app`, `packages/axo-app`, `packages/axo-apps`, `packages/pi-axo`, `assets`, the workspace files, `tools/cd` |
-| AXP specification | `axp-www` | `axp.leostera.dev` | `sites/axp.leostera.dev/cloudflare.config.ts` | `sites/axp.leostera.dev`, `axp`, the workspace files, `tools/cd` |
 
 The web app, the API and the relay are one Worker, so they deploy together, atomically: a
 version serves all three or none.
@@ -75,8 +74,6 @@ build token "axo Workers Builds (tools/cd)":
 
 - `axo-public-app`: root `/sites/axo.leostera.dev`, build `../../tools/cd/build.sh axo`, deploy
   `../../tools/cd/deploy.sh axo`.
-- `axp-www`: root `/sites/axp.leostera.dev`, build `../../tools/cd/build.sh axp`, deploy
-  `../../tools/cd/deploy.sh axp`.
 
 A build by hand: `cf builds create <trigger-uuid> --commit-hash <sha>` (`cf builds triggers list
 --external-script-id <tag>` gives the trigger).

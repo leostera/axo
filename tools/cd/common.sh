@@ -58,13 +58,12 @@ ensure_pnpm() {
 
 # What each service is built from: a change to anything else leaves it as it is.
 service_worker() {
-  case "$1" in axo) echo axo-public-app ;; axp) echo axp-www ;; *) fail "unknown service $1" ;; esac
+  case "$1" in axo) echo axo-public-app ;; *) fail "unknown service $1" ;; esac
 }
 service_paths() {
   local shared="package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json tools/cd"
   case "$1" in
     axo) echo "sites/axo.leostera.dev packages/axo-api-worker packages/axo-api packages/axo-web-app packages/axo-app packages/axo-apps packages/pi-axo assets $shared" ;;
-    axp) echo "sites/axp.leostera.dev axp $shared" ;;
     *) fail "unknown service $1" ;;
   esac
 }

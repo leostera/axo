@@ -6,10 +6,9 @@
 # Nothing here deploys; tools/cd/deploy.sh does, after this succeeds.
 #
 #   tools/cd/build.sh axo   # axo.leostera.dev: the web app, the API and the relay, one Worker
-#   tools/cd/build.sh axp   # axp.leostera.dev: the AXP specification site
 set -euo pipefail
 
-service="${1:?usage: tools/cd/build.sh axo|axp}"
+service="${1:?usage: tools/cd/build.sh axo}"
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 # shellcheck source=tools/cd/common.sh
@@ -58,13 +57,6 @@ case "$service" in
     step "build" bash -c "cd $site && npx cf build"
     grep -q "$(git rev-parse HEAD)" "$site"/.cloudflare/output/v0/workers/default/bundle/index.js \
       || fail "the built Worker does not carry commit $(git rev-parse HEAD)"
-    ;;
-  axp)
-    site=sites/axp.leostera.dev
-    exact_source
-    step "build" pnpm --dir "$site" run build
-    # Every schema is served at its $id, every example at /examples/, and every link resolves.
-    step "site tests" bash -c "cd $site && node --test tests/site.test.mjs"
     ;;
   *)
     fail "unknown service $service"

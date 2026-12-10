@@ -4,10 +4,10 @@
 # the tip of main, then checks that the live Worker is that commit and healthy. If it is not, it
 # serves the version that was live before again, and fails.
 #
-#   tools/cd/deploy.sh axo|axp
+#   tools/cd/deploy.sh axo
 set -euo pipefail
 
-service="${1:?usage: tools/cd/deploy.sh axo|axp}"
+service="${1:?usage: tools/cd/deploy.sh axo}"
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 # shellcheck source=tools/cd/common.sh
@@ -15,7 +15,6 @@ cd "$root"
 
 case "$service" in
   axo) worker=axo-public-app; site=sites/axo.leostera.dev; url=https://axo.leostera.dev ;;
-  axp) worker=axp-www; site=sites/axp.leostera.dev; url=https://axp.leostera.dev ;;
   *) fail "unknown service $service" ;;
 esac
 
@@ -47,7 +46,6 @@ log "rollback: node tools/cd/cloudflare.mjs rollback $worker $previous"
 healthy() {
   case "$service" in
     axo) curl -fsS --max-time 10 "$url/api/health" | grep -q "\"build\":\"$commit\"" && curl -fsS --max-time 10 -o /dev/null "$url/" ;;
-    axp) curl -fsS --max-time 10 -o /dev/null "$url/" && node tools/cd/cloudflare.mjs live "$worker" | grep -q "\"tag\":\"$tag\"" ;;
   esac
 }
 for attempt in $(seq 1 30); do
