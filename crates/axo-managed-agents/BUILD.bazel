@@ -18,3 +18,26 @@ rust_test(
     crate = ":axo_managed_agents",
     edition = "2024",
 )
+
+rust_test(
+    name = "loom_tests",
+    srcs = ["tests/loom_concurrency.rs"],
+    edition = "2024",
+    deps = [
+        ":axo_managed_agents",
+        "@crates//:loom",
+    ],
+)
+
+rust_test(
+    name = "turmoil_tests",
+    srcs = ["tests/turmoil_relay.rs"],
+    edition = "2024",
+    deps = [
+        ":axo_managed_agents",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+        "@crates//:turmoil",
+    ],
+)

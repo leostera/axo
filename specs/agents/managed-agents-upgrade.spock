@@ -1,0 +1,294 @@
+// RFD0101 Upgrade Safety & Distributed Relay Model (Spock v0.15):
+// Formally checks:
+// 1. Live SQLite schema v9 -> v10 migration preserves pre-existing sessions.
+// 2. Unowned legacy v9 sessions remain hidden (`unknownAgent`) from Remote/Session principals.
+// 3. Stale `host_generation` after daemon crash/bounce is fenced before execution.
+// 4. Dropped relay reply + client retry with `requestId` executes at most once across crashes.
+// 5. Startup reconciliation (`restored_open`) settles pre-crash open submissions without
+//    cancelling fresh post-restart submissions.
+// 6. Per-harness delivery check (e.g. `claude-code` rejecting `steer`/`interrupt`) refuses
+//    before recording in the ledger.
+
+const LEGACY_PRESERVED: Bool;
+const HIDE_LEGACY_FROM_REMOTE: Bool;
+const FENCE_STALE_GENERATION: Bool;
+const LEDGER_SURVIVES_CRASH: Bool;
+const TRACK_RESTORED_OPEN: Bool;
+const CHECK_HARNESS_DELIVERY: Bool;
+
+type SchemaVersion =
+    | V9
+    | V10
+
+type SubPhase =
+    | Absent
+    | Open
+    | Settled
+
+struct State {
+    schema: SchemaVersion,
+    legacy_sessions: Int,
+    host_gen: Int,
+    worker_gen: Int,
+    req_in_ledger: Bool,
+    req_executions: Int,
+    pre_crash_sub: SubPhase,
+    pre_crash_marked_restored: Bool,
+    post_restart_sub: SubPhase,
+    post_restart_cancelled_by_reconcile: Bool,
+    reply_dropped: Bool,
+    legacy_leaked_to_remote: Bool,
+    stale_gen_executed: Bool,
+    unsupported_delivery_recorded: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            schema: V9,
+            legacy_sessions: 2,
+            host_gen: 1,
+            worker_gen: 1,
+            req_in_ledger: false,
+            req_executions: 0,
+            pre_crash_sub: Absent,
+            pre_crash_marked_restored: false,
+            post_restart_sub: Absent,
+            post_restart_cancelled_by_reconcile: false,
+            reply_dropped: false,
+            legacy_leaked_to_remote: false,
+            stale_gen_executed: false,
+            unsupported_delivery_recorded: false,
+        }
+    }
+
+    // 1. Atomic v9 -> v10 schema upgrade on daemon boot.
+    action migrate_v9_to_v10(self) -> State {
+        require self.schema == V9;
+        State {
+            ..self,
+            schema: V10,
+            legacy_sessions: if LEGACY_PRESERVED { self.legacy_sessions } else { 0 },
+        }
+    }
+
+    // 2. Remote OAuth client attempts to read an unowned legacy v9 session after upgrade.
+    action remote_probe_legacy_session(self) -> State {
+        require self.schema == V10;
+        require self.legacy_sessions > 0;
+        require !self.legacy_leaked_to_remote;
+        if HIDE_LEGACY_FROM_REMOTE {
+            // Returns `unknownAgent` — state unchanged, no disclosure.
+            self
+        } else {
+            State {
+                ..self,
+                legacy_leaked_to_remote: true,
+            }
+        }
+    }
+
+    // 3. Remote client submits a prompt (`requestId`) over Worker -> Relay -> axod.
+    //    Reply may be dropped in flight after axod durably commits and executes.
+    action remote_submit_prompt(self, drop_reply: Bool) -> State {
+        require self.schema == V10;
+        require self.req_executions < 2;
+        if self.worker_gen != self.host_gen {
+            if FENCE_STALE_GENERATION {
+                // Refused with STALE_HOST (`agentUnavailable`, retry: safe).
+                self
+            } else {
+                State {
+                    ..self,
+                    stale_gen_executed: true,
+                    req_executions: self.req_executions + 1,
+                }
+            }
+        } else if self.req_in_ledger {
+            // Idempotent replay: returns duplicate=true with 0 extra executions.
+            State {
+                ..self,
+                reply_dropped: false,
+            }
+        } else {
+            State {
+                ..self,
+                req_in_ledger: true,
+                req_executions: self.req_executions + 1,
+                pre_crash_sub: Open,
+                reply_dropped: drop_reply,
+            }
+        }
+    }
+
+    // 4. Host daemon crashes (`SIGKILL` / `sim.bounce`) and reboots with a new `host_generation`.
+    //    Worker briefly holds the stale generation until host re-registers.
+    action crash_and_reboot_host(self) -> State {
+        require self.schema == V10;
+        require self.host_gen < 2;
+        State {
+            ..self,
+            host_gen: self.host_gen + 1,
+            req_in_ledger: if LEDGER_SURVIVES_CRASH { self.req_in_ledger } else { false },
+            pre_crash_marked_restored: self.pre_crash_sub == Open,
+        }
+    }
+
+    // 5. Worker receives host's new registration and updates its live generation.
+    action worker_sync_generation(self) -> State {
+        require self.worker_gen != self.host_gen;
+        State {
+            ..self,
+            worker_gen: self.host_gen,
+        }
+    }
+
+    // 6. Fresh post-restart prompt arrives while startup reconciliation is pending.
+    action submit_post_restart_prompt(self) -> State {
+        require self.schema == V10;
+        require self.host_gen >= 2;
+        require self.worker_gen == self.host_gen;
+        require self.post_restart_sub == Absent;
+        State {
+            ..self,
+            post_restart_sub: Open,
+        }
+    }
+
+    // 7. Restored agent reaches idle -> startup reconciliation settles pre-restart open rows.
+    action reconcile_on_idle(self) -> State {
+        require self.schema == V10;
+        require self.host_gen >= 2;
+        require self.pre_crash_sub == Open;
+        if TRACK_RESTORED_OPEN {
+            State {
+                ..self,
+                pre_crash_sub: Settled,
+                pre_crash_marked_restored: false,
+            }
+        } else {
+            // Buggy reconciliation blindly cancels ALL open submissions including fresh post-restart ones!
+            State {
+                ..self,
+                pre_crash_sub: Settled,
+                pre_crash_marked_restored: false,
+                post_restart_sub: if self.post_restart_sub == Open { Settled } else { self.post_restart_sub },
+                post_restart_cancelled_by_reconcile: self.post_restart_sub == Open,
+            }
+        }
+    }
+
+    // 8. Caller sends an unsupported delivery (e.g. `steer` on `claude-code`).
+    action send_unsupported_harness_delivery(self) -> State {
+        require self.schema == V10;
+        require !self.unsupported_delivery_recorded;
+        if CHECK_HARNESS_DELIVERY {
+            // Refused before recording (`unsupported`, retry: never).
+            self
+        } else {
+            State {
+                ..self,
+                unsupported_delivery_recorded: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.migrate_v9_to_v10(),
+            self.remote_probe_legacy_session(),
+            self.remote_submit_prompt(false),
+            self.remote_submit_prompt(true),
+            self.crash_and_reboot_host(),
+            self.worker_sync_generation(),
+            self.submit_post_restart_prompt(),
+            self.reconcile_on_idle(),
+            self.send_unsupported_harness_delivery(),
+        }
+    }
+
+    // ─── Safety invariants ───────────────────────────────────────────────────
+
+    fn legacy_session_preserved(self) -> Bool {
+        self.legacy_sessions == 2
+    }
+
+    fn legacy_hidden_from_remote(self) -> Bool {
+        !self.legacy_leaked_to_remote
+    }
+
+    fn no_stale_generation_execution(self) -> Bool {
+        !self.stale_gen_executed
+    }
+
+    fn at_most_once_across_drop_and_crash(self) -> Bool {
+        self.req_executions <= 1
+    }
+
+    fn fresh_post_restart_protected(self) -> Bool {
+        !self.post_restart_cancelled_by_reconcile
+    }
+
+    fn unsupported_delivery_never_recorded(self) -> Bool {
+        !self.unsupported_delivery_recorded
+    }
+}
+
+model managed_agents_upgrade {
+    const LEGACY_PRESERVED = true;
+    const HIDE_LEGACY_FROM_REMOTE = true;
+    const FENCE_STALE_GENERATION = true;
+    const LEDGER_SURVIVES_CRASH = true;
+    const TRACK_RESTORED_OPEN = true;
+    const CHECK_HARNESS_DELIVERY = true;
+
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::legacy_session_preserved,
+        State::legacy_hidden_from_remote,
+        State::no_stale_generation_execution,
+        State::at_most_once_across_drop_and_crash,
+        State::fresh_post_restart_protected,
+        State::unsupported_delivery_never_recorded,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative controls: every unsafe variant MUST violate its invariant ──────
+
+model migration_drops_legacy_sessions {
+    ..managed_agents_upgrade;
+    const LEGACY_PRESERVED = false;
+    expect = invariant(State::legacy_session_preserved);
+}
+
+model legacy_session_leaked_to_remote {
+    ..managed_agents_upgrade;
+    const HIDE_LEGACY_FROM_REMOTE = false;
+    expect = invariant(State::legacy_hidden_from_remote);
+}
+
+model stale_generation_executes {
+    ..managed_agents_upgrade;
+    const FENCE_STALE_GENERATION = false;
+    expect = invariant(State::no_stale_generation_execution);
+}
+
+model crash_loses_idempotency_ledger {
+    ..managed_agents_upgrade;
+    const LEDGER_SURVIVES_CRASH = false;
+    expect = invariant(State::at_most_once_across_drop_and_crash);
+}
+
+model reconcile_cancels_fresh_post_restart_prompt {
+    ..managed_agents_upgrade;
+    const TRACK_RESTORED_OPEN = false;
+    expect = invariant(State::fresh_post_restart_protected);
+}
+
+model unsupported_harness_delivery_recorded {
+    ..managed_agents_upgrade;
+    const CHECK_HARNESS_DELIVERY = false;
+    expect = invariant(State::unsupported_delivery_never_recorded);
+}

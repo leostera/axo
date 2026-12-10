@@ -89,17 +89,29 @@ pub(crate) fn inspect_transcript(
     let Ok(file) = File::open(path) else {
         return TranscriptCommandSummary::default();
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut summary = TranscriptCommandSummary::default();
     // All commandIds participating in the current turn (initial prompt + any joined steers).
     let mut current_turn_commands: Vec<String> = Vec::new();
     let mut saw_assistant_in_current_turn = false;
 
-    for line in reader.lines().map_while(Result::ok) {
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            // Torn non-UTF-8 bytes from a mid-write crash: skip only this line so later
+            // post-restart turns remain visible to reconciliation.
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let entry_type = entry["type"].as_str().unwrap_or_default();

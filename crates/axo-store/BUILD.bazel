@@ -21,3 +21,15 @@ rust_test(
     crate = ":axo_store",
     edition = "2024",
 )
+
+rust_test(
+    name = "upgrade_tear_tests",
+    srcs = ["tests/upgrade_tear.rs"],
+    edition = "2024",
+    deps = [
+        ":axo_store",
+        "//crates/axo-managed-agents:axo_managed_agents",
+        "//crates/axo-protocol:axo_protocol",
+        "@crates//:rusqlite",
+    ],
+)

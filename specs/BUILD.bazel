@@ -74,6 +74,7 @@ js_test(
         "widgets_test": ["shares/widgets.spock"],
         "tools_ask_spock_test": ["elicitations/tools-ask.spock"],
         "managed_agents_test": ["agents/managed-agents.spock"],
+        "managed_agents_upgrade_test": ["agents/managed-agents-upgrade.spock"],
     }.items()
 ]
 

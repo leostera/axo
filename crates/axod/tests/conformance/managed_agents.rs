@@ -1176,3 +1176,120 @@ fn multi_harness_capabilities_and_delivery_enforcement() {
 
     let _ = std::fs::remove_dir_all(&stub_dir);
 }
+
+#[test]
+fn torn_non_utf8_transcript_and_crash_restart_preserve_history_and_reconciliation() {
+    let mut axod = Axod::start();
+    let workspace = axod.home().display().to_string();
+
+    let (agent_id, first_sub_id) = {
+        let mut mcp = UnboundMcp::start(&axod);
+        let created = mcp.ok(
+            "agents_create",
+            json!({
+                "idempotencyKey": "tear-transcript-agent-1",
+                "harness": "pi",
+                "name": "tear-worker",
+                "workspace": &workspace,
+            }),
+        );
+        let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+        wait_for_agent_pi(&axod, &agent_id);
+
+        let p1 = mcp.ok(
+            "agents_prompt",
+            json!({
+                "agentId": &agent_id,
+                "requestId": "tear-req-1",
+                "text": "before tear",
+                "delivery": "turn",
+            }),
+        );
+        let sub_id = p1["submission"]["id"].as_str().unwrap().to_owned();
+        let done = mcp.ok(
+            "agents_submission",
+            json!({ "agentId": &agent_id, "submissionId": &sub_id, "waitMs": 10_000 }),
+        );
+        assert_eq!(done["submission"]["state"], "completed", "{done}");
+        (agent_id, sub_id)
+    };
+
+    // Locate the actual transcript path from axod before crashing it.
+    let sessions = axod.call("axo.session.list", json!({})).unwrap();
+    let transcript = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == agent_id)
+        .and_then(|s| s["piSessionFile"].as_str())
+        .map(std::path::PathBuf::from)
+        .expect("piSessionFile must exist on session record");
+
+    // Simulate a violent crash mid-write: kill axod, append invalid UTF-8 + half-written JSON
+    // directly into the agent's transcript file, then restart axod!
+    axod.crash();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .expect("transcript file must exist");
+        f.write_all(b"\xff\xfe{\"type\":\"message\",\"broken\":\n{\"type\":\"message\",\"trunc")
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+
+    axod.restart();
+    wait_for_agent_pi(&axod, &agent_id);
+
+    let mut mcp = UnboundMcp::start(&axod);
+
+    // 1. Pre-tear submission replay still returns completed with the exact same ID.
+    let replay = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "tear-req-1",
+            "text": "before tear",
+            "delivery": "turn",
+        }),
+    );
+    assert_eq!(replay["duplicate"], true, "{replay}");
+    assert_eq!(replay["submission"]["id"], first_sub_id);
+
+    // 2. A fresh post-tear turn AFTER the invalid UTF-8 line MUST still be visible to both
+    //    SubmissionTracker (settles to `completed`) and `agents_history`!
+    let p2 = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &agent_id,
+            "requestId": "tear-req-2",
+            "text": "after torn bytes",
+            "delivery": "turn",
+        }),
+    );
+    let sub2_id = p2["submission"]["id"].as_str().unwrap().to_owned();
+    let settled2 = mcp.ok(
+        "agents_submission",
+        json!({ "agentId": &agent_id, "submissionId": &sub2_id, "waitMs": 10_000 }),
+    );
+    assert_eq!(settled2["submission"]["state"], "completed", "{settled2}");
+    let reply2 = settled2["submission"]["reply"]["text"].as_str().unwrap();
+    assert!(reply2.contains("after torn bytes"), "{settled2}");
+
+    let hist = mcp.ok(
+        "agents_history",
+        json!({ "agentId": &agent_id, "from": "start", "limit": 20 }),
+    );
+    let texts: Vec<&str> = hist["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["text"].as_str())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("before tear"))
+            && texts.iter().any(|t| t.contains("after torn bytes")),
+        "history must include turns both before and after torn bytes: {texts:?}"
+    );
+}
