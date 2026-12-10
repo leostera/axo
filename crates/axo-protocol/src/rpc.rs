@@ -116,6 +116,9 @@ pub mod method {
     pub const TERMINAL_FOLLOW: &str = "axo.terminal.follow";
     /// The open local Session created last in exactly one folder, for a terminal to resume.
     pub const TERMINAL_LATEST: &str = "axo.terminal.latest";
+    /// This Mac's terminal processes attached to a Session, so Axo.app can bring their window
+    /// forward instead of opening another. Axo.app only.
+    pub const TERMINAL_CLIENTS: &str = "axo.terminal.clients";
     #[cfg(target_os = "linux")]
     pub const CLIENT_DESKTOP_OPEN: &str = "axo.client.desktop.open";
     pub const CLIENT_VIEWPORT_SET: &str = "axo.client.viewport.set";
@@ -198,6 +201,8 @@ pub mod method {
         TERMINAL_FOLLOW,
         #[cfg(unix)]
         TERMINAL_LATEST,
+        #[cfg(unix)]
+        TERMINAL_CLIENTS,
         SESSION_PROMPT,
         SESSION_TIMER_CREATE,
         SESSION_TIMER_LIST,
@@ -466,6 +471,14 @@ pub struct NegotiateProtocol {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRef {
     pub session_id: SessionId,
+}
+
+/// `axo.terminal.clients`: the running terminal processes on this Mac attached to one Session,
+/// oldest attachment first.
+#[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerminalClients {
+    pub process_ids: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

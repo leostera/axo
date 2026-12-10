@@ -773,6 +773,11 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ),
     #[cfg(unix)]
     (
+        method::TERMINAL_CLIENTS,
+        "Axo.app's window focus lookup; refused to every other caller",
+    ),
+    #[cfg(unix)]
+    (
         method::TERMINAL_AUTHORIZE,
         "Interactive terminal attachment approval; never human-answer authority",
     ),

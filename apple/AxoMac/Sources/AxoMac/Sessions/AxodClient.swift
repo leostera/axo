@@ -26,6 +26,8 @@ protocol AxodClient: AnyObject {
   func closeSession(_ sessionID: SessionID) async throws -> ClosedTerminalSession
   func reopenClosedSession() async throws -> TerminalSession
   func renameSession(_ sessionID: SessionID, to name: String) async throws -> TerminalSession
+  /// Terminal processes on this Mac attached to the Session, oldest first (Axo.app only).
+  func attachedTerminalProcesses(of sessionID: SessionID) async throws -> [pid_t]
 
   func createShell(inSession sessionID: SessionID) async throws -> TerminalShell
   func closeShell(_ shellID: ShellID, inSession sessionID: SessionID) async throws -> ClosedTerminalShell

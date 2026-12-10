@@ -233,6 +233,12 @@ public final class AxodConnection: Sendable {
   /// `axo.session.reopen`'s error when there is no closed Session it can reopen.
   public static let sessionNotReopenedCode = -32005
 
+  /// The terminal processes on this Mac attached to `sessionID`, oldest attachment first.
+  /// Axod answers only Axo.app.
+  public func attachedTerminalProcesses(of sessionID: SessionID) async throws -> [pid_t] {
+    try await call(AxodMethods.terminalClients, SessionReference(sessionId: sessionID)).processIds
+  }
+
   public func renameSession(_ sessionID: SessionID, to name: String) async throws
     -> TerminalSession
   {

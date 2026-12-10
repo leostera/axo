@@ -142,11 +142,27 @@ final class SessionsModel {
 
   /// Attaches the person's terminal to an open Session, without a question on this Mac
   /// (RFD0100).
+  /// A terminal already attached to it comes forward instead (`TerminalFocus`).
   func openInTerminal(_ sessionID: SessionID) {
     guard let session = catalog.session(for: sessionID) else { return }
-    report(
-      TerminalLauncher.run(
-        ["axo", "attach", sessionID.rawValue], in: URL(fileURLWithPath: session.folder)))
+    Task {
+      if TerminalFocus.bringForward(await attachedTerminals(sessionID)) {
+        report(nil)
+        return
+      }
+      report(
+        TerminalLauncher.run(
+          ["axo", "attach", sessionID.rawValue], in: URL(fileURLWithPath: session.folder)))
+    }
+  }
+
+  /// The processes axod says are attached to the Session; none when it cannot say (an older
+  /// axod, a lost connection), so a terminal opens as before.
+  private func attachedTerminals(_ sessionID: SessionID) async -> [pid_t] {
+    guard let client, let capabilities,
+      (try? await capabilities.supports(.terminalClients)) == true
+    else { return [] }
+    return (try? await client.attachedTerminalProcesses(of: sessionID)) ?? []
   }
 
   private func report(_ error: Error?) {

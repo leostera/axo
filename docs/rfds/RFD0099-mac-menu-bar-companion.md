@@ -53,8 +53,13 @@ An experiment (`exp/headless-axo`) measured both removals from 0.109, each built
   Choosing one does what the panel does. The first index after launch replaces the whole
   domain, so entries from earlier versions (per-folder "New Axo Session in …") go away.
 
-Opening an existing Session runs `axo attach <id>` in a new Ghostty window, which attaches
-without asking (RFD0100); a new Session runs `axo` in the home folder, which creates and
+Opening an existing Session first brings forward a terminal already attached to it: axod
+answers Axo.app alone with the attached `axo` processes (`axo.terminal.clients`, from the
+exact-process attachment grants), and Axo activates the nearest ancestor of the most recent one
+that is a running app. Each Ghostty Axo opens is its own instance, so that is the very window;
+for `axo attach` typed into a terminal with several windows it is that app, not necessarily the
+window. With none, or an older axod, it runs `axo attach <id>` in a new Ghostty window, which
+attaches without asking (RFD0100); a new Session runs `axo` in the home folder, which creates and
 attaches without asking (RFD0097). Without Ghostty installed, Axo says so; `axo` works in any terminal.
 
 ## Reference

@@ -596,6 +596,15 @@ impl Extension for Sessions {
         add(
             handler,
             core,
+            method::TERMINAL_CLIENTS,
+            "expected {sessionId}",
+            |core, request: rpc::SessionRef| async move {
+                crate::terminal_clients::attached(core, request.session_id).await
+            },
+        );
+        add(
+            handler,
+            core,
             method::TERMINAL_AUTHORIZE,
             "expected {sessionId}",
             |core, request: rpc::SessionRef| async move {

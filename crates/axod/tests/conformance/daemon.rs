@@ -79,6 +79,17 @@ fn local_terminals_attach_without_asking_but_managed_sessions_never_attach_elsew
         NOT_THAT_SESSION,
         "creating another Session must not confer its attachment authority on a managed agent"
     );
+    // Which processes are attached is for Axo.app alone, to focus their windows.
+    for session in [&source["id"], &target["id"]] {
+        assert_eq!(
+            axod.err("axo.terminal.clients", json!({"sessionId":session})).code,
+            NOT_THAT_SESSION
+        );
+        assert_eq!(
+            agent.err("axo.terminal.clients", json!({"sessionId":session})).code,
+            NOT_THAT_SESSION
+        );
+    }
     // A process of this user on this Mac in no Session attaches without asking (RFD0100).
     for session in [&source["id"], &target["id"], &created["id"]] {
         assert_eq!(

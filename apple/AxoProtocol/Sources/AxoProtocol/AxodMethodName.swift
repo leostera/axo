@@ -25,6 +25,8 @@ public enum AxodMethodName: String, CaseIterable, Sendable {
   case shellClose = "axo.shell.close"
   case shellBusy = "axo.shell.busy"
   case clientViewportSet = "axo.client.viewport.set"
+  /// This Mac's terminal processes attached to a Session; Axo.app only.
+  case terminalClients = "axo.terminal.clients"
   /// Other Macs' Sessions, opened here in a pane (RFD0024).
   case peerSessionsList = "axo.peer.sessions.list"
   case peerSessionOpen = "axo.peer.session.open"

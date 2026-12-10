@@ -93,6 +93,16 @@ impl TerminalClients {
             .map(|g| g.session)
     }
 
+    /// The running processes granted `session`, oldest grant first.
+    // Called on the blocking pool.
+    fn granted(&self, session: SessionId) -> Vec<u32> {
+        self.forget_exited()
+            .iter()
+            .filter(|g| g.session == session)
+            .map(|g| g.process.pid)
+            .collect()
+    }
+
     pub(crate) fn permits(&self, process: ProcessIdentity, session: SessionId) -> bool {
         lock(&self.0)
             .iter()
@@ -137,6 +147,22 @@ pub(crate) fn follow(core: &Core, previous: SessionId) -> Option<SessionRecord> 
         return None;
     }
     core.catalog.record(imported)
+}
+
+/// `axo.terminal.clients`: the terminal processes attached to `session`, for Axo.app to bring
+/// the window running one forward instead of opening another. Only Axo.app may ask: which
+/// processes run where is nothing other callers need.
+pub(crate) async fn attached(
+    core: Arc<Core>,
+    session: SessionId,
+) -> Result<rpc::TerminalClients, jsonrpc_core::Error> {
+    if !axo_ipc::peer::current().is(axo_ipc::peer::Signer::AxoApp) {
+        return Err(crate::callers::not_that_session());
+    }
+    let process_ids = tokio::task::spawn_blocking(move || core.terminal_clients.granted(session))
+        .await
+        .unwrap_or_default();
+    Ok(rpc::TerminalClients { process_ids })
 }
 
 /// `axo.terminal.authorize`: a Session's own processes may attach only to it; any other
@@ -265,6 +291,26 @@ mod tests {
         assert_eq!(grants.hand_on(a, b), 0);
         assert!(!grants.permits(process, a), "its grant went with it");
         assert!(!grants.grant(process, b));
+    }
+
+    #[test]
+    fn a_session_lists_its_running_terminals_oldest_first_and_forgets_exited_ones() {
+        let grants = TerminalClients::default();
+        let [a, b] = [1u128, 2].map(SessionId::from_u128);
+        let mut first = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut second = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let [one, two] = [&first, &second].map(|c| ProcessIdentity::of(c.id()).unwrap());
+        assert!(grants.grant(one, a));
+        assert!(grants.grant(two, b));
+        assert!(grants.grant(two, a));
+        assert_eq!(grants.granted(a), [one.pid, two.pid]);
+        assert_eq!(grants.granted(b), [two.pid]);
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert_eq!(grants.granted(a), [two.pid], "an exited terminal is not offered");
+        second.kill().unwrap();
+        second.wait().unwrap();
+        assert!(grants.granted(a).is_empty() && grants.granted(b).is_empty());
     }
 
     #[test]

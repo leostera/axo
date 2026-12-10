@@ -162,6 +162,11 @@ pub const PARITY: &[Parity] = &[
         method::TERMINAL_LATEST,
         Remote::LocalOnly("resolves a local folder for a terminal on this Mac"),
     ),
+    #[cfg(unix)]
+    row(
+        method::TERMINAL_CLIENTS,
+        Remote::LocalOnly("names this Mac's processes, for Axo.app to focus their windows"),
+    ),
     row(
         method::SESSION_PROMPT,
         Remote::Call("axo.remote.session.prompt"),

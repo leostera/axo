@@ -19,6 +19,15 @@ struct SessionCreateRequest: Encodable {
   var agent: CodingAgent? = nil
 }
 
+struct SessionReference: Encodable {
+  let sessionId: SessionID
+}
+
+/// `axo.terminal.clients`: running terminal processes attached to one Session, oldest first.
+struct TerminalClients: Decodable, Sendable {
+  let processIds: [Int32]
+}
+
 struct CrossHostSessionForkPlanRequest: Encodable {
   let sessionId: SessionID
   let destinationHostId: String
@@ -135,6 +144,7 @@ enum AxodMethods {
   static let crossHostSessionFork = AxodMethod<CrossHostSessionForkRequest, CreatedSession>(.sessionFork, timeout: .seconds(40))
   static let sessionClose = AxodMethod<CloseTerminalSessionRequest, ClosedTerminalSession>(.sessionClose)
   static let sessionRename = AxodMethod<SessionRenameRequest, TerminalSession>(.sessionRename)
+  static let terminalClients = AxodMethod<SessionReference, TerminalClients>(.terminalClients)
   static let peerSessionsList = AxodMethod<NoParams, PeerSessionList>(.peerSessionsList)
   /// Starts Pi in remote mode for the Session before answering.
   static let peerSessionOpen = AxodMethod<PeerSessionRequest, PeerSession>(.peerSessionOpen, timeout: .seconds(20))
