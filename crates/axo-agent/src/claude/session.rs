@@ -116,7 +116,9 @@ impl Session {
                     self.held.push_back(text);
                     SendPlan::Held
                 }
-                None | Some(QueuedDelivery::FollowUp) => SendPlan::Reject(RejectReason::Busy),
+                None | Some(QueuedDelivery::FollowUp | QueuedDelivery::Turn) => {
+                    SendPlan::Reject(RejectReason::Busy)
+                }
                 Some(QueuedDelivery::Steer | QueuedDelivery::Interrupt) => {
                     SendPlan::Reject(RejectReason::Unavailable)
                 }
@@ -128,7 +130,7 @@ impl Session {
             return SendPlan::Type(text);
         }
         match delivery {
-            None => SendPlan::Reject(RejectReason::Busy),
+            None | Some(QueuedDelivery::Turn) => SendPlan::Reject(RejectReason::Busy),
             Some(QueuedDelivery::FollowUp) if self.held.len() < MAX_HELD => {
                 self.held.push_back(text);
                 SendPlan::Held

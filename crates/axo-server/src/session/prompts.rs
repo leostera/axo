@@ -362,7 +362,7 @@ pub(crate) async fn send(link: &AgentCommands, prompt: &Prompt) -> Result<(), Pr
         PromptDelivery::Steer => Some(QueuedDelivery::Steer),
         PromptDelivery::FollowUp => Some(QueuedDelivery::FollowUp),
         PromptDelivery::Interrupt => Some(QueuedDelivery::Interrupt),
-        PromptDelivery::Turn => None,
+        PromptDelivery::Turn => Some(QueuedDelivery::Turn),
     };
     match link
         .send_message(

@@ -110,6 +110,7 @@ CONFORMANCE = [
     "account",
     "elicitations",
     "mcp",
+    "managed_agents",
     "relay",
     "latency",
 ]

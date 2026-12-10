@@ -26,6 +26,7 @@ use crate::pi::link::LinkCommands;
 pub enum QueuedDelivery {
     Steer,
     FollowUp,
+    Turn,
     Interrupt,
 }
 

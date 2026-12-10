@@ -350,3 +350,16 @@ test("an interrupt to an idle Pi is just the next turn, and one restored from th
   restarted.resume();
   assert.deepEqual(next.asked, ["now this"]);
 });
+
+test("turn delivery refuses when busy without recording commandId, and succeeds once idle", () => {
+  const pi = fakePi();
+  const remote = new RemoteCommands(pi);
+  assert.equal(send(remote, first, "go", "turn"), "taken");
+  runStarts(pi, remote);
+  assert.equal(send(remote, second, "only when idle", "turn"), "busy");
+  assert.equal(pi.log.some(e => e.type === "custom" && e.customType === "axo.command.queued"), false);
+  runEnds(pi, remote);
+  // Retrying the exact same commandId succeeds because the busy refusal was not recorded.
+  assert.equal(send(remote, second, "only when idle", "turn"), "taken");
+  assert.deepEqual(pi.asked, ["only when idle"]);
+});

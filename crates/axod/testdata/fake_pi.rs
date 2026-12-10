@@ -70,7 +70,7 @@ struct Pi {
     sequence: u64,
     /// The running turn: the id of its user record.
     turn: Option<String>,
-    queued: Vec<String>,
+    queued: Vec<(String, Option<String>)>,
     commands: HashSet<String>,
     last_entry: Option<String>,
     entries: u64,
@@ -187,20 +187,34 @@ fn text(words: &str) -> Value {
 }
 
 enum TurnInput {
-    User(String),
+    User {
+        text: String,
+        command_id: Option<String>,
+    },
     Resume,
 }
 
-/// A real prompt adds its user message; recovery adds no starting message at all.
+/// A real prompt adds its user message (preceded by an `axo.command` receipt when a commandId was
+/// supplied, matching `pi-axo`); recovery adds no starting message at all.
 fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) {
     let prompt = match &input {
-        TurnInput::User(text) => text.clone(),
+        TurnInput::User { text, .. } => text.clone(),
         TurnInput::Resume => "resumed".to_owned(),
     };
     let turn = {
         let mut pi = pi.lock().unwrap();
         let turn = match input {
-            TurnInput::User(text) => {
+            TurnInput::User { text, command_id } => {
+                if let Some(command_id) = command_id {
+                    pi.record(
+                        session,
+                        json!({
+                            "type": "custom",
+                            "customType": "axo.command",
+                            "data": { "commandId": command_id }
+                        }),
+                    );
+                }
                 let user = json!({ "role": "user", "content": [{ "type": "text", "text": text }], "timestamp": 0 });
                 let turn = pi.record(session, json!({ "type": "message", "message": user }));
                 pi.publish(stream, "message.end", json!({ "message": user }));
@@ -246,8 +260,16 @@ fn run_turn(pi: &Arc<Mutex<Pi>>, session: &str, stream: &str, input: TurnInput) 
         }
         (!pi.queued.is_empty()).then(|| pi.queued.remove(0))
     };
-    if let Some(prompt) = next {
-        run_turn(pi, session, stream, TurnInput::User(prompt));
+    if let Some((prompt, command_id)) = next {
+        run_turn(
+            pi,
+            session,
+            stream,
+            TurnInput::User {
+                text: prompt,
+                command_id,
+            },
+        );
     }
 }
 
@@ -446,14 +468,11 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
                     );
                     continue;
                 }
-                if let Some(id) = action["commandId"].as_str() {
-                    if !pi.lock().unwrap().commands.insert(id.to_owned()) {
-                        answer(&mut stream, &record, json!({ "accepted": true }));
-                        continue;
-                    }
-                }
+                let command_id = action["commandId"].as_str().map(str::to_owned);
+                let delivery = action["delivery"].as_str();
                 let working = pi.lock().unwrap().turn.is_some();
-                let held = action["delivery"].is_string() || action["commandId"].is_string();
+                let held = matches!(delivery, Some("followUp" | "steer" | "interrupt"))
+                    || (delivery.is_none() && command_id.is_some());
                 if working && !held {
                     log(&format!("BUSY:{prompt}\n"));
                     answer(
@@ -463,6 +482,12 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
                     );
                     continue;
                 }
+                if let Some(id) = command_id.as_deref() {
+                    if !pi.lock().unwrap().commands.insert(id.to_owned()) {
+                        answer(&mut stream, &record, json!({ "accepted": true }));
+                        continue;
+                    }
+                }
                 log(&format!("SENT:{prompt}\n"));
                 if let Some(delivery) = action["delivery"].as_str() {
                     log(&format!("DELIVERY:{delivery}:{prompt}\n"));
@@ -471,13 +496,23 @@ fn serve(pi: Arc<Mutex<Pi>>, stream: UnixStream, session: String, events: String
                     log(&format!("ATTACHED:{attachments}\n"));
                 }
                 if working {
-                    pi.lock().unwrap().queued.push(prompt);
+                    pi.lock().unwrap().queued.push((prompt, command_id));
                     answer(&mut stream, &record, json!({ "accepted": true }));
                     continue;
                 }
                 answer(&mut stream, &record, json!({ "accepted": true }));
                 let (pi, session, events) = (Arc::clone(&pi), session.clone(), events.clone());
-                thread::spawn(move || run_turn(&pi, &session, &events, TurnInput::User(prompt)));
+                thread::spawn(move || {
+                    run_turn(
+                        &pi,
+                        &session,
+                        &events,
+                        TurnInput::User {
+                            text: prompt,
+                            command_id,
+                        },
+                    )
+                });
             }
             "stop" => {
                 let turn = action["turnId"].as_str().unwrap_or_default();

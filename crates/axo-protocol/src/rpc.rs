@@ -162,6 +162,12 @@ pub mod method {
     pub const SESSION_WEBVIEW_STORE: &str = "axo.session.webview.store";
     /// The coding agents this Mac has, and what each can do (RFD0072).
     pub const AGENTS_LIST: &str = "axo.agents.list";
+    /// Managed-agents MCP extension RPC methods (RFD0101).
+    pub const MANAGED_LIST: &str = "axo.managed.list";
+    pub const MANAGED_GET: &str = "axo.managed.get";
+    pub const MANAGED_CREATE: &str = "axo.managed.create";
+    pub const MANAGED_PROMPT: &str = "axo.managed.prompt";
+    pub const MANAGED_SUBMISSION: &str = "axo.managed.submission";
 
     /// Everything a version-1 client may call (negotiation itself excluded).
     pub const ADVERTISED: &[&str] = &[
@@ -238,6 +244,11 @@ pub mod method {
         SESSION_ATTACHMENT_STORE,
         SESSION_WEBVIEW_STORE,
         AGENTS_LIST,
+        MANAGED_LIST,
+        MANAGED_GET,
+        MANAGED_CREATE,
+        MANAGED_PROMPT,
+        MANAGED_SUBMISSION,
     ];
 }
 

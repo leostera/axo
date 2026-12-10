@@ -98,7 +98,7 @@ impl Session {
     ) -> SendPlan {
         let plan = match (self.working, delivery) {
             (false, _) => SendPlan::Prompt { delivery: None },
-            (true, None) => return SendPlan::Reject(RejectReason::Busy),
+            (true, None | Some(QueuedDelivery::Turn)) => return SendPlan::Reject(RejectReason::Busy),
             (true, Some(QueuedDelivery::Steer)) => SendPlan::Prompt {
                 delivery: Some("steer"),
             },

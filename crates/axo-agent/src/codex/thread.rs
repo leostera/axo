@@ -207,7 +207,7 @@ impl Thread {
             return SendPlan::Start(request);
         };
         match delivery {
-            None => SendPlan::Reject(RejectReason::Busy),
+            None | Some(QueuedDelivery::Turn) => SendPlan::Reject(RejectReason::Busy),
             Some(QueuedDelivery::FollowUp) => {
                 self.held.push_back(request);
                 SendPlan::Held

@@ -113,6 +113,11 @@ impl Events {
         let _ = self.sender.send(Arc::new(event));
     }
 
+    /// Direct broadcast receiver for internal daemon services (e.g. managed-agents submission tracking).
+    pub(crate) fn subscribe_raw(&self) -> broadcast::Receiver<Arc<Event>> {
+        self.sender.subscribe()
+    }
+
     /// Whether anyone streams terminal output; without anyone, it is not encoded at all.
     pub(crate) fn wants_terminal_output(&self) -> bool {
         self.streaming.load(Ordering::Relaxed) > 0

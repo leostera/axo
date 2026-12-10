@@ -64,11 +64,11 @@ specs/agents/managed-agents.spock        Spock formal model + negative controls
 
 ## Phase 2: First vertical slice (local + Pi)
 
-- [ ] Allow `axod mcp` without a Session to serve `LocalUser` over stdio (omitting session-only tools).
-- [ ] Implement 5 tools: `agents_list`, `agents_get`, `agents_create` (`idempotencyKey`), `agents_prompt` (ledger + `CommandId` + refuse-without-recording + `turn` handling), `agents_submission` (`waitMs`).
-- [ ] Turn tracking: `queued` → `running` on `axo.command` receipt in transcript; `completed` on Pi end-of-run with last assistant text (shared by joined `steer` submissions); `failed`/`dropped` on Pi error/exit.
-- [ ] Startup reconciliation in `axod`: settle open submissions from the transcript.
-- [ ] End-to-end tests with real `axod` + fake Pi, including killing `axod` mid-turn.
+- [x] Allow `axod mcp` without a Session to serve `LocalUser` over stdio (omitting session-only tools).
+- [x] Implement 5 tools: `agents_list`, `agents_get`, `agents_create` (`idempotencyKey`), `agents_prompt` (ledger + `CommandId` + refuse-without-recording + `turn` handling), `agents_submission` (`waitMs`).
+- [x] Turn tracking: `queued` → `running` on `axo.command` receipt in transcript; `completed` on Pi end-of-run with last assistant text (shared by joined `steer` submissions); `failed`/`dropped` on Pi error/exit.
+- [x] Startup reconciliation in `axod`: settle open submissions from the transcript.
+- [x] End-to-end tests with real `axod` + fake Pi, including killing `axod` mid-turn.
 
 ## Phase 3: Full local surface + clean cutover
 

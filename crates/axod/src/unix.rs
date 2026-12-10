@@ -63,7 +63,8 @@ fn main() {
     let cli = Cli::from_arg_matches(&matches).expect("clap validated the arguments");
     match cli.command {
         Some(AxodCommand::Mcp) => {
-            if let Err(error) = axo_mcp::serve_stdio() {
+            let fallback_socket = cli.socket.or_else(axo_server::default_mcp_socket_path);
+            if let Err(error) = axo_mcp::serve_stdio_with_default_socket(fallback_socket) {
                 eprintln!("axod mcp: {error}");
                 std::process::exit(1);
             }

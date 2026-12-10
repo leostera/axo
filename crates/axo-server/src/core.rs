@@ -58,6 +58,8 @@ pub(crate) struct Core {
     /// Who prompted whom, for the agents' rate limits.
     pub(crate) provenance: Mutex<crate::session::prompts::PromptProvenance>,
     pub(crate) timers: crate::timers::Timers,
+    /// Managed-agents submission wakeup coordinator (RFD0101).
+    pub(crate) submissions: crate::agents::tracker::SubmissionTracker,
     /// Pis being launched, or stopped because their Session moved on meanwhile.
     pub(crate) pi_launches: crate::session::pi::PiLaunches,
     /// Archived Sessions being reopened: their transcripts are not deleted meanwhile (RFD0027).
@@ -139,6 +141,7 @@ impl Core {
             bridges_changed: Arc::new(Notify::new()),
             provenance: Mutex::default(),
             timers: crate::timers::Timers::default(),
+            submissions: crate::agents::tracker::SubmissionTracker::default(),
             pi_launches: Default::default(),
             reopening: Mutex::default(),
             workspace_states: WorkspaceStates::default(),

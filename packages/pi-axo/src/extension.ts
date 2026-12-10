@@ -191,7 +191,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
       return { accepted: true as const };
     }
     const deliverAs = command.action.delivery;
-    if (deliverAs === undefined || deliverAs === "interrupt") {
+    if (deliverAs === undefined || deliverAs === "interrupt" || deliverAs === "turn") {
       return { accepted: false as const, reason: "busy" as const };
     }
 

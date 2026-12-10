@@ -596,3 +596,74 @@ fn cancelling_a_call_withdraws_its_question() {
         "the agent goes on"
     );
 }
+
+/// RFD0101 Phase 2: a Session's MCP server also exposes the five managed-agents tools.
+#[test]
+fn a_session_can_manage_agents_over_managed_agents_tools() {
+    let axod = Axod::start();
+    let (session, id) = first_session(&axod);
+    axod.wait_for_pi(&session);
+    let mut mcp = Mcp::start(&axod, &id);
+
+    let created = mcp.ok(
+        "agents_create",
+        json!({
+            "idempotencyKey": "session-create-worker-01",
+            "harness": "pi",
+            "name": "worker",
+            "workspace": axod.home().display().to_string(),
+        }),
+    );
+    assert_eq!(created["created"], true, "{created}");
+    let worker_id = created["agent"]["id"].as_str().unwrap().to_owned();
+
+    let listed = mcp.ok("agents_list", json!({}));
+    assert!(
+        listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == worker_id),
+        "{listed}"
+    );
+
+    let fetched = mcp.ok("agents_get", json!({ "agentId": &worker_id }));
+    assert_eq!(fetched["agent"]["id"], worker_id, "{fetched}");
+
+    // Wait for the worker's Pi bridge to come up, then prompt and await completion.
+    let worker_session = axod
+        .ok("axo.session.catalog", json!({}))["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == worker_id)
+        .unwrap()
+        .clone();
+    axod.wait_for_pi(&worker_session);
+
+    let prompted = mcp.ok(
+        "agents_prompt",
+        json!({
+            "agentId": &worker_id,
+            "requestId": "session-prompt-req-0001",
+            "text": "hello from parent session",
+        }),
+    );
+    let submission_id = prompted["submission"]["id"].as_str().unwrap().to_owned();
+
+    let settled = mcp.ok(
+        "agents_submission",
+        json!({
+            "agentId": &worker_id,
+            "submissionId": &submission_id,
+            "waitMs": 10_000,
+        }),
+    );
+    assert_eq!(settled["submission"]["state"], "completed", "{settled}");
+    let reply = settled["submission"]["reply"]["text"].as_str().unwrap();
+    assert!(
+        reply.contains("hello from parent session") && reply.contains(&id),
+        "expected provenance + reply, got: {reply}"
+    );
+}
+

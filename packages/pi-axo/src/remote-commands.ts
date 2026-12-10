@@ -38,8 +38,8 @@ export const MAX_HELD_PROMPTS = 32;
  */
 export const RUN_START_GRACE_MS = 10_000;
 
-/** When a prompt sent while Pi works reaches it: after this run, within it, or now, stopping it. */
-export type Delivery = "followUp" | "steer" | "interrupt";
+/** When a prompt sent while Pi works reaches it: after this run, within it, only when idle (`turn`), or now, stopping it. */
+export type Delivery = "followUp" | "steer" | "turn" | "interrupt";
 
 /** What a client sent, as the log keeps it: attachments are files on this Mac, not bytes. */
 export interface ClientPrompt {
@@ -133,6 +133,8 @@ export class RemoteCommands {
 
   prompt(commandId: string, prompt: ClientPrompt, delivery: Delivery = "followUp"): PromptOutcome {
     if (this.seen.has(commandId)) return "taken";
+    // `turn` only runs when Pi is idle with nothing waiting; never queued, never recorded in `seen`.
+    if (delivery === "turn" && (this.held.length > 0 || !this.ready())) return "busy";
     if (this.held.length >= MAX_HELD_PROMPTS) return "busy";
     this.seen.add(commandId);
     const command = { commandId, delivery, prompt };

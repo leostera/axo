@@ -278,6 +278,8 @@ pub fn serve_ipc(
         attachments::listen(&core, stop.clone(), terminal_clients::may_attach)?;
         let watched = watch_bridges(&core);
         sessions::restore(&core, previous_stop).await?;
+        agents::tracker::spawn_tracker(Arc::clone(&core), stop.clone());
+        agents::tracker::reconcile_on_startup(&core).await;
         Ok::<_, io::Error>(watched)
     })?;
     let mut remote_relay = match axo_relay::RelayWorker::start(
@@ -341,12 +343,14 @@ pub fn serve_ipc(
     upgrades.add(axo_mcp::OPEN, move |mut upgraded| {
         let (core, socket) = (Arc::clone(&opening), mcp_socket.clone());
         async move {
-            let claimed = upgraded.params["sessionId"]
-                .as_str()
-                .and_then(axo_protocol::SessionId::parse);
+            let claimed = upgraded.params.get("sessionId").filter(|v| !v.is_null());
             let refused = match claimed {
-                Some(claimed) => callers::act_as(&core, &upgraded.local.peer(), claimed).err(),
-                // Not a Session ID: the MCP server says so itself.
+                Some(value) => match value.as_str().and_then(axo_protocol::SessionId::parse) {
+                    Some(claimed) => callers::act_as(&core, &upgraded.local.peer(), claimed).err(),
+                    // Not a valid Session ID: let the MCP server refuse it with its own message.
+                    None => None,
+                },
+                // No Session ID: unbound LocalUser MCP server (RFD0101).
                 None => None,
             };
             match refused {
@@ -524,6 +528,7 @@ fn rpc_handler(
         &apps,
         &brief,
         &agents::Agents,
+        &agents::ManagedAgents(Arc::clone(&core)),
         &assets,
         &questions,
         &computer,
@@ -920,6 +925,11 @@ fn default_socket_path() -> Result<SocketPath, Box<dyn std::error::Error>> {
     Ok(SocketPath::parse(
         current_user_home_directory()?.join("Library/Application Support/Axo/run/axod.sock"),
     )?)
+}
+
+/// Default `axod` socket path on this machine, for `axod mcp` when `AXO_SOCKET` is unset.
+pub fn default_mcp_socket_path() -> Option<PathBuf> {
+    default_socket_path().ok().map(|path| path.0)
 }
 
 fn prepare_runtime_directory(socket_path: &Path) -> io::Result<()> {
