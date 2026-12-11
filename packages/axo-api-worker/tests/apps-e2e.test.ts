@@ -92,17 +92,11 @@ test("a Session's script runs bash and computer use on a Mac through the account
     };
     assert.deepEqual(hosts.result.map((h) => [h.name, h.online, h.self, typeof h.computerUse?.available]), [[service, true, true, "boolean"]]);
 
-    // AI discovery traverses cloud codemode -> paired Mac -> inference service, with no download.
-    const ai = await localCall(socketPath, "axo.apps.run", { sessionId, code: `async () => codemode.ai.list({})` }) as {
-      result: { models: Array<{ id: string; task: string; installed: boolean; status: string }> };
-    };
-    assert.deepEqual(ai.result.models, [], "inventory starts empty, not with a model-name allowlist");
-    const capabilities = await localCall(socketPath, "axo.apps.run", { sessionId, code: `async () => codemode.ai.capabilities({})` }) as {
-      result: { apiVersion: number; formats: string[]; runtime: { recognizedArchitectures: string[] } };
-    };
-    assert.equal(capabilities.result.apiVersion, 4);
-    assert.deepEqual(capabilities.result.formats, ["gguf"]);
-    assert.ok(capabilities.result.runtime.recognizedArchitectures.includes("clef"));
+    // Local inference was removed in 0.110: ai.* requests traverse the relay and are refused cleanly.
+    await assert.rejects(
+      localCall(socketPath, "axo.apps.run", { sessionId, code: `async () => codemode.ai.list({})` }),
+      /does not run local models/,
+    );
 
     // computer.run with confirm asks the person in the calling Session, as Axo; a No runs nothing.
     const asked: Elicitation[] = [];
