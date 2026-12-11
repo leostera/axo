@@ -27,5 +27,9 @@
 	<false/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>dev.leostera.axo.open-session</string>
+	</array>
 </dict>
 </plist>

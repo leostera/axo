@@ -145,6 +145,7 @@ final class SessionsModel {
   /// A terminal already attached to it comes forward instead (`TerminalFocus`).
   func openInTerminal(_ sessionID: SessionID) {
     guard let session = catalog.session(for: sessionID) else { return }
+    SpotlightSessions.shared.recordOpened(session)
     Task {
       if TerminalFocus.bringForward(await attachedTerminals(sessionID)) {
         report(nil)
