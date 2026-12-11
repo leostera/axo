@@ -103,6 +103,10 @@ export default {
     if (pathname === "/api/health" || pathname === AUTH_PATH || pathname.startsWith(`${AUTH_PATH}/`) ||
         pathname.startsWith("/api/v1/account/") ||
         pathname.startsWith("/api/v1/accounts/") ||
+        // OAuth 2.0 protected-resource / AS discovery for remote MCP clients (RFD0101 Phase 5).
+        pathname === "/.well-known/oauth-protected-resource" ||
+        pathname.startsWith("/.well-known/oauth-protected-resource/") ||
+        pathname === "/.well-known/oauth-authorization-server" ||
         // A connection's OAuth sign-in: Axo's start page and the provider's callback (RFD0016).
         pathname.startsWith("/api/v1/connections/oauth/") ||
         pathname === "/api/v1/host-pairings/redeem")
