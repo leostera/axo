@@ -160,6 +160,7 @@ impl State {
         require self.schema == V10;
         require self.host_gen >= 2;
         require self.pre_crash_sub == Open;
+        require self.pre_crash_marked_restored;
         if TRACK_RESTORED_OPEN {
             State {
                 ..self,

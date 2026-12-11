@@ -2,6 +2,11 @@ load("@npm//:vitest/package_json.bzl", vitest_bin = "bin")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@aspect_rules_js//js:defs.bzl", "js_test")
 
+exports_files([
+    "agents/managed-agents.spock",
+    "agents/managed-agents-upgrade.spock",
+])
+
 # One checksum-pinned host checker for model exploration and trace replay.
 genrule(
     name = "spock_binary",

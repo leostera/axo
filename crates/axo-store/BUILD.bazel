@@ -33,3 +33,27 @@ rust_test(
         "@crates//:rusqlite",
     ],
 )
+
+rust_test(
+    name = "spock_tear_conformance_tests",
+    srcs = ["tests/spock_tear_conformance.rs"],
+    edition = "2024",
+    data = [
+        "//specs:agents/managed-agents.spock",
+        "//specs:agents/managed-agents-upgrade.spock",
+    ],
+    env = {
+        "MANAGED_AGENTS_SPEC": "$(rootpath //specs:agents/managed-agents.spock)",
+        "MANAGED_AGENTS_UPGRADE_SPEC": "$(rootpath //specs:agents/managed-agents-upgrade.spock)",
+    },
+    deps = [
+        ":axo_store",
+        "//crates/axo-managed-agents:axo_managed_agents",
+        "//crates/axo-protocol:axo_protocol",
+        "@crates//:rusqlite",
+        "@crates//:serde_json",
+        "@crates//:spock_trace",
+        "@crates//:tear-pbt",
+        "@crates//:tear_spock",
+    ],
+)
