@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.113 (Mac app build 382, axod 127)
+
+- Managed agents over MCP (`dev.leostera.mcp/managed-agents`, RFD0101): `axod` now serves the 8 `agents_*` tools with durable SQLite v10 submission/owner tracking, `"turn"` / `"followUp"` / `"steer"` / `"interrupt"` delivery, cancellation tombstones, archiving, multi-harness support (`pi`, `codex`, `opencode`, `claude-code`), MCP `2026-07-28` `server/discover`, and `io.modelcontextprotocol/tasks`. Replaces legacy `axp` and the old `session_{create,prompt,catalog}` MCP tools.
+- Remote Streamable HTTP MCP endpoint + OAuth discovery on `axo.leostera.dev` (`POST /api/v1/account/hosts/:host/mcp`) forwarding opaque `axo.remote.mcp` frames through the relay with per-token `Principal::Remote` isolation.
+- Spotlight ranking for Axo Sessions: adds title-level `axo <name>` / `<name>` / folder aliases, user-ownership flags, recency dates, status-based ranking hints, and `NSUserActivity` engagement donations so Axo matches rank above browser suggestions.
+- Mac app, `axod`/`axo` CLI, and `axo.leostera.dev` web/API/relay are updated; Windows, Linux, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.112 (Mac app build 381, axod 126)
 
 - Opening a Session that already has a terminal attached brings that terminal forward instead of opening another one, from the panel (⌥Space), the menu, Spotlight or a question's notification. Windows Axo opened come back exactly; for `axo attach` typed into a terminal app with several windows, that app comes forward. If no terminal is attached, a new Ghostty window opens as before.
