@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "./icons.tsx";
 import {
   activeWindowChoices, adjacentChat, chatSections, groupOf, updateActivityFocus, shownChatSections, earlierLimitChoices, groupOrders, groupTitles, holdingSections, pinnedOrders,
@@ -81,7 +81,7 @@ export function useChatListStore(): ChatListStore {
  * Active a few at a time rather than one by one; rows hold still while the pointer is over the list.
  */
 export function ChatList({ entries, showHost, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect }: {
-  entries: ChatMenuEntry[];
+  entries: readonly ChatMenuEntry[];
   /** The chats whose agent waits for the person's answer (RFD0029). */
   asking: ReadonlySet<string>;
   showHost: boolean;
@@ -95,7 +95,11 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
   const store = useChatListStore();
   const { pins, seen, settings } = store;
   const clock = useClock(settings.regroupIntervalSeconds * 1000);
+  // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
+  const now = useMinute();
   const [menu, setMenu] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
+  const handleTogglePin = useCallback((sessionId: string) => store.togglePin(sessionId), [store]);
+  const handleMenu = useCallback((entry: ChatMenuEntry, x: number, y: number) => setMenu({ entry, x, y }), []);
   const [showAllEarlier, setShowAllEarlier] = useState(false);
   const [earlierFolded, setEarlierFolded] = useState(settings.earlierCollapsed);
   useEffect(() => setEarlierFolded(settings.earlierCollapsed), [settings.earlierCollapsed]);
@@ -175,14 +179,14 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
               ) : <h2 className="chat-group-title">{groupTitles[section.group]}</h2>
             ) : index > 0 ? <hr className="chat-group-rule" /> : null}
             {shown.map(entry => (
-              <ChatRow key={chatKey(entry)} entry={entry} showHost={showHost}
+              <ChatRow key={chatKey(entry)} entry={entry} showHost={showHost} now={now}
                 pinned={pins.has(entry.session.sessionId)}
                 unseen={seen.isUnseen(entry) ? settings.unseenMarker : null}
                 status={asking.has(entry.session.sessionId) ? "needsAttention" : entry.session.status}
                 selected={isSelected(entry.host.hostId, entry.session.sessionId)}
-                onSelect={() => onSelect(entry.host.hostId, entry.session.sessionId)}
-                onTogglePin={() => store.togglePin(entry.session.sessionId)}
-                onMenu={(x, y) => setMenu({ entry, x, y })} />
+                onSelect={onSelect}
+                onTogglePin={handleTogglePin}
+                onMenu={handleMenu} />
             ))}
             {hidden > 0 && !folded ? (
               <button className="chat-show-more" onClick={() => setShowAllEarlier(true)}>Show {hidden} more</button>
@@ -242,16 +246,17 @@ function StatusDot({ status }: { status: Host["sessions"][number]["status"] }) {
  * A chat in the list, which opens it. A pinned chat keeps its pin; any other shows one under the
  * pointer. Right-click (or a long press on a touch screen) opens its menu.
  */
-function ChatRow({ entry, showHost, pinned, unseen, status, selected, onSelect, onTogglePin, onMenu }: {
+const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, status, selected, onSelect, onTogglePin, onMenu }: {
   entry: ChatMenuEntry;
   showHost: boolean;
+  now: number;
   pinned: boolean;
   unseen: GroupingSettings["unseenMarker"] | null;
   status: Host["sessions"][number]["status"];
   selected: boolean;
-  onSelect: () => void;
-  onTogglePin: () => void;
-  onMenu: (x: number, y: number) => void;
+  onSelect: (hostId: string, sessionId: string) => void;
+  onTogglePin: (sessionId: string) => void;
+  onMenu: (entry: ChatMenuEntry, x: number, y: number) => void;
 }) {
   const { host, session } = entry;
   // A long press opens the menu on a touch screen, where there is no right-click; the tap that
@@ -261,33 +266,32 @@ function ChatRow({ entry, showHost, pinned, unseen, status, selected, onSelect, 
   const onPointerDown = (event: ReactPointerEvent) => {
     if (event.pointerType !== "touch") return;
     const { clientX, clientY } = event;
-    const current = { fired: false, timer: setTimeout(() => { current.fired = true; onMenu(clientX, clientY); }, 500) };
+    const current = { fired: false, timer: setTimeout(() => { current.fired = true; onMenu(entry, clientX, clientY); }, 500) };
     press.current = current;
   };
   const active = lastActivity(session);
-  const now = useMinute();
   const bold = unseen === "dotAndBold" || unseen === "bold";
   const dot = unseen === "dotAndBold" || unseen === "dot";
   return (
     <div className={["chat-row-wrap", selected ? "selected" : "", pinned ? "pinned" : ""].join(" ").trim()}
-      onContextMenu={event => { event.preventDefault(); endPress(); if (!press.current?.fired) onMenu(event.clientX, event.clientY); }}
+      onContextMenu={event => { event.preventDefault(); endPress(); if (!press.current?.fired) onMenu(entry, event.clientX, event.clientY); }}
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
-        onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(); }}>
+        onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
         {dot ? <span className="unseen-dot" aria-label="New activity" /> : null}
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"}>{chatTitle(session)}</span>
         {showHost ? <span className="chat-row-host" title={`On ${host.label}`}>{host.label}</span> : null}
         <StatusDot status={status} />
         <span className="chat-row-age">{active > 0 ? shortAge(active, now) : ""}</span>
       </button>
-      <button className="chat-row-pin plain-icon-button" onClick={onTogglePin}
+      <button className="chat-row-pin plain-icon-button" onClick={() => onTogglePin(session.sessionId)}
         aria-label={pinned ? `Unpin ${chatTitle(session)}` : `Pin ${chatTitle(session)}`} aria-pressed={pinned}
         title={pinned ? "Unpin" : "Pin to the top"}>
         <Icon name={pinned ? "pinFill" : "pin"} size={13} />
       </button>
     </div>
   );
-}
+});
 
 /** Ages only need to move once a minute. */
 function useMinute(): number {

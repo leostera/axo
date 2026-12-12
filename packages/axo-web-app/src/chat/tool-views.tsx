@@ -45,7 +45,7 @@ export function ToolCard({ tool, working, enter, group }: {
   const lastLine = running ? lastNonEmptyLine(tool.output) : "";
   // The start of what it was given, unless the row's line says all of it already.
   const glance = input && input.kind !== "args" && input.text.trim() !== preview ? firstLines(input.text, PREVIEW_LINES) : null;
-  const lines = tool.output ? tool.output.split("\n").length : 0;
+  const lines = open && tool.output ? countLines(tool.output) : 0;
   return (
     <div ref={card} className={`tool-card tool-${tool.status} tool-kind-${tool.kind}${place}${open ? " tool-open" : ""}${enter ? " message-enter" : ""}`}
       data-testid="tool-card">
@@ -153,7 +153,7 @@ function OutputViewer({ tool, running, onClose }: { tool: ToolActivity; running:
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
   const title = `${tool.name} output`;
-  const lines = tool.output.split("\n").length;
+  const lines = tool.output ? countLines(tool.output) : 0;
   return createPortal(
     <div className="sheet-backdrop" onClick={onClose}>
       <section className="sheet output-sheet" role="dialog" aria-modal="true" aria-label={title} onClick={event => event.stopPropagation()}>
@@ -207,9 +207,20 @@ function firstLines(text: string, count: number): string {
   return lines.length > count ? `${lines.slice(0, count).join("\n")}\n…` : text;
 }
 
+function countLines(text: string): number {
+  let count = 1;
+  for (let index = 0; index < text.length; index++) if (text.charCodeAt(index) === 10) count += 1;
+  return count;
+}
+
 function lastNonEmptyLine(text: string): string {
-  const lines = text.split("\n");
-  for (let index = lines.length - 1; index >= 0; index--) if (lines[index]!.trim()) return lines[index]!;
+  let end = text.length;
+  while (end > 0) {
+    const nl = text.lastIndexOf("\n", end - 1);
+    const line = text.slice(nl + 1, end);
+    if (line.trim()) return line;
+    end = nl;
+  }
   return "";
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { RemoteAxoApi } from "@axo/app";
 import { hostPairingCreateResultSchema } from "@axo/protocol/v1";
 import { AxoMascot } from "../axo-mascot.tsx";
@@ -14,8 +14,8 @@ import { runtimeLabel } from "./pi-controls.ts";
 import { relativeTime } from "./message-views.tsx";
 import { parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
 import {
-  chatTitle, ChatWorkbench, isChat, lastActivity, recentChatList,
-  type ChatBackend, type Host,
+  chatTitle, ChatWorkbench, isChat, lastActivity,
+  type ChatBackend, type ChatMenuEntry, type Host,
 } from "./workbench.ts";
 import { assetUploader } from "./assets.ts";
 import { ChatCache } from "./cache.ts";
@@ -211,11 +211,22 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   }, [workbench]);
 
   // Side by side, the chats and the conversation are both on screen: showing either is home.
-  const show = (next: Layer) => setLayer(wide && next === "chats" ? "conversation" : next);
-  const toggleInfo = () => {
-    if (wide) setInfoOpen(!infoOpen);
-    else setLayer(layer === "info" ? "conversation" : "info");
-  };
+  const show = useCallback((next: Layer) => setLayer(wide && next === "chats" ? "conversation" : next), [wide]);
+  const toggleInfo = useCallback(() => {
+    if (wide) setInfoOpen(open => !open);
+    else setLayer(current => current === "info" ? "conversation" : "info");
+  }, [wide]);
+  const handleSelectChat = useCallback((hostId: string, sessionId: string) => {
+    workbench.selectChat(hostId, sessionId);
+    show("conversation");
+  }, [workbench, show]);
+  const handleNewChat = useCallback(() => {
+    workbench.newChat();
+    show("conversation");
+  }, [workbench, show]);
+  const handleShowAccount = useCallback(() => show("account"), [show]);
+  const handleOpenSearch = useCallback(() => setSheet("search"), []);
+  const handleOpenSettings = useCallback(() => setSheet("settings"), []);
 
   // No swipes: the panes open and close by the bars' buttons alone, so selecting a message's text
   // (a drag, or a long press on a phone) is never taken for a swipe.
@@ -223,6 +234,10 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const stackClass = wide
     ? `stack wide sidebar-${sidebar}${infoOpen ? " info-open" : ""}`
     : `stack narrow at-${layer}`;
+  const infoVisible = wide ? infoOpen : layer === "info";
+  const questions = workbench.questions();
+  const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
+  const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
 
   return (
     <main className="chat-app">
@@ -245,17 +260,18 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           <ChatsPanel
             navigationEnabled={!settings && !sheet}
             workbench={workbench}
-            onSelect={(hostId, sessionId) => {
-              workbench.selectChat(hostId, sessionId);
-              show("conversation");
-            }}
-            onNewChat={() => {
-              workbench.newChat();
-              show("conversation");
-            }}
-            onAccount={() => show("account")}
-            onSearch={() => setSheet("search")}
-            onSettings={() => setSheet("settings")}
+            entries={workbench.recentChats}
+            hostsCount={workbench.hosts.length}
+            hostsPhase={workbench.hostsPhase}
+            failure={workbench.hostsPhase === "failed" ? workbench.failure : null}
+            openHostId={workbench.openHostId}
+            selectedSessionId={selectedSessionId}
+            askingKey={askingKey}
+            onSelect={handleSelectChat}
+            onNewChat={handleNewChat}
+            onAccount={handleShowAccount}
+            onSearch={handleOpenSearch}
+            onSettings={handleOpenSettings}
           />
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
@@ -268,8 +284,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           <button className="layer-edge" onClick={() => show(layer === "account" ? "chats" : "conversation")}
             aria-label={layer === "account" ? "Chats" : "Conversation"} />
         ) : null}
-        <div className="layer layer-info" inert={wide ? !infoOpen : layer !== "info"}>
-          <InfoPanel workbench={workbench} onClose={toggleInfo} />
+        <div className="layer layer-info" inert={!infoVisible}>
+          {infoVisible ? <InfoPanel workbench={workbench} onClose={toggleInfo} /> : null}
         </div>
         {!wide && layer === "info" ? (
           <button className="layer-edge info-edge" onClick={() => show("conversation")} aria-label="Conversation" />
@@ -294,51 +310,65 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 // MARK: - Chats
 
-function ChatsPanel({ workbench, navigationEnabled, onSelect, onNewChat, onAccount, onSearch, onSettings }: {
+const ChatsPanel = memo(function ChatsPanel({
+  workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, askingKey, navigationEnabled,
+  onSelect, onNewChat, onAccount, onSearch, onSettings,
+}: {
   navigationEnabled: boolean;
   workbench: ChatWorkbench;
+  entries: readonly ChatMenuEntry[];
+  hostsCount: number;
+  hostsPhase: ChatWorkbench["hostsPhase"];
+  failure: string | null;
+  openHostId: string | null;
+  selectedSessionId: string | null;
+  askingKey: string;
   onSelect: (hostId: string, sessionId: string) => void;
   onNewChat: () => void;
   onAccount: () => void;
   onSearch: () => void;
   onSettings: () => void;
 }) {
-  const entries = recentChatList(workbench.hosts);
   // With more than one Mac, each chat says which it is on.
-  const manyHosts = workbench.hosts.length > 1;
-  const selection = workbench.selection;
-  const questions = workbench.questions();
-  const asking = useMemo(() => new Set(questions.map(question => question.elicitation.sessionId)), [questions.map(question => question.elicitation.sessionId).join()]);
-  const openChat = selection?.kind === "chat" ? entries.find(entry => entry.host.hostId === workbench.openHostId && entry.session.sessionId === selection.sessionId) ?? null : null;
+  const manyHosts = hostsCount > 1;
+  const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
+  const openChat = useMemo(
+    () => selectedSessionId ? entries.find(entry => entry.host.hostId === openHostId && entry.session.sessionId === selectedSessionId) ?? null : null,
+    [entries, openHostId, selectedSessionId],
+  );
+  const isSelected = useCallback(
+    (hostId: string, sessionId: string) => hostId === openHostId && selectedSessionId === sessionId,
+    [openHostId, selectedSessionId],
+  );
   const pageVisible = usePageVisible();
   return (
     <nav className="panel chats-panel" aria-label="Chats">
       <header className="layer-bar top panel-header">
-        <AxoMascot className="header-mascot" loading={workbench.hostsPhase === "loading"} />
+        <AxoMascot className="header-mascot" loading={hostsPhase === "loading"} />
         <span className="spacer" />
         <MarkAllRead entries={entries} />
         <button className="circle-button" onClick={onAccount} aria-label="Account and computers"><Icon name="person" /></button>
         <button className="circle-button" onClick={onSearch} aria-label="Search chats"><Icon name="search" /></button>
       </header>
       <div className="panel-scroll">
-        {workbench.hostsPhase === "failed" && workbench.failure ? <p className="panel-warning">{workbench.failure}</p> : null}
+        {failure ? <p className="panel-warning">{failure}</p> : null}
         {entries.length > 0 ? (
           <ChatList showHost={manyHosts} navigationEnabled={navigationEnabled}
             entries={entries}
             asking={asking}
             openChat={openChat}
             pageVisible={pageVisible}
-            isSelected={(hostId, sessionId) => hostId === workbench.openHostId && selection?.kind === "chat" && selection.sessionId === sessionId}
+            isSelected={isSelected}
             onSelect={onSelect}
           />
         ) : (
-          workbench.hostsPhase === "loaded" && workbench.hosts.length === 0 ? (
+          hostsPhase === "loaded" && hostsCount === 0 ? (
             <div className="panel-empty">
               <Icon name="laptop" size={28} />
               <strong>No Macs yet</strong>
               <p>On a Mac, open Axo → Settings → Remote Access and link it with a pairing code.</p>
             </div>
-          ) : <p className="panel-note">{workbench.hostsPhase === "loading" ? "Loading chats…" : "Your chats will appear here."}</p>
+          ) : <p className="panel-note">{hostsPhase === "loading" ? "Loading chats…" : "Your chats will appear here."}</p>
         )}
       </div>
       <footer className="layer-bar bottom panel-footer">
@@ -349,7 +379,7 @@ function ChatsPanel({ workbench, navigationEnabled, onSelect, onNewChat, onAccou
       </footer>
     </nav>
   );
-}
+});
 
 // MARK: - Account
 
@@ -474,7 +504,7 @@ const statusNames = { starting: "Starting", ready: "Ready", working: "Working", 
 function InfoPanel({ workbench, onClose }: { workbench: ChatWorkbench; onClose: () => void }) {
   const host = workbench.openHost;
   const session = workbench.selectedSession;
-  const chat = session ? workbench.chat(session.sessionId) : null;
+  const chat = session ? workbench.peekChat(session.sessionId) : null;
   const subtitle = [session?.folderName, host?.label].filter(Boolean).join(" · ") || "No Mac";
   const messages = chat?.transcript
     ? `${chat.transcript.messages.length}${chat.history.kind === "loadingOlder" || (chat.history.kind === "loaded" && chat.history.hasOlder) ? "+" : ""}`
@@ -611,7 +641,7 @@ function SearchSheet({ workbench, onClose, onChoose }: {
 }) {
   const [query, setQuery] = useState("");
   const words = query.trim().toLocaleLowerCase();
-  const matches = words ? recentChatList(workbench.hosts).filter(({ session }) =>
+  const matches = words ? workbench.recentChats.filter(({ session }) =>
     chatTitle(session).toLocaleLowerCase().includes(words) || (session.folderName ?? "").toLocaleLowerCase().includes(words)) : [];
   return (
     <Sheet title="Search" onClose={onClose}>

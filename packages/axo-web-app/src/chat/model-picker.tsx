@@ -26,7 +26,7 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
   const catalogOnly = !session && workbench.newChatAgent === "claude-code";
   const current = session?.pi?.model ?? draft?.model;
   const label = current?.name ?? (session ? "Model" : "Host default");
-  const state = session ? workbench.chat(session.sessionId).models : workbench.draftModels;
+  const state = session ? workbench.peekChat(session.sessionId)?.models ?? null : workbench.draftModels;
   const loadModels = () => session ? workbench.loadModels(session.sessionId) : workbench.loadDraftModels();
   const models = state?.kind === "loaded" ? state.items : [];
   const groups = useMemo(() => modelsByProvider(matchingModels(models, query)), [models, query]);

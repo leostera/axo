@@ -417,7 +417,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const [dismissedSlash, setDismissedSlash] = useState<string | null>(null);
   const [highlighted, setHighlighted] = useState(0);
   const slashOpen = query !== null && dismissedSlash !== draft;
-  const commands = session ? workbench.chat(session.sessionId).commands : null;
+  const commands = session ? workbench.peekChat(session.sessionId)?.commands ?? null : null;
   const matches = slashOpen && canSend && commands?.kind === "loaded" ? matchingCommands(commands.items, query) : [];
   useEffect(() => {
     if (slashOpen && canSend && session) void workbench.loadCommands(session.sessionId);

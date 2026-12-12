@@ -266,9 +266,9 @@ export class ChatTranscript {
       const message = asObject(data?.message);
       const recorded = typeof message?.timestamp === "number" && this.recordedReplies.has(message.timestamp);
       this.live = message?.role === "assistant" && !recorded
-        ? pieces(message, "assistant").map((piece, index) => ({
+        ? pieces(message, "assistant").map((piece, index) => makeMessage({
           id: `live#${index}`, key: replyKey(message.timestamp, index) ?? `live#${index}`,
-          role: piece.role, text: piece.text, blocks: blocksFor(piece),
+          role: piece.role, text: piece.text,
           timestamp: null, tool: piece.tool, images: piece.images,
         }))
         : [];
@@ -299,6 +299,7 @@ export class ChatTranscript {
     if (!working) {
       this.live = [];
       this.question = null;
+      this.toolOutput.clear();
     }
   }
 
@@ -369,15 +370,16 @@ export class ChatTranscript {
     recorded.forEach((piece, index) => {
       const callId = piece.tool?.callId;
       const result = callId ? this.results.get(callId) : undefined;
+      if (callId && result) this.results.delete(callId);
       const output = callId ? this.toolOutput.get(callId) : undefined;
       const tool = piece.tool && result ? filled(piece.tool, result) : piece.tool && output ? { ...piece.tool, output } : piece.tool;
       const pieceId = index === 0 ? id : `${id}#${index}`;
-      this.messages.push({
+      this.messages.push(makeMessage({
         id: pieceId, key: (role === "assistant" ? replyKey(timestamp, index) : null) ?? pieceId,
         role: piece.role, text: piece.text,
-        blocks: blocksFor(piece), timestamp, tool, images: piece.images,
+        timestamp, tool, images: piece.images,
         ...(piece.files?.length ? { files: piece.files } : {}),
-      });
+      }));
     });
   }
 
@@ -392,10 +394,15 @@ export class ChatTranscript {
       images: [...imagesIn(message.content), ...assetImagesIn(output)],
       page: pageIn(message.details),
     };
-    this.results.set(callId, result);
     this.toolOutput.delete(callId);
     const index = this.messages.findIndex(candidate => candidate.tool?.callId === callId);
-    if (index >= 0) this.changeTool(index, tool => filled(tool, result));
+    if (index >= 0) {
+      this.results.delete(callId);
+      this.changeTool(index, tool => filled(tool, result));
+    } else {
+      // Unmatched result that arrived before its toolCall; consumed once the call arrives.
+      this.results.set(callId, result);
+    }
   }
 
   /** Messages are replaced, never changed in place, so a view can tell which ones changed. */
@@ -454,8 +461,25 @@ function replyKey(timestamp: unknown, index: number): string | null {
   return typeof timestamp === "number" ? `reply:${timestamp}#${index}` : null;
 }
 
-function blocksFor(piece: Piece): MarkdownBlock[] {
-  return piece.role === "assistant" || piece.role === "thinking" || piece.role === "user" ? parseMarkdown(piece.text) : [];
+const EMPTY_BLOCKS: MarkdownBlock[] = [];
+
+/**
+ * Builds a ChatMessage whose Markdown blocks are parsed lazily on first read and memoized.
+ * Live streaming messages rendered via RevealedMarkdown and unrendered history rows never pay
+ * for unused parseMarkdown passes or retain redundant block trees.
+ */
+function makeMessage(fields: Omit<ChatMessage, "blocks">): ChatMessage {
+  const needsMarkdown = fields.role === "assistant" || fields.role === "thinking" || fields.role === "user";
+  if (!needsMarkdown || !fields.text) return { ...fields, blocks: EMPTY_BLOCKS };
+  const message = {
+    ...fields,
+    get blocks(): MarkdownBlock[] {
+      const parsed = parseMarkdown(fields.text);
+      Object.defineProperty(this, "blocks", { value: parsed, enumerable: true, configurable: true });
+      return parsed;
+    },
+  };
+  return message;
 }
 
 function pieces(message: Record<string, unknown>, role: string): Piece[] {

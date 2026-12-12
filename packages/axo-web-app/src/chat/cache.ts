@@ -52,7 +52,9 @@ export class ChatCache {
       const listing = clientHelloResultSchema.parse(rawListing);
       const hosts = new Set(listing.hosts.map(host => host.hostId));
       if (listing.sessions.some(session => !hosts.has(session.hostId))) return null;
-      const sessionOf = (hostId: unknown, sessionId: unknown) => listing.sessions.find(session => session.hostId === hostId && session.sessionId === sessionId);
+      const sessionByKey = new Map(listing.sessions.map(session => [`${session.hostId}/${session.sessionId}`, session]));
+      const sessionOf = (hostId: unknown, sessionId: unknown) => typeof hostId === "string" && typeof sessionId === "string"
+        ? sessionByKey.get(`${hostId}/${sessionId}`) : undefined;
       if (!Array.isArray(value.chats) || value.chats.length > 10 || !Array.isArray(value.drafts) || value.drafts.length > 32) return null;
       const chats: CachedChat[] = [];
       for (const raw of value.chats) {
@@ -83,6 +85,24 @@ export class ChatCache {
       return { listing: { hosts: listing.hosts.map(host => ({ ...host, online: false })), sessions: listing.sessions.map(session => ({ ...session, status: null })) }, selected, chats, drafts };
     } catch { return null; }
   }
+  /** Reads one chat's cached preview records on demand without hydrating every cached chat into memory. */
+  readChat(hostId: string, sessionId: string): TranscriptRecord[] | null {
+    const saved = this.read();
+    return saved?.chats.find(chat => chat.hostId === hostId && chat.sessionId === sessionId)?.records ?? null;
+  }
+
+  /**
+   * Persists the snapshot while retaining previously cached previews for recently viewed sessions
+   * that were evicted from JS memory (still bounded to 10 chats and pruned to the live listing).
+   */
+  writeMerged(snapshot: ChatSnapshot): void {
+    if (!this.storage) return;
+    const updatedKeys = new Set(snapshot.chats.map(chat => `${chat.hostId}/${chat.sessionId}`));
+    const previous = this.read()?.chats ?? [];
+    const retained = previous.filter(chat => !updatedKeys.has(`${chat.hostId}/${chat.sessionId}`));
+    this.write({ ...snapshot, chats: [...retained, ...snapshot.chats] });
+  }
+
   write(snapshot: ChatSnapshot): void {
     if (!this.storage) return;
     try {
@@ -96,7 +116,8 @@ export class ChatCache {
       };
       const hosts = new Set(listing.hosts.map(host => host.hostId));
       listing.sessions = listing.sessions.filter(session => hosts.has(session.hostId));
-      const owns = (hostId: string, sessionId: string) => listing.sessions.some(session => session.hostId === hostId && session.sessionId === sessionId);
+      const ownedSessions = new Set(listing.sessions.map(session => `${session.hostId}/${session.sessionId}`));
+      const owns = (hostId: string, sessionId: string) => ownedSessions.has(`${hostId}/${sessionId}`);
       const chats = snapshot.chats.filter(chat => owns(chat.hostId, chat.sessionId)).slice(-10).map(chat => {
         const records: TranscriptRecord[] = [];
         let size = 0;

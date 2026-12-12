@@ -17,7 +17,7 @@ import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, si
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -2338,4 +2338,208 @@ test("the workbench keeps the model each Mac said it is", async () => {
   // A Mac that has not said is listed without one.
   const { workbench: older } = await workbenchWith();
   assert.equal(older.hosts[0]?.model, undefined);
+});
+
+test("memory: keeps opened Active sessions warm and bounds opened Earlier sessions via LRU while clearing inactive feeds", async () => {
+  const account = new FakeAccount();
+  const oldTs = Math.floor((Date.now() - 2 * 60 * 60_000) / 1000);
+  const recentTs = Math.floor(Date.now() / 1000);
+  // Sessions 1..4 are Active (working or recently active); sessions 5..18 are Earlier (2h old, ready).
+  account.hello.sessions = [
+    clientSession(1, { status: "working", metadata: { ...clientSession(1).metadata, createdAt: oldTs, lastMessageAt: oldTs } }),
+    clientSession(2, { status: "needsAttention", metadata: { ...clientSession(2).metadata, createdAt: oldTs, lastMessageAt: oldTs } }),
+    clientSession(3, { status: "ready", metadata: { ...clientSession(3).metadata, createdAt: recentTs, lastMessageAt: recentTs } }),
+    clientSession(4, { status: "ready", metadata: { ...clientSession(4).metadata, createdAt: recentTs, lastMessageAt: recentTs } }),
+    ...Array.from({ length: 14 }, (_, index) => {
+      const n = index + 5;
+      return clientSession(n, { status: "ready", metadata: { ...clientSession(n).metadata, createdAt: oldTs, lastMessageAt: oldTs } });
+    }),
+  ];
+  for (let i = 1; i <= 18; i++) {
+    account.records.set(sid(i), [said(1, "user", `prompt ${i}`), said(2, "assistant", `reply ${i}`)]);
+  }
+  const { workbench } = await workbenchWith(account);
+
+  // Open all 4 Active sessions, then browse all 14 Earlier sessions.
+  for (let i = 1; i <= 18; i++) {
+    workbench.selectChat(hostId, sid(i));
+    await tick();
+  }
+
+  // All 4 Active sessions stay hydrated AND the 10 most recently opened Earlier sessions (9..18) stay hydrated!
+  assert.equal(workbench.hydratedChatCount, 4 + MAX_HYDRATED_EARLIER_CHATS);
+  for (let i = 1; i <= 4; i++) {
+    assert.ok(workbench.peekChat(sid(i))?.transcript, `Active session ${i} remains hydrated in memory`);
+  }
+  for (let i = 5; i <= 8; i++) {
+    assert.equal(workbench.peekChat(sid(i)), null, `older Earlier session ${i} was evicted from memory`);
+  }
+  for (let i = 9; i <= 18; i++) {
+    assert.ok(workbench.peekChat(sid(i))?.transcript, `recently opened Earlier session ${i} remains warm`);
+  }
+
+  // Only the active on-screen chat's feed holds FeedItem rows; all warm background chats keep empty feeds.
+  assert.equal(workbench.peekChat(sid(18))!.feed.items.length, 2);
+  assert.equal(workbench.peekChat(sid(1))!.feed.items.length, 0);
+  assert.equal(workbench.peekChat(sid(17))!.feed.items.length, 0);
+
+  // Switching back to a warm Active or Earlier session resumes incrementally with have; an evicted Earlier session fetches a fresh window.
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(1), have: { epoch: 1, cursor: 2 } });
+  assert.equal(workbench.peekChat(sid(18))!.feed.items.length, 0);
+  assert.equal(workbench.peekChat(sid(1))!.feed.items.length, 2);
+
+  workbench.selectChat(hostId, sid(5));
+  await tick();
+  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(5), window: { last: 50 } });
+  assert.equal(workbench.hydratedChatCount, 4 + MAX_HYDRATED_EARLIER_CHATS);
+  assert.equal(workbench.peekChat(sid(9)), null, "least-recently-used Earlier chat was evicted");
+  workbench.dispose();
+});
+
+test("memory: evicting an Earlier chat with pending retries drops heavy transcript/feed while keeping retry state", async () => {
+  const account = new FakeAccount();
+  const oldTs = Math.floor((Date.now() - 2 * 60 * 60_000) / 1000);
+  const total = MAX_HYDRATED_EARLIER_CHATS + 2;
+  account.hello.sessions = Array.from({ length: total }, (_, index) => {
+    const n = index + 1;
+    return clientSession(n, { status: "ready", metadata: { ...clientSession(n).metadata, createdAt: oldTs, lastMessageAt: oldTs } });
+  });
+  for (let i = 1; i <= total; i++) account.records.set(sid(i), [said(1, "user", `msg ${i}`)]);
+  account.failNext = new Error("timed out");
+  const { workbench } = await workbenchWith(account, 60_000);
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  workbench.setDraft("still trying");
+  assert.equal((await workbench.send()).kind, "uncertain");
+  assert.equal(workbench.peekChat(sid(1))!.pending.length, 1);
+
+  for (let i = 2; i <= total; i++) {
+    workbench.selectChat(hostId, sid(i));
+    await tick();
+  }
+  // Session 1's transcript/feed were evicted, but its pending prompt shell survived.
+  const evicted = workbench.peekChat(sid(1));
+  assert.ok(evicted);
+  assert.equal(evicted.transcript, null);
+  assert.equal(evicted.feed.items.length, 0);
+  assert.equal(evicted.pending.length, 1);
+  assert.equal(workbench.hydratedChatCount, MAX_HYDRATED_EARLIER_CHATS);
+  workbench.dispose();
+});
+
+test("memory: cache restore hydrates only the selected chat and lazily loads evicted previews offline", async () => {
+  const storage = cacheStorage();
+  const cache = new ChatCache("account-mem", storage);
+  const account = new FakeAccount();
+  const oldTs = Math.floor((Date.now() - 2 * 60 * 60_000) / 1000);
+  account.hello.sessions = Array.from({ length: 6 }, (_, index) => {
+    const n = index + 1;
+    return clientSession(n, { status: "ready", metadata: { ...clientSession(n).metadata, createdAt: oldTs, lastMessageAt: oldTs } });
+  });
+  for (let i = 1; i <= 6; i++) account.records.set(sid(i), [said(1, "user", `cached ${i}`)]);
+  // Use a small Earlier LRU cap (3) to verify evicted previews still persist to ChatCache.
+  const backend: ChatBackend = { connect: async (_id, events) => { account.events = events; return account; } };
+  const workbench = new ChatWorkbench(backend, { current: () => "client-mem-1", renew: () => "client-mem-2" }, [1], () => "pending-mem", 60_000, undefined, cache, 3);
+  workbench.start();
+  await tick();
+
+  // Visit all 6 Earlier sessions so sessions 1..3 are evicted from JS heap while persisted in ChatCache.
+  for (let i = 1; i <= 6; i++) {
+    workbench.selectChat(hostId, sid(i));
+    await tick();
+  }
+  assert.equal(workbench.hydratedChatCount, 3);
+  workbench.dispose();
+
+  // Disk cache retains previews for all 6 visited sessions even though JS heap held at most 3.
+  const saved = cache.read()!;
+  assert.equal(saved.chats.length, 6);
+
+  // Restoring from cache before connecting hydrates ONLY the selected chat (6), not all 6!
+  const restored = new ChatWorkbench({ connect: () => new Promise(() => {}) },
+    undefined, undefined, undefined, undefined, undefined, cache);
+  assert.equal(restored.hostsPhase, "cached");
+  assert.equal(restored.selectedSession?.sessionId, sid(6));
+  assert.equal(restored.hydratedChatCount, 1);
+  assert.equal(restored.peekChat(sid(6))?.transcript?.messages[0]?.text, "cached 6");
+  assert.equal(restored.peekChat(sid(1)), null);
+
+  // Navigating to an unhydrated cached chat while offline loads its preview lazily on demand.
+  restored.selectChat(hostId, sid(1));
+  assert.equal(restored.peekChat(sid(1))?.transcript?.messages[0]?.text, "cached 1");
+  assert.equal(restored.peekChat(sid(1))?.cached, true);
+  assert.equal(restored.hydratedChatCount, 2);
+  restored.dispose();
+});
+
+test("memory & streaming: background progress/elicitations do not accumulate state or re-render the app", async () => {
+  const account = new FakeAccount();
+  account.hello.sessions.push(clientSession(2), clientSession(3));
+  account.records.set(sid(1), [said(1, "user", "hi")]);
+  account.records.set(sid(2), [said(1, "user", "other")]);
+  const { workbench } = await workbenchWith(account);
+
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  workbench.selectChat(hostId, sid(2));
+  await tick();
+
+  // Stray progress for closed warm chat 1 is ignored and never bumps workbench.version.
+  const versionBefore = workbench.version;
+  const recentBefore = workbench.recentChats;
+  account.events.progress?.(sid(1), "message", { message: { role: "assistant", content: "ignored" } });
+  assert.equal(workbench.version, versionBefore);
+  assert.equal(workbench.peekChat(sid(1))!.transcript!.live.length, 0);
+
+  // Reset for closed warm chat 1 drops its stale transcript instead of mutating it in memory.
+  account.events.reset?.(sid(1), 2, 0);
+  assert.equal(workbench.peekChat(sid(1)), null);
+
+  // Background elicitation for untouched session 3 does not allocate a Chat object.
+  account.events.elicitationRequested?.(hostId, {
+    id: "elic-bg", sessionId: sid(3), kind: "confirm", message: "Proceed?",
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(workbench.peekChat(sid(3)), null);
+
+  // Streaming progress chunks for the active chat update the feed without bumping workbench.version
+  // after the initial live transition, and keep recentChats referentially identical.
+  account.events.sessions?.(hostId, [clientSession(2, { status: "working" })]);
+  account.events.progress?.(sid(2), "message", { message: { role: "assistant", timestamp: 500, content: [{ type: "text", text: "first" }] } });
+  const versionAfterStart = workbench.version;
+  const recentAfterStart = workbench.recentChats;
+  for (let i = 2; i <= 10; i++) {
+    account.events.progress?.(sid(2), "message", { message: { role: "assistant", timestamp: 500, content: [{ type: "text", text: `chunk ${i}` }] } });
+  }
+  assert.equal(workbench.version, versionAfterStart, "mid-stream chunks do not trigger full ChatApp/sidebar re-renders");
+  assert.equal(workbench.recentChats, recentAfterStart, "recentChats array stays stable during streaming");
+  assert.equal(workbench.peekChat(sid(2))!.transcript!.live[0]!.text, "chunk 10");
+
+  // Typing a draft also keeps recentChats referentially identical.
+  workbench.setDraft("hello");
+  assert.equal(workbench.recentChats, recentAfterStart);
+  assert.notEqual(recentBefore, recentAfterStart);
+  workbench.dispose();
+});
+
+test("memory: ChatTranscript does not duplicate matched tool outputs and lazily parses live Markdown blocks", () => {
+  const transcript = new ChatTranscript();
+  transcript.append([
+    said(1, "assistant", [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "echo hi" } }]),
+    said(2, "toolResult", [{ type: "text", text: "huge output".repeat(100) }], { toolCallId: "call-1" }),
+  ]);
+  assert.equal(transcript.messages[0]!.tool?.output, "huge output".repeat(100));
+  // Internal results map should only retain unmatched results, never duplicate matched ones.
+  assert.equal((transcript as unknown as { results: Map<string, unknown> }).results.size, 0);
+
+  // Live streaming chunks do not eagerly materialize Markdown blocks until accessed.
+  transcript.progress("message", { message: { role: "assistant", timestamp: 99, content: [{ type: "text", text: "**bold** text" }] } });
+  const live = transcript.live[0]!;
+  const descriptorBefore = Object.getOwnPropertyDescriptor(live, "blocks");
+  assert.equal(typeof descriptorBefore?.get, "function", "blocks starts as a lazy getter");
+  assert.deepEqual(live.blocks, parseMarkdown("**bold** text"));
+  const descriptorAfter = Object.getOwnPropertyDescriptor(live, "blocks");
+  assert.ok(Array.isArray(descriptorAfter?.value), "blocks memoizes as a plain array after first read");
 });

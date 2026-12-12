@@ -155,8 +155,31 @@ export class ConversationFeed {
     this.clock = unref(setTimeout(step, RevealPace.frameMs));
   }
 
-  /** Stops the clock, for a feed no longer used. */
-  dispose(): void { this.runClock(false); }
+  /** Releases all retained rows, transcript references and reveal state when leaving memory or screen. */
+  clear(): void {
+    const wasRevealing = this.hasRevealBacklog;
+    this.onScreen = false;
+    this.instant = false;
+    this.runClock(false);
+    this.transcript = null;
+    this.waiting = [];
+    this.revealing = [];
+    this.reveal.reset();
+    if (this.items.length > 0 || this.byId.size > 0) {
+      this.items = [];
+      this.byId = new Map();
+      this.version += 1;
+      for (const listener of this.listeners) listener();
+    }
+    if (wasRevealing) {
+      for (const listener of this.backlogListeners) listener();
+    }
+  }
+
+  /** Stops the clock and releases retained rows, for a feed no longer used. */
+  dispose(): void {
+    this.clear();
+  }
 
   private rebuild(): void {
     const wasRevealing = this.hasRevealBacklog;
@@ -229,8 +252,11 @@ export class ConversationFeed {
         else top.push(item);
       }
     }
-    const kept = this.items.filter(item => wantedIds.has(item.id) || stays(item, transcript, holding, wantedIds));
-    for (const item of this.items) if (!kept.includes(item)) this.byId.delete(item.id);
+    const kept: FeedItem[] = [];
+    for (const item of this.items) {
+      if (wantedIds.has(item.id) || stays(item, transcript, holding, wantedIds)) kept.push(item);
+      else this.byId.delete(item.id);
+    }
     const ordered = [...top, ...kept, ...bottom];
     const next = [...ordered.filter(item => item.row.kind === "message"), ...ordered.filter(item => item.row.kind === "waiting")];
     if (reset || next.length !== before.length || next.some((item, index) => item !== before[index])) {
@@ -346,6 +372,10 @@ class RevealState {
   private revealingKeys = new Set<string>();
   private done = new Set<string>();
   readonly progress = new Map<string, number>();
+
+  reset(): void {
+    this.forget();
+  }
 
   /** The chat came on screen again: what it holds is history. */
   private forget(): void {
