@@ -61,6 +61,9 @@ export interface Session {
   readonly lastMessageAt: number | null;
   readonly archived: boolean;
   readonly status: SessionStatus | null;
+  /** Runtime-only cloud epoch & cursor head from the live listing (never persisted to cache). */
+  readonly epoch?: number | null;
+  readonly head?: number;
   /** The model and thinking level its Pi runs, once Pi has said (RFD0033). */
   readonly pi?: PiRuntime;
 }
@@ -299,6 +302,9 @@ export interface ChatMenuEntry {
   readonly session: Session;
 }
 
+/** Small initial tail window on open so switching sessions stays O(1) and paints immediately. */
+export const initialPageSize = 20;
+/** Page size when scrolling up for older history. */
 export const historyPageSize = 50;
 const defaultReconnectDelays = [500, 1_000, 2_000, 5_000, 15_000];
 
@@ -371,7 +377,14 @@ function describe(error: unknown): string {
 }
 
 function sessionOf(session: ClientSession): Session {
-  return { hostId: session.hostId, sessionId: session.sessionId, status: session.status, ...session.metadata };
+  return {
+    hostId: session.hostId,
+    sessionId: session.sessionId,
+    status: session.status,
+    epoch: session.epoch,
+    head: session.head,
+    ...session.metadata,
+  };
 }
 
 function bySessionOrder(a: Session, b: Session): number {
@@ -591,7 +604,7 @@ export class ChatWorkbench {
     const hostBySession = new Map<string, string>();
     for (const rows of this.sessions.values()) {
       for (const session of rows.values()) {
-        const { hostId, sessionId, status, ...metadata } = session;
+        const { hostId, sessionId, status, epoch: _epoch, head: _head, ...metadata } = session;
         sessions.push({ hostId, sessionId, status: null, epoch: null, head: 0, metadata });
         hostBySession.set(sessionId, hostId);
       }
@@ -1166,11 +1179,18 @@ export class ChatWorkbench {
     this.opened = { hostId, sessionId };
     this.chats.delete(sessionId);
     this.chats.set(sessionId, chat);
-    const held = !chat.cached && chat.transcript && chat.epoch !== null ? { epoch: chat.epoch, cursor: chat.transcript.lastCursor } : null;
+    const knownEpoch = session?.epoch ?? null;
+    const knownHead = session?.head ?? 0;
+    const cursor = chat.transcript?.lastCursor ?? 0;
+    // Only resume incrementally when caught up or within one small window of the server head;
+    // if a warm session fell far behind (or changed epoch), jump straight to the tail in one fetch
+    // instead of pumping hundreds of intermediate records sequentially.
+    const farBehind = knownEpoch !== null && (knownEpoch !== chat.epoch || knownHead - cursor > initialPageSize);
+    const held = !chat.cached && chat.transcript && chat.epoch !== null && !farBehind ? { epoch: chat.epoch, cursor } : null;
     if (!held) chat.history = { kind: "loading" };
     this.changed();
     try {
-      const result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: historyPageSize } });
+      const result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: initialPageSize } });
       if (this.opened?.sessionId !== sessionId || this.chats.get(sessionId) !== chat || chat.openRequest !== request) return;
       chat.openRequest = null;
       if (!held || result.epoch !== held.epoch) {

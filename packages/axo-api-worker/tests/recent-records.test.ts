@@ -49,3 +49,27 @@ test("records held for a Session are served after a cursor, and missing ones mak
   assert.equal(recent.after(session, 2, 5), null, "a gap started over from cursor 9");
   assert.deepEqual(recent.after(session, 2, 8)?.map((record) => record.cursor), [9]);
 });
+
+test("RecentRecords.tail serves recent window opens from RAM without waking SessionDO", () => {
+  const recent = new RecentRecords();
+  const session = "00000000-0000-4000-8000-000000000004";
+  recent.add(session, 1, records(11, 20, 32)); // cursors 11..30
+
+  // Requesting last 15 ending at head 30 hits RAM directly (cursors 16..30, older = 16).
+  const hit = recent.tail(session, 1, 30, 15);
+  assert.ok(hit);
+  assert.deepEqual(hit.records.map((r) => r.cursor), Array.from({ length: 15 }, (_, i) => 16 + i));
+  assert.equal(hit.older, 16);
+
+  // Requesting last 25 ending at 30 misses because cursors 6..10 are not in RAM.
+  assert.equal(recent.tail(session, 1, 30, 25), null);
+  // Stale head or wrong epoch misses.
+  assert.equal(recent.tail(session, 1, 31, 15), null);
+  assert.equal(recent.tail(session, 2, 30, 15), null);
+
+  // When all records from cursor 1 are in RAM, older is null.
+  const shortSession = "00000000-0000-4000-8000-000000000005";
+  recent.add(shortSession, 1, records(1, 5, 32));
+  const full = recent.tail(shortSession, 1, 5, 15);
+  assert.deepEqual(full && { cursors: full.records.map((r) => r.cursor), older: full.older }, { cursors: [1, 2, 3, 4, 5], older: null });
+});

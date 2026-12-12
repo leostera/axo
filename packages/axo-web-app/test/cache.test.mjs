@@ -62,7 +62,7 @@ for (const [name, viewport] of [
     const opening = once(cloud.http, "session-open");
     cloud.resume();
     const [request] = await opening;
-    assert.deepEqual(request, { hostId, sessionId: b, window: { last: 50 } });
+    assert.deepEqual(request, { hostId, sessionId: b, window: { last: 20 } });
     const send = page.getByRole("button", { name: "Send", exact: true });
     await page.waitForFunction(() => !document.querySelector('button[aria-label="Send"]')?.disabled);
     await page.getByText("Saved conversation B", { exact: true }).waitFor();

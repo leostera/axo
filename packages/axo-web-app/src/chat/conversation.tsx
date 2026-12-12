@@ -22,6 +22,10 @@ import { followsAfterScroll } from "./scroll-follow.ts";
 
 /** How close to the top starts reading the page before. */
 const OLDER_SLACK_PX = 400;
+/** Rows mounted initially when opening or switching to a session so switch cost stays O(1). */
+const INITIAL_VISIBLE_ROWS = 20;
+/** Additional already-loaded rows revealed locally per upward scroll step before hitting the network. */
+const REVEAL_OLDER_STEP = 30;
 
 /**
  * The open chat, or a new one, as on the phone: no title (its name only takes room; screen readers
@@ -75,6 +79,52 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
   // The rows, kept by the feed as the transcript changes; the list renders only as one is added.
   const feed = session && chat ? chat.feed : noFeed;
   const hasRevealBacklog = useSyncExternalStore(feed.subscribeBacklog, () => feed.hasRevealBacklog, () => false);
+  // Render only the visible tail on session switch so switching to a 500-message session mounts
+  // ~16 rows instead of the whole transcript. Scrolling up reveals hidden local rows first, then
+  // fetches older server pages.
+  const sessionKey = session?.sessionId ?? null;
+  const isCached = Boolean(chat?.cached);
+  const [tailWindow, setTailWindow] = useState<{ sessionId: string | null; cached: boolean; seeded: boolean; hiddenTop: number }>({
+    sessionId: sessionKey,
+    cached: isCached,
+    seeded: feed.items.length > 0,
+    hiddenTop: Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS),
+  });
+  let hiddenTop = tailWindow.hiddenTop;
+  let needsWindowSync = false;
+  let nextSeeded = tailWindow.seeded;
+  if (tailWindow.sessionId !== sessionKey || (tailWindow.cached && !isCached)) {
+    hiddenTop = Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS);
+    nextSeeded = feed.items.length > 0;
+    needsWindowSync = true;
+  } else if (!tailWindow.seeded && feed.items.length > 0) {
+    hiddenTop = Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS);
+    nextSeeded = true;
+    needsWindowSync = true;
+  } else {
+    const clamped = Math.min(tailWindow.hiddenTop, Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS));
+    if (clamped !== tailWindow.hiddenTop) {
+      hiddenTop = clamped;
+      needsWindowSync = true;
+    }
+  }
+  useLayoutEffect(() => {
+    if (needsWindowSync) setTailWindow({ sessionId: sessionKey, cached: isCached, seeded: nextSeeded, hiddenTop });
+  }, [needsWindowSync, sessionKey, isCached, nextSeeded, hiddenTop]);
+  const hiddenTopRef = useRef(hiddenTop);
+  hiddenTopRef.current = hiddenTop;
+  const revealOlder = useCallback(() => {
+    if (hiddenTopRef.current > 0) {
+      setTailWindow(prev => ({
+        sessionId: sessionKey,
+        cached: isCached,
+        seeded: true,
+        hiddenTop: Math.max(0, Math.min(prev.sessionId === sessionKey ? prev.hiddenTop : hiddenTopRef.current, hiddenTopRef.current) - REVEAL_OLDER_STEP),
+      }));
+      return true;
+    }
+    return false;
+  }, [sessionKey, isCached]);
   const feedRef = useRef(feed);
   feedRef.current = feed;
   const sessionRef = useRef(session?.sessionId ?? null);
@@ -187,8 +237,10 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
     setShowJump(!following.current);
     if (following.current) setHasNew(false);
     anchor.current = findAnchor(element);
-    if (element.scrollTop < OLDER_SLACK_PX && chat?.history.kind === "loaded" && chat.history.hasOlder) {
-      void workbench.loadOlderHistory(session.sessionId);
+    if (element.scrollTop < OLDER_SLACK_PX) {
+      if (!revealOlder() && chat?.history.kind === "loaded" && chat.history.hasOlder) {
+        void workbench.loadOlderHistory(session.sessionId);
+      }
     }
   };
 
@@ -237,6 +289,18 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
     if (canStop && session) void workbench.stop(session.sessionId);
   };
   const history = chat?.history ?? { kind: "none" as const };
+  // If a small initial tail (e.g. tool results folding into earlier tool calls) does not yet fill
+  // the viewport, expand local hidden rows or pull one older page so the screen never looks sparse.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !session || !following.current) return;
+    if (element.clientHeight === 0 || element.scrollHeight > element.clientHeight + 2) return;
+    if (hiddenTop > 0) {
+      revealOlder();
+    } else if (history.kind === "loaded" && history.hasOlder) {
+      void workbench.loadOlderHistory(session.sessionId);
+    }
+  }, [session?.sessionId, history.kind, history.kind === "loaded" ? history.records : 0, hiddenTop, revealOlder, workbench]);
   const requests = useInlineRequests(workbench, host?.hostId, session?.sessionId);
   const empty = !session || (requests.length === 0 && messageCount === 0 && !transcript?.live.length && !chat?.waiting.length);
   const trouble = !host ? null
@@ -263,10 +327,10 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
         onTouchStart={onTouchStart} onTouchMove={onTouchMove} data-testid="transcript">
         <div className="transcript-column">
           {history.kind === "loadingOlder" ? <p className="history-note">Loading earlier messages…</p> : null}
-          {history.kind === "loaded" && history.hasOlder ? (
+          {hiddenTop > 0 || (history.kind === "loaded" && history.hasOlder) ? (
             <button className="history-note link" onClick={() => {
               if (!session) return;
-              void workbench.loadOlderHistory(session.sessionId);
+              if (!revealOlder()) void workbench.loadOlderHistory(session.sessionId);
             }}>Load earlier messages</button>
           ) : null}
           {history.kind === "failed" ? (
@@ -282,7 +346,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
             </div>
           ) : null}
 
-          <HoldRow.Provider value={holdRow}><ConversationRows feed={feed} dismiss={dismiss} /></HoldRow.Provider>
+          <HoldRow.Provider value={holdRow}><ConversationRows feed={feed} hiddenTop={hiddenTop} dismiss={dismiss} /></HoldRow.Provider>
           {requests.map(question => <ElicitationCard inline key={question.elicitation.id} question={question}
             canAnswer={online && !chat?.cached && workbench.link === "connected"}
             onAnswer={(action, values) => void workbench.answerQuestion(question.elicitation.id, action, values)} />)}
@@ -884,9 +948,11 @@ function useInlineRequests(workbench: ChatWorkbench, hostId?: string, sessionId?
   return requests;
 }
 
-const ConversationRows = memo(function ConversationRows({ feed, dismiss }: { feed: ConversationFeed; dismiss: (id: string) => void }) {
+const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismiss }: { feed: ConversationFeed; hiddenTop: number; dismiss: (id: string) => void }) {
   useSyncExternalStore(feed.subscribe, feed.getVersion);
-  return <>{feed.items.map(item => <RowView key={item.id} item={item} dismiss={dismiss} />)}</>;
+  const start = Math.min(hiddenTop, Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS));
+  const visible = start > 0 ? feed.items.slice(start) : feed.items;
+  return <>{visible.map(item => <RowView key={item.id} item={item} dismiss={dismiss} />)}</>;
 });
 
 /** One row: rendered when its own row changes (a reply's words coming out), and only then. */

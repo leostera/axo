@@ -127,6 +127,16 @@ test("a protocol 3 tab opens at the head with no read, and gets each committed r
   assert.deepEqual(heard.progress[0], { sessionId: transcript.sessionId, slot: "message", snapshot: { message: "typing" } });
 });
 
+test("a protocol 3 tab opening a recent window hits HostDO RAM with zero SessionDO reads", async (t) => {
+  const { h, session, host, transcript } = await fixture(t, 4);
+  const before = reads(h);
+  const { connection } = await tab(t, h, session);
+  const opened = await connection.open({ hostId: host.hostId, sessionId: transcript.sessionId, window: { last: 4 } });
+  assert.deepEqual(opened.records.map((record) => record.cursor), [1, 2, 3, 4]);
+  assert.equal(opened.older, null);
+  assert.equal(reads(h), before, "recent window open was served from HostDO RAM");
+});
+
 test("a tab that opens behind reads what it misses once, then follows from the append", async (t) => {
   const { h, session, host, daemon, transcript } = await fixture(t, 3);
   const before = reads(h);

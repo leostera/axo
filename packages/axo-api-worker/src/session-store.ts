@@ -374,10 +374,10 @@ export class AxoSessionDO extends DurableObject<Env> {
     if (!this.owns(binding)) throw new Error("Session identity conflict");
     const transcript = this.transcript();
     if (!transcript) return { kind: "records", epoch: null, count: 0, records: [], older: null, header: null };
-    await this.catchUp();
     const sql = this.ctx.storage.sql;
     if (request.epoch !== null && request.epoch !== transcript.epoch) {
       const keep = sql.exec<{ keep: number | null }>("SELECT MIN(keep) AS keep FROM cuts WHERE epoch > ?", request.epoch).one().keep;
+      await this.catchUp();
       return { kind: "reset", epoch: transcript.epoch, keep: request.epoch > transcript.epoch ? 0 : keep ?? 0 };
     }
     const count = this.count();
@@ -404,6 +404,7 @@ export class AxoSessionDO extends DurableObject<Env> {
       "SELECT cursor, id, hash, chain, format, line FROM records WHERE cursor BETWEEN ? AND ? ORDER BY cursor", chosen[0]!, chosen.at(-1)!,
     ).toArray().map((row) => ({ cursor: row.cursor, id: row.id, format: row.format as typeof PI3_FORMAT, line: row.line ?? this.parts(row.cursor), hash: row.hash }) satisfies ClientRecord);
     const first = records[0]?.cursor ?? (request.after !== undefined ? request.after + 1 : range.from);
+    await this.catchUp(count);
     return { kind: "records", epoch: transcript.epoch, count, records, older: first > 1 ? first : null, header: transcript.header };
   }
 
@@ -878,9 +879,9 @@ export class AxoSessionDO extends DurableObject<Env> {
   }
 
   /** Sets an alarm to translate, if records wait for it (RFD0035): a Session stored before, or one that fell behind. */
-  private async catchUp(): Promise<void> {
+  private async catchUp(count = this.count()): Promise<void> {
     const state = this.translation();
-    if (state && state.atxf_error === null && state.atxf_through < this.count()) await this.scheduleAlarm();
+    if (state && state.atxf_error === null && state.atxf_through < count) await this.scheduleAlarm();
   }
 
   /**

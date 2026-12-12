@@ -181,6 +181,38 @@ export class RecentRecords {
     return batch;
   }
 
+  /**
+   * The last `last` records ending at `head` in `epoch`, capped at `SYNC.clientBytes` (keeping
+   * the newest end, matching `AxoSessionDO.read`); null when not all of them are held in memory.
+   */
+  tail(sessionId: string, epoch: number, head: number, last: number): { records: ClientRecord[]; older: number | null } | null {
+    const held = this.sessions.get(sessionId);
+    if (!held || held.epoch !== epoch || held.records.length === 0) return null;
+    if (held.records.at(-1)!.cursor !== head) return null;
+    const want = Math.min(head, Math.min(last, SYNC.clientRecords));
+    const wantedFrom = Math.max(1, head - want + 1);
+    const heldFirst = held.records[0]!.cursor;
+    const encoder = new TextEncoder();
+    let bytes = 0;
+    const chosen: ClientRecord[] = [];
+    for (let index = held.records.length - 1; index >= 0; index--) {
+      const record = held.records[index]!;
+      if (record.cursor < wantedFrom) break;
+      const len = encoder.encode(record.line).byteLength;
+      if (chosen.length > 0 && bytes + len > SYNC.clientBytes) {
+        chosen.reverse();
+        const first = chosen[0]!.cursor;
+        return { records: chosen, older: first > 1 ? first : null };
+      }
+      bytes += len;
+      chosen.push(record);
+    }
+    if (heldFirst > wantedFrom) return null;
+    chosen.reverse();
+    const first = chosen[0]?.cursor ?? wantedFrom;
+    return { records: chosen, older: first > 1 ? first : null };
+  }
+
   /** The Session moved to a new epoch: what is held may be past the cut. */
   drop(sessionId: string): void {
     this.forget(sessionId);
@@ -499,6 +531,16 @@ export class HostClients {
       recordApiEvent({ event: "client_open", records: 0, read: false });
       return { epoch: head.epoch, records: [], cursor: head.head, older: null, progress };
     }
+    // Serve recent window opens directly from HostDO RAM without waking a hibernated SessionDO.
+    if (!params.have && head && head.epoch !== null && head.head > 0) {
+      const cached = this.recent.tail(sessionId, head.epoch, head.head, params.window?.last ?? SYNC.defaultWindow);
+      if (cached !== null) {
+        const cursor = cached.records.at(-1)?.cursor ?? head.head;
+        this.update(socketId, sessionId, { epoch: head.epoch, sent: cursor, acked: cursor });
+        recordApiEvent({ event: "client_open", records: cached.records.length, read: false });
+        return { epoch: head.epoch, records: cached.records, cursor, older: cached.older, progress };
+      }
+    }
     const open = this.row(socketId, sessionId)!;
     let read = params.have
       ? await this.read(sessionId, { epoch: params.have.epoch, after: params.have.cursor, limit: SYNC.clientRecords })
@@ -511,6 +553,10 @@ export class HostClients {
     }
     if (read.kind === "reset" || this.reads.get(this.key(socketId, sessionId)) !== readId || !this.row(socketId, sessionId)) throw new Error("superseded");
     const cursor = read.records.at(-1)?.cursor ?? (params.have ? Math.min(params.have.cursor, read.count) : read.count);
+    // Warm HostDO RAM cache when a tail read reaches the Session's head so re-opens skip SessionDO.
+    if (read.epoch !== null && read.records.length > 0 && cursor === read.count) {
+      this.recent.add(sessionId, read.epoch, read.records);
+    }
     this.update(open.socket_id, sessionId, { epoch: read.epoch, sent: cursor, acked: cursor });
     recordApiEvent({ event: "client_open", records: read.records.length, read: true });
     return {

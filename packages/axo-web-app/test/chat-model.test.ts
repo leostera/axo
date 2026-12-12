@@ -17,7 +17,7 @@ import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, si
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -1026,7 +1026,7 @@ test("cached chats, selection and drafts render before connecting, but never res
   restored.chat(sid(1)).epoch = 99;
   restored.start();
   await tick();
-  assert.deepEqual(fresh.opens[0], { hostId, sessionId: sid(1), window: { last: 50 } });
+  assert.deepEqual(fresh.opens[0], { hostId, sessionId: sid(1), window: { last: initialPageSize } });
   assert.equal(restored.chat(sid(1)).cached, false);
   assert.deepEqual(restored.chat(sid(1)).transcript?.messages.map(message => message.text), ["authoritative replacement"]);
   assert.equal(restored.draft(), "unfinished draft");
@@ -1185,8 +1185,8 @@ test("a chat opens with its newest page, older pages come on request, and new re
   workbench.selectChat(hostId, sid(1));
   await tick();
   const chat = workbench.chat(sid(1));
-  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(1), window: { last: 50 } });
-  assert.deepEqual(chat.history, { kind: "loaded", records: 50, hasOlder: true });
+  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(1), window: { last: initialPageSize } });
+  assert.deepEqual(chat.history, { kind: "loaded", records: initialPageSize, hasOlder: true });
   await workbench.loadOlderHistory(sid(1));
   assert.deepEqual(chat.history, { kind: "loaded", records: 60, hasOlder: false });
   assert.equal(chat.transcript!.messages[0]!.text, "m1");
@@ -2392,7 +2392,7 @@ test("memory: keeps opened Active sessions warm and bounds opened Earlier sessio
 
   workbench.selectChat(hostId, sid(5));
   await tick();
-  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(5), window: { last: 50 } });
+  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(5), window: { last: initialPageSize } });
   assert.equal(workbench.hydratedChatCount, 4 + MAX_HYDRATED_EARLIER_CHATS);
   assert.equal(workbench.peekChat(sid(9)), null, "least-recently-used Earlier chat was evicted");
   workbench.dispose();
@@ -2542,4 +2542,35 @@ test("memory: ChatTranscript does not duplicate matched tool outputs and lazily 
   assert.deepEqual(live.blocks, parseMarkdown("**bold** text"));
   const descriptorAfter = Object.getOwnPropertyDescriptor(live, "blocks");
   assert.ok(Array.isArray(descriptorAfter?.value), "blocks memoizes as a plain array after first read");
+});
+
+test("instant switch: returning to a warm session far behind server head jumps straight to the tail instead of replaying", async () => {
+  const account = new FakeAccount();
+  account.hello.sessions = [
+    clientSession(1, { epoch: 1, head: 5 }),
+    clientSession(2, { epoch: 1, head: 1 }),
+  ];
+  account.records.set(sid(1), Array.from({ length: 5 }, (_, i) => said(i + 1, "user", `m${i + 1}`)));
+  account.records.set(sid(2), [said(1, "user", "other")]);
+  const { workbench } = await workbenchWith(account);
+
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  assert.equal(workbench.chat(sid(1)).transcript!.lastCursor, 5);
+
+  // Switch away to session 2; meanwhile session 1 advances by 500 records!
+  workbench.selectChat(hostId, sid(2));
+  await tick();
+  account.records.set(sid(1), Array.from({ length: 505 }, (_, i) => said(i + 1, "user", `m${i + 1}`)));
+  account.events.sessions?.(hostId, [clientSession(1, { epoch: 1, head: 505 })]);
+
+  // Returning to session 1 must NOT send have: { epoch: 1, cursor: 5 } (which would replay 500 records);
+  // it jumps straight to the tail with a single window request.
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  assert.deepEqual(account.opens.at(-1), { hostId, sessionId: sid(1), window: { last: initialPageSize } });
+  assert.equal(workbench.chat(sid(1)).transcript!.records.length, initialPageSize);
+  assert.equal(workbench.chat(sid(1)).transcript!.lastCursor, 505);
+  assert.equal(workbench.chat(sid(1)).older, 505 - initialPageSize + 1);
+  workbench.dispose();
 });
