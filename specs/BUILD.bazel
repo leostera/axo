@@ -82,6 +82,7 @@ js_test(
         "managed_agents_test": ["agents/managed-agents.spock"],
         "managed_agents_upgrade_test": ["agents/managed-agents-upgrade.spock"],
         "durable_inbox_test": ["agents/durable-inbox.spock"],
+        "mcp_sessions_test": ["sessions/mcp-sessions.spock"],
     }.items()
 ]
 

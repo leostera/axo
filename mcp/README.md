@@ -4,6 +4,7 @@ Unofficial [MCP](https://modelcontextprotocol.io) extensions, identified under t
 
 | Extension | Status | What |
 | --- | --- | --- |
+| [`dev.leostera.mcp/sessions`](sessions/) | Draft | Durable append-only session logs: list, read, append, search, fork, merge, rebase, redact, translate, archive and share. |
 | [`dev.leostera.mcp/managed-agents`](managed-agents/) | Draft | Create, prompt, observe and stop durable agents hosted by an MCP server. |
 
 Conventions, following the official extension repositories:

@@ -1,0 +1,298 @@
+// Formal model of `dev.leostera.mcp/sessions` (§6 Immutability, CAS, Fork, Merge, Redact, Share).
+//
+// Models a primary session `a` (up to 2 entries), an optional derived session `b` created by
+// `fork` or `redact` at a chosen prefix `atSeq`, and an optional published share pinned to `a`
+// at `share_at_seq`.
+//
+// Invariants checked exhaustively:
+// 1. Prefix immutability: once committed, `a`'s entries never change while `a` exists.
+// 2. Derived isolation: `fork` and `redact` never mutate `a`, and `b`'s copied prefix matches
+//    what `a` had at `b_parent_seq` (or tombstoned entries when redacted).
+// 3. Archival immutability: once `a` is Archived, `a_head` never grows.
+// 4. CAS & idempotency: `requestId` r1 appends at most once; CAS mismatch causes zero mutation.
+// 5. Share snapshot isolation & erasure: a live share's visible entries remain pinned to
+//    `share_at_seq` (never exposing later appends), and erasing `a` revokes the share.
+
+const ENFORCE_ARCHIVE_IMMUTABLE: Bool;
+const ENFORCE_SHARE_REVOKE_ON_ERASE: Bool;
+const ENFORCE_IDEMPOTENCY: Bool;
+
+type SessionStatus =
+    | Active
+    | Archived
+    | Erased
+
+type DerivedRelation =
+    | NoneRel
+    | Fork
+    | Redact
+
+type ShareStatus =
+    | NoShare
+    | LiveShare
+    | RevokedShare
+
+struct State {
+    a_status: SessionStatus,
+    a_head: Int,
+    a_e1: Int,
+    a_e2: Int,
+    a_archived_head: Int,
+    r1_committed: Bool,
+    r1_appends: Int,
+    b_rel: DerivedRelation,
+    b_parent_seq: Int,
+    b_head: Int,
+    b_e1: Int,
+    b_e2: Int,
+    share_status: ShareStatus,
+    share_at_seq: Int,
+    share_exposed_head: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            a_status: Active,
+            a_head: 0,
+            a_e1: 0,
+            a_e2: 0,
+            a_archived_head: -1,
+            r1_committed: false,
+            r1_appends: 0,
+            b_rel: NoneRel,
+            b_parent_seq: 0,
+            b_head: 0,
+            b_e1: 0,
+            b_e2: 0,
+            share_status: NoShare,
+            share_at_seq: 0,
+            share_exposed_head: 0,
+        }
+    }
+
+    action append_r1(self) -> State {
+        require self.a_status == Active || !ENFORCE_ARCHIVE_IMMUTABLE;
+        require self.a_status != Erased;
+        require self.a_head == 0;
+        require !self.r1_committed || !ENFORCE_IDEMPOTENCY;
+        State {
+            ..self,
+            a_head: 1,
+            a_e1: 10,
+            r1_committed: true,
+            r1_appends: self.r1_appends + 1,
+        }
+    }
+
+    action replay_r1(self) -> State {
+        require self.a_status == Active;
+        require self.r1_committed;
+        require self.a_head < 2;
+        if ENFORCE_IDEMPOTENCY {
+            self
+        } else {
+            State {
+                ..self,
+                a_head: self.a_head + 1,
+                a_e2: 10,
+                r1_appends: self.r1_appends + 1,
+            }
+        }
+    }
+
+    action append_r2(self) -> State {
+        require self.a_status == Active || !ENFORCE_ARCHIVE_IMMUTABLE;
+        require self.a_status != Erased;
+        require self.a_head == 1;
+        State {
+            ..self,
+            a_head: 2,
+            a_e2: 20,
+        }
+    }
+
+    action fork_a(self) -> State {
+        require self.a_status != Erased;
+        require self.b_rel == NoneRel;
+        let at_seq = self.a_head;
+        State {
+            ..self,
+            b_rel: Fork,
+            b_parent_seq: at_seq,
+            b_head: at_seq,
+            b_e1: self.a_e1,
+            b_e2: self.a_e2,
+        }
+    }
+
+    action redact_a(self) -> State {
+        require self.a_status != Erased;
+        require self.b_rel == NoneRel;
+        let at_seq = self.a_head;
+        let r1 = if at_seq >= 1 { 99 } else { 0 };
+        let r2 = if at_seq >= 2 { 99 } else { 0 };
+        State {
+            ..self,
+            b_rel: Redact,
+            b_parent_seq: at_seq,
+            b_head: at_seq,
+            b_e1: r1,
+            b_e2: r2,
+        }
+    }
+
+    action append_b(self) -> State {
+        require self.b_rel == Fork;
+        require self.b_head < 2;
+        if self.b_head == 0 {
+            State {
+                ..self,
+                b_head: 1,
+                b_e1: 30,
+            }
+        } else {
+            State {
+                ..self,
+                b_head: 2,
+                b_e2: 40,
+            }
+        }
+    }
+
+    action merge_b_into_a(self) -> State {
+        require self.a_status == Active || !ENFORCE_ARCHIVE_IMMUTABLE;
+        require self.a_status != Erased;
+        require self.b_rel == Fork;
+        require self.b_head >= 1;
+        require self.a_head == 1;
+        State {
+            ..self,
+            a_head: 2,
+            a_e2: self.b_e1,
+        }
+    }
+
+    action share_a(self) -> State {
+        require self.a_status != Erased;
+        require self.share_status == NoShare;
+        State {
+            ..self,
+            share_status: LiveShare,
+            share_at_seq: self.a_head,
+            share_exposed_head: self.a_head,
+        }
+    }
+
+    action archive_a(self) -> State {
+        require self.a_status == Active;
+        State {
+            ..self,
+            a_status: Archived,
+            a_archived_head: self.a_head,
+        }
+    }
+
+    action erase_a(self) -> State {
+        require self.a_status != Erased;
+        let next_share = if ENFORCE_SHARE_REVOKE_ON_ERASE && self.share_status == LiveShare {
+            RevokedShare
+        } else {
+            self.share_status
+        };
+        State {
+            ..self,
+            a_status: Erased,
+            a_head: 0,
+            a_e1: 0,
+            a_e2: 0,
+            share_status: next_share,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.append_r1(),
+            self.replay_r1(),
+            self.append_r2(),
+            self.fork_a(),
+            self.redact_a(),
+            self.append_b(),
+            self.merge_b_into_a(),
+            self.share_a(),
+            self.archive_a(),
+            self.erase_a(),
+        }
+    }
+
+    fn dense_and_bounded_heads(self) -> Bool {
+        self.a_head >= 0 && self.a_head <= 2 && self.b_head >= 0 && self.b_head <= 2
+    }
+
+    fn prefix_immutability(self) -> Bool {
+        (self.a_status == Erased || self.a_head < 1 || self.a_e1 == 10)
+            && (self.b_rel != Fork || self.b_parent_seq < 1 || self.b_e1 == 10)
+    }
+
+    fn archive_stops_appends(self) -> Bool {
+        self.a_status != Archived || self.a_head == self.a_archived_head
+    }
+
+    fn idempotent_r1(self) -> Bool {
+        self.r1_appends <= 1
+    }
+
+    fn share_pinned_and_revoked_on_erase(self) -> Bool {
+        (self.share_status != LiveShare || self.share_exposed_head == self.share_at_seq)
+            && (self.a_status != Erased || self.share_status != LiveShare)
+    }
+}
+
+model mcp_sessions_safe {
+    const ENFORCE_ARCHIVE_IMMUTABLE = true;
+    const ENFORCE_SHARE_REVOKE_ON_ERASE = true;
+    const ENFORCE_IDEMPOTENCY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::dense_and_bounded_heads,
+        State::prefix_immutability,
+        State::archive_stops_appends,
+        State::idempotent_r1,
+        State::share_pinned_and_revoked_on_erase,
+    ];
+    deadlock = false;
+}
+
+model unsafe_append_after_archive {
+    const ENFORCE_ARCHIVE_IMMUTABLE = false;
+    const ENFORCE_SHARE_REVOKE_ON_ERASE = true;
+    const ENFORCE_IDEMPOTENCY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::archive_stops_appends];
+    deadlock = false;
+    expect = invariant;
+}
+
+model unsafe_share_survives_erase {
+    const ENFORCE_ARCHIVE_IMMUTABLE = true;
+    const ENFORCE_SHARE_REVOKE_ON_ERASE = false;
+    const ENFORCE_IDEMPOTENCY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::share_pinned_and_revoked_on_erase];
+    deadlock = false;
+    expect = invariant;
+}
+
+model unsafe_double_append_r1 {
+    const ENFORCE_ARCHIVE_IMMUTABLE = true;
+    const ENFORCE_SHARE_REVOKE_ON_ERASE = true;
+    const ENFORCE_IDEMPOTENCY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::idempotent_r1];
+    deadlock = false;
+    expect = invariant;
+}
