@@ -14,9 +14,15 @@ import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
 import {
-  serveHostManagedAgentsMcp,
+  exchangeOAuthToken,
+  registerOAuthClient,
+  serveOAuthAuthorize,
   serveOAuthAuthorizationServer,
   serveOAuthProtectedResource,
+} from "../auth/mcp-oauth";
+import {
+  serveAccountManagedAgentsMcp,
+  serveHostManagedAgentsMcp,
 } from "./managed-agents-mcp";
 
 type Api = { Bindings: Env };
@@ -70,10 +76,41 @@ app.use("/api/v1/*", corsMiddleware);
 // What is live, for continuous delivery's check after a deploy (tools/cd). No account, no storage.
 app.get("/api/health", () => Response.json({ ok: true, build: BUILD }, { headers: { "Cache-Control": "no-store" } }));
 
-// OAuth 2.0 discovery for MCP clients (RFC 9728 + RFC 8414, RFD0101 Phase 5).
+// OAuth 2.0 discovery & OAuth 2.1 endpoints for MCP clients (RFC 9728, RFC 8414, RFC 7591, PKCE).
 app.all("/.well-known/oauth-protected-resource", context => serveOAuthProtectedResource(context.req.raw));
 app.all("/.well-known/oauth-protected-resource/*", context => serveOAuthProtectedResource(context.req.raw));
 app.all("/.well-known/oauth-authorization-server", context => serveOAuthAuthorizationServer(context.req.raw));
+app.all("/oauth/register", context =>
+  registerOAuthClient(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+  ),
+);
+app.all("/oauth/authorize", context =>
+  serveOAuthAuthorize(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+  ),
+);
+app.all("/oauth/token", context =>
+  exchangeOAuthToken(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+  ),
+);
+
+// Account-wide Streamable HTTP MCP endpoint for the entire Axo fleet (dev.leostera.mcp/managed-agents).
+app.all("/mcp", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+  ),
+);
 
 app.all("/api/auth/cloudflare/start", context =>
   startLogin(

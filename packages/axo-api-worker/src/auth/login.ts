@@ -9,6 +9,7 @@ import {
 import { APP_ORIGIN, parseAuthConfiguration, type AuthConfiguration, type AuthEnvironment } from "./config";
 import { constantTimeEqual, randomToken, sha256 } from "./crypto";
 import { authorizationUrl, fetchIdentity, ProviderFailure } from "./oauth-cloudflare";
+import { consumeOAuthReturnPath } from "./mcp-oauth";
 import { attempt, requestSource } from "./rate-limit";
 import {
   clearCookie,
@@ -124,8 +125,11 @@ export async function completeLogin(
       const expiresAt = now + SESSION_LIFETIME_MS.web;
       await account.establishSession(accountId, await sessionDigest(config.keys, token), "web", now, expiresAt, profile);
       recordApiEvent({ event: "sign_in", client: "web", outcome: "completed" });
-      return redirect(`${APP_ORIGIN}/app`, [
+      const oauthReturn = await consumeOAuthReturnPath(request, config);
+      const nextUrl = oauthReturn ? `${APP_ORIGIN}${oauthReturn.path}` : `${APP_ORIGIN}/app`;
+      return redirect(nextUrl, [
         ...done,
+        ...(oauthReturn ? [oauthReturn.clearHeader] : []),
         setCookie(SESSION_COOKIE, formatSessionToken(token), SESSION_LIFETIME_MS.web / 1000),
       ]);
     }

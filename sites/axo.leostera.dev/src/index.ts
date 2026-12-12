@@ -103,7 +103,9 @@ export default {
     if (pathname === "/api/health" || pathname === AUTH_PATH || pathname.startsWith(`${AUTH_PATH}/`) ||
         pathname.startsWith("/api/v1/account/") ||
         pathname.startsWith("/api/v1/accounts/") ||
-        // OAuth 2.0 protected-resource / AS discovery for remote MCP clients (RFD0101 Phase 5).
+        // Account-wide MCP mount point + OAuth 2.1 endpoints & discovery (RFD0101).
+        pathname === "/mcp" ||
+        pathname.startsWith("/oauth/") ||
         pathname === "/.well-known/oauth-protected-resource" ||
         pathname.startsWith("/.well-known/oauth-protected-resource/") ||
         pathname === "/.well-known/oauth-authorization-server" ||

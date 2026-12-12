@@ -16,7 +16,7 @@ export default defineConfig(({ isPreview }) => {
       previewUrls: target.previewUrls,
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/api", "/api/*", "/.well-known/*", "/install", "/cdn/*", "/s/*"],
+        runWorkerFirst: ["/api", "/api/*", "/mcp", "/oauth/*", "/.well-known/*", "/install", "/cdn/*", "/s/*"],
       },
       observability: {
         enabled: true,

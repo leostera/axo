@@ -25,7 +25,13 @@ type AccountStub = {
   createLoginCode(accountId: string, digest: string, challenge: string, now: number, expiresAt: number, profile: AccountProfile): Promise<void>;
   redeemLoginCode(digests: string[], challenge: string, now: number): Promise<AccountProfile | null>;
   listHosts?(): Promise<unknown>;
-  clientHosts?(): Promise<Array<{ hostId: string }>>;
+  clientHosts?(): Promise<Array<{
+    hostId: string;
+    hostGeneration?: string;
+    label?: string;
+    hostKind?: string;
+    lastSeenAt?: string;
+  }>>;
   revokeHost?(hostId: string, now?: number): Promise<void>;
   listShares?(): Promise<unknown>;
   deleteShare?(shareId: string): Promise<boolean>;
