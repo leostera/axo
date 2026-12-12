@@ -246,6 +246,19 @@ public final class AxodConnection: Sendable {
       AxodMethods.sessionRename, SessionRenameRequest(sessionId: sessionID, name: name))
   }
 
+  /// Sends a typed prompt to a Session's agent (`axo.session.prompt`).
+  public func promptSession(
+    _ sessionID: SessionID, text: String, delivery: PromptDelivery = .followUp
+  ) async throws -> SessionPromptResult {
+    let result = try await call(
+      AxodMethods.sessionPrompt,
+      SessionPromptRequest(sessionId: sessionID, text: text, delivery: delivery))
+    guard result.accepted else {
+      throw AxoClientError.invalidResponse("axod did not accept the prompt")
+    }
+    return result
+  }
+
   public func setLayout(_ layout: SessionLayout, forSession sessionID: SessionID) async throws {
     let acknowledgement = try await call(
       AxodMethods.sessionLayoutSet, SetSessionLayoutRequest(sessionId: sessionID, layout: layout))
@@ -293,6 +306,15 @@ public final class AxodConnection: Sendable {
       transport: transport,
       request: SessionSubscribeRequest(
         sessionId: sessionID, includeTerminalOutput: includeTerminalOutput))
+  }
+
+  /// Opens a per-Session event stream that includes `pi.event` updates (RFD0037).
+  public func openSessionEventStream(to sessionID: SessionID) async throws
+    -> AxodSessionEventStream
+  {
+    try await AxodSessionEventStream.open(
+      transport: transport,
+      request: SessionSubscribeRequest(sessionId: sessionID, includeTerminalOutput: true))
   }
 
   // MARK: - Calls

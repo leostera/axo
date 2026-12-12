@@ -46,6 +46,21 @@ struct SessionRenameRequest: Encodable {
   let name: String
 }
 
+struct SessionPromptRequest: Encodable {
+  let sessionId: SessionID
+  let text: String
+  let delivery: PromptDelivery?
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(sessionId, forKey: .sessionId)
+    try container.encode(text, forKey: .text)
+    if let delivery { try container.encode(delivery, forKey: .delivery) }
+  }
+
+  private enum CodingKeys: String, CodingKey { case sessionId, text, delivery }
+}
+
 struct ProtocolNegotiationRequest: Encodable {
   let protocolVersion: UInt32
 }
@@ -144,6 +159,7 @@ enum AxodMethods {
   static let crossHostSessionFork = AxodMethod<CrossHostSessionForkRequest, CreatedSession>(.sessionFork, timeout: .seconds(40))
   static let sessionClose = AxodMethod<CloseTerminalSessionRequest, ClosedTerminalSession>(.sessionClose)
   static let sessionRename = AxodMethod<SessionRenameRequest, TerminalSession>(.sessionRename)
+  static let sessionPrompt = AxodMethod<SessionPromptRequest, SessionPromptResult>(.sessionPrompt, timeout: .seconds(15))
   static let terminalClients = AxodMethod<SessionReference, TerminalClients>(.terminalClients)
   static let peerSessionsList = AxodMethod<NoParams, PeerSessionList>(.peerSessionsList)
   /// Starts Pi in remote mode for the Session before answering.

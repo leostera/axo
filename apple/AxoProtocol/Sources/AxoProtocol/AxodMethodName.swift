@@ -18,6 +18,7 @@ public enum AxodMethodName: String, CaseIterable, Sendable {
   case sessionClose = "axo.session.close"
   case sessionReopen = "axo.session.reopen"
   case sessionRename = "axo.session.rename"
+  case sessionPrompt = "axo.session.prompt"
   case sessionLayoutSet = "axo.session.layout.set"
   case piRestartForce = "axo.session.pi.restart.force.v2"
   case piRestartAuto = "axo.session.pi.restart.auto.v1"
