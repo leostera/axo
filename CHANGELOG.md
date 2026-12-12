@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.114 (Mac app build 383, axod 128)
+
+- Account-wide fleet MCP endpoint (`POST https://axo.leostera.dev/mcp`) with full MCP OAuth 2.1 PKCE discovery/registration/consent (`/.well-known/oauth-*`, `/oauth/{register,authorize,token}`), `hosts_list` discovery, `file://<host>/<path>` workspace routing, and `<host>:<id>` composite IDs across all owned machines.
+- KeystoneDB `0.4.0` durable offline agent inbox and `deliveredAt` read receipts (`sites/axo-keystone` private RPC Worker bound via `env.KEYSTONE`): queues `agents_prompt` atomically while a Mac is offline (32/agent cap, zero-drift colocated `qlen`, cancel-before-pickup without setting `deliveredAt`), drains FIFO on reconnect with `deliveredAt` read receipts, and wakes `agents_submission({ waitMs })` via zero-poll `subscribe()`.
+- Web app memory and switching performance: O(1) tail-first session switching, bounded warm-session LRU, and elimination of background churn.
+- Upgraded Spock CLI, `vitest-spock`, `spock_trace`, and `tear_spock` to `v0.17.0` and added formal verification for the durable offline inbox (`specs/agents/durable-inbox.spock`).
+- Mac app, `axod`/`axo` CLI, and `axo.leostera.dev` web/API/relay are updated; Windows, Linux, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.113 (Mac app build 382, axod 127)
 
 - Managed agents over MCP (`dev.leostera.mcp/managed-agents`, RFD0101): `axod` now serves the 8 `agents_*` tools with durable SQLite v10 submission/owner tracking, `"turn"` / `"followUp"` / `"steer"` / `"interrupt"` delivery, cancellation tombstones, archiving, multi-harness support (`pi`, `codex`, `opencode`, `claude-code`), MCP `2026-07-28` `server/discover`, and `io.modelcontextprotocol/tasks`. Replaces legacy `axp` and the old `session_{create,prompt,catalog}` MCP tools.
