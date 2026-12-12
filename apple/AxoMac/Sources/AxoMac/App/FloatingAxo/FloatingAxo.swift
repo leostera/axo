@@ -13,6 +13,8 @@ import SwiftUI
 final class FloatingAxos {
   static let shared = FloatingAxos()
 
+  @ObservationIgnored var openLauncher: (CGPoint) -> Void = { _ in }
+
   /// Every Axo out on the screen.
   private(set) var axos: [FloatingAxo] = []
   /// While the rubber Axo is drawn over it, the menu bar's own icon is hidden.
@@ -75,6 +77,14 @@ final class FloatingAxos {
     axos.append(axo)
     plucked = axo
     axo.popped(pull: pull)
+  }
+
+  func floatBubble() {
+    guard let screen = NSScreen.main?.visibleFrame else { return }
+    let at = CGPoint(x: screen.maxX - 80, y: screen.maxY - 100)
+    guard let axo = FloatingAxo(at: at, keeper: self) else { return }
+    axos.append(axo)
+    axo.letGo(at: at)
   }
 
   /// A squishy 3D Axo (`SquishyAxoView`), dropped from just under the menu bar icon (or the top
@@ -140,8 +150,8 @@ final class FloatingAxos {
 final class FloatingAxo {
   /// How it is drawn.
   enum Kind {
-    /// The menu bar's Axo, flat (Rive).
-    case flat
+    /// The live Rive mascot, suspended in a floating bubble.
+    case bubble
     /// A squishy 3D one: a cel-shaded soft body (`SquishyAxoView`).
     case squishy
   }
@@ -185,13 +195,13 @@ final class FloatingAxo {
   /// Counting down to fading away, while it is left alone.
   private var lonely: Task<Void, Never>?
 
-  init?(at point: CGPoint, keeper: FloatingAxos, kind: Kind = .flat) {
+  init?(at point: CGPoint, keeper: FloatingAxos, kind: Kind = .bubble) {
     switch kind {
-    case .flat:
+    case .bubble:
       guard let puppet = AxoMascot.installedAnimation?.makePuppet(artboard: AxoMascot.Contract.faceArtboard) else { return nil }
       self.puppet = puppet
       squishy = nil
-      size = Self.size
+      size = CGSize(width: 68, height: 68)
       panelSide = Self.panelSide
     case .squishy:
       size = SquishyAxoView.size(width: Self.squishyWidth)
@@ -204,7 +214,9 @@ final class FloatingAxo {
     }
     self.keeper = keeper
     // The squishy one's body is its head: its gills are soft.
-    world = FloatingAxoWorld(start: point, bodySize: squishy == nil ? size : CGSize(width: size.width * 0.75, height: size.height * 0.8))
+    world = FloatingAxoWorld(
+      start: point, bodySize: squishy == nil ? size : CGSize(width: size.width * 0.75, height: size.height * 0.8),
+      buoyant: puppet != nil)
     let side = panelSide
     panel = FloatingAxoPanel(contentRect: CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side))
     world.onStep = { [weak self] in self?.follow() }
@@ -219,7 +231,8 @@ final class FloatingAxo {
     clock.presentScene(world)
     content.addSubview(clock)
     if let puppet {
-      let face = NSHostingView(rootView: FloatingAxoFace(puppet: puppet, pose: pose))
+      let face = NSHostingView(rootView: AxoBubble(puppet: puppet, pose: pose, diameter: size.width))
+      face.setAccessibilityElement(false)
       face.frame = content.bounds
       face.autoresizingMask = [.width, .height]
       content.addSubview(face)
@@ -231,6 +244,12 @@ final class FloatingAxo {
     let handle = FloatingAxoHandle(frame: content.bounds)
     handle.autoresizingMask = [.width, .height]
     handle.axo = self
+    if puppet != nil {
+      handle.setAccessibilityElement(true)
+      handle.setAccessibilityRole(.button)
+      handle.setAccessibilityLabel("Find or start an Axo session")
+      handle.toolTip = "Click to find or start a session • Drag back to the menu bar to put away"
+    }
     content.addSubview(handle)
     panel.contentView = content
     panel.orderFrontRegardless()
@@ -241,6 +260,7 @@ final class FloatingAxo {
   func popped(pull: CGVector) {
     grip = .zero
     velocity.reset()
+    guard !reduceMotion else { return world.hold(at: world.axoPosition) }
     world.hold(at: world.axoPosition)
     pose.stretch = 0.3
     pose.stretchAngle = .radians(atan2(-pull.dy, pull.dx))
@@ -267,6 +287,7 @@ final class FloatingAxo {
     velocity.reset()
     velocity.add(point, at: ProcessInfo.processInfo.systemUptime)
     world.hold(at: world.axoPosition)
+    if puppet != nil, !reduceMotion { pose.presentFace(false) }
     squishy?.lift()
     squishy?.grab(at: CGPoint(x: grip.dx, y: grip.dy))
   }
@@ -281,7 +302,11 @@ final class FloatingAxo {
     squishy?.letGo()
     squishy?.lift()
     if keeper.isHome(point) { return keeper.putAway(self) }
-    startLonely()
+    if puppet != nil {
+      pose.presentFace(true)
+    } else {
+      startLonely()
+    }
     let throwing = reduceMotion ? .zero : velocity.velocity(at: ProcessInfo.processInfo.systemUptime)
     world.letGo(velocity: throwing, freeze: reduceMotion)
     if hypot(throwing.dx, throwing.dy) > Self.screamingSpeed { react(.scream) }
@@ -290,6 +315,14 @@ final class FloatingAxo {
   /// A click on it, not a drag: it is poked.
   /// Each one blows it up a little more; enough in a row, and it bursts.
   func poke() {
+    if puppet != nil {
+      if !reduceMotion {
+        pose.squish()
+        react(.giggle)
+      }
+      keeper.openLauncher(world.axoPosition)
+      return
+    }
     let now = Date()
     let (fullness, bursts) = inflation.poke(at: now)
     if bursts { return keeper.burst(self) }
@@ -419,6 +452,11 @@ final class FloatingAxoPose {
   /// Radians, counterclockwise (SpriteKit's).
   var rotation: CGFloat = 0
   var squished = false
+  var facing = false
+
+  func presentFace(_ visible: Bool) {
+    withAnimation(.spring(response: 0.58, dampingFraction: 0.72)) { facing = visible }
+  }
   /// Blown up this many times its size by clicking.
   var inflation: CGFloat = 1
   /// Stretched along `stretchAngle` by this much (0.2 is a fifth longer), and thinner across.
@@ -438,26 +476,6 @@ final class FloatingAxoPose {
       try? await Task.sleep(for: .milliseconds(35))
       withAnimation(.easeOut(duration: 0.09)) { squished = false }
     }
-  }
-}
-
-private struct FloatingAxoFace: View {
-  let puppet: any MascotPuppet
-  let pose: FloatingAxoPose
-
-  var body: some View {
-    puppet.view
-      .frame(width: FloatingAxo.size.width, height: FloatingAxo.size.height)
-      .scaleEffect(x: pose.squished ? 1.06 : 1, y: pose.squished ? 0.92 : 1, anchor: .bottom)
-      .scaleEffect(pose.inflation)
-      // Stretched along the pull: turned to it, stretched across x, turned back.
-      .rotationEffect(-pose.stretchAngle)
-      .scaleEffect(x: 1 + pose.stretch, y: 1 / (1 + pose.stretch))
-      .rotationEffect(pose.stretchAngle)
-      .rotationEffect(.radians(-pose.rotation))
-      .frame(width: FloatingAxo.panelSide, height: FloatingAxo.panelSide)
-      .accessibilityElement()
-      .accessibilityLabel("Axo")
   }
 }
 
@@ -485,6 +503,12 @@ private final class FloatingAxoHandle: NSView {
   private var dragging = false
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func accessibilityPerformPress() -> Bool {
+    guard let axo else { return false }
+    axo.poke()
+    return true
+  }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
     // Only Axo itself, not the panel's empty corners.

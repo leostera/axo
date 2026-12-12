@@ -40,7 +40,10 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
   var axoPosition: CGPoint { axo.position }
   var axoRotation: CGFloat { axo.zRotation }
 
-  init(start: CGPoint, bodySize: CGSize) {
+  private let buoyant: Bool
+
+  init(start: CGPoint, bodySize: CGSize, buoyant: Bool = false) {
+    self.buoyant = buoyant
     self.bodySize = bodySize
     super.init(size: CGSize(width: 1, height: 1))
     scaleMode = .fill
@@ -49,7 +52,20 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
     physicsWorld.gravity = CGVector(dx: 0, dy: Self.gravity / 150)
     physicsWorld.contactDelegate = self
 
-    axo.physicsBody = Self.body(size: bodySize)
+    if buoyant {
+      let bubble = SKPhysicsBody(circleOfRadius: bodySize.width / 2)
+      bubble.affectedByGravity = false
+      bubble.allowsRotation = false
+      bubble.restitution = 0.65
+      bubble.linearDamping = 5
+      bubble.usesPreciseCollisionDetection = true
+      bubble.categoryBitMask = Category.axo
+      bubble.collisionBitMask = Category.walls
+      bubble.contactTestBitMask = Category.walls
+      axo.physicsBody = bubble
+    } else {
+      axo.physicsBody = Self.body(size: bodySize)
+    }
     axo.position = start
     addChild(axo)
     addChild(walls)
@@ -91,6 +107,7 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
 
   /// Carried by the pointer: no gravity, no turning, exactly where it is held.
   func hold(at point: CGPoint) {
+    isPaused = false
     held = true
     flying = false
     stillSince = nil
@@ -105,8 +122,18 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
   func letGo(velocity: CGVector, freeze: Bool) {
     held = false
     fitWalls(to: axo.position)
+    if buoyant {
+      onStep()
+      isPaused = freeze
+    }
     guard !freeze, let body = axo.physicsBody else { return }
     body.isDynamic = true
+    if buoyant {
+      let gain = min(0.22, 480 / max(1, hypot(velocity.dx, velocity.dy)))
+      body.velocity = CGVector(dx: velocity.dx * gain, dy: velocity.dy * gain)
+      flying = true
+      return
+    }
     body.velocity = velocity
     // A throw to the side sets it turning, the way a flicked thing does.
     body.angularVelocity = -velocity.dx / 900
@@ -119,10 +146,20 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
   private func fitWalls(to point: CGPoint) {
     let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
     guard let area = screen?.visibleFrame else { return }
+    if buoyant {
+      axo.position = Self.bounded(point, diameter: bodySize.width, in: area)
+    }
     walls.physicsBody = SKPhysicsBody(edgeLoopFrom: area)
     walls.physicsBody?.categoryBitMask = Category.walls
     walls.physicsBody?.friction = 0.6
     walls.physicsBody?.restitution = 0.2
+  }
+
+  static func bounded(_ point: CGPoint, diameter: CGFloat, in area: CGRect) -> CGPoint {
+    let margin = diameter / 2 + 5
+    return CGPoint(
+      x: max(area.minX + margin, min(area.maxX - margin, point.x)),
+      y: max(area.minY + margin, min(area.maxY - margin, point.y)))
   }
 
   /// The visible tops of ordinary windows (layer 0, so not Axo's own floating panel), front to
@@ -155,6 +192,7 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
   }
 
   override func update(_ currentTime: TimeInterval) {
+    guard !buoyant else { return }
     if currentTime - lastLedgeRead > Self.ledgeRefresh {
       lastLedgeRead = currentTime
       readLedges()
@@ -176,6 +214,10 @@ final class FloatingAxoWorld: SKScene, @preconcurrency SKPhysicsContactDelegate 
           stillSince = nil
           if !rightItself(body) {
             flying = false
+            if buoyant {
+              body.isDynamic = false
+              isPaused = true
+            }
             onSettled()
           }
         }

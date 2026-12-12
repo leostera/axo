@@ -180,6 +180,7 @@ private struct AxoMenu: View {
 
     Button("Sessions…  ⌥Space") { showPanel() }
     Button("New Session") { sessions.startSession(named: nil) }
+    Button("Show Axo Bubble") { FloatingAxos.shared.floatBubble() }
     if !sessions.sessions.isEmpty {
       Menu("Open in Ghostty") {
         ForEach(sessions.sessions.prefix(10)) { session in

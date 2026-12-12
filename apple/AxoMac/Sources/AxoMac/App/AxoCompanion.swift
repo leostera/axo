@@ -6,6 +6,7 @@ import Foundation
 final class AxoCompanion {
   let sessions: SessionsModel
   let remoteAccess: RemoteAccessModel
+  private let bubbles: BubbleWindows
   private let catalogSync: TerminalCatalogSync?
   private var observations: [ObservationLoop] = []
 
@@ -15,6 +16,9 @@ final class AxoCompanion {
     daemonUnreachable: @escaping @MainActor () -> Void = {}
   ) {
     self.sessions = sessions
+    let bubbles = BubbleWindows(sessions: sessions)
+    self.bubbles = bubbles
+    FloatingAxos.shared.openLauncher = { [weak bubbles] point in bubbles?.show(at: point) }
     let remoteAccess = RemoteAccessModel(client: sessions.settingsClient)
     self.remoteAccess = remoteAccess
     catalogSync = sessions.catalogClient.map {

@@ -158,7 +158,7 @@ struct QuestionsList: View {
 
 /// One question: who asks and from which Session, what, and its answers. The first question's
 /// main answer takes Return.
-private struct QuestionRow: View {
+struct QuestionRow: View {
   let question: Elicitation
   let session: String
   let answering: Bool
