@@ -353,8 +353,9 @@ test("account-wide POST /mcp + OAuth 2.1 PKCE passes managed-agents conformance 
       authorizeUrl.searchParams.set("state", state);
 
       const unauthGet = await fetch(authorizeUrl, { redirect: "manual" });
-      assert.equal(unauthGet.status, 302);
-      assert.match(unauthGet.headers.get("location") ?? "", /\/api\/auth\/cloudflare\/start$/);
+      assert.equal(unauthGet.status, 200);
+      assert.match(await unauthGet.text(), /href="\/api\/auth\/cloudflare\/start"/);
+      assert.match(unauthGet.headers.get("set-cookie") ?? "", /^__Host-axo_oauth_next=/);
 
       const authGet = await fetch(authorizeUrl, {
         headers: { Cookie: webSession.headers.Cookie },

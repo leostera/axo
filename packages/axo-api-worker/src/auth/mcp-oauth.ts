@@ -101,7 +101,7 @@ export function serveOAuthProtectedResource(request: Request): Response {
     {
       headers: {
         ...CORS_HEADERS,
-        "Cache-Control": "public, max-age=300",
+        "Cache-Control": "public, max-age=60",
       },
     },
   );
@@ -132,7 +132,7 @@ export function serveOAuthAuthorizationServer(request: Request): Response {
     {
       headers: {
         ...CORS_HEADERS,
-        "Cache-Control": "public, max-age=300",
+        "Cache-Control": "public, max-age=60",
       },
     },
   );
@@ -276,14 +276,16 @@ export async function serveOAuthAuthorize(
         path: returnPath,
         expiresAt: Date.now() + NEXT_LIFETIME_MS,
       });
-      return new Response(null, {
-        status: 302,
-        headers: {
-          ...PRIVATE_NO_STORE,
-          Location: `${url.origin}/api/auth/cloudflare/start`,
-          "Set-Cookie": setCookie(OAUTH_NEXT_COOKIE, sealedNext, NEXT_LIFETIME_MS / 1000),
-        },
-      });
+      // Render a first-party sign-in prompt instead of chaining automatic cross-site 302s
+      // into Cloudflare's OAuth server (browsers can drop Ory Hydra's CSRF cookie on bounce chains).
+      return htmlResponse(
+        signInPage({
+          clientName: client.name,
+          signInUrl: "/api/auth/cloudflare/start",
+        }),
+        200,
+        [setCookie(OAUTH_NEXT_COOKIE, sealedNext, NEXT_LIFETIME_MS / 1000)],
+      );
     }
     return caller;
   }
@@ -656,6 +658,32 @@ function consentPage(input: {
       <button type="submit" name="decision" value="deny" class="deny">Deny</button>
       <button type="submit" name="decision" value="approve" class="approve">Approve</button>
     </form>
+  </main>
+</body>
+</html>`;
+}
+
+function signInPage(input: { clientName: string; signInUrl: string }): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sign in to Axo — ${escapeHtml(input.clientName)}</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: Canvas; color: CanvasText; }
+    main { width: 100%; max-width: 440px; border: 1px solid color-mix(in srgb, CanvasText 16%, transparent); border-radius: 14px; padding: 24px; box-sizing: border-box; }
+    h1 { margin: 0 0 8px; font-size: 20px; line-height: 1.3; }
+    p { margin: 0 0 20px; font-size: 14px; line-height: 1.5; opacity: 0.85; }
+    a.button { display: inline-block; text-decoration: none; font-size: 14px; font-weight: 600; padding: 10px 18px; border-radius: 9px; background: #16a34a; color: #fff; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Sign in to connect ${escapeHtml(input.clientName)}</h1>
+    <p>Sign in to your Axo account in this browser to approve access to your machines and managed agents.</p>
+    <a class="button" href="${escapeHtml(input.signInUrl)}">Continue with Cloudflare</a>
   </main>
 </body>
 </html>`;
