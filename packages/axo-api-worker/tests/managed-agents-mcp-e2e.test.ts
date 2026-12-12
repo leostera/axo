@@ -499,3 +499,248 @@ test("account-wide POST /mcp + OAuth 2.1 PKCE passes managed-agents conformance 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, and deliveredAt read receipts", async () => {
+  const axodBinary = resolveRunfile("AXOD_BINARY");
+  const fakePiBinary = resolveRunfile("AXO_TEST_FAKE_PI");
+
+  const api = await harness({ keystone: true });
+  const tag = randomBytes(4).toString("hex");
+  const root = `/tmp/axm-k-${tag}`;
+  const home = join(root, "home");
+  const serverDirectory = join(root, "srv");
+  const releaseDir = join(root, "rel");
+  const piExtPath = join(root, "pi-ext.js");
+  const socketPath = join(root, "axod.sock");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(serverDirectory, { recursive: true, mode: 0o700 });
+  mkdirSync(releaseDir, { recursive: true, mode: 0o700 });
+  writeFileSync(piExtPath, "// test fixture\n");
+
+  const spawnDaemon = async (): Promise<ChildProcess> => {
+    const proc = spawn(
+      axodBinary,
+      [
+        "--server-dir",
+        serverDirectory,
+        "--socket",
+        socketPath,
+        "--relay-url",
+        api.url,
+        "--host-credentials",
+        "files",
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          HOME: home,
+          AXO_PI_EXECUTABLE: fakePiBinary,
+          AXO_PI_EXTENSION_PATH: piExtPath,
+          AXO_FAKE_PI_STARTUP_MS: "50",
+          AXO_FAKE_PI_TEST_COMMANDS: "1",
+          AXO_FAKE_PI_RELEASE_DIR: releaseDir,
+          AXO_FAKE_PI_LOG: join(root, "pi.log"),
+          AXO_NO_LIFELINE: "1",
+          AXOD: axodBinary,
+        },
+      },
+    );
+    await new Promise<void>((resolveSpawn, rejectSpawn) => {
+      proc.once("spawn", () => resolveSpawn());
+      proc.once("error", rejectSpawn);
+    });
+    await waitFor(
+      "the axod socket",
+      15_000,
+      async () => (existsSync(socketPath) ? true : undefined),
+      proc,
+    );
+    return proc;
+  };
+
+  let daemon: ChildProcess | undefined;
+  let primaryClient: McpClient | undefined;
+  let otherClient: McpClient | undefined;
+  try {
+    daemon = await spawnDaemon();
+    const ownerSubject = `keystone-owner-${tag}`;
+    const webSession = await signIn(api, ownerSubject);
+    const pairingRes = await fetch(new URL("api/v1/account/host-pairings", api.url), {
+      method: "POST",
+      headers: webSession.headers,
+    });
+    assert.equal(pairingRes.status, 200);
+    const { code } = (await pairingRes.json()) as { code: string };
+    const linked = (await localCall(socketPath, "axo.relay.link", { code })) as { linked: boolean };
+    assert.equal(linked.linked, true);
+
+    await waitFor(
+      "axod host online",
+      20_000,
+      async () => (await listHosts(api.url, webSession)).find((host) => host.status === "online"),
+      daemon,
+    );
+
+    const primary = await signInNative(api, ownerSubject);
+    const other = await signInNative(api, ownerSubject);
+    const accountMcpUrl = new URL("mcp", api.url).toString();
+    primaryClient = new McpClient(new HttpTransport(accountMcpUrl, primary.headers));
+    otherClient = new McpClient(new HttpTransport(accountMcpUrl, other.headers));
+
+    const discovered = await primaryClient.discover();
+    assert.equal(discovered.settings.offlineQueue, true, "expected offlineQueue: true capability");
+
+    // 1. Create an agent while online and verify online `agents_prompt` stamps `deliveredAt` read receipt!
+    const created = (await primaryClient.callToolOk("agents_create", {
+      idempotencyKey: `ks-create-${tag}`,
+      harness: "pi",
+      name: "keystone-inbox-agent",
+    })) as { agent: { id: string } };
+    const agentId = created.agent.id;
+
+    const onlinePrompt = (await primaryClient.callToolOk("agents_prompt", {
+      agentId,
+      requestId: `ks-online-${tag}`,
+      delivery: "turn",
+      text: "online hello",
+    })) as { submission: { id: string; deliveredAt?: string; state: string } };
+    assert.ok(onlinePrompt.submission.deliveredAt, "online prompt must carry deliveredAt read receipt");
+
+    const onlineDone = (await primaryClient.callToolOk("agents_submission", {
+      agentId,
+      submissionId: onlinePrompt.submission.id,
+      waitMs: 10_000,
+    })) as { submission: { state: string; deliveredAt?: string; reply?: { text: string } } };
+    assert.equal(onlineDone.submission.state, "completed");
+    assert.equal(onlineDone.submission.deliveredAt, onlinePrompt.submission.deliveredAt);
+
+    // 2. Take the Mac OFFLINE!
+    await terminate(daemon);
+    daemon = undefined;
+    await waitFor(
+      "axod host offline",
+      15_000,
+      async () => (await listHosts(api.url, webSession)).find((host) => host.status === "offline"),
+    );
+
+    // 2a. Principal isolation while offline (§10.1): other client gets unknownAgent and queues nothing.
+    const otherErr = await otherClient.callToolErr("agents_prompt", {
+      agentId,
+      requestId: `ks-stranger-${tag}`,
+      text: "should be refused",
+    });
+    assert.equal(otherErr.code, "unknownAgent");
+
+    // 2b. Queue a prompt while offline -> `state: "queued"`, NO `deliveredAt` read receipt!
+    const queuedCancel = (await primaryClient.callToolOk("agents_prompt", {
+      agentId,
+      requestId: `ks-cancel-${tag}`,
+      delivery: "followUp",
+      text: "MUST_NEVER_BE_DELIVERED",
+    })) as { submission: { id: string; state: string; deliveredAt?: string } };
+    assert.equal(queuedCancel.submission.state, "queued");
+    assert.equal(queuedCancel.submission.deliveredAt, undefined);
+
+    // 2c. Idempotent replay & conflict while offline!
+    const replay = (await primaryClient.callToolOk("agents_prompt", {
+      agentId,
+      requestId: `ks-cancel-${tag}`,
+      delivery: "followUp",
+      text: "MUST_NEVER_BE_DELIVERED",
+    })) as { submission: { id: string; state: string }; duplicate?: true };
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.submission.id, queuedCancel.submission.id);
+
+    const conflict = await primaryClient.callToolErr("agents_prompt", {
+      agentId,
+      requestId: `ks-cancel-${tag}`,
+      delivery: "followUp",
+      text: "DIFFERENT_PAYLOAD",
+    });
+    assert.equal(conflict.code, "idempotencyConflict");
+
+    // 2d. Cancel the queued prompt BEFORE pickup -> `state: "cancelled"`, NO `deliveredAt`!
+    const cancelled = (await primaryClient.callToolOk("agents_cancel", {
+      agentId,
+      submissionId: queuedCancel.submission.id,
+    })) as { submission: { id: string; state: string; deliveredAt?: string } };
+    assert.equal(cancelled.submission.state, "cancelled");
+    assert.equal(cancelled.submission.deliveredAt, undefined);
+
+    // 2e. Verify per-agent colocated `qlen` 32-item cap + decrement on cancel!
+    const capSubIds: string[] = [];
+    for (let i = 0; i < 32; i++) {
+      const q = (await primaryClient.callToolOk("agents_prompt", {
+        agentId,
+        requestId: `ks-cap-${tag}-${String(i).padStart(2, "0")}`,
+        delivery: "followUp",
+        text: `cap item ${i}`,
+      })) as { submission: { id: string; state: string } };
+      assert.equal(q.submission.state, "queued");
+      capSubIds.push(q.submission.id);
+    }
+    const overCap = await primaryClient.callToolErr("agents_prompt", {
+      agentId,
+      requestId: `ks-cap-overflow-${tag}`,
+      delivery: "followUp",
+      text: "33rd item should be busy",
+    });
+    assert.equal(overCap.code, "busy");
+    // Cancel all 32 cap items -> qlen returns to 0!
+    for (const sid of capSubIds) {
+      const c = (await primaryClient.callToolOk("agents_cancel", {
+        agentId,
+        submissionId: sid,
+      })) as { submission: { state: string } };
+      assert.equal(c.submission.state, "cancelled");
+    }
+
+    // 3. Queue a durable prompt while offline, start zero-poll `agents_submission({ waitMs })`,
+    //    then WAKE the Mac (restart axod) -> watch wakes, stamps `deliveredAt` read receipt, and completes!
+    const queuedWake = (await primaryClient.callToolOk("agents_prompt", {
+      agentId,
+      requestId: `ks-wake-${tag}`,
+      delivery: "followUp",
+      text: "durable wake hello",
+    })) as { submission: { id: string; state: string; deliveredAt?: string } };
+    assert.equal(queuedWake.submission.state, "queued");
+    assert.equal(queuedWake.submission.deliveredAt, undefined);
+
+    const waitPromise = primaryClient.callToolOk("agents_submission", {
+      agentId,
+      submissionId: queuedWake.submission.id,
+      waitMs: 20_000,
+    }) as Promise<{
+      submission: { id: string; state: string; deliveredAt?: string; reply?: { text: string } };
+    }>;
+
+    // Wake the Mac!
+    daemon = await spawnDaemon();
+    const wakeResult = await waitPromise;
+    assert.equal(wakeResult.submission.id, queuedWake.submission.id);
+    assert.ok(wakeResult.submission.deliveredAt, "drained submission must carry deliveredAt read receipt");
+    assert.equal(wakeResult.submission.state, "completed");
+    assert.ok(wakeResult.submission.reply?.text, "expected assistant reply after offline drain");
+
+    // 4. Verify the cancelled offline prompt was NEVER delivered to axod!
+    const history = (await primaryClient.callToolOk("agents_history", {
+      agentId,
+      limit: 50,
+    })) as { items: Array<{ text?: string }> };
+    assert.ok(
+      !history.items.some((item) => item.text?.includes("MUST_NEVER_BE_DELIVERED")),
+      "cancelled offline prompt must never be delivered after wake",
+    );
+    assert.ok(
+      history.items.some((item) => item.text?.includes("durable wake hello")),
+      "drained offline prompt must appear in agent history",
+    );
+  } finally {
+    await otherClient?.close().catch(() => {});
+    await primaryClient?.close().catch(() => {});
+    if (daemon) await terminate(daemon);
+    await api.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

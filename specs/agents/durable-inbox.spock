@@ -1,0 +1,292 @@
+// KeystoneDB Durable Offline Inbox & Read-Receipt Model (Spock v0.15):
+// Formally models packages/axo-api-worker/src/mcp/inbox.ts (`tx()` colocated under
+// ["h", hostId] with colocationDepth: 2):
+//
+// 1. Atomic O(1) enqueue writes idemp + sub + inbox + qlen++ iff owner == Active and qlen < MAX_Q.
+// 2. Cancel-before-pickup transitions Queued -> Cancelled, decrements qlen, and leaves deliveredAt unset.
+// 3. Drainer uses two-phase claim (Queued -> Claiming, qlen--) before forwarding to axod so a
+//    concurrent cancel can never race delivery:
+//      - Accept:   Claiming -> Delivered, sets deliveredAt = true.
+//      - Rollback: Claiming -> Queued, restores qlen++, deliveredAt stays false (on offline/busy).
+//      - Drop:     Claiming -> Dropped, deliveredAt stays false (on permanent refusal e.g. archived).
+// 4. Exhaustive invariants + negative controls:
+//      - qlen always equals exact count of Queued items (zero counter drift).
+//      - qlen <= MAX_Q always.
+//      - deliveredAt == true iff state == Delivered.
+//      - At-most-once delivery; cancelled or dropped items never execute.
+
+const MAX_Q: Int;
+const DECREMENT_QLEN_ON_CANCEL: Bool;
+const RECEIPT_ONLY_ON_DELIVER: Bool;
+const USE_TWO_PHASE_CLAIM: Bool;
+
+type OwnerState =
+    | Active
+    | Archived
+
+type InboxState =
+    | Absent
+    | Queued
+    | Claiming
+    | Delivered
+    | Cancelled
+    | Dropped
+
+struct State {
+    owner: OwnerState,
+    host_online: Bool,
+    qlen: Int,
+    s1: InboxState,
+    s1_delivered_at: Bool,
+    s1_executions: Int,
+    s2: InboxState,
+    s2_delivered_at: Bool,
+    s2_executions: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            owner: Active,
+            host_online: false,
+            qlen: 0,
+            s1: Absent,
+            s1_delivered_at: false,
+            s1_executions: 0,
+            s2: Absent,
+            s2_delivered_at: false,
+            s2_executions: 0,
+        }
+    }
+
+    action host_toggle(self) -> State {
+        State { ..self, host_online: !self.host_online }
+    }
+
+    action archive_agent(self) -> State {
+        require self.owner == Active;
+        State { ..self, owner: Archived }
+    }
+
+    action enqueue_s1(self) -> State {
+        require self.owner == Active;
+        require self.s1 == Absent;
+        require self.qlen < MAX_Q;
+        State {
+            ..self,
+            s1: Queued,
+            s1_delivered_at: !RECEIPT_ONLY_ON_DELIVER,
+            qlen: self.qlen + 1,
+        }
+    }
+
+    action enqueue_s2(self) -> State {
+        require self.owner == Active;
+        require self.s2 == Absent;
+        require self.qlen < MAX_Q;
+        State {
+            ..self,
+            s2: Queued,
+            s2_delivered_at: !RECEIPT_ONLY_ON_DELIVER,
+            qlen: self.qlen + 1,
+        }
+    }
+
+    action cancel_s1(self) -> State {
+        require self.s1 == Queued
+            || (!USE_TWO_PHASE_CLAIM && self.s1 == Claiming);
+        let next_qlen = if DECREMENT_QLEN_ON_CANCEL && self.s1 == Queued {
+            self.qlen - 1
+        } else {
+            self.qlen
+        };
+        State {
+            ..self,
+            s1: Cancelled,
+            qlen: next_qlen,
+        }
+    }
+
+    action cancel_s2(self) -> State {
+        require self.s2 == Queued
+            || (!USE_TWO_PHASE_CLAIM && self.s2 == Claiming);
+        let next_qlen = if DECREMENT_QLEN_ON_CANCEL && self.s2 == Queued {
+            self.qlen - 1
+        } else {
+            self.qlen
+        };
+        State {
+            ..self,
+            s2: Cancelled,
+            qlen: next_qlen,
+        }
+    }
+
+    action drain_claim_s1(self) -> State {
+        require self.host_online;
+        require self.s1 == Queued;
+        State {
+            ..self,
+            s1: Claiming,
+        }
+    }
+
+    action drain_accept_s1(self) -> State {
+        require self.s1 == Claiming
+            || (!USE_TWO_PHASE_CLAIM && self.s1 == Cancelled);
+        require self.owner == Active;
+        require self.s1_executions < 2;
+        State {
+            ..self,
+            s1: if self.s1 == Cancelled { Cancelled } else { Delivered },
+            s1_delivered_at: self.s1 == Claiming,
+            s1_executions: self.s1_executions + 1,
+            qlen: if self.s1 == Claiming { self.qlen - 1 } else { self.qlen },
+        }
+    }
+
+    action drain_rollback_s1(self) -> State {
+        require self.s1 == Claiming;
+        State {
+            ..self,
+            s1: Queued,
+        }
+    }
+
+    action drain_drop_s1(self) -> State {
+        require self.s1 == Claiming;
+        require self.owner == Archived;
+        State {
+            ..self,
+            s1: Dropped,
+            qlen: self.qlen - 1,
+        }
+    }
+
+    action drain_claim_s2(self) -> State {
+        require self.host_online;
+        require self.s2 == Queued;
+        State {
+            ..self,
+            s2: Claiming,
+        }
+    }
+
+    action drain_accept_s2(self) -> State {
+        require self.s2 == Claiming
+            || (!USE_TWO_PHASE_CLAIM && self.s2 == Cancelled);
+        require self.owner == Active;
+        require self.s2_executions < 2;
+        State {
+            ..self,
+            s2: if self.s2 == Cancelled { Cancelled } else { Delivered },
+            s2_delivered_at: self.s2 == Claiming,
+            s2_executions: self.s2_executions + 1,
+            qlen: if self.s2 == Claiming { self.qlen - 1 } else { self.qlen },
+        }
+    }
+
+    action drain_rollback_s2(self) -> State {
+        require self.s2 == Claiming;
+        State {
+            ..self,
+            s2: Queued,
+        }
+    }
+
+    action drain_drop_s2(self) -> State {
+        require self.s2 == Claiming;
+        require self.owner == Archived;
+        State {
+            ..self,
+            s2: Dropped,
+            qlen: self.qlen - 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.host_toggle(),
+            self.archive_agent(),
+            self.enqueue_s1(),
+            self.enqueue_s2(),
+            self.cancel_s1(),
+            self.cancel_s2(),
+            self.drain_claim_s1(),
+            self.drain_accept_s1(),
+            self.drain_rollback_s1(),
+            self.drain_drop_s1(),
+            self.drain_claim_s2(),
+            self.drain_accept_s2(),
+            self.drain_rollback_s2(),
+            self.drain_drop_s2(),
+        }
+    }
+
+    fn qlen_matches_queued_count(self) -> Bool {
+        let q1 = if self.s1 == Queued || self.s1 == Claiming { 1 } else { 0 };
+        let q2 = if self.s2 == Queued || self.s2 == Claiming { 1 } else { 0 };
+        self.qlen == q1 + q2
+    }
+
+    fn qlen_within_capacity(self) -> Bool {
+        self.qlen >= 0 && self.qlen <= MAX_Q
+    }
+
+    fn read_receipt_iff_delivered(self) -> Bool {
+        (self.s1_delivered_at == (self.s1 == Delivered))
+            && (self.s2_delivered_at == (self.s2 == Delivered))
+    }
+
+    fn at_most_once_delivery(self) -> Bool {
+        self.s1_executions <= 1 && self.s2_executions <= 1
+    }
+
+    fn cancelled_or_dropped_never_executed(self) -> Bool {
+        ((self.s1 != Cancelled && self.s1 != Dropped) || self.s1_executions == 0)
+            && ((self.s2 != Cancelled && self.s2 != Dropped) || self.s2_executions == 0)
+    }
+}
+
+model durable_inbox_cap_two {
+    const MAX_Q = 2;
+    const DECREMENT_QLEN_ON_CANCEL = true;
+    const RECEIPT_ONLY_ON_DELIVER = true;
+    const USE_TWO_PHASE_CLAIM = true;
+
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::qlen_matches_queued_count,
+        State::qlen_within_capacity,
+        State::read_receipt_iff_delivered,
+        State::at_most_once_delivery,
+        State::cancelled_or_dropped_never_executed,
+    ];
+    deadlock = false;
+}
+
+model durable_inbox_cap_one {
+    ..durable_inbox_cap_two;
+    const MAX_Q = 1;
+}
+
+// ─── Negative controls: unsafe variants MUST violate their invariants ────────
+
+model cancel_forgets_qlen_decrement {
+    ..durable_inbox_cap_two;
+    const DECREMENT_QLEN_ON_CANCEL = false;
+    expect = invariant(State::qlen_matches_queued_count);
+}
+
+model receipt_stamped_on_enqueue {
+    ..durable_inbox_cap_two;
+    const RECEIPT_ONLY_ON_DELIVER = false;
+    expect = invariant(State::read_receipt_iff_delivered);
+}
+
+model no_two_phase_claim_races_cancel {
+    ..durable_inbox_cap_two;
+    const USE_TWO_PHASE_CLAIM = false;
+    expect = invariant(State::cancelled_or_dropped_never_executed);
+}

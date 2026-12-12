@@ -8,6 +8,7 @@
  */
 export type Deployment = {
   readonly name: string;
+  readonly keystoneWorker: string;
   readonly domains: readonly string[];
   readonly workersDev: false;
   readonly previewUrls: false;
@@ -25,6 +26,7 @@ export function deployment({ isPreview }: { isPreview: boolean }): Deployment {
   return isPreview
     ? {
         name: "axo-public-app-preview",
+        keystoneWorker: "axo-keystone-preview",
         domains: [],
         workersDev: false,
         previewUrls: false,
@@ -32,6 +34,7 @@ export function deployment({ isPreview }: { isPreview: boolean }): Deployment {
       }
     : {
         name: "axo-public-app",
+        keystoneWorker: "axo-keystone",
         domains: ["axo.leostera.dev"],
         workersDev: false,
         previewUrls: false,

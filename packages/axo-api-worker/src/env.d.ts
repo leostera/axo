@@ -10,6 +10,10 @@ interface Env {
   PUBLIC_SESSIONS: R2Bucket;
   /** Runs scripts in Dynamic Workers (RFD0016). */
   LOADER: WorkerLoader;
+  /** Private KeystoneDB Worker for per-account durable agent inboxes and read receipts. */
+  KEYSTONE?: {
+    open(table: string, options?: { readonly colocationDepth?: number }): import("./mcp/inbox").KeystoneInboxTable;
+  };
   OAUTH_CLIENT_ID: string;
   OAUTH_CLIENT_SECRET: string;
   SESSION_SECRET: string;

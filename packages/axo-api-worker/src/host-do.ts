@@ -47,6 +47,13 @@ import { AxoHostRelay } from "./axo-host-relay";
 import type { CallerContext, Peer } from "./relay/peer";
 import { sessionDOName, type SessionBinding, type SessionHead } from "./session-store";
 import { recordApiEvent } from "./observability";
+import {
+  drainHostInbox,
+  hasKeystone,
+  isPermanentRefusalCode,
+  type DrainSendOutcome,
+  type InboxSubmissionRecord,
+} from "./mcp/inbox";
 import { addColumns, migrate, type SchemaStep } from "./schema";
 import { DIRECT_CLIENT_ROLE, HostClients, isDirectClient } from "./host-clients";
 import { withoutWorkspace } from "./stored-metadata";
@@ -504,6 +511,9 @@ export class AxoHostDO extends AxoHostRelay {
     this.renewRoute(peer);
     const answered = sessions.map(({ sessionId }) => states.get(sessionId)!);
     recordApiEvent({ event: "host_sync", sessions: sessions.length, read: toRead.length, unknown: answered.filter((state) => state.state === "unknown").length });
+    if (hasKeystone(this.env)) {
+      this.ctx.waitUntil(this.drainMcpInbox());
+    }
     return { round, applied: true, sessions: answered, serverOnly: serverOnly.slice(0, SYNC.manifestSessions) };
   }
 
@@ -843,6 +853,94 @@ export class AxoHostDO extends AxoHostRelay {
       },
       deadlineMs: input.deadlineMs,
     });
+  }
+
+  /** Alarm handler for retrying KeystoneDB inbox drain when an agent was `busy`. */
+  override async alarm(): Promise<void> {
+    await this.drainMcpInbox();
+  }
+
+  /**
+   * Drains durable offline MCP prompt submissions from KeystoneDB into this host daemon
+   * in per-agent FIFO order, stamping `deliveredAt` read receipts on acceptance.
+   */
+  async drainMcpInbox(): Promise<void> {
+    if (!hasKeystone(this.env)) return;
+    const identity = this.identity();
+    const active = identity ? this.active(identity.host_id) : undefined;
+    if (!identity || !active || !active.route.ready || !active.route.generation) return;
+
+    const result = await drainHostInbox(this.env, {
+      accountId: identity.account_id,
+      hostId: identity.host_id,
+      sendToHost: async (record: InboxSubmissionRecord): Promise<DrainSendOutcome> => {
+        const outcome = await this.mcpCall({
+          accountId: identity.account_id,
+          clientId: record.clientId,
+          frame: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "agents_prompt",
+              arguments: {
+                agentId: record.agentId,
+                requestId: record.requestId,
+                text: record.text,
+                delivery: record.delivery,
+              },
+            },
+          },
+          deadlineMs: 20_000,
+        });
+
+        if ("error" in outcome) {
+          if (outcome.error.code === -32005 || outcome.error.code === -32002) {
+            return { kind: "offline" };
+          }
+          if (outcome.error.code === -32601) {
+            return { kind: "permanentRefusal", code: "unsupported", message: "Host does not support managed agents." };
+          }
+          return { kind: "offline" };
+        }
+
+        const rawResult = outcome.result as Record<string, unknown> | null;
+        const resp = rawResult && typeof rawResult === "object" ? (rawResult.response as Record<string, unknown> | undefined) : undefined;
+        if (!resp || typeof resp !== "object") return { kind: "offline" };
+        if ("error" in resp) {
+          const err = resp.error as { code?: number; message?: string };
+          if (err?.code === -32601) {
+            return { kind: "permanentRefusal", code: "unsupported", message: err.message ?? "Unsupported" };
+          }
+          return { kind: "offline" };
+        }
+
+        const toolRes = resp.result as Record<string, unknown> | undefined;
+        const sc = toolRes && typeof toolRes === "object" ? (toolRes.structuredContent as Record<string, unknown> | undefined) : undefined;
+        if (toolRes?.isError) {
+          const errObj = sc && typeof sc.error === "object" && sc.error !== null ? (sc.error as { code?: string; message?: string }) : null;
+          const code = errObj?.code ?? "internal";
+          const message = errObj?.message ?? "Host rejected prompt.";
+          if (code === "busy" || code === "rateLimited") return { kind: "busy" };
+          if (isPermanentRefusalCode(code)) return { kind: "permanentRefusal", code, message };
+          return { kind: "offline" };
+        }
+
+        const sub = sc && typeof sc.submission === "object" && sc.submission !== null ? (sc.submission as { id?: string; deliveredAt?: string }) : null;
+        if (sub && typeof sub.id === "string") {
+          return {
+            kind: "accepted",
+            axodSubmissionId: sub.id,
+            deliveredAt: typeof sub.deliveredAt === "string" ? sub.deliveredAt : new Date().toISOString(),
+          };
+        }
+        return { kind: "offline" };
+      },
+    });
+
+    if (result.retryNeeded) {
+      await this.ctx.storage.setAlarm(Date.now() + 2_500);
+    }
   }
 
   /**

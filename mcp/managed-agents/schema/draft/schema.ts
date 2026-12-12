@@ -84,6 +84,7 @@ export const ExtensionSettingsSchema = z
     workspaces: WorkspacesModeSchema.optional(),
     delete: z.array(DeleteModeSchema).min(1),
     history: z.array(z.string().min(1)).min(1),
+    offlineQueue: z.boolean().optional(),
   })
   .refine((settings) => settings.history.includes("messages"), {
     message: 'history must include "messages"',
@@ -155,6 +156,7 @@ export const SubmissionSchema = z.object({
   delivery: DeliverySchema,
   state: SubmissionStateSchema,
   createdAt: TimestampSchema,
+  deliveredAt: TimestampSchema.optional(),
   updatedAt: TimestampSchema,
   reply: SubmissionReplySchema.optional(),
   error: SubmissionErrorSchema.optional(),

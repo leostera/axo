@@ -211,15 +211,52 @@ function bundleOf(entry: string): Promise<string> {
   return bundled;
 }
 
+let keystoneBundle: Promise<string> | undefined;
+function bundleKeystone(): Promise<string> {
+  if (!keystoneBundle) {
+    keystoneBundle = (async () => {
+      const directory = await mkdtemp(join(tmpdir(), "axo-keystone-bundle-"));
+      process.once("exit", () => rmSync(directory, { recursive: true, force: true }));
+      await build({
+        stdin: {
+          contents: [
+            'export { Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO } from "keystonedb/server";',
+            'export { Keystone as default } from "keystonedb/server";',
+          ].join("\n"),
+          resolveDir: resolve(root, "packages/axo-api-worker"),
+          loader: "ts",
+        },
+        outfile: join(directory, "keystone.mjs"),
+        bundle: true,
+        format: "esm",
+        platform: "neutral",
+        conditions: ["workerd", "worker", "browser"],
+        mainFields: ["module", "main"],
+        external: ["cloudflare:workers", "node:*", ...builtinModules],
+      });
+      return directory;
+    })();
+  }
+  return keystoneBundle;
+}
+
 /**
  * `entry` replaces the Worker's entry module, for a test that runs another release's code (a
  * fixture under `tests/fixtures/`). `r2` binds more buckets than production has, for a test of a
- * binding no deployment has yet (`SESSIONS`, RFD0044).
+ * binding no deployment has yet (`SESSIONS`, RFD0044). `keystone` attaches a real local
+ * KeystoneDB 0.4.0 worker over Workers RPC (`env.KEYSTONE`).
  */
-export async function harness(configuration: { bindings?: Record<string, string>; outbound?: Outbound; entry?: string; r2?: string[] } = {}) {
+export async function harness(configuration: {
+  bindings?: Record<string, string>;
+  outbound?: Outbound;
+  entry?: string;
+  r2?: string[];
+  keystone?: boolean;
+} = {}) {
   const directory = await mkdtemp(join(tmpdir(), "axo-api-"));
   const modules = await bundleOf(configuration.entry ?? resolve(root, "packages/axo-api-worker/src/index.ts"));
   const bundle = join(modules, "worker.mjs");
+  const keystoneDir = configuration.keystone ? await bundleKeystone() : null;
   const provider = new Provider();
   let bindings: Record<string, string> = {
     OAUTH_CLIENT_ID: "test-client",
@@ -227,47 +264,74 @@ export async function harness(configuration: { bindings?: Record<string, string>
     SESSION_SECRET: testSessionSecret,
     ...configuration.bindings,
   };
-  const optionsWith = (bindings: Record<string, string>) => convertV4MiniflareOptions({
-    name: "api-test",
-    bindings,
-    // The Worker's outbound requests go to the identity provider, or to what a test adds.
-    outboundService: async (request: Request) => (await configuration.outbound?.(request)) ?? provider.handle(request),
-    modulesRoot: modules,
-    modules: [
-      { type: "ESModule", path: bundle },
-      { type: "CompiledWasm", path: join(modules, "whatsapp-bridge.wasm") },
-    ],
-    compatibilityDate: "2026-10-09",
-    compatibilityFlags: ["nodejs_compat", "enable_ctx_exports"],
-    exports: {
-      AxoIdentityIndex: { type: "durable-object", storage: "sqlite" },
-      AxoAccountDirectory: { type: "durable-object", storage: "sqlite" },
-      AxoPairingIndex: { type: "durable-object", storage: "sqlite" },
-      AxoPairingRateLimit: { type: "durable-object", storage: "sqlite" },
-      AxoPushRegistry: { type: "durable-object", storage: "sqlite" },
-      AxoSessionDO: { type: "durable-object", storage: "sqlite" },
-      AxoHostDO: { type: "durable-object", storage: "sqlite" },
-      AxoClientDO: { type: "durable-object", storage: "sqlite" },
-      AxoAssetsDO: { type: "durable-object", storage: "sqlite" },
-      AxoWhatsAppDO: { type: "durable-object", storage: "sqlite" },
-    },
-    durableObjects: {
-      TEST_IDENTITIES: { className: "AxoIdentityIndex", useSQLite: true },
-      TEST_ACCOUNTS: { className: "AxoAccountDirectory", useSQLite: true },
-      TEST_PAIRINGS: { className: "AxoPairingIndex", useSQLite: true },
-      TEST_PAIRING_LIMITS: { className: "AxoPairingRateLimit", useSQLite: true },
-      TEST_PUSH: { className: "AxoPushRegistry", useSQLite: true },
-      TEST_SESSION_HISTORY: { className: "AxoSessionDO", useSQLite: true },
-      TEST_HOST_DO: { className: "AxoHostDO", useSQLite: true },
-      TEST_CLIENT_DO: { className: "AxoClientDO", useSQLite: true },
-      TEST_ASSETS: { className: "AxoAssetsDO", useSQLite: true },
-      TEST_WHATSAPP: { className: "AxoWhatsAppDO", useSQLite: true },
-    },
-    r2Buckets: ["PUBLIC_SESSIONS", "AXO_ASSETS", ...(configuration.r2 ?? [])],
-    workerLoaders: { LOADER: {} },
-    resourcePersistencePath: join(directory, "storage"),
-    unsafeInspectDurableObjects: true,
-  });
+  const optionsWith = (bindings: Record<string, string>) => {
+    const mainWorker = {
+      name: "api-test",
+      bindings,
+      // The Worker's outbound requests go to the identity provider, or to what a test adds.
+      outboundService: async (request: Request) => (await configuration.outbound?.(request)) ?? provider.handle(request),
+      modulesRoot: modules,
+      modules: [
+        { type: "ESModule" as const, path: bundle },
+        { type: "CompiledWasm" as const, path: join(modules, "whatsapp-bridge.wasm") },
+      ],
+      compatibilityDate: "2026-10-09",
+      compatibilityFlags: ["nodejs_compat", "enable_ctx_exports"],
+      exports: {
+        AxoIdentityIndex: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoAccountDirectory: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoPairingIndex: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoPairingRateLimit: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoPushRegistry: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoSessionDO: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoHostDO: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoClientDO: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoAssetsDO: { type: "durable-object" as const, storage: "sqlite" as const },
+        AxoWhatsAppDO: { type: "durable-object" as const, storage: "sqlite" as const },
+      },
+      durableObjects: {
+        TEST_IDENTITIES: { className: "AxoIdentityIndex", useSQLite: true },
+        TEST_ACCOUNTS: { className: "AxoAccountDirectory", useSQLite: true },
+        TEST_PAIRINGS: { className: "AxoPairingIndex", useSQLite: true },
+        TEST_PAIRING_LIMITS: { className: "AxoPairingRateLimit", useSQLite: true },
+        TEST_PUSH: { className: "AxoPushRegistry", useSQLite: true },
+        TEST_SESSION_HISTORY: { className: "AxoSessionDO", useSQLite: true },
+        TEST_HOST_DO: { className: "AxoHostDO", useSQLite: true },
+        TEST_CLIENT_DO: { className: "AxoClientDO", useSQLite: true },
+        TEST_ASSETS: { className: "AxoAssetsDO", useSQLite: true },
+        TEST_WHATSAPP: { className: "AxoWhatsAppDO", useSQLite: true },
+      },
+      r2Buckets: ["PUBLIC_SESSIONS", "AXO_ASSETS", ...(configuration.r2 ?? [])],
+      workerLoaders: { LOADER: {} },
+      ...(keystoneDir ? { serviceBindings: { KEYSTONE: { name: "axo-keystone", entrypoint: "Keystone" } } } : {}),
+    };
+    if (!keystoneDir) {
+      return convertV4MiniflareOptions({
+        ...mainWorker,
+        resourcePersistencePath: join(directory, "storage"),
+        unsafeInspectDurableObjects: true,
+      });
+    }
+    return convertV4MiniflareOptions({
+      workers: [
+        mainWorker,
+        {
+          name: "axo-keystone",
+          modulesRoot: keystoneDir,
+          modules: [{ type: "ESModule" as const, path: join(keystoneDir, "keystone.mjs") }],
+          compatibilityDate: "2026-10-09",
+          compatibilityFlags: ["nodejs_compat"],
+          durableObjects: {
+            KEYSTONE_SHARD: { className: "KeystoneShardDO", useSQLite: true },
+            KEYSTONE_ROUTER: { className: "KeystoneRouterDO", useSQLite: true },
+            KEYSTONE_OUTBOX_DRAINER: { className: "KeystoneOutboxDrainerDO", useSQLite: true },
+          },
+        },
+      ],
+      resourcePersistencePath: join(directory, "storage"),
+      unsafeInspectDurableObjects: true,
+    });
+  };
   let mf = new Miniflare(optionsWith(bindings));
   let url: string;
   try {

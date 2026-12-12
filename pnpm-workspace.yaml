@@ -42,3 +42,7 @@ packageExtensions:
 
 minimumReleaseAgeExclude:
   - "@leostera/atxf@0.3.0"
+  - "@keystonedb/client@0.4.0"
+  - "@keystonedb/server@0.4.0"
+  - "@keystonedb/shared@0.4.0"
+  - keystonedb@0.4.0

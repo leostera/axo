@@ -50,6 +50,8 @@ export default defineConfig(({ isPreview }) => {
         GOOGLE_CLIENT_SECRET: bindings.secret(),
         // Runs scripts in Dynamic Workers with no network of their own (RFD0016).
         LOADER: bindings.workerLoader(),
+        // Private KeystoneDB Worker for per-account durable agent inboxes and read receipts.
+        KEYSTONE: bindings.worker({ worker: target.keystoneWorker }),
       },
       exports: {
         AxoIdentityIndex: exports.durableObject({ storage: "sqlite" }),

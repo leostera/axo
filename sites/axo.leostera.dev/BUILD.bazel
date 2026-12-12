@@ -24,6 +24,7 @@ _NODE_MODULES = [
     ":node_modules/@cloudflare/vite-plugin",
     ":node_modules/@vitejs/plugin-react",
     ":node_modules/cf",
+    ":node_modules/keystonedb",
     ":node_modules/react",
     ":node_modules/react-dom",
     ":node_modules/vite",

@@ -5,6 +5,21 @@ import { serviceName } from "../apps/account";
 import { BUILD } from "../build";
 import { hostDOName, type HostCommandOutcome } from "../host-do";
 import { oauthCorsPreflight } from "../auth/mcp-oauth";
+import {
+  cancelInboxSubmission,
+  enqueueOfflinePrompt,
+  getInboxSubmission,
+  hasKeystone,
+  inboxRecordToWire,
+  lookupIdempotentInboxSubmission,
+  lookupLiveReadReceipt,
+  recordAgentOwnership,
+  recordLiveReadReceipt,
+  removeAgentOwnership,
+  type KeystoneEnv,
+} from "../mcp/inbox";
+
+export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv;
 
 export { serveOAuthAuthorizationServer, serveOAuthProtectedResource } from "../auth/mcp-oauth";
 
@@ -82,7 +97,7 @@ type ResolvedHost = {
  */
 export async function serveAccountManagedAgentsMcp(
   request: Request,
-  env: AuthEnvironment,
+  env: ManagedAgentsMcpEnv,
   exports: AuthExports,
   ctx: ExecutionContext,
 ): Promise<Response> {
@@ -127,7 +142,10 @@ export async function serveAccountManagedAgentsMcp(
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
         ? requestedVersion
         : SUPPORTED_PROTOCOL_VERSIONS[0]!;
-      const caps = await discoverFleetCapabilities(caller.accountId, clientId, hosts, ctx);
+      const caps = {
+        ...(await discoverFleetCapabilities(caller.accountId, clientId, hosts, ctx)),
+        ...(hasKeystone(env) ? { offlineQueue: true } : {}),
+      };
       const onlineNames = hosts.filter((h) => h.online).map((h) => h.name);
       const hostHint = onlineNames.length
         ? `Online machines: ${onlineNames.join(", ")}.`
@@ -159,7 +177,7 @@ export async function serveAccountManagedAgentsMcp(
       return jsonRpcResult(body.id, { tools: fleetToolDefinitions() });
 
     case "tools/call":
-      return handleAccountToolCall(body, caller.accountId, clientId, hosts, ctx);
+      return handleAccountToolCall(env, body, caller.accountId, clientId, hosts, ctx);
 
     case "tasks/list":
       return handleFleetTasksList(body, caller.accountId, clientId, hosts, ctx);
@@ -183,7 +201,7 @@ export async function serveAccountManagedAgentsMcp(
  */
 export async function serveHostManagedAgentsMcp(
   request: Request,
-  env: AuthEnvironment,
+  env: ManagedAgentsMcpEnv,
   exports: AuthExports,
   ctx: ExecutionContext,
   rawHostRef: string,
@@ -221,8 +239,40 @@ export async function serveHostManagedAgentsMcp(
     return new Response(null, { status: 202, headers: { ...PRIVATE_HEADERS, ...MCP_CORS_HEADERS } });
   }
 
-  const deadlineMs = computeDeadlineMs(body);
   const clientId = sanitizeClientId(caller.sessionDigest);
+
+  if (
+    body.method === "tools/call" &&
+    isRecord(body.params) &&
+    typeof body.params.name === "string"
+  ) {
+    const toolName = body.params.name;
+    const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
+    if (
+      toolName === "agents_create" ||
+      toolName === "agents_get" ||
+      toolName === "agents_list" ||
+      toolName === "agents_prompt" ||
+      toolName === "agents_submission" ||
+      toolName === "agents_cancel" ||
+      toolName === "agents_delete"
+    ) {
+      return executeManagedAgentToolOnHost({
+        env,
+        rpcId: body.id ?? null,
+        body,
+        toolName,
+        rawArgs,
+        accountId: caller.accountId,
+        clientId,
+        target,
+        fleetHostName: null,
+        ctx,
+      });
+    }
+  }
+
+  const deadlineMs = computeDeadlineMs(body);
   const outcome = await callHostMcp(caller.accountId, target.hostId, clientId, body, deadlineMs, ctx);
 
   if ("error" in outcome) {
@@ -233,7 +283,17 @@ export async function serveHostManagedAgentsMcp(
   }
 
   if (isRecord(outcome.result) && "response" in outcome.result) {
-    return jsonResponse(outcome.result.response, 200);
+    const resp = outcome.result.response;
+    if (
+      hasKeystone(env) &&
+      (body.method === "initialize" || body.method === "server/discover") &&
+      isRecord(resp) &&
+      isRecord(resp.result) &&
+      isRecord(resp.result.capabilities)
+    ) {
+      injectOfflineQueueCapability(resp.result.capabilities);
+    }
+    return jsonResponse(resp, 200);
   }
   return jsonRpcError(body.id, -32603, "Malformed host MCP response");
 }
@@ -241,6 +301,7 @@ export async function serveHostManagedAgentsMcp(
 // ─── Account-wide fleet routing ──────────────────────────────────────────────
 
 async function handleAccountToolCall(
+  env: ManagedAgentsMcpEnv,
   body: JsonRpcRequest,
   accountId: string,
   clientId: string,
@@ -269,11 +330,11 @@ async function handleAccountToolCall(
   }
 
   if (toolName === "agents_list") {
-    return handleFleetAgentsList(body.id ?? null, rawArgs, accountId, clientId, hosts, ctx);
+    return handleFleetAgentsList(env, body.id ?? null, rawArgs, accountId, clientId, hosts, ctx);
   }
 
   if (toolName === "agents_create") {
-    return handleFleetAgentsCreate(body.id ?? null, rawArgs, accountId, clientId, hosts, ctx);
+    return handleFleetAgentsCreate(env, body, rawArgs, accountId, clientId, hosts, ctx);
   }
 
   if (
@@ -284,13 +345,14 @@ async function handleAccountToolCall(
     toolName === "agents_cancel" ||
     toolName === "agents_delete"
   ) {
-    return handleFleetTargetedAgentTool(body, toolName, rawArgs, accountId, clientId, hosts, ctx);
+    return handleFleetTargetedAgentTool(env, body, toolName, rawArgs, accountId, clientId, hosts, ctx);
   }
 
   return jsonRpcError(body.id ?? null, -32602, `Unknown tool: ${toolName}`);
 }
 
 async function handleFleetAgentsList(
+  env: ManagedAgentsMcpEnv,
   rpcId: JsonRpcId,
   args: Record<string, unknown>,
   accountId: string,
@@ -332,9 +394,21 @@ async function handleFleetAgentsList(
       if (!result || result.isError || !isRecord(result.data) || !Array.isArray(result.data.agents)) {
         return [];
       }
-      return result.data.agents
-        .filter(isRecord)
-        .map((agent) => rewriteAgentForFleet(host.name, agent));
+      const rawAgents = result.data.agents.filter(isRecord);
+      if (hasKeystone(env) && rawAgents.length > 0) {
+        ctx.waitUntil(
+          recordAgentOwnership(
+            env,
+            accountId,
+            host.hostId,
+            clientId,
+            rawAgents
+              .filter((a) => typeof a.id === "string")
+              .map((a) => ({ id: a.id as string, status: typeof a.status === "string" ? a.status : undefined })),
+          ),
+        );
+      }
+      return rawAgents.map((agent) => rewriteAgentForFleet(host.name, agent));
     }),
   );
 
@@ -354,13 +428,15 @@ async function handleFleetAgentsList(
 }
 
 async function handleFleetAgentsCreate(
-  rpcId: JsonRpcId,
+  env: ManagedAgentsMcpEnv,
+  body: JsonRpcRequest,
   args: Record<string, unknown>,
   accountId: string,
   clientId: string,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
+  const rpcId = body.id ?? null;
   const rawWorkspace = typeof args.workspace === "string" ? args.workspace : undefined;
   const parsedWorkspace = parseWorkspaceTarget(rawWorkspace, hosts);
 
@@ -409,17 +485,22 @@ async function handleFleetAgentsCreate(
     delete forwardedArgs.workspace;
   }
 
-  const frame: JsonRpcRequest = {
-    jsonrpc: "2.0",
-    id: rpcId,
-    method: "tools/call",
-    params: { name: "agents_create", arguments: forwardedArgs },
-  };
-  const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, 25_000, ctx);
-  return relayToolOutcome(rpcId, target.name, outcome);
+  return executeManagedAgentToolOnHost({
+    env,
+    rpcId,
+    body,
+    toolName: "agents_create",
+    rawArgs: forwardedArgs,
+    accountId,
+    clientId,
+    target,
+    fleetHostName: target.name,
+    ctx,
+  });
 }
 
 async function handleFleetTargetedAgentTool(
+  env: ManagedAgentsMcpEnv,
   body: JsonRpcRequest,
   toolName: string,
   args: Record<string, unknown>,
@@ -444,12 +525,6 @@ async function handleFleetTargetedAgentTool(
       managedAgentsErrorResult("unknownAgent", "Unknown agent.", "never"),
     );
   }
-  if (!target.online) {
-    return jsonRpcResult(
-      body.id ?? null,
-      managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is currently offline.`, "safe"),
-    );
-  }
 
   const forwardedArgs: Record<string, unknown> = {
     ...args,
@@ -467,10 +542,317 @@ async function handleFleetTargetedAgentTool(
     }
   }
 
+  return executeManagedAgentToolOnHost({
+    env,
+    rpcId: body.id ?? null,
+    body,
+    toolName,
+    rawArgs: forwardedArgs,
+    accountId,
+    clientId,
+    target,
+    fleetHostName: target.name,
+    ctx,
+  });
+}
+
+/**
+ * Shared managed-agent tool executor for both `/mcp` (`fleetHostName !== null`) and per-host
+ * `/api/v1/account/hosts/:host/mcp` (`fleetHostName === null`). Integrates KeystoneDB durable
+ * offline inboxes, ownership mirroring, and `deliveredAt` read receipts.
+ */
+async function executeManagedAgentToolOnHost(input: {
+  readonly env: ManagedAgentsMcpEnv;
+  readonly rpcId: JsonRpcId;
+  readonly body: JsonRpcRequest;
+  readonly toolName: string;
+  readonly rawArgs: Record<string, unknown>;
+  readonly accountId: string;
+  readonly clientId: string;
+  readonly target: ResolvedHost;
+  readonly fleetHostName: string | null;
+  readonly ctx: ExecutionContext;
+}): Promise<Response> {
+  const { env, rpcId, body, toolName, rawArgs, accountId, clientId, target, fleetHostName, ctx } = input;
+  const keystoneEnabled = hasKeystone(env);
+
+  const respondToolData = (data: Record<string, unknown>, isError = false): Response => {
+    const rewritten = fleetHostName ? rewriteToolStructuredContent(fleetHostName, data) : data;
+    return jsonRpcResult(rpcId, {
+      ...(isError ? { isError: true } : {}),
+      content: [{ type: "text", text: JSON.stringify(rewritten) }],
+      structuredContent: rewritten,
+    });
+  };
+
+  // 1. Offline durable inbox + read receipts for `agents_prompt`.
+  if (toolName === "agents_prompt" && keystoneEnabled) {
+    const agentId = typeof rawArgs.agentId === "string" ? rawArgs.agentId : "";
+    const requestId = typeof rawArgs.requestId === "string" ? rawArgs.requestId : "";
+    const text = typeof rawArgs.text === "string" ? rawArgs.text : "";
+    const delivery = typeof rawArgs.delivery === "string" ? rawArgs.delivery : "followUp";
+
+    // Check if this (clientId, agentId, requestId) was previously queued in KeystoneDB.
+    const existingInbox =
+      agentId && requestId
+        ? await lookupIdempotentInboxSubmission(env, accountId, target.hostId, clientId, agentId, requestId)
+        : null;
+
+    if (!target.online || (existingInbox && existingInbox.state !== "delivered")) {
+      const queued = await enqueueOfflinePrompt(env, {
+        accountId,
+        hostId: target.hostId,
+        clientId,
+        agentId,
+        requestId,
+        text,
+        delivery,
+      });
+      if (!queued.ok) {
+        return jsonRpcResult(
+          rpcId,
+          managedAgentsErrorResult(queued.error.code, queued.error.message, queued.error.retry),
+        );
+      }
+      return respondToolData({
+        submission: queued.submission,
+        ...(queued.duplicate ? { duplicate: true } : {}),
+      });
+    }
+
+    // Target is online: forward to axod; fall back to offline inbox if host dropped before send.
+    const frame: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id: body.id,
+      method: "tools/call",
+      params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: rawArgs },
+    };
+    const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+    if ("error" in outcome && (outcome.error.code === -32005 || outcome.error.code === -32002)) {
+      const queued = await enqueueOfflinePrompt(env, {
+        accountId,
+        hostId: target.hostId,
+        clientId,
+        agentId,
+        requestId,
+        text,
+        delivery,
+      });
+      if (!queued.ok) {
+        return jsonRpcResult(
+          rpcId,
+          managedAgentsErrorResult(queued.error.code, queued.error.message, queued.error.retry),
+        );
+      }
+      return respondToolData({
+        submission: queued.submission,
+        ...(queued.duplicate ? { duplicate: true } : {}),
+      });
+    }
+
+    // Stamp `deliveredAt` read receipt on accepted online submissions!
+    if (!("error" in outcome) && isRecord(outcome.result) && isRecord(outcome.result.response)) {
+      const resp = outcome.result.response;
+      if (isRecord(resp.result) && !resp.result.isError && isRecord(resp.result.structuredContent)) {
+        const sc = resp.result.structuredContent;
+        if (isRecord(sc.submission) && typeof sc.submission.id === "string") {
+          const axodSubId = sc.submission.id;
+          let deliveredAt =
+            typeof sc.submission.deliveredAt === "string" ? sc.submission.deliveredAt : null;
+          if (!deliveredAt && existingInbox?.axodSubmissionId === axodSubId && existingInbox.deliveredAt) {
+            deliveredAt = existingInbox.deliveredAt;
+            sc.submission = { ...sc.submission, id: existingInbox.id, deliveredAt };
+          } else {
+            if (!deliveredAt && sc.duplicate === true) {
+              deliveredAt = await lookupLiveReadReceipt(env, accountId, target.hostId, axodSubId);
+            }
+            if (!deliveredAt) {
+              deliveredAt = new Date().toISOString();
+              await recordLiveReadReceipt(env, accountId, target.hostId, axodSubId, deliveredAt);
+            }
+            sc.submission = { ...sc.submission, deliveredAt };
+          }
+          resp.result = {
+            ...resp.result,
+            structuredContent: sc,
+            content: [{ type: "text", text: JSON.stringify(sc) }],
+          };
+        }
+      }
+    }
+    return relayToolOutcomeForTarget(rpcId, fleetHostName, outcome);
+  }
+
+  // 2. Durable inbox lookup + zero-poll `subscribe()` wait + read receipts for `agents_submission`.
+  if (toolName === "agents_submission" && keystoneEnabled) {
+    const agentId = typeof rawArgs.agentId === "string" ? rawArgs.agentId : "";
+    const submissionId = typeof rawArgs.submissionId === "string" ? rawArgs.submissionId : "";
+    const requestedWaitMs =
+      typeof rawArgs.waitMs === "number" && Number.isFinite(rawArgs.waitMs)
+        ? Math.min(Math.max(rawArgs.waitMs, 0), 30_000)
+        : 0;
+    const waitStart = Date.now();
+
+    const inboxRec =
+      agentId && submissionId
+        ? await getInboxSubmission(env, {
+            accountId,
+            hostId: target.hostId,
+            clientId,
+            agentId,
+            submissionId,
+            waitMs: requestedWaitMs,
+          })
+        : null;
+
+    if (inboxRec) {
+      if (inboxRec.state !== "delivered" || !inboxRec.axodSubmissionId) {
+        return respondToolData({ submission: inboxRecordToWire(inboxRec) });
+      }
+      // Delivered to axod! Fetch live execution status using remaining waitMs and preserve
+      // caller's original `id` + `deliveredAt` read receipt.
+      const remainingWaitMs = Math.max(0, requestedWaitMs - (Date.now() - waitStart));
+      const liveArgs: Record<string, unknown> = {
+        ...rawArgs,
+        submissionId: inboxRec.axodSubmissionId,
+        ...(rawArgs.waitMs !== undefined ? { waitMs: remainingWaitMs } : {}),
+      };
+      const frame: JsonRpcRequest = {
+        jsonrpc: "2.0",
+        id: body.id,
+        method: "tools/call",
+        params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: liveArgs },
+      };
+      const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+      if ("error" in outcome && (outcome.error.code === -32005 || outcome.error.code === -32002)) {
+        // Mac went offline again after pulling it: return the durable read receipt!
+        return respondToolData({ submission: inboxRecordToWire(inboxRec) });
+      }
+      if (!("error" in outcome) && isRecord(outcome.result) && isRecord(outcome.result.response)) {
+        const resp = outcome.result.response;
+        if (isRecord(resp.result) && !resp.result.isError && isRecord(resp.result.structuredContent)) {
+          const sc = resp.result.structuredContent;
+          if (isRecord(sc.submission)) {
+            sc.submission = {
+              ...sc.submission,
+              id: inboxRec.id,
+              ...(inboxRec.deliveredAt ? { deliveredAt: inboxRec.deliveredAt } : {}),
+            };
+            resp.result = {
+              ...resp.result,
+              structuredContent: sc,
+              content: [{ type: "text", text: JSON.stringify(sc) }],
+            };
+          }
+        }
+      }
+      return relayToolOutcomeForTarget(rpcId, fleetHostName, outcome);
+    }
+
+    // Not an offline-queued submission: forward to axod and enrich with live `deliveredAt` receipt.
+    if (!target.online) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is currently offline.`, "safe"),
+      );
+    }
+    const frame: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id: body.id,
+      method: "tools/call",
+      params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: rawArgs },
+    };
+    const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+    if (!("error" in outcome) && isRecord(outcome.result) && isRecord(outcome.result.response)) {
+      const resp = outcome.result.response;
+      if (isRecord(resp.result) && !resp.result.isError && isRecord(resp.result.structuredContent)) {
+        const sc = resp.result.structuredContent;
+        if (
+          isRecord(sc.submission) &&
+          typeof sc.submission.id === "string" &&
+          typeof sc.submission.deliveredAt !== "string"
+        ) {
+          const deliveredAt = await lookupLiveReadReceipt(env, accountId, target.hostId, sc.submission.id);
+          if (deliveredAt) {
+            sc.submission = { ...sc.submission, deliveredAt };
+            resp.result = {
+              ...resp.result,
+              structuredContent: sc,
+              content: [{ type: "text", text: JSON.stringify(sc) }],
+            };
+          }
+        }
+      }
+    }
+    return relayToolOutcomeForTarget(rpcId, fleetHostName, outcome);
+  }
+
+  // 3. Offline cancellation of queued inbox submissions for `agents_cancel`.
+  if (toolName === "agents_cancel" && keystoneEnabled && typeof rawArgs.submissionId === "string") {
+    const agentId = typeof rawArgs.agentId === "string" ? rawArgs.agentId : "";
+    const submissionId = rawArgs.submissionId;
+    const cancelRes = await cancelInboxSubmission(env, {
+      accountId,
+      hostId: target.hostId,
+      clientId,
+      agentId,
+      submissionId,
+    });
+    if (cancelRes.kind === "settled") {
+      return respondToolData({ stopped: cancelRes.stopped, submission: cancelRes.submission });
+    }
+    if (cancelRes.kind === "forward" && cancelRes.record.axodSubmissionId) {
+      if (!target.online) {
+        return jsonRpcResult(
+          rpcId,
+          managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is currently offline.`, "safe"),
+        );
+      }
+      const frame: JsonRpcRequest = {
+        jsonrpc: "2.0",
+        id: body.id,
+        method: "tools/call",
+        params: {
+          ...(isRecord(body.params) ? body.params : {}),
+          name: toolName,
+          arguments: { ...rawArgs, submissionId: cancelRes.record.axodSubmissionId },
+        },
+      };
+      const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+      if (!("error" in outcome) && isRecord(outcome.result) && isRecord(outcome.result.response)) {
+        const resp = outcome.result.response;
+        if (isRecord(resp.result) && !resp.result.isError && isRecord(resp.result.structuredContent)) {
+          const sc = resp.result.structuredContent;
+          if (isRecord(sc.submission)) {
+            sc.submission = {
+              ...sc.submission,
+              id: cancelRes.record.id,
+              ...(cancelRes.record.deliveredAt ? { deliveredAt: cancelRes.record.deliveredAt } : {}),
+            };
+            resp.result = {
+              ...resp.result,
+              structuredContent: sc,
+              content: [{ type: "text", text: JSON.stringify(sc) }],
+            };
+          }
+        }
+      }
+      return relayToolOutcomeForTarget(rpcId, fleetHostName, outcome);
+    }
+  }
+
+  // 4. Default path: target must be online; forward and mirror ownership into KeystoneDB.
+  if (!target.online) {
+    return jsonRpcResult(
+      rpcId,
+      managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is currently offline.`, "safe"),
+    );
+  }
+
   const forwardedParams: Record<string, unknown> = {
     ...(isRecord(body.params) ? body.params : {}),
     name: toolName,
-    arguments: forwardedArgs,
+    arguments: rawArgs,
   };
   const frame: JsonRpcRequest = {
     jsonrpc: "2.0",
@@ -479,7 +861,73 @@ async function handleFleetTargetedAgentTool(
     params: forwardedParams,
   };
   const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
-  return relayToolOutcome(body.id ?? null, target.name, outcome);
+
+  if (keystoneEnabled) {
+    const payload = extractHostToolPayload(outcome);
+    if (payload && !payload.isError && isRecord(payload.data)) {
+      if (toolName === "agents_create" && isRecord(payload.data.agent) && typeof payload.data.agent.id === "string") {
+        await recordAgentOwnership(env, accountId, target.hostId, clientId, [
+          {
+            id: payload.data.agent.id,
+            status: typeof payload.data.agent.status === "string" ? payload.data.agent.status : "active",
+          },
+        ]);
+      } else if (toolName === "agents_delete" && typeof rawArgs.agentId === "string") {
+        if (rawArgs.mode === "erase") {
+          await removeAgentOwnership(env, accountId, target.hostId, clientId, rawArgs.agentId);
+        } else {
+          await recordAgentOwnership(env, accountId, target.hostId, clientId, [
+            { id: rawArgs.agentId, status: "archived" },
+          ]);
+        }
+      } else if (toolName === "agents_get" && isRecord(payload.data.agent) && typeof payload.data.agent.id === "string") {
+        ctx.waitUntil(
+          recordAgentOwnership(env, accountId, target.hostId, clientId, [
+            {
+              id: payload.data.agent.id,
+              status: typeof payload.data.agent.status === "string" ? payload.data.agent.status : "active",
+            },
+          ]),
+        );
+      } else if (toolName === "agents_list" && Array.isArray(payload.data.agents)) {
+        const list = payload.data.agents
+          .filter(isRecord)
+          .filter((a) => typeof a.id === "string")
+          .map((a) => ({ id: a.id as string, status: typeof a.status === "string" ? a.status : undefined }));
+        if (list.length > 0) {
+          ctx.waitUntil(recordAgentOwnership(env, accountId, target.hostId, clientId, list));
+        }
+      }
+    }
+  }
+
+  return relayToolOutcomeForTarget(rpcId, fleetHostName, outcome);
+}
+
+function relayToolOutcomeForTarget(
+  rpcId: JsonRpcId,
+  fleetHostName: string | null,
+  outcome: HostCommandOutcome,
+): Response {
+  if (fleetHostName) {
+    return relayToolOutcome(rpcId, fleetHostName, outcome);
+  }
+  if ("error" in outcome) {
+    return jsonRpcResult(rpcId, toolErrorResult(outcome.error.code, outcome.error.message));
+  }
+  if (!isRecord(outcome.result) || !("response" in outcome.result)) {
+    return jsonRpcError(rpcId, -32603, "Malformed host MCP response");
+  }
+  return jsonResponse(outcome.result.response, 200);
+}
+
+function injectOfflineQueueCapability(capabilities: Record<string, unknown>): void {
+  for (const field of ["extensions", "experimental"] as const) {
+    const bucket = capabilities[field];
+    if (isRecord(bucket) && isRecord(bucket[EXTENSION_ID])) {
+      bucket[EXTENSION_ID] = { ...bucket[EXTENSION_ID], offlineQueue: true };
+    }
+  }
 }
 
 async function handleFleetTasksList(

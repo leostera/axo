@@ -135,6 +135,7 @@ interface Submission {
   delivery: Delivery;
   state: SubmissionState;
   createdAt: string;
+  deliveredAt?: string;       // read receipt: when the receiving agent pulled and consumed it
   updatedAt: string;
   reply?: { text: string; truncated?: boolean };    // when completed
   error?: { code: string; message: string };        // when failed, rejected or dropped

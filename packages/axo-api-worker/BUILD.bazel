@@ -27,6 +27,7 @@ _DEPS = [
     ":node_modules/fast-check",
     ":node_modules/hono",
     ":node_modules/jose",
+    ":node_modules/keystonedb",
     ":node_modules/miniflare",
     ":node_modules/ws",
     ":node_modules/zod",

@@ -1,0 +1,48 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load("@npm//sites/axo-keystone:cf/package_json.bzl", cf_bin = "bin")
+load("@npm//sites/axo-keystone:vite/package_json.bzl", vite_bin = "bin")
+
+package(default_visibility = ["//visibility:public"])
+
+npm_link_all_packages(name = "node_modules")
+
+_NODE_MODULES = [
+    ":node_modules/@cloudflare/vite-plugin",
+    ":node_modules/cf",
+    ":node_modules/keystonedb",
+    ":node_modules/vite",
+]
+
+js_library(
+    name = "app_files",
+    srcs = [
+        "cloudflare.config.ts",
+        "package.json",
+        "tsconfig.json",
+        "vite.config.ts",
+    ] + glob(["src/**"]),
+    deps = _NODE_MODULES,
+)
+
+cf_bin.cf_binary(
+    name = "cf",
+    chdir = package_name(),
+    data = [":app_files"],
+)
+
+vite_bin.vite(
+    name = "worker",
+    srcs = [":app_files"],
+    out_dirs = [".cloudflare/output"],
+    args = ["build"],
+    chdir = package_name(),
+    execution_requirements = {"no-sandbox": "1"},
+)
+
+cf_bin.cf_binary(
+    name = "deploy",
+    args = ["deploy", "--prebuilt"],
+    chdir = package_name(),
+    data = [":app_files", ":worker"],
+)
