@@ -288,53 +288,99 @@ pub(crate) async fn list(
         Some(ids.into_iter().collect())
     };
 
-    let mut items: Vec<(Agent, i64)> = core
-        .catalog
-        .records()
-        .iter()
-        .filter(|r| owned_filter.as_ref().is_none_or(|owned| owned.contains(&r.id)))
-        .map(session_record_to_agent)
-        .collect();
+    let status_matches = |status: AgentStatus| -> bool {
+        match &params.status {
+            Some(statuses) => statuses.contains(&status),
+            None => status != AgentStatus::Archived,
+        }
+    };
 
-    if want_archived {
-        let archived = core
-            .store
+    enum ListSource {
+        Open(usize),
+        Archived(usize),
+    }
+
+    let open_records = core.catalog.records();
+    let archived_records = if want_archived {
+        core.store
             .call(|db| axo_store::read_archived_sessions(db))
             .await
-            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
-        items.extend(
-            archived
-                .iter()
-                .filter(|r| owned_filter.as_ref().is_none_or(|owned| owned.contains(&r.id)))
-                .map(archived_record_to_agent),
-        );
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
+    } else {
+        Vec::new()
+    };
+
+    // Filter by ownership, status, and keyset cursor BEFORE materializing full `Agent` structs
+    // so listing a single page stays O(N) scan + O(limit) allocation even with 10k+ sessions.
+    let mut candidates: Vec<(i64, String, ListSource)> = Vec::new();
+    for (idx, record) in open_records.iter().enumerate() {
+        if owned_filter
+            .as_ref()
+            .is_some_and(|owned| !owned.contains(&record.id))
+        {
+            continue;
+        }
+        if !status_matches(open_session_status(record)) {
+            continue;
+        }
+        let sort_ts = record.last_message_at.unwrap_or(record.created_at);
+        let id_str = record.id.to_string();
+        if let Some(c) = &cursor {
+            if (sort_ts, id_str.as_str()) >= (c.sort_ts_ms, c.agent_id.as_str()) {
+                continue;
+            }
+        }
+        candidates.push((sort_ts, id_str, ListSource::Open(idx)));
+    }
+    for (idx, record) in archived_records.iter().enumerate() {
+        if owned_filter
+            .as_ref()
+            .is_some_and(|owned| !owned.contains(&record.id))
+        {
+            continue;
+        }
+        if !status_matches(AgentStatus::Archived) {
+            continue;
+        }
+        let sort_ts = record.last_message_at.or(record.archived_at).unwrap_or(0);
+        let id_str = record.id.to_string();
+        if let Some(c) = &cursor {
+            if (sort_ts, id_str.as_str()) >= (c.sort_ts_ms, c.agent_id.as_str()) {
+                continue;
+            }
+        }
+        candidates.push((sort_ts, id_str, ListSource::Archived(idx)));
     }
 
-    if let Some(statuses) = &params.status {
-        items.retain(|(agent, _)| statuses.contains(&agent.status));
-    } else {
-        items.retain(|(agent, _)| agent.status != AgentStatus::Archived);
-    }
+    let cmp_desc = |a: &(i64, String, ListSource), b: &(i64, String, ListSource)| {
+        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+    };
 
     // Most recently active first; tie-break by id descending for stable cursors.
-    items.sort_by(|(a, a_ts), (b, b_ts)| {
-        b_ts.cmp(a_ts)
-            .then_with(|| b.id.as_str().cmp(a.id.as_str()))
-    });
+    // Partial selection keeps work O(N + limit log limit) even at 10k+ active sessions.
+    let has_more = candidates.len() > limit;
+    if has_more {
+        candidates.select_nth_unstable_by(limit, cmp_desc);
+        candidates.truncate(limit);
+    }
+    candidates.sort_by(cmp_desc);
 
-    if let Some(cursor) = &cursor {
-        items.retain(|(agent, ts)| {
-            (*ts, agent.id.as_str()) < (cursor.sort_ts_ms, cursor.agent_id.as_str())
-        });
+    let mut agents: Vec<Agent> = Vec::with_capacity(candidates.len());
+    let mut last_key: Option<(i64, ManagedId)> = None;
+    for (sort_ts, _, source) in candidates {
+        let (agent, _) = match source {
+            ListSource::Open(idx) => session_record_to_agent(&open_records[idx]),
+            ListSource::Archived(idx) => archived_record_to_agent(&archived_records[idx]),
+        };
+        last_key = Some((sort_ts, agent.id.clone()));
+        agents.push(agent);
     }
 
-    let has_more = items.len() > limit;
-    items.truncate(limit);
     let next_cursor = if has_more {
-        items.last().map(|(agent, ts)| {
+        last_key.map(|(sort_ts_ms, agent_id)| {
             ListCursor {
-                sort_ts_ms: *ts,
-                agent_id: agent.id.clone(),
+                sort_ts_ms,
+                agent_id,
             }
             .encode()
         })
@@ -342,7 +388,6 @@ pub(crate) async fn list(
         None
     };
 
-    let agents: Vec<Agent> = items.into_iter().map(|(a, _)| a).collect();
     let mut out = json!({ "agents": agents });
     if let Some(next_cursor) = next_cursor {
         out["nextCursor"] = json!(next_cursor);

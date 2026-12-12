@@ -53,6 +53,7 @@ export type InboxSubmissionState = "queued" | "claiming" | "delivered" | "cancel
 export type InboxSubmissionRecord = {
   readonly id: string;
   readonly clientId: string;
+  readonly access?: "all" | "owned";
   readonly agentId: string;
   readonly requestId: string;
   readonly fingerprint: string;
@@ -345,6 +346,7 @@ export async function enqueueOfflinePrompt(
     readonly accountId: string;
     readonly hostId: string;
     readonly clientId: string;
+    readonly access?: "all" | "owned";
     readonly agentId: string;
     readonly requestId: string;
     readonly text: string;
@@ -384,9 +386,11 @@ export async function enqueueOfflinePrompt(
     const submissionId = `sub_${crypto.randomUUID()}`;
     const createdAtMs = Date.now();
     const createdAt = new Date(createdAtMs).toISOString();
+    const access = input.access ?? "owned";
     const record: InboxSubmissionRecord = {
       id: submissionId,
       clientId: input.clientId,
+      access,
       agentId: input.agentId,
       requestId: input.requestId,
       fingerprint,
@@ -397,6 +401,10 @@ export async function enqueueOfflinePrompt(
       createdAtMs,
       updatedAt: createdAt,
     };
+
+    const requireOwnerCheck = access !== "all";
+    const idempCheckIndex = requireOwnerCheck ? 1 : 0;
+    const qlenCheckIndex = requireOwnerCheck ? 2 : 1;
 
     const kOwner = ownerKey(input.hostId, input.clientId, input.agentId);
     const kIdemp = idempKey(input.hostId, input.clientId, input.agentId, input.requestId);
@@ -410,13 +418,12 @@ export async function enqueueOfflinePrompt(
     let nextQlen = 1;
 
     for (let attempt = 0; attempt < 6; attempt++) {
+      const checks: TxCheck[] = requireOwnerCheck
+        ? [{ key: kOwner, expected: "active" }, { key: kIdemp, ifAbsent: true }, qlenCheck]
+        : [{ key: kIdemp, ifAbsent: true }, qlenCheck];
       const result = await db.tx({
         group: groupFor(input.hostId),
-        checks: [
-          { key: kOwner, expected: "active" },
-          { key: kIdemp, ifAbsent: true },
-          qlenCheck,
-        ],
+        checks,
         ops: [
           {
             op: "put",
@@ -444,7 +451,7 @@ export async function enqueueOfflinePrompt(
       }
 
       const conflict = result.conflict;
-      if (conflict.checkIndex === 0) {
+      if (requireOwnerCheck && conflict.checkIndex === 0) {
         if (!conflict.found) {
           return {
             ok: false,
@@ -463,7 +470,7 @@ export async function enqueueOfflinePrompt(
         };
       }
 
-      if (conflict.checkIndex === 1) {
+      if (conflict.checkIndex === idempCheckIndex) {
         // Idempotency key already exists: resolve replay vs conflict in 1 RTT!
         const existingIdemp = isRecord(conflict.value) ? conflict.value : null;
         if (!existingIdemp || existingIdemp.fingerprint !== fingerprint) {
@@ -490,7 +497,7 @@ export async function enqueueOfflinePrompt(
         };
       }
 
-      if (conflict.checkIndex === 2) {
+      if (conflict.checkIndex === qlenCheckIndex) {
         const currentLen =
           conflict.found && typeof conflict.value === "number" && Number.isInteger(conflict.value) && conflict.value >= 0
             ? conflict.value

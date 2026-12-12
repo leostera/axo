@@ -5,6 +5,8 @@ export { APP_ORIGIN };
 
 export type AccountProfile = { email: string | null; name: string | null };
 
+export type AgentAccessLevel = "all" | "owned";
+
 /** A request from a signed-in person, resolved to their Axo account. */
 export type AccountCaller = {
   readonly accountId: string;
@@ -15,12 +17,25 @@ export type AccountCaller = {
   readonly via: "cookie" | "bearer";
   /** The keyed hash identifying this sign-in, for revoking it. */
   readonly sessionDigest: string;
+  /** Managed-agents visibility granted to this credential ("all" for account owner, "owned" for agents:own tokens). */
+  readonly agentAccess: AgentAccessLevel;
 };
 
 type IdentityStub = { resolveAccount(): Promise<string> };
 type AccountStub = {
-  establishSession(accountId: string, digest: string, kind: SessionKind, now: number, expiresAt: number, profile: AccountProfile): Promise<void>;
-  verifySession(digests: string[], now: number): Promise<{ profile: AccountProfile; expiresAt: number; digest: string } | null>;
+  establishSession(
+    accountId: string,
+    digest: string,
+    kind: SessionKind,
+    now: number,
+    expiresAt: number,
+    profile: AccountProfile,
+    scope?: string | null,
+  ): Promise<void>;
+  verifySession(
+    digests: string[],
+    now: number,
+  ): Promise<{ profile: AccountProfile; expiresAt: number; digest: string; scope?: string | null } | null>;
   revokeSession(digest: string): Promise<void>;
   createLoginCode(accountId: string, digest: string, challenge: string, now: number, expiresAt: number, profile: AccountProfile): Promise<void>;
   redeemLoginCode(digests: string[], challenge: string, now: number): Promise<AccountProfile | null>;
@@ -116,7 +131,15 @@ export async function requireAccount(
     const digests = await sessionDigests(configuration.keys, token);
     const session = await exports.AxoAccountManager.getByName(token.accountId).verifySession(digests, Date.now());
     if (!session) return json({ error: "Sign in required" }, 401);
-    return { accountId: token.accountId, profile: session.profile, expiresAt: session.expiresAt, via, sessionDigest: session.digest };
+    const agentAccess: AgentAccessLevel = session.scope === "agents:own" ? "owned" : "all";
+    return {
+      accountId: token.accountId,
+      profile: session.profile,
+      expiresAt: session.expiresAt,
+      via,
+      sessionDigest: session.digest,
+      agentAccess,
+    };
   } catch {
     return json({ error: "Sign-in is unavailable" }, 503);
   }

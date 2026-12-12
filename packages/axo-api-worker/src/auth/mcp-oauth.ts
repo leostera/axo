@@ -24,6 +24,19 @@ const CONSENT_LIFETIME_MS = 10 * 60_000;
 const AUTH_CODE_LIFETIME_MS = 5 * 60_000;
 const BODY_LIMIT_BYTES = 16_384;
 const DEFAULT_SCOPE = "agents:manage";
+const OWNED_ONLY_SCOPE = "agents:own";
+const SUPPORTED_SCOPES = [DEFAULT_SCOPE, OWNED_ONLY_SCOPE] as const;
+
+function normalizeRequestedScope(raw: string | null | undefined): string {
+  const tokens = (raw ?? "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.includes(OWNED_ONLY_SCOPE) && !tokens.includes(DEFAULT_SCOPE)) {
+    return OWNED_ONLY_SCOPE;
+  }
+  return DEFAULT_SCOPE;
+}
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -96,7 +109,7 @@ export function serveOAuthProtectedResource(request: Request): Response {
       resource,
       authorization_servers: [url.origin],
       bearer_methods_supported: ["header"],
-      scopes_supported: [DEFAULT_SCOPE],
+      scopes_supported: [...SUPPORTED_SCOPES],
     },
     {
       headers: {
@@ -127,7 +140,7 @@ export function serveOAuthAuthorizationServer(request: Request): Response {
       grant_types_supported: ["authorization_code"],
       token_endpoint_auth_methods_supported: ["none"],
       code_challenge_methods_supported: ["S256"],
-      scopes_supported: [DEFAULT_SCOPE],
+      scopes_supported: [...SUPPORTED_SCOPES],
     },
     {
       headers: {
@@ -245,7 +258,7 @@ export async function serveOAuthAuthorize(
   const codeChallenge = url.searchParams.get("code_challenge");
   const codeChallengeMethod = url.searchParams.get("code_challenge_method");
   const state = url.searchParams.get("state");
-  const scope = (url.searchParams.get("scope") ?? DEFAULT_SCOPE).trim() || DEFAULT_SCOPE;
+  const scope = normalizeRequestedScope(url.searchParams.get("scope"));
   const resource = url.searchParams.get("resource");
 
   if (!clientId || !redirectUri) {
@@ -299,7 +312,7 @@ export async function serveOAuthAuthorize(
     redirectUri,
     codeChallenge,
     state,
-    scope: DEFAULT_SCOPE,
+    scope,
     nonce,
     expiresAt: Date.now() + CONSENT_LIFETIME_MS,
   };
@@ -310,7 +323,7 @@ export async function serveOAuthAuthorize(
     consentPage({
       clientName: client.name,
       accountLabel,
-      scope: scope.includes(DEFAULT_SCOPE) ? DEFAULT_SCOPE : DEFAULT_SCOPE,
+      scope,
       redirectOrigin: describeRedirectTarget(redirectUri),
       consentToken: sealedConsent,
     }),
@@ -367,8 +380,12 @@ async function handleAuthorizeDecision(
   }
 
   const account = exports.AxoAccountManager!.getByName(caller.accountId);
-  const rawCode = `${caller.accountId}.${randomToken(32)}`;
-  const binding = await codeBinding(consent.codeChallenge, consent.redirectUri, consent.clientId);
+  const grantedScope = normalizeRequestedScope(consent.scope);
+  const rawCode =
+    grantedScope === OWNED_ONLY_SCOPE
+      ? `${caller.accountId}.own.${randomToken(32)}`
+      : `${caller.accountId}.${randomToken(32)}`;
+  const binding = await codeBinding(consent.codeChallenge, consent.redirectUri, consent.clientId, grantedScope);
   const now = Date.now();
   await account.createLoginCode(
     caller.accountId,
@@ -438,14 +455,22 @@ export async function exchangeOAuthToken(
 
   const codeParts = code.split(".");
   const accountId = codeParts[0];
-  if (codeParts.length !== 2 || !z.uuid().safeParse(accountId).success) {
+  let grantedScope = DEFAULT_SCOPE;
+  if (codeParts.length === 2) {
+    grantedScope = DEFAULT_SCOPE;
+  } else if (codeParts.length === 3 && codeParts[1] === "own") {
+    grantedScope = OWNED_ONLY_SCOPE;
+  } else {
+    return oauthJson({ error: "invalid_grant", error_description: "Invalid authorization code" }, 400);
+  }
+  if (!z.uuid().safeParse(accountId).success) {
     return oauthJson({ error: "invalid_grant", error_description: "Invalid authorization code" }, 400);
   }
 
   try {
     const account = exports.AxoAccountManager.getByName(accountId!);
     const computedChallenge = await sha256(codeVerifier);
-    const binding = await codeBinding(computedChallenge, redirectUri, clientId);
+    const binding = await codeBinding(computedChallenge, redirectUri, clientId, grantedScope);
     const profile = await account.redeemLoginCode(
       await config.keys.hashes("mcp-oauth-code", code),
       binding,
@@ -465,6 +490,7 @@ export async function exchangeOAuthToken(
       now,
       expiresAt,
       profile,
+      grantedScope === OWNED_ONLY_SCOPE ? OWNED_ONLY_SCOPE : null,
     );
 
     return oauthJson(
@@ -472,7 +498,7 @@ export async function exchangeOAuthToken(
         access_token: formatSessionToken(token),
         token_type: "Bearer",
         expires_in: Math.floor(SESSION_LIFETIME_MS.native / 1000),
-        scope: DEFAULT_SCOPE,
+        scope: grantedScope,
       },
       200,
     );
@@ -487,8 +513,13 @@ async function openClient(config: AuthConfiguration, clientId: string): Promise<
   return parsed.success ? parsed.data : null;
 }
 
-async function codeBinding(codeChallenge: string, redirectUri: string, clientId: string): Promise<string> {
-  return sha256(JSON.stringify({ c: codeChallenge, r: redirectUri, k: clientId }));
+async function codeBinding(
+  codeChallenge: string,
+  redirectUri: string,
+  clientId: string,
+  scope: string,
+): Promise<string> {
+  return sha256(JSON.stringify({ c: codeChallenge, r: redirectUri, k: clientId, s: scope }));
 }
 
 function isAllowedRedirectUri(raw: string): boolean {

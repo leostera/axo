@@ -9,6 +9,17 @@ use crate::errors::{ErrorCode, ManagedError};
 use crate::ids::ValidationError;
 use crate::types::Isolation;
 
+/// Visibility scope granted to a remote OAuth MCP controller.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteAccess {
+    /// Isolated to agents created by this remote client (§10.1 default).
+    #[default]
+    Owned,
+    /// Account-owner access: sees all agents on the host, while never elevating to human consent (§10.4).
+    All,
+}
+
 /// Who authenticated a request to axod or an MCP server (§2, §10, RFD0101).
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -19,8 +30,14 @@ pub enum Principal {
     Session { session_id: String },
     /// A non-Session process running as the local user on the Mac (RFD0100/RFD0101).
     LocalUser,
-    /// A remote OAuth controller reaching the host over the relay.
+    /// A remote OAuth controller reaching the host over the relay, isolated to its own agents.
     Remote {
+        account_id: String,
+        client_id: String,
+    },
+    /// An account-owner remote OAuth controller with visibility across every agent on the host,
+    /// while remaining strictly unable to answer human-only `input_required` consent prompts (§10.4).
+    RemoteOwner {
         account_id: String,
         client_id: String,
     },
@@ -37,6 +54,10 @@ impl Principal {
                 account_id,
                 client_id,
             } => format!("remote:{account_id}:{client_id}"),
+            Self::RemoteOwner {
+                account_id,
+                client_id,
+            } => format!("remote_owner:{account_id}:{client_id}"),
         }
     }
 
@@ -68,16 +89,30 @@ impl Principal {
                 client_id: client_id.to_owned(),
             });
         }
+        if let Some(rest) = raw.strip_prefix("remote_owner:") {
+            let (account_id, client_id) = rest
+                .split_once(':')
+                .ok_or(ValidationError("malformed remote_owner principal key"))?;
+            if account_id.is_empty() || client_id.is_empty() {
+                return Err(ValidationError(
+                    "empty remote_owner principal account or client",
+                ));
+            }
+            return Ok(Self::RemoteOwner {
+                account_id: account_id.to_owned(),
+                client_id: client_id.to_owned(),
+            });
+        }
         Err(ValidationError("unknown principal key"))
     }
 
     /// Whether `self` may see and control an agent owned by `owner` (§10.1).
     ///
-    /// - `Person` and `LocalUser` see every agent on the host (including unowned/hand-started ones).
+    /// - `Person`, `LocalUser`, and `RemoteOwner` see every agent on the host (including unowned/UI-started ones).
     /// - `Session` and `Remote` see only agents they created.
     pub fn can_see(&self, owner: Option<&Principal>) -> bool {
         match self {
-            Self::Person | Self::LocalUser => true,
+            Self::Person | Self::LocalUser | Self::RemoteOwner { .. } => true,
             Self::Session { .. } | Self::Remote { .. } => owner == Some(self),
         }
     }
@@ -212,6 +247,10 @@ mod tests {
                 account_id: "acct_123".to_owned(),
                 client_id: "mcpfs_abc".to_owned(),
             },
+            Principal::RemoteOwner {
+                account_id: "acct_123".to_owned(),
+                client_id: "mcpfs_owner".to_owned(),
+            },
         ];
         for p in principals {
             let key = p.canonical_key();
@@ -221,6 +260,8 @@ mod tests {
         assert!(Principal::parse_canonical_key("session:").is_err());
         assert!(Principal::parse_canonical_key("remote:only_account").is_err());
         assert!(Principal::parse_canonical_key("remote::client").is_err());
+        assert!(Principal::parse_canonical_key("remote_owner:only_account").is_err());
+        assert!(Principal::parse_canonical_key("remote_owner::client").is_err());
     }
 
     #[test]
@@ -235,16 +276,25 @@ mod tests {
             account_id: "a".to_owned(),
             client_id: "c".to_owned(),
         };
+        let remote_owner = Principal::RemoteOwner {
+            account_id: "a".to_owned(),
+            client_id: "owner".to_owned(),
+        };
 
         assert!(Principal::Person.can_see(Some(&s1)));
         assert!(Principal::Person.can_see(None));
         assert!(Principal::LocalUser.can_see(Some(&s1)));
         assert!(Principal::LocalUser.can_see(None));
+        assert!(remote_owner.can_see(Some(&s1)));
+        assert!(remote_owner.can_see(Some(&remote)));
+        assert!(remote_owner.can_see(None));
 
         assert!(s1.can_see(Some(&s1)));
         assert!(!s1.can_see(Some(&s2)));
         assert!(!s1.can_see(None));
         assert!(!remote.can_see(Some(&s1)));
+        assert!(!remote.can_see(Some(&remote_owner)));
+        assert!(!remote.can_see(None));
 
         let err = check_visible(&s2, Some(&s1)).unwrap_err();
         assert_eq!(err.code, ErrorCode::UnknownAgent);
@@ -264,6 +314,13 @@ mod tests {
             !Principal::Remote {
                 account_id: "a".to_owned(),
                 client_id: "c".to_owned()
+            }
+            .can_answer_person_question()
+        );
+        assert!(
+            !Principal::RemoteOwner {
+                account_id: "a".to_owned(),
+                client_id: "owner".to_owned()
             }
             .can_answer_person_question()
         );

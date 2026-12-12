@@ -8,6 +8,221 @@ import { harness, signIn, signInNative } from "./harness";
 import { listHosts, localCall, terminate, waitFor } from "./axod-support";
 import { HttpTransport, McpClient } from "../../../mcp/managed-agents/conformance/client.ts";
 import { runConformance } from "../../../mcp/managed-agents/conformance/suite.ts";
+import {
+  decodeFleetCursor,
+  mergeFleetAgentsPage,
+  type FleetHostPage,
+} from "../src/mcp/fleet-pagination";
+
+async function mintOAuthToken(
+  apiUrl: string,
+  webCookie: string,
+  clientName: string,
+  scope?: string,
+): Promise<{ accessToken: string; scope: string }> {
+  const redirectUri = "http://127.0.0.1:41999/callback";
+  const regRes = await fetch(new URL("oauth/register", apiUrl), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: clientName, redirect_uris: [redirectUri] }),
+  });
+  assert.equal(regRes.status, 201);
+  const reg = (await regRes.json()) as { client_id: string };
+  assert.ok(reg.client_id.length > 0);
+
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const state = `st-${randomBytes(8).toString("hex")}`;
+  const authorizeUrl = new URL("oauth/authorize", apiUrl);
+  authorizeUrl.searchParams.set("response_type", "code");
+  authorizeUrl.searchParams.set("client_id", reg.client_id);
+  authorizeUrl.searchParams.set("redirect_uri", redirectUri);
+  authorizeUrl.searchParams.set("code_challenge", challenge);
+  authorizeUrl.searchParams.set("code_challenge_method", "S256");
+  authorizeUrl.searchParams.set("state", state);
+  if (scope) authorizeUrl.searchParams.set("scope", scope);
+
+  const unauthGet = await fetch(authorizeUrl, { redirect: "manual" });
+  assert.equal(unauthGet.status, 200);
+  assert.match(await unauthGet.text(), /href="\/api\/auth\/cloudflare\/start"/);
+  assert.match(unauthGet.headers.get("set-cookie") ?? "", /^__Host-axo_oauth_next=/);
+
+  const authGet = await fetch(authorizeUrl, {
+    headers: { Cookie: webCookie },
+    redirect: "manual",
+  });
+  assert.equal(authGet.status, 200);
+  const html = await authGet.text();
+  const consentMatch = /name="consent"\s+value="([^"]+)"/.exec(html);
+  assert.ok(consentMatch?.[1], "expected consent token in HTML");
+  const csrfCookie = (authGet.headers.get("set-cookie") ?? "").split(";")[0]!;
+  assert.ok(csrfCookie.startsWith("__Host-axo_oauth_csrf="));
+
+  const approveRes = await fetch(new URL("oauth/authorize", apiUrl), {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      Cookie: `${webCookie}; ${csrfCookie}`,
+    },
+    body: new URLSearchParams({ consent: consentMatch[1]!, decision: "approve" }).toString(),
+    redirect: "manual",
+  });
+  assert.equal(approveRes.status, 302);
+  const callbackUrl = new URL(approveRes.headers.get("location")!);
+  assert.equal(callbackUrl.searchParams.get("state"), state);
+  const authCode = callbackUrl.searchParams.get("code");
+  assert.ok(authCode);
+
+  const tokenRes = await fetch(new URL("oauth/token", apiUrl), {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code: authCode!,
+      redirect_uri: redirectUri,
+      client_id: reg.client_id,
+      code_verifier: verifier,
+    }).toString(),
+  });
+  assert.equal(tokenRes.status, 200);
+  const tok = (await tokenRes.json()) as { access_token: string; token_type: string; scope: string };
+  assert.equal(tok.token_type, "Bearer");
+  assert.ok(tok.access_token.startsWith("axo1."));
+
+  const replayRes = await fetch(new URL("oauth/token", apiUrl), {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code: authCode!,
+      redirect_uri: redirectUri,
+      client_id: reg.client_id,
+      code_verifier: verifier,
+    }).toString(),
+  });
+  assert.equal(replayRes.status, 400);
+  return { accessToken: tok.access_token, scope: tok.scope };
+}
+
+test("fleet K-way distributed keyset pagination scales across 10,000 agents on 5 hosts without duplicates or gaps", () => {
+  type SimAgent = { id: string; sortTs: number; wire: Record<string, unknown> };
+  const hosts = [
+    { hostId: "h1", hostName: "mac_studio", count: 5500 },
+    { hostId: "h2", hostName: "cloudflare_macbook_pro", count: 3200 },
+    { hostId: "h3", hostName: "old_macbook_pro", count: 1299 },
+    { hostId: "h4", hostName: "starbase_2", count: 1 },
+    { hostId: "h5", hostName: "starbase_3", count: 0 },
+  ];
+
+  const baseEpoch = 1_796_000_000;
+  const hostData = new Map<string, SimAgent[]>();
+  const expectedAll: Array<{ fleetId: string; sortTs: number; rawId: string; hostName: string }> = [];
+
+  let seq = 0;
+  for (const h of hosts) {
+    const list: SimAgent[] = [];
+    for (let i = 0; i < h.count; i++) {
+      seq++;
+      // Deliberately create timestamp collisions across AND within hosts; give h4's lone agent
+      // a recent timestamp so it is emitted on page 1 and immediately marked "done".
+      const sortTs =
+        h.hostId === "h4"
+          ? baseEpoch + 2499
+          : baseEpoch + ((i * 7919 + seq * 17) % 2500);
+      const rawId = `agt-${String(seq).padStart(5, "0")}`;
+      const iso = new Date(sortTs * 1000).toISOString().replace(".000Z", "Z");
+      list.push({
+        id: rawId,
+        sortTs,
+        wire: {
+          id: rawId,
+          name: `Agent ${seq}`,
+          harness: "pi",
+          status: "idle",
+          createdAt: iso,
+          updatedAt: iso,
+          lastActivityAt: iso,
+        },
+      });
+      expectedAll.push({ fleetId: `${h.hostName}:${rawId}`, sortTs, rawId, hostName: h.hostName });
+    }
+    // Mirror axod's exact ordering: sortTs DESC, id DESC (codepoint).
+    list.sort((a, b) => (b.sortTs !== a.sortTs ? b.sortTs - a.sortTs : b.id > a.id ? 1 : -1));
+    hostData.set(h.hostId, list);
+  }
+
+  expectedAll.sort((a, b) => {
+    if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
+    if (b.rawId !== a.rawId) return b.rawId > a.rawId ? 1 : -1;
+    return a.hostName > b.hostName ? 1 : a.hostName < b.hostName ? -1 : 0;
+  });
+  assert.equal(expectedAll.length, 10_000);
+
+  const queryCounts = new Map<string, number>();
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  const limit = 50;
+
+  while (true) {
+    const frontier = cursor ? decodeFleetCursor(cursor) : {};
+    assert.ok(frontier !== null, `cursor should decode on page ${pages}`);
+    const hostPages: FleetHostPage[] = [];
+
+    for (const h of hosts) {
+      if (frontier[h.hostId] === "done") continue;
+      queryCounts.set(h.hostId, (queryCounts.get(h.hostId) ?? 0) + 1);
+      const allForHost = hostData.get(h.hostId)!;
+      const hostCursor = frontier[h.hostId];
+      let filtered = allForHost;
+      if (hostCursor) {
+        const parts = hostCursor.split(":");
+        const cTs = Number(parts[1]);
+        const cId = parts.slice(2).join(":");
+        filtered = allForHost.filter((a) => a.sortTs < cTs || (a.sortTs === cTs && a.id < cId));
+      }
+      const slice = filtered.slice(0, limit);
+      const hasMore = filtered.length > limit;
+      const last = slice[slice.length - 1];
+      hostPages.push({
+        hostId: h.hostId,
+        hostName: h.hostName,
+        agents: slice.map((s) => s.wire),
+        ...(hasMore && last ? { nextCursor: `l1:${last.sortTs}:${last.id}` } : {}),
+      });
+    }
+
+    const page = mergeFleetAgentsPage(limit, frontier, hostPages, (hostName, agent) => ({
+      ...agent,
+      id: `${hostName}:${String(agent.id)}`,
+    }));
+    pages++;
+    assert.ok(page.agents.length <= limit);
+    for (const agent of page.agents) {
+      seen.push(String(agent.id));
+    }
+    if (!page.nextCursor) break;
+    cursor = page.nextCursor;
+    assert.ok(pages <= 205, "pagination did not terminate in expected page count");
+  }
+
+  assert.equal(pages, 200);
+  assert.equal(seen.length, 10_000);
+  assert.equal(new Set(seen).size, 10_000, "zero duplicates across 10,000 agents");
+  assert.deepEqual(
+    seen,
+    expectedAll.map((e) => e.fleetId),
+    "exact global newest-first ordering across all 200 pages",
+  );
+  // Empty host h5 is queried once and marked "done" — never queried on pages 2..200!
+  assert.equal(queryCounts.get("h5"), 1);
+  // Single-agent host h4 is marked "done" as soon as its 1 item is emitted.
+  assert.ok((queryCounts.get("h4") ?? 0) < 200);
+
+  // Invalid cursors are rejected cleanly.
+  assert.equal(decodeFleetCursor("not-a-cursor"), null);
+  assert.equal(decodeFleetCursor("f1:!!!"), null);
+});
 
 function resolveRunfile(envName: string): string {
   const raw = process.env[envName];
@@ -164,19 +379,44 @@ test("remote Streamable HTTP MCP endpoint passes the managed-agents conformance 
     });
     assert.equal(strangerRes.status, 404);
 
-    // 4. Two distinct OAuth bearer tokens on the SAME account -> distinct Principal::Remote clients!
-    const primary = await signInNative(api, ownerSubject);
-    const other = await signInNative(api, ownerSubject);
-    assert.equal(primary.accountId, other.accountId);
-    assert.notEqual(primary.token, other.token);
+    // 4. Account-owner bearer token sees hand-started UI sessions, while `scope=agents:own`
+    //    tokens stay strictly isolated to agents they created (§10.1).
+    const ownerToken = await signInNative(api, ownerSubject);
+    const scopedPrimary = await mintOAuthToken(api.url, webSession.headers.Cookie, "scoped-primary", "agents:own");
+    const scopedOther = await mintOAuthToken(api.url, webSession.headers.Cookie, "scoped-other", "agents:own");
+    assert.equal(scopedPrimary.scope, "agents:own");
+    assert.equal(scopedOther.scope, "agents:own");
+    assert.notEqual(scopedPrimary.accessToken, scopedOther.accessToken);
 
-    // A hand-started local Session on the Mac is invisible to remote OAuth clients (§10.1).
+    // A hand-started local Session on the Mac:
+    // - visible to the account owner (Principal::RemoteOwner)
+    // - invisible to scoped `agents:own` OAuth clients (Principal::Remote -> unknownAgent)
     const localCreated = (await localCall(socketPath, "axo.session.create", {})) as {
       id: string;
     };
     const localSessionId = localCreated.id;
 
-    primaryClient = new McpClient(new HttpTransport(mcpUrl, primary.headers));
+    const ownerClient = new McpClient(new HttpTransport(mcpUrl, ownerToken.headers));
+    try {
+      await ownerClient.discover();
+      const gotLocal = (await ownerClient.callToolOk("agents_get", {
+        agentId: localSessionId,
+      })) as { agent: { id: string } };
+      assert.equal(gotLocal.agent.id, localSessionId);
+      const listed = (await ownerClient.callToolOk("agents_list", { limit: 10 })) as {
+        agents: Array<{ id: string }>;
+      };
+      assert.ok(
+        listed.agents.some((a) => a.id === localSessionId),
+        "account-owner agents_list should include hand-started local sessions",
+      );
+    } finally {
+      await ownerClient.close();
+    }
+
+    primaryClient = new McpClient(
+      new HttpTransport(mcpUrl, { authorization: `Bearer ${scopedPrimary.accessToken}` }),
+    );
     await primaryClient.discover();
     const hiddenErr = await primaryClient.callToolErr("agents_get", {
       agentId: localSessionId,
@@ -185,8 +425,12 @@ test("remote Streamable HTTP MCP endpoint passes the managed-agents conformance 
     await primaryClient.close();
 
     // 5. Run the transport-agnostic dev.leostera.mcp/managed-agents conformance suite over HTTP!
-    primaryClient = new McpClient(new HttpTransport(mcpUrl, primary.headers));
-    otherClient = new McpClient(new HttpTransport(mcpUrl, other.headers));
+    primaryClient = new McpClient(
+      new HttpTransport(mcpUrl, { authorization: `Bearer ${scopedPrimary.accessToken}` }),
+    );
+    otherClient = new McpClient(
+      new HttpTransport(mcpUrl, { authorization: `Bearer ${scopedOther.accessToken}` }),
+    );
 
     const suite = await runConformance(primaryClient, {
       holdPromptText: "[hold]",
@@ -330,92 +574,48 @@ test("account-wide POST /mcp + OAuth 2.1 PKCE passes managed-agents conformance 
       /resource_metadata="[^"]+\/\.well-known\/oauth-protected-resource\/mcp"/,
     );
 
-    const mintOAuthToken = async (clientName: string): Promise<string> => {
-      const redirectUri = "http://127.0.0.1:41999/callback";
-      const regRes = await fetch(new URL("oauth/register", api.url), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ client_name: clientName, redirect_uris: [redirectUri] }),
-      });
-      assert.equal(regRes.status, 201);
-      const reg = (await regRes.json()) as { client_id: string };
-      assert.ok(reg.client_id.length > 0);
+    // Default OAuth scope (`agents:manage`) grants account-owner visibility across ALL sessions
+    // (including hand-started UI sessions) with keyset pagination!
+    const localUi1 = (await localCall(socketPath, "axo.session.create", {})) as { id: string };
+    const localUi2 = (await localCall(socketPath, "axo.session.create", {})) as { id: string };
+    const localUi3 = (await localCall(socketPath, "axo.session.create", {})) as { id: string };
 
-      const verifier = randomBytes(32).toString("base64url");
-      const challenge = createHash("sha256").update(verifier).digest("base64url");
-      const state = `st-${randomBytes(8).toString("hex")}`;
-      const authorizeUrl = new URL("oauth/authorize", api.url);
-      authorizeUrl.searchParams.set("response_type", "code");
-      authorizeUrl.searchParams.set("client_id", reg.client_id);
-      authorizeUrl.searchParams.set("redirect_uri", redirectUri);
-      authorizeUrl.searchParams.set("code_challenge", challenge);
-      authorizeUrl.searchParams.set("code_challenge_method", "S256");
-      authorizeUrl.searchParams.set("state", state);
+    const ownerOAuth = await mintOAuthToken(api.url, webSession.headers.Cookie, "mcpfs-owner");
+    assert.equal(ownerOAuth.scope, "agents:manage");
+    const ownerFleetClient = new McpClient(
+      new HttpTransport(accountMcpUrl, { authorization: `Bearer ${ownerOAuth.accessToken}` }),
+    );
+    try {
+      await ownerFleetClient.discover();
+      const seenOwnerIds: string[] = [];
+      let nextCursor: string | undefined;
+      for (let pageNum = 0; pageNum < 10; pageNum++) {
+        const res = (await ownerFleetClient.callToolOk("agents_list", {
+          limit: 2,
+          ...(nextCursor ? { cursor: nextCursor } : {}),
+        })) as { agents: Array<{ id: string }>; nextCursor?: string };
+        assert.ok(res.agents.length <= 2);
+        for (const a of res.agents) seenOwnerIds.push(a.id);
+        nextCursor = res.nextCursor;
+        if (!nextCursor) break;
+      }
+      assert.equal(new Set(seenOwnerIds).size, seenOwnerIds.length, "no duplicate IDs across fleet pages");
+      for (const localId of [localUi1.id, localUi2.id, localUi3.id]) {
+        assert.ok(
+          seenOwnerIds.some((id) => id.endsWith(`:${localId}`)),
+          `owner agents_list should paginate and include UI session ${localId}`,
+        );
+      }
+    } finally {
+      await ownerFleetClient.close();
+    }
 
-      const unauthGet = await fetch(authorizeUrl, { redirect: "manual" });
-      assert.equal(unauthGet.status, 200);
-      assert.match(await unauthGet.text(), /href="\/api\/auth\/cloudflare\/start"/);
-      assert.match(unauthGet.headers.get("set-cookie") ?? "", /^__Host-axo_oauth_next=/);
-
-      const authGet = await fetch(authorizeUrl, {
-        headers: { Cookie: webSession.headers.Cookie },
-        redirect: "manual",
-      });
-      assert.equal(authGet.status, 200);
-      const html = await authGet.text();
-      const consentMatch = /name="consent"\s+value="([^"]+)"/.exec(html);
-      assert.ok(consentMatch?.[1], "expected consent token in HTML");
-      const csrfCookie = (authGet.headers.get("set-cookie") ?? "").split(";")[0]!;
-      assert.ok(csrfCookie.startsWith("__Host-axo_oauth_csrf="));
-
-      const approveRes = await fetch(new URL("oauth/authorize", api.url), {
-        method: "POST",
-        headers: {
-          "content-type": "application/x-www-form-urlencoded",
-          Cookie: `${webSession.headers.Cookie}; ${csrfCookie}`,
-        },
-        body: new URLSearchParams({ consent: consentMatch[1]!, decision: "approve" }).toString(),
-        redirect: "manual",
-      });
-      assert.equal(approveRes.status, 302);
-      const callbackUrl = new URL(approveRes.headers.get("location")!);
-      assert.equal(callbackUrl.searchParams.get("state"), state);
-      const authCode = callbackUrl.searchParams.get("code");
-      assert.ok(authCode);
-
-      const tokenRes = await fetch(new URL("oauth/token", api.url), {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          code: authCode!,
-          redirect_uri: redirectUri,
-          client_id: reg.client_id,
-          code_verifier: verifier,
-        }).toString(),
-      });
-      assert.equal(tokenRes.status, 200);
-      const tok = (await tokenRes.json()) as { access_token: string; token_type: string };
-      assert.equal(tok.token_type, "Bearer");
-      assert.ok(tok.access_token.startsWith("axo1."));
-
-      const replayRes = await fetch(new URL("oauth/token", api.url), {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          code: authCode!,
-          redirect_uri: redirectUri,
-          client_id: reg.client_id,
-          code_verifier: verifier,
-        }).toString(),
-      });
-      assert.equal(replayRes.status, 400);
-      return tok.access_token;
-    };
-
-    const oauthPrimaryToken = await mintOAuthToken("mcpfs-primary");
-    const oauthOtherToken = await mintOAuthToken("mcpfs-other");
+    // Scoped `agents:own` OAuth clients remain isolated to agents they created and pass all 13/13
+    // dev.leostera.mcp/managed-agents conformance scenarios (including Scenario 13 isolation).
+    const oauthPrimary = await mintOAuthToken(api.url, webSession.headers.Cookie, "mcpfs-primary", "agents:own");
+    const oauthOther = await mintOAuthToken(api.url, webSession.headers.Cookie, "mcpfs-other", "agents:own");
+    const oauthPrimaryToken = oauthPrimary.accessToken;
+    const oauthOtherToken = oauthOther.accessToken;
 
     fleetPrimary = new McpClient(
       new HttpTransport(accountMcpUrl, { authorization: `Bearer ${oauthPrimaryToken}` }),
@@ -583,10 +783,12 @@ test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, an
     );
 
     const primary = await signInNative(api, ownerSubject);
-    const other = await signInNative(api, ownerSubject);
+    const otherScoped = await mintOAuthToken(api.url, webSession.headers.Cookie, "ks-scoped-other", "agents:own");
     const accountMcpUrl = new URL("mcp", api.url).toString();
     primaryClient = new McpClient(new HttpTransport(accountMcpUrl, primary.headers));
-    otherClient = new McpClient(new HttpTransport(accountMcpUrl, other.headers));
+    otherClient = new McpClient(
+      new HttpTransport(accountMcpUrl, { authorization: `Bearer ${otherScoped.accessToken}` }),
+    );
 
     const discovered = await primaryClient.discover();
     assert.equal(discovered.settings.offlineQueue, true, "expected offlineQueue: true capability");

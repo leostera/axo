@@ -426,7 +426,8 @@ impl Extension for Remote {
         // Remote MCP (`dev.leostera.mcp/managed-agents`, RFD0101 Phase 5): accepts an opaque
         // MCP JSON-RPC 2.0 frame forwarded over the relay with caller identity, answers using
         // `axo_mcp`'s canonical managed-agents definitions and `crate::agents::service` under
-        // `Principal::Remote { account_id, client_id }` (never elevating to `Principal::Person`).
+        // `Principal::Remote` (isolated to owned agents) or `Principal::RemoteOwner` (account-wide
+        // visibility), never elevating to `Principal::Person`.
         add(
             handler,
             core,
@@ -439,9 +440,15 @@ impl Extension for Remote {
                 {
                     return Err(invalid());
                 }
-                let principal = Principal::Remote {
-                    account_id: request.account_id,
-                    client_id: request.client_id,
+                let principal = match request.access {
+                    axo_managed_agents::RemoteAccess::Owned => Principal::Remote {
+                        account_id: request.account_id,
+                        client_id: request.client_id,
+                    },
+                    axo_managed_agents::RemoteAccess::All => Principal::RemoteOwner {
+                        account_id: request.account_id,
+                        client_id: request.client_id,
+                    },
                 };
                 Ok(handle_remote_mcp(&core, &principal, &request.frame).await)
             },
@@ -902,6 +909,7 @@ params! {
         account_id: String,
         client_id: String,
         frame: Value,
+        access: axo_managed_agents::RemoteAccess = default,
     }
     SessionTargetParams { session_id: SessionId }
     ForkPlanParams {

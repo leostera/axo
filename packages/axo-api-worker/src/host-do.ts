@@ -823,7 +823,7 @@ export class AxoHostDO extends AxoHostRelay {
 
   /**
    * Forwards one opaque MCP JSON-RPC 2.0 frame (`axo.remote.mcp`) to the paired host daemon as
-   * `Principal::Remote { account_id, client_id }` (RFD0101 Phase 5).
+   * `Principal::Remote` (`access: "owned"`) or `Principal::RemoteOwner` (`access: "all"`).
    *
    * Targets the live `(host_id, host_generation)` on the active daemon socket and sends once
    * with no retry: callers retry with their idempotency `requestId` when `retry: "unknown"`.
@@ -833,6 +833,7 @@ export class AxoHostDO extends AxoHostRelay {
     clientId: string;
     frame: unknown;
     deadlineMs: number;
+    access?: "all" | "owned";
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
     const active = identity ? this.active(identity.host_id) : undefined;
@@ -850,6 +851,7 @@ export class AxoHostDO extends AxoHostRelay {
         accountId: input.accountId,
         clientId: input.clientId,
         frame: input.frame,
+        ...(input.access ? { access: input.access } : {}),
       },
       deadlineMs: input.deadlineMs,
     });
@@ -877,6 +879,7 @@ export class AxoHostDO extends AxoHostRelay {
         const outcome = await this.mcpCall({
           accountId: identity.account_id,
           clientId: record.clientId,
+          access: record.access ?? "owned",
           frame: {
             jsonrpc: "2.0",
             id: 1,

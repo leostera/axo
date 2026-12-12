@@ -1,5 +1,5 @@
 import { hostIdSchema } from "@axo/protocol/v1";
-import { requireAccount, type AuthExports } from "../auth/account-access";
+import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
 import { serviceName } from "../apps/account";
 import { BUILD } from "../build";
@@ -18,6 +18,11 @@ import {
   removeAgentOwnership,
   type KeystoneEnv,
 } from "../mcp/inbox";
+import {
+  decodeFleetCursor,
+  mergeFleetAgentsPage,
+  type FleetHostPage,
+} from "../mcp/fleet-pagination";
 
 export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv;
 
@@ -62,6 +67,7 @@ type McpHostStub = {
     clientId: string;
     frame: unknown;
     deadlineMs: number;
+    access?: AgentAccessLevel;
   }): Promise<HostCommandOutcome>;
 };
 
@@ -128,6 +134,7 @@ export async function serveAccountManagedAgentsMcp(
     return jsonRpcError(body.id, -32000, "Account directory unavailable");
   }
   const clientId = sanitizeClientId(caller.sessionDigest);
+  const access = caller.agentAccess;
 
   switch (body.method) {
     case "ping":
@@ -143,7 +150,7 @@ export async function serveAccountManagedAgentsMcp(
         ? requestedVersion
         : SUPPORTED_PROTOCOL_VERSIONS[0]!;
       const caps = {
-        ...(await discoverFleetCapabilities(caller.accountId, clientId, hosts, ctx)),
+        ...(await discoverFleetCapabilities(caller.accountId, clientId, access, hosts, ctx)),
         ...(hasKeystone(env) ? { offlineQueue: true } : {}),
       };
       const onlineNames = hosts.filter((h) => h.online).map((h) => h.name);
@@ -177,15 +184,15 @@ export async function serveAccountManagedAgentsMcp(
       return jsonRpcResult(body.id, { tools: fleetToolDefinitions() });
 
     case "tools/call":
-      return handleAccountToolCall(env, body, caller.accountId, clientId, hosts, ctx);
+      return handleAccountToolCall(env, body, caller.accountId, clientId, access, hosts, ctx);
 
     case "tasks/list":
-      return handleFleetTasksList(body, caller.accountId, clientId, hosts, ctx);
+      return handleFleetTasksList(body, caller.accountId, clientId, access, hosts, ctx);
 
     case "tasks/get":
     case "tasks/cancel":
     case "tasks/result":
-      return handleFleetTaskMethod(body, caller.accountId, clientId, hosts, ctx);
+      return handleFleetTaskMethod(body, caller.accountId, clientId, access, hosts, ctx);
 
     default:
       return jsonRpcError(body.id, -32601, `Method not found: ${body.method}`);
@@ -240,6 +247,7 @@ export async function serveHostManagedAgentsMcp(
   }
 
   const clientId = sanitizeClientId(caller.sessionDigest);
+  const access = caller.agentAccess;
 
   if (
     body.method === "tools/call" &&
@@ -265,6 +273,7 @@ export async function serveHostManagedAgentsMcp(
         rawArgs,
         accountId: caller.accountId,
         clientId,
+        access,
         target,
         fleetHostName: null,
         ctx,
@@ -273,7 +282,7 @@ export async function serveHostManagedAgentsMcp(
   }
 
   const deadlineMs = computeDeadlineMs(body);
-  const outcome = await callHostMcp(caller.accountId, target.hostId, clientId, body, deadlineMs, ctx);
+  const outcome = await callHostMcp(caller.accountId, target.hostId, clientId, access, body, deadlineMs, ctx);
 
   if ("error" in outcome) {
     if (body.method === "tools/call") {
@@ -305,6 +314,7 @@ async function handleAccountToolCall(
   body: JsonRpcRequest,
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
@@ -330,11 +340,11 @@ async function handleAccountToolCall(
   }
 
   if (toolName === "agents_list") {
-    return handleFleetAgentsList(env, body.id ?? null, rawArgs, accountId, clientId, hosts, ctx);
+    return handleFleetAgentsList(body.id ?? null, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
   if (toolName === "agents_create") {
-    return handleFleetAgentsCreate(env, body, rawArgs, accountId, clientId, hosts, ctx);
+    return handleFleetAgentsCreate(env, body, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
   if (
@@ -345,84 +355,80 @@ async function handleAccountToolCall(
     toolName === "agents_cancel" ||
     toolName === "agents_delete"
   ) {
-    return handleFleetTargetedAgentTool(env, body, toolName, rawArgs, accountId, clientId, hosts, ctx);
+    return handleFleetTargetedAgentTool(env, body, toolName, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
   return jsonRpcError(body.id ?? null, -32602, `Unknown tool: ${toolName}`);
 }
 
 async function handleFleetAgentsList(
-  env: ManagedAgentsMcpEnv,
   rpcId: JsonRpcId,
   args: Record<string, unknown>,
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
-  const onlineHosts = hosts.filter((h) => h.online);
-  const forwardedArgs: Record<string, unknown> = { limit: 100 };
-  if (args.status !== undefined) forwardedArgs.status = args.status;
+  let limit = 50;
+  if (args.limit !== undefined) {
+    if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("limitExceeded", "limit must be between 1 and 100", "never"),
+      );
+    }
+    limit = args.limit;
+  }
 
-  const limit =
-    typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1
-      ? Math.min(args.limit, 100)
-      : 50;
-
-  let offset = 0;
+  let frontier: Record<string, string> = {};
   if (typeof args.cursor === "string" && args.cursor.length > 0) {
-    const decoded = decodeOffsetCursor(args.cursor);
+    const decoded = decodeFleetCursor(args.cursor);
     if (decoded === null) {
       return jsonRpcResult(
         rpcId,
         managedAgentsErrorResult("unsupported", "Invalid pagination cursor.", "never"),
       );
     }
-    offset = decoded;
+    frontier = decoded;
   }
 
-  const perHost = await Promise.all(
-    onlineHosts.map(async (host): Promise<Array<Record<string, unknown>>> => {
+  const onlineHosts = hosts.filter((h) => h.online && frontier[h.hostId] !== "done");
+  const hostPages = await Promise.all(
+    onlineHosts.map(async (host): Promise<FleetHostPage> => {
+      const hostArgs: Record<string, unknown> = { limit };
+      if (args.status !== undefined) hostArgs.status = args.status;
+      const hostCursor = frontier[host.hostId];
+      if (hostCursor) hostArgs.cursor = hostCursor;
       const frame = {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: "agents_list", arguments: forwardedArgs },
+        params: { name: "agents_list", arguments: hostArgs },
       };
-      const outcome = await callHostMcp(accountId, host.hostId, clientId, frame, 8_000, ctx);
+      const outcome = await callHostMcp(accountId, host.hostId, clientId, access, frame, 8_000, ctx);
       const result = extractHostToolPayload(outcome);
       if (!result || result.isError || !isRecord(result.data) || !Array.isArray(result.data.agents)) {
-        return [];
+        return { hostId: host.hostId, hostName: host.name, agents: [] };
       }
       const rawAgents = result.data.agents.filter(isRecord);
-      if (hasKeystone(env) && rawAgents.length > 0) {
-        ctx.waitUntil(
-          recordAgentOwnership(
-            env,
-            accountId,
-            host.hostId,
-            clientId,
-            rawAgents
-              .filter((a) => typeof a.id === "string")
-              .map((a) => ({ id: a.id as string, status: typeof a.status === "string" ? a.status : undefined })),
-          ),
-        );
-      }
-      return rawAgents.map((agent) => rewriteAgentForFleet(host.name, agent));
+      const nextCursor =
+        typeof result.data.nextCursor === "string" && result.data.nextCursor.length > 0
+          ? result.data.nextCursor
+          : undefined;
+      return {
+        hostId: host.hostId,
+        hostName: host.name,
+        agents: rawAgents,
+        ...(nextCursor ? { nextCursor } : {}),
+      };
     }),
   );
 
-  const all = perHost.flat().sort((a, b) => {
-    const byTime = compareTimestampsDesc(a.lastActivityAt ?? a.createdAt, b.lastActivityAt ?? b.createdAt);
-    if (byTime !== 0) return byTime;
-    return String(a.id ?? "").localeCompare(String(b.id ?? ""));
-  });
-
-  const page = all.slice(offset, offset + limit);
-  const nextOffset = offset + page.length;
-  const payload: Record<string, unknown> = { agents: page };
-  if (nextOffset < all.length) {
-    payload.nextCursor = encodeOffsetCursor(nextOffset);
+  const merged = mergeFleetAgentsPage(limit, frontier, hostPages, rewriteAgentForFleet);
+  const payload: Record<string, unknown> = { agents: merged.agents };
+  if (merged.nextCursor) {
+    payload.nextCursor = merged.nextCursor;
   }
   return jsonRpcResult(rpcId, toolSuccessResult(payload));
 }
@@ -433,6 +439,7 @@ async function handleFleetAgentsCreate(
   args: Record<string, unknown>,
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
@@ -493,6 +500,7 @@ async function handleFleetAgentsCreate(
     rawArgs: forwardedArgs,
     accountId,
     clientId,
+    access,
     target,
     fleetHostName: target.name,
     ctx,
@@ -506,6 +514,7 @@ async function handleFleetTargetedAgentTool(
   args: Record<string, unknown>,
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
@@ -550,6 +559,7 @@ async function handleFleetTargetedAgentTool(
     rawArgs: forwardedArgs,
     accountId,
     clientId,
+    access,
     target,
     fleetHostName: target.name,
     ctx,
@@ -569,11 +579,12 @@ async function executeManagedAgentToolOnHost(input: {
   readonly rawArgs: Record<string, unknown>;
   readonly accountId: string;
   readonly clientId: string;
+  readonly access: AgentAccessLevel;
   readonly target: ResolvedHost;
   readonly fleetHostName: string | null;
   readonly ctx: ExecutionContext;
 }): Promise<Response> {
-  const { env, rpcId, body, toolName, rawArgs, accountId, clientId, target, fleetHostName, ctx } = input;
+  const { env, rpcId, body, toolName, rawArgs, accountId, clientId, access, target, fleetHostName, ctx } = input;
   const keystoneEnabled = hasKeystone(env);
 
   const respondToolData = (data: Record<string, unknown>, isError = false): Response => {
@@ -603,6 +614,7 @@ async function executeManagedAgentToolOnHost(input: {
         accountId,
         hostId: target.hostId,
         clientId,
+        access,
         agentId,
         requestId,
         text,
@@ -627,12 +639,13 @@ async function executeManagedAgentToolOnHost(input: {
       method: "tools/call",
       params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: rawArgs },
     };
-    const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+    const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
     if ("error" in outcome && (outcome.error.code === -32005 || outcome.error.code === -32002)) {
       const queued = await enqueueOfflinePrompt(env, {
         accountId,
         hostId: target.hostId,
         clientId,
+        access,
         agentId,
         requestId,
         text,
@@ -723,7 +736,7 @@ async function executeManagedAgentToolOnHost(input: {
         method: "tools/call",
         params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: liveArgs },
       };
-      const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+      const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
       if ("error" in outcome && (outcome.error.code === -32005 || outcome.error.code === -32002)) {
         // Mac went offline again after pulling it: return the durable read receipt!
         return respondToolData({ submission: inboxRecordToWire(inboxRec) });
@@ -762,7 +775,7 @@ async function executeManagedAgentToolOnHost(input: {
       method: "tools/call",
       params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: rawArgs },
     };
-    const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+    const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
     if (!("error" in outcome) && isRecord(outcome.result) && isRecord(outcome.result.response)) {
       const resp = outcome.result.response;
       if (isRecord(resp.result) && !resp.result.isError && isRecord(resp.result.structuredContent)) {
@@ -818,7 +831,7 @@ async function executeManagedAgentToolOnHost(input: {
           arguments: { ...rawArgs, submissionId: cancelRes.record.axodSubmissionId },
         },
       };
-      const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+      const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
       if (!("error" in outcome) && isRecord(outcome.result) && isRecord(outcome.result.response)) {
         const resp = outcome.result.response;
         if (isRecord(resp.result) && !resp.result.isError && isRecord(resp.result.structuredContent)) {
@@ -860,7 +873,7 @@ async function executeManagedAgentToolOnHost(input: {
     method: "tools/call",
     params: forwardedParams,
   };
-  const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, computeDeadlineMs(frame), ctx);
+  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
 
   if (keystoneEnabled) {
     const payload = extractHostToolPayload(outcome);
@@ -934,6 +947,7 @@ async function handleFleetTasksList(
   body: JsonRpcRequest,
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
@@ -941,7 +955,7 @@ async function handleFleetTasksList(
   const perHost = await Promise.all(
     onlineHosts.map(async (host): Promise<Array<Record<string, unknown>>> => {
       const frame = { jsonrpc: "2.0", id: 1, method: "tasks/list", params: body.params ?? {} };
-      const outcome = await callHostMcp(accountId, host.hostId, clientId, frame, 8_000, ctx);
+      const outcome = await callHostMcp(accountId, host.hostId, clientId, access, frame, 8_000, ctx);
       if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return [];
       const resp = outcome.result.response;
       if (!isRecord(resp.result) || !Array.isArray(resp.result.tasks)) return [];
@@ -955,6 +969,7 @@ async function handleFleetTaskMethod(
   body: JsonRpcRequest,
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Response> {
@@ -976,7 +991,7 @@ async function handleFleetTaskMethod(
     method: body.method,
     params: { ...(isRecord(body.params) ? body.params : {}), taskId: decoded.rawId },
   };
-  const outcome = await callHostMcp(accountId, target.hostId, clientId, frame, 15_000, ctx);
+  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, 15_000, ctx);
   if ("error" in outcome) {
     return jsonRpcError(body.id ?? null, outcome.error.code, outcome.error.message);
   }
@@ -998,6 +1013,7 @@ async function handleFleetTaskMethod(
 async function discoverFleetCapabilities(
   accountId: string,
   clientId: string,
+  access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Record<string, unknown>> {
@@ -1010,6 +1026,7 @@ async function discoverFleetCapabilities(
         accountId,
         host.hostId,
         clientId,
+        access,
         { jsonrpc: "2.0", id: 1, method: "server/discover", params: {} },
         4_000,
         ctx,
@@ -1065,6 +1082,7 @@ async function pickDefaultManagedAgentsHost(
         accountId,
         host.hostId,
         clientId,
+        "owned",
         { jsonrpc: "2.0", id: 1, method: "server/discover", params: {} },
         4_000,
         ctx,
@@ -1204,23 +1222,6 @@ function rewriteToolResultObject(hostName: string, raw: Record<string, unknown>)
   return toolResult;
 }
 
-function encodeOffsetCursor(offset: number): string {
-  return btoa(`o:${offset}`).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-function decodeOffsetCursor(cursor: string): number | null {
-  try {
-    const padded = cursor.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (cursor.length % 4)) % 4);
-    const raw = atob(padded);
-    const match = /^o:([0-9]+)$/.exec(raw);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isSafeInteger(value) && value >= 0 ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 function rewriteToolStructuredContent(hostName: string, data: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...data };
   if (isRecord(out.agent)) out.agent = rewriteAgentForFleet(hostName, out.agent);
@@ -1323,6 +1324,7 @@ async function callHostMcp(
   accountId: string,
   hostId: string,
   clientId: string,
+  access: AgentAccessLevel,
   frame: unknown,
   deadlineMs: number,
   ctx: ExecutionContext,
@@ -1331,7 +1333,7 @@ async function callHostMcp(
     hostDOName(accountId, hostId),
   ) as unknown as McpHostStub;
   try {
-    return await hostStub.mcpCall({ accountId, clientId, frame, deadlineMs });
+    return await hostStub.mcpCall({ accountId, clientId, access, frame, deadlineMs });
   } catch {
     return { error: { code: -32005, message: "Host unreachable" } };
   }
@@ -1377,7 +1379,7 @@ function fleetToolDefinitions() {
             minItems: 1,
             items: {
               type: "string",
-              enum: ["starting", "idle", "running", "input_required", "stopping", "stopped", "errored", "archived"],
+              enum: ["starting", "idle", "working", "input_required", "unavailable", "archived"],
             },
           },
           limit: { type: "integer", minimum: 1, maximum: 100 },

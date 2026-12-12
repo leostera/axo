@@ -124,38 +124,64 @@ export class AxoAccountManager extends DurableObject<Env> {
     if (!hostColumns.some(column => column.name === "model_json")) {
       ctx.storage.sql.exec("ALTER TABLE account_hosts ADD COLUMN model_json TEXT");
     }
+    const sessionColumns = ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(sessions)").toArray();
+    if (!sessionColumns.some(column => column.name === "scope")) {
+      ctx.storage.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT");
+    }
     // Each host's Session index moved to its HostDO (RFD0018), and the relay tables with it.
     for (const table of ["host_sessions_v1", "host_sessions_v2", "groups", "pending", "route", "fragments_in", "fragments_discarded", "outbox"])
       ctx.storage.sql.exec(`DROP TABLE IF EXISTS ${table}`);
   }
 
   /** Starts a sign-in: binds this object's account ID, keeps the profile current, and keeps at most 20. */
-  establishSession(accountId: string, digest: string, kind: "web" | "native", now: number, expiresAt: number, profile: AccountProfile): void {
+  establishSession(
+    accountId: string,
+    digest: string,
+    kind: "web" | "native",
+    now: number,
+    expiresAt: number,
+    profile: AccountProfile,
+    scope: string | null = null,
+  ): void {
     this.ctx.storage.transactionSync(() => {
       this.bindAccount(accountId);
       this.saveProfile(profile);
       const sql = this.ctx.storage.sql;
       sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
-      sql.exec("INSERT INTO sessions (digest, kind, created_at, expires_at) VALUES (?, ?, ?, ?)", digest, kind, now, expiresAt);
+      sql.exec(
+        "INSERT INTO sessions (digest, kind, created_at, expires_at, scope) VALUES (?, ?, ?, ?, ?)",
+        digest,
+        kind,
+        now,
+        expiresAt,
+        scope,
+      );
       // The oldest sign-ins go first, so a forgotten phone never blocks a new one.
       sql.exec(`DELETE FROM sessions WHERE digest IN (
         SELECT digest FROM sessions ORDER BY created_at DESC, digest LIMIT -1 OFFSET ?)`, MAX_SESSIONS);
     });
   }
 
-  /** The profile and end of a sign-in that is still good, or null. */
   /**
-   * The profile and end of a sign-in that is still good, and the hash it is stored by, or null.
+   * The profile, end, scope, and storage hash of a sign-in that is still good, or null.
    * `digests` are the token's hashes with each configured key (RFD0076).
    */
-  verifySession(digests: string[], now: number): { profile: AccountProfile; expiresAt: number; digest: string } | null {
+  verifySession(
+    digests: string[],
+    now: number,
+  ): { profile: AccountProfile; expiresAt: number; digest: string; scope: string | null } | null {
     if (!this.accountId()) return null;
-    const row = digests.slice(0, 2).map((digest) => this.ctx.storage.sql.exec<{ digest: string; expires_at: number }>(
-      "SELECT digest, expires_at FROM sessions WHERE digest = ? AND expires_at > ?", digest, now).toArray()[0]).find(Boolean);
+    const row = digests.slice(0, 2).map((digest) => this.ctx.storage.sql.exec<{ digest: string; expires_at: number; scope: string | null }>(
+      "SELECT digest, expires_at, scope FROM sessions WHERE digest = ? AND expires_at > ?", digest, now).toArray()[0]).find(Boolean);
     if (!row) return null;
     const profile = this.ctx.storage.sql.exec<{ email: string | null; name: string | null }>(
       "SELECT email, name FROM profile WHERE singleton = 1").toArray()[0];
-    return { profile: { email: profile?.email ?? null, name: profile?.name ?? null }, expiresAt: row.expires_at, digest: row.digest };
+    return {
+      profile: { email: profile?.email ?? null, name: profile?.name ?? null },
+      expiresAt: row.expires_at,
+      digest: row.digest,
+      scope: row.scope ?? null,
+    };
   }
 
   isPushHostActive(hostId: string): boolean {

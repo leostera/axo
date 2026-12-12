@@ -24,7 +24,7 @@ pub use ids::{
     ValidationError,
 };
 pub use principal::{
-    ChildRequest, ParentScope, Principal, check_attenuation, check_visible,
+    ChildRequest, ParentScope, Principal, RemoteAccess, check_attenuation, check_visible,
 };
 pub use state::{
     CancelAction, DeliveryDecision, IdempotencyResolution, plan_cancel, plan_delivery,

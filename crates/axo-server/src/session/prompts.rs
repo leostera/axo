@@ -60,7 +60,9 @@ impl Origin {
             Principal::Person => Self::Person,
             Principal::Session { session_id } => SessionId::parse(session_id)
                 .map_or(Self::LocalProgram, Self::Session),
-            Principal::LocalUser | Principal::Remote { .. } => Self::LocalProgram,
+            Principal::LocalUser | Principal::Remote { .. } | Principal::RemoteOwner { .. } => {
+                Self::LocalProgram
+            }
         }
     }
 
