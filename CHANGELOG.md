@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.115 (Mac app build 384, axod 129)
+
+- Account-owner visibility for `dev.leostera.mcp/managed-agents`: authenticated account-owner MCP tokens (default `agents:manage` OAuth scope and existing sessions) now see and manage all accessible sessions across every owned Mac (including UI-created sessions), while keeping human-only `input_required` consent strictly `Principal::Person` and preserving per-client isolation under `scope=agents:own`.
+- Distributed K-way keyset pagination for fleet `agents_list` (`f1:` per-host frontier cursors, at most `limit` items fetched per Mac per page, exhausted hosts marked `"done"` and skipped) and O(N) partial-selection pagination in `axod`, scaling cleanly to 10,000+ active agents.
+- Account-owner offline inbox queueing in KeystoneDB without write-on-read ownership fan-out, and aligned fleet `agents_list` `status` schema enum with `AgentStatus`.
+- Mac app, `axod`/`axo` CLI, and `axo.leostera.dev` web/API/relay are updated; Windows, Linux, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.114 (Mac app build 383, axod 128)
 
 - Account-wide fleet MCP endpoint (`POST https://axo.leostera.dev/mcp`) with full MCP OAuth 2.1 PKCE discovery/registration/consent (`/.well-known/oauth-*`, `/oauth/{register,authorize,token}`), `hosts_list` discovery, `file://<host>/<path>` workspace routing, and `<host>:<id>` composite IDs across all owned machines.
