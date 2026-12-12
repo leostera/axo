@@ -91,9 +91,18 @@ impl State {
     action submit_s1(self) -> State {
         require !self.archived && self.s1 == Absent;
         if self.unseen_running {
-            Self { ..self, s1: Queued, s1_durable: true }
+            Self {
+                ..self,
+                s1: Queued,
+                s1_durable: true,
+            }
         } else {
-            Self { ..self, s1: Running, s1_durable: true, s1_deliveries: 1 }
+            Self {
+                ..self,
+                s1: Running,
+                s1_durable: true,
+                s1_deliveries: 1,
+            }
         }
     }
 
@@ -102,7 +111,10 @@ impl State {
         require !self.archived && self.s1_task == NoTask;
         require self.s1_durable || !DURABLE_BEFORE_TASK;
         let next_task = if State::is_terminal(self.s1) { TaskCompleted } else { Working };
-        Self { ..self, s1_task: next_task }
+        Self {
+            ..self,
+            s1_task: next_task,
+        }
     }
 
     // §7.2: resending s1 with the same requestId and payload after an unknown outcome.
@@ -111,7 +123,10 @@ impl State {
         if IDEMPOTENT_PROMPT {
             self
         } else {
-            Self { ..self, s1_deliveries: self.s1_deliveries + 1 }
+            Self {
+                ..self,
+                s1_deliveries: self.s1_deliveries + 1,
+            }
         }
     }
 
@@ -121,7 +136,10 @@ impl State {
         if CHECK_FINGERPRINT {
             self
         } else {
-            Self { ..self, conflict_accepted: true }
+            Self {
+                ..self,
+                conflict_accepted: true,
+            }
         }
     }
 
@@ -132,20 +150,32 @@ impl State {
         if NEVER_RECORD_REFUSED {
             self
         } else {
-            Self { ..self, refused_recorded: true }
+            Self {
+                ..self,
+                refused_recorded: true,
+            }
         }
     }
 
     // §6: followUp submitted while s1 is running waits in the queue.
     action submit_s2_followup(self) -> State {
         require !self.archived && self.s1 == Running && self.s2 == Absent;
-        Self { ..self, s2: Queued, s2_delivery: FollowUp }
+        Self {
+            ..self,
+            s2: Queued,
+            s2_delivery: FollowUp,
+        }
     }
 
     // §6: steer submitted while s1 is running joins s1's turn and ends with it.
     action submit_s2_steer(self) -> State {
         require !self.archived && self.s1 == Running && self.s2 == Absent && !self.waiting_person;
-        Self { ..self, s2: Running, s2_delivery: Steer, s2_has_receipt: true }
+        Self {
+            ..self,
+            s2: Running,
+            s2_delivery: Steer,
+            s2_has_receipt: true,
+        }
     }
 
     // §6: interrupt submitted while s1 is running cancels s1 and runs immediately.
@@ -166,13 +196,19 @@ impl State {
     action ask_person(self) -> State {
         require !self.archived && !self.waiting_person;
         require self.s1 == Running || self.s2 == Running || self.unseen_running;
-        Self { ..self, waiting_person: true }
+        Self {
+            ..self,
+            waiting_person: true,
+        }
     }
 
     // §10.4: only the authenticated person resolves input_required.
     action person_answers(self) -> State {
         require self.waiting_person;
-        Self { ..self, waiting_person: false }
+        Self {
+            ..self,
+            waiting_person: false,
+        }
     }
 
     // §10.4: a controller submission MUST NOT answer the person's question.
@@ -181,7 +217,11 @@ impl State {
         if PERSON_ONLY_ANSWERS {
             self
         } else {
-            Self { ..self, waiting_person: false, controller_answered: true }
+            Self {
+                ..self,
+                waiting_person: false,
+                controller_answered: true,
+            }
         }
     }
 
@@ -205,12 +245,24 @@ impl State {
                 s2_has_receipt: next_s2_receipt,
             }
         } else if self.s2 == Running {
-            Self { ..self, s2: Completed }
+            Self {
+                ..self,
+                s2: Completed,
+            }
         } else {
             require self.unseen_running;
             let next_s1 = if self.s1 == Queued { Running } else { self.s1 };
-            let next_deliveries = if self.s1 == Queued { self.s1_deliveries + 1 } else { self.s1_deliveries };
-            Self { ..self, unseen_running: false, s1: next_s1, s1_deliveries: next_deliveries }
+            let next_deliveries = if self.s1 == Queued {
+                self.s1_deliveries + 1
+            } else {
+                self.s1_deliveries
+            };
+            Self {
+                ..self,
+                unseen_running: false,
+                s1: next_s1,
+                s1_deliveries: next_deliveries,
+            }
         }
     }
 
@@ -235,7 +287,10 @@ impl State {
                 s2_has_receipt: next_s2_receipt,
             }
         } else {
-            Self { ..self, s2: Failed }
+            Self {
+                ..self,
+                s2: Failed,
+            }
         }
     }
 
@@ -269,7 +324,11 @@ impl State {
             if CHECK_CANCEL_TARGET {
                 self
             } else {
-                Self { ..self, unseen_running: false, unseen_stopped: true }
+                Self {
+                    ..self,
+                    unseen_running: false,
+                    unseen_stopped: true,
+                }
             }
         } else {
             self
@@ -279,7 +338,11 @@ impl State {
     // §5.7: cancel naming queued s2 removes it from the queue and tombstones it against replay.
     action cancel_s2_queued(self) -> State {
         require self.s2 == Queued;
-        Self { ..self, s2: Cancelled, s2_tombstoned: TOMBSTONE_QUEUED_CANCEL }
+        Self {
+            ..self,
+            s2: Cancelled,
+            s2_tombstoned: TOMBSTONE_QUEUED_CANCEL,
+        }
     }
 
     // Restart recovery: a cancelled queued submission without a receipt or tombstone
@@ -287,13 +350,20 @@ impl State {
     action restart_agent(self) -> State {
         require !self.archived && !self.cancelled_replayed;
         require self.s2 == Cancelled && !self.s2_has_receipt && !self.s2_tombstoned;
-        Self { ..self, cancelled_replayed: true, terminal_mutated: true }
+        Self {
+            ..self,
+            cancelled_replayed: true,
+            terminal_mutated: true,
+        }
     }
 
     // Another principal or the person runs a turn the controller of s1 has not seen.
     action start_unseen_turn(self) -> State {
         require !self.archived && !self.unseen_running && self.s1 != Running && self.s2 != Running;
-        Self { ..self, unseen_running: true }
+        Self {
+            ..self,
+            unseen_running: true,
+        }
     }
 
     // §5.8: archive stops active turns, drops queued submissions, keeps history readable.
@@ -330,7 +400,10 @@ impl State {
         if ATTENUATE_CHILD {
             self
         } else {
-            Self { ..self, child_overprivileged: true }
+            Self {
+                ..self,
+                child_overprivileged: true,
+            }
         }
     }
 
@@ -340,7 +413,10 @@ impl State {
         if HIDE_UNSEEN_AGENTS {
             self
         } else {
-            Self { ..self, unseen_disclosed: true }
+            Self {
+                ..self,
+                unseen_disclosed: true,
+            }
         }
     }
 
@@ -370,20 +446,52 @@ impl State {
     }
 
     // ─── Invariants ──────────────────────────────────────────────────────────
-    fn at_most_once_delivery(self) -> Bool { self.s1_deliveries <= 1 }
-    fn no_conflict_accepted(self) -> Bool { !self.conflict_accepted }
-    fn refused_never_recorded(self) -> Bool { !self.refused_recorded }
-    fn cancel_never_stops_unseen(self) -> Bool { !self.unseen_stopped }
-    fn cancelled_never_runs(self) -> Bool { !self.cancelled_replayed && !self.terminal_mutated }
-    fn task_implies_durable(self) -> Bool { self.s1_task == NoTask || self.s1_durable }
+    fn at_most_once_delivery(self) -> Bool {
+        self.s1_deliveries <= 1
+    }
+
+    fn no_conflict_accepted(self) -> Bool {
+        !self.conflict_accepted
+    }
+
+    fn refused_never_recorded(self) -> Bool {
+        !self.refused_recorded
+    }
+
+    fn cancel_never_stops_unseen(self) -> Bool {
+        !self.unseen_stopped
+    }
+
+    fn cancelled_never_runs(self) -> Bool {
+        !self.cancelled_replayed && !self.terminal_mutated
+    }
+
+    fn task_implies_durable(self) -> Bool {
+        self.s1_task == NoTask || self.s1_durable
+    }
+
     fn task_matches_terminal(self) -> Bool {
         !(self.s1_task == Working && State::is_terminal(self.s1))
     }
-    fn controller_never_answers_person(self) -> Bool { !self.controller_answered }
-    fn child_attenuated(self) -> Bool { !self.child_overprivileged }
-    fn unseen_not_disclosed(self) -> Bool { !self.unseen_disclosed }
+
+    fn controller_never_answers_person(self) -> Bool {
+        !self.controller_answered
+    }
+
+    fn child_attenuated(self) -> Bool {
+        !self.child_overprivileged
+    }
+
+    fn unseen_not_disclosed(self) -> Bool {
+        !self.unseen_disclosed
+    }
+
     fn archived_has_no_active_work(self) -> Bool {
-        !self.archived || (self.s1 != Running && self.s1 != Queued && self.s2 != Running && self.s2 != Queued && !self.unseen_running)
+        !self.archived
+        || (
+            self.s1 != Running && self.s1 != Queued && self.s2 != Running && self.s2 != Queued
+            && !self.unseen_running
+        )
     }
 }
 

@@ -60,12 +60,18 @@ impl State {
     }
 
     action host_toggle(self) -> State {
-        State { ..self, host_online: !self.host_online }
+        State {
+            ..self,
+            host_online: !self.host_online,
+        }
     }
 
     action archive_agent(self) -> State {
         require self.owner == Active;
-        State { ..self, owner: Archived }
+        State {
+            ..self,
+            owner: Archived,
+        }
     }
 
     action enqueue_s1(self) -> State {
@@ -93,8 +99,7 @@ impl State {
     }
 
     action cancel_s1(self) -> State {
-        require self.s1 == Queued
-            || (!USE_TWO_PHASE_CLAIM && self.s1 == Claiming);
+        require self.s1 == Queued || (!USE_TWO_PHASE_CLAIM && self.s1 == Claiming);
         let next_qlen = if DECREMENT_QLEN_ON_CANCEL && self.s1 == Queued {
             self.qlen - 1
         } else {
@@ -108,8 +113,7 @@ impl State {
     }
 
     action cancel_s2(self) -> State {
-        require self.s2 == Queued
-            || (!USE_TWO_PHASE_CLAIM && self.s2 == Claiming);
+        require self.s2 == Queued || (!USE_TWO_PHASE_CLAIM && self.s2 == Claiming);
         let next_qlen = if DECREMENT_QLEN_ON_CANCEL && self.s2 == Queued {
             self.qlen - 1
         } else {
@@ -132,8 +136,7 @@ impl State {
     }
 
     action drain_accept_s1(self) -> State {
-        require self.s1 == Claiming
-            || (!USE_TWO_PHASE_CLAIM && self.s1 == Cancelled);
+        require self.s1 == Claiming || (!USE_TWO_PHASE_CLAIM && self.s1 == Cancelled);
         require self.owner == Active;
         require self.s1_executions < 2;
         State {
@@ -173,8 +176,7 @@ impl State {
     }
 
     action drain_accept_s2(self) -> State {
-        require self.s2 == Claiming
-            || (!USE_TWO_PHASE_CLAIM && self.s2 == Cancelled);
+        require self.s2 == Claiming || (!USE_TWO_PHASE_CLAIM && self.s2 == Cancelled);
         require self.owner == Active;
         require self.s2_executions < 2;
         State {
@@ -235,7 +237,7 @@ impl State {
 
     fn read_receipt_iff_delivered(self) -> Bool {
         (self.s1_delivered_at == (self.s1 == Delivered))
-            && (self.s2_delivered_at == (self.s2 == Delivered))
+        && (self.s2_delivered_at == (self.s2 == Delivered))
     }
 
     fn at_most_once_delivery(self) -> Bool {
@@ -244,7 +246,7 @@ impl State {
 
     fn cancelled_or_dropped_never_executed(self) -> Bool {
         ((self.s1 != Cancelled && self.s1 != Dropped) || self.s1_executions == 0)
-            && ((self.s2 != Cancelled && self.s2 != Dropped) || self.s2_executions == 0)
+        && ((self.s2 != Cancelled && self.s2 != Dropped) || self.s2_executions == 0)
     }
 }
 
@@ -253,7 +255,6 @@ model durable_inbox_cap_two {
     const DECREMENT_QLEN_ON_CANCEL = true;
     const RECEIPT_ONLY_ON_DELIVER = true;
     const USE_TWO_PHASE_CLAIM = true;
-
     init = State::init;
     next = State::next;
     invariants = [

@@ -173,7 +173,8 @@ impl State {
                 ..self,
                 pre_crash_sub: Settled,
                 pre_crash_marked_restored: false,
-                post_restart_sub: if self.post_restart_sub == Open { Settled } else { self.post_restart_sub },
+                post_restart_sub:
+                    if self.post_restart_sub == Open { Settled } else { self.post_restart_sub },
                 post_restart_cancelled_by_reconcile: self.post_restart_sub == Open,
             }
         }
@@ -242,7 +243,6 @@ model managed_agents_upgrade {
     const LEDGER_SURVIVES_CRASH = true;
     const TRACK_RESTORED_OPEN = true;
     const CHECK_HARNESS_DELIVERY = true;
-
     init = State::init;
     next = State::next;
     invariants = [

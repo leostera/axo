@@ -46,3 +46,4 @@ minimumReleaseAgeExclude:
   - "@keystonedb/server@0.4.0"
   - "@keystonedb/shared@0.4.0"
   - keystonedb@0.4.0
+  - vitest-spock@0.17.0

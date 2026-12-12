@@ -1,9 +1,24 @@
 // RFD0030: one account, quota two, three PUTs. The hash is not the
 // request identity: different devices may concurrently upload the same hash.
 type Request;
+
 type Hash;
-type Asset = | Absent | Reserved | Ready
-type Stage = | Unused | Put | Reserve | NewReservation | Commit | Reply(Bool) | Answered(Bool) | Lost
+
+type Asset =
+    | Absent
+    | Reserved
+    | Ready
+
+type Stage =
+    | Unused
+    | Put
+    | Reserve
+    | NewReservation
+    | Commit
+    | Reply(Bool)
+    | Answered(Bool)
+    | Lost
+
 const COUNT_RESERVATIONS: Bool;
 const RELEASE_ABANDONED: Bool;
 const ACCEPT_LATE_COMMIT: Bool;
@@ -24,18 +39,34 @@ struct State {
 
 impl State {
     action init() -> State {
-        State { assets: { h -> Absent for h: Hash },
-            uploads: { r -> Upload { hash: None, stage: Unused } for r: Request },
-            alarm: false, faults: FAULTS }
+        State {
+            assets: {h -> Absent for h: Hash},
+            uploads: {r -> Upload { hash: None, stage: Unused } for r: Request},
+            alarm: false,
+            faults: FAULTS,
+        }
     }
 
     action upload(self, r: Request, h: Hash) -> State {
         require self.uploads[r].stage == Unused;
-        Self { ..self, uploads: self.uploads.update(r, Upload { hash: Some(h), stage: Put }) }
+        Self {
+            ..self,
+            uploads: self.uploads.update(r, Upload { hash: Some(h), stage: Put }),
+        }
     }
 
     fn advance(self, r: Request, stage: Stage) -> State {
-        Self { ..self, uploads: self.uploads.update(r, Upload { ..self.uploads[r], stage }) }
+        Self {
+            ..self,
+            uploads:
+                self.uploads.update(
+                    r,
+                    Upload {
+                        ..self.uploads[r],
+                        stage,
+                    }
+                ),
+        }
     }
 
     action receive_put(self, r: Request) -> State {
@@ -46,15 +77,21 @@ impl State {
     action reserve(self, r: Request) -> State {
         require self.uploads[r].stage == Reserve;
         require let Some(h) = self.uploads[r].hash;
-        let counted = { h for h: Hash if self.assets[h] == Ready
-            || (COUNT_RESERVATIONS && self.assets[h] == Reserved) }.len();
+        let counted = {
+            h for h: Hash if self.assets[h] == Ready
+            || (COUNT_RESERVATIONS && self.assets[h] == Reserved)
+        }.len();
         if self.assets[h] == Ready {
             self.advance(r, Reply(true))
         } else if self.assets[h] == Reserved || counted >= QUOTA {
             self.advance(r, Reply(false))
         } else {
             let next = self.advance(r, NewReservation);
-            Self { ..next, assets: self.assets.update(h, Reserved), alarm: true }
+            Self {
+                ..next,
+                assets: self.assets.update(h, Reserved),
+                alarm: true,
+            }
         }
     }
 
@@ -67,7 +104,10 @@ impl State {
     action lose_commit(self, r: Request) -> State {
         require self.uploads[r].stage == Commit && self.faults > 0;
         let next = self.advance(r, Lost);
-        Self { ..next, faults: self.faults - 1 }
+        Self {
+            ..next,
+            faults: self.faults - 1,
+        }
     }
 
     action commit(self, r: Request) -> State {
@@ -75,7 +115,10 @@ impl State {
         require let Some(h) = self.uploads[r].hash;
         if self.assets[h] == Reserved {
             let next = self.advance(r, Reply(true));
-            Self { ..next, assets: self.assets.update(h, Ready) }
+            Self {
+                ..next,
+                assets: self.assets.update(h, Ready),
+            }
         } else {
             self.advance(r, Reply(ACCEPT_LATE_COMMIT))
         }
@@ -89,32 +132,64 @@ impl State {
     // A tick stands for the ten-minute reservation alarm, not wall time.
     action release(self) -> State {
         require self.alarm;
-        Self { ..self, alarm: false,
-            assets: { h -> if RELEASE_ABANDONED && self.assets[h] == Reserved {
-                Absent
-            } else { self.assets[h] } for h: Hash } }
+        Self {
+            ..self,
+            alarm: false,
+            assets:
+                {
+                    h -> if RELEASE_ABANDONED && self.assets[h] == Reserved {
+                        Absent
+                    } else {
+                        self.assets[h]
+                    } for h: Hash
+                },
+        }
     }
 
     action drain(self) -> State {
-        any { self.release(), any r: Request { any { self.receive_put(r),
-            self.reserve(r), self.store(r), self.commit(r), self.answer(r), self.lose_commit(r) } } }
+        any {
+            self.release(),
+            any r: Request {
+                self.receive_put(r),
+                self.reserve(r),
+                self.store(r),
+                self.commit(r),
+                self.answer(r),
+                self.lose_commit(r),
+            },
+        }
     }
 
     action next(self) -> State {
-        any { self.drain(), any r: Request { any h: Hash { self.upload(r, h) } } }
+        any {
+            self.drain(),
+            any r: Request {
+                any h: Hash {
+                    self.upload(r, h)
+                }
+            },
+        }
     }
 
     fn quota_held(self) -> Bool {
-        { h for h: Hash if self.assets[h] == Ready }.len() <= QUOTA
+        {h for h: Hash if self.assets[h] == Ready}.len() <= QUOTA
     }
 
     fn has_reservations(self) -> Bool {
-        exists h: Hash { self.assets[h] == Reserved }
+        exists h: Hash {
+            self.assets[h] == Reserved
+        }
     }
 
     fn quiet(self) -> Bool {
-        !self.alarm && all r: Request {
-            match self.uploads[r].stage { Unused => true, Answered(_) => true, Lost => true, _ => false }
+        !self.alarm
+        && all r: Request {
+            match self.uploads[r].stage {
+                Unused => true,
+                Answered(_) => true,
+                Lost => true,
+                _ => false
+            }
         }
     }
 
@@ -123,13 +198,15 @@ impl State {
     }
 
     fn reservations_drain() -> Temporal {
-        leads_to(State::has_reservations, |s: State| !s.has_reservations())
+        leads_to(State::has_reservations, fn(s: State) { !s.has_reservations() })
     }
 
     fn ok_means_kept(self) -> Bool {
         all r: Request {
-            self.uploads[r].stage != Answered(true) ||
-            exists h: Hash { self.uploads[r].hash == Some(h) && self.assets[h] == Ready }
+            self.uploads[r].stage != Answered(true)
+            || exists h: Hash {
+                self.uploads[r].hash == Some(h) && self.assets[h] == Ready
+            }
         }
     }
 }
@@ -144,7 +221,11 @@ model quota {
     init = State::init;
     next = State::next;
     deadlock = false;
-    invariants = [State::quota_held, State::reservations_end, State::ok_means_kept];
+    invariants = [
+        State::quota_held,
+        State::reservations_end,
+        State::ok_means_kept,
+    ];
     properties = [State::reservations_drain];
     fairness = [weakly_fair(State::drain)];
 }

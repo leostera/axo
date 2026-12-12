@@ -1,7 +1,16 @@
 // RFD0016: one connection and Session. A tool list is represented by its
 // prefix length in the ordered list [list_issues, create_issue, close_issue].
-type Refresh = | NoRefresh | ListRequest | Tools(Int) | ListFailed
-type Search = | Idle | SearchRequest | Results { tools: Int, stale: Bool } | SearchFailed
+type Refresh =
+    | NoRefresh
+    | ListRequest
+    | Tools(Int)
+    | ListFailed
+
+type Search =
+    | Idle
+    | SearchRequest
+    | Results { tools: Int, stale: Bool }
+    | SearchFailed
 
 const SEARCHES: Int;
 const WAIT_FOR_REFRESH: Bool;
@@ -27,108 +36,216 @@ struct State {
 
 impl State {
     action init() -> State {
-        State { deployed: 1, changed_since_listed: false, notifications: 0,
-            cached: 1, stale: false, again: false, error: false, ageing: false,
-            refresh: NoRefresh, search: Idle, searches: 0, seen: None, answered: false, faults: 1 }
+        State {
+            deployed: 1,
+            changed_since_listed: false,
+            notifications: 0,
+            cached: 1,
+            stale: false,
+            again: false,
+            error: false,
+            ageing: false,
+            refresh: NoRefresh,
+            search: Idle,
+            searches: 0,
+            seen: None,
+            answered: false,
+            faults: 1,
+        }
     }
 
     action deploy(self, notify: Bool) -> State {
         require self.deployed < 3;
-        Self { ..self, deployed: self.deployed + 1, changed_since_listed: true,
-            notifications: self.notifications + if notify { 1 } else { 0 } }
+        Self {
+            ..self,
+            deployed: self.deployed + 1,
+            changed_since_listed: true,
+            notifications: self.notifications + if notify { 1 } else { 0 },
+        }
     }
 
     action receive_notification(self) -> State {
         require self.notifications > 0;
-        let next = Self { ..self, notifications: self.notifications - 1 };
-        if IGNORE_NOTIFICATION { next }
-        else if self.refresh == NoRefresh {
-            Self { ..next, stale: true, refresh: ListRequest }
+        let next = Self {
+            ..self,
+            notifications: self.notifications - 1,
+        };
+        if IGNORE_NOTIFICATION {
+            next
+        } else if self.refresh == NoRefresh {
+            Self {
+                ..next,
+                stale: true,
+                refresh: ListRequest,
+            }
         } else {
-            Self { ..next, stale: true, again: true }
+            Self {
+                ..next,
+                stale: true,
+                again: true,
+            }
         }
     }
 
     action search(self) -> State {
         require self.search == Idle && self.searches < SEARCHES;
-        Self { ..self, search: SearchRequest, searches: self.searches + 1 }
+        Self {
+            ..self,
+            search: SearchRequest,
+            searches: self.searches + 1,
+        }
     }
 
     action receive_search(self) -> State {
         require self.search == SearchRequest;
-        let refresh = if self.stale && self.refresh == NoRefresh { ListRequest } else { self.refresh };
+        let refresh = if self.stale && self.refresh == NoRefresh {
+            ListRequest
+        } else {
+            self.refresh
+        };
         let reply = Results { tools: self.cached, stale: self.stale };
-        Self { ..self, answered: !self.answered, refresh,
-            search: if WAIT_FOR_REFRESH && refresh != NoRefresh { SearchRequest } else { reply } }
+        Self {
+            ..self,
+            answered: !self.answered,
+            refresh,
+            search: if WAIT_FOR_REFRESH && refresh != NoRefresh { SearchRequest } else { reply },
+        }
     }
 
     action receive_results(self) -> State {
         require let Results { tools, stale } = self.search;
-        Self { ..self, search: Idle, seen: Some(Results { tools, stale }) }
+        Self {
+            ..self,
+            search: Idle,
+            seen: Some(Results { tools, stale }),
+        }
     }
 
     action search_failed(self) -> State {
         require self.search == SearchFailed;
-        Self { ..self, search: Idle }
+        Self {
+            ..self,
+            search: Idle,
+        }
     }
 
     action list_tools(self) -> State {
         require self.refresh == ListRequest;
-        Self { ..self, refresh: Tools(self.deployed), changed_since_listed: false }
+        Self {
+            ..self,
+            refresh: Tools(self.deployed),
+            changed_since_listed: false,
+        }
     }
 
     action store_tools(self) -> State {
         require let Tools(tools) = self.refresh;
-        Self { ..self, cached: tools, error: false, again: false,
-            stale: self.again, ageing: self.ageing || !self.again,
-            refresh: if self.again { ListRequest } else { NoRefresh } }
+        Self {
+            ..self,
+            cached: tools,
+            error: false,
+            again: false,
+            stale: self.again,
+            ageing: self.ageing || !self.again,
+            refresh: if self.again { ListRequest } else { NoRefresh },
+        }
     }
 
     action refresh_failed(self) -> State {
         require self.refresh == ListFailed && HANDLE_FAILURE;
-        Self { ..self, refresh: NoRefresh, stale: true, error: true, again: false }
+        Self {
+            ..self,
+            refresh: NoRefresh,
+            stale: true,
+            error: true,
+            again: false,
+        }
     }
 
     // Only an installed list schedules the one-hour ageing timer.
     action age(self) -> State {
         require self.ageing;
-        Self { ..self, ageing: false, stale: true }
+        Self {
+            ..self,
+            ageing: false,
+            stale: true,
+        }
     }
 
     action lose_search(self) -> State {
         require self.faults > 0;
-        require self.search == SearchRequest || match self.search { Results { tools, stale } => true, _ => false };
-        Self { ..self, faults: self.faults - 1, search: SearchFailed }
+        require self.search == SearchRequest
+        || match self.search {
+            Results { tools, stale } => true,
+            _ => false
+        };
+        Self {
+            ..self,
+            faults: self.faults - 1,
+            search: SearchFailed,
+        }
     }
 
     action lose_list(self) -> State {
         require self.faults > 0;
-        require self.refresh == ListRequest || match self.refresh { Tools(_) => true, _ => false };
-        Self { ..self, faults: self.faults - 1, refresh: ListFailed }
+        require self.refresh == ListRequest
+        || match self.refresh {
+            Tools(_) => true,
+            _ => false
+        };
+        Self {
+            ..self,
+            faults: self.faults - 1,
+            refresh: ListFailed,
+        }
     }
 
     action lose_notification(self) -> State {
         require self.faults > 0 && self.notifications > 0;
-        Self { ..self, faults: self.faults - 1, notifications: self.notifications - 1 }
+        Self {
+            ..self,
+            faults: self.faults - 1,
+            notifications: self.notifications - 1,
+        }
     }
 
     action drain(self) -> State {
-        any { self.receive_notification(), self.receive_search(), self.receive_results(),
-            self.search_failed(), self.list_tools(), self.store_tools(), self.refresh_failed(), self.age() }
+        any {
+            self.receive_notification(),
+            self.receive_search(),
+            self.receive_results(),
+            self.search_failed(),
+            self.list_tools(),
+            self.store_tools(),
+            self.refresh_failed(),
+            self.age(),
+        }
     }
 
     action next(self) -> State {
-        any { self.drain(), self.deploy(true), self.deploy(false), self.search(),
-            self.lose_search(), self.lose_list(), self.lose_notification() }
+        any {
+            self.drain(),
+            self.deploy(true),
+            self.deploy(false),
+            self.search(),
+            self.lose_search(),
+            self.lose_list(),
+            self.lose_notification(),
+        }
     }
 
     fn search_never_waits(self, next: State) -> Bool {
-        self.answered == next.answered || next.search == Results { tools: self.cached, stale: self.stale }
+        self.answered == next.answered
+        || next.search == Results { tools: self.cached, stale: self.stale }
     }
 
     fn notification_queues_refresh(self, next: State) -> Bool {
-        next.notifications >= self.notifications || next.faults < self.faults ||
-        (next.stale && if self.refresh == NoRefresh { next.refresh == ListRequest } else { next.again })
+        next.notifications >= self.notifications
+        || next.faults < self.faults
+        || (
+            next.stale
+            && if self.refresh == NoRefresh { next.refresh == ListRequest } else { next.again }
+        )
     }
 
     fn fresh_means_current(self) -> Bool {
@@ -137,7 +254,7 @@ impl State {
     }
 
     fn notified_changes_arrive() -> Temporal {
-        leads_to(|s: State| s.refresh != NoRefresh, |s: State| s.refresh == NoRefresh)
+        leads_to(fn(s: State) { s.refresh != NoRefresh }, fn(s: State) { s.refresh == NoRefresh })
     }
 }
 
@@ -151,7 +268,10 @@ model tool_lists {
     deadlock = false;
     fairness = [weakly_fair(State::drain)];
     invariants = [State::fresh_means_current];
-    step_properties = [State::search_never_waits, State::notification_queues_refresh];
+    step_properties = [
+        State::search_never_waits,
+        State::notification_queues_refresh,
+    ];
     properties = [State::notified_changes_arrive];
 }
 

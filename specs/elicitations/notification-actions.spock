@@ -1,7 +1,22 @@
 // Notification admission only; OS authentication and delivery are abstract.
 // Rejected no-ops are omitted; the counters bound effective steps and observation-only events.
-type Kind = | Confirm | Input | Information
-type Step = | OptIn | Sensitive | Information | LongQuestion | Send | Unlock | SignOut | Settle | ChangedDisplay | DefaultTap | Answer
+type Kind =
+    | Confirm
+    | Input
+    | Information
+
+type Step =
+    | OptIn
+    | Sensitive
+    | Information
+    | LongQuestion
+    | Send
+    | Unlock
+    | SignOut
+    | Settle
+    | ChangedDisplay
+    | DefaultTap
+    | Answer
 
 struct State {
     previews: Bool,
@@ -32,7 +47,7 @@ impl State {
             hash_matches: true,
             answers: 0,
             unsafe: false,
-            used: { step -> 0 for step: Step },
+            used: {step -> 0 for step: Step},
         }
     }
 
@@ -40,71 +55,121 @@ impl State {
         require self.used[OptIn] < 1;
         let used = self.used.update(OptIn, self.used[OptIn] + 1);
         require !self.sent;
-        Self { ..self, used, previews: true }
+        Self {
+            ..self,
+            used,
+            previews: true,
+        }
     }
 
     action sensitive(self) -> State {
         require self.used[Sensitive] < 1;
         let used = self.used.update(Sensitive, self.used[Sensitive] + 1);
         require !self.sent;
-        Self { ..self, used, kind: Input }
+        Self {
+            ..self,
+            used,
+            kind: Input,
+        }
     }
 
     action information(self) -> State {
         require self.used[Information] < 1;
         let used = self.used.update(Information, self.used[Information] + 1);
         require !self.sent;
-        Self { ..self, used, kind: Information }
+        Self {
+            ..self,
+            used,
+            kind: Information,
+        }
     }
 
     action long_question(self) -> State {
         require self.used[LongQuestion] < 1;
         let used = self.used.update(LongQuestion, self.used[LongQuestion] + 1);
         require !self.sent;
-        Self { ..self, used, complete: false }
+        Self {
+            ..self,
+            used,
+            complete: false,
+        }
     }
 
     action send(self) -> State {
         require self.used[Send] < 1;
         let used = self.used.update(Send, self.used[Send] + 1);
-        Self { ..self, used, sent: true, actionable: self.eligible() }
+        Self {
+            ..self,
+            used,
+            sent: true,
+            actionable: self.eligible(),
+        }
     }
 
     action unlock(self) -> State {
         require self.used[Unlock] < 1;
         let used = self.used.update(Unlock, self.used[Unlock] + 1);
-        Self { ..self, used, unlocked: true }
+        Self {
+            ..self,
+            used,
+            unlocked: true,
+        }
     }
 
     action sign_out(self) -> State {
         require self.used[SignOut] < 1;
         let used = self.used.update(SignOut, self.used[SignOut] + 1);
-        Self { ..self, used, signed_in: false }
+        Self {
+            ..self,
+            used,
+            signed_in: false,
+        }
     }
 
     action settle(self) -> State {
         require self.used[Settle] < 1;
         let used = self.used.update(Settle, self.used[Settle] + 1);
-        Self { ..self, used, pending: false }
+        Self {
+            ..self,
+            used,
+            pending: false,
+        }
     }
 
     action changed_display(self) -> State {
         require self.used[ChangedDisplay] < 1;
         let used = self.used.update(ChangedDisplay, self.used[ChangedDisplay] + 1);
-        Self { ..self, used, hash_matches: false }
+        Self {
+            ..self,
+            used,
+            hash_matches: false,
+        }
     }
 
     action default_tap(self) -> State {
         require self.used[DefaultTap] < 1;
         let used = self.used.update(DefaultTap, self.used[DefaultTap] + 1);
-        Self { ..self, used }
+        Self {
+            ..self,
+            used,
+        }
     }
 
     action answer(self) -> State {
         require self.used[Answer] < 2;
         let used = self.used.update(Answer, self.used[Answer] + 1);
-        require self.actionable && self.unlocked && self.signed_in && self.pending && self.hash_matches;
-        Self { ..self, used, answers: self.answers + 1, pending: false, unsafe: !self.eligible() }
+        require self.actionable
+        && self.unlocked
+        && self.signed_in
+        && self.pending
+        && self.hash_matches;
+        Self {
+            ..self,
+            used,
+            answers: self.answers + 1,
+            pending: false,
+            unsafe: !self.eligible(),
+        }
     }
 
     action next(self) -> State {
@@ -123,16 +188,30 @@ impl State {
         }
     }
 
-    fn eligible(self) -> Bool { self.previews && self.complete && self.kind == Confirm }
+    fn eligible(self) -> Bool {
+        self.previews && self.complete && self.kind == Confirm
+    }
 
-    fn onlyCompleteOptedInConfirmationsHaveActions(self) -> Bool { self.actionable ==> self.eligible() }
-    fn atMostOneAnswer(self) -> Bool { self.answers <= 1 }
-    fn noUnsafeAdmission(self) -> Bool { !self.unsafe }
+    fn onlyCompleteOptedInConfirmationsHaveActions(self) -> Bool {
+        self.actionable ==> self.eligible()
+    }
+
+    fn atMostOneAnswer(self) -> Bool {
+        self.answers <= 1
+    }
+
+    fn noUnsafeAdmission(self) -> Bool {
+        !self.unsafe
+    }
 }
 
 model safe {
     init = State::init;
     next = State::next;
-    invariants = [State::onlyCompleteOptedInConfirmationsHaveActions, State::atMostOneAnswer, State::noUnsafeAdmission];
+    invariants = [
+        State::onlyCompleteOptedInConfirmationsHaveActions,
+        State::atMostOneAnswer,
+        State::noUnsafeAdmission,
+    ];
     deadlock = false;
 }
