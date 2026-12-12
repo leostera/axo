@@ -10102,7 +10102,7 @@
           "REPO_MAPPING:rules_swift_package_manager+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_swift_package_manager+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_swift_package_manager+,cgrindel_bazel_starlib cgrindel_bazel_starlib+",
-          "FILE:@@//apple/Package.resolved 12c7b7eabdf7027308ca160743f2786f622a620dde85b06b14c7b0560ed15911"
+          "FILE:@@//apple/Package.resolved c10c5c1397db75600f5c35dfa0196443ccf532e1e32028feeeee4dca6559dabf"
         ],
         "generatedRepoSpecs": {
           "swift_package": {
@@ -10164,9 +10164,9 @@
             "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
             "attributes": {
               "bazel_package_name": "swiftpkg_fluidaudio",
-              "commit": "b10bdcb51dcfeedb8001353b4ba363da1a616d6d",
+              "commit": "a4a2679591e9c9c2fa73c417f60c5cdc1930bdfb",
               "remote": "https://github.com/FluidInference/FluidAudio.git",
-              "version": "0.14.0",
+              "version": "0.18.7",
               "env": {},
               "env_inherit": [],
               "cached_json_directory": "",

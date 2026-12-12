@@ -62,7 +62,8 @@ enum ParakeetAssets {
   ]
 
   static func directory(
-    in root: URL, allowDownload: Bool, progress: @escaping @Sendable (ParakeetProgress) -> Void
+    in root: URL, allowDownload: Bool, revision: String = revision, source: URL = source, files: [File] = files,
+    progress: @escaping @Sendable (ParakeetProgress) -> Void
   ) async throws -> URL {
     progress(.checking)
     let fm = FileManager.default

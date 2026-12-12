@@ -2,7 +2,7 @@
 # Unpacks the Mac app rules_apple built and signs it for launchd: helper, embedded frameworks,
 # then the app, with the hardened runtime and a secure timestamp (RFD0021).
 #
-#   sign_mac_app.sh <app.zip> <out/Axo.app> <status-out> <identity or ""> <strip-script>
+#   sign_mac_app.sh <app.zip> <out/Axo.app> <status-out> <identity or ""> <strip-script> <app-entitlements>
 #
 # It never fails the build over signing: without an identity, or when codesign cannot use it, the
 # app is signed ad hoc and the status says why. launchd will not run an ad hoc signed axod.
@@ -13,6 +13,7 @@ app=$2
 status=$3
 identity=$4
 strip_script=$5
+entitlements=$6
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -45,7 +46,7 @@ sign_all() {
     # Vendor frameworks must use the app's team for hardened-runtime library validation.
     /usr/bin/codesign --force --sign "$id" "$@" "$framework" || return 1
   done
-  /usr/bin/codesign --force --sign "$id" "$@" "$app"
+  /usr/bin/codesign --force --sign "$id" "$@" --entitlements "$entitlements" "$app"
 }
 
 how=""

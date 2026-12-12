@@ -25,6 +25,8 @@
 	</array>
 	<key>LSUIElement</key>
 	<false/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Axo listens while you speak a prompt and transcribes it on this Mac. Audio never leaves your Mac.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSUserActivityTypes</key>

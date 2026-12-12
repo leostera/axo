@@ -11,5 +11,7 @@
   "bundles": [
     "Contents/Frameworks/RiveRuntime.framework"
   ],
-  "entitlements": {}
+  "entitlements": {
+    ".": "../../apple/AxoMac/AxoMac.entitlements"
+  }
 }

@@ -16,6 +16,7 @@ exports_files([
 ])
 
 AXO_MAC_DEPS = [
+    "//apple/AxoCompanion",
     "//apple/AxoRubber",
     "//apple/AxoSquishy",
     "//apple/AxoDaemonManager:AxoDaemonManager",
@@ -141,6 +142,7 @@ macos_application(
 signed_mac_app(
     name = "Axo",
     app = ":AxoApp",
+    entitlements = "AxoMac.entitlements",
     identity = MACHINE.signing_identity or "",
 )
 

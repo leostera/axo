@@ -18,8 +18,8 @@ def _signed_mac_app_impl(ctx):
     status = ctx.actions.declare_file(ctx.attr.name + ".status")
     ctx.actions.run(
         executable = ctx.executable._sign,
-        arguments = [ctx.file.app.path, app.path, status.path, ctx.attr.identity, ctx.file._strip.path],
-        inputs = [ctx.file.app, ctx.file._strip],
+        arguments = [ctx.file.app.path, app.path, status.path, ctx.attr.identity, ctx.file._strip.path, ctx.file.entitlements.path],
+        inputs = [ctx.file.app, ctx.file._strip, ctx.file.entitlements],
         outputs = [app, status],
         execution_requirements = _LOCAL | {"requires-network": "1"},
         mnemonic = "SignMacApp",
@@ -37,6 +37,7 @@ signed_mac_app = rule(
     attrs = {
         "app": attr.label(allow_single_file = [".zip"], mandatory = True, doc = "The macos_application."),
         "identity": attr.string(doc = "A signing identity's SHA-1, or empty for ad hoc."),
+        "entitlements": attr.label(allow_single_file = True, mandatory = True),
         "_sign": attr.label(default = ":sign_mac_app.sh", executable = True, cfg = "exec", allow_single_file = True),
         "_strip": attr.label(default = ":strip_mac_app.sh", allow_single_file = True),
     },
