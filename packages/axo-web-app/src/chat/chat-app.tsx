@@ -192,7 +192,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
   // A hidden tab lets no reply out a word at a time: what arrives shows as it is (RFD0040).
   useEffect(() => {
-    const update = () => workbench.setVisible(document.visibilityState !== "hidden");
+    const update = () => {
+      const visible = document.visibilityState !== "hidden";
+      workbench.setVisible(visible);
+      if (!visible) workbench.flushCache();
+    };
     update();
     document.addEventListener("visibilitychange", update);
     return () => document.removeEventListener("visibilitychange", update);

@@ -2574,3 +2574,81 @@ test("instant switch: returning to a warm session far behind server head jumps s
   assert.equal(workbench.chat(sid(1)).older, 505 - initialPageSize + 1);
   workbench.dispose();
 });
+
+test("storage: ChatCache strips volatile workspaceState, skips identical writes, and bounds payload size", () => {
+  let setCalls = 0;
+  const items = new Map<string, string>();
+  const storage = {
+    getItem(key: string) { return items.get(key) ?? null; },
+    setItem(key: string, value: string) { setCalls += 1; items.set(key, value); },
+    removeItem(key: string) { items.delete(key); },
+  };
+  const cache = new ChatCache("account-wal", storage);
+  const account = new FakeAccount();
+  const withWorkspace = clientSession(1, {
+    metadata: {
+      ...clientSession(1).metadata,
+      workspaceState: {
+        path: "/Users/leostera/repo", repoRoot: "/Users/leostera/repo", remote: null,
+        branch: "main", head: null, upstreamHead: null, dirty: ["a.ts", "b.ts"], dirtyMore: 0, at: 1_700_000_000,
+      },
+    },
+  });
+  const snapshot = {
+    listing: { ...account.hello, sessions: [withWorkspace] },
+    selected: { hostId, sessionId: sid(1) },
+    chats: [{ hostId, sessionId: sid(1), records: [said(1, "user", "hello")] }],
+    drafts: [] as [string, string][],
+  };
+
+  cache.write(snapshot);
+  assert.equal(setCalls, 1);
+  // Persisted session strips volatile workspaceState so git ticks don't bloat or churn storage.
+  assert.equal(cache.read()?.listing.sessions[0]?.metadata.workspaceState, undefined);
+  assert.ok(new TextEncoder().encode([...items.values()][0]).length <= 512 * 1024);
+
+  // Writing again with only workspaceState.at or host online status changed must skip setItem() entirely!
+  cache.write({
+    ...snapshot,
+    listing: {
+      hosts: [{ ...account.hello.hosts[0]!, online: false }],
+      sessions: [{
+        ...withWorkspace,
+        metadata: { ...withWorkspace.metadata, workspaceState: { ...withWorkspace.metadata.workspaceState!, at: 1_700_000_999 } },
+      }],
+    },
+  });
+  assert.equal(setCalls, 1, "identical persisted payload must not write to localStorage again");
+});
+
+test("storage: steady-state live updates throttle background localStorage writes while pagehide/dispose flushes immediately", async () => {
+  let setCalls = 0;
+  const items = new Map<string, string>();
+  const storage = {
+    getItem(key: string) { return items.get(key) ?? null; },
+    setItem(key: string, value: string) { setCalls += 1; items.set(key, value); },
+    removeItem(key: string) { items.delete(key); },
+  };
+  const cache = new ChatCache("account-throttle", storage);
+  const account = new FakeAccount();
+  account.hello.sessions = [clientSession(1), clientSession(2)];
+  account.records.set(sid(1), [said(1, "user", "first")]);
+  const { workbench } = await workbenchWith(account, undefined, undefined, cache);
+
+  // Flush initial snapshot once, then fire rapid live updates across sessions and drafts.
+  workbench.flushCache();
+  const afterInitial = setCalls;
+  assert.equal(afterInitial, 1);
+
+  account.events.hosts?.([{ ...account.hello.hosts[0]!, lastSeenAt: "2026-10-16T12:05:00.000Z" }]);
+  account.events.sessions?.(hostId, [clientSession(2, { metadata: { ...clientSession(2).metadata, lastMessageAt: 999999 } })]);
+  workbench.setDraft("typing fast");
+  await new Promise(resolve => setTimeout(resolve, 400));
+  // Background writes are throttled to 30s so Safari's SQLite WAL can checkpoint between writes.
+  assert.equal(setCalls, afterInitial, "no background localStorage spam within the 30s throttle window");
+
+  // Synchronous dispose/pagehide flush persists the latest draft immediately.
+  workbench.dispose();
+  assert.equal(setCalls, afterInitial + 1);
+  assert.equal(cache.read()?.drafts[0]?.[1], "typing fast");
+});

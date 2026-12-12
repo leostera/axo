@@ -44,6 +44,15 @@ export const ACTIVE_RETENTION_WINDOW_MS = 15 * 60_000;
 export const MAX_HYDRATED_ACTIVE_CHATS = 24;
 /** Bounded LRU of opened Earlier (inactive) sessions kept warm in JS memory. */
 export const MAX_HYDRATED_EARLIER_CHATS = 10;
+/** Short debounce for the first snapshot after load; steady-state writes are throttled below. */
+const CACHE_INITIAL_DEBOUNCE_MS = 300;
+/**
+ * Minimum interval between background localStorage writes.
+ * Safari backs localStorage with a SQLite WAL that does not checkpoint under continuous writes;
+ * keeping 30s of quiet between background flushes lets WebKit checkpoint cleanly while pagehide
+ * and visibilitychange still flush synchronously on reload/tab-switch.
+ */
+const CACHE_MIN_INTERVAL_MS = 30_000;
 
 /** A chat as the menu and the conversation show it. */
 export interface Session {
@@ -512,6 +521,7 @@ export class ChatWorkbench {
   private readonly uploadAsset: UploadAsset;
   private cache: ChatCache | null;
   private cacheTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastCacheWriteAt = 0;
   private stopWatchingCache: (() => void) | null = null;
 
 
@@ -547,13 +557,17 @@ export class ChatWorkbench {
   getVersion = (): number => this.version;
 
   private changed(persist = true): void {
-    if (persist && this.cache) {
-      if (this.cacheTimer) clearTimeout(this.cacheTimer);
-      this.cacheTimer = setTimeout(() => this.flushCache(), 300);
-    }
+    if (persist && this.cache) this.scheduleCache();
     this.keepFeed();
     this.version += 1;
     for (const listener of this.listeners) listener();
+  }
+
+  private scheduleCache(): void {
+    if (!this.cache || this.cacheTimer) return;
+    const elapsed = this.lastCacheWriteAt === 0 ? CACHE_MIN_INTERVAL_MS : Date.now() - this.lastCacheWriteAt;
+    const delay = elapsed >= CACHE_MIN_INTERVAL_MS ? CACHE_INITIAL_DEBOUNCE_MS : CACHE_MIN_INTERVAL_MS - elapsed;
+    this.cacheTimer = setTimeout(() => this.flushCache(), delay);
   }
 
   private restoreCache(saved: ChatSnapshot): void {
@@ -595,16 +609,17 @@ export class ChatWorkbench {
     else this.cachedPreviewKeys.delete(`${hostId}/${sessionId}`);
   }
 
-  /** Flush on pagehide as well as the debounce: refreshing must not lose the last update. */
+  /** Flush on pagehide/visibilitychange as well as the throttle: refreshing must not lose the last update. */
   flushCache(): void {
     if (this.cacheTimer) clearTimeout(this.cacheTimer);
     this.cacheTimer = null;
     if (!this.cache) return;
+    this.lastCacheWriteAt = Date.now();
     const sessions: ClientSession[] = [];
     const hostBySession = new Map<string, string>();
     for (const rows of this.sessions.values()) {
       for (const session of rows.values()) {
-        const { hostId, sessionId, status, epoch: _epoch, head: _head, ...metadata } = session;
+        const { hostId, sessionId, status: _status, epoch: _epoch, head: _head, ...metadata } = session;
         sessions.push({ hostId, sessionId, status: null, epoch: null, head: 0, metadata });
         hostBySession.set(sessionId, hostId);
       }
@@ -710,9 +725,13 @@ export class ChatWorkbench {
     return chat.pending.length > 0 || chat.restarting || chat.stopping || chat.openRequest !== null;
   }
 
-  private releaseChatData(sessionId: string, chat: Chat, flushBeforeRelease = true): void {
-    if (flushBeforeRelease && this.cache && chat.transcript && chat.transcript.records.length > 0) {
-      this.flushCache();
+  private releaseChatData(sessionId: string, chat: Chat, rememberBeforeRelease = true): void {
+    if (rememberBeforeRelease && this.cache && chat.transcript && chat.transcript.records.length > 0) {
+      const hostId = this.findSession(sessionId)?.hostId;
+      if (hostId) {
+        this.cachedPreviewKeys.add(`${hostId}/${sessionId}`);
+        this.cache.rememberChat(hostId, sessionId, chat.transcript.records);
+      }
     }
     if (this.screenFeed === chat.feed) this.screenFeed = null;
     if (this.activeFeed?.feed === chat.feed) this.activeFeed = null;
@@ -764,17 +783,12 @@ export class ChatWorkbench {
         this.chats.delete(sessionId);
       }
     }
-    let flushed = false;
     const evictOverflow = (bucket: Array<[string, Chat]>, cap: number) => {
       let count = bucket.length;
       for (const [sessionId, chat] of bucket) {
         if (count <= cap) break;
         if (this.isPinnedInMemory(sessionId)) continue;
-        if (!flushed && this.cache && chat.transcript && chat.transcript.records.length > 0) {
-          this.flushCache();
-          flushed = true;
-        }
-        this.releaseChatData(sessionId, chat, false);
+        this.releaseChatData(sessionId, chat, true);
         count -= 1;
       }
     };
@@ -995,12 +1009,18 @@ export class ChatWorkbench {
   }
 
   private listHosts(hosts: ClientHost[], notify = true): void {
+    const durableChanged = hosts.length !== this.listedHosts.length || hosts.some((host, index) => {
+      const prev = this.listedHosts[index];
+      return !prev || prev.hostId !== host.hostId || prev.hostGeneration !== host.hostGeneration
+        || prev.label !== host.label || prev.hostKind !== host.hostKind
+        || prev.model?.identifier !== host.model?.identifier || prev.model?.name !== host.model?.name;
+    });
     this.listedHosts = hosts;
     for (const hostId of this.sessions.keys()) if (!hosts.some(host => host.hostId === hostId)) this.sessions.delete(hostId);
     if (!notify) return;
     this.pruneUnlistedSessions();
     this.rebuildHosts();
-    this.changed();
+    this.changed(durableChanged);
   }
 
   private updateSessions(hostId: string, sessions: ClientSession[]): void {
@@ -1035,9 +1055,10 @@ export class ChatWorkbench {
     sessions.set(session.sessionId, next);
     this.sessions.set(session.hostId, sessions);
     if (!previous) return true;
+    const isSelected = this.selection?.kind === "chat" && this.selection.sessionId === next.sessionId;
     return previous.name !== next.name || previous.emoji !== next.emoji || previous.folderName !== next.folderName
       || previous.hasAgent !== next.hasAgent || previous.agent !== next.agent
-      || previous.createdAt !== next.createdAt || previous.lastMessageAt !== next.lastMessageAt
+      || previous.createdAt !== next.createdAt || (isSelected && previous.lastMessageAt !== next.lastMessageAt)
       || previous.archived !== next.archived
       || previous.pi?.model?.provider !== next.pi?.model?.provider
       || previous.pi?.model?.id !== next.pi?.model?.id
@@ -1188,7 +1209,7 @@ export class ChatWorkbench {
     const farBehind = knownEpoch !== null && (knownEpoch !== chat.epoch || knownHead - cursor > initialPageSize);
     const held = !chat.cached && chat.transcript && chat.epoch !== null && !farBehind ? { epoch: chat.epoch, cursor } : null;
     if (!held) chat.history = { kind: "loading" };
-    this.changed();
+    this.changed(false);
     try {
       const result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: initialPageSize } });
       if (this.opened?.sessionId !== sessionId || this.chats.get(sessionId) !== chat || chat.openRequest !== request) return;

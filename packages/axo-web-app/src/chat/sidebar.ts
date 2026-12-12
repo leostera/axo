@@ -331,9 +331,14 @@ function read(key: string): unknown {
   }
 }
 
+const lastWritten = new Map<string, string>();
+
 function write(key: string, value: unknown): void {
   try {
-    window.localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    if (lastWritten.get(key) === serialized) return;
+    window.localStorage.setItem(key, serialized);
+    lastWritten.set(key, serialized);
   } catch {
     // Storage full or refused (a private window): the list still works for this visit.
   }
