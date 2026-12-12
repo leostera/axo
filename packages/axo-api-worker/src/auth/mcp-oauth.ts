@@ -597,7 +597,9 @@ function htmlResponse(html: string, status: number, cookies: string[] = []): Res
     ...PRIVATE_NO_STORE,
     "Content-Type": "text/html; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    // Do not set `form-action 'self'`: browsers enforce form-action on the 302 redirect target
+    // of a form POST, which would block redirecting to the registered OAuth `redirect_uri`.
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
   });
   for (const cookie of cookies) headers.append("Set-Cookie", cookie);
   return new Response(html, { status, headers });
