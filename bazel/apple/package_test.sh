@@ -64,7 +64,7 @@ if ! codesign --verify --deep --strict "$app"; then
   echo "FAIL: signature does not verify" >&2
   failures=$((failures + 1))
 fi
-codesign -d --entitlements - "$app" > "$TEST_TMPDIR/app-entitlements.plist" 2>/dev/null
+codesign -d --entitlements - --xml "$app" > "$TEST_TMPDIR/app-entitlements.plist" 2>/dev/null
 check "app microphone entitlement" "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$TEST_TMPDIR/app-entitlements.plist")" true
 /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$plist" >/dev/null
 
