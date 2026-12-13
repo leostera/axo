@@ -80,6 +80,7 @@ pub struct RemoteAnswer {
     pub elicitation_id: String,
     pub answer: ElicitationAnswer,
     pub sealed: Option<Sealed>,
+    pub content: Option<axo_protocol::elicitation::ElicitationContent>,
     pub device: Option<DeviceProof>,
 }
 

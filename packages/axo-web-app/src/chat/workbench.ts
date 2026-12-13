@@ -15,7 +15,7 @@ import type {
   SessionStatus,
 } from "@axo/app";
 import { AxoRpcError, sealInput, type DeviceProof } from "@axo/app";
-import { ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type HostMethodParams, type HostModel, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
+import { ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type ElicitationContent, type HostMethodParams, type HostModel, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
 import { AssetTransfer, assetSizeError } from "./asset-transfer.ts";
 import { safeFileName, type UploadAsset } from "./assets.ts";
 
@@ -139,7 +139,7 @@ export interface AccountLink {
   open(request: OpenRequest): Promise<ClientOpenResult>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
   closeSession(sessionId: string): void;
-  resolveElicitation(hostId: string, elicitationId: string, action: ElicitationAnswer, device: DeviceProof | undefined, sealed?: Sealed): Promise<void>;
+  resolveElicitation(hostId: string, elicitationId: string, action: ElicitationAnswer, device: DeviceProof | undefined, sealed?: Sealed, content?: ElicitationContent): Promise<void>;
   command(method: "axo.remote.agents.list", params: { target: HostRef }): Promise<{ agents: CodingAgent[] }>;
   command(method: "axo.remote.agents.models", params: { target: HostRef; agent: CodingAgent }): Promise<{ models: PiModel[] }>;
   command(method: "axo.remote.session.create", params: { target: HostRef; agent?: CodingAgent }): Promise<{ session: CreatedSession }>;
@@ -2027,18 +2027,28 @@ export class ChatWorkbench {
    * Answers what a Mac asks. The card stays until the Mac says it is settled; an answer that came
    * too late (another device answered, or it expired) removes it.
    */
-  async answerQuestion(elicitationId: string, action: ElicitationAnswer, values?: Record<string, string>): Promise<void> {
+  async answerQuestion(
+    elicitationId: string,
+    action: ElicitationAnswer,
+    values?: Record<string, string>,
+    content?: ElicitationContent,
+  ): Promise<void> {
     const question = this.asked.get(elicitationId);
     if (!question || question.answering || this.answersInFlight.has(elicitationId)) return;
     this.protectedSessions.add(question.elicitation.sessionId);
-    const result = this.performAnswer(elicitationId, action, values).catch(error => {
+    const result = this.performAnswer(elicitationId, action, values, content).catch(error => {
       this.failure = describe(error); this.changed(); return false;
     });
     this.answersInFlight.set(elicitationId, { hostId: question.hostId, sessionId: question.elicitation.sessionId, result });
     try { await result; } finally { this.answersInFlight.delete(elicitationId); }
   }
 
-  private async performAnswer(elicitationId: string, action: ElicitationAnswer, values?: Record<string, string>): Promise<boolean> {
+  private async performAnswer(
+    elicitationId: string,
+    action: ElicitationAnswer,
+    values?: Record<string, string>,
+    content?: ElicitationContent,
+  ): Promise<boolean> {
     const question = this.asked.get(elicitationId);
     if (!question || question.answering || !this.connection) return false;
     const input = question.elicitation.input;
@@ -2060,7 +2070,7 @@ export class ChatWorkbench {
     question.answering = action;
     this.changed();
     try {
-      await this.connection.resolveElicitation(question.hostId, elicitationId, action, undefined, sealed);
+      await this.connection.resolveElicitation(question.hostId, elicitationId, action, undefined, sealed, content);
       this.failure = null;
       this.changed();
       return true;

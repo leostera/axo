@@ -620,11 +620,13 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "elicitation_request",
         method: Some(method::ELICITATION_REQUEST),
-        description: "Asks the person a yes-or-no question and waits for their answer, up to 5 minutes. It shows on their phone, in the browser, and on every client they have open; only they can answer. Returns { action }: \"accept\" (yes), \"decline\" (no), or \"cancel\" (nobody answered in time). When a tool or plugin requires confirmation, proceed only on \"accept\".",
+        description: "Asks the person a question on their own devices and waits up to 5 minutes; only the person can answer. Supports simple yes/no confirmation (default), MCP form mode (`requestedSchema` flat JSON Schema object of primitives), or MCP URL mode (`url` https:// link for out-of-band auth/actions). Returns { id, action, content? } where action is \"accept\", \"decline\", or \"cancel\". When a tool or plugin requires confirmation, proceed only on \"accept\".",
         properties: || {
             json!({
                 "title": { "type": "string", "minLength": 1, "maxLength": 60, "description": "A short notification heading, e.g. Release approval. Not the request itself. Put the complete question and every material approval restriction in message." },
-                "message": { "type": "string", "description": "Lead with the exact decision in one short sentence, ideally at most 140 characters. Put background in the conversation, not a wall of text here. Include every material approval restriction; never hide scope to meet the length target. The question, as the person reads it, e.g. \"Delete the branch feat/old-ui? It has 3 unmerged commits.\" At most 1000 characters." }
+                "message": { "type": "string", "description": "Lead with the exact decision in one short sentence, ideally at most 140 characters. Put background in the conversation, not a wall of text here. Include every material approval restriction; never hide scope to meet the length target. The question, as the person reads it, e.g. \"Delete the branch feat/old-ui? It has 3 unmerged commits.\" At most 1000 characters." },
+                "requestedSchema": { "type": "object", "description": "Optional MCP form-mode JSON Schema (`type: \"object\"`, flat primitive `properties`: string/number/integer/boolean or string-enum array). Mutually exclusive with `url`. Never request passwords or secrets in form mode." },
+                "url": { "type": "string", "format": "uri", "description": "Optional MCP URL-mode `https://` URL for out-of-band sign-in or sensitive interaction. Mutually exclusive with `requestedSchema`." }
             })
         },
         required: &["message"],
@@ -1510,13 +1512,32 @@ impl McpServer {
         ) {
             arguments.insert("fromSessionId".into(), json!(self.session_id));
         }
-        // An agent asks only for its own Session, as itself, whatever it passes: only its message
-        // passes, so it cannot ask as a tool.
+        // An agent asks only for its own Session, as itself, whatever it passes: strip `askedBy`
+        // so it can never impersonate a protected tool gate, while forwarding standard MCP
+        // elicitation fields (`title`, `message`, `requestedSchema`, `url`).
         if tool.method == Some(method::ELICITATION_REQUEST) {
             let message = arguments.remove("message").unwrap_or(Value::Null);
+            let title = arguments.remove("title");
+            let requested_schema = arguments.remove("requestedSchema");
+            let url = arguments.remove("url");
             arguments = Map::new();
             arguments.insert("sessionId".into(), json!(self.session_id));
             arguments.insert("message".into(), message);
+            if let Some(title) = title
+                && !title.is_null()
+            {
+                arguments.insert("title".into(), title);
+            }
+            if let Some(schema) = requested_schema
+                && !schema.is_null()
+            {
+                arguments.insert("requestedSchema".into(), schema);
+            }
+            if let Some(url) = url
+                && !url.is_null()
+            {
+                arguments.insert("url".into(), url);
+            }
         }
         // Apps calls name the Session that made them, for the account's call log.
         if tool
@@ -2033,7 +2054,8 @@ fn elicitation_output() -> Value {
     object_schema(
         json!({
             "id": { "type": "string" },
-            "action": { "type": "string", "enum": ["accept", "decline", "cancel"] }
+            "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
+            "content": { "type": "object", "additionalProperties": true }
         }),
         &["id", "action"],
     )

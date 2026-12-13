@@ -319,6 +319,98 @@ pub const PARITY: &[Parity] = &[
         Remote::LocalOnly("this Session's agent stores a page; clients read the asset themselves"),
     ),
     row(method::AGENTS_LIST, Remote::Call("axo.remote.agents.list")),
+    row(
+        method::MANAGED_LIST,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_GET,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_CREATE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_PROMPT,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_SUBMISSION,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_HISTORY,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_CANCEL,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_DELETE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_TASK_GET,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_TASK_CANCEL,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::MANAGED_TASK_LIST,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_LIST,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_GET,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_CREATE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_READ,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_APPEND,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_DELETE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_FORK,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_MERGE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_REBASE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_REDACT,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_TRANSLATE,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
+    row(
+        method::SESSIONS_SEARCH,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
 ];
 
 /// Remote calls with no local counterpart: what only a person away from the Mac needs.

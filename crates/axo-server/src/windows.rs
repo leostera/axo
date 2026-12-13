@@ -1306,6 +1306,8 @@ impl Backend {
                             title: None,
                             message,
                             input: None,
+                            form: None,
+                            url: None,
                             created_at: now,
                             expires_at: now + axo_protocol::elicitation::TIMEOUT_MS,
                         };

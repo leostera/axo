@@ -119,3 +119,119 @@ test("a request that may have reached the server without an answer is unknown, a
   const big = await initialize(URL_, null, huge.fetcher);
   await assert.rejects(listTools(big), (error) => error instanceof McpError && /larger than/.test(error.message));
 });
+
+test("standard MCP elicitation/create (form and URL modes) advertises capability and round-trips over SSE", async () => {
+  const receivedRequests: unknown[] = [];
+  const elicitationReplies: unknown[] = [];
+  let finishStream!: (result: unknown) => void;
+
+  const fake = server((message) => {
+    // Client sends JSON-RPC response back to server's elicitation/create request (no `method`, has `id`).
+    if (!message.method && message.id !== undefined) {
+      elicitationReplies.push(message);
+      finishStream(message);
+      return new Response(null, { status: 202 });
+    }
+    if (message.method === "tools/call") {
+      const name = (message.params as { name?: string }).name;
+      const elicitReq = name === "ask_form"
+        ? {
+            jsonrpc: "2.0",
+            id: "srv-elicit-1",
+            method: "elicitation/create",
+            params: {
+              mode: "form",
+              message: "Select environment",
+              requestedSchema: {
+                type: "object",
+                properties: {
+                  env: { type: "string", enum: ["staging", "prod"] },
+                  dryRun: { type: "boolean" },
+                },
+                required: ["env"],
+              },
+            },
+          }
+        : name === "ask_url"
+          ? {
+              jsonrpc: "2.0",
+              id: "srv-elicit-2",
+              method: "elicitation/create",
+              params: {
+                mode: "url",
+                elicitationId: "11111111-1111-4111-8111-111111111111",
+                message: "Sign in to GitHub",
+                url: "https://github.com/login/oauth/authorize",
+              },
+            }
+          : {
+              jsonrpc: "2.0",
+              id: "srv-elicit-3",
+              method: "elicitation/create",
+              params: {
+                mode: "url",
+                elicitationId: "22222222-2222-4222-8222-222222222222",
+                message: "Unsafe link",
+                url: "javascript:alert(1)",
+              },
+            };
+
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify(elicitReq)}\n\n`));
+          finishStream = (reply) => {
+            controller.enqueue(
+              encoder.encode(
+                `event: message\ndata: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: message.id,
+                  result: { content: [{ type: "text", text: JSON.stringify(reply) }] },
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          };
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+    }
+    return null;
+  });
+
+  const session = await initialize(URL_, "tok", fake.fetcher, {
+    onElicit: async (req) => {
+      receivedRequests.push(req);
+      if (req.mode === "form") {
+        return { action: "accept", content: { env: "staging", dryRun: true } };
+      }
+      return { action: "accept" };
+    },
+  });
+
+  // Verify client advertised elicitation capability in initialize.
+  const initMsg = fake.seen.find((s) => s.body?.method === "initialize")?.body as
+    | { params?: { capabilities?: { elicitation?: unknown } } }
+    | undefined;
+  assert.deepEqual(initMsg?.params?.capabilities?.elicitation, { form: {}, url: {} });
+
+  // 1. Form mode round-trip.
+  await callTool(session, "ask_form", {});
+  assert.equal((elicitationReplies[0] as { result?: { action?: string } }).result?.action, "accept");
+  assert.deepEqual(
+    (elicitationReplies[0] as { result?: { content?: unknown } }).result?.content,
+    { env: "staging", dryRun: true },
+  );
+
+  // 2. URL mode round-trip.
+  await callTool(session, "ask_url", {});
+  assert.equal((elicitationReplies[1] as { result?: { action?: string } }).result?.action, "accept");
+  assert.equal(receivedRequests.length, 2);
+
+  // 3. Unsafe URL rejected with JSON-RPC error, never invoking onElicit.
+  await callTool(session, "ask_unsafe_url", {});
+  assert.equal((elicitationReplies[2] as { error?: { code?: number } }).error?.code, -32602);
+  assert.equal(receivedRequests.length, 2);
+
+  await session.client.close();
+});

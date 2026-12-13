@@ -32,7 +32,7 @@ type ApiEvent =
   | { event: "client_follow_failed" }
   | { event: "client_notice_failed"; protocol: 2 | 3 }
   /** What a Mac asked its person, and how it ended (RFD0029); never the words. */
-  | { event: "elicitation_requested"; kind: "confirm" | "input" }
+  | { event: "elicitation_requested"; kind: "confirm" | "input" | "form" | "url" }
   | { event: "elicitation_resolved"; outcome: "accept" | "decline" | "cancel" }
   | { event: "host_apps_call"; outcome: "result" | "error" | "unknown" | "refused" }
   | { event: "host_call"; outcome: "result" | "error" | "offline" | "disconnected" | "timeout" }

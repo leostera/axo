@@ -166,12 +166,20 @@ impl axo_relay::RelayHost for RelayHostAdapter {
             elicitation_id,
             answer,
             sealed,
+            content,
             device: _, // Legacy wire proof is not authority: the relay admits the signed-in person.
         } = answer;
-        let reply = sealed.map_or(
-            axo_protocol::elicitation::Reply::Bare,
-            axo_protocol::elicitation::Reply::Sealed,
-        );
+        let reply = match (sealed, content) {
+            (Some(_), Some(_)) => {
+                return Err(MethodError::new(
+                    axo_protocol::elicitation::BAD_INPUT,
+                    "resolve cannot carry both sealed input and plaintext content",
+                ));
+            }
+            (Some(sealed), None) => axo_protocol::elicitation::Reply::Sealed(sealed),
+            (None, Some(content)) => axo_protocol::elicitation::Reply::Content(content),
+            (None, None) => axo_protocol::elicitation::Reply::Bare,
+        };
         self.core
             .questions
             .resolve(self.core.as_ref(), &elicitation_id, answer, reply)

@@ -848,6 +848,98 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         method::SESSION_WEBVIEW_STORE,
         "Pi's webview tool stores a page; not a general file upload",
     ),
+    (
+        method::MANAGED_LIST,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_GET,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_CREATE,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_PROMPT,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_SUBMISSION,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_HISTORY,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_CANCEL,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_DELETE,
+        "MCP dev.leostera.mcp/managed-agents surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_TASK_GET,
+        "MCP tasks handle for managed-agents; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_TASK_CANCEL,
+        "MCP tasks handle for managed-agents; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::MANAGED_TASK_LIST,
+        "MCP tasks handle for managed-agents; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_LIST,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_GET,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_CREATE,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_READ,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_APPEND,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_DELETE,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_FORK,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_MERGE,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_REBASE,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_REDACT,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_TRANSLATE,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
+    (
+        method::SESSIONS_SEARCH,
+        "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
+    ),
     (method::COMPUTER_INPUT, "Restricted protected-input channel"),
 ];
 

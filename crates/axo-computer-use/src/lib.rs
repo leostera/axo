@@ -846,6 +846,7 @@ mod tests {
                     outcome: axo_protocol::elicitation::ElicitationOutcome {
                         id: "e-1".into(),
                         action,
+                        content: None,
                     },
                     values: self.values.clone(),
                 }),

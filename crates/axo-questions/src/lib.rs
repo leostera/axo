@@ -23,10 +23,11 @@ use axo_ipc::peer::{Caller, Signer};
 #[cfg(unix)]
 use axo_ipc::{Only, TypedMethods};
 use axo_protocol::elicitation::{
-    Asker, BAD_INPUT, Elicitation, ElicitationAction, ElicitationAnswer, ElicitationKind,
-    ElicitationOutcome, InputRequest, MAX_INPUT_CHARS, MAX_MESSAGE_CHARS, MAX_PENDING,
-    NOT_A_PERSON, NOT_A_TOOL, NOT_PENDING, Pending as Listed, Reply, RequestElicitation,
-    ResolveElicitation, Resolved, TIMEOUT_MS,
+    Asker, BAD_INPUT, Elicitation, ElicitationAction, ElicitationAnswer, ElicitationContent,
+    ElicitationKind, ElicitationOutcome, FormRequest, InputRequest, MAX_INPUT_CHARS,
+    MAX_MESSAGE_CHARS, MAX_PENDING, NOT_A_PERSON, NOT_A_TOOL, NOT_PENDING, Pending as Listed,
+    Reply, RequestElicitation, ResolveElicitation, Resolved, TIMEOUT_MS, UrlRequest,
+    validate_elicitation_url, validate_form_content, validate_requested_schema,
 };
 use axo_protocol::rpc::MethodError;
 #[cfg(unix)]
@@ -60,10 +61,11 @@ pub const TOO_MANY: i64 = -32006;
 /// An input request's values by field id, wiped when dropped.
 pub type Values = std::collections::BTreeMap<String, Zeroizing<String>>;
 
-/// How one ended, and the values for an accepted input request.
+/// How one ended, and the values for an accepted input or form request.
 struct Settled {
     action: ElicitationAction,
     values: Option<Values>,
+    content: Option<ElicitationContent>,
 }
 
 impl Settled {
@@ -71,6 +73,7 @@ impl Settled {
         Self {
             action: ElicitationAction::Cancel,
             values: None,
+            content: None,
         }
     }
 }
@@ -126,6 +129,7 @@ impl Elicitations {
             Settled {
                 action,
                 values: None,
+                content: None,
             },
         )
     }
@@ -159,6 +163,7 @@ impl Answer {
             outcome: ElicitationOutcome {
                 id,
                 action: settled.action,
+                content: settled.content,
             },
             values: settled.values,
         }
@@ -183,13 +188,36 @@ impl Questions {
         if !host.has_session(request.session_id) {
             return Err(invalid(format!("no open Session {}", request.session_id)));
         }
-        self.ask_titled_with(
+        if request.requested_schema.is_some() && request.url.is_some() {
+            return Err(invalid(
+                "elicitation cannot specify both requestedSchema and url".into(),
+            ));
+        }
+        let form = match request.requested_schema {
+            Some(schema) => {
+                validate_requested_schema(&schema).map_err(invalid)?;
+                Some(FormRequest {
+                    requested_schema: schema,
+                })
+            }
+            None => None,
+        };
+        let url = match request.url {
+            Some(raw) => {
+                let validated = validate_elicitation_url(&raw).map_err(invalid)?;
+                Some(UrlRequest { url: validated })
+            }
+            None => None,
+        };
+        self.ask_payload(
             host,
             request.session_id,
             request.title.as_deref(),
             &request.message,
             request.asked_by,
             None,
+            form,
+            url,
             timeout,
         )
         .await
@@ -221,11 +249,14 @@ impl Questions {
         input: Option<InputRequest>,
         timeout: Duration,
     ) -> Result<Answer, RpcError> {
-        self.ask_titled_with(host, session_id, None, message, asked_by, input, timeout)
-            .await
+        self.ask_payload(
+            host, session_id, None, message, asked_by, input, None, None, timeout,
+        )
+        .await
     }
 
-    async fn ask_titled_with(
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_payload(
         &self,
         host: &dyn QuestionsHost,
         session_id: SessionId,
@@ -233,6 +264,8 @@ impl Questions {
         message: &str,
         asked_by: Asker,
         input: Option<InputRequest>,
+        form: Option<FormRequest>,
+        url: Option<UrlRequest>,
         timeout: Duration,
     ) -> Result<Answer, RpcError> {
         let title = title.map(str::trim);
@@ -251,19 +284,26 @@ impl Questions {
                 "message must be 1 to {MAX_MESSAGE_CHARS} characters"
             )));
         }
+        let kind = if input.is_some() {
+            ElicitationKind::Input
+        } else if form.is_some() {
+            ElicitationKind::Form
+        } else if url.is_some() {
+            ElicitationKind::Url
+        } else {
+            ElicitationKind::Confirm
+        };
         let now = unix_millis();
         let elicitation = Elicitation {
             id: new_uuid_v4().map_err(internal)?,
             session_id,
-            kind: if input.is_some() {
-                ElicitationKind::Input
-            } else {
-                ElicitationKind::Confirm
-            },
+            kind,
             asked_by,
             title: title.map(str::to_owned),
             message: message.to_owned(),
             input,
+            form,
+            url,
             created_at: now,
             expires_at: expiry(now, timeout),
         };
@@ -285,10 +325,11 @@ impl Questions {
         };
         log::info!(
             "event=elicitation.requested id={id} kind={} asked_by={}",
-            if elicitation.input.is_some() {
-                "input"
-            } else {
-                "confirm"
+            match elicitation.kind {
+                ElicitationKind::Input => "input",
+                ElicitationKind::Form => "form",
+                ElicitationKind::Url => "url",
+                ElicitationKind::Confirm => "confirm",
             },
             match asked_by {
                 Asker::Agent => "agent",
@@ -335,22 +376,62 @@ impl Questions {
         let not_pending = || MethodError::new(NOT_PENDING, "already answered, or no longer asked");
         let asked = self.pending.get(id).ok_or_else(not_pending)?;
         let action = ElicitationAction::from(answer);
-        let values = match (&asked.input, action, reply) {
-            (Some(input), ElicitationAction::Accept, reply) => {
-                Some(input_values(host, id, input, reply)?)
+        let (values, content) = match (asked.kind, action, reply) {
+            (ElicitationKind::Input, ElicitationAction::Accept, reply) => {
+                let input = asked.input.as_ref().ok_or_else(|| {
+                    MethodError::new(BAD_INPUT, "missing input descriptor on pending elicitation")
+                })?;
+                (Some(input_values(host, id, input, reply)?), None)
             }
-            (None, _, Reply::Sealed(_) | Reply::Values(_)) => {
+            (ElicitationKind::Form, ElicitationAction::Accept, Reply::Content(content)) => {
+                let form = asked.form.as_ref().ok_or_else(|| {
+                    MethodError::new(BAD_INPUT, "missing form schema on pending elicitation")
+                })?;
+                validate_form_content(&form.requested_schema, &content)
+                    .map_err(|why| MethodError::new(BAD_INPUT, why))?;
+                (None, Some(content))
+            }
+            (ElicitationKind::Form, ElicitationAction::Accept, _) => {
                 return Err(MethodError::new(
                     BAD_INPUT,
-                    "a yes-or-no answer carries no values",
+                    "an accepted form elicitation requires content matching requestedSchema",
                 ));
             }
-            // A Decline needs nothing, and what came with it is dropped unread.
-            _ => None,
+            (
+                ElicitationKind::Confirm | ElicitationKind::Url,
+                _,
+                Reply::Sealed(_) | Reply::Values(_) | Reply::Content(_),
+            ) => {
+                return Err(MethodError::new(
+                    BAD_INPUT,
+                    "this elicitation carries no form values",
+                ));
+            }
+            (ElicitationKind::Input, _, Reply::Content(_)) => {
+                return Err(MethodError::new(
+                    BAD_INPUT,
+                    "a sealed input elicitation does not accept plaintext content",
+                ));
+            }
+            (ElicitationKind::Form, _, Reply::Sealed(_) | Reply::Values(_)) => {
+                return Err(MethodError::new(
+                    BAD_INPUT,
+                    "a form elicitation expects structured content, not sealed input",
+                ));
+            }
+            // A Decline needs nothing, and any bare answer settles cleanly.
+            _ => (None, None),
         };
         let elicitation = self
             .pending
-            .settle_with(id, Settled { action, values })
+            .settle_with(
+                id,
+                Settled {
+                    action,
+                    values,
+                    content,
+                },
+            )
             .ok_or_else(not_pending)?;
         publish_resolved(host, &elicitation, action);
         Ok(())
@@ -413,6 +494,7 @@ fn input_values(
     let bad = |why: &str| MethodError::new(BAD_INPUT, why);
     let values: Values = match reply {
         Reply::Bare => return Err(bad("an answer to a form carries its values")),
+        Reply::Content(_) => return Err(bad("a sealed input elicitation does not accept plaintext content")),
         Reply::Values(values) => values
             .into_iter()
             .map(|(field, value)| (field, Zeroizing::new(value)))
@@ -563,7 +645,17 @@ impl Extension for QuestionsExtension {
                 let answering = Arc::clone(&answering);
                 let host = Arc::clone(&host);
                 async move {
-                    let reply = request.values.map_or(Reply::Bare, Reply::Values);
+                    let reply = match (request.values, request.content) {
+                        (Some(_), Some(_)) => {
+                            return Err(axo_ipc::rpc_error(MethodError::new(
+                                BAD_INPUT,
+                                "resolve cannot include both values and content",
+                            )));
+                        }
+                        (Some(values), None) => Reply::Values(values),
+                        (None, Some(content)) => Reply::Content(content),
+                        (None, None) => Reply::Bare,
+                    };
                     answering
                         .resolve(
                             host.as_ref(),
@@ -658,6 +750,8 @@ mod tests {
             title: None,
             message: "Go?".into(),
             input: None,
+            form: None,
+            url: None,
             created_at: 1,
             expires_at: 2,
         }
@@ -882,6 +976,8 @@ mod tests {
                         title: Some("Release approval".into()),
                         message: "Deploy the relay only? No mail or billing changes.".into(),
                         asked_by: Asker::Agent,
+                        requested_schema: None,
+                        url: None,
                     },
                     Duration::from_secs(10),
                 )
@@ -927,6 +1023,8 @@ mod tests {
                         title: Some(title),
                         message: "Proceed?".into(),
                         asked_by: Asker::Agent,
+                        requested_schema: None,
+                        url: None,
                     },
                     Duration::from_secs(1),
                 )
@@ -1161,5 +1259,157 @@ mod tests {
             waiting.push(elicitations.open(elicitation(&index.to_string())).unwrap());
         }
         assert!(elicitations.open(elicitation("one more")).is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_form_elicitation_validates_and_returns_content() {
+        let shared = asking();
+        let asking = Arc::clone(&shared);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["staging", "prod"] },
+                "confirm": { "type": "boolean" }
+            },
+            "required": ["target", "confirm"]
+        });
+        let task = tokio::spawn(async move {
+            asking
+                .0
+                .request(
+                    &asking.1,
+                    RequestElicitation {
+                        session_id: SessionId::from_u128(1),
+                        title: Some("Deploy options".into()),
+                        message: "Choose deployment target".into(),
+                        asked_by: Asker::Agent,
+                        requested_schema: Some(schema),
+                        url: None,
+                    },
+                    Duration::from_secs(10),
+                )
+                .await
+        });
+        let id = first_pending(&shared.0).await;
+        let pending = shared.0.pending().pop().unwrap();
+        assert_eq!(pending.kind, ElicitationKind::Form);
+        assert!(pending.form.is_some());
+
+        // Pi cannot self-approve structured form elicitations.
+        assert!(
+            shared
+                .0
+                .resolve_pi_agent_question(
+                    &shared.1,
+                    SessionId::from_u128(1),
+                    &id,
+                    ElicitationAction::Accept
+                )
+                .is_err()
+        );
+
+        // Missing or invalid fields return BAD_INPUT and keep the request pending.
+        let bad = serde_json::from_value::<ElicitationContent>(serde_json::json!({
+            "target": "dev",
+            "confirm": true
+        }))
+        .unwrap();
+        let err = shared
+            .0
+            .resolve(
+                &shared.1,
+                &id,
+                ElicitationAnswer::Accept,
+                Reply::Content(bad),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, BAD_INPUT);
+        assert_eq!(shared.0.pending().len(), 1);
+
+        // Valid content settles and is returned to the caller.
+        let good = serde_json::from_value::<ElicitationContent>(serde_json::json!({
+            "target": "staging",
+            "confirm": true
+        }))
+        .unwrap();
+        shared
+            .0
+            .resolve(
+                &shared.1,
+                &id,
+                ElicitationAnswer::Accept,
+                Reply::Content(good.clone()),
+            )
+            .unwrap();
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome.action, ElicitationAction::Accept);
+        assert_eq!(outcome.content, Some(good));
+    }
+
+    #[tokio::test]
+    async fn mcp_url_elicitation_requires_https_and_human_answer() {
+        let shared = asking();
+        // Non-https URLs are refused before publishing.
+        let rejected = shared
+            .0
+            .request(
+                &shared.1,
+                RequestElicitation {
+                    session_id: SessionId::from_u128(1),
+                    title: None,
+                    message: "Sign in".into(),
+                    asked_by: Asker::Agent,
+                    requested_schema: None,
+                    url: Some("javascript:alert(1)".into()),
+                },
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(rejected.is_err());
+
+        let asking = Arc::clone(&shared);
+        let task = tokio::spawn(async move {
+            asking
+                .0
+                .request(
+                    &asking.1,
+                    RequestElicitation {
+                        session_id: SessionId::from_u128(1),
+                        title: Some("Connect GitHub".into()),
+                        message: "Open GitHub OAuth to connect your account.".into(),
+                        asked_by: Asker::Agent,
+                        requested_schema: None,
+                        url: Some("https://github.com/login/oauth/authorize".into()),
+                    },
+                    Duration::from_secs(10),
+                )
+                .await
+        });
+        let id = first_pending(&shared.0).await;
+        let pending = shared.0.pending().pop().unwrap();
+        assert_eq!(pending.kind, ElicitationKind::Url);
+        assert_eq!(
+            pending.url.as_ref().map(|u| u.url.as_str()),
+            Some("https://github.com/login/oauth/authorize")
+        );
+        // Pi cannot self-approve URL elicitations.
+        assert!(
+            shared
+                .0
+                .resolve_pi_agent_question(
+                    &shared.1,
+                    SessionId::from_u128(1),
+                    &id,
+                    ElicitationAction::Accept
+                )
+                .is_err()
+        );
+        shared
+            .0
+            .resolve(&shared.1, &id, ElicitationAnswer::Accept, Reply::Bare)
+            .unwrap();
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome.action, ElicitationAction::Accept);
+        assert_eq!(outcome.content, None);
     }
 }

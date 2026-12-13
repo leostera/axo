@@ -10,7 +10,7 @@ import { WidgetFrame } from "./widget-frame.tsx";
 import { webviewRoute } from "@axo/protocol";
 import type { ToolGroupPlace } from "./tool-groups.ts";
 import { noteRender } from "./render-count.ts";
-import type { InputFieldKind } from "@axo/protocol";
+import type { ElicitationContent, InputFieldKind, McpFormProperty } from "@axo/protocol";
 
 // Most chats contain no equations. Load the typesetter and its local fonts on first use.
 const Typeset = lazy(() => import("./typeset.tsx").catch(() => ({ default: ({ source }: { source: string }) => <>{source}</> })));
@@ -304,10 +304,12 @@ export function ElicitationCard({ question, canAnswer, onAnswer, inline = false 
   inline?: boolean;
   question: AskedQuestion;
   canAnswer: boolean;
-  onAnswer: (action: "accept" | "decline", values?: Record<string, string>) => void;
+  onAnswer: (action: "accept" | "decline", values?: Record<string, string>, content?: ElicitationContent) => void;
 }) {
   const { elicitation, answering } = question;
   if (elicitation.kind === "input" && elicitation.input) return <InputCard question={question} canAnswer={canAnswer} onAnswer={onAnswer} />;
+  if (elicitation.kind === "form" && elicitation.form) return <FormCard question={question} canAnswer={canAnswer} onAnswer={onAnswer} />;
+  if (elicitation.kind === "url" && elicitation.url) return <UrlCard question={question} canAnswer={canAnswer} onAnswer={onAnswer} />;
   const disabled = !canAnswer || answering !== null;
   // Axo's computer-use gate asks before an action it stopped; only axod's own tools can say so.
   const title = elicitation.askedBy === "computerUse" ? "Axo asks before acting on your Mac" : "The agent asks you";
@@ -398,6 +400,232 @@ function InputCard({ question, canAnswer, onAnswer }: {
         <button type="button" className="elicitation-button" disabled={disabled} onClick={() => onAnswer("decline")}>Cancel</button>
       </div>
     </form>
+  );
+}
+
+function enumOptionsOf(prop: McpFormProperty): Array<{ value: string; label: string }> | null {
+  if (prop.type === "string") {
+    if (prop.oneOf) return prop.oneOf.map(o => ({ value: o.const, label: o.title ?? o.const }));
+    if (prop.enum) return prop.enum.map((v, i) => ({ value: v, label: prop.enumNames?.[i] ?? v }));
+    return null;
+  }
+  if (prop.type === "array") {
+    if ("anyOf" in prop.items && Array.isArray(prop.items.anyOf)) {
+      return (prop.items.anyOf as Array<{ const: string; title?: string }>).map(o => ({ value: o.const, label: o.title ?? o.const }));
+    }
+    if ("enum" in prop.items && Array.isArray(prop.items.enum)) {
+      return (prop.items.enum as string[]).map(v => ({ value: v, label: v }));
+    }
+  }
+  return null;
+}
+
+/** Standard MCP form-mode elicitation card (`requestedSchema` flat primitive fields). */
+function FormCard({ question, canAnswer, onAnswer }: {
+  question: AskedQuestion;
+  canAnswer: boolean;
+  onAnswer: (action: "accept" | "decline", values?: Record<string, string>, content?: ElicitationContent) => void;
+}) {
+  const { elicitation, answering } = question;
+  const schema = elicitation.form!.requestedSchema;
+  const entries = Object.entries(schema.properties);
+  const required = new Set(schema.required ?? []);
+  const [draft, setDraft] = useState<Record<string, unknown>>(() => {
+    const initial: Record<string, unknown> = {};
+    for (const [key, prop] of entries) {
+      if (prop.default !== undefined) initial[key] = prop.default;
+      else if (prop.type === "boolean") initial[key] = false;
+      else if (prop.type === "array") initial[key] = [];
+      else initial[key] = "";
+    }
+    return initial;
+  });
+  const disabled = !canAnswer || answering !== null;
+  const title = elicitation.title || "The agent requests details";
+
+  const buildContent = (): ElicitationContent | null => {
+    const content: ElicitationContent = {};
+    for (const [key, prop] of entries) {
+      const raw = draft[key];
+      const isRequired = required.has(key);
+      if (prop.type === "boolean") {
+        content[key] = Boolean(raw);
+      } else if (prop.type === "array") {
+        const arr = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
+        if (isRequired && arr.length === 0) return null;
+        if (prop.minItems !== undefined && arr.length < prop.minItems) return null;
+        if (prop.maxItems !== undefined && arr.length > prop.maxItems) return null;
+        if (arr.length > 0 || isRequired) content[key] = arr;
+      } else if (prop.type === "number" || prop.type === "integer") {
+        const str = String(raw ?? "").trim();
+        if (!str) {
+          if (isRequired) return null;
+          continue;
+        }
+        const n = Number(str);
+        if (!Number.isFinite(n)) return null;
+        if (prop.type === "integer" && !Number.isInteger(n)) return null;
+        if (prop.minimum !== undefined && n < prop.minimum) return null;
+        if (prop.maximum !== undefined && n > prop.maximum) return null;
+        content[key] = n;
+      } else {
+        const str = String(raw ?? "");
+        if (!str) {
+          if (isRequired) return null;
+          continue;
+        }
+        if (prop.minLength !== undefined && str.length < prop.minLength) return null;
+        if (prop.maxLength !== undefined && str.length > prop.maxLength) return null;
+        content[key] = str;
+      }
+    }
+    return content;
+  };
+
+  const validContent = buildContent();
+
+  return (
+    <form
+      className="tool-card elicitation-card"
+      aria-label={title}
+      onSubmit={event => {
+        event.preventDefault();
+        if (disabled || !validContent) return;
+        onAnswer("accept", undefined, validContent);
+      }}
+    >
+      <div className="tool-heading">
+        <Icon name="question" size={18} />
+        <span className="tool-name">{title}</span>
+        {answering ? <span className="spinner" aria-hidden="true" /> : null}
+      </div>
+      <p className="elicitation-message">{elicitation.message}</p>
+      {entries.map(([key, prop]) => {
+        const label = prop.title || key;
+        const isReq = required.has(key);
+        const options = enumOptionsOf(prop);
+        if (prop.type === "boolean") {
+          return (
+            <label key={key} className="elicitation-field">
+              <input
+                type="checkbox"
+                name={key}
+                disabled={disabled}
+                checked={Boolean(draft[key])}
+                onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.checked }))}
+              />
+              <span>{label}{prop.description ? ` — ${prop.description}` : ""}</span>
+            </label>
+          );
+        }
+        if (prop.type === "array" && options) {
+          const selected = Array.isArray(draft[key]) ? (draft[key] as string[]) : [];
+          return (
+            <fieldset key={key} className="elicitation-field">
+              <legend>{label}{isReq ? " *" : ""}</legend>
+              {options.map(opt => (
+                <label key={opt.value}>
+                  <input
+                    type="checkbox"
+                    disabled={disabled}
+                    checked={selected.includes(opt.value)}
+                    onChange={event => {
+                      const next = event.target.checked
+                        ? [...selected, opt.value]
+                        : selected.filter(v => v !== opt.value);
+                      setDraft(cur => ({ ...cur, [key]: next }));
+                    }}
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              ))}
+            </fieldset>
+          );
+        }
+        if (prop.type === "string" && options) {
+          return (
+            <label key={key} className="elicitation-field">
+              <span>{label}{isReq ? " *" : ""}</span>
+              <select
+                name={key}
+                disabled={disabled}
+                required={isReq}
+                value={String(draft[key] ?? "")}
+                onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.value }))}
+              >
+                <option value="">Select…</option>
+                {options.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+              </select>
+            </label>
+          );
+        }
+        const inputType = prop.type === "number" || prop.type === "integer"
+          ? "number"
+          : prop.type === "string" && prop.format === "email"
+            ? "email"
+            : prop.type === "string" && prop.format === "uri"
+              ? "url"
+              : prop.type === "string" && prop.format === "date"
+                ? "date"
+                : prop.type === "string" && prop.format === "date-time"
+                  ? "datetime-local"
+                  : "text";
+        return (
+          <label key={key} className="elicitation-field">
+            <span>{label}{isReq ? " *" : ""}</span>
+            <input
+              name={key}
+              type={inputType}
+              step={prop.type === "integer" ? "1" : prop.type === "number" ? "any" : undefined}
+              min={prop.type === "number" || prop.type === "integer" ? prop.minimum : undefined}
+              max={prop.type === "number" || prop.type === "integer" ? prop.maximum : undefined}
+              minLength={prop.type === "string" ? prop.minLength : undefined}
+              maxLength={prop.type === "string" ? (prop.maxLength ?? 2000) : undefined}
+              placeholder={prop.description}
+              required={isReq}
+              disabled={disabled}
+              value={String(draft[key] ?? "")}
+              onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.value }))}
+            />
+          </label>
+        );
+      })}
+      <div className="elicitation-actions">
+        <button type="submit" className="elicitation-button primary" disabled={disabled || !validContent}>Submit</button>
+        <button type="button" className="elicitation-button" disabled={disabled} onClick={() => onAnswer("decline")}>Decline</button>
+      </div>
+    </form>
+  );
+}
+
+/** Standard MCP URL-mode elicitation card: shows verified origin and opens out-of-band link. */
+function UrlCard({ question, canAnswer, onAnswer }: {
+  question: AskedQuestion;
+  canAnswer: boolean;
+  onAnswer: (action: "accept" | "decline", values?: Record<string, string>, content?: ElicitationContent) => void;
+}) {
+  const { elicitation, answering } = question;
+  const targetUrl = elicitation.url!.url;
+  const origin = (() => { try { return new URL(targetUrl).origin; } catch { return targetUrl; } })();
+  const disabled = !canAnswer || answering !== null;
+  const title = elicitation.title || "External action required";
+  return (
+    <div className="tool-card elicitation-card" role="group" aria-label={title}>
+      <div className="tool-heading">
+        <Icon name="question" size={18} />
+        <span className="tool-name">{title}</span>
+        {answering ? <span className="spinner" aria-hidden="true" /> : null}
+      </div>
+      <p className="elicitation-message">{elicitation.message}</p>
+      <p className="elicitation-place">
+        <strong>{origin}</strong>
+        <span><a href={targetUrl} target="_blank" rel="noopener noreferrer">Open link</a></span>
+      </p>
+      <div className="elicitation-actions">
+        <button type="button" className="elicitation-button primary" disabled={disabled} onClick={() => onAnswer("accept")}>Done</button>
+        <button type="button" className="elicitation-button" disabled={disabled} onClick={() => onAnswer("decline")}>Decline</button>
+      </div>
+    </div>
   );
 }
 

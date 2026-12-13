@@ -233,6 +233,8 @@ impl Computer {
                 title: None,
                 message,
                 input: None,
+                form: None,
+                url: None,
                 created_at,
                 expires_at: created_at + request.timeout_ms,
             };

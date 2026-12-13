@@ -23,6 +23,12 @@ export const ELICITATION_LIMITS = {
   pendingPerHost: 32,
   /** How long one waits for an answer before it is cancelled. */
   timeoutMs: 5 * 60_000,
+  /** Standard MCP form-mode limits. */
+  maxFormProperties: 16,
+  maxFormStringChars: 2_000,
+  maxFormArrayItems: 64,
+  /** Standard MCP URL-mode limit. */
+  maxUrlChars: 2_048,
 } as const;
 
 export const ELICITATION_ERRORS = {
@@ -87,13 +93,125 @@ export const deviceProofSchema = z.object({
 }).strict();
 export type DeviceProof = z.infer<typeof deviceProofSchema>;
 
-/** What the person is asked: yes or no, or values for a form's fields. */
+/** Validates an MCP URL-mode target URL: strict https:// with host and no embedded credentials. */
+export function isValidElicitationUrl(raw: string): boolean {
+  const url = raw.trim();
+  if (!url || url.length > ELICITATION_LIMITS.maxUrlChars) return false;
+  if (/[\u0000-\u0020\u007f-\u009f]/.test(url)) return false;
+  if (!url.startsWith("https://")) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname.length > 0 && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+export const elicitationUrlSchema = z.string().min(1).max(ELICITATION_LIMITS.maxUrlChars).refine(isValidElicitationUrl, "url must be an https:// URL without credentials");
+
+const enumOptionObjectSchema = z.object({
+  const: z.string(),
+  title: z.string().optional(),
+});
+
+export const mcpFormPropertySchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("string"),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    minLength: z.number().int().nonnegative().optional(),
+    maxLength: z.number().int().nonnegative().optional(),
+    format: z.enum(["email", "uri", "date", "date-time"]).optional(),
+    default: z.string().optional(),
+    enum: z.array(z.string()).min(1).optional(),
+    enumNames: z.array(z.string()).optional(),
+    oneOf: z.array(enumOptionObjectSchema).min(1).optional(),
+  }),
+  z.object({
+    type: z.literal("number"),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    minimum: z.number().finite().optional(),
+    maximum: z.number().finite().optional(),
+    default: z.number().finite().optional(),
+  }),
+  z.object({
+    type: z.literal("integer"),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    minimum: z.number().int().optional(),
+    maximum: z.number().int().optional(),
+    default: z.number().int().optional(),
+  }),
+  z.object({
+    type: z.literal("boolean"),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    default: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("array"),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    minItems: z.number().int().nonnegative().optional(),
+    maxItems: z.number().int().nonnegative().optional(),
+    default: z.array(z.string()).optional(),
+    items: z.union([
+      z.object({ type: z.literal("string").optional(), enum: z.array(z.string()).min(1) }),
+      z.object({ anyOf: z.array(enumOptionObjectSchema).min(1) }),
+    ]),
+  }),
+]);
+export type McpFormProperty = z.infer<typeof mcpFormPropertySchema>;
+
+export const mcpRequestedSchema = z.object({
+  $schema: z.string().optional(),
+  type: z.literal("object"),
+  properties: z.record(z.string().min(1).max(64), mcpFormPropertySchema).refine(
+    (props) => Object.keys(props).length >= 1 && Object.keys(props).length <= ELICITATION_LIMITS.maxFormProperties,
+    `requestedSchema.properties must have 1 to ${ELICITATION_LIMITS.maxFormProperties} fields`,
+  ),
+  required: z.array(z.string()).optional(),
+}).superRefine((schema, ctx) => {
+  for (const name of schema.required ?? []) {
+    if (!(name in schema.properties)) {
+      ctx.addIssue({ code: "custom", message: `required names unknown property ${name}` });
+    }
+  }
+});
+export type McpRequestedSchema = z.infer<typeof mcpRequestedSchema>;
+
+export const formRequestSchema = z.object({
+  requestedSchema: mcpRequestedSchema,
+}).strict();
+export type FormRequest = z.infer<typeof formRequestSchema>;
+
+export const urlRequestSchema = z.object({
+  url: elicitationUrlSchema,
+}).strict();
+export type UrlRequest = z.infer<typeof urlRequestSchema>;
+
+export const elicitationPrimitiveValueSchema = z.union([
+  z.string().max(ELICITATION_LIMITS.maxFormStringChars),
+  z.number().finite(),
+  z.boolean(),
+  z.array(z.string().max(ELICITATION_LIMITS.maxFormStringChars)).max(ELICITATION_LIMITS.maxFormArrayItems),
+]);
+export type ElicitationPrimitiveValue = z.infer<typeof elicitationPrimitiveValueSchema>;
+
+export const elicitationContentSchema = z.record(
+  z.string().min(1).max(64),
+  elicitationPrimitiveValueSchema,
+);
+export type ElicitationContent = z.infer<typeof elicitationContentSchema>;
+
+/** What the person is asked: yes or no, a structured MCP form, an out-of-band MCP URL, or sealed values. */
 export const elicitationTitleSchema = z.string().trim().min(1).max(60).regex(/^[^\u0000-\u001f\u007f-\u009f]+$/u);
 
 export const elicitationSchema = z.object({
   id: z.uuid(),
   sessionId: sessionIdSchema,
-  kind: z.enum(["confirm", "input"]),
+  kind: z.enum(["confirm", "input", "form", "url"]),
   /**
    * Who asks: the agent, in its own words, or Axo's computer-use gate, describing what it is
    * about to do. axod lets only its own `axod mcp` ask as a tool. Absent from an older axod.
@@ -104,6 +222,10 @@ export const elicitationSchema = z.object({
   message: z.string().min(1).max(ELICITATION_LIMITS.messageChars),
   /** For `input`: the fields, where they go, and the key to seal them to. */
   input: inputRequestSchema.optional(),
+  /** For `form`: standard MCP flat JSON Schema (`requestedSchema`). */
+  form: formRequestSchema.optional(),
+  /** For `url`: standard MCP out-of-band `https://` URL. */
+  url: urlRequestSchema.optional(),
   /** Unix milliseconds. */
   createdAt: z.number().int().nonnegative(),
   expiresAt: z.number().int().nonnegative(),
@@ -131,6 +253,8 @@ export const clientElicitationResolveParamsSchema = z.object({
   action: elicitationAnswerSchema,
   /** An accepted input request's values, sealed to the Mac: the cloud never reads them. */
   sealed: sealedSchema.optional(),
+  /** Standard MCP form-mode accepted field values. */
+  content: elicitationContentSchema.optional(),
   device: deviceProofSchema.optional(),
 }).strict();
 /** The answer as HostDO hands it to the Mac. */
@@ -139,6 +263,7 @@ export const hostElicitationResolveParamsSchema = z.object({
   elicitationId: z.uuid(),
   action: elicitationAnswerSchema,
   sealed: sealedSchema.optional(),
+  content: elicitationContentSchema.optional(),
   device: deviceProofSchema.optional(),
 }).strict();
 export const elicitationResolveResultSchema = z.object({ resolved: z.literal(true) }).strict();

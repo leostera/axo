@@ -7,6 +7,17 @@ public struct Elicitation: Decodable, Equatable, Hashable, Sendable, Identifiabl
     case confirm
     /// Values the agent must not see, for a form on the Mac (RFD0029): sealed to its key.
     case input
+    /// Standard MCP form-mode elicitation (`requestedSchema`).
+    case form
+    /// Standard MCP URL-mode elicitation (`https://` out-of-band link).
+    case url
+  }
+
+  public struct UrlRequest: Decodable, Equatable, Hashable, Sendable {
+    public let url: String
+    public init(url: String) {
+      self.url = url
+    }
   }
 
   /// Who asks: the agent, in its own words, or Axo's computer-use gate, describing what it is about
@@ -26,12 +37,14 @@ public struct Elicitation: Decodable, Equatable, Hashable, Sendable, Identifiabl
   public let message: String
   /// For `input`: the fields, where they go, and the key to seal them to.
   public let input: InputRequest?
+  /// For `url`: standard MCP out-of-band `https://` URL.
+  public let url: UrlRequest?
   /// Unix milliseconds.
   public let createdAt: Int64
   public let expiresAt: Int64
 
   public init(
-    id: String, sessionId: SessionID, kind: Kind = .confirm, askedBy: Asker = .agent, message: String, title: String? = nil, input: InputRequest? = nil,
+    id: String, sessionId: SessionID, kind: Kind = .confirm, askedBy: Asker = .agent, message: String, title: String? = nil, input: InputRequest? = nil, url: UrlRequest? = nil,
     createdAt: Int64, expiresAt: Int64
   ) {
     self.id = id
@@ -41,12 +54,13 @@ public struct Elicitation: Decodable, Equatable, Hashable, Sendable, Identifiabl
     self.title = title
     self.message = message
     self.input = input
+    self.url = url
     self.createdAt = createdAt
     self.expiresAt = expiresAt
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, sessionId, kind, askedBy, title, message, input, createdAt, expiresAt
+    case id, sessionId, kind, askedBy, title, message, input, url, createdAt, expiresAt
   }
 
   /// An older axod sends no `askedBy`: its questions are all the agent's.
@@ -59,6 +73,7 @@ public struct Elicitation: Decodable, Equatable, Hashable, Sendable, Identifiabl
     title = try container.decodeIfPresent(String.self, forKey: .title)
     message = try container.decode(String.self, forKey: .message)
     input = try container.decodeIfPresent(InputRequest.self, forKey: .input)
+    url = try container.decodeIfPresent(UrlRequest.self, forKey: .url)
     createdAt = try container.decode(Int64.self, forKey: .createdAt)
     expiresAt = try container.decode(Int64.self, forKey: .expiresAt)
   }

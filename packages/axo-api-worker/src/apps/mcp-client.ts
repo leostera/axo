@@ -1,7 +1,13 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ErrorCode, McpError as SdkMcpError } from "@modelcontextprotocol/sdk/types.js";
+import { ElicitRequestSchema, ErrorCode, McpError as SdkMcpError } from "@modelcontextprotocol/sdk/types.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker-provider.js";
+import {
+  isValidElicitationUrl,
+  mcpRequestedSchema,
+  type ElicitationContent,
+  type McpRequestedSchema,
+} from "@axo/protocol";
 import { z } from "zod";
 
 /**
@@ -43,6 +49,25 @@ export class McpError extends Error {
   }
 }
 
+/** Standard MCP elicitation request (`elicitation/create`) received from a server. */
+export type McpElicitRequest =
+  | { mode: "form"; message: string; requestedSchema: McpRequestedSchema }
+  | { mode: "url"; message: string; url: string; elicitationId: string };
+
+/** Standard MCP elicitation response returned to the server. */
+export type McpElicitResult = {
+  action: "accept" | "decline" | "cancel";
+  content?: ElicitationContent;
+};
+
+export type InitializeOptions = {
+  /**
+   * When provided, advertises MCP `capabilities.elicitation: { form: {}, url: {} }` and routes
+   * server→client `elicitation/create` requests through this human-only handler.
+   */
+  onElicit?: (request: McpElicitRequest) => Promise<McpElicitResult>;
+};
+
 /** `icons` are the srcs of the icons the server named for itself in `initialize`, if any. */
 export type McpSession = { url: string; token: string | null; client: Client; icons?: string[]; requests: Map<string, AbortSignal> };
 const SCOPE_META = "dev.leostera.axo.scope";
@@ -50,10 +75,46 @@ const SCOPE_META = "dev.leostera.axo.scope";
 /** Any JSON-RPC result, as the server sent it. */
 const anyResult = z.looseObject({});
 
-export async function initialize(url: string, token: string | null, fetcher: typeof fetch = fetch): Promise<McpSession> {
-  const client = new Client({ name: "Axo", version: "1" }, { capabilities: {}, jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
+export async function initialize(
+  url: string,
+  token: string | null,
+  fetcher: typeof fetch = fetch,
+  options?: InitializeOptions,
+): Promise<McpSession> {
+  const onElicit = options?.onElicit;
+  const capabilities = onElicit ? { elicitation: { form: {}, url: {} } } : {};
+  const client = new Client({ name: "Axo", version: "1" }, { capabilities, jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
+  if (onElicit) {
+    client.setRequestHandler(ElicitRequestSchema, async (request) => {
+      const params = request.params;
+      if (params.mode === "url") {
+        if (!isValidElicitationUrl(params.url)) {
+          throw new SdkMcpError(ErrorCode.InvalidParams, "elicitation url must be an https:// URL without credentials");
+        }
+        const outcome = await onElicit({
+          mode: "url",
+          message: params.message,
+          url: params.url.trim(),
+          elicitationId: params.elicitationId,
+        });
+        return { action: outcome.action };
+      }
+      const parsedSchema = mcpRequestedSchema.safeParse(params.requestedSchema);
+      if (!parsedSchema.success) {
+        throw new SdkMcpError(ErrorCode.InvalidParams, "requestedSchema must be a valid flat MCP primitive object schema");
+      }
+      const outcome = await onElicit({
+        mode: "form",
+        message: params.message,
+        requestedSchema: parsedSchema.data,
+      });
+      return outcome.action === "accept" && outcome.content
+        ? { action: "accept", content: outcome.content }
+        : { action: outcome.action };
+    });
+  }
   const requests = new Map<string, AbortSignal>();
-  const transport = new StreamableHTTPClientTransport(new URL(url), { fetch: guarded(token, fetcher, requests) });
+  const transport = new StreamableHTTPClientTransport(new URL(url), { fetch: guarded(token, fetcher, requests, Boolean(onElicit)) });
   await sdk("initialize", () => client.connect(transport, { timeout: REQUEST_TIMEOUT_MS }));
   const icons = (client.getServerVersion() as { icons?: Array<{ src?: unknown }> } | undefined)?.icons;
   return {
@@ -110,7 +171,7 @@ async function sdk<T>(method: string, call: () => Promise<T>): Promise<T> {
 }
 
 /** The SDK's fetch: Axo's credential, limits and outcomes on every request it makes. */
-function guarded(token: string | null, fetcher: typeof fetch, requests: Map<string, AbortSignal>): typeof fetch {
+function guarded(token: string | null, fetcher: typeof fetch, requests: Map<string, AbortSignal>, allowInteractiveSse = false): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const method = (init?.method ?? "GET").toUpperCase();
     // No stream of server notifications is held open (see above).
@@ -154,6 +215,9 @@ function guarded(token: string | null, fetcher: typeof fetch, requests: Map<stri
       throw new McpError(-32603, `${label}: HTTP ${response.status}`);
     }
     if (response.status === 202 || !sent) return response;
+    if (allowInteractiveSse && (response.headers.get("Content-Type") ?? "").includes("text/event-stream")) {
+      return streamingSse(response, message!.id!, label);
+    }
     const bytes = await bounded(response);
     // A stream that ended without the request's answer would leave the SDK waiting until its timeout.
     if ((response.headers.get("Content-Type") ?? "").includes("text/event-stream") && !answers(new TextDecoder().decode(bytes), message!.id!)) {
@@ -161,6 +225,58 @@ function guarded(token: string | null, fetcher: typeof fetch, requests: Map<stri
     }
     return new Response(bytes, { status: response.status, headers: response.headers });
   }) as typeof fetch;
+}
+
+/**
+ * Streams an SSE response live to the SDK (so interactive server→client requests such as
+ * `elicitation/create` are answered without deadlocking) while still enforcing `MAX_RESPONSE_BYTES`
+ * and failing fast if the stream closes without answering `id`.
+ */
+function streamingSse(response: Response, id: number | string, label: string): Response {
+  const reader = response.body?.getReader();
+  if (!reader) throw new McpOutcomeUnknown(`${label}: the server sent no response`);
+  let size = 0;
+  let buffer = "";
+  let answered = false;
+  const decoder = new TextDecoder();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer && answers(buffer, id)) answered = true;
+          if (!answered) {
+            controller.error(new McpOutcomeUnknown(`${label}: the server sent no response`));
+            return;
+          }
+          controller.close();
+          return;
+        }
+        size += value.byteLength;
+        if (size > MAX_RESPONSE_BYTES) {
+          await reader.cancel();
+          controller.error(new McpError(-32603, `response is larger than ${MAX_RESPONSE_BYTES} bytes`));
+          return;
+        }
+        if (!answered) {
+          buffer += decoder.decode(value, { stream: true });
+          const sep = Math.max(buffer.lastIndexOf("\n\n"), buffer.lastIndexOf("\r\n\r\n"));
+          if (sep !== -1) {
+            if (answers(buffer.slice(0, sep + 4), id)) answered = true;
+            buffer = buffer.slice(sep + 2);
+          }
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: response.status, headers: response.headers });
 }
 
 type WireMessage = { id?: number | string; method?: string; params?: { _meta?: Record<string, unknown> } };

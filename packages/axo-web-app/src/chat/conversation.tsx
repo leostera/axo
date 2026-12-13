@@ -349,7 +349,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
           <HoldRow.Provider value={holdRow}><ConversationRows feed={feed} hiddenTop={hiddenTop} dismiss={dismiss} /></HoldRow.Provider>
           {requests.map(question => <ElicitationCard inline key={question.elicitation.id} question={question}
             canAnswer={online && !chat?.cached && workbench.link === "connected"}
-            onAnswer={(action, values) => void workbench.answerQuestion(question.elicitation.id, action, values)} />)}
+            onAnswer={(action, values, content) => void workbench.answerQuestion(question.elicitation.id, action, values, content)} />)}
           {preview ? <PendingView prompt={{ id: "submitting", text: workbench.draft(), files: workbench.attachments().map(file => file.name), state: "sending", mine: true, delivery: "interrupt" }} onDismiss={() => {}} /> : null}
           {(working || awaitingReply) ? (
             <div className="agent-activity" data-testid="agent-activity">

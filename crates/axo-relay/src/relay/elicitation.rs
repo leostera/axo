@@ -24,6 +24,8 @@ struct ResolveElicitation {
     #[serde(default)]
     sealed: Option<axo_protocol::elicitation::Sealed>,
     #[serde(default)]
+    content: Option<axo_protocol::elicitation::ElicitationContent>,
+    #[serde(default)]
     device: Option<axo_protocol::elicitation::DeviceProof>,
 }
 
@@ -49,6 +51,7 @@ pub(super) fn resolve_elicitation(
         elicitation_id: request.elicitation_id,
         answer: request.action,
         sealed: request.sealed,
+        content: request.content,
         device: request.device,
     })
 }
