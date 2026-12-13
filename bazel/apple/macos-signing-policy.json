@@ -12,6 +12,6 @@
     "Contents/Frameworks/RiveRuntime.framework"
   ],
   "entitlements": {
-    ".": "../../apple/AxoMac/AxoMac.entitlements"
+    ".": "../../apple/AxoMac/AxoMac.entitlements.plist"
   }
 }

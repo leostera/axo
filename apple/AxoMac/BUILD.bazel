@@ -142,7 +142,7 @@ macos_application(
 signed_mac_app(
     name = "Axo",
     app = ":AxoApp",
-    entitlements = "AxoMac.entitlements",
+    entitlements = "AxoMac.entitlements.plist",
     identity = MACHINE.signing_identity or "",
 )
 
