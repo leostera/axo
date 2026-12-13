@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.116 (Mac app build 385, axod 130)
+
+- Durable session logs over MCP (`dev.leostera.mcp/sessions`): drafted the RFC 2119 specification, Zod v4 / JSON Schema 2020-12 bundle, and Spock formal model (`specs/sessions/mcp-sessions.spock`), and implemented all 14 `sessions_*` tools across `axod`, `axo-mcp`, and `https://axo.leostera.dev/mcp`.
+- Host-level session log algebra backed by SQLite v11 (`session_metadata`, `session_idempotency`) and Pi JSONL transcripts: `sessions_list`, `sessions_get`, `sessions_create` (log-only, zero compute), `sessions_read`, `sessions_append` (CAS `expectedHead` + `requestId` idempotency), `sessions_delete` (`archive` | `erase`), `sessions_fork`, `sessions_merge` (`append` | `squash`), `sessions_rebase`, `sessions_redact`, `sessions_translate` (`canonical` | `pi-jsonl` | `markdown`), and `sessions_search`.
+- Account-wide fleet `/mcp` adds K-way distributed keyset pagination for `sessions_list`, fleet fan-out for `sessions_search`, cross-host `sessions_merge` and `sessions_rebase`, plus `sessions_share` and `sessions_unshare` backed by `AccountShares` (`/s/<shareId>/<slug>`).
+- Mac app, `axod`/`axo` CLI, Linux runtime (`starbase_2`), and `axo.leostera.dev` web/API/relay are updated; Windows, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.115 (Mac app build 384, axod 129)
 
 - Account-owner visibility for `dev.leostera.mcp/managed-agents`: authenticated account-owner MCP tokens (default `agents:manage` OAuth scope and existing sessions) now see and manage all accessible sessions across every owned Mac (including UI-created sessions), while keeping human-only `input_required` consent strictly `Principal::Person` and preserving per-client isolation under `scope=agents:own`.
