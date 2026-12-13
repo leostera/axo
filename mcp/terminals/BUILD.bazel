@@ -1,0 +1,25 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("//bazel/js:defs.bzl", "node_test")
+
+package(default_visibility = ["//visibility:public"])
+
+js_library(
+    name = "spec",
+    srcs = [
+        "README.md",
+        "specification/draft/terminals.md",
+        "schema/draft/schema.ts",
+        "schema/draft/terminals.schema.json",
+    ],
+)
+
+node_test(
+    name = "schema_test",
+    tests = ["tests/schema.test.ts"],
+    tsx = True,
+    data = [
+        ":spec",
+        "//:node_modules/tsx",
+        "//:node_modules/zod",
+    ],
+)
