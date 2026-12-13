@@ -9,3 +9,12 @@ common --@aspect_rules_ts//ts:default_to_tsc_transpiler
 # Cua's capture crates (axo-computer) compile Swift bridges with `swift build` in their build
 # scripts, which cannot run inside Bazel's macOS sandbox (nested sandbox-exec).
 build --strategy_regexp="^Running Cargo build script (apple-[a-z]+|screencapturekit)"=local
+
+# Tag remote-execution actions with the host OS so REAPI gateways (e.g. CloudBuild)
+# route macOS actions to macOS peers and Linux actions to Linux peers.
+build:macos --remote_default_exec_properties=OSFamily=macos
+build:linux --remote_default_exec_properties=OSFamily=linux
+
+# Optional per-repo/per-checkout overrides (e.g. `build --config=cloud`), ignored when absent.
+try-import %workspace%/../.bazelrc.local
+try-import %workspace%/.bazelrc.local

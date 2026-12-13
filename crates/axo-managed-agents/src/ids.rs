@@ -195,6 +195,14 @@ impl Fingerprint {
         Self(hex_lower(&hasher.finalize()))
     }
 
+    /// Deterministic fingerprint for `dev.leostera.mcp/sessions` keyed operations (§7).
+    pub fn for_session_op(tag: &str, payload: &serde_json::Value) -> Self {
+        let mut hasher = Sha256::new();
+        hash_tagged(&mut hasher, tag);
+        hash_canonical_json(&mut hasher, payload);
+        Self(hex_lower(&hasher.finalize()))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -235,6 +243,38 @@ fn hash_opt_str(hasher: &mut Sha256, opt: Option<&str>) {
         Some(s) => {
             hasher.update([1u8]);
             hash_str(hasher, s);
+        }
+    }
+}
+
+fn hash_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => hasher.update(b"n"),
+        serde_json::Value::Bool(b) => hasher.update(if *b { b"t" } else { b"f" }),
+        serde_json::Value::Number(n) => {
+            hasher.update(b"#");
+            hash_str(hasher, &n.to_string());
+        }
+        serde_json::Value::String(s) => {
+            hasher.update(b"s");
+            hash_str(hasher, s);
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(b"[");
+            hasher.update((items.len() as u64).to_be_bytes());
+            for item in items {
+                hash_canonical_json(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(b"{");
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            hasher.update((keys.len() as u64).to_be_bytes());
+            for k in keys {
+                hash_str(hasher, k);
+                hash_canonical_json(hasher, &map[k]);
+            }
         }
     }
 }

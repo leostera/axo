@@ -24,9 +24,13 @@ export function parseAgentSortSeconds(agent: Record<string, unknown>): number {
   const raw =
     typeof agent.lastActivityAt === "string"
       ? agent.lastActivityAt
-      : typeof agent.createdAt === "string"
-        ? agent.createdAt
-        : "";
+      : typeof agent.lastEntryAt === "string"
+        ? agent.lastEntryAt
+        : typeof agent.updatedAt === "string"
+          ? agent.updatedAt
+          : typeof agent.createdAt === "string"
+            ? agent.createdAt
+            : "";
   const ms = raw ? Date.parse(raw) : NaN;
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
 }

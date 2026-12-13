@@ -73,13 +73,50 @@ const MANAGED_AGENT_TOOLS: &[&str] = &[
     "agents_delete",
 ];
 
+const SESSION_TOOLS: &[&str] = &[
+    "sessions_list",
+    "sessions_get",
+    "sessions_create",
+    "sessions_read",
+    "sessions_append",
+    "sessions_delete",
+    "sessions_fork",
+    "sessions_merge",
+    "sessions_rebase",
+    "sessions_redact",
+    "sessions_translate",
+    "sessions_search",
+];
+
 fn is_managed_agent_tool(name: &str) -> bool {
     MANAGED_AGENT_TOOLS.contains(&name)
+}
+
+fn is_session_tool(name: &str) -> bool {
+    SESSION_TOOLS.contains(&name)
+}
+
+pub fn sessions_capabilities() -> Value {
+    json!({
+        "formats": ["canonical", "pi-jsonl", "markdown"],
+        "delete": ["archive", "erase"],
+        "operations": {
+            "fork": true,
+            "merge": true,
+            "rebase": true,
+            "redact": true,
+            "translate": true,
+            "search": true,
+            "share": false
+        },
+        "maxAppendBatch": axo_managed_agents::sessions::session_limits::APPEND_BATCH_MAX
+    })
 }
 
 pub fn managed_extensions_block() -> Value {
     json!({
         axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(),
+        axo_managed_agents::sessions::SESSIONS_EXTENSION_ID: sessions_capabilities(),
         axo_managed_agents::TASKS_EXTENSION_ID: {}
     })
 }
@@ -732,6 +769,257 @@ const TOOLS: &[Tool] = &[
         destructive: true,
     },
     Tool {
+        name: "sessions_list",
+        method: Some(method::SESSIONS_LIST),
+        description: "List durable session logs visible to this principal, most recently updated first (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "status": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["active", "archived"] }
+                },
+                "parentSessionId": { "type": "string" },
+                "label": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["key"]
+                },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "cursor": { "type": "string" }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_get",
+        method: Some(method::SESSIONS_GET),
+        description: "Get metadata and current head sequence number for one durable session log (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "sessionId": { "type": "string" }
+            })
+        },
+        required: &["sessionId"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_create",
+        method: Some(method::SESSIONS_CREATE),
+        description: "Create a durable log-only session idempotently by idempotencyKey without starting an agent process (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "workspace": { "type": "string" },
+                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "entries": { "type": "array", "items": { "type": "object" } }
+            })
+        },
+        required: &["idempotencyKey"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_read",
+        method: Some(method::SESSIONS_READ),
+        description: "Read canonical log entries from a session one page at a time, from start or end, optionally filtered by seq range or kinds (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "sessionId": { "type": "string" },
+                "from": { "type": "string", "enum": ["start", "end"] },
+                "afterSeq": { "type": "integer", "minimum": 0 },
+                "beforeSeq": { "type": "integer", "minimum": 1 },
+                "kinds": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["user", "assistant", "tool_call", "tool_result", "artifact", "notice", "redacted"]
+                    }
+                },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "cursor": { "type": "string" }
+            })
+        },
+        required: &["sessionId"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_append",
+        method: Some(method::SESSIONS_APPEND),
+        description: "Append one or more canonical entries to an active session at most once by requestId, with optional optimistic concurrency check expectedHead (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "sessionId": { "type": "string" },
+                "requestId": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "expectedHead": { "type": "integer", "minimum": 0 },
+                "entries": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+            })
+        },
+        required: &["sessionId", "requestId", "entries"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_delete",
+        method: Some(method::SESSIONS_DELETE),
+        description: "Archive (make permanently read-only) or permanently erase a durable session log (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "sessionId": { "type": "string" },
+                "mode": { "type": "string", "enum": ["archive", "erase"] }
+            })
+        },
+        required: &["sessionId", "mode"],
+        output: None,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "sessions_fork",
+        method: Some(method::SESSIONS_FORK),
+        description: "Fork a new independent session from a prefix (1..=atSeq) of an existing active or archived session (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "sourceSessionId": { "type": "string" },
+                "atSeq": { "type": "integer", "minimum": 0 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "workspace": { "type": "string" },
+                "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+            })
+        },
+        required: &["idempotencyKey", "sourceSessionId"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_merge",
+        method: Some(method::SESSIONS_MERGE),
+        description: "Merge a range of entries from a source session onto a target session via append (with provenance) or squash summary notice (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "requestId": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "targetSessionId": { "type": "string" },
+                "sourceSessionId": { "type": "string" },
+                "fromSeq": { "type": "integer", "minimum": 1 },
+                "throughSeq": { "type": "integer", "minimum": 1 },
+                "expectedHead": { "type": "integer", "minimum": 0 },
+                "strategy": { "type": "string", "enum": ["append", "squash"] },
+                "summary": { "type": "string" }
+            })
+        },
+        required: &["requestId", "targetSessionId", "sourceSessionId", "strategy"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_rebase",
+        method: Some(method::SESSIONS_REBASE),
+        description: "Create a new session replaying entries from sourceSessionId onto a prefix of ontoSessionId without mutating either source (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "sourceSessionId": { "type": "string" },
+                "ontoSessionId": { "type": "string" },
+                "ontoSeq": { "type": "integer", "minimum": 0 },
+                "fromSeq": { "type": "integer", "minimum": 1 },
+                "throughSeq": { "type": "integer", "minimum": 1 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "workspace": { "type": "string" }
+            })
+        },
+        required: &["idempotencyKey", "sourceSessionId", "ontoSessionId"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_redact",
+        method: Some(method::SESSIONS_REDACT),
+        description: "Create a new redacted session copy applying deterministic removal/pattern/tombstone rules without mutating the source session (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "sourceSessionId": { "type": "string" },
+                "atSeq": { "type": "integer", "minimum": 0 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "rules": {
+                    "type": "object",
+                    "properties": {
+                        "removeKinds": { "type": "array", "items": { "type": "string" } },
+                        "omitSeqs": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                        "stripToolOutputs": { "type": "boolean" },
+                        "stripPatterns": { "type": "array", "items": { "type": "string" } },
+                        "replaceWithTombstones": { "type": "boolean" }
+                    }
+                }
+            })
+        },
+        required: &["idempotencyKey", "sourceSessionId", "rules"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_translate",
+        method: Some(method::SESSIONS_TRANSLATE),
+        description: "Translate a session log (or seq range) into canonical JSONL, pi-jsonl, or markdown with SHA-256 digest and lossiness report (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "sessionId": { "type": "string" },
+                "targetFormat": { "type": "string", "enum": ["canonical", "pi-jsonl", "markdown"] },
+                "fromSeq": { "type": "integer", "minimum": 1 },
+                "throughSeq": { "type": "integer", "minimum": 1 }
+            })
+        },
+        required: &["sessionId", "targetFormat"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "sessions_search",
+        method: Some(method::SESSIONS_SEARCH),
+        description: "Full-text search across visible session logs (or one sessionId), returning snippets and pagination cursor (dev.leostera.mcp/sessions).",
+        properties: || {
+            json!({
+                "query": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                "sessionId": { "type": "string" },
+                "status": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["active", "archived"] }
+                },
+                "kinds": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["user", "assistant", "tool_call", "tool_result", "artifact", "notice", "redacted"]
+                    }
+                },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "cursor": { "type": "string" }
+            })
+        },
+        required: &["query"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
         name: COMPUTER,
         method: None,
         description: "Sees and operates the apps on this Mac, in the background where the app allows it (no focus change, no pointer movement). `tool` is one of the computer tools (see `computer_tools`) and `args` its input, e.g. { tool: \"get_window_state\", args: { pid, window_id, query: \"button\" } } returns the window's elements (row [N] is element_token \"<snapshot_id>:N\") and a screenshot; { tool: \"run_steps\", args: { pid, window_id, steps: [{ tool: \"click\", args: { role: \"AXButton\", name: \"Send\" } }], observe: {} } } acts and reports what changed. This acts as the person in their real apps: an action that may be destructive or hard to undo is checked on this Mac and, if flagged, the person is asked on their own devices first (up to 5 minutes); it runs only if they allow it. Pass `confirm: true` to have them asked whatever the check says. Nothing you pass can approve for them. For a password, login or one-time code call { tool: \"request_input\", args: { pid, window_id, fields: [{ kind: \"email\" }, { kind: \"password\" }], submit: \"Sign in\" } }: the person fills it in on their own device and you get only a receipt. On Linux use request_input with { target: { kind: \"sudo\", argv: [\"/absolute/program\", ...] } } instead: an explicitly approved noninteractive sudo invocation returns only an exit receipt, with no password or command output. Linux GUI forms also accept pid/window_id/fields, using 64-bit AT-SPI accessibility handles rather than compositor IDs. Unsupported or unconfirmed edits fail without keyboard/clipboard fallback. After GUI fills, screenshots are withheld and text redaction survives restarts. Existing terminal prompts remain unsupported.",
@@ -1024,7 +1312,7 @@ impl McpServer {
         let Some(tool) = offered_tools(self.session_id.is_some()).find(|tool| tool.name == name) else {
             return tool_error(&format!("unknown tool {name}"));
         };
-        if is_managed_agent_tool(tool.name) {
+        if is_managed_agent_tool(tool.name) || is_session_tool(tool.name) {
             let want_task = tool.name == "agents_prompt"
                 && params.get("task").is_some_and(|v| !v.is_null());
             return self.call_managed_agent_tool(tool, arguments, want_task).await;
@@ -1899,11 +2187,11 @@ fn computer_tools(arguments: &Map<String, Value>) -> Value {
 }
 
 /// Tools this build offers: computer use only where it exists; unbound `LocalUser` servers
-/// expose only the `dev.leostera.mcp/managed-agents` surface.
+/// expose only the `dev.leostera.mcp/managed-agents` and `dev.leostera.mcp/sessions` surfaces.
 fn offered_tools(session_bound: bool) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().filter(move |tool| {
         if !session_bound {
-            return is_managed_agent_tool(tool.name);
+            return is_managed_agent_tool(tool.name) || is_session_tool(tool.name);
         }
         axo_computer::AVAILABLE || ![COMPUTER, COMPUTER_TOOLS].contains(&tool.name)
     })
@@ -2382,7 +2670,10 @@ mod tests {
         assert_eq!(offered.contains(&COMPUTER), axo_computer::AVAILABLE);
         assert_eq!(offered.contains(&COMPUTER_TOOLS), axo_computer::AVAILABLE);
         let unbound: Vec<&str> = offered_tools(false).map(|tool| tool.name).collect();
-        assert_eq!(unbound, MANAGED_AGENT_TOOLS);
+        let mut expected_unbound = Vec::new();
+        expected_unbound.extend_from_slice(MANAGED_AGENT_TOOLS);
+        expected_unbound.extend_from_slice(SESSION_TOOLS);
+        assert_eq!(unbound, expected_unbound);
         let listed = computer_tools(&Map::new())["structuredContent"]["tools"].clone();
         for tool in listed.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();

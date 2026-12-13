@@ -174,6 +174,19 @@ pub mod method {
     pub const MANAGED_TASK_GET: &str = "axo.managed.task.get";
     pub const MANAGED_TASK_CANCEL: &str = "axo.managed.task.cancel";
     pub const MANAGED_TASK_LIST: &str = "axo.managed.task.list";
+    /// Sessions MCP extension RPC methods (`dev.leostera.mcp/sessions`).
+    pub const SESSIONS_LIST: &str = "axo.sessions.list";
+    pub const SESSIONS_GET: &str = "axo.sessions.get";
+    pub const SESSIONS_CREATE: &str = "axo.sessions.create";
+    pub const SESSIONS_READ: &str = "axo.sessions.read";
+    pub const SESSIONS_APPEND: &str = "axo.sessions.append";
+    pub const SESSIONS_DELETE: &str = "axo.sessions.delete";
+    pub const SESSIONS_FORK: &str = "axo.sessions.fork";
+    pub const SESSIONS_MERGE: &str = "axo.sessions.merge";
+    pub const SESSIONS_REBASE: &str = "axo.sessions.rebase";
+    pub const SESSIONS_REDACT: &str = "axo.sessions.redact";
+    pub const SESSIONS_TRANSLATE: &str = "axo.sessions.translate";
+    pub const SESSIONS_SEARCH: &str = "axo.sessions.search";
 
     /// Everything a version-1 client may call (negotiation itself excluded).
     pub const ADVERTISED: &[&str] = &[
@@ -261,6 +274,18 @@ pub mod method {
         MANAGED_TASK_GET,
         MANAGED_TASK_CANCEL,
         MANAGED_TASK_LIST,
+        SESSIONS_LIST,
+        SESSIONS_GET,
+        SESSIONS_CREATE,
+        SESSIONS_READ,
+        SESSIONS_APPEND,
+        SESSIONS_DELETE,
+        SESSIONS_FORK,
+        SESSIONS_MERGE,
+        SESSIONS_REBASE,
+        SESSIONS_REDACT,
+        SESSIONS_TRANSLATE,
+        SESSIONS_SEARCH,
     ];
 }
 

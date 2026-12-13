@@ -15,6 +15,7 @@
 pub mod errors;
 pub mod ids;
 pub mod principal;
+pub mod sessions;
 pub mod state;
 pub mod types;
 

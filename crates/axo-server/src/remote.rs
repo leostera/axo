@@ -512,7 +512,8 @@ async fn remote_mcp_tool_call(
     id: &Value,
     params: &Value,
 ) -> Value {
-    use crate::agents::service;
+    use crate::agents::{service, sessions_service};
+    use axo_managed_agents::sessions::{SessionError, SessionErrorCode};
 
     let name = params["name"].as_str().unwrap_or_default();
     let args = match params.get("arguments") {
@@ -527,6 +528,102 @@ async fn remote_mcp_tool_call(
         }
     };
     let task_mode = params.get("task").is_some_and(Value::is_object);
+
+    if name.starts_with("sessions_") {
+        let session_result: Result<Value, SessionError> = match name {
+            "sessions_list" => match serde_json::from_value::<sessions_service::ListParams>(args) {
+                Ok(req) => sessions_service::list(core, principal, req).await,
+                Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+            },
+            "sessions_get" => match serde_json::from_value::<sessions_service::GetParams>(args) {
+                Ok(req) => sessions_service::get(core, principal, req).await,
+                Err(e) => Err(SessionError::new(SessionErrorCode::UnknownSession, e.to_string())),
+            },
+            "sessions_create" => {
+                match serde_json::from_value::<sessions_service::CreateParams>(args) {
+                    Ok(req) => sessions_service::create(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            "sessions_read" => match serde_json::from_value::<sessions_service::ReadParams>(args) {
+                Ok(req) => sessions_service::read(core, principal, req).await,
+                Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+            },
+            "sessions_append" => {
+                match serde_json::from_value::<sessions_service::AppendParams>(args) {
+                    Ok(req) => sessions_service::append(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            "sessions_delete" => {
+                match serde_json::from_value::<sessions_service::DeleteParams>(args) {
+                    Ok(req) => sessions_service::delete(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            "sessions_fork" => match serde_json::from_value::<sessions_service::ForkParams>(args) {
+                Ok(req) => sessions_service::fork(core, principal, req).await,
+                Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+            },
+            "sessions_merge" => match serde_json::from_value::<sessions_service::MergeParams>(args) {
+                Ok(req) => sessions_service::merge(core, principal, req).await,
+                Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+            },
+            "sessions_rebase" => {
+                match serde_json::from_value::<sessions_service::RebaseParams>(args) {
+                    Ok(req) => sessions_service::rebase(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            "sessions_redact" => {
+                match serde_json::from_value::<sessions_service::RedactParams>(args) {
+                    Ok(req) => sessions_service::redact(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            "sessions_translate" => {
+                match serde_json::from_value::<sessions_service::TranslateParams>(args) {
+                    Ok(req) => sessions_service::translate(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            "sessions_search" => {
+                match serde_json::from_value::<sessions_service::SearchParams>(args) {
+                    Ok(req) => sessions_service::search(core, principal, req).await,
+                    Err(e) => Err(SessionError::new(SessionErrorCode::Unsupported, e.to_string())),
+                }
+            }
+            other => {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("unknown tool: {other}") },
+                });
+            }
+        };
+        return match session_result {
+            Ok(ok) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": ok.to_string() }],
+                    "structuredContent": ok,
+                },
+            }),
+            Err(error) => {
+                let envelope = serde_json::json!({ "error": error });
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": envelope.to_string() }],
+                        "structuredContent": envelope,
+                    },
+                })
+            }
+        };
+    }
 
     let result: Result<Value, ManagedError> = match name {
         "agents_list" => match serde_json::from_value::<service::ListParams>(args) {

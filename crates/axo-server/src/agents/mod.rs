@@ -3,6 +3,7 @@
 
 pub(crate) mod history;
 pub(crate) mod service;
+pub(crate) mod sessions_service;
 pub(crate) mod tracker;
 
 use std::sync::Arc;
@@ -43,6 +44,15 @@ impl Extension for Agents {
 pub(crate) struct ManagedAgents(pub(crate) Arc<Core>);
 
 fn envelope(result: Result<Value, ManagedError>) -> Value {
+    match result {
+        Ok(ok) => json!({ "ok": ok }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+fn session_envelope(
+    result: Result<Value, axo_managed_agents::sessions::SessionError>,
+) -> Value {
     match result {
         Ok(ok) => json!({ "ok": ok }),
         Err(error) => json!({ "error": error }),
@@ -252,6 +262,114 @@ impl Extension for ManagedAgents {
                     Ok(envelope(result))
                 }
             },
+        );
+
+        // `dev.leostera.mcp/sessions` RPC methods.
+        macro_rules! reg_session {
+            ($method:expr, $desc:expr, $params_ty:ty, $func:path, $err_code:expr) => {{
+                let core = Arc::clone(&self.0);
+                methods.add_typed($method, $desc, move |params: Value| {
+                    let core = Arc::clone(&core);
+                    async move {
+                        let peer = axo_ipc::peer::current();
+                        let principal = callers::principal_of(&core, &peer);
+                        let result = match serde_json::from_value::<$params_ty>(params) {
+                            Ok(req) => $func(&core, &principal, req).await,
+                            Err(e) => Err(axo_managed_agents::sessions::SessionError::new(
+                                $err_code,
+                                e.to_string(),
+                            )),
+                        };
+                        Ok(session_envelope(result))
+                    }
+                });
+            }};
+        }
+
+        use axo_managed_agents::sessions::SessionErrorCode;
+        reg_session!(
+            method::SESSIONS_LIST,
+            "expected sessions_list params",
+            sessions_service::ListParams,
+            sessions_service::list,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_GET,
+            "expected {sessionId}",
+            sessions_service::GetParams,
+            sessions_service::get,
+            SessionErrorCode::UnknownSession
+        );
+        reg_session!(
+            method::SESSIONS_CREATE,
+            "expected sessions_create params",
+            sessions_service::CreateParams,
+            sessions_service::create,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_READ,
+            "expected sessions_read params",
+            sessions_service::ReadParams,
+            sessions_service::read,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_APPEND,
+            "expected sessions_append params",
+            sessions_service::AppendParams,
+            sessions_service::append,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_DELETE,
+            "expected sessions_delete params",
+            sessions_service::DeleteParams,
+            sessions_service::delete,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_FORK,
+            "expected sessions_fork params",
+            sessions_service::ForkParams,
+            sessions_service::fork,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_MERGE,
+            "expected sessions_merge params",
+            sessions_service::MergeParams,
+            sessions_service::merge,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_REBASE,
+            "expected sessions_rebase params",
+            sessions_service::RebaseParams,
+            sessions_service::rebase,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_REDACT,
+            "expected sessions_redact params",
+            sessions_service::RedactParams,
+            sessions_service::redact,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_TRANSLATE,
+            "expected sessions_translate params",
+            sessions_service::TranslateParams,
+            sessions_service::translate,
+            SessionErrorCode::Unsupported
+        );
+        reg_session!(
+            method::SESSIONS_SEARCH,
+            "expected sessions_search params",
+            sessions_service::SearchParams,
+            sessions_service::search,
+            SessionErrorCode::Unsupported
         );
     }
 }

@@ -938,6 +938,96 @@ test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, an
       history.items.some((item) => item.text?.includes("durable wake hello")),
       "drained offline prompt must appear in agent history",
     );
+
+    // 5. Full `dev.leostera.mcp/sessions` fleet flow on `/mcp`:
+    //    sessions_create -> sessions_append -> sessions_read -> sessions_list -> sessions_fork
+    //    -> sessions_redact -> sessions_translate -> sessions_search -> sessions_share -> sessions_unshare -> sessions_delete.
+    const callSessionOk = async (name: string, args: Record<string, unknown>) => {
+      const raw = await primaryClient!.callToolRaw(name, args);
+      assert.notEqual(raw.isError, true, `${name} failed: ${JSON.stringify(raw.structuredContent)}`);
+      return raw.structuredContent as Record<string, unknown>;
+    };
+    const fleetHost = agentId.split(":")[0]!;
+    const sCreated = (await callSessionOk("sessions_create", {
+      idempotencyKey: `fleet-sess-create-${tag}`,
+      name: "Fleet session test",
+      workspace: `file://${fleetHost}/tmp`,
+      labels: { env: "test" },
+      entries: [
+        { kind: "user", text: "Hello fleet secret=SUPER_SECRET_XYZ" },
+        { kind: "assistant", text: "Roger that from fleet." },
+      ],
+    })) as { session: { id: string; head: number; workspace?: string } };
+    assert.ok(sCreated.session.id.startsWith(`${fleetHost}:`));
+    assert.equal(sCreated.session.head, 2);
+    assert.ok(sCreated.session.workspace?.startsWith(`file://${fleetHost}/`));
+
+    const sAppended = (await callSessionOk("sessions_append", {
+      sessionId: sCreated.session.id,
+      requestId: `fleet-sess-append-${tag}`,
+      expectedHead: 2,
+      entries: [{ kind: "notice", text: "Checkpoint alpha_beta_gamma" }],
+    })) as { session: { head: number }; appended: Array<{ seq: number }> };
+    assert.equal(sAppended.session.head, 3);
+    assert.equal(sAppended.appended[0]?.seq, 3);
+
+    const sListed = (await callSessionOk("sessions_list", {
+      label: { key: "env", value: "test" },
+    })) as { sessions: Array<{ id: string }> };
+    assert.ok(sListed.sessions.some((s) => s.id === sCreated.session.id));
+
+    const sForked = (await callSessionOk("sessions_fork", {
+      idempotencyKey: `fleet-sess-fork-${tag}`,
+      sourceSessionId: sCreated.session.id,
+      atSeq: 2,
+      name: "Fleet fork",
+    })) as { session: { id: string; head: number; parent?: { sessionId: string; relation: string } } };
+    assert.equal(sForked.session.head, 2);
+    assert.equal(sForked.session.parent?.sessionId, sCreated.session.id);
+    assert.equal(sForked.session.parent?.relation, "fork");
+
+    const sRedacted = (await callSessionOk("sessions_redact", {
+      idempotencyKey: `fleet-sess-redact-${tag}`,
+      sourceSessionId: sCreated.session.id,
+      rules: { stripPatterns: ["SUPER_SECRET_XYZ"] },
+    })) as { session: { id: string }; redactedCount: number };
+    assert.equal(sRedacted.redactedCount, 1);
+
+    const sTranslated = (await callSessionOk("sessions_translate", {
+      sessionId: sCreated.session.id,
+      targetFormat: "markdown",
+    })) as { format: string; lossy: boolean; content: string };
+    assert.equal(sTranslated.format, "markdown");
+    assert.equal(sTranslated.lossy, true);
+    assert.ok(sTranslated.content.includes("alpha_beta_gamma"));
+
+    const sSearch = (await callSessionOk("sessions_search", {
+      query: "alpha_beta_gamma",
+    })) as { matches: Array<{ sessionId: string; seq: number }> };
+    assert.ok(sSearch.matches.some((m) => m.sessionId === sCreated.session.id && m.seq === 3));
+
+    const sShared = (await callSessionOk("sessions_share", {
+      idempotencyKey: `fleet-sess-share-${tag}`,
+      sessionId: sCreated.session.id,
+      atSeq: 3,
+      mode: "redacted",
+      redactionRules: { stripPatterns: ["SUPER_SECRET_XYZ"] },
+    })) as { share: { id: string; url: string; mode: string; atSeq: number } };
+    assert.equal(sShared.share.mode, "redacted");
+    assert.equal(sShared.share.atSeq, 3);
+    assert.ok(sShared.share.url.includes(`/s/${sShared.share.id}/`));
+
+    const sUnshared = (await callSessionOk("sessions_unshare", {
+      shareId: sShared.share.id,
+    })) as { share: { id: string; revokedAt?: string } };
+    assert.equal(sUnshared.share.id, sShared.share.id);
+    assert.ok(sUnshared.share.revokedAt);
+
+    const sDeleted = (await callSessionOk("sessions_delete", {
+      sessionId: sForked.session.id,
+      mode: "erase",
+    })) as { deleted: boolean };
+    assert.equal(sDeleted.deleted, true);
   } finally {
     await otherClient?.close().catch(() => {});
     await primaryClient?.close().catch(() => {});

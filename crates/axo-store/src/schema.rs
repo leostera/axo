@@ -130,6 +130,7 @@ pub fn initialize_database(database: &mut Connection) -> rusqlite::Result<()> {
         rekey_sessions_by_uuid(&transaction)?;
     }
     ensure_managed_agent_tables(&transaction)?;
+    ensure_session_extension_tables(&transaction)?;
     ensure_session_indexes(&transaction)?;
 
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -137,8 +138,9 @@ pub fn initialize_database(database: &mut Connection) -> rusqlite::Result<()> {
 }
 
 /// The catalog's schema version (`PRAGMA user_version`).
-/// Version 9 keys Sessions by UUID; version 10 adds `agent_owners` and `submissions` (RFD0101).
-pub const SCHEMA_VERSION: i64 = 10;
+/// Version 9 keys Sessions by UUID; version 10 adds `agent_owners` and `submissions` (RFD0101);
+/// version 11 adds `session_metadata` and `session_idempotency` (`dev.leostera.mcp/sessions`).
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// Managed-agents ledger tables (RFD0101). Created after any pre-v9 UUID rekey so their
 /// foreign keys always reference the UUID-keyed `sessions(id)` table.
@@ -176,6 +178,35 @@ fn ensure_managed_agent_tables(transaction: &rusqlite::Transaction<'_>) -> rusql
             ON submissions(session_id, state, created_at);
         CREATE INDEX IF NOT EXISTS submissions_by_command_id
             ON submissions(session_id, command_id);",
+    )
+}
+
+/// Session-extension tables (`dev.leostera.mcp/sessions`, schema v11): durable lineage/labels
+/// (`session_metadata`) and idempotency ledger (`session_idempotency`).
+fn ensure_session_extension_tables(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_metadata (
+            session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            parent_session_id TEXT,
+            parent_at_seq INTEGER,
+            parent_relation TEXT CHECK (parent_relation IS NULL OR parent_relation IN ('fork', 'rebase', 'redact')),
+            parent_onto_session_id TEXT,
+            parent_onto_seq INTEGER,
+            labels_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS session_metadata_by_parent
+            ON session_metadata(parent_session_id)
+            WHERE parent_session_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS session_idempotency (
+            principal TEXT NOT NULL,
+            op TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            idem_key TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (principal, op, scope_id, idem_key)
+        );",
     )
 }
 

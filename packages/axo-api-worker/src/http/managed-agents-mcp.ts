@@ -23,6 +23,13 @@ import {
   mergeFleetAgentsPage,
   type FleetHostPage,
 } from "../mcp/fleet-pagination";
+import {
+  FLEET_SESSIONS_CAPABILITIES,
+  handleFleetSessionToolCall,
+  SESSION_TOOL_NAMES,
+  SESSIONS_EXTENSION_ID,
+  fleetSessionToolDefinitions,
+} from "../mcp/sessions-fleet";
 
 export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv;
 
@@ -159,6 +166,7 @@ export async function serveAccountManagedAgentsMcp(
         : "No machines are currently online.";
       const extMap = {
         [EXTENSION_ID]: caps,
+        [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
         [TASKS_EXTENSION_ID]: {},
       };
       return jsonRpcResult(body.id, {
@@ -173,10 +181,10 @@ export async function serveAccountManagedAgentsMcp(
           version: BUILD,
         },
         instructions:
-          `Axo account MCP server (dev.leostera.mcp/managed-agents). ${hostHint} ` +
+          `Axo account MCP server (dev.leostera.mcp/managed-agents + dev.leostera.mcp/sessions). ${hostHint} ` +
           "Call hosts_list to see all machines on this account. " +
-          "Pass workspace as file://<host>/<path> in agents_create to target a specific machine (for example file://old_macbook_pro/tmp). " +
-          "Agent and submission IDs are formatted as <host>:<id> and route automatically.",
+          "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp). " +
+          "Agent, session, and submission IDs are formatted as <host>:<id> and route automatically.",
       });
     }
 
@@ -184,7 +192,7 @@ export async function serveAccountManagedAgentsMcp(
       return jsonRpcResult(body.id, { tools: fleetToolDefinitions() });
 
     case "tools/call":
-      return handleAccountToolCall(env, body, caller.accountId, clientId, access, hosts, ctx);
+      return handleAccountToolCall(env, exports, body, caller.accountId, clientId, access, hosts, ctx);
 
     case "tasks/list":
       return handleFleetTasksList(body, caller.accountId, clientId, access, hosts, ctx);
@@ -311,6 +319,7 @@ export async function serveHostManagedAgentsMcp(
 
 async function handleAccountToolCall(
   env: ManagedAgentsMcpEnv,
+  exports: AuthExports,
   body: JsonRpcRequest,
   accountId: string,
   clientId: string,
@@ -323,6 +332,29 @@ async function handleAccountToolCall(
   }
   const toolName = body.params.name;
   const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
+
+  if (SESSION_TOOL_NAMES.has(toolName)) {
+    const result = await handleFleetSessionToolCall(
+      {
+        accountId,
+        clientId,
+        access,
+        hosts,
+        exports,
+        callHost: (hostId, frame, deadlineMs) =>
+          callHostMcp(accountId, hostId, clientId, access, frame, deadlineMs, ctx),
+        findHostByRef: (ref) => findHostByRef(hosts, ref),
+        parseWorkspaceTarget: (ws) => parseWorkspaceTarget(ws, hosts),
+        pickDefaultHost: () => pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx),
+        encodeFleetId,
+        decodeFleetId,
+      },
+      body.id ?? null,
+      toolName,
+      rawArgs,
+    );
+    return jsonRpcResult(body.id ?? null, result);
+  }
 
   if (toolName === "hosts_list") {
     const payload = {
@@ -1488,6 +1520,7 @@ function fleetToolDefinitions() {
         additionalProperties: false,
       },
     },
+    ...fleetSessionToolDefinitions(),
   ];
 }
 

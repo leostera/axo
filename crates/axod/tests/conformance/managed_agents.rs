@@ -270,7 +270,7 @@ fn unbound_mcp_advertises_extension_and_runs_end_to_end_lifecycle() {
     assert_eq!(ext["isolation"], "none", "{ext}");
     assert_eq!(ext["workspaces"], "path", "{ext}");
 
-    // 2. Unbound LocalUser server exposes ONLY the 8 managed-agents tools (no Session-only tools)
+    // 2. Unbound LocalUser server exposes ONLY managed-agents + sessions tools (no Session-only tools)
     let tools = mcp.tools();
     assert_eq!(
         tools,
@@ -283,6 +283,18 @@ fn unbound_mcp_advertises_extension_and_runs_end_to_end_lifecycle() {
             "agents_history",
             "agents_cancel",
             "agents_delete",
+            "sessions_list",
+            "sessions_get",
+            "sessions_create",
+            "sessions_read",
+            "sessions_append",
+            "sessions_delete",
+            "sessions_fork",
+            "sessions_merge",
+            "sessions_rebase",
+            "sessions_redact",
+            "sessions_translate",
+            "sessions_search",
         ],
         "{tools:?}"
     );
@@ -1292,4 +1304,284 @@ fn torn_non_utf8_transcript_and_crash_restart_preserve_history_and_reconciliatio
             && texts.iter().any(|t| t.contains("after torn bytes")),
         "history must include turns both before and after torn bytes: {texts:?}"
     );
+}
+
+#[test]
+fn sessions_extension_end_to_end_lifecycle_and_algebra() {
+    let axod = Axod::start();
+    let mut mcp = UnboundMcp::start(&axod);
+
+    // 1. Capability advertisement (`dev.leostera.mcp/sessions`).
+    let caps = &mcp.init_result["capabilities"]["experimental"]["dev.leostera.mcp/sessions"];
+    assert!(caps.is_object(), "missing sessions capability: {}", mcp.init_result);
+    assert_eq!(caps["operations"]["fork"], true);
+    assert_eq!(caps["operations"]["merge"], true);
+    assert_eq!(caps["operations"]["rebase"], true);
+    assert_eq!(caps["operations"]["redact"], true);
+    assert_eq!(caps["operations"]["translate"], true);
+    assert_eq!(caps["operations"]["search"], true);
+
+    // 2. Create a log-only session idempotently (with initial entries + labels).
+    let created = mcp.ok(
+        "sessions_create",
+        json!({
+            "idempotencyKey": "sess-create-0001",
+            "name": "Auth investigation",
+            "labels": { "repo": "axo", "area": "auth" },
+            "entries": [
+                { "kind": "user", "text": "Investigate OAuth token sk_live_SECRET123" },
+                { "kind": "assistant", "text": "Checking OAuth callback handler." }
+            ]
+        }),
+    );
+    let sid = created["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["session"]["head"], 2);
+    assert_eq!(created["session"]["status"], "active");
+    assert_eq!(created["session"]["labels"]["repo"], "axo");
+
+    // Idempotent replay returns duplicate: true with identical session ID.
+    let replay = mcp.ok(
+        "sessions_create",
+        json!({
+            "idempotencyKey": "sess-create-0001",
+            "name": "Auth investigation",
+            "labels": { "repo": "axo", "area": "auth" },
+            "entries": [
+                { "kind": "user", "text": "Investigate OAuth token sk_live_SECRET123" },
+                { "kind": "assistant", "text": "Checking OAuth callback handler." }
+            ]
+        }),
+    );
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["session"]["id"], sid);
+
+    // Same key with different payload -> idempotencyConflict.
+    let conflict = mcp.err_code(
+        "sessions_create",
+        json!({
+            "idempotencyKey": "sess-create-0001",
+            "name": "Different name"
+        }),
+    );
+    assert_eq!(conflict, "idempotencyConflict");
+
+    // 3. Append with CAS expectedHead + conflict + idempotent replay.
+    let bad_cas = mcp.err_code(
+        "sessions_append",
+        json!({
+            "sessionId": &sid,
+            "requestId": "sess-append-badcas",
+            "expectedHead": 0,
+            "entries": [{ "kind": "notice", "text": "should fail" }]
+        }),
+    );
+    assert_eq!(bad_cas, "headConflict");
+
+    let appended = mcp.ok(
+        "sessions_append",
+        json!({
+            "sessionId": &sid,
+            "requestId": "sess-append-0001",
+            "expectedHead": 2,
+            "entries": [
+                {
+                    "kind": "tool_result",
+                    "tool": {
+                        "callId": "call_1",
+                        "name": "bash",
+                        "output": "TOKEN=sk_live_SECRET123",
+                        "isError": false
+                    }
+                },
+                { "kind": "notice", "text": "Root cause isolated in PKCE verifier." }
+            ]
+        }),
+    );
+    assert_eq!(appended["session"]["head"], 4);
+    assert_eq!(appended["appended"].as_array().unwrap().len(), 2);
+
+    // 4. Read forward & backward with kind filter & pagination.
+    let page1 = mcp.ok(
+        "sessions_read",
+        json!({ "sessionId": &sid, "from": "start", "limit": 2 }),
+    );
+    assert_eq!(page1["head"], 4);
+    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["items"][0]["seq"], 1);
+    assert_eq!(page1["items"][1]["seq"], 2);
+    let cursor = page1["nextCursor"].as_str().unwrap().to_owned();
+    let page2 = mcp.ok(
+        "sessions_read",
+        json!({ "sessionId": &sid, "from": "start", "limit": 2, "cursor": cursor }),
+    );
+    assert_eq!(page2["items"][0]["seq"], 3);
+    assert_eq!(page2["items"][1]["seq"], 4);
+    assert!(page2.get("nextCursor").is_none());
+
+    // 5. Fork at seq 2 (non-destructive).
+    let forked = mcp.ok(
+        "sessions_fork",
+        json!({
+            "idempotencyKey": "sess-fork-0001",
+            "sourceSessionId": &sid,
+            "atSeq": 2,
+            "name": "Auth fork",
+            "labels": { "branch": "alt" }
+        }),
+    );
+    let fork_id = forked["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(forked["session"]["head"], 2);
+    assert_eq!(forked["session"]["parent"]["sessionId"], sid);
+    assert_eq!(forked["session"]["parent"]["atSeq"], 2);
+    assert_eq!(forked["session"]["parent"]["relation"], "fork");
+
+    // Append to fork and merge back into original with append + provenance.
+    mcp.ok(
+        "sessions_append",
+        json!({
+            "sessionId": &fork_id,
+            "requestId": "fork-append-0001",
+            "expectedHead": 2,
+            "entries": [{ "kind": "assistant", "text": "Alternative fix using constant-time compare." }]
+        }),
+    );
+    let merged = mcp.ok(
+        "sessions_merge",
+        json!({
+            "requestId": "sess-merge-0001",
+            "targetSessionId": &sid,
+            "sourceSessionId": &fork_id,
+            "fromSeq": 3,
+            "throughSeq": 3,
+            "expectedHead": 4,
+            "strategy": "append"
+        }),
+    );
+    assert_eq!(merged["session"]["head"], 5);
+    assert_eq!(merged["appended"][0]["provenance"]["sourceSessionId"], fork_id);
+    assert_eq!(merged["appended"][0]["provenance"]["sourceSeq"], 3);
+
+    // 6. Rebase fork's seq 3 onto an empty base session.
+    let base = mcp.ok(
+        "sessions_create",
+        json!({
+            "idempotencyKey": "sess-base-0001",
+            "name": "Clean base",
+            "entries": [{ "kind": "user", "text": "Base prompt" }]
+        }),
+    );
+    let base_id = base["session"]["id"].as_str().unwrap().to_owned();
+    let rebased = mcp.ok(
+        "sessions_rebase",
+        json!({
+            "idempotencyKey": "sess-rebase-0001",
+            "sourceSessionId": &fork_id,
+            "ontoSessionId": &base_id,
+            "ontoSeq": 1,
+            "fromSeq": 3,
+            "throughSeq": 3
+        }),
+    );
+    let rebase_id = rebased["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(rebased["session"]["head"], 2);
+    assert_eq!(rebased["session"]["parent"]["relation"], "rebase");
+    assert_eq!(rebased["session"]["parent"]["ontoSessionId"], base_id);
+
+    // 7. Redact original session non-destructively (strip pattern + tool output + tombstone).
+    let redacted = mcp.ok(
+        "sessions_redact",
+        json!({
+            "idempotencyKey": "sess-redact-0001",
+            "sourceSessionId": &sid,
+            "rules": {
+                "omitSeqs": [4],
+                "stripToolOutputs": true,
+                "stripPatterns": ["sk_live_SECRET123"],
+                "replaceWithTombstones": true
+            }
+        }),
+    );
+    let redacted_id = redacted["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(redacted["session"]["parent"]["relation"], "redact");
+    assert!(redacted["redactedCount"].as_u64().unwrap() >= 3);
+    let redacted_entries = mcp.ok(
+        "sessions_read",
+        json!({ "sessionId": &redacted_id, "from": "start", "limit": 20 }),
+    );
+    let r_items = redacted_entries["items"].as_array().unwrap();
+    assert!(!r_items[0]["text"].as_str().unwrap().contains("sk_live_SECRET123"));
+    assert_eq!(r_items[2]["tool"]["output"], "[REDACTED]");
+    assert_eq!(r_items[3]["kind"], "redacted");
+    // Source session remains untouched!
+    let orig_check = mcp.ok(
+        "sessions_read",
+        json!({ "sessionId": &sid, "from": "start", "limit": 2 }),
+    );
+    assert!(orig_check["items"][0]["text"].as_str().unwrap().contains("sk_live_SECRET123"));
+
+    // 8. Translate into canonical, markdown, and reject unknown format.
+    let canonical = mcp.ok(
+        "sessions_translate",
+        json!({ "sessionId": &sid, "targetFormat": "canonical" }),
+    );
+    assert_eq!(canonical["lossy"], false);
+    assert_eq!(canonical["entryCount"], 5);
+    assert!(canonical["digest"].as_str().unwrap().starts_with("sha256:"));
+
+    let md = mcp.ok(
+        "sessions_translate",
+        json!({ "sessionId": &sid, "targetFormat": "markdown" }),
+    );
+    assert_eq!(md["lossy"], true);
+    assert!(md["content"].as_str().unwrap().contains("PKCE verifier"));
+
+    let bad_fmt = mcp.err_code(
+        "sessions_translate",
+        json!({ "sessionId": &sid, "targetFormat": "unknown-fmt" }),
+    );
+    assert_eq!(bad_fmt, "unsupportedFormat");
+
+    // 9. Search across sessions & list by label / parentSessionId.
+    let found = mcp.ok(
+        "sessions_search",
+        json!({ "query": "constant-time" }),
+    );
+    assert!(found["matches"].as_array().unwrap().len() >= 2);
+
+    let by_parent = mcp.ok(
+        "sessions_list",
+        json!({ "parentSessionId": &sid }),
+    );
+    let child_ids: Vec<&str> = by_parent["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(child_ids.contains(&fork_id.as_str()));
+    assert!(child_ids.contains(&redacted_id.as_str()));
+
+    // 10. Archive stops appends while preserving reads & forks; erase removes completely.
+    let archived = mcp.ok(
+        "sessions_delete",
+        json!({ "sessionId": &sid, "mode": "archive" }),
+    );
+    assert_eq!(archived["session"]["status"], "archived");
+    let append_archived = mcp.err_code(
+        "sessions_append",
+        json!({
+            "sessionId": &sid,
+            "requestId": "sess-after-archive",
+            "entries": [{ "kind": "user", "text": "nope" }]
+        }),
+    );
+    assert_eq!(append_archived, "archived");
+
+    let erased = mcp.ok(
+        "sessions_delete",
+        json!({ "sessionId": &rebase_id, "mode": "erase" }),
+    );
+    assert_eq!(erased["deleted"], true);
+    let gone = mcp.err_code("sessions_get", json!({ "sessionId": &rebase_id }));
+    assert_eq!(gone, "unknownSession");
 }
