@@ -31,8 +31,7 @@
   "workspaces": [
     "assets",
     "packages/*",
-    "sites/*",
-    "docs/explainers/remote-access"
+    "sites/*"
   ],
   "overrides": {
     "sharp": "0.35.5",

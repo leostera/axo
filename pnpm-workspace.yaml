@@ -4,7 +4,6 @@ packages:
   - assets
   - packages/*
   - sites/*
-  - docs/explainers/remote-access
 
 # The site pins these (they were npm overrides in its package.json). workerd is pinned only under
 # the site's own Cloudflare tooling: the Worker's tests run miniflare with the workerd it ships with.

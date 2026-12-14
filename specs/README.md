@@ -8,7 +8,7 @@ Run `pnpm run test:spock` (which runs `node specs/check-spock.mjs` and `vitest r
 
 ## Reading the migration
 
-The [pre-migration specs](https://github.com/leostera/axo/tree/f14893c2/specs) are the reference for the original actor definitions, scenarios and source annotations. Older RFD measurements describe those runs; their state counts do not apply to Spock. `docs/explainers/remote-access` is a separate interactive application, not the formal checker.
+The [pre-migration specs](https://github.com/leostera/axo/tree/f14893c2/specs) are the reference for the original actor definitions, scenarios and source annotations. Older RFD measurements describe those runs; their state counts do not apply to Spock.
 
 The ports check protocol obligations, not identity of the two engines' transition graphs. For example:
 

@@ -13,8 +13,8 @@ The web app, the API and the relay are one Worker, so they deploy together, atom
 version serves all three or none.
 
 Not deployed from here: the Mac app, axod and their manifest (`cdn/latest.json`, published by
-`./tools/release/publish.sh`), the phone apps, and `docs/explainers/remote-access`, which has no
-deployment. `axo-public-app-preview` is declared but has no Worker.
+`./tools/release/publish.sh`) and the phone apps. `axo-public-app-preview` is declared but has no
+Worker.
 
 `cloudflare.config.ts` declares each Worker: its bindings, domains, secrets (by name) and Durable
 Objects. It cannot connect a repository; the Workers Builds triggers below do, and they are kept

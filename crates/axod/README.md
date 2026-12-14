@@ -48,7 +48,6 @@ The PID file is diagnostic metadata, not a process-control mechanism: launchd re
 - `axo.session.reopen` (⌘⇧T, **Reopen Closed Session**) undoes a close: it reopens the most recently closed Session (`termination_reason = 'explicit_close'`, so not one whose shell exited or whose Workspace was archived) with the panes that closed with it. A pane closed on its own is archived as `pane_closed` and stays closed. Terminals start fresh in the Session's directory and Pi resumes its history. A Session that can no longer be reopened is skipped for the one closed before it; when none is left the error is `-32005`.
 - A Pi that never completed a message never wrote its transcript (Pi creates it with the first message). Recovering such a pane, on restart or reopen, starts a fresh Pi on the same path. A transcript that disappears after messages is still refused, never replaced.
 
-See [recovery hardening evidence and remaining boundaries](../../docs/axod-recovery-hardening.md) for verification and follow-up scope.
 
 On start, Axod restores Pis in order: first those its previous run recorded as mid-turn when it stopped (each is then prompted that it was stopped and may continue; see `stop_notice`), then those active in the last hour, most recent first. Older Sessions' Pis stay dormant (`Availability::Dormant`, `"dormant": true` on the wire) until the Session is wanted: a prompt from anyone, a client sizing or typing into that pane, or the Mac showing the Session (which asks for the restart). Dormant Sessions report `ready`.
 
