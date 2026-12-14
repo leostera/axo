@@ -411,6 +411,10 @@ pub const PARITY: &[Parity] = &[
         method::SESSIONS_SEARCH,
         Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
     ),
+    row(
+        method::MCP_PROTOCOL_CALL,
+        Remote::LocalOnly("exposed remotely over /mcp via axo.remote.mcp.call"),
+    ),
 ];
 
 /// Remote calls with no local counterpart: what only a person away from the Mac needs.

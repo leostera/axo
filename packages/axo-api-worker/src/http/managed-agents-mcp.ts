@@ -43,6 +43,20 @@ import {
   resourceTemplatesResult,
   type AssetsMcpEnv,
 } from "../mcp/resources-uploads";
+import {
+  COMPUTER_USE_PROTOCOL_ID,
+  FLEET_COMPUTER_USE_CAPABILITIES,
+  FLEET_TERMINALS_CAPABILITIES,
+  FLEET_TIMERS_CAPABILITIES,
+  PROTOCOL_TOOL_NAMES,
+  TERMINAL_RESOURCE_TEMPLATE,
+  TERMINALS_PROTOCOL_ID,
+  TIMERS_PROTOCOL_ID,
+  fleetProtocolToolDefinitions,
+  handleFleetProtocolToolCall,
+  handleTerminalResourceRead,
+  type McpProfile,
+} from "../mcp/protocols-fleet";
 
 export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv & AssetsMcpEnv;
 
@@ -126,6 +140,7 @@ export async function serveAccountManagedAgentsMcp(
   env: ManagedAgentsMcpEnv,
   exports: AuthExports,
   ctx: ExecutionContext,
+  profile: McpProfile = "all",
 ): Promise<Response> {
   if (request.method === "OPTIONS") return oauthCorsPreflight();
   if (request.method === "DELETE") {
@@ -135,10 +150,14 @@ export async function serveAccountManagedAgentsMcp(
     return jsonResponse({ error: "Method Not Allowed" }, 405, { Allow: "POST, DELETE, OPTIONS" });
   }
 
-  const origin = new URL(request.url).origin;
+  const reqUrl = new URL(request.url);
+  const origin = reqUrl.origin;
   const caller = await requireAccount(request, env, exports, "change");
   if (caller instanceof Response) {
-    return unauthorizedWithMetadata(caller, `${origin}/.well-known/oauth-protected-resource/mcp`);
+    return unauthorizedWithMetadata(
+      caller,
+      `${origin}/.well-known/oauth-protected-resource${reqUrl.pathname}`,
+    );
   }
 
   const parsed = await parseJsonRpcRequest(request);
@@ -177,13 +196,23 @@ export async function serveAccountManagedAgentsMcp(
       const hostHint = onlineNames.length
         ? `Online machines: ${onlineNames.join(", ")}.`
         : "No machines are currently online.";
-      const extMap = {
-        [EXTENSION_ID]: caps,
-        [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
-        [TASKS_EXTENSION_ID]: {},
-        [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
-        [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
-      };
+      const extMap: Record<string, unknown> =
+        profile === "timers"
+          ? { [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES }
+          : profile === "terminals"
+            ? { [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES }
+            : profile === "computer-use"
+              ? { [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES }
+              : {
+                  [EXTENSION_ID]: caps,
+                  [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
+                  [TASKS_EXTENSION_ID]: {},
+                  [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
+                  [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
+                  [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
+                  [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
+                  [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
+                };
       return jsonRpcResult(body.id, {
         protocolVersion,
         capabilities: {
@@ -193,22 +222,33 @@ export async function serveAccountManagedAgentsMcp(
           experimental: extMap,
         },
         serverInfo: {
-          name: "axo",
+          name: profile === "all" ? "axo" : `axo-${profile}`,
           version: BUILD,
         },
         instructions:
-          `Axo account MCP server (dev.leostera.mcp/managed-agents + dev.leostera.mcp/sessions). ${hostHint} ` +
+          `Axo account MCP server (managed-agents, sessions, resources/uploads, timers, terminals, computer-use). ${hostHint} ` +
           "Call hosts_list to see all machines on this account. " +
           "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp). " +
-          "Agent, session, and submission IDs are formatted as <host>:<id> and route automatically.",
+          "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.",
       });
     }
 
     case "tools/list":
-      return jsonRpcResult(body.id, { tools: fleetToolDefinitions() });
+      return jsonRpcResult(body.id, { tools: fleetToolDefinitions(profile) });
 
     case "tools/call":
-      return handleAccountToolCall(request.url, env, exports, body, caller.accountId, clientId, access, hosts, ctx);
+      return handleAccountToolCall(
+        request.url,
+        env,
+        exports,
+        body,
+        caller.accountId,
+        clientId,
+        access,
+        hosts,
+        ctx,
+        profile,
+      );
 
     case "resources/list": {
       const params = isRecord(body.params) ? body.params : {};
@@ -216,12 +256,36 @@ export async function serveAccountManagedAgentsMcp(
       return jsonRpcResult(body.id, result);
     }
 
-    case "resources/templates/list":
-      return jsonRpcResult(body.id, resourceTemplatesResult());
+    case "resources/templates/list": {
+      const base = resourceTemplatesResult();
+      const templates =
+        profile === "terminals"
+          ? [TERMINAL_RESOURCE_TEMPLATE]
+          : profile === "all"
+            ? [...base.resourceTemplates, TERMINAL_RESOURCE_TEMPLATE]
+            : base.resourceTemplates;
+      return jsonRpcResult(body.id, { resourceTemplates: templates });
+    }
 
     case "resources/read": {
       const uri = isRecord(body.params) && typeof body.params.uri === "string" ? body.params.uri : "";
       if (!uri) return jsonRpcError(body.id, -32602, "resources/read requires params.uri");
+      if (uri.startsWith("terminal://")) {
+        const outcome = await handleTerminalResourceRead(
+          {
+            hosts,
+            callHost: (hostId, frame, deadlineMs) =>
+              callHostMcp(caller.accountId, hostId, clientId, access, frame, deadlineMs, ctx),
+            findHostByRef: (ref) => findHostByRef(hosts, ref),
+            encodeFleetId,
+            decodeFleetId,
+          },
+          uri,
+        );
+        return outcome.ok
+          ? jsonRpcResult(body.id, { contents: outcome.contents })
+          : jsonRpcError(body.id, outcome.code, outcome.message);
+      }
       const outcome = await handleResourceRead(env, caller.accountId, uri, ctx);
       return outcome.ok
         ? jsonRpcResult(body.id, { contents: outcome.contents })
@@ -361,6 +425,7 @@ async function handleAccountToolCall(
   access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
+  profile: McpProfile = "all",
 ): Promise<Response> {
   if (!isRecord(body.params) || typeof body.params.name !== "string") {
     return jsonRpcError(body.id ?? null, -32602, "tools/call requires params.name");
@@ -369,6 +434,9 @@ async function handleAccountToolCall(
   const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
 
   if (FILE_TOOL_NAMES.has(toolName)) {
+    if (profile !== "all") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
     const { structuredContent, isError } = await handleFileToolCall(
       requestUrl,
       accountId,
@@ -381,6 +449,31 @@ async function handleAccountToolCall(
       structuredContent,
       ...(isError ? { isError: true } : {}),
     });
+  }
+
+  if (PROTOCOL_TOOL_NAMES.has(toolName)) {
+    const allowedByProfile =
+      profile === "all" ||
+      (profile === "timers" && toolName.startsWith("timers_")) ||
+      (profile === "terminals" && toolName.startsWith("terminals_")) ||
+      (profile === "computer-use" && toolName.startsWith("computer_"));
+    if (!allowedByProfile) {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
+    const result = await handleFleetProtocolToolCall(
+      {
+        hosts,
+        callHost: (hostId, frame, deadlineMs) =>
+          callHostMcp(accountId, hostId, clientId, access, frame, deadlineMs, ctx),
+        findHostByRef: (ref) => findHostByRef(hosts, ref),
+        encodeFleetId,
+        decodeFleetId,
+      },
+      body.id ?? null,
+      toolName,
+      rawArgs,
+    );
+    return jsonRpcResult(body.id ?? null, result);
   }
 
   if (SESSION_TOOL_NAMES.has(toolName)) {
@@ -1436,20 +1529,24 @@ function extractHostToolPayload(
 
 // ─── Tool schemas (strict dev.leostera.mcp/managed-agents + hosts_list) ──────
 
-function fleetToolDefinitions() {
+function fleetToolDefinitions(profile: McpProfile = "all") {
   const idSchema = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
   const keySchema = { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
-  return [
-    {
-      name: "hosts_list",
-      description:
-        "List every machine on this Axo account, whether it is online, and its file://<host>/ workspace prefix for agents_create.",
-      inputSchema: {
-        type: "object",
-        properties: {},
-        additionalProperties: false,
-      },
+  const hostsListTool = {
+    name: "hosts_list",
+    description:
+      "List every machine on this Axo account, whether it is online, and its file://<host>/ workspace prefix for agents_create.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
     },
+  };
+  if (profile !== "all") {
+    return [hostsListTool, ...fleetProtocolToolDefinitions(profile)];
+  }
+  return [
+    hostsListTool,
     {
       name: "agents_list",
       description: "List managed agents across all online machines on this Axo account.",
@@ -1572,6 +1669,7 @@ function fleetToolDefinitions() {
     },
     ...fleetSessionToolDefinitions(),
     ...fleetFileToolDefinitions(),
+    ...fleetProtocolToolDefinitions("all"),
   ];
 }
 

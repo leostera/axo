@@ -187,6 +187,7 @@ pub mod method {
     pub const SESSIONS_REDACT: &str = "axo.sessions.redact";
     pub const SESSIONS_TRANSLATE: &str = "axo.sessions.translate";
     pub const SESSIONS_SEARCH: &str = "axo.sessions.search";
+    pub const MCP_PROTOCOL_CALL: &str = "axo.mcp.protocol.call";
 
     /// Everything a version-1 client may call (negotiation itself excluded).
     pub const ADVERTISED: &[&str] = &[
@@ -286,6 +287,7 @@ pub mod method {
         SESSIONS_REDACT,
         SESSIONS_TRANSLATE,
         SESSIONS_SEARCH,
+        MCP_PROTOCOL_CALL,
     ];
 }
 

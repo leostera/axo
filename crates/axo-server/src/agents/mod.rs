@@ -2,6 +2,7 @@
 //! (`dev.leostera.mcp/managed-agents`, RFD0101).
 
 pub(crate) mod history;
+pub(crate) mod protocols_service;
 pub(crate) mod service;
 pub(crate) mod sessions_service;
 pub(crate) mod tracker;
@@ -370,6 +371,45 @@ impl Extension for ManagedAgents {
             sessions_service::SearchParams,
             sessions_service::search,
             SessionErrorCode::Unsupported
+        );
+
+        let core_proto = Arc::clone(&self.0);
+        methods.add_typed(
+            method::MCP_PROTOCOL_CALL,
+            "expected {tool, arguments}",
+            move |params: Value| {
+                let core = Arc::clone(&core_proto);
+                async move {
+                    let peer = axo_ipc::peer::current();
+                    let principal = callers::principal_of(&core, &peer);
+                    let tool = params
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    match protocols_service::dispatch(&core, &principal, &tool, args).await {
+                        Some(Ok(payload)) => Ok(serde_json::json!({
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "structuredContent": payload,
+                        })),
+                        Some(Err(err)) => {
+                            let payload = serde_json::json!({ "error": err });
+                            Ok(serde_json::json!({
+                                "isError": true,
+                                "content": [{ "type": "text", "text": payload.to_string() }],
+                                "structuredContent": payload,
+                            }))
+                        }
+                        None => Err(jsonrpc_core::Error::invalid_params(format!(
+                            "unknown MCP protocol tool: {tool}"
+                        ))),
+                    }
+                }
+            },
         );
     }
 }

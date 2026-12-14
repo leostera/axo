@@ -940,6 +940,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
         method::SESSIONS_SEARCH,
         "MCP dev.leostera.mcp/sessions surface; exposed through axod mcp and /mcp",
     ),
+    (
+        method::MCP_PROTOCOL_CALL,
+        "MCP server protocol surface (timers, terminals, computer-use); exposed through axod mcp and /mcp",
+    ),
     (method::COMPUTER_INPUT, "Restricted protected-input channel"),
 ];
 

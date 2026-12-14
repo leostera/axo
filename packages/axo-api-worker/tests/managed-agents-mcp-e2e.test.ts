@@ -1136,6 +1136,176 @@ test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, an
       version: uploadedAsset.version,
     })) as { deleted: boolean };
     assert.equal(deletedFile.deleted, true);
+
+    // ─── MCP Server Protocols: Timers, Terminals, and Computer Use on /mcp ───
+    assert.ok(caps?.extensions?.["dev.leostera.mcp/timers"]);
+    assert.ok(caps?.extensions?.["dev.leostera.mcp/terminals"]);
+    assert.ok(caps?.extensions?.["dev.leostera.mcp/computer-use"]);
+    assert.ok(templates.resourceTemplates.some((t) => t.uriTemplate === "terminal://{terminalId}/screen"));
+
+    const allToolsResp = (await mcpRpc("tools/list")).result as { tools: Array<{ name: string }> };
+    const toolNames = new Set(allToolsResp.tools.map((t) => t.name));
+    for (const expected of [
+      "timers_create_after",
+      "timers_create_interval",
+      "timers_list",
+      "timers_get",
+      "timers_cancel",
+      "terminals_list",
+      "terminals_create",
+      "terminals_write",
+      "terminals_read",
+      "terminals_resize",
+      "terminals_signal",
+      "terminals_close",
+      "computer_capabilities",
+      "computer_list_apps",
+      "computer_list_windows",
+      "computer_get_window_state",
+      "computer_screenshot",
+      "computer_act",
+      "computer_run_steps",
+      "computer_request_input",
+    ]) {
+      assert.ok(toolNames.has(expected), `expected ${expected} in /mcp tools/list`);
+    }
+
+    // Focused profile endpoint /mcp/timers exposes only hosts_list + timers_* tools.
+    const timersProfileResp = await fetch(`${accountMcpUrl}/timers`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...primary.headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "profile-timers", method: "tools/list", params: {} }),
+    });
+    assert.equal(timersProfileResp.status, 200);
+    const timersProfileJson = (await timersProfileResp.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    const timersProfileNames = timersProfileJson.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(timersProfileNames, [
+      "hosts_list",
+      "timers_cancel",
+      "timers_create_after",
+      "timers_create_interval",
+      "timers_get",
+      "timers_list",
+    ]);
+
+    // Create a live agent on the connected host so timers & terminals have an open target session.
+    const protoAgent = (await callSessionOk("agents_create", {
+      idempotencyKey: `proto-agent-${Date.now()}`,
+      name: "proto-target",
+      harness: "pi",
+      workspace: `file://${fleetHost}/tmp`,
+    })) as { agent: { id: string } };
+    const targetSessionId = protoAgent.agent.id;
+
+    // 1. Timers end-to-end: create_after -> list (no payload text leaked) -> get -> cancel.
+    const createdTimer = (await callSessionOk("timers_create_after", {
+      target: targetSessionId,
+      text: "secret timer payload must not appear in list/get",
+      delayMs: 60_000,
+      delivery: "followUp",
+      idempotencyKey: `tmr-key-${Date.now()}`,
+    })) as { timer: { id: string; kind: string; target: string; text?: string } };
+    assert.equal(createdTimer.timer.kind, "after");
+    assert.equal(createdTimer.timer.target, targetSessionId);
+    assert.ok(createdTimer.timer.id.startsWith(`${fleetHost}:`));
+    assert.equal(createdTimer.timer.text, undefined);
+
+    const listedTimers = (await callSessionOk("timers_list", { host: fleetHost })) as {
+      timers: Array<{ id: string; text?: string }>;
+    };
+    const foundTimer = listedTimers.timers.find((t) => t.id === createdTimer.timer.id);
+    assert.ok(foundTimer);
+    assert.equal(foundTimer?.text, undefined);
+
+    const fetchedTimer = (await callSessionOk("timers_get", {
+      timerId: createdTimer.timer.id,
+    })) as { timer: { id: string } };
+    assert.equal(fetchedTimer.timer.id, createdTimer.timer.id);
+
+    const cancelledTimer = (await callSessionOk("timers_cancel", {
+      timerId: createdTimer.timer.id,
+    })) as { timerId: string; cancelled: boolean };
+    assert.equal(cancelledTimer.timerId, createdTimer.timer.id);
+    assert.equal(cancelledTimer.cancelled, true);
+
+    // 2. Terminals end-to-end: create -> list -> write -> read + resource read -> resize -> signal -> close.
+    const createdTerm = (await callSessionOk("terminals_create", {
+      scope: targetSessionId,
+      cols: 100,
+      rows: 30,
+    })) as { terminal: { id: string; scope: string; writable: boolean } };
+    assert.ok(createdTerm.terminal.id.startsWith(`${fleetHost}:`));
+    assert.equal(createdTerm.terminal.scope, targetSessionId);
+    assert.equal(createdTerm.terminal.writable, true);
+
+    const listedTerms = (await callSessionOk("terminals_list", { scope: targetSessionId })) as {
+      terminals: Array<{ id: string }>;
+    };
+    assert.ok(listedTerms.terminals.some((t) => t.id === createdTerm.terminal.id));
+
+    const wrote = (await callSessionOk("terminals_write", {
+      terminalId: createdTerm.terminal.id,
+      data: "echo MCP_TERM_OK\r",
+    })) as { terminalId: string; bytesWritten: number };
+    assert.equal(wrote.terminalId, createdTerm.terminal.id);
+    assert.equal(wrote.bytesWritten, 17);
+
+    const readTerm = (await callSessionOk("terminals_read", {
+      terminalId: createdTerm.terminal.id,
+      lines: 50,
+    })) as { terminalId: string; screen: string; status: string };
+    assert.equal(readTerm.terminalId, createdTerm.terminal.id);
+    assert.equal(typeof readTerm.screen, "string");
+
+    const readTermRes = (await mcpRpc("resources/read", {
+      uri: `terminal://${encodeURIComponent(createdTerm.terminal.id)}/screen`,
+    })).result as { contents: Array<{ mimeType: string; text: string }> };
+    assert.equal(readTermRes.contents[0]?.mimeType, "text/plain");
+    assert.equal(typeof readTermRes.contents[0]?.text, "string");
+
+    const resized = (await callSessionOk("terminals_resize", {
+      terminalId: createdTerm.terminal.id,
+      cols: 120,
+      rows: 40,
+    })) as { terminal: { cols: number; rows: number } };
+    assert.equal(resized.terminal.cols, 120);
+    assert.equal(resized.terminal.rows, 40);
+
+    const signaled = (await callSessionOk("terminals_signal", {
+      terminalId: createdTerm.terminal.id,
+      signal: "SIGINT",
+    })) as { terminalId: string; signaled: boolean };
+    assert.equal(signaled.signaled, true);
+
+    const closedTerm = (await callSessionOk("terminals_close", {
+      terminalId: createdTerm.terminal.id,
+    })) as { terminalId: string; closed: boolean };
+    assert.equal(closedTerm.closed, true);
+
+    // 3. Computer Use end-to-end: capabilities succeeds & illegal gate-bypass field is rejected.
+    const compCaps = (await callSessionOk("computer_capabilities", { host: fleetHost })) as {
+      capabilities: { platform: string; supportedActions: string[] };
+      permissions: { accessibility: string; screenCapture: string };
+    };
+    assert.ok(["macos", "linux", "windows"].includes(compCaps.capabilities.platform));
+    assert.ok(compCaps.capabilities.supportedActions.includes("click"));
+    assert.ok(compCaps.permissions.accessibility);
+
+    const bypassResp = await mcpRpc("tools/call", {
+      name: "computer_act",
+      arguments: {
+        host: fleetHost,
+        action: { kind: "click", target: { x: 1, y: 1 } },
+        approved: true,
+      },
+    });
+    const bypassResult = bypassResp.result as { isError?: boolean; structuredContent?: { error?: { code?: string } } };
+    assert.equal(bypassResult.isError, true);
+    assert.equal(bypassResult.structuredContent?.error?.code, "invalid_argument");
+
+    await callSessionOk("agents_delete", { agentId: targetSessionId, mode: "archive" });
   } finally {
     await otherClient?.close().catch(() => {});
     await primaryClient?.close().catch(() => {});

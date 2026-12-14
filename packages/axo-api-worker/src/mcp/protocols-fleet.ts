@@ -1,0 +1,981 @@
+/**
+ * Fleet-wide MCP server protocol routing for:
+ * - `dev.leostera.mcp/timers` (5 tools)
+ * - `dev.leostera.mcp/terminals` (7 tools + `terminal://{terminalId}/screen` resource)
+ * - `dev.leostera.mcp/computer-use` (8 tools)
+ *
+ * Served on the account-wide `https://axo.leostera.dev/mcp` root as well as optional focused
+ * profile endpoints (`/mcp/timers`, `/mcp/terminals`, `/mcp/computer-use`). Every host-bound
+ * operation forwards through `axo.remote.mcp` to the target host's `axod`, preserving host-side
+ * owner isolation, scope-isolated terminal writes, human-only computer-use confirmation gates,
+ * and zero-secret HPKE input side channels.
+ */
+import type { HostCommandOutcome } from "../host-do";
+
+export const TIMERS_PROTOCOL_ID = "dev.leostera.mcp/timers" as const;
+export const TERMINALS_PROTOCOL_ID = "dev.leostera.mcp/terminals" as const;
+export const COMPUTER_USE_PROTOCOL_ID = "dev.leostera.mcp/computer-use" as const;
+
+export const FLEET_TIMERS_CAPABILITIES = {
+  durable: false,
+  minDelayMs: 1,
+  maxDelayMs: 2_592_000_000,
+  minIntervalMs: 1_000,
+  maxTimersPerOwner: 32,
+  deliveries: ["followUp", "steer", "prompt"],
+} as const;
+
+export const FLEET_TERMINALS_CAPABILITIES = {
+  supportsAnsiReads: false,
+  supportsResize: true,
+  supportsSignals: true,
+  supportsResourceSubscriptions: false,
+  maxScrollbackLines: 10_000,
+  maxWriteBytes: 65_536,
+} as const;
+
+export const FLEET_COMPUTER_USE_CAPABILITIES = {
+  platform: "macos",
+  backgroundExecution: true,
+  accessibility: true,
+  screenCapture: true,
+  inputSideChannel: true,
+  sudoSideChannel: true,
+  maxSteps: 32,
+  supportedActions: [
+    "click",
+    "double_click",
+    "right_click",
+    "type_text",
+    "set_value",
+    "press_key",
+    "hotkey",
+    "scroll",
+    "drag",
+    "invoke_menu",
+    "launch_app",
+    "bring_to_front",
+    "set_window_frame",
+  ],
+} as const;
+
+export const TIMERS_TOOL_NAMES = new Set<string>([
+  "timers_create_after",
+  "timers_create_interval",
+  "timers_list",
+  "timers_get",
+  "timers_cancel",
+]);
+
+export const TERMINALS_TOOL_NAMES = new Set<string>([
+  "terminals_list",
+  "terminals_create",
+  "terminals_write",
+  "terminals_read",
+  "terminals_resize",
+  "terminals_signal",
+  "terminals_close",
+]);
+
+export const COMPUTER_USE_TOOL_NAMES = new Set<string>([
+  "computer_capabilities",
+  "computer_list_apps",
+  "computer_list_windows",
+  "computer_get_window_state",
+  "computer_screenshot",
+  "computer_act",
+  "computer_run_steps",
+  "computer_request_input",
+]);
+
+export const PROTOCOL_TOOL_NAMES = new Set<string>([
+  ...TIMERS_TOOL_NAMES,
+  ...TERMINALS_TOOL_NAMES,
+  ...COMPUTER_USE_TOOL_NAMES,
+]);
+
+export type McpProfile = "all" | "timers" | "terminals" | "computer-use";
+
+export const TERMINAL_RESOURCE_TEMPLATE = {
+  uriTemplate: "terminal://{terminalId}/screen",
+  name: "Terminal screen",
+  description: "Plain-text screen and scrollback of a terminal pane (<host>:<sessionId>:<shellId>).",
+  mimeType: "text/plain",
+} as const;
+
+export interface FleetProtocolHost {
+  hostId: string;
+  name: string;
+  label: string;
+  kind: string;
+  online: boolean;
+}
+
+export interface FleetProtocolContext {
+  hosts: FleetProtocolHost[];
+  callHost(hostId: string, frame: unknown, deadlineMs: number): Promise<HostCommandOutcome>;
+  findHostByRef(ref: string): FleetProtocolHost | null;
+  encodeFleetId(hostName: string, rawId: string): string;
+  decodeFleetId(compositeId: string): { hostName: string; rawId: string } | null;
+}
+
+const DEFAULT_DEADLINE_MS = 30_000;
+const COMPUTER_INTERACTIVE_DEADLINE_MS = 130_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function protocolError(code: string, message: string, retry: "never" | "afterBackoff" = "never") {
+  const payload = { error: { code, message, retry } };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+function protocolSuccess(payload: unknown) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+function extractHostToolPayload(
+  outcome: HostCommandOutcome,
+): { isError: boolean; data: unknown } | null {
+  if ("error" in outcome) return null;
+  if (!isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
+  const resp = outcome.result.response;
+  if ("error" in resp || !isRecord(resp.result)) return null;
+  return {
+    isError: Boolean(resp.result.isError),
+    data: resp.result.structuredContent,
+  };
+}
+
+function resolveTargetHost(
+  ctx: FleetProtocolContext,
+  explicitHost: unknown,
+): { host: FleetProtocolHost } | { error: ReturnType<typeof protocolError> } {
+  if (typeof explicitHost === "string" && explicitHost.trim()) {
+    const found = ctx.findHostByRef(explicitHost.trim());
+    if (!found) {
+      return {
+        error: protocolError("invalid_argument", `Unknown host: ${explicitHost.trim()}`),
+      };
+    }
+    if (!found.online) {
+      return {
+        error: protocolError("target_unavailable", `Host ${found.name} is offline.`, "afterBackoff"),
+      };
+    }
+    return { host: found };
+  }
+  const online = ctx.hosts.filter((h) => h.online);
+  if (online.length === 1) {
+    return { host: online[0]! };
+  }
+  if (online.length === 0) {
+    return {
+      error: protocolError("target_unavailable", "No hosts are currently online.", "afterBackoff"),
+    };
+  }
+  return {
+    error: protocolError(
+      "invalid_argument",
+      `Specify host (online machines: ${online.map((h) => h.name).join(", ")}).`,
+    ),
+  };
+}
+
+function prefixTimer(hostName: string, timer: unknown, encode: FleetProtocolContext["encodeFleetId"]): unknown {
+  if (!isRecord(timer)) return timer;
+  return {
+    ...timer,
+    ...(typeof timer.id === "string" ? { id: encode(hostName, timer.id) } : {}),
+    ...(typeof timer.target === "string" ? { target: encode(hostName, timer.target) } : {}),
+  };
+}
+
+function prefixTerminal(hostName: string, terminal: unknown, encode: FleetProtocolContext["encodeFleetId"]): unknown {
+  if (!isRecord(terminal)) return terminal;
+  return {
+    ...terminal,
+    ...(typeof terminal.id === "string" ? { id: encode(hostName, terminal.id) } : {}),
+    ...(typeof terminal.scope === "string" ? { scope: encode(hostName, terminal.scope) } : {}),
+  };
+}
+
+export async function handleFleetProtocolToolCall(
+  ctx: FleetProtocolContext,
+  rpcId: string | number | null,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (TIMERS_TOOL_NAMES.has(toolName)) {
+    return handleTimersTool(ctx, rpcId, toolName, rawArgs);
+  }
+  if (TERMINALS_TOOL_NAMES.has(toolName)) {
+    return handleTerminalsTool(ctx, rpcId, toolName, rawArgs);
+  }
+  if (COMPUTER_USE_TOOL_NAMES.has(toolName)) {
+    return handleComputerTool(ctx, rpcId, toolName, rawArgs);
+  }
+  return protocolError("invalid_argument", `Unknown protocol tool: ${toolName}`);
+}
+
+// ─── Timers routing ─────────────────────────────────────────────────────────
+
+async function handleTimersTool(
+  ctx: FleetProtocolContext,
+  rpcId: string | number | null,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (toolName === "timers_list") {
+    const { host: explicitHost, target: rawTarget, ...rest } = rawArgs;
+    let targetHosts: FleetProtocolHost[] = ctx.hosts.filter((h) => h.online);
+    let forwardedTarget: string | undefined;
+
+    if (typeof rawTarget === "string" && rawTarget.trim()) {
+      const decoded = ctx.decodeFleetId(rawTarget.trim());
+      if (decoded) {
+        const h = ctx.findHostByRef(decoded.hostName);
+        if (!h || !h.online) return protocolSuccess({ timers: [] });
+        targetHosts = [h];
+        forwardedTarget = decoded.rawId;
+      } else {
+        forwardedTarget = rawTarget.trim();
+      }
+    }
+    if (typeof explicitHost === "string" && explicitHost.trim()) {
+      const h = ctx.findHostByRef(explicitHost.trim());
+      if (!h) return protocolError("invalid_argument", `Unknown host: ${explicitHost.trim()}`);
+      targetHosts = h.online ? [h] : [];
+    }
+
+    const hostArgs: Record<string, unknown> = { ...rest };
+    if (forwardedTarget !== undefined) hostArgs.target = forwardedTarget;
+
+    const settled = await Promise.all(
+      targetHosts.map(async (host) => {
+        const outcome = await ctx.callHost(
+          host.hostId,
+          {
+            jsonrpc: "2.0",
+            id: rpcId ?? "timers_list",
+            method: "tools/call",
+            params: { name: "timers_list", arguments: hostArgs },
+          },
+          DEFAULT_DEADLINE_MS,
+        );
+        const extracted = extractHostToolPayload(outcome);
+        if (!extracted || extracted.isError || !isRecord(extracted.data) || !Array.isArray(extracted.data.timers)) {
+          return [] as unknown[];
+        }
+        return extracted.data.timers.map((t) => prefixTimer(host.name, t, ctx.encodeFleetId));
+      }),
+    );
+
+    const limit = typeof rawArgs.limit === "number" ? Math.max(1, Math.min(200, Math.floor(rawArgs.limit))) : 50;
+    const merged = settled.flat().slice(0, limit);
+    return protocolSuccess({ timers: merged });
+  }
+
+  if (toolName === "timers_create_after" || toolName === "timers_create_interval") {
+    const { host: explicitHost, target: rawTarget, ...rest } = rawArgs;
+    let targetHostRef: unknown = explicitHost;
+    let forwardedTarget: unknown = rawTarget;
+
+    if (typeof rawTarget === "string" && rawTarget.trim()) {
+      const decoded = ctx.decodeFleetId(rawTarget.trim());
+      if (decoded) {
+        targetHostRef = decoded.hostName;
+        forwardedTarget = decoded.rawId;
+      }
+    }
+
+    const resolved = resolveTargetHost(ctx, targetHostRef);
+    if ("error" in resolved) return resolved.error;
+    const { host } = resolved;
+
+    const forwardedArgs: Record<string, unknown> = { ...rest };
+    if (forwardedTarget !== undefined) forwardedArgs.target = forwardedTarget;
+
+    const outcome = await ctx.callHost(
+      host.hostId,
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? toolName,
+        method: "tools/call",
+        params: { name: toolName, arguments: forwardedArgs },
+      },
+      DEFAULT_DEADLINE_MS,
+    );
+    const extracted = extractHostToolPayload(outcome);
+    if (!extracted) {
+      return protocolError("target_unavailable", `Host ${host.name} unreachable.`, "afterBackoff");
+    }
+    if (extracted.isError) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+        structuredContent: extracted.data,
+      };
+    }
+    if (isRecord(extracted.data) && "timer" in extracted.data) {
+      return protocolSuccess({
+        timer: prefixTimer(host.name, extracted.data.timer, ctx.encodeFleetId),
+      });
+    }
+    return protocolSuccess(extracted.data);
+  }
+
+  // timers_get / timers_cancel
+  const rawId = typeof rawArgs.timerId === "string" ? rawArgs.timerId.trim() : "";
+  const decoded = ctx.decodeFleetId(rawId);
+  if (!decoded) {
+    return protocolError("unknown_timer", `Unknown timer: ${rawId}`);
+  }
+  const host = ctx.findHostByRef(decoded.hostName);
+  if (!host || !host.online) {
+    return protocolError("unknown_timer", `Unknown timer: ${rawId}`);
+  }
+  const outcome = await ctx.callHost(
+    host.hostId,
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? toolName,
+      method: "tools/call",
+      params: { name: toolName, arguments: { timerId: decoded.rawId } },
+    },
+    DEFAULT_DEADLINE_MS,
+  );
+  const extracted = extractHostToolPayload(outcome);
+  if (!extracted) {
+    return protocolError("target_unavailable", `Host ${host.name} unreachable.`, "afterBackoff");
+  }
+  if (extracted.isError) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+      structuredContent: extracted.data,
+    };
+  }
+  if (toolName === "timers_get" && isRecord(extracted.data) && "timer" in extracted.data) {
+    return protocolSuccess({
+      timer: prefixTimer(host.name, extracted.data.timer, ctx.encodeFleetId),
+    });
+  }
+  if (toolName === "timers_cancel" && isRecord(extracted.data)) {
+    return protocolSuccess({
+      ...extracted.data,
+      timerId: ctx.encodeFleetId(host.name, decoded.rawId),
+    });
+  }
+  return protocolSuccess(extracted.data);
+}
+
+// ─── Terminals routing ──────────────────────────────────────────────────────
+
+async function handleTerminalsTool(
+  ctx: FleetProtocolContext,
+  rpcId: string | number | null,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (toolName === "terminals_list") {
+    const { host: explicitHost, scope: rawScope, ...rest } = rawArgs;
+    let targetHosts: FleetProtocolHost[] = ctx.hosts.filter((h) => h.online);
+    let forwardedScope: string | undefined;
+
+    if (typeof rawScope === "string" && rawScope.trim()) {
+      const decoded = ctx.decodeFleetId(rawScope.trim());
+      if (decoded) {
+        const h = ctx.findHostByRef(decoded.hostName);
+        if (!h || !h.online) return protocolSuccess({ terminals: [] });
+        targetHosts = [h];
+        forwardedScope = decoded.rawId;
+      } else {
+        forwardedScope = rawScope.trim();
+      }
+    }
+    if (typeof explicitHost === "string" && explicitHost.trim()) {
+      const h = ctx.findHostByRef(explicitHost.trim());
+      if (!h) return protocolError("invalid_argument", `Unknown host: ${explicitHost.trim()}`);
+      targetHosts = h.online ? [h] : [];
+    }
+
+    const hostArgs: Record<string, unknown> = { ...rest };
+    if (forwardedScope !== undefined) hostArgs.scope = forwardedScope;
+
+    const settled = await Promise.all(
+      targetHosts.map(async (host) => {
+        const outcome = await ctx.callHost(
+          host.hostId,
+          {
+            jsonrpc: "2.0",
+            id: rpcId ?? "terminals_list",
+            method: "tools/call",
+            params: { name: "terminals_list", arguments: hostArgs },
+          },
+          DEFAULT_DEADLINE_MS,
+        );
+        const extracted = extractHostToolPayload(outcome);
+        if (!extracted || extracted.isError || !isRecord(extracted.data) || !Array.isArray(extracted.data.terminals)) {
+          return [] as unknown[];
+        }
+        return extracted.data.terminals.map((t) => prefixTerminal(host.name, t, ctx.encodeFleetId));
+      }),
+    );
+
+    const limit = typeof rawArgs.limit === "number" ? Math.max(1, Math.min(200, Math.floor(rawArgs.limit))) : 50;
+    return protocolSuccess({ terminals: settled.flat().slice(0, limit) });
+  }
+
+  if (toolName === "terminals_create") {
+    const { host: explicitHost, scope: rawScope, ...rest } = rawArgs;
+    let targetHostRef: unknown = explicitHost;
+    let forwardedScope: unknown = rawScope;
+
+    if (typeof rawScope === "string" && rawScope.trim()) {
+      const decoded = ctx.decodeFleetId(rawScope.trim());
+      if (decoded) {
+        targetHostRef = decoded.hostName;
+        forwardedScope = decoded.rawId;
+      }
+    }
+
+    const resolved = resolveTargetHost(ctx, targetHostRef);
+    if ("error" in resolved) return resolved.error;
+    const { host } = resolved;
+
+    const forwardedArgs: Record<string, unknown> = { ...rest };
+    if (forwardedScope !== undefined) forwardedArgs.scope = forwardedScope;
+
+    const outcome = await ctx.callHost(
+      host.hostId,
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? "terminals_create",
+        method: "tools/call",
+        params: { name: "terminals_create", arguments: forwardedArgs },
+      },
+      DEFAULT_DEADLINE_MS,
+    );
+    const extracted = extractHostToolPayload(outcome);
+    if (!extracted) {
+      return protocolError("internal", `Host ${host.name} unreachable.`, "afterBackoff");
+    }
+    if (extracted.isError) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+        structuredContent: extracted.data,
+      };
+    }
+    if (isRecord(extracted.data) && "terminal" in extracted.data) {
+      return protocolSuccess({
+        terminal: prefixTerminal(host.name, extracted.data.terminal, ctx.encodeFleetId),
+      });
+    }
+    return protocolSuccess(extracted.data);
+  }
+
+  // terminals_write / terminals_read / terminals_resize / terminals_signal / terminals_close
+  const rawId = typeof rawArgs.terminalId === "string" ? rawArgs.terminalId.trim() : "";
+  const decoded = ctx.decodeFleetId(rawId);
+  if (!decoded) {
+    return protocolError("unknown_terminal", `Unknown terminal: ${rawId}`);
+  }
+  const host = ctx.findHostByRef(decoded.hostName);
+  if (!host || !host.online) {
+    return protocolError("unknown_terminal", `Unknown terminal: ${rawId}`);
+  }
+
+  const forwardedArgs: Record<string, unknown> = {
+    ...rawArgs,
+    terminalId: decoded.rawId,
+  };
+  delete forwardedArgs.host;
+
+  const outcome = await ctx.callHost(
+    host.hostId,
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? toolName,
+      method: "tools/call",
+      params: { name: toolName, arguments: forwardedArgs },
+    },
+    DEFAULT_DEADLINE_MS,
+  );
+  const extracted = extractHostToolPayload(outcome);
+  if (!extracted) {
+    return protocolError("internal", `Host ${host.name} unreachable.`, "afterBackoff");
+  }
+  if (extracted.isError) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+      structuredContent: extracted.data,
+    };
+  }
+  if (isRecord(extracted.data)) {
+    const out: Record<string, unknown> = { ...extracted.data };
+    if (typeof out.terminalId === "string") {
+      out.terminalId = ctx.encodeFleetId(host.name, out.terminalId);
+    }
+    if ("terminal" in out) {
+      out.terminal = prefixTerminal(host.name, out.terminal, ctx.encodeFleetId);
+    }
+    return protocolSuccess(out);
+  }
+  return protocolSuccess(extracted.data);
+}
+
+// ─── Computer Use routing ───────────────────────────────────────────────────
+
+async function handleComputerTool(
+  ctx: FleetProtocolContext,
+  rpcId: string | number | null,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const { host: explicitHost, ...forwardedArgs } = rawArgs;
+  const resolved = resolveTargetHost(ctx, explicitHost);
+  if ("error" in resolved) return resolved.error;
+  const { host } = resolved;
+
+  const deadlineMs =
+    toolName === "computer_act" ||
+    toolName === "computer_run_steps" ||
+    toolName === "computer_request_input"
+      ? COMPUTER_INTERACTIVE_DEADLINE_MS
+      : DEFAULT_DEADLINE_MS;
+
+  const outcome = await ctx.callHost(
+    host.hostId,
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? toolName,
+      method: "tools/call",
+      params: { name: toolName, arguments: forwardedArgs },
+    },
+    deadlineMs,
+  );
+  const extracted = extractHostToolPayload(outcome);
+  if (!extracted) {
+    return protocolError("permission_denied", `Host ${host.name} unreachable.`, "afterBackoff");
+  }
+  if (extracted.isError) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+      structuredContent: extracted.data,
+    };
+  }
+  return protocolSuccess(extracted.data);
+}
+
+// ─── Terminal MCP Resource reader (`terminal://{terminalId}/screen`) ────────
+
+export async function handleTerminalResourceRead(
+  ctx: FleetProtocolContext,
+  uri: string,
+): Promise<
+  | { ok: true; contents: Array<{ uri: string; mimeType: string; text: string }> }
+  | { ok: false; code: number; message: string }
+> {
+  const match = /^terminal:\/\/([^/]+)\/screen$/.exec(uri);
+  if (!match) {
+    return { ok: false, code: -32602, message: `Unsupported terminal resource URI: ${uri}` };
+  }
+  const compositeId = decodeURIComponent(match[1]!);
+  const res = await handleTerminalsTool(ctx, "resource-read", "terminals_read", {
+    terminalId: compositeId,
+    lines: 500,
+  });
+  if (res.isError || !isRecord(res.structuredContent) || typeof res.structuredContent.screen !== "string") {
+    return { ok: false, code: -32002, message: `Terminal not found or unreadable: ${compositeId}` };
+  }
+  return {
+    ok: true,
+    contents: [
+      {
+        uri,
+        mimeType: "text/plain",
+        text: res.structuredContent.screen,
+      },
+    ],
+  };
+}
+
+// ─── Tool declarations ──────────────────────────────────────────────────────
+
+export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
+  const idSchema = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
+  const keySchema = { type: "string", minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
+  const hostProp = {
+    type: "string",
+    description: "Target machine name (from hosts_list). Optional if implied by composite ID or only one machine is online.",
+  };
+
+  const timersTools = [
+    {
+      name: "timers_create_after",
+      description:
+        "Schedule a one-shot delayed message to an open session/agent (<host>:<sessionId>) after delayMs. Runtime-only; creation returns a timer handle immediately.",
+      inputSchema: {
+        type: "object",
+        required: ["text", "delayMs"],
+        properties: {
+          host: hostProp,
+          text: { type: "string", minLength: 1, maxLength: 100_000 },
+          delayMs: { type: "integer", minimum: 1, maximum: 2_592_000_000 },
+          target: { ...idSchema, description: "Target session/agent ID (<host>:<sessionId>)." },
+          delivery: { type: "string", enum: ["followUp", "steer", "prompt"] },
+          idempotencyKey: keySchema,
+          metadata: { type: "object" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "timers_create_interval",
+      description:
+        "Schedule a recurring message every intervalMs to an open session/agent (<host>:<sessionId>). No catch-up bursts; uncertain delivery stops recurrence.",
+      inputSchema: {
+        type: "object",
+        required: ["text", "intervalMs"],
+        properties: {
+          host: hostProp,
+          text: { type: "string", minLength: 1, maxLength: 100_000 },
+          intervalMs: { type: "integer", minimum: 1_000, maximum: 86_400_000 },
+          target: { ...idSchema, description: "Target session/agent ID (<host>:<sessionId>)." },
+          delivery: { type: "string", enum: ["followUp", "steer", "prompt"] },
+          maxFirings: { type: "integer", minimum: 1 },
+          idempotencyKey: keySchema,
+          metadata: { type: "object" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "timers_list",
+      description: "List active runtime timers across online machines (metadata only; omits message text).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          host: hostProp,
+          target: idSchema,
+          includeRetired: { type: "boolean" },
+          cursor: { type: "string", minLength: 1, maxLength: 512 },
+          limit: { type: "integer", minimum: 1, maximum: 200 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "timers_get",
+      description: "Get metadata for one owned timer by <host>:<timerId>.",
+      inputSchema: {
+        type: "object",
+        required: ["timerId"],
+        properties: { timerId: idSchema },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "timers_cancel",
+      description: "Cancel future firings of an owned timer (<host>:<timerId>). Already-admitted sends cannot be retracted.",
+      inputSchema: {
+        type: "object",
+        required: ["timerId"],
+        properties: { timerId: idSchema },
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const terminalsTools = [
+    {
+      name: "terminals_list",
+      description: "List interactive PTY terminals across online machines (IDs formatted as <host>:<sessionId>:<shellId>).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          host: hostProp,
+          scope: idSchema,
+          includeExited: { type: "boolean" },
+          cursor: { type: "string", minLength: 1, maxLength: 512 },
+          limit: { type: "integer", minimum: 1, maximum: 200 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "terminals_create",
+      description: "Create a new PTY terminal pane inside an authorized session scope (<host>:<sessionId>).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          host: hostProp,
+          scope: { ...idSchema, description: "Session ID (<host>:<sessionId>) to open the terminal in." },
+          title: { type: "string", minLength: 1, maxLength: 128 },
+          cwd: { type: "string", minLength: 1, maxLength: 4096 },
+          cols: { type: "integer", minimum: 10, maximum: 500 },
+          rows: { type: "integer", minimum: 2, maximum: 300 },
+          metadata: { type: "object" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "terminals_write",
+      description:
+        "Send keystrokes or bytes to an owned PTY terminal (<host>:<sessionId>:<shellId>). End commands with \"\\r\"; \"\\u0003\" is Ctrl-C.",
+      inputSchema: {
+        type: "object",
+        required: ["terminalId", "data"],
+        properties: {
+          terminalId: idSchema,
+          data: { type: "string", minLength: 1, maxLength: 65_536 },
+          encoding: { type: "string", enum: ["utf8", "base64"] },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "terminals_read",
+      description: "Read plain-text screen and scrollback from a PTY terminal (<host>:<sessionId>:<shellId>).",
+      inputSchema: {
+        type: "object",
+        required: ["terminalId"],
+        properties: {
+          terminalId: idSchema,
+          lines: { type: "integer", minimum: 1, maximum: 10_000 },
+          includeAnsi: { type: "boolean" },
+          sinceSeq: { type: "integer", minimum: 0 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "terminals_resize",
+      description: "Resize an owned PTY terminal (<host>:<sessionId>:<shellId>).",
+      inputSchema: {
+        type: "object",
+        required: ["terminalId", "cols", "rows"],
+        properties: {
+          terminalId: idSchema,
+          cols: { type: "integer", minimum: 10, maximum: 500 },
+          rows: { type: "integer", minimum: 2, maximum: 300 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "terminals_signal",
+      description: "Deliver a POSIX signal (SIGINT, SIGTERM, SIGKILL, SIGHUP, SIGQUIT) or EOF to an owned PTY terminal.",
+      inputSchema: {
+        type: "object",
+        required: ["terminalId", "signal"],
+        properties: {
+          terminalId: idSchema,
+          signal: { type: "string", enum: ["SIGINT", "SIGTERM", "SIGKILL", "SIGHUP", "SIGQUIT", "EOF"] },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "terminals_close",
+      description: "Close an owned PTY terminal (<host>:<sessionId>:<shellId>) and end its process.",
+      inputSchema: {
+        type: "object",
+        required: ["terminalId"],
+        properties: {
+          terminalId: idSchema,
+          force: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const computerTools = [
+    {
+      name: "computer_capabilities",
+      description: "Query a host's desktop automation platform, OS accessibility/screen-capture permissions, and supported actions.",
+      inputSchema: {
+        type: "object",
+        properties: { host: hostProp },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_list_apps",
+      description: "List running desktop applications and PIDs on a host.",
+      inputSchema: {
+        type: "object",
+        properties: { host: hostProp },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_list_windows",
+      description: "List desktop windows on a host, optionally filtered by pid or appName.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          host: hostProp,
+          pid: { type: "integer", minimum: 1 },
+          appName: { type: "string", minLength: 1, maxLength: 256 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_get_window_state",
+      description: "Inspect a window's accessibility elements (returning <snapshotId>:<index> tokens) and optional screenshot.",
+      inputSchema: {
+        type: "object",
+        required: ["pid", "windowId"],
+        properties: {
+          host: hostProp,
+          pid: { type: "integer", minimum: 1 },
+          windowId: { type: "integer", minimum: 0 },
+          query: { type: "string", minLength: 1, maxLength: 256 },
+          includeScreenshot: { type: "boolean" },
+          maxElements: { type: "integer", minimum: 1, maximum: 2_000 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_screenshot",
+      description: "Capture the desktop display or a specific region on a host.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          host: hostProp,
+          displayId: { type: "integer", minimum: 0 },
+          region: {
+            type: "object",
+            required: ["x", "y", "width", "height"],
+            properties: {
+              x: { type: "number" },
+              y: { type: "number" },
+              width: { type: "number", minimum: 0 },
+              height: { type: "number", minimum: 0 },
+            },
+            additionalProperties: false,
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_act",
+      description:
+        "Execute a single typed desktop UI action (click, type_text, set_value, hotkey, etc.) through the host's human-only safety gate. Set confirm: true to always ask the person; callers can never bypass confirmation.",
+      inputSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          host: hostProp,
+          action: {
+            type: "object",
+            required: ["kind"],
+            properties: {
+              kind: {
+                type: "string",
+                enum: [
+                  "click",
+                  "double_click",
+                  "right_click",
+                  "type_text",
+                  "set_value",
+                  "press_key",
+                  "hotkey",
+                  "scroll",
+                  "drag",
+                  "invoke_menu",
+                  "launch_app",
+                  "bring_to_front",
+                  "set_window_frame",
+                ],
+              },
+            },
+          },
+          confirm: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_run_steps",
+      description:
+        "Execute an ordered batch of 1-32 gated desktop UI actions on a host with optional post-step window observation. Stops immediately on decline or error.",
+      inputSchema: {
+        type: "object",
+        required: ["steps"],
+        properties: {
+          host: hostProp,
+          pid: { type: "integer", minimum: 1 },
+          windowId: { type: "integer", minimum: 0 },
+          steps: {
+            type: "array",
+            minItems: 1,
+            maxItems: 32,
+            items: {
+              type: "object",
+              required: ["action"],
+              properties: {
+                action: { type: "object" },
+                confirm: { type: "boolean" },
+              },
+              additionalProperties: false,
+            },
+          },
+          observe: {
+            type: "object",
+            properties: {
+              query: { type: "string", minLength: 1, maxLength: 256 },
+              includeScreenshot: { type: "boolean" },
+            },
+            additionalProperties: false,
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "computer_request_input",
+      description:
+        "Out-of-band human-only credential/secret fill for a GUI form or Linux non-interactive sudo command. Secret values never pass through MCP; returns a receipt only.",
+      inputSchema: {
+        type: "object",
+        required: ["target"],
+        properties: {
+          host: hostProp,
+          target: {
+            type: "object",
+            required: ["kind"],
+            properties: {
+              kind: { type: "string", enum: ["gui", "sudo"] },
+            },
+          },
+          reason: { type: "string", minLength: 1, maxLength: 512 },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  if (profile === "timers") return timersTools;
+  if (profile === "terminals") return terminalsTools;
+  if (profile === "computer-use") return computerTools;
+  return [...timersTools, ...terminalsTools, ...computerTools];
+}

@@ -512,7 +512,7 @@ async fn remote_mcp_tool_call(
     id: &Value,
     params: &Value,
 ) -> Value {
-    use crate::agents::{service, sessions_service};
+    use crate::agents::{protocols_service, service, sessions_service};
     use axo_managed_agents::sessions::{SessionError, SessionErrorCode};
 
     let name = params["name"].as_str().unwrap_or_default();
@@ -528,6 +528,31 @@ async fn remote_mcp_tool_call(
         }
     };
     let task_mode = params.get("task").is_some_and(Value::is_object);
+
+    if let Some(proto_result) = protocols_service::dispatch(core, principal, name, args.clone()).await {
+        return match proto_result {
+            Ok(ok) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": ok.to_string() }],
+                    "structuredContent": ok,
+                },
+            }),
+            Err(error) => {
+                let envelope = serde_json::json!({ "error": error });
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": envelope.to_string() }],
+                        "structuredContent": envelope,
+                    },
+                })
+            }
+        };
+    }
 
     if name.starts_with("sessions_") {
         let session_result: Result<Value, SessionError> = match name {

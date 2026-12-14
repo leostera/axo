@@ -122,6 +122,7 @@ EXCLUSIVE = ["latency"]
     rust_test(
         name = "conformance_" + area,
         srcs = ["tests/conformance/%s.rs" % area] + glob(["tests/support/*.rs"]),
+        compile_data = ["tests/conformance/managed_agents.rs"] if area == "mcp" else [],
         crate_root = "tests/conformance/%s.rs" % area,
         edition = "2024",
         data = [

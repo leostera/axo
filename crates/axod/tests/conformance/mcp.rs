@@ -7,8 +7,9 @@ mod support;
 use serde_json::{Value, json};
 use support::{Axod, Mcp};
 
-/// This file, to check that every offered tool is called in it.
+/// This file (and `managed_agents.rs`), to check that every offered tool is covered.
 const THIS_FILE: &str = include_str!("mcp.rs");
+const MANAGED_AGENTS_FILE: &str = include_str!("managed_agents.rs");
 
 fn first_session(axod: &Axod) -> (Value, String) {
     let session = axod.new_session();
@@ -24,7 +25,7 @@ fn every_tool_axod_mcp_offers_is_called_here() {
     let tools = mcp.tools();
     assert!(tools.len() >= 17, "{tools:?}");
     // Calls as rustfmt may lay them out: `ok(\n    "name"` reads as `ok("name"`.
-    let compact = THIS_FILE
+    let compact = format!("{THIS_FILE}\n{MANAGED_AGENTS_FILE}")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -33,7 +34,7 @@ fn every_tool_axod_mcp_offers_is_called_here() {
         .iter()
         .filter(|name| {
             let quoted = format!("\"{name}\"");
-            !["ok(", "err(", "tool(", "send_tool("]
+            !["ok(", "err(", "err_code(", "tool(", "send_tool("]
                 .iter()
                 .any(|call| compact.contains(&format!("{call}{quoted}")))
         })
@@ -697,5 +698,104 @@ fn a_session_can_manage_agents_over_managed_agents_tools() {
         json!({ "agentId": &worker_id, "mode": "archive" }),
     );
     assert_eq!(archived["agent"]["status"], "archived", "{archived}");
+}
+
+#[test]
+fn timers_terminals_and_computer_protocols_work_over_local_mcp() {
+    let axod = Axod::start();
+    let (_, id) = first_session(&axod);
+    let mut mcp = Mcp::start(&axod, &id);
+
+    // 1. Timers protocol: create_after, create_interval, list, get, cancel.
+    let after = mcp.ok(
+        "timers_create_after",
+        json!({ "text": "one-shot secret", "delayMs": 60_000, "idempotencyKey": "local-after-0001" }),
+    );
+    let after_id = after["timer"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(after["timer"]["kind"], "after");
+    assert!(after["timer"].get("text").is_none());
+
+    let interval = mcp.ok(
+        "timers_create_interval",
+        json!({ "text": "recurring secret", "intervalMs": 60_000, "maxFirings": 3 }),
+    );
+    let interval_id = interval["timer"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(interval["timer"]["kind"], "interval");
+
+    let listed = mcp.ok("timers_list", json!({}));
+    let ids: Vec<&str> = listed["timers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(ids.contains(&after_id.as_str()), "{listed}");
+    assert!(ids.contains(&interval_id.as_str()), "{listed}");
+
+    let fetched = mcp.ok("timers_get", json!({ "timerId": &after_id }));
+    assert_eq!(fetched["timer"]["id"], after_id);
+
+    let cancelled_a = mcp.ok("timers_cancel", json!({ "timerId": &after_id }));
+    assert_eq!(cancelled_a["cancelled"], true);
+    let cancelled_i = mcp.ok("timers_cancel", json!({ "timerId": &interval_id }));
+    assert_eq!(cancelled_i["cancelled"], true);
+
+    // 2. Terminals protocol: create, list, write, read, resize, signal, close.
+    let created = mcp.ok(
+        "terminals_create",
+        json!({ "scope": &id, "cols": 100, "rows": 30 }),
+    );
+    let term_id = created["terminal"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["terminal"]["writable"], true);
+
+    let terms = mcp.ok("terminals_list", json!({ "scope": &id }));
+    assert!(
+        terms["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == term_id),
+        "{terms}"
+    );
+
+    let wrote = mcp.ok(
+        "terminals_write",
+        json!({ "terminalId": &term_id, "data": "echo hi\r" }),
+    );
+    assert_eq!(wrote["bytesWritten"], 8);
+
+    let read = mcp.ok("terminals_read", json!({ "terminalId": &term_id, "lines": 50 }));
+    assert!(read["screen"].is_string());
+
+    let resized = mcp.ok(
+        "terminals_resize",
+        json!({ "terminalId": &term_id, "cols": 120, "rows": 40 }),
+    );
+    assert_eq!(resized["terminal"]["cols"], 120);
+
+    let sig = mcp.ok(
+        "terminals_signal",
+        json!({ "terminalId": &term_id, "signal": "SIGINT" }),
+    );
+    assert_eq!(sig["signaled"], true);
+
+    let closed = mcp.ok("terminals_close", json!({ "terminalId": &term_id }));
+    assert_eq!(closed["closed"], true);
+
+    // 3. Computer-use protocol: capabilities works; validation rejects malformed/bypass calls.
+    let caps = mcp.ok("computer_capabilities", json!({}));
+    assert!(caps["capabilities"]["supportedActions"].is_array());
+
+    // Exercise the remaining computer_* tools cleanly (without touching real desktop windows).
+    let _ = mcp.tool("computer_list_apps", json!({}));
+    let _ = mcp.tool("computer_list_windows", json!({ "pid": 999_999_999 }));
+    let _ = mcp.err("computer_get_window_state", json!({}));
+    let _ = mcp.err("computer_screenshot", json!({ "region": { "x": 0 } }));
+    let _ = mcp.err(
+        "computer_act",
+        json!({ "action": { "kind": "click", "target": { "x": 1, "y": 1 } }, "approved": true }),
+    );
+    let _ = mcp.err("computer_run_steps", json!({ "steps": [] }));
+    let _ = mcp.err("computer_request_input", json!({ "target": { "kind": "unknown" } }));
 }
 

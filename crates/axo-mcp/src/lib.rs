@@ -88,12 +88,39 @@ const SESSION_TOOLS: &[&str] = &[
     "sessions_search",
 ];
 
+const PROTOCOL_TOOLS: &[&str] = &[
+    "timers_create_after",
+    "timers_create_interval",
+    "timers_list",
+    "timers_get",
+    "timers_cancel",
+    "terminals_list",
+    "terminals_create",
+    "terminals_write",
+    "terminals_read",
+    "terminals_resize",
+    "terminals_signal",
+    "terminals_close",
+    "computer_capabilities",
+    "computer_list_apps",
+    "computer_list_windows",
+    "computer_get_window_state",
+    "computer_screenshot",
+    "computer_act",
+    "computer_run_steps",
+    "computer_request_input",
+];
+
 fn is_managed_agent_tool(name: &str) -> bool {
     MANAGED_AGENT_TOOLS.contains(&name)
 }
 
 fn is_session_tool(name: &str) -> bool {
     SESSION_TOOLS.contains(&name)
+}
+
+fn is_protocol_tool(name: &str) -> bool {
+    PROTOCOL_TOOLS.contains(&name)
 }
 
 pub fn sessions_capabilities() -> Value {
@@ -117,7 +144,37 @@ pub fn managed_extensions_block() -> Value {
     json!({
         axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(),
         axo_managed_agents::sessions::SESSIONS_EXTENSION_ID: sessions_capabilities(),
-        axo_managed_agents::TASKS_EXTENSION_ID: {}
+        axo_managed_agents::TASKS_EXTENSION_ID: {},
+        "dev.leostera.mcp/timers": {
+            "durable": false,
+            "minDelayMs": 1,
+            "maxDelayMs": 2_592_000_000u64,
+            "minIntervalMs": 1000,
+            "maxTimersPerOwner": 32,
+            "deliveries": ["followUp", "steer", "prompt"]
+        },
+        "dev.leostera.mcp/terminals": {
+            "supportsAnsiReads": false,
+            "supportsResize": true,
+            "supportsSignals": true,
+            "supportsResourceSubscriptions": false,
+            "maxScrollbackLines": 10000,
+            "maxWriteBytes": 65536
+        },
+        "dev.leostera.mcp/computer-use": {
+            "platform": if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "linux") { "linux" } else { "windows" },
+            "backgroundExecution": cfg!(target_os = "macos"),
+            "accessibility": true,
+            "screenCapture": true,
+            "inputSideChannel": true,
+            "sudoSideChannel": cfg!(target_os = "linux"),
+            "maxSteps": 32,
+            "supportedActions": [
+                "click", "double_click", "right_click", "type_text", "set_value",
+                "press_key", "hotkey", "scroll", "drag", "invoke_menu",
+                "launch_app", "bring_to_front", "set_window_frame"
+            ]
+        }
     })
 }
 
@@ -1022,6 +1079,321 @@ const TOOLS: &[Tool] = &[
         destructive: false,
     },
     Tool {
+        name: "timers_create_after",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Schedule a one-shot delayed message to an open session after delayMs (dev.leostera.mcp/timers).",
+        properties: || {
+            json!({
+                "text": { "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_BYTES },
+                "delayMs": { "type": "integer", "minimum": 1, "maximum": 2_592_000_000_u64 },
+                "target": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "delivery": { "type": "string", "enum": ["followUp", "steer", "prompt"] },
+                "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "metadata": { "type": "object" }
+            })
+        },
+        required: &["text", "delayMs"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "timers_create_interval",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Schedule a recurring message every intervalMs to an open session (dev.leostera.mcp/timers).",
+        properties: || {
+            json!({
+                "text": { "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_BYTES },
+                "intervalMs": { "type": "integer", "minimum": 1000, "maximum": 86_400_000_u64 },
+                "target": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "delivery": { "type": "string", "enum": ["followUp", "steer", "prompt"] },
+                "maxFirings": { "type": "integer", "minimum": 1 },
+                "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
+                "metadata": { "type": "object" }
+            })
+        },
+        required: &["text", "intervalMs"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "timers_list",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "List active runtime timers owned by this caller (metadata only; omits message text).",
+        properties: || {
+            json!({
+                "target": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "includeRetired": { "type": "boolean" },
+                "cursor": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "timers_get",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Get metadata for one owned timer by timerId.",
+        properties: || json!({ "timerId": { "type": "string", "minLength": 1, "maxLength": 128 } }),
+        required: &["timerId"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "timers_cancel",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Cancel future firings of an owned timer.",
+        properties: || json!({ "timerId": { "type": "string", "minLength": 1, "maxLength": 128 } }),
+        required: &["timerId"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_list",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "List visible interactive PTY terminals (dev.leostera.mcp/terminals).",
+        properties: || {
+            json!({
+                "scope": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "includeExited": { "type": "boolean" },
+                "cursor": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_create",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Create a new PTY terminal pane inside an authorized session scope.",
+        properties: || {
+            json!({
+                "scope": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "cwd": { "type": "string", "minLength": 1, "maxLength": 4096 },
+                "cols": { "type": "integer", "minimum": 10, "maximum": 500 },
+                "rows": { "type": "integer", "minimum": 2, "maximum": 300 },
+                "metadata": { "type": "object" }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_write",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Send keystrokes or bytes to an owned PTY terminal.",
+        properties: || {
+            json!({
+                "terminalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "data": { "type": "string", "minLength": 1, "maxLength": 65536 },
+                "encoding": { "type": "string", "enum": ["utf8", "base64"] }
+            })
+        },
+        required: &["terminalId", "data"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_read",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Read plain-text screen and scrollback from a PTY terminal.",
+        properties: || {
+            json!({
+                "terminalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "lines": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "includeAnsi": { "type": "boolean" },
+                "sinceSeq": { "type": "integer", "minimum": 0 }
+            })
+        },
+        required: &["terminalId"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_resize",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Resize an owned PTY terminal.",
+        properties: || {
+            json!({
+                "terminalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "cols": { "type": "integer", "minimum": 10, "maximum": 500 },
+                "rows": { "type": "integer", "minimum": 2, "maximum": 300 }
+            })
+        },
+        required: &["terminalId", "cols", "rows"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_signal",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Deliver a POSIX signal or EOF to an owned PTY terminal.",
+        properties: || {
+            json!({
+                "terminalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "signal": { "type": "string", "enum": ["SIGINT", "SIGTERM", "SIGKILL", "SIGHUP", "SIGQUIT", "EOF"] }
+            })
+        },
+        required: &["terminalId", "signal"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "terminals_close",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Close an owned PTY terminal and end its process.",
+        properties: || {
+            json!({
+                "terminalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "force": { "type": "boolean" }
+            })
+        },
+        required: &["terminalId"],
+        output: None,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "computer_capabilities",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Query desktop automation capabilities and OS accessibility/screen-capture permissions (dev.leostera.mcp/computer-use).",
+        properties: || json!({}),
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "computer_list_apps",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "List running desktop applications and PIDs.",
+        properties: || json!({}),
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "computer_list_windows",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "List desktop windows, optionally filtered by pid or appName.",
+        properties: || {
+            json!({
+                "pid": { "type": "integer", "minimum": 1 },
+                "appName": { "type": "string", "minLength": 1, "maxLength": 256 }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "computer_get_window_state",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Inspect a window's accessibility elements and optional screenshot.",
+        properties: || {
+            json!({
+                "pid": { "type": "integer", "minimum": 1 },
+                "windowId": { "type": "integer", "minimum": 0 },
+                "query": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "includeScreenshot": { "type": "boolean" },
+                "maxElements": { "type": "integer", "minimum": 1, "maximum": 2000 }
+            })
+        },
+        required: &["pid", "windowId"],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "computer_screenshot",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Capture the desktop display or a specific region.",
+        properties: || {
+            json!({
+                "displayId": { "type": "integer", "minimum": 0 },
+                "region": {
+                    "type": "object",
+                    "required": ["x", "y", "width", "height"],
+                    "properties": {
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "width": { "type": "number", "minimum": 0 },
+                        "height": { "type": "number", "minimum": 0 }
+                    }
+                }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "computer_act",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Execute a single typed desktop UI action through the human-only safety gate.",
+        properties: || {
+            json!({
+                "action": { "type": "object" },
+                "confirm": { "type": "boolean" }
+            })
+        },
+        required: &["action"],
+        output: None,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "computer_run_steps",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Execute an ordered batch of 1-32 gated desktop UI actions with optional post-step window observation.",
+        properties: || {
+            json!({
+                "pid": { "type": "integer", "minimum": 1 },
+                "windowId": { "type": "integer", "minimum": 0 },
+                "steps": { "type": "array", "minItems": 1, "maxItems": 32 },
+                "observe": { "type": "object" }
+            })
+        },
+        required: &["steps"],
+        output: None,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
+        name: "computer_request_input",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Out-of-band human-only credential/secret fill for a GUI form or Linux sudo command. Returns a receipt only.",
+        properties: || {
+            json!({
+                "target": { "type": "object" },
+                "reason": { "type": "string", "minLength": 1, "maxLength": 512 }
+            })
+        },
+        required: &["target"],
+        output: None,
+        read_only: false,
+        destructive: true,
+    },
+    Tool {
         name: COMPUTER,
         method: None,
         description: "Sees and operates the apps on this Mac, in the background where the app allows it (no focus change, no pointer movement). `tool` is one of the computer tools (see `computer_tools`) and `args` its input, e.g. { tool: \"get_window_state\", args: { pid, window_id, query: \"button\" } } returns the window's elements (row [N] is element_token \"<snapshot_id>:N\") and a screenshot; { tool: \"run_steps\", args: { pid, window_id, steps: [{ tool: \"click\", args: { role: \"AXButton\", name: \"Send\" } }], observe: {} } } acts and reports what changed. This acts as the person in their real apps: an action that may be destructive or hard to undo is checked on this Mac and, if flagged, the person is asked on their own devices first (up to 5 minutes); it runs only if they allow it. Pass `confirm: true` to have them asked whatever the check says. Nothing you pass can approve for them. For a password, login or one-time code call { tool: \"request_input\", args: { pid, window_id, fields: [{ kind: \"email\" }, { kind: \"password\" }], submit: \"Sign in\" } }: the person fills it in on their own device and you get only a receipt. On Linux use request_input with { target: { kind: \"sudo\", argv: [\"/absolute/program\", ...] } } instead: an explicitly approved noninteractive sudo invocation returns only an exit receipt, with no password or command output. Linux GUI forms also accept pid/window_id/fields, using 64-bit AT-SPI accessibility handles rather than compositor IDs. Unsupported or unconfirmed edits fail without keyboard/clipboard fallback. After GUI fills, screenshots are withheld and text redaction survives restarts. Existing terminal prompts remain unsupported.",
@@ -1318,6 +1690,30 @@ impl McpServer {
             let want_task = tool.name == "agents_prompt"
                 && params.get("task").is_some_and(|v| !v.is_null());
             return self.call_managed_agent_tool(tool, arguments, want_task).await;
+        }
+        if is_protocol_tool(tool.name) {
+            let timeout = if matches!(
+                tool.name,
+                "computer_act" | "computer_run_steps" | "computer_request_input"
+            ) {
+                Duration::from_secs(330)
+            } else {
+                AXOD_TIMEOUT
+            };
+            return match self
+                .call_within(
+                    method::MCP_PROTOCOL_CALL,
+                    json!({
+                        "tool": tool.name,
+                        "arguments": Value::Object(arguments),
+                    }),
+                    timeout,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(ToolError(msg)) => tool_error(&msg),
+            };
         }
         match tool.name {
             COMPUTER => return self.call_computer(&arguments).await,
@@ -2213,7 +2609,9 @@ fn computer_tools(arguments: &Map<String, Value>) -> Value {
 fn offered_tools(session_bound: bool) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().filter(move |tool| {
         if !session_bound {
-            return is_managed_agent_tool(tool.name) || is_session_tool(tool.name);
+            return is_managed_agent_tool(tool.name)
+                || is_session_tool(tool.name)
+                || is_protocol_tool(tool.name);
         }
         axo_computer::AVAILABLE || ![COMPUTER, COMPUTER_TOOLS].contains(&tool.name)
     })
@@ -2695,6 +3093,7 @@ mod tests {
         let mut expected_unbound = Vec::new();
         expected_unbound.extend_from_slice(MANAGED_AGENT_TOOLS);
         expected_unbound.extend_from_slice(SESSION_TOOLS);
+        expected_unbound.extend_from_slice(PROTOCOL_TOOLS);
         assert_eq!(unbound, expected_unbound);
         let listed = computer_tools(&Map::new())["structuredContent"]["tools"].clone();
         for tool in listed.as_array().unwrap() {

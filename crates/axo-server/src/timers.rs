@@ -12,8 +12,12 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::agents::service::format_rfc3339;
 use crate::core::{Core, lock};
 use crate::session::prompts::{self, Origin, PromptError};
+use axo_managed_agents::Principal;
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TIMERS: usize = 128;
 const MAX_OWNER_TIMERS: usize = 32;
@@ -24,10 +28,105 @@ pub(crate) struct Timers(Mutex<HashMap<TimerId, Entry>>);
 struct Entry {
     request: CreateTimer,
     info: TimerInfo,
+    owner_key: String,
+    origin: Origin,
+    created_at_ms: i64,
+    next_fire_at_ms: Option<i64>,
+    last_fired_at_ms: Option<i64>,
+    max_firings: Option<u64>,
+    idempotency_key: Option<String>,
+    request_fingerprint: Option<String>,
+    metadata: Option<Value>,
     cancel: watch::Sender<bool>,
     _task: Option<JoinHandle<()>>,
     first_deadline: Instant,
     in_flight: bool,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn delivery_str(delivery: Delivery) -> &'static str {
+    match delivery {
+        Delivery::FollowUp => "followUp",
+        Delivery::Steer => "steer",
+        Delivery::Turn => "prompt",
+    }
+}
+
+fn status_str(state: TimerState, last_outcome: Option<TimerOutcome>) -> &'static str {
+    match state {
+        TimerState::Waiting => "scheduled",
+        TimerState::Sending => "firing",
+        TimerState::Cancelling => match last_outcome {
+            Some(TimerOutcome::Uncertain) => "stopped",
+            _ => "cancelled",
+        },
+    }
+}
+
+fn entry_to_mcp_json(entry: &Entry) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), json!(entry.info.timer_id.to_string()));
+    match entry.info.timing {
+        Timing::After(ms) => {
+            map.insert("kind".into(), json!("after"));
+            map.insert("delayMs".into(), json!(ms.get()));
+        }
+        Timing::Interval(ms) => {
+            map.insert("kind".into(), json!("interval"));
+            map.insert("intervalMs".into(), json!(ms.get()));
+        }
+    }
+    map.insert(
+        "status".into(),
+        json!(status_str(entry.info.state, entry.info.last_outcome)),
+    );
+    map.insert("target".into(), json!(entry.info.session_id.to_string()));
+    map.insert("delivery".into(), json!(delivery_str(entry.request.delivery)));
+    if let Some(max) = entry.max_firings {
+        map.insert("maxFirings".into(), json!(max));
+    }
+    map.insert("firedCount".into(), json!(entry.info.fired));
+    map.insert("createdAt".into(), json!(format_rfc3339(entry.created_at_ms)));
+    if let Some(next_ms) = entry.next_fire_at_ms {
+        if matches!(entry.info.state, TimerState::Waiting) {
+            map.insert("nextFireAt".into(), json!(format_rfc3339(next_ms)));
+        }
+    }
+    if let Some(last_ms) = entry.last_fired_at_ms {
+        map.insert("lastFiredAt".into(), json!(format_rfc3339(last_ms)));
+    }
+    map.insert("durable".into(), json!(false));
+    if let Some(meta) = &entry.metadata {
+        map.insert("metadata".into(), meta.clone());
+    }
+    Value::Object(map)
+}
+
+#[derive(Debug)]
+pub(crate) struct McpCreateTimer {
+    pub(crate) target: SessionId,
+    pub(crate) text: String,
+    pub(crate) delivery: Delivery,
+    pub(crate) timing: Timing,
+    pub(crate) max_firings: Option<u64>,
+    pub(crate) idempotency_key: Option<String>,
+    pub(crate) request_fingerprint: String,
+    pub(crate) metadata: Option<Value>,
+}
+
+#[derive(Debug)]
+pub(crate) enum McpTimerError {
+    InvalidArgument(String),
+    QuotaExceeded(String),
+    TargetUnavailable(String),
+    UnknownTimer(String),
+    IdempotencyConflict(String),
 }
 fn invalid(message: &str) -> RpcError {
     RpcError {
@@ -85,14 +184,27 @@ impl Timers {
             last_outcome: None,
         };
         let (cancel, receiver) = watch::channel(false);
+        let now_ms = now_unix_ms();
+        let owner_key = format!("session:{}", request.from_session_id);
+        let origin = Origin::Session(request.from_session_id);
+        let delay_ms = info.timing.milliseconds();
         entries.insert(
             id.clone(),
             Entry {
                 request,
                 info: info.clone(),
+                owner_key,
+                origin,
+                created_at_ms: now_ms,
+                next_fire_at_ms: Some(now_ms.saturating_add(delay_ms as i64)),
+                last_fired_at_ms: None,
+                max_firings: None,
+                idempotency_key: None,
+                request_fingerprint: None,
+                metadata: None,
                 cancel,
                 _task: None,
-                first_deadline: Instant::now() + Duration::from_millis(info.timing.milliseconds()),
+                first_deadline: Instant::now() + Duration::from_millis(delay_ms),
                 in_flight: false,
             },
         );
@@ -102,6 +214,164 @@ impl Timers {
         entries.get_mut(&id).expect("entry is locked")._task = Some(task);
         log::info!("event=session.timer_created timer_id={id}");
         Ok(info)
+    }
+
+    pub(crate) fn create_mcp(
+        core: &Arc<Core>,
+        principal: &Principal,
+        req: McpCreateTimer,
+    ) -> Result<Value, McpTimerError> {
+        if core.is_stopping() {
+            return Err(McpTimerError::TargetUnavailable("axod is stopping".into()));
+        }
+        let prompt_text = axo_protocol::rpc::PromptText::try_from(req.text)
+            .map_err(|e| McpTimerError::InvalidArgument(e.to_string()))?;
+        prompts::check_prompt(&prompt_text, &[])
+            .map_err(|_| McpTimerError::InvalidArgument("timer text must not be blank".into()))?;
+        if !core.registry.contains(req.target) {
+            return Err(McpTimerError::TargetUnavailable(
+                "target session is not open on this host".into(),
+            ));
+        }
+        let owner_key = principal.canonical_key();
+        let origin = Origin::from_principal(principal);
+        let from_session_id = match principal {
+            Principal::Session { session_id } => SessionId::parse(session_id).unwrap_or(req.target),
+            _ => req.target,
+        };
+        let mut entries = lock(&core.timers.0);
+        if core.is_stopping() || !core.registry.contains(req.target) {
+            return Err(McpTimerError::TargetUnavailable(
+                "target session is closing".into(),
+            ));
+        }
+        if let Some(key) = &req.idempotency_key {
+            if let Some(existing) = entries
+                .values()
+                .find(|e| e.owner_key == owner_key && e.idempotency_key.as_deref() == Some(key.as_str()))
+            {
+                if existing.request_fingerprint.as_deref() == Some(req.request_fingerprint.as_str()) {
+                    return Ok(entry_to_mcp_json(existing));
+                }
+                return Err(McpTimerError::IdempotencyConflict(
+                    "idempotencyKey was already used with different timer parameters".into(),
+                ));
+            }
+        }
+        if entries.len() >= MAX_TIMERS
+            || entries
+                .values()
+                .filter(|e| e.owner_key == owner_key)
+                .count()
+                >= MAX_OWNER_TIMERS
+        {
+            return Err(McpTimerError::QuotaExceeded(
+                "owner has reached the maximum of 32 active timers (128 per host)".into(),
+            ));
+        }
+        let id = TimerId::try_from(
+            new_uuid_v4().map_err(|_| McpTimerError::InvalidArgument("could not allocate timer ID".into()))?,
+        )
+        .map_err(|_| McpTimerError::InvalidArgument("could not allocate timer ID".into()))?;
+        let request = CreateTimer {
+            session_id: req.target,
+            from_session_id,
+            text: prompt_text,
+            delivery: req.delivery,
+            timing: req.timing,
+        };
+        let info = TimerInfo {
+            timer_id: id.clone(),
+            session_id: req.target,
+            from_session_id,
+            timing: req.timing,
+            state: TimerState::Waiting,
+            fired: 0,
+            last_outcome: None,
+        };
+        let (cancel, receiver) = watch::channel(false);
+        let now_ms = now_unix_ms();
+        let delay_ms = req.timing.milliseconds();
+        let entry = Entry {
+            request,
+            info,
+            owner_key,
+            origin,
+            created_at_ms: now_ms,
+            next_fire_at_ms: Some(now_ms.saturating_add(delay_ms as i64)),
+            last_fired_at_ms: None,
+            max_firings: req.max_firings,
+            idempotency_key: req.idempotency_key,
+            request_fingerprint: Some(req.request_fingerprint),
+            metadata: req.metadata,
+            cancel,
+            _task: None,
+            first_deadline: Instant::now() + Duration::from_millis(delay_ms),
+            in_flight: false,
+        };
+        let out = entry_to_mcp_json(&entry);
+        entries.insert(id.clone(), entry);
+        let weak = Arc::downgrade(core);
+        let task_id = id.clone();
+        let task = tokio::spawn(async move { run(weak, task_id, receiver).await });
+        entries.get_mut(&id).expect("entry is locked")._task = Some(task);
+        log::info!("event=mcp.timer_created timer_id={id}");
+        Ok(out)
+    }
+
+    pub(crate) fn list_mcp(
+        &self,
+        principal: &Principal,
+        target_filter: Option<SessionId>,
+    ) -> Vec<Value> {
+        let owner_key = principal.canonical_key();
+        let owner_sees_all = matches!(principal, Principal::Person | Principal::RemoteOwner { .. });
+        let entries = lock(&self.0);
+        let mut items: Vec<_> = entries
+            .values()
+            .filter(|e| owner_sees_all || e.owner_key == owner_key)
+            .filter(|e| target_filter.is_none_or(|t| e.info.session_id == t))
+            .collect();
+        items.sort_by_key(|e| (e.created_at_ms, e.info.timer_id.to_string()));
+        items.into_iter().map(entry_to_mcp_json).collect()
+    }
+
+    pub(crate) fn get_mcp(&self, principal: &Principal, id: &TimerId) -> Result<Value, McpTimerError> {
+        let owner_key = principal.canonical_key();
+        let owner_sees_all = matches!(principal, Principal::Person | Principal::RemoteOwner { .. });
+        let entries = lock(&self.0);
+        let Some(entry) = entries
+            .get(id)
+            .filter(|e| owner_sees_all || e.owner_key == owner_key)
+        else {
+            return Err(McpTimerError::UnknownTimer(format!("unknown timer: {id}")));
+        };
+        Ok(entry_to_mcp_json(entry))
+    }
+
+    pub(crate) fn cancel_mcp(
+        &self,
+        principal: &Principal,
+        id: &TimerId,
+    ) -> Result<Value, McpTimerError> {
+        let owner_key = principal.canonical_key();
+        let owner_sees_all = matches!(principal, Principal::Person | Principal::RemoteOwner { .. });
+        let mut entries = lock(&self.0);
+        let Some(entry) = entries
+            .get_mut(id)
+            .filter(|e| owner_sees_all || e.owner_key == owner_key)
+        else {
+            return Err(McpTimerError::UnknownTimer(format!("unknown timer: {id}")));
+        };
+        let in_flight = entry.in_flight;
+        entry.info.state = TimerState::Cancelling;
+        entry.next_fire_at_ms = None;
+        let _ = entry.cancel.send(true);
+        Ok(json!({
+            "timerId": id.to_string(),
+            "cancelled": true,
+            "retired": !in_flight,
+        }))
     }
 
     fn list(&self, owner: SessionId) -> Vec<TimerInfo> {
@@ -151,7 +421,7 @@ impl Timers {
         }
     }
 
-    fn claim(&self, id: &TimerId) -> Option<CreateTimer> {
+    fn claim(&self, id: &TimerId) -> Option<(CreateTimer, Origin)> {
         let mut entries = lock(&self.0);
         let entry = entries.get_mut(id)?;
         if !matches!(entry.info.state, TimerState::Waiting) {
@@ -160,16 +430,18 @@ impl Timers {
         entry.info.state = TimerState::Sending;
         entry.in_flight = true;
         entry.info.fired = entry.info.fired.saturating_add(1);
-        Some(entry.request.clone())
+        entry.last_fired_at_ms = Some(now_unix_ms());
+        Some((entry.request.clone(), entry.origin))
     }
     fn uncertain(&self, id: &TimerId) {
         if let Some(entry) = lock(&self.0).get_mut(id) {
             entry.info.last_outcome = Some(TimerOutcome::Uncertain);
             entry.info.state = TimerState::Cancelling;
+            entry.next_fire_at_ms = None;
         }
     }
 
-    fn completed(&self, id: &TimerId, outcome: TimerOutcome) -> bool {
+    fn completed(&self, id: &TimerId, outcome: TimerOutcome, next_delay_ms: Option<u64>) -> bool {
         let mut entries = lock(&self.0);
         let Some(entry) = entries.get_mut(id) else {
             return false;
@@ -177,9 +449,18 @@ impl Timers {
         entry.info.last_outcome = Some(outcome);
         entry.in_flight = false;
         if matches!(entry.info.state, TimerState::Cancelling) {
+            entry.next_fire_at_ms = None;
             return false;
         }
+        if let Some(max) = entry.max_firings {
+            if u64::from(entry.info.fired) >= max {
+                entry.info.state = TimerState::Cancelling;
+                entry.next_fire_at_ms = None;
+                return false;
+            }
+        }
         entry.info.state = TimerState::Waiting;
+        entry.next_fire_at_ms = next_delay_ms.map(|ms| now_unix_ms().saturating_add(ms as i64));
         true
     }
 }
@@ -259,7 +540,7 @@ async fn run(core: Weak<Core>, id: TimerId, mut cancel: watch::Receiver<bool>) {
         if core.is_stopping() || !core.registry.contains(owner) || !core.registry.contains(target) {
             break;
         }
-        let Some(request) = core.timers.claim(&id) else {
+        let Some((request, origin)) = core.timers.claim(&id) else {
             break;
         };
         let (outcome, next_tick) = owned_send(
@@ -267,7 +548,7 @@ async fn run(core: Weak<Core>, id: TimerId, mut cancel: watch::Receiver<bool>) {
                 &core,
                 crate::session::prompts::Outgoing {
                     session_id: request.session_id,
-                    origin: Origin::Session(request.from_session_id),
+                    origin,
                     text: request.text,
                     delivery: request.delivery.into(),
                 },
@@ -283,7 +564,16 @@ async fn run(core: Weak<Core>, id: TimerId, mut cancel: watch::Receiver<bool>) {
         )
         .await;
         log::debug!("event=session.timer_fired timer_id={id} outcome={outcome:?}");
-        let active = core.timers.completed(&id, outcome);
+        let next_delay_ms = if timing.recurring() && next_tick != NextTick::Stop {
+            Some(match next_tick {
+                NextTick::Cadence => period.as_millis() as u64,
+                NextTick::AfterRateWindow => period.max(prompts::RATE_WINDOW).as_millis() as u64,
+                NextTick::Stop => 0,
+            })
+        } else {
+            None
+        };
+        let active = core.timers.completed(&id, outcome, next_delay_ms);
         drop(core);
         if !active || !timing.recurring() || *cancel.borrow() {
             break;
@@ -355,6 +645,7 @@ mod tests {
         let request = request(owner, 1000);
         let id = TimerId::try_from(new_uuid_v4().unwrap()).unwrap();
         let (cancel, receiver) = watch::channel(false);
+        let now_ms = now_unix_ms();
         let entry = Entry {
             request: request.clone(),
             info: TimerInfo {
@@ -366,6 +657,15 @@ mod tests {
                 fired: 0,
                 last_outcome: None,
             },
+            owner_key: format!("session:{owner}"),
+            origin: Origin::Session(owner),
+            created_at_ms: now_ms,
+            next_fire_at_ms: Some(now_ms),
+            last_fired_at_ms: None,
+            max_firings: None,
+            idempotency_key: None,
+            request_fingerprint: None,
+            metadata: None,
             cancel,
             _task: None,
             first_deadline: Instant::now(),
@@ -392,7 +692,7 @@ mod tests {
             1,
             "Claimed send still owns its slot"
         );
-        assert!(!timers.completed(&id, TimerOutcome::Accepted));
+        assert!(!timers.completed(&id, TimerOutcome::Accepted, None));
         assert!(!timers.cancel(owner, &id).in_flight);
     }
 
@@ -616,7 +916,7 @@ mod tests {
             NextTick::Stop,
             "A deadline-uncertain interval never resumes automatically"
         );
-        assert!(!timers.completed(&id, outcome));
+        assert!(!timers.completed(&id, outcome, None));
     }
 
     #[test]

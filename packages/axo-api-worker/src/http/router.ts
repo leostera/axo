@@ -102,13 +102,42 @@ app.all("/oauth/token", context =>
   ),
 );
 
-// Account-wide Streamable HTTP MCP endpoint for the entire Axo fleet (dev.leostera.mcp/managed-agents).
+// Account-wide Streamable HTTP MCP endpoint for the entire Axo fleet (managed-agents, sessions,
+// resources/uploads, timers, terminals, and computer-use), plus optional focused profile endpoints.
 app.all("/mcp", context =>
   serveAccountManagedAgentsMcp(
     context.req.raw,
     context.env,
     authExports((context.executionCtx as ExecutionContext).exports),
     context.executionCtx as ExecutionContext,
+    "all",
+  ),
+);
+app.all("/mcp/timers", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    "timers",
+  ),
+);
+app.all("/mcp/terminals", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    "terminals",
+  ),
+);
+app.all("/mcp/computer-use", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    "computer-use",
   ),
 );
 
