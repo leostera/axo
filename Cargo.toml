@@ -1,0 +1,132 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/axo-agent",
+    "crates/axo-apps",
+    "crates/axo-assets",
+    "crates/axo-cli",
+    "crates/axo-client",
+    "crates/axo-computer",
+    "crates/axo-computer-use",
+    "crates/axo-ipc",
+    "crates/axo-managed-agents",
+    "crates/axo-protocol",
+    "crates/axo-pty",
+    "crates/axo-questions",
+    "crates/axo-relay",
+    "crates/axo-seal",
+    "crates/axo-server",
+    "crates/axo-signin",
+    "crates/axo-store",
+    "crates/axo-sudo",
+    "crates/axo-vt",
+    "crates/axod",
+    "crates/axod-loadtest",
+]
+default-members = [
+    "crates/axo-agent",
+    "crates/axo-apps",
+    "crates/axo-assets",
+    "crates/axo-cli",
+    "crates/axo-client",
+    "crates/axo-computer",
+    "crates/axo-computer-use",
+    "crates/axo-ipc",
+    "crates/axo-managed-agents",
+    "crates/axo-protocol",
+    "crates/axo-pty",
+    "crates/axo-questions",
+    "crates/axo-relay",
+    "crates/axo-seal",
+    "crates/axo-server",
+    "crates/axo-signin",
+    "crates/axo-store",
+    "crates/axo-vt",
+    "crates/axod",
+    "crates/axod-loadtest",
+]
+exclude = [
+    "linux/AxoDesktop",
+    "third_party",
+]
+
+[workspace.package]
+version = "0.120.0"
+edition = "2024"
+
+[workspace.dependencies]
+# Internal workspace crates
+axo-agent = { path = "crates/axo-agent" }
+axo-apps = { path = "crates/axo-apps" }
+axo-assets = { path = "crates/axo-assets" }
+axo-client = { path = "crates/axo-client" }
+axo-computer = { path = "crates/axo-computer" }
+axo-computer-use = { path = "crates/axo-computer-use" }
+axo-ipc = { path = "crates/axo-ipc" }
+axo-managed-agents = { path = "crates/axo-managed-agents" }
+axo-protocol = { path = "crates/axo-protocol" }
+axo-pty = { path = "crates/axo-pty" }
+axo-questions = { path = "crates/axo-questions" }
+axo-relay = { path = "crates/axo-relay" }
+axo-seal = { path = "crates/axo-seal" }
+axo-server = { path = "crates/axo-server" }
+axo-signin = { path = "crates/axo-signin" }
+axo-store = { path = "crates/axo-store" }
+axo-sudo = { path = "crates/axo-sudo" }
+axo-vt = { path = "crates/axo-vt" }
+
+# External crates (migrated directly from MODULE.bazel)
+atxf = { git = "https://github.com/leostera/atxf", rev = "2993930f22ef0693ae3401fe4eba7d4a50c33932" }
+clap = { version = "4.5", features = ["derive", "string"] }
+core-foundation = "0.10.1"
+env_logger = "0.11"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hpke = { version = "0.13", default-features = false, features = ["alloc", "p256"] }
+httparse = "1.10.1"
+jsonrpc-core = "18.0.0"
+libc = "0.2"
+log = "0.4"
+loom = "0.7.3"
+native-tls = "0.2.18"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand_core = { version = "0.9", features = ["os_rng"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+security-framework = "3.7.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shlex = "=2.0.1"
+spock_trace = "0.17.0"
+tear_spock = "0.17.0"
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-native-tls = "0.3.1"
+tokio-rusqlite = { version = "0.8", features = ["bundled"] }
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls", "url"] }
+tungstenite = { version = "0.30.0", features = ["native-tls", "url"] }
+turmoil = "0.7.2"
+url = "2.5.8"
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+zeroize = "1"
+
+# Cua Driver (MIT), patched via tools/rust/prepare.mjs -> third_party/cua/checkout
+cua-driver-core = { path = "third_party/cua/checkout/libs/cua-driver/rust/crates/cua-driver-core" }
+cursor-overlay = { path = "third_party/cua/checkout/libs/cua-driver/rust/crates/cursor-overlay" }
+platform-macos = { path = "third_party/cua/checkout/libs/cua-driver/rust/crates/platform-macos" }
+platform-linux = { path = "third_party/cua/checkout/libs/cua-driver/rust/crates/platform-linux", features = ["portal-input"] }
+platform-windows = { path = "third_party/cua/checkout/libs/cua-driver/rust/crates/platform-windows" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

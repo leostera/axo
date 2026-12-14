@@ -4,5 +4,5 @@ set -euo pipefail
 # $1: the check script to run, beside this one.
 readonly bun=/opt/homebrew/bin/bun
 [[ -x "$bun" ]] || { echo 'The tools-ask comparison gate requires the installed Bun runtime' >&2; exit 1; }
-cd "$TEST_SRCDIR/$TEST_WORKSPACE/specs"
+cd "$(dirname "$0")"
 exec "$bun" run "./$1"

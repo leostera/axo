@@ -59,7 +59,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   requireValue(typeof sdk.MacOSSigning === "function" && typeof sdk.runCommand === "function"
     && typeof sdk.loadSigningConfig === "function" && typeof sdk.parseSigningPolicy === "function"
     && typeof provenance.releasePreflight === "function", "Unsupported portable signing SDK");
-  const policyFile = join(options.repository, "bazel/apple/macos-signing-policy.json");
+  const policyFile = join(options.repository, "tools/apple/macos-signing-policy.json");
   const policy = sdk.parseSigningPolicy(JSON.parse(await readFile(policyFile, "utf8")));
   for (const [target, path] of Object.entries(policy.entitlements)) policy.entitlements[target] = resolve(dirname(policyFile), path);
   const runner: Runner = args => {

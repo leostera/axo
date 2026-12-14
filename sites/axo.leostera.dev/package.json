@@ -6,7 +6,8 @@
     "dev": "cf dev",
     "build": "npm --prefix ../../packages/axo-web-app run build && cf build",
     "preview": "cf preview",
-    "typecheck": "npm --prefix ../../packages/axo-web-app run typecheck && cf workers types && tsc --noEmit",
+    "types": "cf workers types --quiet && node -e \"const fs=require('fs');const s=fs.readFileSync('.cloudflare/types/index.d.ts','utf8');const i=s.indexOf('// Begin runtime types');if(i<0)process.exit(1);fs.writeFileSync('.cloudflare/types/runtime.d.ts',s.slice(i));\"",
+    "typecheck": "pnpm --filter @axo/web-app run typecheck && pnpm run types && tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.mjs && npm --prefix ../../packages/axo-api-worker run test:core && npm --prefix ../../packages/axo-web-app run test"
   },
   "dependencies": {

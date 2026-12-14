@@ -16,6 +16,6 @@
     "tests/**/*.ts",
     "testing/**/*.ts",
     "scripts/**/*.ts",
-    "../../sites/axo.leostera.dev/.cloudflare/types/**/*.d.ts"
+    "../../sites/axo.leostera.dev/.cloudflare/types/runtime.d.ts"
   ]
 }

@@ -56,19 +56,19 @@ Use `--json` for scripts, `axo capabilities` for the generated command catalog, 
 
 ## Development
 
-Axo is developed on macOS, and Bazel builds all of it: the Mac and phone apps, the Rust daemon, and the JavaScript packages and site. See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, validation commands, and contribution guidance.
+Axo is developed on macOS using native toolchains: Cargo for Rust (`axod` and `axo`), pnpm/Node/Vite/CF for TypeScript and Cloudflare Workers, and SwiftPM + XcodeGen/xcodebuild for the Apple apps.
 
 ```sh
-bazel build //...   # everything; the signed app lands at dist/Axo.app, the report at bazel-bin/report.txt
-bazel test //...    # every test that needs no desktop, phone or browser of its own
+node tools/rust/prepare.mjs        # fetch & patch pinned third_party/cua
+cargo test --workspace --exclude axo-sudo
+pnpm install --frozen-lockfile --config.strict-dep-builds=false
+pnpm run test:js                   # TypeScript packages + MCP specs/conformance
+pnpm run test:spock                # Spock formal specs + Vitest trace conformance
+pnpm run test:apple                # SwiftPM unit & daemon interop tests
+./tools/apple/build_mac_app.sh     # build, sign & verify dist/Axo.app + dist/Axo.app.zip
 ```
 
-Experimental x86-64 Linux daemon builds use `bazel build //linux:runtime`; see [`linux/README.md`](linux/README.md) for requirements, isolated smoke tests, and remaining limitations. The native Apple UI is not part of the Linux build.
-
-The native visual UI tests require an unlocked macOS desktop and Xcode UI Automation permission. See the contributor guide before running them.
-
-On Windows, use `./windows/build.ps1 -Test -Run`. This builds the supported Rust slice with Bazel
-and the native client with .NET; the Apple targets in `//...` require macOS.
+Experimental Linux daemon builds use `./linux/build_runtime.sh` and `./linux/check.sh`; see [`linux/README.md`](linux/README.md). On Windows, use `./windows/build.ps1 -Test -Run`.
 
 ## Project notes
 

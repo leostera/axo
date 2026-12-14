@@ -44,7 +44,7 @@ export type KeystoneBinding = {
 };
 
 export type KeystoneEnv = {
-  readonly KEYSTONE?: KeystoneBinding;
+  readonly KEYSTONE?: KeystoneBinding | { fetch: (...args: any[]) => Promise<Response> };
 };
 
 export type DeliveryMode = "followUp" | "steer" | "turn" | "interrupt";
@@ -165,12 +165,14 @@ function drainLockKey(hostId: string): TupleKey {
 }
 
 export function hasKeystone(env: KeystoneEnv): boolean {
-  return Boolean(env.KEYSTONE);
+  const binding = env.KEYSTONE;
+  return Boolean(binding && "open" in binding && typeof binding.open === "function");
 }
 
 function openAccountDb(env: KeystoneEnv, accountId: string): KeystoneInboxTable | null {
-  if (!env.KEYSTONE) return null;
-  return env.KEYSTONE.open(tableNameFor(accountId), { colocationDepth: COLOCATION_DEPTH });
+  const binding = env.KEYSTONE;
+  if (!binding || !("open" in binding) || typeof binding.open !== "function") return null;
+  return binding.open(tableNameFor(accountId), { colocationDepth: COLOCATION_DEPTH });
 }
 
 function disposeDb(db: KeystoneInboxTable): void {

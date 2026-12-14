@@ -1,0 +1,65 @@
+[package]
+name = "axod"
+version.workspace = true
+edition.workspace = true
+autotests = false
+
+[[bin]]
+name = "axod"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake_pi"
+path = "testdata/fake_pi.rs"
+
+[[test]]
+name = "rpc"
+path = "tests/rpc.rs"
+
+[[test]]
+name = "conformance_daemon"
+path = "tests/conformance/daemon.rs"
+
+[[test]]
+name = "conformance_sessions"
+path = "tests/conformance/sessions.rs"
+
+[[test]]
+name = "conformance_account"
+path = "tests/conformance/account.rs"
+
+[[test]]
+name = "conformance_elicitations"
+path = "tests/conformance/elicitations.rs"
+
+[[test]]
+name = "conformance_managed_agents"
+path = "tests/conformance/managed_agents.rs"
+
+[[test]]
+name = "conformance_relay"
+path = "tests/conformance/relay.rs"
+
+[[test]]
+name = "conformance_latency"
+path = "tests/conformance/latency.rs"
+
+[[test]]
+name = "conformance_inventory"
+path = "tests/conformance/inventory.rs"
+
+[dependencies]
+axo-server.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+serde_json.workspace = true
+
+[target."cfg(not(windows))".dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+axo-protocol.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+tungstenite.workspace = true

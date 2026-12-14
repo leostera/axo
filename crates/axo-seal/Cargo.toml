@@ -1,0 +1,19 @@
+[package]
+name = "axo-seal"
+version.workspace = true
+edition.workspace = true
+
+[[example]]
+name = "seal_fixture"
+path = "testdata/seal_fixture.rs"
+
+[dependencies]
+axo-protocol.workspace = true
+hpke.workspace = true
+p256.workspace = true
+rand_core.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

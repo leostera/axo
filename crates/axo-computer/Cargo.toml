@@ -1,0 +1,38 @@
+[package]
+name = "axo-computer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-protocol.workspace = true
+log.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target."cfg(target_os = \"macos\")".dependencies]
+core-foundation.workspace = true
+cua-driver-core.workspace = true
+cursor-overlay.workspace = true
+platform-macos.workspace = true
+tokio.workspace = true
+
+[target."cfg(target_os = \"linux\")".dependencies]
+cua-driver-core.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+platform-linux.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+url.workspace = true
+zbus.workspace = true
+
+[target."cfg(windows)".dependencies]
+cua-driver-core.workspace = true
+cursor-overlay.workspace = true
+platform-windows.workspace = true
+tokio.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

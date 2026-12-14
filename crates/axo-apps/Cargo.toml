@@ -1,0 +1,12 @@
+[package]
+name = "axo-apps"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-ipc.workspace = true
+axo-protocol.workspace = true
+axo-relay.workspace = true
+jsonrpc-core.workspace = true
+log.workspace = true
+serde_json.workspace = true

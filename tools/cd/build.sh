@@ -30,7 +30,7 @@ case "$service" in
     site=sites/axo.leostera.dev
     step "protocol schemas" pnpm --dir packages/axo-api run schema:check
     step "protocol tests" bash -c "cd packages/axo-api && node --test tests/*.test.ts"
-    step "runtime types" bash -c "cd $site && npx cf workers types"
+    step "runtime types" pnpm --dir "$site" run types
     step "worker typecheck" pnpm --dir packages/axo-api-worker run typecheck
     step "site typecheck" bash -c "cd $site && npx tsc --noEmit"
     step "web typecheck" pnpm --dir packages/axo-web-app run typecheck

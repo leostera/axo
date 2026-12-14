@@ -14,28 +14,13 @@ from inspect_permissions import summarize
 
 
 class ToolBoundaries(unittest.TestCase):
-    def test_local_release_gates_only_disable_the_optional_cache(self):
+    def test_native_release_gates_cover_rust_apple_js_and_mac_packaging(self):
         base = ["--source", "a" * 40, "--run-dir", "/private/release-check"]
-        normal = release_gates.parse_args(base)
-        local = release_gates.parse_args(base + ["--no-remote-cache"])
-        self.assertEqual(release_gates.bazel_command(normal, "test", "//example:test"),
-                         ["bazel", "test", "//example:test"])
-        self.assertEqual(release_gates.bazel_command(local, "test", "//example:test"),
-                         ["bazel", "test", "//example:test", "--remote_cache="])
-        self.assertIn("//apple/AxoDaemonManager:AxoDaemonManagerTests", release_gates.TESTS)
-
-    def test_local_cache_option_stays_before_program_arguments(self):
-        args = SimpleNamespace(no_remote_cache=True)
-        self.assertEqual(release_gates.bazel_command(args, "run", "//example:program", "--", "argument"),
-                         ["bazel", "run", "//example:program", "--remote_cache=", "--", "argument"])
-
-    def test_local_generator_disables_the_nested_cache_without_changing_normal_generation(self):
-        normal = SimpleNamespace(no_remote_cache=False)
-        local = SimpleNamespace(no_remote_cache=True)
-        self.assertEqual(release_gates.xcodeproj_arguments(normal), ["run", "//apple:xcodeproj"])
-        self.assertEqual(release_gates.bazel_command(local, *release_gates.xcodeproj_arguments(local)),
-                         ["bazel", "run", "//apple:xcodeproj", "--remote_cache=", "--",
-                          "--config=generator", "build --remote_cache= $_GENERATOR_LABEL_"])
+        parsed = release_gates.parse_args(base)
+        self.assertEqual(parsed.source, "a" * 40)
+        names = [name for name, _ in release_gates.gate_commands()]
+        for required in ("rust-workspace", "apple-swiftpm", "js-packages", "spock-specs", "mac-app-build"):
+            self.assertIn(required, names)
 
     def test_permission_owner_metadata_does_not_turn_a_denial_into_a_grant(self):
         helper = Path("/Applications/Axo.app/Contents/Helpers/axod")

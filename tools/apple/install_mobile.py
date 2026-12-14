@@ -54,7 +54,7 @@ def main(argv=None):
         evidence = json.loads(args.build_evidence.read_text())
         require(evidence['source'] == COMMIT and evidence['version'] == VERSION
                 and evidence['artifacts']['mobile']['sha256'] == digest, 'Artifact differs from source-bound build evidence')
-    spec = importlib.util.spec_from_file_location('policy', REPO / 'bazel/apple/distribution_preflight.py')
+    spec = importlib.util.spec_from_file_location('policy', REPO / 'tools/apple/distribution_preflight.py')
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     inspection = type('Args', (), dict(artifact=ipa, channel='development', existing_installation=False, migration=False, require_apns=True, mobile_transfer=False, mobile_probe_only=False))()

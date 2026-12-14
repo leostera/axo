@@ -1,0 +1,31 @@
+[package]
+name = "axo-cli"
+version.workspace = true
+edition.workspace = true
+autotests = false
+
+[[bin]]
+name = "axo"
+path = "src/main.rs"
+
+[[bin]]
+name = "terminal_fixture_supervisor"
+path = "tests/terminal_supervisor.rs"
+
+[[test]]
+name = "e2e"
+path = "tests/e2e.rs"
+
+[dependencies]
+axo-client.workspace = true
+axo-ipc.workspace = true
+axo-protocol.workspace = true
+axo-pty.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tungstenite.workspace = true

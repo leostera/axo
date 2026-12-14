@@ -1,0 +1,23 @@
+[package]
+name = "axo-computer-use"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-computer.workspace = true
+axo-ipc.workspace = true
+axo-protocol.workspace = true
+axo-questions.workspace = true
+axo-relay.workspace = true
+axo-seal.workspace = true
+jsonrpc-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target."cfg(target_os = \"linux\")".dependencies]
+axo-sudo.workspace = true
+
+[dev-dependencies]
+zeroize.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "axo-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-ipc.workspace = true
+axo-protocol.workspace = true
+axo-relay.workspace = true
+jsonrpc-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

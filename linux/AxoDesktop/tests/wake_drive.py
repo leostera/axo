@@ -107,8 +107,8 @@ def pi(record):
 
 
 start(['openbox','--sm-disable'],'wm')
-fixture_pi = repository/'bazel-bin/crates/axod/fake_pi'
-assert fixture_pi.is_file(), 'build //crates/axod:fake_pi with Bazel first'
+fixture_pi = next((p for p in [repository/'target/debug/fake_pi', repository/'target/release/fake_pi'] if p.is_file()), repository/'target/debug/fake_pi')
+assert fixture_pi.is_file(), 'build fake_pi with cargo build -p axod --bin fake_pi first'
 env = dict(os.environ, AXO_PI_EXECUTABLE=str(fixture_pi),
            AXO_PI_EXTENSION_PATH=str(repository/'crates/axo-server/testdata/pi-extension.js'),
            AXO_FAKE_PI_STARTUP_MS='20', AXO_FAKE_PI_LOG=str(run/'fake-pi.log'))

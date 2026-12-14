@@ -24,13 +24,11 @@ vendor/*
 local/
 # The AXP `local` extension's schema, not a local directory.
 !axp/schema/v0.1/ext/local/
-bazel-*
+apple/.xcodebuild/
+third_party/cua/checkout
 xcuserdata/
 .feynman/
 config.local.json
-# Written by every build (RFD0021).
-rust-project.json
-.rules_rust_analyzer/
 
 # Native Windows client build outputs.
 windows/**/bin/

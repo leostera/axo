@@ -1,0 +1,15 @@
+[package]
+name = "axo-sudo"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fake_sudo"
+path = "testdata/fake_sudo.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

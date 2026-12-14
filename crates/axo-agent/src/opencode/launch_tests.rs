@@ -3,7 +3,17 @@ use crate::channel::nothing_while_running;
 use std::time::Instant;
 
 pub(crate) fn fake_opencode() -> PathBuf {
-    std::fs::canonicalize(std::env::var_os("AXO_TEST_FAKE_OPENCODE").expect("set by Bazel")).unwrap()
+    if let Some(path) = std::env::var_os("AXO_TEST_FAKE_OPENCODE").filter(|v| !v.is_empty()) {
+        return std::fs::canonicalize(path).unwrap();
+    }
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join("fake_opencode");
+        if candidate.is_file() {
+            return std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        }
+    }
+    panic!("missing fake_opencode in ancestors of {}", exe.display())
 }
 
 fn request(directory: &Path, session_id: Option<&str>) -> OpenCodeLaunch {

@@ -268,37 +268,44 @@ private func startAxod(socket: UnixSocketPath, in directory: URL) throws -> Proc
   return daemon
 }
 
-/// The runfile whose path the test environment variable `name` holds.
+/// Locate a test binary or fixture via env var override, or fall back to Cargo's workspace paths.
 private func runfile(named name: String, executable: Bool) throws -> URL {
   let environment = ProcessInfo.processInfo.environment
-  guard let configuredPath = environment[name] else {
-    throw AxodInteropError.missingRunfile(name)
+  let fileManager = FileManager.default
+  var candidates: [URL] = []
+
+  if let configuredPath = environment[name], !configuredPath.isEmpty {
+    candidates.append(URL(fileURLWithPath: configuredPath))
   }
 
-  let fileManager = FileManager.default
-  let binaryURL = URL(fileURLWithPath: configuredPath)
-  var candidates = [binaryURL]
-
-  if let runfilesPath = environment["RUNFILES_DIR"] ?? environment["TEST_SRCDIR"] {
-    let runfiles = URL(fileURLWithPath: runfilesPath, isDirectory: true)
-    candidates.append(runfiles.appendingPathComponent(configuredPath))
-    if let workspace = environment["TEST_WORKSPACE"] {
-      candidates.append(
-        runfiles.appendingPathComponent(workspace).appendingPathComponent(configuredPath))
-    }
-    candidates.append(
-      runfiles.appendingPathComponent("_main").appendingPathComponent(configuredPath))
+  let repoRoot = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+  switch name {
+  case "AXOD_BINARY":
+    candidates.append(repoRoot.appendingPathComponent("target/debug/axod"))
+    candidates.append(repoRoot.appendingPathComponent("target/release/axod"))
+  case "AXO_TEST_FAKE_PI":
+    candidates.append(repoRoot.appendingPathComponent("target/debug/fake_pi"))
+    candidates.append(repoRoot.appendingPathComponent("target/release/fake_pi"))
+  case "AXO_PI_EXTENSION_PATH":
+    candidates.append(repoRoot.appendingPathComponent("crates/axo-server/testdata/pi-extension.js"))
+  default:
+    break
   }
 
   guard
-    let executable = candidates.first(where: {
+    let found = candidates.first(where: {
       executable
         ? fileManager.isExecutableFile(atPath: $0.path) : fileManager.fileExists(atPath: $0.path)
     })
   else {
-    throw AxodInteropError.runfileNotFound(configuredPath)
+    throw AxodInteropError.runfileNotFound(environment[name] ?? name)
   }
-  return executable
+  return found
 }
 
 private func stop(_ process: Process) {

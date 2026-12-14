@@ -80,28 +80,51 @@ pub struct Axod {
     child: Option<Child>,
 }
 
-/// A path to something Bazel put in the test's runfiles, from the environment variable naming it.
+/// Locate a test fixture binary or file by env var override, or fall back to Cargo's
+/// workspace target / source layout.
 pub fn runfile(variable: &str) -> PathBuf {
-    let path = PathBuf::from(
-        std::env::var_os(variable).unwrap_or_else(|| panic!("the test needs {variable}")),
-    );
-    if path.is_absolute() || path.exists() {
-        return std::fs::canonicalize(&path).unwrap_or(path);
+    if let Some(raw) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() || path.exists() {
+            return std::fs::canonicalize(&path).unwrap_or(path);
+        }
     }
-    let runfiles = std::env::var_os("RUNFILES_DIR")
-        .or_else(|| std::env::var_os("TEST_SRCDIR"))
-        .map(PathBuf::from)
-        .expect("Bazel provides the runfiles directory");
-    let workspace = std::env::var_os("TEST_WORKSPACE").unwrap_or_default();
-    [
-        runfiles.join(&path),
-        runfiles.join(&workspace).join(&path),
-        runfiles.join("_main").join(&path),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.exists())
-    .map(|found| std::fs::canonicalize(&found).unwrap_or(found))
-    .unwrap_or_else(|| panic!("{} is not in the runfiles", path.display()))
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let exe = std::env::current_exe().ok();
+    let find_bin = |name: &str| {
+        let file = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        };
+        exe.as_ref()
+            .and_then(|e| e.ancestors().skip(1).map(|d| d.join(&file)).find(|p| p.is_file()))
+    };
+    let candidate = match variable {
+        "AXOD_BINARY" => option_env!("CARGO_BIN_EXE_axod")
+            .map(PathBuf::from)
+            .or_else(|| find_bin("axod")),
+        "AXO_TEST_FAKE_PI" => option_env!("CARGO_BIN_EXE_fake_pi")
+            .map(PathBuf::from)
+            .or_else(|| find_bin("fake_pi")),
+        "AXO_CLI_BINARY" => option_env!("CARGO_BIN_EXE_axo")
+            .map(PathBuf::from)
+            .or_else(|| find_bin("axo")),
+        "AXO_CLI_TERMINAL_SUPERVISOR" => option_env!("CARGO_BIN_EXE_terminal_fixture_supervisor")
+            .map(PathBuf::from)
+            .or_else(|| find_bin("terminal_fixture_supervisor")),
+        "AXO_TEST_PI_EXECUTABLE" => Some(workspace.join("crates/axod/testdata/pi-fixture.sh")),
+        "AXO_PI_EXTENSION_PATH" => {
+            Some(workspace.join("crates/axo-server/testdata/pi-extension.js"))
+        }
+        _ => None,
+    };
+    if let Some(found) = candidate.filter(|p| p.exists()) {
+        return std::fs::canonicalize(&found).unwrap_or(found);
+    }
+    panic!("the test needs {variable} (not set and default Cargo artifact not found)")
 }
 
 /// The axod under test: the target's own, unless `AXOD_BINARY_OVERRIDE` names another, as the
@@ -187,6 +210,7 @@ impl Axod {
         command
             .env("HOME", self.home())
             .env("AXO_PI_EXECUTABLE", pi)
+            .env("AXO_PI_EXTENSION_PATH", runfile("AXO_PI_EXTENSION_PATH"))
             .env("AXO_FAKE_PI_LOG", self.directory.join("pi.log"))
             .env("AXO_FAKE_PI_STARTUP_MS", "50")
             .env("AXO_FAKE_PI_AGENT_SOCKETS", self.agent_sockets())

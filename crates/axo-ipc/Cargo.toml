@@ -1,0 +1,17 @@
+[package]
+name = "axo-ipc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-protocol.workspace = true
+jsonrpc-core.workspace = true
+libc.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target."cfg(target_os = \"macos\")".dependencies]
+core-foundation.workspace = true
+security-framework.workspace = true

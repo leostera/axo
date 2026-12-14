@@ -1,0 +1,41 @@
+[package]
+name = "axo-server"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+axo-agent.workspace = true
+axo-computer.workspace = true
+axo-computer-use.workspace = true
+axo-ipc.workspace = true
+axo-managed-agents.workspace = true
+axo-protocol.workspace = true
+axo-questions.workspace = true
+axo-relay.workspace = true
+axo-seal.workspace = true
+axo-store.workspace = true
+jsonrpc-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys.workspace = true
+
+[target."cfg(not(windows))".dependencies]
+axo-apps.workspace = true
+axo-assets.workspace = true
+axo-pty.workspace = true
+core-foundation.workspace = true
+libc.workspace = true
+notify.workspace = true
+shlex.workspace = true
+tokio-rusqlite.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+rusqlite.workspace = true

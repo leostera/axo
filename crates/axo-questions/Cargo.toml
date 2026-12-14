@@ -1,0 +1,15 @@
+[package]
+name = "axo-questions"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-ipc.workspace = true
+axo-protocol.workspace = true
+axo-seal.workspace = true
+jsonrpc-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

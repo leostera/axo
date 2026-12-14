@@ -1,0 +1,17 @@
+[package]
+name = "axo-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-agent.workspace = true
+axo-managed-agents.workspace = true
+axo-protocol.workspace = true
+log.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+spock_trace.workspace = true
+tear_spock.workspace = true
+tear-pbt.workspace = true

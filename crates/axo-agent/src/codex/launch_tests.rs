@@ -6,7 +6,17 @@ const THREAD: &str = "01a1eea8-952a-7271-8b55-c2708a01c6ff";
 const SESSION: &str = "5d0c4c4e-1d2b-4c8e-9f60-0a1b2c3d4e5f";
 
 fn fake_codex() -> PathBuf {
-    std::fs::canonicalize(std::env::var_os("AXO_TEST_FAKE_CODEX").expect("set by Bazel")).unwrap()
+    if let Some(path) = std::env::var_os("AXO_TEST_FAKE_CODEX").filter(|v| !v.is_empty()) {
+        return std::fs::canonicalize(path).unwrap();
+    }
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join("fake_codex");
+        if candidate.is_file() {
+            return std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        }
+    }
+    panic!("missing fake_codex in ancestors of {}", exe.display())
 }
 
 fn request(directory: &Path, thread_id: Option<&str>) -> CodexLaunch {

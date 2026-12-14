@@ -1,0 +1,11 @@
+[package]
+name = "axo-pty"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axo-vt.workspace = true
+libc.workspace = true
+log.workspace = true
+shlex.workspace = true
+tokio.workspace = true

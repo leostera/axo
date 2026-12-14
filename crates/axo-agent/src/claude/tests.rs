@@ -13,12 +13,39 @@ use crate::runtime::{AgentEvent, CommandResult, QueuedDelivery, RejectReason};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+pub(crate) fn find_workspace_bin(env_var: &str, bin_name: &str) -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return std::fs::canonicalize(path).unwrap();
+    }
+    let file = if cfg!(windows) {
+        format!("{bin_name}.exe")
+    } else {
+        bin_name.to_owned()
+    };
+    let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(&file);
+        if candidate.is_file() {
+            return std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        }
+    }
+    panic!(
+        "missing {env_var} / workspace binary {file} in ancestors of {}",
+        exe.display()
+    );
+}
+
+fn fake_claude() -> PathBuf {
+    find_workspace_bin("AXO_TEST_FAKE_CLAUDE", "fake_claude")
+}
+
 fn request(directory: &Path, conversation: &str) -> ClaudeLaunch {
     let work = directory.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let session = axo_protocol::new_uuid_v4().unwrap();
     ClaudeLaunch {
-        executable: std::fs::canonicalize(std::env::var_os("AXO_TEST_FAKE_CLAUDE").expect("set by Bazel")).unwrap(),
+        executable: fake_claude(),
         paths: ClaudePaths::new(directory, &session),
         initial_pwd: work,
         session_uuid: session,

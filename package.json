@@ -4,7 +4,15 @@
   "type": "module",
   "scripts": {
     "check:semguard": "semguard check",
-    "test:spock": "bazel test //specs:spock_test //specs:conformance_test"
+    "test:spock": "node specs/check-spock.mjs && vitest run --config specs/vitest.config.mts",
+    "test:mcp": "node --import tsx --test mcp/*/tests/*.test.ts",
+    "test:rust": "node tools/rust/prepare.mjs && cargo test --workspace --exclude axo-sudo",
+    "test:apple": "swift test --package-path apple",
+    "test:js": "pnpm --filter @axo/protocol test && pnpm --filter @axo/app test && pnpm --filter @axo/apps test && pnpm --filter @axo/pi-axo test && pnpm --filter @axo/mascot run typecheck && pnpm --filter @axo/mascot run check && node --test packages/axo-mascot/test/riv.test.ts && node packages/axo-mascot/src/export-mascot-vector.ts --check && pnpm --filter @axo/web-app run typecheck && node --import tsx --test packages/axo-web-app/test/chat-model.test.ts packages/axo-web-app/test/hash-blob.test.ts packages/axo-web-app/test/scroll-follow.test.ts && pnpm run test:mcp",
+    "test:tools": "python3 -m unittest discover -s tools/apple -p 'test_*.py' && python3 -m unittest discover -s tools/apple -p '*_test.py' && node --test tools/apple/test_signing.mjs && bash tools/apple/strip_mac_app_test.sh tools/apple/strip_mac_app.sh && bash tools/release/release_test.sh tools/release/release.sh && bash tools/release/publish_test.sh tools/release/publish.sh tools/release/release.sh",
+    "build:pi-axo": "pnpm --filter @axo/pi-axo build",
+    "build:mac": "./tools/apple/build_mac_app.sh",
+    "publish:mac": "./tools/release/publish.sh"
   },
   "dependencies": {
     "typebox": "^1.0.0",

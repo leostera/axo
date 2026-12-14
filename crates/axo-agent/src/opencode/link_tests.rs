@@ -9,7 +9,17 @@ use crate::runtime::QueuedDelivery;
 
 /// The fake server, started without a guard, and where it listens.
 fn serve(directory: &std::path::Path) -> (ServerProcess, ServerAddress) {
-    let fake = std::fs::canonicalize(std::env::var_os("AXO_TEST_FAKE_OPENCODE").expect("set by Bazel")).unwrap();
+    let fake = if let Some(path) = std::env::var_os("AXO_TEST_FAKE_OPENCODE").filter(|v| !v.is_empty()) {
+        std::fs::canonicalize(path).unwrap()
+    } else {
+        let exe = std::env::current_exe().unwrap();
+        exe.ancestors()
+            .skip(1)
+            .map(|d| d.join("fake_opencode"))
+            .find(|p| p.is_file())
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .unwrap_or_else(|| panic!("missing fake_opencode in ancestors of {}", exe.display()))
+    };
     let mut child = std::process::Command::new(fake)
         .args(["serve", "--hostname", "127.0.0.1"])
         .current_dir(directory)

@@ -34,25 +34,26 @@ use tear_pbt::r#gen;
 use tear_spock::{FailureKind, Spec, SpockProperty, SpockTrial, ValidationMode};
 
 fn resolve_spec(env_var: &str) -> PathBuf {
-    let raw = std::env::var(env_var).unwrap_or_else(|_| panic!("missing env var {env_var}"));
-    let path = PathBuf::from(&raw);
-    if path.exists() {
-        return path;
-    }
-    for root in [
-        std::env::var_os("RUNFILES_DIR").map(PathBuf::from),
-        std::env::var_os("TEST_SRCDIR").map(PathBuf::from),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for candidate in [root.join(&path), root.join("_main").join(&path)] {
-            if candidate.exists() {
-                return candidate;
-            }
+    if let Ok(raw) = std::env::var(env_var) {
+        let path = PathBuf::from(&raw);
+        if path.exists() {
+            return path;
         }
     }
-    panic!("spec {raw} not found");
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let fallback = match env_var {
+        "MANAGED_AGENTS_SPEC" => Some(workspace.join("specs/agents/managed-agents.spock")),
+        "MANAGED_AGENTS_UPGRADE_SPEC" => {
+            Some(workspace.join("specs/agents/managed-agents-upgrade.spock"))
+        }
+        _ => None,
+    };
+    if let Some(found) = fallback.filter(|p| p.exists()) {
+        return found;
+    }
+    panic!("spec for {env_var} not found");
 }
 
 fn fresh_db_dir(tag: &str) -> PathBuf {

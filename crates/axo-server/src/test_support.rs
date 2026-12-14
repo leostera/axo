@@ -101,8 +101,7 @@ impl Fixture {
         let agent = match pi {
             Pi::Silent => shell.clone(),
             Pi::Fake { turn_ms } => {
-                let fake = std::env::var("AXO_TEST_FAKE_PI").expect("the fake Pi's runfile");
-                let fake = fs::canonicalize(fake).unwrap();
+                let fake = find_workspace_bin("AXO_TEST_FAKE_PI", "fake_pi");
                 fs::write(directory.join("turn-ms"), turn_ms.to_string()).unwrap();
                 fs::write(directory.join("startup-ms"), "20").unwrap();
                 executable(
@@ -216,7 +215,52 @@ impl Drop for Fixture {
     }
 }
 
+fn find_workspace_bin(env_var: &str, name: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return fs::canonicalize(path).unwrap();
+    }
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .unwrap_or_else(|| panic!("missing {name} in ancestors of {}", exe.display()))
+}
+
+pub(crate) fn init_test_env() {
+    static INIT_ENV: std::sync::Once = std::sync::Once::new();
+    INIT_ENV.call_once(|| {
+        let exe = std::env::current_exe().unwrap();
+        let find_opt = |name: &str| {
+            exe.ancestors()
+                .skip(1)
+                .map(|d| d.join(name))
+                .find(|p| p.is_file())
+        };
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let defaults: [(&str, Option<PathBuf>); 4] = [
+            (
+                "AXO_PI_EXTENSION_PATH",
+                Some(manifest_dir.join("testdata/pi-extension.js")),
+            ),
+            ("AXO_CLAUDE_CODE_EXECUTABLE", find_opt("fake_claude")),
+            ("AXO_CODEX_EXECUTABLE", find_opt("fake_codex")),
+            ("AXO_OPENCODE_EXECUTABLE", find_opt("fake_opencode")),
+        ];
+        for (var, default) in defaults {
+            if std::env::var_os(var).is_none()
+                && let Some(path) = default.filter(|p| p.exists())
+            {
+                // SAFETY: called once before spawning scenario threads inside unit tests.
+                unsafe { std::env::set_var(var, path) };
+            }
+        }
+    });
+}
+
 async fn open(directory: &Path) -> Arc<Core> {
+    init_test_env();
     let (core, previous) = crate::open_core(
         directory,
         &directory.join("sessions"),

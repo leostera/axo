@@ -151,10 +151,15 @@ fn start_axod(directory: &std::path::Path, socket: &std::path::Path) -> ChildGua
 }
 
 fn fake_pi() -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("AXO_TEST_FAKE_PI").expect("the test needs AXO_TEST_FAKE_PI"),
-    );
-    std::fs::canonicalize(&path).unwrap_or(path)
+    if let Some(path) = std::env::var_os("AXO_TEST_FAKE_PI").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(path);
+        return std::fs::canonicalize(&path).unwrap_or(path);
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_fake_pi") {
+        let path = std::path::PathBuf::from(path);
+        return std::fs::canonicalize(&path).unwrap_or(path);
+    }
+    panic!("the test needs AXO_TEST_FAKE_PI or CARGO_BIN_EXE_fake_pi");
 }
 
 /// Where each fake Pi of the axod listening on `socket` takes its Session's agent calls.
@@ -184,8 +189,16 @@ fn start_axod_with_pi(
     std::fs::create_dir_all(&agents).unwrap();
     let gate = socket.parent().unwrap().join("pi-gate");
     std::fs::write(&gate, "hold").unwrap();
+    let pi_extension = std::env::var_os("AXO_PI_EXTENSION_PATH")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../axo-server/testdata/pi-extension.js")
+        });
     let child = Command::new(axod_binary())
         .env("AXO_PI_EXECUTABLE", pi)
+        .env("AXO_PI_EXTENSION_PATH", pi_extension)
         .env("AXO_FAKE_PI_AGENT_SOCKETS", agents)
         .env("AXO_FAKE_PI_STARTUP_GATE", gate)
         .env("AXO_FAKE_PI_ATTACH_SOCKET", directory.join("attach.sock"))

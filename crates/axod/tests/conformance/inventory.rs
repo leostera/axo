@@ -14,19 +14,25 @@ const NOT_YET_COVERED: &[&str] = &[];
 
 /// Every black-box test of axod: the conformance suite and the older `tests/rpc.rs`.
 fn sources() -> String {
-    let marker = std::path::PathBuf::from(
-        std::env::var("CONFORMANCE_SOURCES").expect("CONFORMANCE_SOURCES"),
-    );
-    let runfiles = std::env::var_os("TEST_SRCDIR")
-        .map(std::path::PathBuf::from)
-        .expect("TEST_SRCDIR");
-    let conformance = [runfiles.join(&marker), runfiles.join("_main").join(&marker)]
-        .into_iter()
-        .find(|candidate| candidate.exists())
-        .expect("the conformance sources are in the runfiles")
-        .parent()
-        .unwrap()
-        .to_path_buf();
+    let conformance = if let Ok(marker) = std::env::var("CONFORMANCE_SOURCES") {
+        let marker = std::path::PathBuf::from(marker);
+        if marker.exists() {
+            marker.parent().unwrap().to_path_buf()
+        } else {
+            let runfiles = std::env::var_os("TEST_SRCDIR")
+                .map(std::path::PathBuf::from)
+                .expect("TEST_SRCDIR");
+            [runfiles.join(&marker), runfiles.join("_main").join(&marker)]
+                .into_iter()
+                .find(|candidate| candidate.exists())
+                .expect("the conformance sources are in the runfiles")
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        }
+    } else {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/conformance")
+    };
     let mut text = String::new();
     for directory in [
         conformance.clone(),

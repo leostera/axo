@@ -462,6 +462,7 @@ fn availability(
 mod tests {
     #[tokio::test]
     async fn every_agent_is_listed_with_what_it_can_do() {
+        crate::test_support::init_test_env();
         // The test environment points Codex, OpenCode and Claude Code at the fakes.
         let listed = super::list(std::path::Path::new("/nonexistent-home")).await;
         let kinds: Vec<_> = listed.iter().map(|agent| agent.agent).collect();

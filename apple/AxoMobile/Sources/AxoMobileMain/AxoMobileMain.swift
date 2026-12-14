@@ -1,4 +1,6 @@
+#if canImport(AxoMobile)
 import AxoMobile
+#endif
 import SwiftUI
 
 @main

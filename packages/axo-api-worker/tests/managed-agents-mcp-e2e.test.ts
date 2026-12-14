@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { harness, signIn, signInNative } from "./harness";
 import { listHosts, localCall, terminate, waitFor } from "./axod-support";
 import { HttpTransport, McpClient } from "../../../mcp/managed-agents/conformance/client.ts";
@@ -225,21 +226,17 @@ test("fleet K-way distributed keyset pagination scales across 10,000 agents on 5
 });
 
 function resolveRunfile(envName: string): string {
-  const raw = process.env[envName];
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+  const defaults: Record<string, string> = {
+    AXOD_BINARY: join(repoRoot, "target/debug/axod"),
+    AXO_TEST_FAKE_PI: join(repoRoot, "target/debug/fake_pi"),
+  };
+  const raw = process.env[envName] || defaults[envName];
   assert.ok(raw, `missing env var ${envName}`);
   if (isAbsolute(raw) && existsSync(raw)) return raw;
-  const roots = [
-    process.cwd(),
-    process.env.RUNFILES_DIR,
-    process.env.TEST_SRCDIR,
-    process.env.TEST_SRCDIR ? join(process.env.TEST_SRCDIR, "_main") : undefined,
-    process.env.RUNFILES_DIR ? join(process.env.RUNFILES_DIR, "_main") : undefined,
-  ].filter((p): p is string => Boolean(p));
-  for (const root of roots) {
-    const candidate = resolve(root, raw);
-    if (existsSync(candidate)) return candidate;
-  }
-  throw new Error(`runfile ${envName}=${raw} not found under ${roots.join(", ")}`);
+  const candidate = resolve(process.cwd(), raw);
+  if (existsSync(candidate)) return candidate;
+  throw new Error(`binary ${envName}=${raw} not found (build with: cargo build -p axod --bin axod --bin fake_pi)`);
 }
 
 test("remote Streamable HTTP MCP endpoint passes the managed-agents conformance suite over the relay", async () => {
