@@ -851,6 +851,13 @@ pub(crate) async fn attach_compute(
     }
     let pane_id = new_uuid_v4()?;
     let split_id = new_uuid_v4()?;
+    let bridge_socket = match agent {
+        axo_agent::AgentKind::Pi => Some(BridgeSocketPath::for_session(
+            &core.pi_directories.bridges,
+            &session_id.to_string(),
+        )?),
+        _ => None,
+    };
     let stored = core
         .store
         .call(move |database| {
@@ -861,6 +868,7 @@ pub(crate) async fn attach_compute(
                 name_override.as_deref(),
                 &pane_id,
                 &split_id,
+                bridge_socket.as_ref(),
             )
         })
         .await?;

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use axo_agent::pi::BridgeSocketPath;
 use axo_managed_agents::sessions::{SessionParent, SessionRelation};
 use axo_managed_agents::{Fingerprint, ManagedId};
 use axo_protocol::{agent::AgentKind, Layout, SessionId};
@@ -465,6 +466,7 @@ pub fn attach_compute_to_session(
     name_override: Option<&str>,
     pane_id: &str,
     split_id: &str,
+    pi_bridge_socket: Option<&BridgeSocketPath>,
 ) -> io::Result<StoredSession> {
     let sid = session_id.to_string();
     let tx = database.transaction().map_err(io::Error::other)?;
@@ -486,9 +488,15 @@ pub fn attach_compute_to_session(
              termination_reason = NULL,
              agent = ?1,
              name = COALESCE(?2, name),
-             manual_name = COALESCE(?2, manual_name)
-         WHERE id = ?3",
-        params![agent.as_str(), name_override, &sid],
+             manual_name = COALESCE(?2, manual_name),
+             pi_bridge_socket_path = COALESCE(pi_bridge_socket_path, ?3)
+         WHERE id = ?4",
+        params![
+            agent.as_str(),
+            name_override,
+            pi_bridge_socket.map(BridgeSocketPath::as_str),
+            &sid,
+        ],
     )
     .map_err(io::Error::other)?;
 

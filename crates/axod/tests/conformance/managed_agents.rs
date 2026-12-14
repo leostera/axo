@@ -184,4 +184,59 @@ fn managed_agents_and_sessions_rpc_lifecycle() {
         "axo.managed.delete",
         json!({ "agentId": &agent_id, "mode": "archive" }),
     ));
+
+    // Session composition: create a log-only session, attach live Pi compute via `agents_create({ sessionId })`,
+    // and verify the attached Pi actually boots over its bridge socket and completes a prompt.
+    let composed_sess = unwrap_ok(axod.ok(
+        "axo.sessions.create",
+        json!({
+            "idempotencyKey": "rpc-compose-sess-0001",
+            "name": "Composed Log",
+            "workspace": workspace,
+            "entries": [{ "kind": "user", "text": "seeded context" }],
+        }),
+    ));
+    let composed_id = composed_sess["session"]["id"].as_str().unwrap().to_owned();
+    let attached = unwrap_ok(axod.ok(
+        "axo.managed.create",
+        json!({
+            "idempotencyKey": "rpc-compose-attach-0001",
+            "harness": "pi",
+            "sessionId": &composed_id,
+            "emoji": "🧪",
+        }),
+    ));
+    assert_eq!(attached["agent"]["id"], composed_id);
+    assert_eq!(attached["agent"]["sessionId"], composed_id);
+    assert_eq!(attached["agent"]["emoji"], "🧪");
+    assert_ne!(
+        attached["agent"]["status"], "unavailable",
+        "attached Pi must boot with a valid bridge socket path: {attached}"
+    );
+    let composed_prompt = unwrap_ok(axod.ok(
+        "axo.managed.prompt",
+        json!({
+            "agentId": &composed_id,
+            "requestId": "rpc-compose-prompt-0001",
+            "text": "hello composed pi",
+        }),
+    ));
+    let composed_sub_id = composed_prompt["submission"]["id"].as_str().unwrap().to_owned();
+    let mut final_state = String::new();
+    for _ in 0..40 {
+        let sub = unwrap_ok(axod.ok(
+            "axo.managed.submission",
+            json!({ "agentId": &composed_id, "submissionId": &composed_sub_id }),
+        ));
+        final_state = sub["submission"]["state"].as_str().unwrap_or("").to_owned();
+        if matches!(final_state.as_str(), "completed" | "failed" | "cancelled") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(final_state, "completed", "composed Pi submission did not complete");
+    let _ = unwrap_ok(axod.ok(
+        "axo.managed.delete",
+        json!({ "agentId": &composed_id, "mode": "archive" }),
+    ));
 }
