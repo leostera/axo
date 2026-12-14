@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.119 (Mac app build 388, axod 133)
+
+- Added standard MCP elicitation tool (`elicitation_create`) across `axod` and `https://axo.leostera.dev/mcp` (plus `/mcp/elicitations` profile), matching MCP `ElicitRequestParams` / `ElicitResult` (`form` + `url` modes) and strictly backed by human-only `core.questions` with `Asker::Agent` provenance.
+- Evolved `dev.leostera.mcp/managed-agents` with session composition (`Agent.sessionId`, `Agent.emoji`, and `agents_create({ sessionId, emoji })` attaching live compute to existing log-only or archived sessions) plus lifecycle/configuration tools `agents_update`, `agents_wake`, `agents_models`, and `agents_configure` (51 tools live on `/mcp`).
+- Retired the local `axod mcp` stdio server (`crates/axo-mcp`, `axo.mcp.open`, `axo.session.brief`, `AxoMcp` harness injection) and shrunk `packages/pi-axo` down to the thin Pi↔`axod` harness bridge (~10,000 net LOC removed).
+- Mac app, `axod`/`axo` CLI, and `axo.leostera.dev` web/API/relay are updated; Windows, Linux, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.118 (Mac app build 387, axod 132)
 
 - Implemented reusable MCP server protocols (`dev.leostera.mcp/timers`, `dev.leostera.mcp/terminals`, and `dev.leostera.mcp/computer-use`) end-to-end across local `axod mcp` and account-wide `https://axo.leostera.dev/mcp` (plus focused profile endpoints `/mcp/timers`, `/mcp/terminals`, and `/mcp/computer-use`).
