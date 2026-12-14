@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { SHARE_LOOKUP_METHOD, SHARE_LIMITS, SHARE_PUBLISH_METHOD, accountShareListSchema, sharePublishResultSchema, sharedSnapshotSchema, type SharedSnapshot } from "@axo/protocol";
-import { buildSharedMessages, redactSnapshot } from "@axo/pi-axo/share";
 import { harness, signIn, type Harness } from "./harness";
 import { objectRows } from "./storage";
 import { connectHost, pairHost } from "./account-support";
@@ -83,30 +82,6 @@ test("a share is refused for another host, a stale generation or a malformed sna
   }
   const bucket = await h.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
   assert.equal((await bucket.list({ prefix: "shares/" })).objects.length, 0);
-});
-
-test("what pi-axo builds and redacts is what the cloud accepts, even at its limits", async () => {
-  const huge = "y".repeat(100_000);
-  const branch = [
-    { type: "message", id: "u1", message: { role: "user", timestamp: 1, content: [{ type: "text", text: huge }] } },
-    {
-      type: "message", id: "a1", message: {
-        role: "assistant", timestamp: 2, content: [
-          { type: "text", text: huge },
-          { type: "toolCall", id: "t1", name: "bash", arguments: { command: huge } },
-          { type: "toolCall", id: "t2", name: "read", arguments: { path: huge } },
-        ],
-      },
-    },
-    { type: "message", id: "r1", message: { role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: huge }] } },
-  ];
-  const built = { version: 1 as const, title: huge, publishedAt: new Date().toISOString(), messages: buildSharedMessages(branch) };
-  await redactSnapshot(built, {
-    async triage() { return 1; },
-    async findSensitive() { return [{ text: "yyy", category: "a-long-category-name" }]; },
-  });
-  const parsed = sharedSnapshotSchema.safeParse(built);
-  assert.ok(parsed.success, JSON.stringify(parsed.error?.issues.slice(0, 3)));
 });
 
 test("a snapshot larger than a share may be is refused, and nothing is stored", async (t) => {

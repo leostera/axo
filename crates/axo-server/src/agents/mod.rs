@@ -2,6 +2,7 @@
 //! (`dev.leostera.mcp/managed-agents`, RFD0101).
 
 pub(crate) mod history;
+pub(crate) mod mcp_wire;
 pub(crate) mod protocols_service;
 pub(crate) mod service;
 pub(crate) mod sessions_service;

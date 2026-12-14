@@ -10,13 +10,11 @@ mod elicitation;
 #[path = "events.rs"]
 mod events;
 mod fork_import;
-mod mcp;
 mod panes;
 mod relay;
 mod security;
 mod terminal;
 mod transcript;
-pub use mcp::serve_stdio as serve_mcp;
 
 use axo_agent::codex::{Codex, message_text};
 use axo_protocol::rpc::{self, method};
@@ -1098,7 +1096,7 @@ impl Backend {
                 backend.on_event(id, &session, generation, event);
             }
         };
-        let config = self.mcp_config(id)?;
+        let config: Vec<String> = Vec::new();
         let agent = Arc::new(if imported.is_some() {
             Codex::spawn_for_import(&self.codex, &cwd, &config, on_event)?
         } else {

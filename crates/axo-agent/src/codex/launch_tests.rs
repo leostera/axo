@@ -25,11 +25,6 @@ fn request(directory: &Path, thread_id: Option<&str>) -> CodexLaunch {
         thread_id: thread_id.map(str::to_owned),
         thread_name: "Session 1".into(),
         instructions: Some("<axo>brief</axo>".into()),
-        mcp: Some(AxoMcp {
-            axod: PathBuf::from("/opt/axo/axod"),
-            socket: directory.join("axod.sock"),
-            session_id: "s".into(),
-        }),
         previous: None,
         size: WindowSize::DEFAULT,
     }
@@ -80,7 +75,6 @@ async fn a_new_session_starts_a_server_a_written_thread_and_the_tui_on_it() {
         .collect();
     assert_eq!(requests, ["initialize", "initialized", "thread/start", "thread/name/set"]);
     assert!(log.contains("\"developerInstructions\":\"<axo>brief</axo>\""), "{log}");
-    assert!(log.contains("config mcp_servers.axo.command=\"/opt/axo/axod\""), "{log}");
     let work = std::fs::canonicalize(directory.join("work")).unwrap();
     assert!(
         log.contains(&format!("tui unix://{socket} {THREAD} cwd={}", work.display())),

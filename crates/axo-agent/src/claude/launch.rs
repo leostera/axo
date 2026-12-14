@@ -18,7 +18,6 @@ use std::process::Command;
 use axo_pty::process::{self, PtyProcess, WindowSize};
 
 use crate::WriterLock;
-use crate::axo_mcp::AxoMcp;
 use crate::claude::hooks::{self, HookListener};
 use crate::process::ProcessIdentity;
 
@@ -60,7 +59,6 @@ pub struct ClaudeLaunch {
     pub conversation: String,
     /// Axo's brief, appended to Claude's system prompt.
     pub brief: Option<String>,
-    pub mcp: Option<AxoMcp>,
     /// The Claude an earlier axod started, if it said: killed if it still holds the lock.
     pub previous: Option<ProcessIdentity>,
     pub size: WindowSize,
@@ -134,9 +132,6 @@ pub fn launch(launch: &ClaudeLaunch) -> io::Result<ClaudeProcess> {
         .arg(&launch.conversation)
         .arg("--settings")
         .arg(hooks::settings(hooks.url()).to_string());
-    if let Some(mcp) = &launch.mcp {
-        command.arg("--mcp-config").arg(mcp.claude_config().to_string());
-    }
     if let Some(brief) = &launch.brief {
         command.arg("--append-system-prompt").arg(brief);
     }

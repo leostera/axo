@@ -20,11 +20,6 @@ fn request(directory: &Path, session_id: Option<&str>) -> OpenCodeLaunch {
         environment: vec![("AXO_FAKE_OPENCODE_LOG", directory.join("opencode.log"))],
         session_id: session_id.map(str::to_owned),
         session_name: "Session 1".into(),
-        mcp: Some(AxoMcp {
-            axod: PathBuf::from("/opt/axo/axod"),
-            socket: directory.join("axod.sock"),
-            session_id: "s".into(),
-        }),
         previous: None,
         size: WindowSize::DEFAULT,
     }
@@ -63,10 +58,6 @@ async fn a_new_session_starts_a_server_a_session_and_the_tui_on_it() {
     assert!(log.contains(&format!("tui --server {} --session ses_fake0001", address.url)), "{log}");
     assert!(log.contains("tui password=true"), "{log}");
     assert!(log.contains(&format!("created ses_fake0001 title=Session 1 directory={}", directory.join("work").display())), "{log}");
-    let config = log.lines().find_map(|line| line.strip_prefix("config ")).expect("configured");
-    let config: serde_json::Value = serde_json::from_str(config).unwrap();
-    assert_eq!(config["mcp"]["axo"]["command"], json!(["/opt/axo/axod", "mcp"]));
-    assert_eq!(config["mcp"]["axo"]["environment"]["AXO_SESSION_ID"], "s");
     stop(process);
     let deadline = Instant::now() + Duration::from_secs(10);
     while paths.is_running().unwrap() {

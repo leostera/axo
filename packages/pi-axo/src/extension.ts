@@ -3,8 +3,6 @@ import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil
 import { isAbsolute, resolve } from "node:path";
 import { AxoPiBridgeServer } from "./bridge-server.js";
 import { parsePiSessionIdentity, type PiControlCommand, type PiSessionIdentity } from "./protocol.js";
-import { installAxoSessionNaming } from "./title.js";
-import { registerShareCommand } from "./share-command.js";
 import { messageEvent, ProgressThrottle, toolEvent, turnEndEvent } from "./events.js";
 import {
   CANCELLED_ENTRY,
@@ -15,12 +13,10 @@ import {
 } from "./remote-commands.js";
 import { modelList, piState } from "./pi-state.js";
 import { nativeCommandCatalog, nativeCommandText, registerNativeCommands } from "./native-commands.js";
-import { registerAttachTool } from "./attach-tool.js";
 import { promptContent, showAttachmentLines, type PromptContent } from "./attachments.js";
 import type { ThinkingLevel } from "./pi-state.js";
 import { ResumeTurnControl } from "./resume-turn.js";
 import { PiElicitations } from "./elicitations.js";
-import { registerWidgetTool } from "./widget.js";
 
 export interface AxoPiExtensionConfig {
   bridgeSocketPath: string;
@@ -81,8 +77,13 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   let context: ExtensionContext | undefined;
   let identity: PiSessionIdentity | undefined;
   registerNativeCommands(pi);
-  registerAttachTool(pi, config.axodSocketPath, config.axoSessionId);
-  registerWidgetTool(pi, config.axodSocketPath, config.axoSessionId);
+  pi.on("before_agent_start", event => {
+    event.systemPromptOptions.sections.axo = [
+      `You are running inside an Axo session (sessionId: ${config.axoSessionId}).`,
+      "Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp` (available via mcpfs `servers/axo/` when mounted).",
+      "Keep this session's title and emoji concise and representative using `agents_update` when starting or when the focus changes materially.",
+    ].join("\n");
+  });
   const remote = new RemoteCommands({
     isIdle: () => context?.isIdle() ?? true,
     entries: () => context?.sessionManager.getEntries() ?? [],
@@ -271,8 +272,6 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
     },
   });
 
-  registerShareCommand(pi, config);
-
   pi.on("session_start", async (event, sessionContext) => {
     traceBridge("session_start received");
     await bridgeStarted;
@@ -384,13 +383,6 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   pi.on("thinking_level_select", (_event, sessionContext) => publishState(sessionContext));
   pi.on("ui_prompt_start", event => publish("ui.prompt.start", { kind: event.kind, ...(event.title ? { title: event.title.slice(0, 500) } : {}) }));
   pi.on("ui_prompt_end", event => publish("ui.prompt.end", { kind: event.kind }));
-
-  installAxoSessionNaming(
-    pi,
-    bridge,
-    () => identity,
-    sessionContext => currentIdentity(sessionContext, config),
-  );
 
   await bridgeStarted;
   traceBridge("factory initialization complete");

@@ -568,21 +568,6 @@ fn now() -> u64 {
 }
 
 impl Backend {
-    pub(super) fn mcp_config(&self, session: SessionId) -> io::Result<Vec<String>> {
-        let command = serde_json::to_string(&std::env::current_exe()?.to_string_lossy())?;
-        let args = serde_json::to_string(&[
-            "mcp",
-            "--pipe",
-            &self.pipe,
-            "--session",
-            &session.to_string(),
-        ])?;
-        Ok(vec![
-            format!("mcp_servers.axo.command={command}"),
-            format!("mcp_servers.axo.args={args}"),
-            "mcp_servers.axo.tool_timeout_sec=310".into(),
-        ])
-    }
     pub(super) fn turn_params(&self, thread: &str, text: String) -> io::Result<Value> {
         let full = self.computer.settings.lock().unwrap().codex_full_access;
         Ok(

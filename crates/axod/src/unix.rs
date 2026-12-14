@@ -4,7 +4,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 /// How often a running axod checks its logs' size: axod runs for weeks (RFD0023).
@@ -27,8 +27,6 @@ struct Cli {
     /// Must be https, except for a loopback relay.
     #[arg(long, value_name = "URL")]
     relay_url: Option<String>,
-    #[command(subcommand)]
-    command: Option<AxodCommand>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -46,13 +44,6 @@ impl From<HostCredentialsArg> for axo_server::HostCredentialStorage {
     }
 }
 
-#[derive(Subcommand)]
-enum AxodCommand {
-    /// Serve the Session in `AXO_SESSION_ID` to its agent as an MCP server on standard input
-    /// and output, reaching Axod at `AXO_SOCKET` (RFD0015).
-    Mcp,
-}
-
 fn main() {
     let version = format!(
         "{} (build {})",
@@ -61,17 +52,6 @@ fn main() {
     );
     let matches = Cli::command().version(version).get_matches();
     let cli = Cli::from_arg_matches(&matches).expect("clap validated the arguments");
-    match cli.command {
-        Some(AxodCommand::Mcp) => {
-            let fallback_socket = cli.socket.or_else(axo_server::default_mcp_socket_path);
-            if let Err(error) = axo_mcp::serve_stdio_with_default_socket(fallback_socket) {
-                eprintln!("axod mcp: {error}");
-                std::process::exit(1);
-            }
-            return;
-        }
-        None => {}
-    }
 
     let server_directory = match cli.server_dir {
         Some(path) => path,

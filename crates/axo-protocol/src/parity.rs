@@ -307,10 +307,6 @@ pub const PARITY: &[Parity] = &[
         Remote::LocalOnly("another Mac's script asks through axo.apps.computer"),
     ),
     row(
-        method::SESSION_BRIEF,
-        Remote::LocalOnly("the system prompt of an agent running on this Mac"),
-    ),
-    row(
         method::SESSION_ATTACHMENT_STORE,
         Remote::LocalOnly("this Session's agent attaches a file from its folder"),
     ),

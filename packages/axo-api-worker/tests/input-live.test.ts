@@ -86,35 +86,6 @@ test("a password typed on the phone reaches a Safari form on the Mac sealed, and
       assert.match(text, /•••• \(filled by you\)/u);
       asked.length = 0;
 
-      // The local `computer` tool asks the same way: axod mcp hands the request to axod, and the
-      // agent's own Session gets the question.
-      const { id: ownSession } = (await localCall(socketPath, "axo.session.create", {})) as { id: string };
-      const mcp = spawn(axodBinary, ["mcp"], { env: { ...process.env, AXO_SOCKET: socketPath, AXO_SESSION_ID: ownSession } });
-      const lines: string[] = [];
-      let buffered = "";
-      mcp.stdout!.on("data", (chunk: Buffer) => {
-        buffered += chunk.toString();
-        const parts = buffered.split("\n");
-        buffered = parts.pop()!;
-        lines.push(...parts.filter(Boolean));
-      });
-      const send = (message: unknown) => mcp.stdin!.write(`${JSON.stringify(message)}\n`);
-      send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
-      send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "computer", arguments: { tool: "request_input", args: { pid: window.pid, window_id: window.window_id, fields: [{ kind: "password" }] } } } });
-      let errors = "";
-      mcp.stderr!.on("data", (chunk: Buffer) => { errors += chunk.toString(); });
-      const local = await waitFor("the local form", 20_000, async () => asked[0], daemon).catch((error) => {
-        throw new Error(`${error.message}; axod mcp said: ${errors} ${lines.join("\n")}`);
-      });
-      assert.equal(local.sessionId, ownSession);
-      assert.equal(local.input?.fields[0]?.label, "Password");
-      await device.answer(phone, host.hostId, local.id, "decline");
-      const answered = await waitFor("axod mcp's answer", 10_000, async () => lines.map((line) => JSON.parse(line)).find((message) => message.id === 2));
-      assert.equal(answered.result.isError, true);
-      assert.match(answered.result.content[0].text, /the person declined/u);
-      mcp.kill();
-      asked.length = 0;
-
       const signingIn = run(`async () => {
         await codemode.computer.run({ host: "self", tool: "get_window_state", args: { pid: ${window.pid}, window_id: ${window.window_id} } });
         return codemode.computer.run({ host: "self", tool: "request_input", args: { pid: ${window.pid}, window_id: ${window.window_id},

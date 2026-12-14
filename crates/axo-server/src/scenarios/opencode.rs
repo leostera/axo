@@ -62,17 +62,6 @@ async fn an_opencode_session_runs_the_tui_on_its_own_session_and_keeps_a_transcr
     fixture.wait_for_pi(record.id).await;
     let log = opencode_log(&fixture);
     assert_eq!(count(&log, "created "), 1, "{log}");
-    // Axo's MCP server, configured for this Session; its instructions carry the brief.
-    let config = log
-        .lines()
-        .find_map(|line| line.strip_prefix("config "))
-        .expect(&log);
-    let config: serde_json::Value = serde_json::from_str(config).unwrap();
-    assert_eq!(
-        config["mcp"]["axo"]["environment"]["AXO_SESSION_ID"],
-        record.id.to_string()
-    );
-    assert_eq!(config["mcp"]["axo"]["command"][1], "mcp");
     fixture
         .until("the TUI on the session", || {
             opencode_log(&fixture).lines().any(|line| {

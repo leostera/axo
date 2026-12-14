@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { createConnection, type Socket } from "node:net";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { ELICITATION_ERRORS, type Elicitation, type ElicitationResolved } from "@axo/protocol";
@@ -13,11 +11,11 @@ import { harness, signInNative } from "./harness";
 import { accountApi, agentsDirectory, listHosts, localCall, terminate, waitFor } from "./axod-support";
 
 /**
- * An agent asks its person a yes-or-no question (RFD0029), with nothing faked but the sign-in
- * provider and Pi: the agent's `elicitation_request` tool, served by a real `axod mcp`, waits in
- * a real axod; the question reaches the person's phone through the cloud; the phone's answer comes
- * back the same way, and the agent's call returns it. A second answer, from another device, is
- * refused, and `axod.sock` has no way to answer at all.
+ * An agent asks its person a yes-or-no question (standard MCP `elicitation_create` over `/mcp`),
+ * with nothing faked but the sign-in provider and Pi: `/mcp` forwards through the relay to a real
+ * axod; the question reaches the person's phone and browser; the phone's answer comes back the
+ * same way, and `/mcp` returns `{ action: "accept" }`. A second answer from another device is
+ * refused, `axod.sock` cannot self-approve, and `computer_act` refuses any approval bypass.
  */
 test("an agent's question reaches the person's phone, their answer returns to the agent, and it approves no tool", async () => {
   const binary = process.env.AXOD_BINARY;
@@ -34,7 +32,6 @@ test("an agent's question reaches the person's phone, their answer returns to th
   const agents = await agentsDirectory();
 
   let daemon: ChildProcess | undefined;
-  let mcp: Socket | undefined;
   const apps: Array<{ close(): void }> = [];
   try {
     daemon = spawn(axodBinary, [
@@ -68,41 +65,42 @@ test("an agent's question reaches the person's phone, their answer returns to th
 
     const { id: sessionId } = (await localCall(socketPath, "axo.session.create", {})) as { id: string };
 
-    // The agent's MCP server, as Pi starts it for this Session: axod serves it only to that
-    // Session's own processes (RFD0073), so it runs as the fake Pi's child.
-    const mcpSocket = await agents.socket(sessionId, "mcp", daemon);
-    mcp = createConnection(mcpSocket);
-    const replies = createInterface({ input: mcp });
-    type Answer = { result?: { structuredContent?: { action: string; id: string }; isError?: boolean; tools?: Array<{ name: string }> } };
-    const answers = new Map<number, { done: (value: Answer) => void; failed: (error: Error) => void }>();
-    replies.on("line", (line) => {
-      const reply = JSON.parse(line) as { id: number };
-      answers.get(reply.id)?.done(reply as never);
-      answers.delete(reply.id);
-    });
-    // An MCP server that ends fails what it had not answered, at once: never a hang.
-    let ended: Error | undefined;
-    const end = (error: Error) => {
-      ended ??= error;
-      for (const pending of answers.values()) pending.failed(ended);
-      answers.clear();
+    type Answer = {
+      result?: {
+        structuredContent?: {
+          hosts?: Array<{ name: string; hostId: string; online: boolean }>;
+          action?: string;
+          content?: Record<string, unknown>;
+          error?: { code?: string; message?: string };
+        };
+        content?: Array<{ text?: string }>;
+        isError?: boolean;
+        tools?: Array<{ name: string }>;
+      };
     };
-    mcp.on("error", end);
-    mcp.on("close", () => end(new Error("the agent's MCP server ended")));
     let nextId = 0;
-    const callMcp = (method: string, params: unknown) => new Promise<Answer>((done, failed) => {
-      if (ended) return failed(ended);
-      const id = ++nextId;
-      answers.set(id, { done, failed });
-      mcp!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    });
-    const listed = await callMcp("tools/list", {});
-    assert.ok(listed.result?.tools?.some((tool) => tool.name === "elicitation_request"));
+    const callMcp = async (method: string, params: unknown): Promise<Answer> => {
+      const resp = await fetch(new URL("mcp", api.url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...person.headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params }),
+      });
+      assert.equal(resp.status, 200);
+      return (await resp.json()) as Answer;
+    };
 
-    // The agent asks, naming another Session; it can only ask for its own.
+    const listed = await callMcp("tools/list", {});
+    assert.ok(listed.result?.tools?.some((tool) => tool.name === "elicitation_create"));
+
+    const hostsListed = await callMcp("tools/call", { name: "hosts_list", arguments: {} });
+    const fleetHost = hostsListed.result?.structuredContent?.hosts?.find((h) => h.hostId === host.hostId)?.name;
+    assert.ok(fleetHost, `expected host ${host.hostId} in hosts_list`);
+    const fleetSessionId = `${fleetHost}:${sessionId}`;
+
+    // The agent asks via `/mcp` `elicitation_create`, always tagged `askedBy: "agent"`.
     const question = callMcp("tools/call", {
-      name: "elicitation_request",
-      arguments: { message: "Delete the branch feat/old-ui?", sessionId: crypto.randomUUID() },
+      name: "elicitation_create",
+      arguments: { sessionId: fleetSessionId, message: "Delete the branch feat/old-ui?" },
     });
     const shown = await waitFor("the question on both devices", 15_000, async () =>
       asked.length >= 2 ? asked : undefined, daemon);
@@ -116,14 +114,14 @@ test("an agent's question reaches the person's phone, their answer returns to th
 
     // On axod.sock only Axo.app answers, by code signature: a script cannot.
     await assert.rejects(localCall(socketPath, "axo.elicitation.resolve", { elicitationId: elicitation.id, action: "accept" }), /only the person answers/iu);
-    // Nor can a script ask as one of Axo's tools; only `axod mcp` itself can.
+    // Nor can a script ask as one of Axo's tools.
     await assert.rejects(localCall(socketPath, "axo.elicitation.request", { sessionId, message: "Pay?", askedBy: "computerUse" }), /only Axo's own tools/iu);
 
-    // The phone says yes; the agent's call returns it; both devices dismiss the card.
+    // The phone says yes; `/mcp` returns standard `{ action: "accept" }`; both devices dismiss the card.
     await phone.resolveElicitation(host.hostId, elicitation.id, "accept");
     const outcome = await question;
     assert.equal(outcome.result?.isError, undefined);
-    assert.deepEqual(outcome.result?.structuredContent, { id: elicitation.id, action: "accept" });
+    assert.deepEqual(outcome.result?.structuredContent, { action: "accept" });
     await waitFor("the card dismissed on both devices", 10_000, async () => settled.length >= 2 ? true : undefined, daemon);
     assert.ok(settled.every((entry) => entry.resolved.id === elicitation.id && entry.resolved.action === "accept"));
 
@@ -132,39 +130,30 @@ test("an agent's question reaches the person's phone, their answer returns to th
       (error: { code?: number }) => error.code === ELICITATION_ERRORS.notPending);
 
     // A No is a No.
-    // An agent passing askedBy is still asking as itself.
-    const second = callMcp("tools/call", { name: "elicitation_request", arguments: { message: "Push to main?", askedBy: "computerUse" } });
+    const second = callMcp("tools/call", {
+      name: "elicitation_create",
+      arguments: { sessionId: fleetSessionId, message: "Push to main?" },
+    });
     const next = await waitFor("the second question", 15_000, async () =>
       asked.find((entry) => entry.elicitation.message === "Push to main?"), daemon);
     assert.equal(next.elicitation.askedBy, "agent");
-    // A second signed-in client answers directly, without any device enrollment or signature.
     await browser.resolveElicitation(host.hostId, next.elicitation.id, "decline");
     assert.equal((await second).result?.structuredContent?.action, "decline");
 
     // Tools ask; agents cannot approve. The answer to the agent's own question approves nothing:
-    // computer refuses it as an argument, before anything runs.
-    type ToolResult = { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
-    const text = (reply: ToolResult) => reply.result?.content?.[0]?.text ?? "";
-    const pay = { tool: "click", args: { role: "AXButton", name: "Pay now" } };
-    const presented = (await callMcp("tools/call", { name: "computer", arguments: { ...pay, elicitationId: elicitation.id } })) as ToolResult;
-    assert.equal(presented.result?.isError, true);
-    assert.match(text(presented), /takes no `elicitationId`/u);
-
-    // confirm: true asks the person instead of approving; the tool's own question names the
-    // action, and a No means nothing runs.
-    const confirmed = callMcp("tools/call", { name: "computer", arguments: { ...pay, confirm: true } }) as Promise<ToolResult>;
-    const gateQuestion = await waitFor("the gate's question", 15_000, async () =>
-      asked.find((entry) => entry.elicitation.message.startsWith("Computer use wants to:")), daemon);
-    assert.match(gateQuestion.elicitation.message, /click AXButton "Pay now"/u);
-    assert.match(gateQuestion.elicitation.message, /The agent asked to check with you first/u);
-    assert.equal(gateQuestion.elicitation.askedBy, "computerUse");
-    await phone.resolveElicitation(host.hostId, gateQuestion.elicitation.id, "decline");
-    const declined = await confirmed;
-    assert.equal(declined.result?.isError, true);
-    assert.equal(text(declined), "Not done: the person declined.");
+    // `computer_act` rejects any bypass/approval field before anything runs.
+    const bypass = await callMcp("tools/call", {
+      name: "computer_act",
+      arguments: {
+        host: fleetHost,
+        action: { kind: "click", target: { role: "AXButton", name: "Pay now" } },
+        elicitationId: elicitation.id,
+      },
+    });
+    assert.equal(bypass.result?.isError, true);
+    assert.equal(bypass.result?.structuredContent?.error?.code, "invalid_argument");
   } finally {
     for (const connection of apps) connection.close();
-    mcp?.destroy();
     if (daemon) await terminate(daemon);
     await api.close();
     await rm(root, { recursive: true, force: true });

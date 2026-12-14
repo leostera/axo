@@ -347,15 +347,6 @@ pub static OPERATIONS: &[Operation] = &[
         []
     ),
     op!(
-        &["session", "brief"],
-        method::SESSION_BRIEF,
-        "Read the agent's reachable capabilities",
-        Read,
-        Session,
-        Identity,
-        [SID]
-    ),
-    op!(
         &["session", "share"],
         method::SESSION_SHARE,
         "Publish a supplied redacted snapshot, never raw history",

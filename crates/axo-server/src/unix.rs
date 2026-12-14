@@ -15,7 +15,6 @@ use jsonrpc_core::IoHandler;
 mod agents;
 mod ai;
 mod attachments;
-mod brief;
 mod callers;
 mod catalog;
 mod core;
@@ -337,30 +336,6 @@ pub fn serve_ipc(
     log::info!("event=daemon.ready pid={}", std::process::id());
     // `axod mcp` opens the MCP server for its Session on its connection (RFD0034).
     let mut upgrades = axo_ipc::Upgrades::default();
-    // Only from that Session's own processes: no caller serves itself another's tools (RFD0073).
-    let mcp_socket = socket_path.0.clone();
-    let opening = Arc::clone(&core);
-    upgrades.add(axo_mcp::OPEN, move |mut upgraded| {
-        let (core, socket) = (Arc::clone(&opening), mcp_socket.clone());
-        async move {
-            let claimed = upgraded.params.get("sessionId").filter(|v| !v.is_null());
-            let refused = match claimed {
-                Some(value) => match value.as_str().and_then(axo_protocol::SessionId::parse) {
-                    Some(claimed) => callers::act_as(&core, &upgraded.local.peer(), claimed).err(),
-                    // Not a valid Session ID: let the MCP server refuse it with its own message.
-                    None => None,
-                },
-                // No Session ID: unbound LocalUser MCP server (RFD0101).
-                None => None,
-            };
-            match refused {
-                Some(refusal) => {
-                    let _ = upgraded.answer(Err(refusal)).await;
-                }
-                None => axo_mcp::upgrade(upgraded, socket).await,
-            }
-        }
-    });
     // Clients hear of events on a connection of their own, pushed as they happen (RFD0037).
     let streaming = Arc::clone(&core);
     upgrades.add(event_stream::STREAM, move |upgraded| {
@@ -502,10 +477,6 @@ fn rpc_handler(
     relay: Option<RelayContext>,
 ) -> IoHandler {
     let apps = axo_apps::Apps::new(relay.as_ref().map(|relay| Arc::clone(&relay.channel)));
-    let brief = brief::Brief::new(relay.as_ref().map(|relay| brief::AccountRoute {
-        links: Arc::clone(&relay.host) as Arc<dyn axo_relay::HostLinkStore>,
-        channel: Arc::clone(&relay.channel),
-    }));
     let assets = axo_assets::Assets::new(Arc::clone(&core.assets));
     let questions = axo_questions::QuestionsExtension::new(
         Arc::clone(&core.questions),
@@ -526,7 +497,6 @@ fn rpc_handler(
         &handlers::Sessions(Arc::clone(&core)),
         &remote::Remote::new(Arc::clone(&core)),
         &apps,
-        &brief,
         &agents::Agents,
         &agents::ManagedAgents(Arc::clone(&core)),
         &assets,
@@ -925,11 +895,6 @@ fn default_socket_path() -> Result<SocketPath, Box<dyn std::error::Error>> {
     Ok(SocketPath::parse(
         current_user_home_directory()?.join("Library/Application Support/Axo/run/axod.sock"),
     )?)
-}
-
-/// Default `axod` socket path on this machine, for `axod mcp` when `AXO_SOCKET` is unset.
-pub fn default_mcp_socket_path() -> Option<PathBuf> {
-    default_socket_path().ok().map(|path| path.0)
 }
 
 fn prepare_runtime_directory(socket_path: &Path) -> io::Result<()> {

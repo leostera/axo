@@ -33,7 +33,6 @@ rust_binary(
             "@crates//:log",
         ],
         "//conditions:default": [
-            "//crates/axo-mcp:axo_mcp",
             "//crates/axo-server:axo_server",
             "@crates//:clap",
             "@crates//:env_logger",
@@ -109,7 +108,6 @@ CONFORMANCE = [
     "sessions",
     "account",
     "elicitations",
-    "mcp",
     "managed_agents",
     "relay",
     "latency",
@@ -122,7 +120,6 @@ EXCLUSIVE = ["latency"]
     rust_test(
         name = "conformance_" + area,
         srcs = ["tests/conformance/%s.rs" % area] + glob(["tests/support/*.rs"]),
-        compile_data = ["tests/conformance/managed_agents.rs"] if area == "mcp" else [],
         crate_root = "tests/conformance/%s.rs" % area,
         edition = "2024",
         data = [

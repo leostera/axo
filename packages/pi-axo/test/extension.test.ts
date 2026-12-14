@@ -1,4 +1,3 @@
-import { prepareSharedMessages, prepareShareMedia } from "../src/share.js";
 import assert from "node:assert/strict";
 import { mkdtemp, lstat } from "node:fs/promises";
 import { once } from "node:events";
@@ -178,33 +177,14 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
     assert.equal(listedCommands.type === "event" && listedCommands.name, "pi.commands");
     if (listedCommands.type !== "event") throw Error("expected command catalog");
 
-    // Exercise the registered tool with both sockets live: the Pi bridge is not axod's RPC API.
+    // Legacy local tools (widget, attach, axo_set_title) are served over /mcp, not registered by pi-axo.
     assert.equal(tools.has("webview"), false);
-    const widget = tools.get("widget");
-    assert.ok(widget);
-    const shown = await widget.execute("page-1", { title: "Chart", alt: "A chart", html: "<p>chart</p>" }, undefined, undefined, context as ExtensionToolContext);
-    assert.deepEqual(uploads, [{
-      jsonrpc: "2.0", id: 1, method: "axo.session.webview.store",
-      params: { sessionId: axoSessionId, public: true, name: "Chart.html", html: "<p>chart</p>" },
-    }]);
-    assert.deepEqual(shown.details, { asset: attachment.asset, size: attachment.size, webview: 1, title: "Chart", alt: "A chart", height: 320 });
-
-    const attach = tools.get("attach");
-    assert.ok(attach);
-    const attached = await attach.execute("file-1", { path: "clip.mp4" }, undefined, undefined, context as ExtensionToolContext);
-    assert.deepEqual(uploads[1], { jsonrpc: "2.0", id: 1, method: "axo.session.attachment.store", params: { sessionId: axoSessionId, path: "clip.mp4" } });
-    assert.deepEqual(attached.content, [{ type: "text", text: `[Attached file: clip.mp4 (application/octet-stream, 2048.0 MB) at /projects/axo/clip.mp4 axo-asset:${movie.asset}]` }]);
-    const branch = [{ type: "message", id: "a", message: { role: "assistant", content: [{ type: "toolCall", name: "attach", id: "file-1", arguments: { path: "/projects/axo/clip.mp4" } }] } },
-      { type: "message", id: "t", message: { role: "toolResult", toolName: "attach", toolCallId: "file-1", content: attached.content } }];
-    const prepared = await prepareShareMedia(prepareSharedMessages(branch), false, async selectors => {
-      assert.deepEqual(selectors, [{ entryId: "t", index: 0, asset: movie.asset }]);
-      return { images: [movie] };
-    });
-    assert.deepEqual(prepared.messages.find(row => row.role === "tool")?.videos, [{ ...movie, mimeType: "video/mp4" }]);
-    assert.ok(!JSON.stringify(prepared.messages).includes("/projects/axo/"));
+    assert.equal(tools.has("widget"), false);
+    assert.equal(tools.has("attach"), false);
+    assert.equal(tools.has("axo_set_title"), false);
 
     assert.deepEqual((listedCommands.data as { commands: { name: string }[] }).commands.map(command => command.name),
-      ["reload", "compact", "name", "model", "thinking", "axo-import", "axo-share"]);
+      ["reload", "compact", "name", "model", "thinking", "axo-import"]);
     const listedModels = await next();
     assert.deepEqual(listedModels.type === "event" && [listedModels.name, listedModels.data], ["pi.models", {
       models: [

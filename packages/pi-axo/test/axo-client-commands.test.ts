@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,8 +129,9 @@ test("/axo-share sent from an Axo client runs the command instead of reaching th
   });
   t.after(() => assert.deepEqual(errors, [], "no extension errors"));
 
-  // The command must exist in this Pi at all.
-  assert.ok(session.extensionRunner.getCommand("axo-share"), "pi-axo registers /axo-share");
+  // The extension command must exist in this Pi at all.
+  assert.ok(session.extensionRunner.getCommand("axo-import"), "pi-axo registers /axo-import");
+  assert.equal(session.extensionRunner.getCommand("axo-share"), undefined, "/axo-share moved to /mcp sessions_share");
 
   let socket = connect({ path: process.env.AXO_PI_BRIDGE_SOCKET! });
   t.after(() => socket.destroy());
@@ -152,10 +153,10 @@ test("/axo-share sent from an Axo client runs the command instead of reaching th
       ? [typeof entry.message.content === "string" ? entry.message.content : entry.message.content.map(part => part.type === "text" ? part.text : "").join("")]
       : []);
 
-  assert.deepEqual(await send("share", "11111111-2222-4333-8444-555555555555", "/axo-share"), { accepted: true });
-  await eventually("the /axo-share command to run", () => notices.some(notice => notice.includes("There is nothing to share yet")));
-  assert.equal(faux.state.callCount, 0, "the model never saw /axo-share");
-  assert.deepEqual(userTexts(), [], "/axo-share is not a user message");
+  assert.deepEqual(await send("import-usage", "11111111-2222-4333-8444-555555555555", "/axo-import"), { accepted: true });
+  await eventually("the /axo-import command to run", () => notices.some(notice => notice.includes("Usage: /axo-import")));
+  assert.equal(faux.state.callCount, 0, "the model never saw /axo-import");
+  assert.deepEqual(userTexts(), [], "/axo-import is not a user message");
 
   // Pi\'s native /reload is not an ordinary prompt, and a repeated command ID cannot reload twice.
   socket.write(`${JSON.stringify({ type: "command", requestId: "reload", axoSessionId,
@@ -180,15 +181,4 @@ test("/axo-share sent from an Axo client runs the command instead of reaching th
   await eventually("the prompt's turn", () => faux.state.callCount === 1);
   await session.waitForIdle();
   assert.deepEqual(userTexts(), ["hello"]);
-
-  // A real branch is now persisted. Remote clients can recover a command's status from
-  // the transcript even after a reload; the command never added a message or model turn.
-  assert.deepEqual(await send("bad-share", "ee000000-2222-4333-8444-555555555555", "/axo-share --unknown"), { accepted: true });
-  await eventually("invalid share status", () => notices.some(text => text.includes("Usage: /axo-share")));
-  const entries = (await readFile(sessionFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  const updates = entries.filter(e => e.type === "custom" && e.customType === "axo_share_status").map(e => e.data);
-  assert.deepEqual(updates.slice(-2).map(u => u.stage), ["preparing", "failed"]);
-  assert.equal(updates.at(-2).operationId, updates.at(-1).operationId);
-  assert.deepEqual(userTexts(), ["hello"]);
-  assert.equal(faux.state.callCount, 1);
 });

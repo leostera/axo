@@ -467,31 +467,31 @@ async fn handle_remote_mcp(core: &Arc<Core>, principal: &Principal, frame: &Valu
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": axo_mcp::MCP_PROTOCOL_VERSION,
+                "protocolVersion": crate::agents::mcp_wire::MCP_PROTOCOL_VERSION,
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "experimental": axo_mcp::managed_extensions_block(),
+                    "experimental": crate::agents::mcp_wire::managed_extensions_block(),
                 },
-                "serverInfo": { "name": "axo", "version": axo_mcp::server_version() },
+                "serverInfo": { "name": "axo", "version": crate::agents::mcp_wire::server_version() },
             }
         }),
         "server/discover" => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "protocolVersion": axo_mcp::MCP_PROTOCOL_VERSION_2026,
+                "protocolVersion": crate::agents::mcp_wire::MCP_PROTOCOL_VERSION_2026,
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "extensions": axo_mcp::managed_extensions_block(),
+                    "extensions": crate::agents::mcp_wire::managed_extensions_block(),
                 },
-                "serverInfo": { "name": "axo", "version": axo_mcp::server_version() },
+                "serverInfo": { "name": "axo", "version": crate::agents::mcp_wire::server_version() },
             }
         }),
         "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": axo_mcp::managed_agent_tool_declarations() },
+            "result": { "tools": crate::agents::mcp_wire::managed_agent_tool_declarations() },
         }),
         "tools/call" => remote_mcp_tool_call(core, principal, id, &params).await,
         "tasks/get" => remote_mcp_task_get(core, principal, id, &params).await,
@@ -705,7 +705,7 @@ async fn remote_mcp_tool_call(
                 return serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": axo_mcp::create_task_result(submission),
+                    "result": crate::agents::mcp_wire::create_task_result(submission),
                 });
             }
             serde_json::json!({
@@ -757,7 +757,7 @@ async fn remote_mcp_task_get(
         Ok(ok) => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": axo_mcp::task_get_result(&ok["submission"]),
+            "result": crate::agents::mcp_wire::task_get_result(&ok["submission"]),
         }),
         Err(err) => {
             let code = if err.code == ErrorCode::UnknownSubmission { -32602 } else { -32603 };
@@ -795,7 +795,7 @@ async fn remote_mcp_task_cancel(
         Ok(ok) => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": axo_mcp::task_get_result(&ok["submission"]),
+            "result": crate::agents::mcp_wire::task_get_result(&ok["submission"]),
         }),
         Err(err) => {
             let code = if err.code == ErrorCode::UnknownSubmission { -32602 } else { -32603 };
@@ -825,7 +825,7 @@ async fn remote_mcp_task_list(
         Ok(ok) => {
             let tasks = ok["submissions"]
                 .as_array()
-                .map(|items| items.iter().map(axo_mcp::task_summary_item).collect::<Vec<_>>())
+                .map(|items| items.iter().map(crate::agents::mcp_wire::task_summary_item).collect::<Vec<_>>())
                 .unwrap_or_default();
             serde_json::json!({
                 "jsonrpc": "2.0",

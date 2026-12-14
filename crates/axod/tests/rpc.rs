@@ -1048,46 +1048,6 @@ fn agents_can_find_transcripts_drive_panes_and_prompt_sessions() {
 }
 
 #[test]
-fn axod_mcp_serves_only_a_session_that_is_open_and_its_own() {
-    let directory = unique_test_directory("axo-mcp");
-    let server_directory = directory.join("server");
-    let socket = directory.join("axod.sock");
-    let mut cleanup = SessionProcessCleanup::default();
-    let mut daemon = start_axod(&server_directory, &socket);
-    wait_for_socket(&socket, &mut daemon);
-    let session = create_session(&socket);
-    cleanup.track(&session);
-
-    // An unknown Session is refused at startup.
-    let refused = Command::new(axod_binary())
-        .arg("mcp")
-        .env("AXO_SOCKET", &socket)
-        .env("AXO_SESSION_ID", "00000000-0000-4000-8000-000000000000")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-
-    // An open Session's tools are not served to a process outside it, as this test is
-    // (RFD0073); `conformance_mcp` calls every tool from inside a Session's Pi.
-    let outside = Command::new(axod_binary())
-        .arg("mcp")
-        .env("AXO_SOCKET", &socket)
-        .env("AXO_SESSION_ID", session["id"].as_str().unwrap())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!outside.status.success());
-    assert!(
-        String::from_utf8_lossy(&outside.stderr).contains("acts only as itself"),
-        "{}",
-        String::from_utf8_lossy(&outside.stderr)
-    );
-    daemon.stop();
-    let _ = std::fs::remove_dir_all(directory);
-}
-
-#[test]
 fn closed_sessions_reopen_most_recent_first_with_the_panes_they_closed_with() {
     let directory = unique_test_directory("axo-reopen");
     let server_directory = directory.join("server");

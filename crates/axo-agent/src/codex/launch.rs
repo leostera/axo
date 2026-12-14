@@ -15,7 +15,6 @@ use axo_pty::lifeline::Lifeline;
 use axo_pty::process::{self, PtyProcess, WindowSize};
 
 use crate::WriterLock;
-use crate::axo_mcp::AxoMcp;
 use crate::process::ProcessIdentity;
 use crate::codex::link::{ServerProcess, WhileRunning, create_thread, wait_until_listening};
 
@@ -78,8 +77,6 @@ pub struct CodexLaunch {
     pub thread_name: String,
     /// Axo's brief, as the thread's developer instructions.
     pub instructions: Option<String>,
-    /// Axo's MCP server, configured on the app-server.
-    pub mcp: Option<AxoMcp>,
     /// The server an earlier axod started for this Session, if it said: killed if it still
     /// holds the Session's lock.
     pub previous: Option<ProcessIdentity>,
@@ -108,9 +105,6 @@ pub fn start_server(
     let writer_lock = take_lock(launch)?;
     remove_abandoned_socket(launch.paths.socket())?;
     let mut guard = lifeline.guarded(&launch.executable, Some(&writer_lock.shared_file()?))?;
-    if let Some(mcp) = &launch.mcp {
-        guard.args(mcp.codex_overrides());
-    }
     guard
         .args(["app-server", "--listen"])
         .arg(format!("unix://{}", launch.paths.socket().display()))

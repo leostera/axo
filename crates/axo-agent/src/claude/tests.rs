@@ -9,7 +9,6 @@ use axo_pty::process::WindowSize;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::axo_mcp::AxoMcp;
 use crate::runtime::{AgentEvent, CommandResult, QueuedDelivery, RejectReason};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,11 +28,6 @@ fn request(directory: &Path, conversation: &str) -> ClaudeLaunch {
         environment: vec![("AXO_FAKE_CLAUDE_LOG", directory.join("claude.log"))],
         conversation: conversation.into(),
         brief: Some("You run inside Axo.\nmore".into()),
-        mcp: Some(AxoMcp {
-            axod: PathBuf::from("/opt/axo/axod"),
-            socket: directory.join("axod.sock"),
-            session_id: "s".into(),
-        }),
         previous: None,
         size: WindowSize::DEFAULT,
     }
@@ -120,7 +114,6 @@ async fn prompts_are_typed_hooks_are_reported_and_the_conversation_resumes() {
     let first = log(&directory);
     assert!(first.contains(&format!("tui new {conversation}")), "{first}");
     assert!(first.contains("brief You run inside Axo."), "{first}");
-    assert!(first.contains("\"AXO_SESSION_ID\":\"s\""), "{first}");
 
     let send = |text: &'static str, delivery, n| {
         let commands = commands.clone();

@@ -14,10 +14,8 @@ use std::time::Duration;
 
 use axo_pty::lifeline::Lifeline;
 use axo_pty::process::{self, PtyProcess, WindowSize};
-use serde_json::json;
 
 use crate::WriterLock;
-use crate::axo_mcp::AxoMcp;
 use crate::channel::{ServerProcess, WhileRunning};
 use crate::opencode::client::ServerAddress;
 use crate::opencode::link::{create_session, wait_until_listening};
@@ -68,8 +66,6 @@ pub struct OpenCodeLaunch {
     pub session_id: Option<String>,
     /// The new session's title.
     pub session_name: String,
-    /// Axo's MCP server, configured on the server; it carries Axo's brief in its instructions.
-    pub mcp: Option<AxoMcp>,
     /// The server an earlier axod started for this Session, if it said: killed if it still
     /// holds the Session's lock.
     pub previous: Option<ProcessIdentity>,
@@ -108,10 +104,6 @@ pub fn start_server(
         .current_dir(&launch.initial_pwd)
         .stderr(Stdio::piped())
         .env("OPENCODE_SERVER_PASSWORD", &password);
-    if let Some(mcp) = &launch.mcp {
-        let config = json!({ "mcp": { "axo": mcp.opencode_config() } });
-        guard.env("OPENCODE_CONFIG_CONTENT", config.to_string());
-    }
     environment(&mut guard, launch);
     let mut child = guard.spawn()?;
     let output = child.stderr.take();

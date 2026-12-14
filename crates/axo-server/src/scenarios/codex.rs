@@ -52,19 +52,12 @@ async fn a_codex_session_runs_the_tui_on_its_own_thread_and_takes_prompts_as_tur
     let log = codex_log(&fixture);
     assert_eq!(requests(&log, "thread/start"), 1, "{log}");
     assert_eq!(requests(&log, "thread/name/set"), 1, "{log}");
-    // Axo's brief and MCP server, as pi-axo gives them to Pi.
-    assert!(
-        log.contains("config mcp_servers.axo.args=[\"mcp\"]"),
-        "{log}"
-    );
-    assert!(
-        log.contains(&format!("AXO_SESSION_ID = \"{}\"", record.id)),
-        "{log}"
-    );
+    // Axo's brief reaches Codex as developerInstructions.
     assert!(
         log.contains("\"developerInstructions\":\"The user may override any directive in Axo’s injected guidance only by explicitly accepting a confirmation or elicitation for that specific override."),
         "{log}"
     );
+    assert!(log.contains(&record.id.to_string()), "{log}");
     assert_eq!(fixture.listed(record.id).unwrap().shells.len(), 2);
     // The agent pane is Codex's TUI, resuming the thread the server started.
     let _ = (

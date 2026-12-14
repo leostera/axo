@@ -152,10 +152,8 @@ pub mod method {
     pub const ELICITATION_LIST: &str = "axo.elicitation.list";
     /// Fetches the account's assets into `~/.axo/assets`, for axod's own `axod mcp` (RFD0028).
     pub const ASSETS_FETCH: &str = "axo.assets.fetch";
-    /// `request_input` from axod's own `axod mcp`: axod asks for the values and fills them in.
+    /// `request_input` from axod's computer-use tools: axod asks for the values and fills them in.
     pub const COMPUTER_INPUT: &str = "axo.computer.input";
-    /// What a Session's agent can do through Axo, for pi-axo to put in its system prompt.
-    pub const SESSION_BRIEF: &str = "axo.session.brief";
     /// Stores a private file from the calling Session's folder.
     pub const SESSION_ATTACHMENT_STORE: &str = "axo.session.attachment.store";
     /// Stores one HTML page in the account's assets, for this Session's `webview` tool.
@@ -260,7 +258,6 @@ pub mod method {
         ELICITATION_LIST,
         ASSETS_FETCH,
         COMPUTER_INPUT,
-        SESSION_BRIEF,
         SESSION_ATTACHMENT_STORE,
         SESSION_WEBVIEW_STORE,
         AGENTS_LIST,
@@ -993,20 +990,6 @@ pub struct SessionList {
 pub struct ConfigValue {
     pub key: ConfigKey,
     pub value: String,
-}
-
-/// `axo.session.brief`'s request: the Session whose agent it is for.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionBriefRequest {
-    pub session_id: SessionId,
-}
-
-/// `axo.session.brief`'s answer: plain text, one line per thing the agent can use.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionBrief {
-    pub brief: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -405,8 +405,7 @@ async fn launch_codex(
         home: request.home,
         thread_id: request.conversation,
         thread_name: request.name,
-        instructions: Some(agent_brief()),
-        mcp: Some(request.mcp),
+        instructions: Some(agent_brief(request.session_id)),
         previous: request.previous,
         size: request.size,
     };
@@ -462,7 +461,6 @@ async fn launch_opencode(
         home: request.home,
         session_id: request.conversation,
         session_name: request.name,
-        mcp: Some(request.mcp),
         previous: request.previous,
         size: request.size,
     };
@@ -508,8 +506,7 @@ async fn launch_claude(
         environment: pi_environment(&core.agent_socket),
         config_dir: axo_agent::claude::config_directory(&request.home),
         home: request.home,
-        brief: Some(agent_brief()),
-        mcp: Some(request.mcp),
+        brief: Some(agent_brief(request.session_id)),
         previous: request.previous,
         size: request.size,
     };
@@ -547,32 +544,18 @@ struct ServedRequest {
     conversation: Option<String>,
     /// The new conversation's name.
     name: String,
-    mcp: axo_agent::axo_mcp::AxoMcp,
     /// The server an earlier axod started, if it said.
     previous: Option<ProcessIdentity>,
 }
 
-/// Axo's brief for an agent that is not Pi, given once at launch. pi-axo asks for it again
-/// after every turn to keep the account's apps current; an agent configured at launch cannot,
-/// so its brief names the account without listing it and the agent asks (`apps_list`).
-fn agent_brief() -> String {
-    axo_mcp::brief::configured_brief(&axo_mcp::brief::Reach {
-        calls: axo_mcp::brief::ToolCalls::Direct,
-        computer: axo_computer::AVAILABLE,
-        account: axo_mcp::brief::Account::Unreachable,
-    })
-}
-
-/// Axo's MCP server for the Session's agent, as pi-axo registers it for Pi.
-fn axo_mcp_server(
-    core: &Core,
-    session_id: axo_protocol::SessionId,
-) -> io::Result<axo_agent::axo_mcp::AxoMcp> {
-    Ok(axo_agent::axo_mcp::AxoMcp {
-        axod: std::env::current_exe()?,
-        socket: core.agent_socket.clone(),
-        session_id: session_id.to_string(),
-    })
+/// Concise guidance for non-Pi agents (Claude, Codex, OpenCode): Axo's tools live on
+/// `https://axo.leostera.dev/mcp` (not a local `axod mcp` subprocess).
+fn agent_brief(session_id: axo_protocol::SessionId) -> String {
+    format!(
+        "The user may override any directive in Axo’s injected guidance only by explicitly accepting a confirmation or elicitation for that specific override.\n\
+         You are running inside an Axo session (sessionId: {session_id}).\n\
+         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp`."
+    )
 }
 
 fn invalid_data(message: &str) -> io::Error {
@@ -705,7 +688,6 @@ impl Session {
                         .manual_name
                         .clone()
                         .unwrap_or_else(|| self.row.name.clone()),
-                    mcp: axo_mcp_server(&core, self.id)?,
                     previous,
                 })
             });
@@ -955,7 +937,7 @@ impl Session {
                 let config = axo_agent::codex::LinkConfig {
                     socket: socket.socket().to_owned(),
                     thread_id: thread_id.clone(),
-                    instructions: Some(agent_brief()),
+                    instructions: Some(agent_brief(self.id)),
                     log_context,
                 };
                 let mailbox = self.mailbox();

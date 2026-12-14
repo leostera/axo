@@ -1,7 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installAxoPiExtension, type AxoPiExtensionConfig } from "./extension.js";
-import { parseAxoMcpConfig, registerAxoMcpServer } from "./mcp.js";
-import { fetchBriefFromAxod, installAxoBrief } from "./brief.js";
 import { exitWithAxod, watchLifeline } from "./lifeline.js";
 import { installRemoteView, parseRemoteViewConfig } from "./remote-view.js";
 
@@ -41,8 +39,6 @@ export {
 } from "./protocol.js";
 
 export { exitWithAxod, watchLifeline } from "./lifeline.js";
-export { parseAxoMcpConfig, registerAxoMcpServer, type AxoMcpConfig } from "./mcp.js";
-export { BRIEF_SECTION, fetchBriefFromAxod, installAxoBrief, parseBrief } from "./brief.js";
 export { installRemoteView, parseRemoteViewConfig, RemoteSession, type RemoteViewConfig } from "./remote-view.js";
 
 export default function axoPiExtension(pi: ExtensionAPI): void | Promise<void> {
@@ -51,16 +47,6 @@ export default function axoPiExtension(pi: ExtensionAPI): void | Promise<void> {
   // Another Mac's Session (RFD0024): only drawn here, and only sent on.
   const remote = parseRemoteViewConfig(process.env);
   if (remote !== null) return installRemoteView(pi, remote);
-  const mcp = parseAxoMcpConfig(process.env);
-  if (mcp !== null) {
-    try {
-      registerAxoMcpServer(pi, mcp);
-    } catch (error) {
-      console.error(`Axo MCP server unavailable: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    // What the agent can do through Axo, in its system prompt from the first turn.
-    installAxoBrief(pi, fetchBriefFromAxod(mcp));
-  }
   const config = parseAxoPiExtensionConfig(process.env);
   if (config === null) {
     console.error("Axo Pi bridge unavailable: missing or invalid Axod environment");
