@@ -8,6 +8,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.120 (Mac app build 389, axod 134)
+
+- Fixed `agents_create({ sessionId })` session composition so attaching live Pi compute to a freshly created log-only session persists its `pi_bridge_socket_path` immediately instead of requiring an `axod` restart.
+- Mac app and `axod`/`axo` CLI are updated; `axo.leostera.dev` web/API/relay, Windows, Linux, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.119 (Mac app build 388, axod 133)
 
 - Added standard MCP elicitation tool (`elicitation_create`) across `axod` and `https://axo.leostera.dev/mcp` (plus `/mcp/elicitations` profile), matching MCP `ElicitRequestParams` / `ElicitResult` (`form` + `url` modes) and strictly backed by human-only `core.questions` with `Asker::Agent` provenance.
