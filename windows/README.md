@@ -1,12 +1,9 @@
-# Axo for Windows (preview)
+# Axo for Windows (headless host)
 
-This branch adds a native WPF desktop client in `windows/Axo` and a Windows backend to the
-existing Rust `axod` binary. It runs **Codex CLI**, using `codex app-server` over stdio. Pi is
-not required. Axo reuses `axo-protocol`, the existing folder-based Session SQLite catalog in
-`axo-store`, and `axo-agent`; it does not replace the daemon with a C# service.
-
-The [Windows parity roadmap](PARITY.md) lists missing and partial macOS capabilities and their
-priorities. Windows support is additive: macOS and Linux behavior must remain supported.
+Axo's Windows support provides a Windows backend for the Rust `axod` daemon and `axo` CLI.
+It runs **Codex CLI** (via `codex app-server` over stdio) and reuses `axo-protocol`, the
+folder-based Session SQLite catalog in `axo-store`, and `axo-agent`. The WPF desktop UI has been
+removed; interact with Windows hosts through `axo`, web, iOS, or MCP.
 
 ## Set up
 
@@ -18,43 +15,26 @@ winget install --id Git.Git --exact
 winget install --id Rustlang.Rustup --exact
 winget install --id OpenJS.NodeJS.LTS --exact
 winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --override '--wait --quiet --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-winget install --id Microsoft.DotNet.SDK.10 --exact
 git config --global core.longpaths true
 ```
 
 Open a new **PowerShell 7** after installation. `windows/build.ps1` runs `node tools/rust/prepare.mjs`
-to fetch and patch the pinned Cua checkout and builds the Rust crates with Cargo.
+to fetch and patch the pinned Cua checkout and builds `axod.exe` and `axo.exe` with Cargo.
 
-Install [Codex CLI](https://learn.chatgpt.com/docs/cli) and run `codex login`. The desktop client
-also finds the CLI bundled with the Codex app under `%LOCALAPPDATA%/OpenAI/Codex/bin`.
+Install [Codex CLI](https://learn.chatgpt.com/docs/cli) and run `codex login`.
 To select a different executable, set `AXO_CODEX` to the full path to **codex.exe**.
 Credentials stay with Codex; Axo never copies them into its catalog.
 
-## Build and run
+## Build and test
 
 From the repository root:
 
 ```powershell
-./windows/build.ps1 -Test -Run
+./windows/build.ps1 -Test
 ```
 
-This builds the Rust targets with Cargo, publishes the WPF client with the .NET SDK, runs Rust
-unit tests and a Windows process/IPC integration suite, and opens `dist/Axo-Windows/Axo.exe`.
-The integration suite uses a deterministic Codex stand-in and a loopback HTTP/WebSocket relay;
-it makes no model requests. It exercises real ConPTY, DPAPI, authentication, uploads, remote
-prompts/approvals/Stop, reconnect and durable command receipts. Real Codex requires its own sign-in.
-
-For an SSH/non-desktop lane, use `./windows/build.ps1 -Test -Headless` (never `-Run`).
-This retains Rust, ConPTY, DPAPI, loopback relay and fake-Codex checks, but does not open desktop
-windows, enable computer use/Full Access, or exercise UI Automation/private forms. Its test-only
-transport is restricted to a fresh `Axo-Test-<GUID>` pipe; it does not exercise the desktop's
-`CurrentUserOnly` owner check under SSH's administrator-owned token. The shipped transport and
-per-user pipe ACL remain unchanged. Skipped desktop
-checks are reported explicitly, including in the package manifest; this is not desktop acceptance.
-The default `-Test` lane still includes all desktop/computer-use checks.
-
-The Windows slice does not build Ghostty or Apple frameworks; `windows/build.ps1` builds the
-Windows Rust crates directly with Cargo and resolves Cua's pinned sources via `tools/rust/prepare.mjs`.
+This builds release `axod.exe` and `axo.exe` into `dist/Axo-Windows/` and runs the Windows Rust
+crate tests. The Windows build does not build Ghostty or Apple frameworks.
 
 ## Use
 
@@ -234,41 +214,11 @@ For an isolated daemon:
 ./dist/Axo-Windows/axod.exe --server-dir C:/axo-test/server --pipe '\\.\pipe\Axo-test' --codex C:/tools/codex.exe
 ```
 
-`AXO_DAEMON` can override the client daemon executable. Closing the desktop window keeps the
-daemon running. The Windows RPC method `axo.daemon.stop` shuts down the daemon and its agents.
-For isolated UI testing, set `AXO_PIPE` to a local pipe's short name and `AXO_SERVER_DIR` to an
-absolute scratch directory before launching the client; `AXO_DESKTOP_CONFIG` can isolate UI preferences.
-These overrides keep fixture sessions
-out of the normal catalog.
+The Windows RPC method `axo.daemon.stop` shuts down the daemon and its agents. Pass `--pipe` and
+`--server-dir` to `axod.exe` to keep isolated test daemons separate from the normal catalog.
 
-An optional live Codex smoke test makes four small inference requests in a fresh scratch folder.
-It verifies conversation continuity across a daemon restart, creates `axo-smoke.txt` in that
-scratch folder, and asks Codex to read it back with a shell command. It then uses Axo's MCP tools
-to read and edit a separate owned WPF fixture window and independently verifies the field value:
-
-```powershell
-dotnet run --project windows/Tests/Tests.csproj -c Release -- dist/Axo-Windows/axod.exe C:/tools/codex.exe --live
-```
-
-## Test a Pi-to-Codex fork candidate
-
-This is a destination-only development test; it does not establish a Windows host picker or
-production account acceptance. On Windows, build with `./windows/build.ps1 -Test -ForkCodex`
-from a clean, committed checkout. `-ForkCodex` bundles the published Rust ATXF 0.2.0 converter
-with the package manifest. The importer admits the verified Codex 0.168.0 app-server only and
-never installs or replaces Codex.
-
-Then run the isolated fixture against the packaged daemon:
-
-```powershell
-dotnet run --project windows/Tests/Tests.csproj -c Release -- --fork-codex `
-    dist/Axo-Windows/axod.exe <absolute-path-to-codex.exe>
-```
-
-The fixture uses a fresh named pipe, catalog, Codex home, loopback pairing relay and local model
-endpoint. It does not use the regular account, pipe or sign-in. It verifies the Windows child
-starts idle, retry returns the same child, and a fresh prompt sees imported history. It is not a
-production install or restart.
+On Windows, `./windows/build.ps1 -Test -ForkCodex` additionally bundles the pinned ATXF 0.2.0
+converter alongside `axod.exe` and `axo.exe`.
 
 ## Scope and limits
 

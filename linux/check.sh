@@ -10,7 +10,6 @@ node tools/rust/prepare.mjs
 cargo test --workspace -- --test-threads=1
 node specs/check-spock.mjs elicitations/linux-sudo-input.spock setup/restart-continuation.spock setup/pinned-sessions.spock
 python3 linux/build_deb_test.py
-python3 linux/build_bundle_test.py
 python3 linux/runtime_test.py dist/axo-linux.tar.gz crates/axod/testdata/pi-fixture.sh
 
 staging=$(mktemp -d /tmp/axo-linux-runtime.XXXXXX)

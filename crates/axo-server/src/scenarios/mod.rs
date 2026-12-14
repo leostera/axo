@@ -5,8 +5,6 @@
 
 mod attachments;
 mod catalog;
-#[cfg(target_os = "linux")]
-mod desktop;
 mod claude;
 mod codex;
 mod idle_pis;

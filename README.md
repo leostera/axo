@@ -4,13 +4,13 @@ Axo is an agentic workspace for working with coding agents across your Mac, iPho
 
 > **Status:** Axo is under active development. Features, setup, and interfaces may change between releases.
 
-This branch includes a **Windows preview**: a native desktop client and the Rust daemon running
-local Codex CLI sessions. See [`windows/README.md`](windows/README.md) for setup, building and scope.
+Headless Linux and Windows hosts run the same Rust `axod` daemon and `axo` CLI. See
+[`linux/README.md`](linux/README.md) and [`windows/README.md`](windows/README.md) for setup and builds.
 
 ## What is in this repository?
 
 - **Mac app and host** — `apple/AxoMac/` contains the native macOS app; `crates/` contains the Rust daemon and supporting crates. The host manages agent sessions, each in its own folder, and terminal panes.
-- **Windows client and host (preview)** — `windows/Axo/` contains the native WPF client; the same Rust `axod` binary has a Windows backend for Codex conversations, local workspaces and native terminals.
+- **Linux and Windows hosts (headless)** — `linux/` and `windows/` package and test the headless Rust `axod` daemon and `axo` CLI.
 - **iPhone app** — `apple/AxoMobile/` contains the native iOS client and its UI tests.
 - **Web client and service** — `packages/axo-web-app/`, `packages/axo-api-worker/`, and `sites/axo.leostera.dev/` contain the web app and its Cloudflare Worker deployment.
 - **Shared protocols and Pi integration** — `packages/axo-api/`, `packages/pi-axo/`, and `schemas/` contain shared API types, the first-party Pi extension, and versioned schemas.

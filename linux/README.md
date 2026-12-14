@@ -79,68 +79,6 @@ full dependency-resolution or VM/systemd-activation acceptance. No live service,
 account, credentials, unlock/reboot or host package installation is performed.
 See [RFD0090](../docs/rfds/RFD0090-linux-native-debian-installer.md).
 
-### Full GTK runtime bundle for an existing manual installation
-
-Do not replace an installed GTK app with the headless `.deb`. Build the desktop,
-matching daemon/CLI/helpers/Pi extension, Ghostty library/resources, launcher and
-icon as one artifact. Inventory the installed inference backend first: CPU is
-safe for isolated validation, not permission to downgrade an installed CUDA build.
-For an RTX 2080 Ti and an already available compatible toolkit:
-
-```sh
-./linux/build_runtime.sh
-python3 -m unittest linux/build_bundle_test.py linux/build_deb_test.py
-cargo test --manifest-path linux/AxoDesktop/Cargo.toml
-python3 linux/build_bundle.py build --source . \
-  --runtime dist/axo-linux-gtk.tar.gz --accelerator cuda \
-  --output /absolute/path/to/artifacts
-python3 linux/build_bundle.py verify /path/to/downloaded/bundle.tar.gz \
-  --sha256 INDEPENDENTLY_PINNED_PUBLIC_SHA256 --accelerator cuda
-```
-
-Use the same repository/build-dependency options for related builds/tests. Local
-worktrees must add `--candidate`; the filename and provenance remain non-release-
-eligible. Verifying those local bytes also requires explicit `--candidate`;
-default verification refuses a non-release manifest. Release mode reuses the
-headless packager's clean-primary-main, fresh-origin and retention guards. The
-accelerator is explicit in both build and verification; metadata and the helper's
-ELF CUDA-driver dependency must agree.
-The version/build are checked against the daemon/CLI; GTK and every resource are
-identified by their complete file hashes, not an invented GTK version flag.
-
-Build and packaging workspaces are separate evidence. A coordinator may supply a
-raw runtime built in a clean concurrency worktree at the exact frozen release
-commit, retaining its existing compiler cache. Record that build workspace's full
-commit, clean status, explicit options, helper pin/config and input archive SHA256.
-Recheck that hash when the release packager consumes it from primary clean main at
-that same commit matching origin. Never label the cache build as a primary build,
-or treat this as permission to publish/install from a worktree.
-
-The manifested archive records every file's SHA256/size/mode, source commit,
-accelerator/runtime pin, and ELF dependencies/RUNPATHs. Its required `licenses/`
-contains Cua's license/notices, Ghostty's license/font/dependency notices, and the
-llama.cpp license. CUDA additionally requires the existing toolkit's license.
-Root project license/notice files, if supplied, are copied verbatim and listed;
-absence is recorded, never replaced with an invented license. Verification
-requires an independently pinned outer checksum, rejects incomplete/headless payloads, unsafe
-paths, links, special files, duplicates and altered/missing/extra files, and does
-not extract or execute the downloaded app. The bundle does not include GTK or
-other distribution libraries: inspect the recorded dependencies and build-prefix
-RUNPATHs on the target, and report unsupported/missing dependencies rather than
-silently installing prerequisites or claiming cross-distro portability.
-
-This is packaging, **not an installer or lifecycle authority**. It writes no units,
-CLI links, desktop entries, user data, shared latest pointer or service state.
-For the existing manual shape, the coordinator must deliberately retain the old
-runtime and integration files, update only the approved exact unit/link/desktop
-entry/icon targets, preserve the same user/HOME/state/socket/credentials, and keep
-an inactive desktop inactive. A daemon stop can end terminal processes: check
-busy/unknown work and scoped interruption consent, fence timeout escalation, and
-hold a stuck stop instead of force-killing. Verify the old process/cgroup ended
-before starting one replacement, then actual executable/version/build/readiness,
-relay identity and data preservation. Do not blindly replay a historical
-activation script or treat unpacking an archive as installation completion.
-
 ### Local inference note
 
 Local `axod-infer` / `llama.cpp` helpers were retired from the default Linux runtime; `./linux/build_runtime.sh` builds the headless `axod`, `axo`, `axo-askpass`, and `AxoPi/` bundle.
@@ -192,12 +130,6 @@ cargo test -p axo-computer --no-run --test linux_desktop_smoke
 Pass the same CUDA repository options if testing a CUDA build. The launcher owns a private X11/D-Bus session and harmless GTK window; it never unlocks or reads the real desktop. It checks enumeration, accessibility, screenshot capture, edit/readback, a button action, stale-token rejection and lock changes during a script. Its test-only guard models that owned virtual session, not the host's logind session. This is **X11 evidence, not GNOME Wayland parity**. A separate ignored test verifies the actual locked-session refusal without capturing user content.
 
 `linux/check.sh` builds the runtime archive and checks the focused shared Rust, packager, and Spock suites, including computer-use gates. The serialized relay conformance suite has a separate 300-second budget because it includes a real heartbeat interval; the other shared suites retain their 120-second budget. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
-
-## Native desktop prototype
-
-[`AxoDesktop/`](AxoDesktop/README.md) contains the Rust/GTK4 window hosting the pinned Ghostty GTK renderer. Build/run it with `./linux/AxoDesktop/run.sh` on a Linux development host with its native dependencies. Its isolated fixture tests real rendering, PTY keyboard input, resize and widget teardown without driving the real desktop.
-
-The candidate now has a first local Session sidebar and persisted split-pane workbench through an explicitly selected daemon, plus single-shell attachment and separate standalone development modes. It also has native daemon settings and optional StatusNotifierItem/DBusMenu integration. It is **not yet Mac feature parity** or an installer; exited-Pi recovery, close/archive, layout writes and remaining controls are pending. A separate UI owner now wakes only a foreground selected Dormant Pi, with serial unavailable-only requests, conservative attempt fencing and no force fallback. Explicit current-context/Home/native-folder creation now uses typed shared RPCs with one pending intent, authoritative selection and no automatic retry after an uncertain reply. Native viewport publication now uses actual Ghostty metrics and an independently negotiated v2 method, preserving Mac v1 and legacy storage. Live catalog subscriptions and read-only reconnect use one shared Rust watcher; the isolated reconnect driver cuts catalog and attach transports without restarting its fixture daemon or replaying input. Attachment requires the candidate's captured-grid v3 protocol; the server keeps v2 compatible for existing Mac clients. It never upgrades/restarts the paired daemon implicitly. The [Mac feature map and shared-core contract](../docs/rfds/RFD0054-linux-desktop.md) define the path to the full workbench; session/account/storage logic stays in shared Rust rather than becoming a separate Linux backend. The CLI is also available separately via `cargo build --release -p axo-cli` and is bundled in the headless runtime archive.
 
 ## Blocked-input hardening gate
 
@@ -258,6 +190,4 @@ No installed daemon or real Session was used as a fixture.
 - Computer use is compositor-dependent as described above. GNOME 50 window capture/focus-bound input and Linux secure form input are not implemented/validated parity.
 - Privileged local IPC calls still fail closed outside macOS. A Linux tray must not bypass those checks or treat a matching Unix UID as equivalent to an Apple code signature. Linux client authorization needs a separate design before enabling question answers or other privileged app actions.
 - Apple model metadata is omitted. Pairing, registration and daemon status identify Linux explicitly on the wire; some account clients may still present a macOS label. General Linux model/OS identification, browser launching, XDG model/cache paths, persistent systemd user-service installation, and Linux CI remain follow-up work.
-- Optional native StatusNotifierItem support lives under `linux/AxoDesktop`, using GIO rather than a GTK3 shim or shell modification. Hide requires a confirmed live host; host/watcher loss restores a hidden window, and absent support remains window-only. Acceptance uses a simulated watcher/host; real desktop-panel validation, tray branding, question badges and autostart/install lifecycle remain pending.
-
-The original Apple targets remain under `apple/`. Building `//...` is not the Linux support contract: use Linux targets and the shared Rust test suites.
+Linux hosts run the headless `axod` daemon and `axo` CLI (plus `axo-askpass` and `AxoPi/`); the GTK desktop prototype has been removed.

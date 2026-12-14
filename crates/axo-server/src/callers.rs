@@ -90,15 +90,8 @@ pub(crate) fn local_principal(peer: &Peer, caller: Option<SessionId>) -> Princip
     Principal::LocalUser
 }
 
-/// Pane control: the person or the Session's own processes, plus Linux's exact
-/// daemon-managed desktop for open local Sessions (RFD0088), never its descendants.
+/// Pane control: the person or the Session's own processes.
 pub(crate) fn may_type_into(core: &Core, peer: &Peer, session: SessionId) -> bool {
-    #[cfg(target_os = "linux")]
-    if core.registry.contains(session)
-        && caller_process(peer).is_some_and(|caller| core.desktop.owns(caller))
-    {
-        return true;
-    }
     is_the_person(peer) || session_of(core, peer) == Some(session)
 }
 

@@ -5,15 +5,14 @@ Thanks for your interest in Axo. The project is under active development, so beh
 ## Before you start
 
 - Axo's native app, daemon, and iOS client are developed on macOS with Xcode.
-- Axo uses native per-ecosystem toolchains: Cargo (workspace at `Cargo.toml`) for Rust, pnpm (`pnpm-lock.yaml`) for JavaScript/TypeScript/Workers/specs, and SwiftPM (`apple/Package.swift`) + XcodeGen (`apple/project.yml`) / `xcodebuild` for Apple apps. Install Xcode and its command-line tools for Apple development, and run `pnpm install --frozen-lockfile --config.strict-dep-builds=false` at the root. The Windows preview client uses the .NET SDK; see below.
+- Axo uses native per-ecosystem toolchains: Cargo (workspace at `Cargo.toml`) for Rust, pnpm (`pnpm-lock.yaml`) for JavaScript/TypeScript/Workers/specs, and SwiftPM (`apple/Package.swift`) + XcodeGen (`apple/project.yml`) / `xcodebuild` for Apple apps. Install Xcode and its command-line tools for Apple development, and run `pnpm install --frozen-lockfile --config.strict-dep-builds=false` at the root.
 - `config.json` holds the version, build numbers, bundle ids and minimum OS versions. Settings for your own Mac (your phone, whether to install on it) go in `config.local.json`, which git ignores. Automatic phone installation requires both `phone.install: true` and `phone.install_bundle_id: "dev.leostera.axo"`; installation consent never carries over to a different app identifier.
 - Never commit API keys, OAuth secrets, signing credentials, personal session data, agent transcripts, or production configuration. Use local development fixtures and environment files, which should remain untracked.
 
 ## Build and test
 
-For the Windows preview, follow [`windows/README.md`](windows/README.md) and run
-`./windows/build.ps1 -Test`. It builds the Windows Rust targets with Cargo, the WPF client with
-the .NET SDK, and the isolated process/IPC integration tests.
+For the headless Windows host, follow [`windows/README.md`](windows/README.md) and run
+`./windows/build.ps1 -Test`. It builds `axod.exe` and `axo.exe` and runs the Rust test suites.
 Windows-specific behavior lives behind platform entry points in the existing Rust crates;
 the Mac implementation remains in `crates/axo-server/src/unix.rs` and `crates/axod/src/unix.rs`.
 

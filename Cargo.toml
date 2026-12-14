@@ -46,7 +46,6 @@ default-members = [
     "crates/axod-loadtest",
 ]
 exclude = [
-    "linux/AxoDesktop",
     "third_party",
 ]
 
