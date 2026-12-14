@@ -4,6 +4,8 @@ import { ElicitRequestSchema, ErrorCode, McpError as SdkMcpError } from "@modelc
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker-provider.js";
 import {
   isValidElicitationUrl,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
   mcpRequestedSchema,
   type ElicitationContent,
   type McpRequestedSchema,
@@ -32,7 +34,29 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_RESPONSE_BYTES = 4 * 1_048_576;
 const MAX_TOOL_PAGES = 10;
 
-export type UpstreamTool = { name: string; title?: string; description?: string; inputSchema?: Record<string, unknown> };
+export type UpstreamTool = {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+};
+
+export type UpstreamResource = {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  _meta?: Record<string, unknown>;
+};
+
+export type UpstreamResourceContent = {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+  _meta?: Record<string, unknown>;
+};
 
 export class McpAuthRequired extends Error {
   constructor(readonly wwwAuthenticate: string | null) {
@@ -66,6 +90,11 @@ export type InitializeOptions = {
    * server→client `elicitation/create` requests through this human-only handler.
    */
   onElicit?: (request: McpElicitRequest) => Promise<McpElicitResult>;
+  /**
+   * When true, advertises `capabilities.extensions["io.modelcontextprotocol/ui"]` so third-party
+   * servers may expose MCP Apps (`ui://` resources and `_meta.ui.resourceUri`).
+   */
+  mcpApps?: boolean;
 };
 
 /** `icons` are the srcs of the icons the server named for itself in `initialize`, if any. */
@@ -82,8 +111,14 @@ export async function initialize(
   options?: InitializeOptions,
 ): Promise<McpSession> {
   const onElicit = options?.onElicit;
-  const capabilities = onElicit ? { elicitation: { form: {}, url: {} } } : {};
-  const client = new Client({ name: "Axo", version: "1" }, { capabilities, jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
+  const uiExt = options?.mcpApps
+    ? { [MCP_APPS_EXTENSION_ID]: { mimeTypes: [MCP_APPS_MIME_TYPE] } }
+    : undefined;
+  const capabilities: Record<string, unknown> = {
+    ...(onElicit ? { elicitation: { form: {}, url: {} } } : {}),
+    ...(uiExt ? { extensions: uiExt, experimental: uiExt } : {}),
+  };
+  const client = new Client({ name: "Axo", version: "1" }, { capabilities: capabilities as never, jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
   if (onElicit) {
     client.setRequestHandler(ElicitRequestSchema, async (request) => {
       const params = request.params;
@@ -136,6 +171,30 @@ export async function listTools(session: McpSession, _fetcher?: typeof fetch): P
     if (!cursor) break;
   }
   return tools;
+}
+
+export async function listResources(session: McpSession): Promise<UpstreamResource[]> {
+  const resources: UpstreamResource[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+    const result = (await request(session, "resources/list", cursor ? { cursor } : {})) as {
+      resources?: UpstreamResource[];
+      nextCursor?: string;
+    };
+    for (const resource of Array.isArray(result.resources) ? result.resources : []) {
+      if (typeof resource?.uri === "string" && typeof resource?.name === "string") resources.push(resource);
+    }
+    cursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
+    if (!cursor) break;
+  }
+  return resources;
+}
+
+export async function readResource(session: McpSession, uri: string): Promise<UpstreamResourceContent[]> {
+  const result = (await request(session, "resources/read", { uri })) as {
+    contents?: UpstreamResourceContent[];
+  };
+  return Array.isArray(result.contents) ? result.contents : [];
 }
 
 export async function callTool(session: McpSession, name: string, input: unknown, _fetcher?: typeof fetch, signal?: AbortSignal): Promise<unknown> {

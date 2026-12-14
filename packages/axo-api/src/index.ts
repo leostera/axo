@@ -24,4 +24,5 @@ export * from "./apps.ts";
 export * from "./ai.ts";
 export * from "./assets.ts";
 export * from "./webview.ts";
+export * from "./mcp-apps.ts";
 export * from "./elicitation.ts";

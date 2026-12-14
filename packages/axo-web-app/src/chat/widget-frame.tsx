@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  clampWebviewHeight, WEBVIEW_LIMITS, webviewDocument, webviewOpenUrl, type WebviewDetails, type WebviewTheme,
+  clampWebviewHeight,
+  handleMcpAppMessage,
+  mcpAppHostContextNotification,
+  WEBVIEW_LIMITS,
+  webviewDocument,
+  webviewOpenUrl,
+  type WebviewDetails,
+  type WebviewTheme,
 } from "@axo/protocol";
 
 const confirmedHosts = new Set<string>();
@@ -55,6 +62,10 @@ function WidgetSurface({ page, source, near = true }: { page: WebviewDetails; so
       const theme = currentTheme();
       node.style.colorScheme = theme.scheme;
       node.contentWindow?.postMessage({ axo: "theme", ...theme }, "*");
+      node.contentWindow?.postMessage(
+        mcpAppHostContextNotification(theme, { displayMode: standalone ? "fullscreen" : "inline" }),
+        "*",
+      );
     };
     node.addEventListener("load", update);
     const observer = new MutationObserver(update);
@@ -67,6 +78,20 @@ function WidgetSurface({ page, source, near = true }: { page: WebviewDetails; so
     const onMessage = (event: MessageEvent) => {
       if (event.source !== node.contentWindow) return;
       const data = event.data;
+      if (handleMcpAppMessage(data, {
+        reservedHeight: page.height,
+        getTheme: currentTheme,
+        displayMode: standalone ? "fullscreen" : "inline",
+        onResize: standalone ? undefined : (h) => setHeight(h),
+        onOpenLink: (url) => {
+          if (!confirmHost(url)) return false;
+          window.open(url, "_blank", "noopener,noreferrer");
+          return true;
+        },
+        postMessage: (payload) => node.contentWindow?.postMessage(payload, "*"),
+      })) {
+        return;
+      }
       if (!standalone && data?.axo === "size") setHeight(clampWebviewHeight(data.height, page.height));
       if (data?.axo === "open") {
         const url = webviewOpenUrl(data.url);

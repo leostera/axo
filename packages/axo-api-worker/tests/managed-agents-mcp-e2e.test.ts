@@ -1028,6 +1028,114 @@ test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, an
       mode: "erase",
     })) as { deleted: boolean };
     assert.equal(sDeleted.deleted, true);
+
+    // ─── MCP Apps (io.modelcontextprotocol/ui) + Resources + Out-of-Band File Uploads ───
+    const mcpRpc = async (method: string, params: Record<string, unknown> = {}) => {
+      const resp = await fetch(accountMcpUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...primary.headers,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: `mcp-${Math.random()}`, method, params }),
+      });
+      assert.equal(resp.status, 200);
+      return (await resp.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+    };
+
+    const initResp = await mcpRpc("initialize", { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+    const caps = (initResp.result as { capabilities?: { resources?: unknown; extensions?: Record<string, unknown> } }).capabilities;
+    assert.ok(caps?.resources);
+    assert.deepEqual(caps?.extensions?.["io.modelcontextprotocol/ui"], {
+      mimeTypes: ["text/html;profile=mcp-app"],
+    });
+    assert.equal((caps?.extensions?.["dev.leostera.mcp/file-uploads"] as { hashAlgorithm?: string } | undefined)?.hashAlgorithm, "sha256");
+
+    const widgetHtml = "<!doctype html><main>Hello MCP App</main>";
+    const widgetBytes = new TextEncoder().encode(widgetHtml);
+    const widgetHashBuf = await crypto.subtle.digest("SHA-256", widgetBytes);
+    const widgetSha = Array.from(new Uint8Array(widgetHashBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+    // 1. Prepare upload via files_upload_prepare.
+    const prep = (await callSessionOk("files_upload_prepare", {
+      sha256: widgetSha,
+      size: widgetBytes.byteLength,
+      mimeType: "text/html",
+      name: "demo-widget.html",
+    })) as {
+      status: string;
+      uri: string;
+      uiUri: string;
+      upload: { method: string; url: string; requiredHeaders: Record<string, string> };
+    };
+    assert.equal(prep.status, "ready");
+    assert.equal(prep.uri, `axo://assets/${widgetSha}`);
+    assert.equal(prep.uiUri, `ui://axo/widget/${widgetSha}`);
+    assert.equal(prep.upload.method, "PUT");
+
+    // 2. Upload bytes out-of-band directly to R2-backed asset endpoint using the same Bearer token.
+    const putResp = await fetch(prep.upload.url, {
+      method: "PUT",
+      headers: {
+        ...prep.upload.requiredHeaders,
+        ...primary.headers,
+      },
+      body: widgetBytes,
+    });
+    assert.equal(putResp.status, 201);
+    const uploadedAsset = (await putResp.json()) as { version: number; asset: string };
+    assert.equal(uploadedAsset.asset, `sha256:${widgetSha}`);
+
+    // 3. Re-calling files_upload_prepare deduplicates with status='exists'.
+    const prepAgain = (await callSessionOk("files_upload_prepare", {
+      sha256: widgetSha,
+      size: widgetBytes.byteLength,
+      mimeType: "text/html",
+      name: "demo-widget.html",
+    })) as { status: string; uiUri: string };
+    assert.equal(prepAgain.status, "exists");
+    assert.equal(prepAgain.uiUri, `ui://axo/widget/${widgetSha}`);
+
+    // 4. resources/templates/list, resources/list, and resources/read serve the MCP App resource.
+    const templates = (await mcpRpc("resources/templates/list")).result as {
+      resourceTemplates: Array<{ uriTemplate: string }>;
+    };
+    assert.ok(templates.resourceTemplates.some((t) => t.uriTemplate === "ui://axo/widget/{sha256}"));
+    assert.ok(templates.resourceTemplates.some((t) => t.uriTemplate === "axo://assets/{sha256}"));
+
+    const listedResources = (await mcpRpc("resources/list")).result as {
+      resources: Array<{ uri: string; mimeType: string }>;
+    };
+    assert.ok(
+      listedResources.resources.some(
+        (r) => r.uri === `ui://axo/widget/${widgetSha}` && r.mimeType === "text/html;profile=mcp-app",
+      ),
+    );
+
+    const readUi = (await mcpRpc("resources/read", { uri: `ui://axo/widget/${widgetSha}` })).result as {
+      contents: Array<{ uri: string; mimeType: string; text: string; _meta?: { ui?: unknown } }>;
+    };
+    assert.equal(readUi.contents[0]?.mimeType, "text/html;profile=mcp-app");
+    assert.equal(readUi.contents[0]?.text, widgetHtml);
+    assert.ok(readUi.contents[0]?._meta?.ui);
+
+    const readRaw = (await mcpRpc("resources/read", { uri: `axo://assets/${widgetSha}` })).result as {
+      contents: Array<{ uri: string; mimeType: string; text: string }>;
+    };
+    assert.equal(readRaw.contents[0]?.mimeType, "text/html");
+    assert.equal(readRaw.contents[0]?.text, widgetHtml);
+
+    // 5. files_list and files_delete work cleanly.
+    const listedFiles = (await callSessionOk("files_list", {})) as {
+      files: Array<{ sha256: string; uiUri?: string }>;
+    };
+    assert.ok(listedFiles.files.some((f) => f.sha256 === widgetSha && f.uiUri === `ui://axo/widget/${widgetSha}`));
+
+    const deletedFile = (await callSessionOk("files_delete", {
+      sha256: widgetSha,
+      version: uploadedAsset.version,
+    })) as { deleted: boolean };
+    assert.equal(deletedFile.deleted, true);
   } finally {
     await otherClient?.close().catch(() => {});
     await primaryClient?.close().catch(() => {});

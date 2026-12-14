@@ -30,8 +30,21 @@ import {
   SESSIONS_EXTENSION_ID,
   fleetSessionToolDefinitions,
 } from "../mcp/sessions-fleet";
+import {
+  FILE_TOOL_NAMES,
+  FILE_UPLOADS_CAPABILITIES,
+  FILE_UPLOADS_EXTENSION_ID,
+  MCP_UI_CAPABILITIES,
+  MCP_UI_EXTENSION_ID,
+  fleetFileToolDefinitions,
+  handleFileToolCall,
+  handleResourceRead,
+  handleResourcesList,
+  resourceTemplatesResult,
+  type AssetsMcpEnv,
+} from "../mcp/resources-uploads";
 
-export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv;
+export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv & AssetsMcpEnv;
 
 export { serveOAuthAuthorizationServer, serveOAuthProtectedResource } from "../auth/mcp-oauth";
 
@@ -168,11 +181,14 @@ export async function serveAccountManagedAgentsMcp(
         [EXTENSION_ID]: caps,
         [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
         [TASKS_EXTENSION_ID]: {},
+        [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
+        [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
       };
       return jsonRpcResult(body.id, {
         protocolVersion,
         capabilities: {
           tools: {},
+          resources: { listChanged: false },
           extensions: extMap,
           experimental: extMap,
         },
@@ -192,7 +208,25 @@ export async function serveAccountManagedAgentsMcp(
       return jsonRpcResult(body.id, { tools: fleetToolDefinitions() });
 
     case "tools/call":
-      return handleAccountToolCall(env, exports, body, caller.accountId, clientId, access, hosts, ctx);
+      return handleAccountToolCall(request.url, env, exports, body, caller.accountId, clientId, access, hosts, ctx);
+
+    case "resources/list": {
+      const params = isRecord(body.params) ? body.params : {};
+      const result = await handleResourcesList(caller.accountId, params, ctx);
+      return jsonRpcResult(body.id, result);
+    }
+
+    case "resources/templates/list":
+      return jsonRpcResult(body.id, resourceTemplatesResult());
+
+    case "resources/read": {
+      const uri = isRecord(body.params) && typeof body.params.uri === "string" ? body.params.uri : "";
+      if (!uri) return jsonRpcError(body.id, -32602, "resources/read requires params.uri");
+      const outcome = await handleResourceRead(env, caller.accountId, uri, ctx);
+      return outcome.ok
+        ? jsonRpcResult(body.id, { contents: outcome.contents })
+        : jsonRpcError(body.id, outcome.code, outcome.message);
+    }
 
     case "tasks/list":
       return handleFleetTasksList(body, caller.accountId, clientId, access, hosts, ctx);
@@ -318,6 +352,7 @@ export async function serveHostManagedAgentsMcp(
 // ─── Account-wide fleet routing ──────────────────────────────────────────────
 
 async function handleAccountToolCall(
+  requestUrl: string,
   env: ManagedAgentsMcpEnv,
   exports: AuthExports,
   body: JsonRpcRequest,
@@ -332,6 +367,21 @@ async function handleAccountToolCall(
   }
   const toolName = body.params.name;
   const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
+
+  if (FILE_TOOL_NAMES.has(toolName)) {
+    const { structuredContent, isError } = await handleFileToolCall(
+      requestUrl,
+      accountId,
+      toolName,
+      rawArgs,
+      ctx,
+    );
+    return jsonRpcResult(body.id ?? null, {
+      content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+      structuredContent,
+      ...(isError ? { isError: true } : {}),
+    });
+  }
 
   if (SESSION_TOOL_NAMES.has(toolName)) {
     const result = await handleFleetSessionToolCall(
@@ -1521,6 +1571,7 @@ function fleetToolDefinitions() {
       },
     },
     ...fleetSessionToolDefinitions(),
+    ...fleetFileToolDefinitions(),
   ];
 }
 

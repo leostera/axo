@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { callTool, initialize, listTools, McpAuthRequired, McpError, McpOutcomeUnknown } from "../src/apps/mcp-client";
+import { callTool, initialize, listResources, listTools, McpAuthRequired, McpError, McpOutcomeUnknown, readResource } from "../src/apps/mcp-client";
 
 /**
  * RFD0016, third-party apps: the MCP client is the official SDK's, with Axo's fetch around
@@ -232,6 +232,69 @@ test("standard MCP elicitation/create (form and URL modes) advertises capability
   await callTool(session, "ask_unsafe_url", {});
   assert.equal((elicitationReplies[2] as { error?: { code?: number } }).error?.code, -32602);
   assert.equal(receivedRequests.length, 2);
+
+  await session.client.close();
+});
+
+test("MCP Apps client advertises io.modelcontextprotocol/ui, preserves _meta.ui, and reads ui:// resources", async () => {
+  const fake = server((message) => {
+    const json = (result: unknown) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    if (message.method === "tools/list") {
+      return json({
+        tools: [
+          {
+            name: "render_chart",
+            inputSchema: { type: "object" },
+            _meta: { ui: { resourceUri: "ui://charts/bar", visibility: ["model", "app"] } },
+          },
+        ],
+      });
+    }
+    if (message.method === "resources/list") {
+      return json({
+        resources: [
+          { uri: "ui://charts/bar", name: "Bar Chart", mimeType: "text/html;profile=mcp-app" },
+        ],
+      });
+    }
+    if (message.method === "resources/read") {
+      return json({
+        contents: [
+          {
+            uri: (message.params as { uri?: string }).uri,
+            mimeType: "text/html;profile=mcp-app",
+            text: "<h1>Bar Chart</h1>",
+          },
+        ],
+      });
+    }
+    return null;
+  });
+
+  const session = await initialize(URL_, "tok", fake.fetcher, { mcpApps: true });
+  const initMsg = fake.seen.find((s) => s.body?.method === "initialize")?.body as
+    | { params?: { capabilities?: { extensions?: Record<string, unknown> } } }
+    | undefined;
+  assert.deepEqual(initMsg?.params?.capabilities?.extensions?.["io.modelcontextprotocol/ui"], {
+    mimeTypes: ["text/html;profile=mcp-app"],
+  });
+
+  const tools = await listTools(session);
+  assert.equal(
+    (tools[0]?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri,
+    "ui://charts/bar",
+  );
+
+  const resources = await listResources(session);
+  assert.equal(resources.length, 1);
+  assert.equal(resources[0]?.uri, "ui://charts/bar");
+
+  const contents = await readResource(session, "ui://charts/bar");
+  assert.equal(contents[0]?.mimeType, "text/html;profile=mcp-app");
+  assert.equal(contents[0]?.text, "<h1>Bar Chart</h1>");
 
   await session.client.close();
 });
