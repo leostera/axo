@@ -1,7 +1,7 @@
 # RFD0021 - Axo: One build, `bazel build //...`
 
 - Feature Name: `axo-bazel-only-build`
-- Status: Implemented (see As built); not built: the Mac visual UI runner's cleanup
+- Status: Superseded (Bazel removed in `fa82dcb3`; repository uses native Cargo, pnpm, SwiftPM, and XcodeGen toolchains)
 - Author: leostera
 - Start Date: 2026-11-01
 - Updated: 2026-11-10 (reconciled with the code)

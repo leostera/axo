@@ -13,7 +13,7 @@ The web app, the API and the relay are one Worker, so they deploy together, atom
 version serves all three or none.
 
 Not deployed from here: the Mac app, axod and their manifest (`cdn/latest.json`, published by
-`bazel run //:publish`), the phone apps, and `docs/explainers/remote-access`, which has no
+`./tools/release/publish.sh`), the phone apps, and `docs/explainers/remote-access`, which has no
 deployment. `axo-public-app-preview` is declared but has no Worker.
 
 `cloudflare.config.ts` declares each Worker: its bindings, domains, secrets (by name) and Durable
@@ -61,7 +61,7 @@ version reads what a newer one wrote (`packages/axo-api-worker/src/schema.ts`).
 ## What a build can't check
 
 The relay's end-to-end tests run a macOS axod, and Workers Builds runs Linux; run
-`bazel test //packages/axo-api-worker:relay_test` on a Mac before a native release. The phone
+`pnpm --dir packages/axo-api-worker run test:relay` on a Mac before a native release. The phone
 apps have no release manifest the build can read, so their shipped protocol is assumed to be the
 Mac release's.
 

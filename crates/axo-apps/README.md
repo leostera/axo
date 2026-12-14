@@ -7,6 +7,6 @@ answer fails it as may-have-run. A caller that gives up stops the wait; the acco
 
 It holds no state and knows nothing of Sessions beyond checking that `sessionId` names one.
 
-Tests: `bazel test //crates/axo-apps/...`; the Mac's half end to end in
-`//crates/axod:conformance_relay`, and through the real Worker in
-`//packages/axo-api-worker:relay_test`.
+Tests: `cargo test -p axo-apps`; the Mac's half end to end in
+`cargo test -p axod --test conformance_relay`, and through the real Worker in
+`pnpm --dir packages/axo-api-worker run test:relay`.

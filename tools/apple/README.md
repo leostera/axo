@@ -4,13 +4,12 @@
 
 For a Mac-only release, bump `version`, `builds.mac` and `builds.axod` in `config.json`, leave `builds.phone` unchanged, and record the change in `CHANGELOG.md`. Pin clean upstream `main` and run the gates below. Verify the annotated tag points to that exact commit before signing. Publish the stapled ZIP with the official publisher, then independently check `/cdn/latest.json` and the downloaded ZIP's size and SHA-256. The public manifest is written last, not edited by hand. For Mac, a request to “release” means **publish and install on the Mac Studio** unless explicitly scoped otherwise. Include both in the release approval. Use the pinned installer below, preserve busy sessions, and verify `/Applications/Axo.app` and the running daemon version/build and readiness before reporting completion. If installation is held, report the release as published, not installed.
 
-Reusable code lives here; run state, approval receipts, profiles, device inventories, signed staging copies and artifacts stay in a private directory **outside Git**. Builds and tests still use Bazel. None of these tools creates certificates, changes provisioning, exports keys, resets apps or approves its own actions.
+Reusable code lives here; run state, approval receipts, profiles, device inventories, signed staging copies and artifacts stay in a private directory **outside Git**. Builds and tests use native Cargo, pnpm, SwiftPM, and XcodeGen/xcodebuild. None of these tools creates certificates, changes provisioning, exports keys, resets apps or approves its own actions.
 
 ## Checks
 
 ```sh
-bazel test //tools/apple:test
-bazel build //tools/apple:typecheck
+pnpm run test:tools
 ```
 
 The tests exercise parsing, read-only defaults, scoped-approval requirements, source/version boundaries, private state directories and exclusive attempt fences. They do not prove Apple acceptance or physical-device delivery.
@@ -28,7 +27,7 @@ SOURCE=$(git rev-parse HEAD)
 python3 tools/apple/release_gates.py --source "$SOURCE" --run-dir "$PRIVATE_BUILD_RUN"
 ```
 
-The gate runs Mac/mobile/Watch/companion/client tests, daemon/recovery tests, web menu/elicitation/browser tests, tooling checks, the signed full-family APNs gate, phone/tablet slash-menu UI tests and Xcode generation. It records `build-evidence.json` with the source, version/builds and SHA-256 of the actual Mac ZIP and full companion IPA. It rejects dirty/changing source and missing/skipped artifacts. Retain completed evidence; use a fresh directory for a new run. If the optional remote cache is unavailable, `--no-remote-cache` runs the same gates locally, including the Xcode generator's nested Bazel command; it never skips tests, edits global credentials/configuration or changes release/signing requirements.
+The gate runs Mac/mobile/Watch/companion/client tests, daemon/recovery tests, JS/TS/Spock tests, tooling checks, Xcode generation, and `./tools/apple/build_mac_app.sh`. It records `build-evidence.json` with the source, version/builds and SHA-256 of `dist/Axo.app.zip`. It rejects dirty/changing source and missing/skipped artifacts. Retain completed evidence; use a fresh directory for a new run.
 
 ## Sign and notarize the Mac app
 
@@ -36,20 +35,20 @@ Use the portable `@leostera/macos-signing` SDK as a separately installed, review
 
 ```sh
 bun tools/apple/sign_macos.ts --help
-bun tools/apple/sign_macos.ts --mode local --app "$BAZEL_APP" --source "$SOURCE" \
+bun tools/apple/sign_macos.ts --mode local --app dist/Axo.app --source "$SOURCE" \
   --tool-root "$SIGNING_SDK_PACKAGE" --run-dir "$PRIVATE_TRIAL"
 # Only after clean pushed-main provenance and separate Apple-upload acceptance:
-bun tools/apple/sign_macos.ts --mode release --app "$BAZEL_APP" --source "$SOURCE" \
+bun tools/apple/sign_macos.ts --mode release --app dist/Axo.app --source "$SOURCE" \
   --tool-root "$SIGNING_SDK_PACKAGE" --run-dir "$PRIVATE_NOTARY_RUN" \
   --approval-file "$APPLE_UPLOAD_RECEIPT"
 ```
 
-The adapter uses `bazel/apple/macos-signing-policy.json`, preserves identifier metadata for every signing target, makes only its fresh owned copy writable, and verifies all identifiers plus the final main code-directory hash against the exact Bazel input. Diagnostic runs cannot be promoted. `--mode resume` uses the original retained directory and source; never replay an ambiguous upload. `--mode verify` does not submit again. Preserve accepted/rejected/interrupted runs and submission IDs.
+The adapter uses `tools/apple/macos-signing-policy.json`, preserves identifier metadata for every signing target, makes only its fresh owned copy writable, and verifies all identifiers plus the final main code-directory hash against the exact `dist/Axo.app` input. Diagnostic runs cannot be promoted. `--mode resume` uses the original retained directory and source; never replay an ambiguous upload. `--mode verify` does not submit again. Preserve accepted/rejected/interrupted runs and submission IDs.
 
 After the app **and** DMG are Accepted, stapled, Gatekeeper-verified and mounted-payload-verified, package the stapled app as a ZIP outside Git and use the existing publisher:
 
 ```sh
-AXO_NOTARIZED_ARCHIVE="$VERIFIED_STAPLED_ZIP" bazel run //:publish
+AXO_NOTARIZED_ARCHIVE="$VERIFIED_STAPLED_ZIP" ./tools/release/publish.sh
 ```
 
 The publisher checks clean primary pushed main, embedded source, Developer ID/team/runtime/timestamps, app ticket/Gatekeeper, code-directory equivalence before/after repacking, immutable content and exact served-byte integrity. It advances `latest.json` last. The updater remains ZIP-based; the SDK's DMG is retained separately rather than silently changing the download protocol.

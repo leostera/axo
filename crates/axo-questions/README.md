@@ -13,5 +13,5 @@ signature); answers from other devices come through the relay.
 The rest of axod is a `QuestionsHost` (open Sessions, events, the input key), passed to each call.
 The computer-use gate and forms ask through `Questions::ask` and `ask_with`.
 
-Tests: `bazel test //crates/axo-questions/...`; end to end in `//crates/axod:conformance_elicitations`
+Tests: `cargo test -p axo-questions`; end to end in `cargo test -p axod --test conformance_elicitations`
 and `conformance_relay`; models in `specs/elicitations` and `specs/cancellation/questions.spock`.

@@ -32,8 +32,9 @@ flows that current main has retired. Account access follows [RFD0079](../docs/rf
   Linux GTK/Ghostty, Wayland/logind checks, CUDA and sudo-intent boundaries.
 - [ ] Cover every host kind in shared serialization/schema tests. Adding `windows` must retain
   both `macos` and `linux`, including older clients' safe handling of unsupported capabilities.
-- [ ] Keep the macOS minimum deployment version enforced through the platform-scoped Bazel
-  configuration, without imposing Apple-only build flags on Linux or Windows.
+- [ ] Keep the macOS minimum deployment version enforced through the platform-scoped
+  `.cargo/config.toml` and `apple/project.yml` configuration, without imposing Apple-only build
+  flags on Linux or Windows.
 - [ ] Run shared catalog/migration, immutable agent/conversation identity, prompt-delivery,
   cancellation, relay and credential-lifecycle contracts on every supported OS. Use adapters
   for process, terminal, credential and desktop differences rather than downgrading shared behavior.

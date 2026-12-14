@@ -31,6 +31,6 @@ Code outside `pi` serves any agent; each agent's adapter is a module beside `pi`
 ## Build and test
 
 ```sh
-bazel build //crates/axo-agent
-bazel test //crates/axo-agent:axo_agent_tests
+cargo build -p axo-agent
+cargo test -p axo-agent
 ```

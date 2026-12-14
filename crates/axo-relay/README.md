@@ -28,6 +28,6 @@ Everything runs on threads that `RelayWorker::start` owns. The host's socket run
 ## Build and test
 
 ```sh
-bazel build //crates/axo-relay
-bazel test //crates/axo-relay:axo_relay_tests
+cargo build -p axo-relay
+cargo test -p axo-relay
 ```

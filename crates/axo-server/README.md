@@ -25,8 +25,8 @@ The runtime and attachment invariants, and what each `session` module owns, are 
 ## Build and test
 
 ```sh
-bazel build //crates/axo-server
-bazel test //crates/axo-server:axo_server_tests
+cargo build -p axo-server
+cargo test -p axo-server
 ```
 
 The end-to-end RPC tests against a real `axod` are `//crates/axod:rpc_tests`.

@@ -18,5 +18,6 @@ An unofficial [MCP](https://modelcontextprotocol.io) extension for durable, appe
 ## Testing
 
 ```sh
-bazel test //mcp/sessions:schema_test //specs:mcp_sessions_test
+node --import tsx --test mcp/sessions/tests/schema.test.ts
+node specs/check-spock.mjs specs/sessions/mcp-sessions.spock
 ```

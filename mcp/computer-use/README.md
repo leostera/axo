@@ -27,5 +27,5 @@ Any MCP server controlling a desktop or GUI environment (macOS Accessibility/Scr
 ## Validate
 
 ```bash
-bazel test //mcp/computer-use:schema_test
+node --import tsx --test mcp/computer-use/tests/schema.test.ts
 ```

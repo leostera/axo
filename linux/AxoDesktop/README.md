@@ -6,25 +6,26 @@ The first local workbench has a compact Session sidebar, selected Session, real 
 
 ## Build and run
 
-Build on Linux with the repository's Bazel toolchain. Native dependencies include GTK4/libadwaita development files, EGL/OpenGL/epoxy, Wayland/X11 headers, blueprint-compiler, glib-compile-resources and xmllint. Ubuntu packages include `libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev libepoxy-dev libegl-dev libwayland-dev libxkbcommon-dev blueprint-compiler libxml2-utils`. When building the daemon too, include its dependencies from [`linux/README.md`](../README.md).
+Build on Linux with Cargo (`linux/AxoDesktop/Cargo.toml`). Native dependencies include GTK4/libadwaita development files, EGL/OpenGL/epoxy, Wayland/X11 headers, blueprint-compiler, glib-compile-resources and xmllint. Ubuntu packages include `libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev libepoxy-dev libegl-dev libwayland-dev libxkbcommon-dev blueprint-compiler libxml2-utils`. When building the daemon too, include its dependencies from [`linux/README.md`](../README.md).
 
 ```sh
-bazel build //linux/AxoDesktop:AxoDesktop
+cargo build --manifest-path linux/AxoDesktop/Cargo.toml
 # Existing local Sessions on an explicitly selected candidate daemon:
-bazel run //linux/AxoDesktop:run -- --socket /path/to/candidate/server/axod.sock
+./linux/AxoDesktop/run.sh --socket /path/to/candidate/server/axod.sock
 # Explicit single-shell development view:
-bazel run //linux/AxoDesktop:run -- \
+./linux/AxoDesktop/run.sh \
   --attach-socket /path/to/candidate/server/attach.sock --shell 105
 # Separate standalone development mode, not an attachment fallback:
-bazel run //linux/AxoDesktop:run -- --command '/bin/sh'
-bazel test //linux/AxoDesktop:unit_tests //crates/axo-client:test //crates/axo-pty:axo_pty_tests
+./linux/AxoDesktop/run.sh --command '/bin/sh'
+cargo test --manifest-path linux/AxoDesktop/Cargo.toml
+cargo test -p axo-client -p axo-pty
 ```
 
-**Workbench ownership:** `--socket` asks that daemon to open its bundled `AxoDesktop` through `axo.client.desktop.open`. The initial launcher exits; only the exact live child retained by axod initializes the workbench and gains local pane control. Install the matching binaries plus `lib/` and `share/ghostty/` together beside one another. Development workbenches need the same isolated runtime layout; a loose Bazel binary is not automatically trusted. No caller-chosen executable, PID, environment token or same-UID allowlist grants access. This does not grant human approval/sign-in authority or authorize the desktop's descendants. See [RFD0088](../../docs/rfds/RFD0088-linux-managed-desktop-pane-access.md).
+**Workbench ownership:** `--socket` asks that daemon to open its bundled `AxoDesktop` through `axo.client.desktop.open`. The initial launcher exits; only the exact live child retained by axod initializes the workbench and gains local pane control. Install the matching binaries plus `lib/` and `share/ghostty/` together beside one another. Development workbenches need the same isolated runtime layout; a loose binary is not automatically trusted. No caller-chosen executable, PID, environment token or same-UID allowlist grants access. This does not grant human approval/sign-in authority or authorize the desktop's descendants. See [RFD0088](../../docs/rfds/RFD0088-linux-managed-desktop-pane-access.md).
 
 **Attachment requires snapshot-capable protocol v3**, implemented by the candidate daemon ([RFD0055](../../docs/rfds/RFD0055-terminal-snapshot-grid.md)). An older daemon's refusal is shown; no guessed-grid downgrade or local-shell fallback occurs. The candidate server keeps v2 unchanged for shipped Mac/peer clients. Do not install/restart a paired daemon just to try this UI: use an isolated daemon first; deployment is a separate approved operation.
 
-The `run` target resolves process-local resources/libraries from Bazel runfiles. This is not an installer or service. The prototype uses `dev.leostera.AxoDesktop.Prototype` and does not join a running Ghostty app. Rootless development prefixes can be supplied through `PKG_CONFIG_PATH`, `PATH`, `PYTHONPATH` and `XDG_DATA_DIRS` in repository-rule/build-script environments; project files contain no machine-specific prefix.
+`linux/AxoDesktop/run.sh` builds with Cargo and runs with the configured runtime resources/libraries. This is not an installer or service. The prototype uses `dev.leostera.AxoDesktop.Prototype` and does not join a running Ghostty app. Rootless development prefixes can be supplied through `PKG_CONFIG_PATH`, `PATH`, `PYTHONPATH` and `XDG_DATA_DIRS` in repository-rule/build-script environments; project files contain no machine-specific prefix.
 
 ## Presentation
 
@@ -187,16 +188,16 @@ Extra tools: Xvfb, Openbox, xauth, xdotool, system Python GI and GTK/GdkPixbuf/A
 ```sh
 export GHOSTTY_RESOURCES_DIR=/path/to/ghostty-runtime/share/ghostty
 export LD_LIBRARY_PATH=/path/to/ghostty-runtime/lib
-linux/AxoDesktop/tests/smoke.sh bazel-bin/linux/AxoDesktop/AxoDesktop
+linux/AxoDesktop/tests/smoke.sh linux/AxoDesktop/target/debug/AxoDesktop
 
-# Build the candidate axod with its intended CPU/CUDA repository options first.
-AXOD_BINARY="$PWD/bazel-bin/crates/axod/axod" \
+# Build the candidate axod first: cargo build -p axod --bin axod --bin fake_pi
+AXOD_BINARY="$PWD/target/debug/axod" \
 AXO_DESKTOP_SMOKE_DRIVER="$PWD/linux/AxoDesktop/tests/attach_drive.py" \
-linux/AxoDesktop/tests/smoke.sh bazel-bin/linux/AxoDesktop/AxoDesktop
+linux/AxoDesktop/tests/smoke.sh linux/AxoDesktop/target/debug/AxoDesktop
 
-AXOD_BINARY="$PWD/bazel-bin/crates/axod/axod" \
+AXOD_BINARY="$PWD/target/debug/axod" \
 AXO_DESKTOP_SMOKE_DRIVER="$PWD/linux/AxoDesktop/tests/workbench_drive.py" \
-linux/AxoDesktop/tests/smoke.sh bazel-bin/linux/AxoDesktop/AxoDesktop
+linux/AxoDesktop/tests/smoke.sh linux/AxoDesktop/target/debug/AxoDesktop
 ```
 
 The standalone test checks actual terminal-color pixels, PTY input, grid/child SIGWINCH, child exit, clean shutdown, unrealized widget lifetime, no Ghostty config creation and no open/read of an existing config canary (inotify).
@@ -238,7 +239,7 @@ native pane groups, unchanged child PIDs/input counts, no replay of keys typed
 while offline, and released connections on quit. The proxy forwards v3 descriptor
 markers with CLOEXEC and never changes shared master flags. Run it with the same
 isolated launcher as the other drivers; no live service is restarted. The current candidate passes all nine GTK drivers,
-with additional reconnect/viewport/creation/wake repeats, and all ten focused Bazel suites. The 30
+with additional reconnect/viewport/creation/wake repeats, and all ten focused suites. The 30
 shared client tests pass ten complete runs. Some unchanged server/PTY/IPC/protocol
 checks are cached in this slice; native Mac and real Wayland/GPU acceptance were
 not rerun. Cold daemon-restart acceptance remains separate from these transport-cut
@@ -257,8 +258,8 @@ buttons are exercised through AT-SPI activation and folder selection through the
 actual portal dialog's keyboard interface; this is not full real-panel/mouse/Wayland
 accessibility acceptance.
 
-`wake_drive.py` uses a clean restart of its owned daemon and Bazel's wire-level
-`//crates/axod:fake_pi` fixture (build it first). It verifies old Pis restored dormant,
+`wake_drive.py` uses a clean restart of its owned daemon and the wire-level
+`fake_pi` fixture (`cargo build -p axod --bin fake_pi`). It verifies old Pis restored dormant,
 background selection behind Settings, foreground-only wake, preserved terminal
 focus/input/PIDs, held/lost acknowledgements, no wake replay across epoch changes,
 missing auto capability without force fallback, explicit new intent and detach-only

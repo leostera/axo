@@ -10,28 +10,23 @@ simulator are not delivery; Leo tries changes on his phone. When the change also
 Mac app, axod or anything else shipped, publish that too, following
 [packaging](../axo-macos-packaging/SKILL.md)'s "Always publish and deploy safe changes".
 
-Every `bazel build` builds `//apple/AxoPhone:AxoPhoneDevice` for arm64 when this Mac has the
-phone's provisioning profile, and installs and relaunches it on the phone when
-`config.local.json` (ignored by git) says so:
+Generate `apple/Axo.xcodeproj` with XcodeGen (`apple/project.yml`), build `AxoMobile` for
+arm64 device with `xcodebuild`, and install it with `tools/apple/install_mobile.py` (which reads
+`config.local.json` for device UDID and `install_bundle_id` consent):
 
 ```json
-{ "phone": { "device": "00008130-00041CE83EFA001C", "install": true } }
+{ "phone": { "device": "00008130-00041CE83EFA001C", "install": true, "install_bundle_id": "dev.leostera.axo" } }
 ```
 
 ```bash
-bazel build //...
-cat bazel-bin/report.txt
+xcodegen generate --spec apple/project.yml --project apple
+xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile -configuration Release -destination 'generic/platform=iOS' build
+python3 tools/apple/install_mobile.py --help
 ```
-
-The `phone install:` line of the report says what happened: installed and opened, installed but
-"the phone is locked" (say so), or why it was not installed. The build never fails over the phone.
 
 - The build number is `builds.phone` in `config.json`. Bump it in a commit when a build should be
   told apart from the last one Leo has.
-- **To try again, `bazel run //apple/AxoPhone:reinstall`.** The build installs each new build
-  once: Bazel's action cache skips the install while the build is the same, and the report keeps
-  repeating the last result (often "the phone is locked"). `reinstall` installs and opens the last
-  device build every time it runs, and prints what happened.
+- Report whether installation succeeded, or if the device is locked or unreachable.
 - Check the phone is reachable first if the install fails: `xcrun devicectl list devices`
   (it should be `available (paired)`).
 - Report the build number in your reply, so Leo knows which build he is holding.

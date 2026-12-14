@@ -24,5 +24,5 @@ Unlike a core MCP protocol extension, this defines a concrete server-side toolse
 ## Validate
 
 ```bash
-bazel test //mcp/timers:schema_test
+node --import tsx --test mcp/timers/tests/schema.test.ts
 ```

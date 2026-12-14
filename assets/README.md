@@ -25,5 +25,5 @@ instead uses native paths in `apple/AxoMascot/Sources/AxoMascotVector`, generate
 Rive geometry, so its accent tint is not applied through a bitmap/template-image mask. Regenerate with:
 
 ```sh
-bazel run //packages/axo-mascot:export_watch_assets -- "$PWD/assets/watchos/Brand.xcassets"
+node packages/axo-mascot/src/export-watch-assets.ts "$PWD/assets/watchos/Brand.xcassets"
 ```

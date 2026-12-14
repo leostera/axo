@@ -30,6 +30,6 @@ Every module is re-exported from the crate root, so callers write `axo_store::ar
 ## Build and test
 
 ```sh
-bazel build //crates/axo-store
-bazel test //crates/axo-store:axo_store_tests
+cargo build -p axo-store
+cargo test -p axo-store
 ```

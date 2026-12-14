@@ -9,7 +9,7 @@ description: Refactor and review SwiftUI view files with strong defaults for sma
 
 - Follow `.agents/skills/axo-macos-native-apps/SKILL.md` for Axo's app structure, ownership boundaries and validation, and `.agents/skills/axo-macos-packaging/SKILL.md` before delivering. Apply this skill to `apple/AxoMac` (the only Apple app) and its `apple/AxoProtocol` / `apple/AxoRPC` / `apple/AxoDaemonManager` libraries.
 - Preserve nearby Axo conventions, explicit feature/service ownership, and accepted protocol/RFD contracts. Do not impose MV/MVVM or refactor beyond the requested boundary solely to match generic advice.
-- Axo's baseline is in `apple/AxoMac/BUILD.bazel` and `.bazelrc`: macOS 14.0, Swift 6.x toolchain in Swift language mode 5, `@Observable` models. Do not raise the deployment target or language mode, or adopt newer APIs without availability handling, unless explicitly approved.
+- Axo's baseline is in `apple/Package.swift` and `apple/project.yml`: macOS 14.0, Swift 6.x toolchain in Swift language mode 5, `@Observable` models. Do not raise the deployment target or language mode, or adopt newer APIs without availability handling, unless explicitly approved.
 
 ## Overview
 Refactor SwiftUI views toward small, explicit, stable view types. Default to vanilla SwiftUI: local state in the view, shared dependencies in the environment, business logic in services/models, and view models only when the request or existing code clearly requires one.

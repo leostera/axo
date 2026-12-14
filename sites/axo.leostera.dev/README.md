@@ -10,7 +10,7 @@ The unified site is deployed at `axo.leostera.dev`. `deployment.ts` names each d
 
 `curl -fsSL https://axo.leostera.dev/install | sh` installs and starts Axo on a Mac; `/install?code=ABCD-EFGH` also opens the pairing code in Axo's Remote Access settings. The Worker writes the script (`src/install.ts`) with the request's origin. It reads `/cdn/latest.json`, selects its target triplet (or a universal Mac artifact), and pins that immutable `/cdn/axo-<version>-<12-character-sha>-<triplet>.zip` URL. The archive comes from `releases/<filename>` in the `axo-cdn` R2 binding, then checks the signature and team, installs into `/Applications` (or `~/Applications`, or `$AXO_INSTALL_DIR`), quits a running Axo, and opens the new one, which registers axod. Downloading with curl leaves no quarantine attribute, so macOS does not translocate the app; a translocated copy cannot register its LaunchAgent ("the bundled axod LaunchAgent definition is missing"). The app is signed for development and not notarized, so a copy downloaded in a browser would hit Gatekeeper.
 
-`bazel run //:publish` derives the target from the built executable, uploads its immutable `releases/axo-<version>-<sha>-<triplet>.zip`, and writes `latest.json` last. The pointer has `{version,build,axodBuild,commit,artifacts:{[triplet]:filename}}`; commit is the full SHA and filenames use its first 12 characters. Only platforms actually built are advertised. Publication remains single-writer and versions/builds must increase; a partial retry may reuse matching signed content but cannot overwrite an immutable artifact with different content. The bucket is `publish.bucket` in `config.json`.
+`./tools/release/publish.sh` (or `pnpm run publish:mac`) derives the target from the built executable, uploads its immutable `releases/axo-<version>-<sha>-<triplet>.zip`, and writes `latest.json` last. The pointer has `{version,build,axodBuild,commit,artifacts:{[triplet]:filename}}`; commit is the full SHA and filenames use its first 12 characters. Only platforms actually built are advertised. Publication remains single-writer and versions/builds must increase; a partial retry may reuse matching signed content but cannot overwrite an immutable artifact with different content. The bucket is `publish.bucket` in `config.json`.
 
 Old `/cdn/Axo.app.json` and `/cdn/Axo.app[.zip]` URLs are derived compatibility views, not separately published mutable copies. Before the first new-format publication, those views and the ARM shell installer can bootstrap from existing `mac/Axo.app.*` objects. Malformed new pointers fail closed. Deploy these Worker routes before the first new-format publication. New native updaters use only `latest.json` and verify captured release metadata and signatures before swapping. See [RFD0048](../../docs/rfds/RFD0048-release-artifacts.md).
 
@@ -21,8 +21,9 @@ Old `/cdn/Axo.app.json` and `/cdn/Axo.app[.zip]` URLs are derived compatibility 
 ## Validate locally
 
 ```sh
-bazel build //sites/axo.leostera.dev:site   # bazel-bin/sites/axo.leostera.dev/.cloudflare/output
-bazel test //sites/axo.leostera.dev/...      # typecheck, and the whole site under Vite
+pnpm --dir sites/axo.leostera.dev run types
+pnpm --dir sites/axo.leostera.dev run typecheck
+(cd sites/axo.leostera.dev && npx cf build)  # sites/axo.leostera.dev/.cloudflare/output
 ```
 
 For `cf dev`, install the workspace's packages once with `pnpm install` at the repository root.

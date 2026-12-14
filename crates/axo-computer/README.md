@@ -17,5 +17,5 @@ See [`linux/README.md`](../../linux/README.md) and [RFD0053](../../docs/rfds/RFD
 ## Build
 
 ```sh
-bazel test //crates/axo-computer:axo_computer_tests
+cargo test -p axo-computer
 ```

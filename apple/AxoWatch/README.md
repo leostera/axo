@@ -87,15 +87,14 @@ hard-coded personal color.
 From the repository root:
 
 ```sh
-bazel test //apple/AxoCompanion:AxoCompanionTests //apple/AxoWatchModel:AxoWatchModelTests //apple/AxoMobile:AxoMobileModelTests
-# Apple rules call the arm64 Watch simulator architecture `arm64`, not `sim_arm64`.
-bazel build //apple/AxoWatch:AxoWatchApp --watchos_cpus=arm64
-bazel build //apple/AxoMobile:AxoMobileApp  # simulator iPhone bundle with embedded Watch app
-bazel run //apple:xcodeproj
+swift test --package-path apple --filter 'AxoCompanionTests|AxoWatchModelTests|AxoMobileModelTests'
+xcodegen generate --spec apple/project.yml --project apple
+xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile \
+  -destination 'generic/platform=iOS Simulator' build  # simulator iPhone bundle with embedded Watch app
 open apple/Axo.xcodeproj
 ```
 
-All targets are declared in the same generated Xcode project. Shared project generation also analyzes Mac dependencies, so an unrelated llama.cpp/sccache build problem can block generation even when both companion apps build directly through Bazel.
+All Apple app targets (`Axo`, `AxoMobile`, `AxoWatch`, `AxoWatchComplication`) are declared in `apple/project.yml` and generated into `apple/Axo.xcodeproj`.
 
 `apple/AxoCompanion` contains shared authentication, ordered snapshots, bounded voice messages, phone file transcription, and WatchConnectivity adapters. `apple/AxoWatchModel` binds drafts to one remembered target and adapts `PhoneWorkbench`. `apple/AxoVoiceUI` shares the metered waveform with the phone. `Sources/AxoWatch/` contains the Watch UI and recording engine. `AxoMobileLifecycle` starts the shared phone environment before window creation; credential changes publish new snapshots.
 
@@ -110,7 +109,7 @@ apple/AxoWatch/run_device.sh <iPhone-identifier> <Watch-identifier>
 
 **Do not run this installer against an unresolved existing Watch identity.** It checks bundle signatures and versions, not preservation of the installed app's credentials. First follow [the distribution preservation gates](../DISTRIBUTION.md#preservation-probes-before-migration). A bundle-ID change is a separate identity migration, not a display-name cleanup; never uninstall or reset the existing app to make installation pass.
 
-The script builds the real signed Bazel iPhone bundle with its embedded arm64 Watch app, verifies signatures, installs and launches both apps, and checks that the newly launched Watch PID is running. It preserves bundles and JSON verification results in the temporary directory it prints. The first sign-in, if needed, is performed by the person on the iPhone; the Watch never asks for a password.
+The script verifies signatures on the signed iPhone bundle with its embedded arm64 Watch app, installs and launches both apps, and checks that the newly launched Watch PID is running. It preserves bundles and JSON verification results in the temporary directory it prints. The first sign-in, if needed, is performed by the person on the iPhone; the Watch never asks for a password.
 
 The Watch shares the iPhone build/version because Apple requires companion bundle versions to match. Its bundle ID is `dev.leostera.axo.watch`; the companion iPhone is `dev.leostera.axo`.
 
@@ -119,10 +118,10 @@ The Watch shares the iPhone build/version because Apple requires companion bundl
 `AccountConnection` defaults to `RelayHTTPTransport` on watchOS and retains WebSockets elsewhere. The Watch uses protocol 2 over authenticated `POST /api/v1/account/client/http?clientId=…` requests. The ClientDO routes the same hello, Session, prompt, and record frames; no agent or new device registration runs on the Watch. Cursor acknowledgments retire mailbox frames, replayed pages are deduplicated, and connection IDs fence replaced requests. Queues are bounded and a 45-second lease releases abandoned clients. Every request rechecks the phone's shared sign-in.
 
 ```sh
-bazel test //packages/axo-api-worker:http_test
-bazel run //sites/axo.leostera.dev:deploy -- --dry-run --provision=false
+pnpm --dir packages/axo-api-worker run test:core
+(cd sites/axo.leostera.dev && npx cf build)
 # Production deployment requires explicit approval and a Cloudflare login:
-bazel run //sites/axo.leostera.dev:deploy -- --provision=false
+(cd sites/axo.leostera.dev && npx cf deploy --prebuilt --no-provision)
 ```
 
 A small `Library/Application Support/watch-connection.json` report in the Watch app container contains only build, transport, connection state, and timestamps—never tokens, account IDs, Session names, transcripts, or arbitrary errors. `lastConnectedAt` records a completed account hello, not merely process launch. It can be retrieved with `devicectl device copy from` for physical-device verification.
@@ -133,7 +132,7 @@ Build 44 verified authenticated HTTPS connectivity on an iPhone 15 Pro and Apple
 
 Build 45 adds custom recording/phone transcription, warm-session continuity, and automatic same-Session restoration after a Mac restart. Its signed device bundle builds, installs on both devices, and launches on the physical Watch. Build 45's physical connection report verified `state: connected`, `transport: https`, and a completed account hello at `2026-11-12T20:12:10Z`. Automated tests cover authentication, account/host fencing, cached selection/title, suspend retention, stale voice requests/replies, audio message budgets, no speech, oversized input, and locked-phone identity/sign-out behavior. For the current runtime's opt-in speech fixture see [Parakeet verification](../AxoMobile/PARAKEET.md#verification).
 
-Build 46 restores brand assets and embeds the signed WidgetKit mascot extension. Its real Bazel
+Build 46 restores brand assets and embeds the signed WidgetKit mascot extension. Its signed
 bundle installed on the iPhone and Watch and the Watch process launched successfully. Its
 physical report recorded a completed HTTPS account hello at `2026-11-12T20:30:47Z` before
 normal wrist-down suspension. The extra

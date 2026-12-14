@@ -26,8 +26,8 @@ Installation creates a symlink, not a copied binary or wrapper. Repeating it is 
 For development:
 
 ```sh
-bazel run //crates/axo-cli:axo -- --help
-bazel test //crates/axo-cli:test //crates/axo-cli:e2e_test
+cargo run -p axo-cli -- --help
+cargo test -p axo-cli
 ```
 
 ## Start here

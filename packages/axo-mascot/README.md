@@ -44,8 +44,9 @@ The complication uses `AxoMascotMark`, a native SwiftUI Shape generated from
 Rive Mark, not a separately drawn logo or an alpha-tinted bitmap. Regenerate from the repo root:
 
 ```sh
-bazel run //packages/axo-mascot:export_vector -- "$PWD/apple/AxoMascot/Sources/AxoMascotVector/AxoMascotGeometry.swift"
-bazel test //packages/axo-mascot:vector_up_to_date //apple/AxoMascot:AxoMascotVectorTests
+node packages/axo-mascot/src/export-mascot-vector.ts "$PWD/apple/AxoMascot/Sources/AxoMascotVector/AxoMascotGeometry.swift"
+node packages/axo-mascot/src/export-mascot-vector.ts --check
+swift test --package-path apple --filter AxoMascotVectorTests
 ```
 
 The tests render the native shape in red at complication size and reject an opaque rectangular

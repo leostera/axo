@@ -20,6 +20,6 @@ Pseudo-terminals for axod: launching programs on a PTY, the permanent output pum
 ## Build and test
 
 ```sh
-bazel build //crates/axo-pty
-bazel test //crates/axo-pty:axo_pty_tests
+cargo build -p axo-pty
+cargo test -p axo-pty
 ```

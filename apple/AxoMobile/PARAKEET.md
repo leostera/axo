@@ -38,10 +38,9 @@ say -v Samantha -r 170 -o /tmp/axo-parakeet-fixture.aiff \
   'Hello world. The little bird is singing in the garden.'
 afconvert -f WAVE -d LEI16@16000 -c 1 /tmp/axo-parakeet-fixture.aiff /tmp/axo-parakeet-fixture.wav
 afconvert -f m4af -d aac -b 32000 -c 1 /tmp/axo-parakeet-fixture.wav /tmp/axo-parakeet-fixture.m4a
-bazel test //apple/AxoCompanion:AxoCompanionTests \
-  --strategy=TestRunner=local --test_timeout=600 --test_output=all \
-  --test_env=AXO_PARAKEET_FIXTURE=/tmp/axo-parakeet-fixture.wav \
-  --test_env=AXO_PARAKEET_TEST_CACHE="$(mktemp -d /tmp/axo-parakeet.XXXXXX)"
+AXO_PARAKEET_FIXTURE=/tmp/axo-parakeet-fixture.wav \
+AXO_PARAKEET_TEST_CACHE="$(mktemp -d /tmp/axo-parakeet.XXXXXX)" \
+  swift test --package-path apple --filter AxoCompanionTests
 ```
 
 Set `AXO_PARAKEET_EXPECTED` for a different synthetic clip. For a warm-cache offline
@@ -49,10 +48,10 @@ check, reuse the populated cache directory, set `AXO_PARAKEET_OFFLINE=1`, and in
 built test binary with networking denied:
 
 ```sh
-bazel build //apple/AxoCompanion:AxoCompanionTests
+swift build --package-path apple --build-tests
 # Export AXO_PARAKEET_FIXTURE, AXO_PARAKEET_TEST_CACHE and optionally AXO_PARAKEET_EXPECTED.
 AXO_PARAKEET_OFFLINE=1 sandbox-exec -p '(version 1) (allow default) (deny network*)' \
-  bazel-bin/apple/AxoCompanion/AxoCompanionTests.xctest/Contents/MacOS/AxoCompanionTests
+  swift test --package-path apple --skip-build --filter AxoCompanionTests
 ```
 
 The test reports model preparation, PCM inference after preparation, and Watch AAC

@@ -15,16 +15,15 @@ On Windows 11 x64, install:
 ```powershell
 winget install --id Microsoft.PowerShell --exact
 winget install --id Git.Git --exact
-winget install --id Bazel.Bazelisk --exact
+winget install --id Rustlang.Rustup --exact
+winget install --id OpenJS.NodeJS.LTS --exact
 winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --override '--wait --quiet --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
 winget install --id Microsoft.DotNet.SDK.10 --exact
 git config --global core.longpaths true
 ```
 
-Open a new **PowerShell 7** after installation. Bazel downloads the repository's pinned Rust toolchain;
-do not add Cargo manifests or install the Pi agent for this client. Git Bash is required by Bazel.
-The short Bazel cache path avoids Windows path-length problems. Cargo dependency resolution uses
-Git CLI because the pinned Cua source contains unusually deep paths.
+Open a new **PowerShell 7** after installation. `windows/build.ps1` runs `node tools/rust/prepare.mjs`
+to fetch and patch the pinned Cua checkout and builds the Rust crates with Cargo.
 
 Install [Codex CLI](https://learn.chatgpt.com/docs/cli) and run `codex login`. The desktop client
 also finds the CLI bundled with the Codex app under `%LOCALAPPDATA%/OpenAI/Codex/bin`.
@@ -39,9 +38,8 @@ From the repository root:
 ./windows/build.ps1 -Test -Run
 ```
 
-This builds the Rust targets with Bazel, publishes the WPF client with the .NET SDK, runs Rust
+This builds the Rust targets with Cargo, publishes the WPF client with the .NET SDK, runs Rust
 unit tests and a Windows process/IPC integration suite, and opens `dist/Axo-Windows/Axo.exe`.
-Pass `-BazelRoot D:/short-cache` to choose another short writable cache directory.
 The integration suite uses a deterministic Codex stand-in and a loopback HTTP/WebSocket relay;
 it makes no model requests. It exercises real ConPTY, DPAPI, authentication, uploads, remote
 prompts/approvals/Stop, reconnect and durable command receipts. Real Codex requires its own sign-in.
@@ -55,9 +53,8 @@ per-user pipe ACL remain unchanged. Skipped desktop
 checks are reported explicitly, including in the package manifest; this is not desktop acceptance.
 The default `-Test` lane still includes all desktop/computer-use checks.
 
-`bazel build //...` still includes the Apple apps and is not the Windows build entry point.
-The Windows slice does not fetch/build Ghostty, the Metal inference sidecar, or Apple frameworks.
-The current unified crate dependency resolver still resolves Cua's pinned sources.
+The Windows slice does not build Ghostty or Apple frameworks; `windows/build.ps1` builds the
+Windows Rust crates directly with Cargo and resolves Cua's pinned sources via `tools/rust/prepare.mjs`.
 
 ## Use
 
@@ -141,8 +138,8 @@ applies to local sessions and the paired account; pairing alone does not enable 
 revokes subsequent calls immediately and cancels pending permission requests. Windows computer use
 runs through the pinned Cua UI Automation / Win32 runtime in the Rust daemon, with the same tool
 names used on Mac. No additional desktop service, browser extension or elevated scheduled task is
-installed. Bazel downloads Microsoft's checksum-pinned Spectre CRT link libraries when building
-the Windows driver, so a second elevated compiler installation is not required.
+installed. Set `AXO_MSVC_SPECTRE_LIB_DIR` if supplying explicit Microsoft Spectre CRT link
+libraries instead of the Visual Studio Build Tools default.
 
 Every Axo-owned Codex app-server receives a per-process MCP configuration pointing at
 `axod mcp --pipe <this daemon> --session <this session>`. It connects to the running daemon and

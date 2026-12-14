@@ -4,21 +4,21 @@ The shared Rust daemon stays in `crates/`; Linux distribution, service and deskt
 
 ## Build
 
-Requirements: Linux 5.11 or newer with `/proc` and devpts, a C/C++ compiler, CMake, Ninja, OpenSSL development headers and pkg-config. Computer use also needs X11, Xi, Xtst and xkbcommon runtime/development libraries (Ubuntu: `libx11-dev libxi-dev libxtst-dev libxkbcommon-dev`). No display server is required for terminal-only daemon operation. Bazelisk selects Bazel from `.bazelversion`; Bazel selects the pinned Rust and Zig toolchains independently of the shell's Rust default.
+Requirements: Linux 5.11 or newer with `/proc` and devpts, Rust/Cargo, Node.js/pnpm, Zig `0.16.0`, a C/C++ compiler, OpenSSL development headers and pkg-config. Computer use also needs X11, Xi, Xtst and xkbcommon runtime/development libraries (Ubuntu: `libx11-dev libxi-dev libxtst-dev libxkbcommon-dev`). No display server is required for terminal-only daemon operation.
 
 ```sh
-bazel build //linux:axod //linux:runtime
+./linux/build_runtime.sh
 ```
 
-- Daemon: `bazel-bin/crates/axod/axod`
-- Runtime archive: `bazel-bin/linux/axo-linux.tar.gz`
+- Daemon: `target/release/axod`
+- Runtime archive: `dist/axo-linux.tar.gz`
 
-The archive contains the `axo` CLI, `axod`, the pinned `axod-infer` sidecar, `axo-askpass` for sudo input, and the compiled Pi extension under `AxoPi/`. Keep that layout when extracting it. Keep all four executables beside one another: the daemon discovers its helpers relative to its own executable. Linux defaults to CPU inference; MLX and Core ML remain Apple-only.
+The archive contains the `axo` CLI, `axod`, `axo-askpass` for sudo input, and the compiled Pi extension under `AxoPi/`. Keep that layout when extracting it. Keep the executables beside one another: the daemon discovers its helpers relative to its own executable.
 
 ### Headless archive contract
 
 ```sh
-bazel test //linux:runtime_test
+./linux/check.sh
 ```
 
 This uses private HOME/XDG directories, sockets and an owned Pi fixture. It checks
@@ -28,7 +28,7 @@ from a relocated candidate directory. It neither registers a service nor touches
 the installed runtime. Relocation of the same build is not cross-version migration,
 signed-update or rollback acceptance. No native terminal or display server is needed.
 
-`bazel test //specs:recovery_test` checks the shared restart/pinned-process
+`node specs/check-spock.mjs specs/recovery/` checks the shared restart/pinned-process
 admission models with the pinned Spock checker on Linux or Mac. It requires
 exhaustive exploration of the bounded models, not just passing sampled walks,
 and has unsafe-model negative controls. This is not an exactly-once delivery
@@ -52,9 +52,9 @@ support for distributions older than those dependencies allow.
 After integration, from clean primary main matching freshly fetched origin/main:
 
 ```sh
-bazel build //linux:runtime //crates/axo-cli:axo
-python3 linux/build_deb.py --source . --runtime bazel-bin/linux/axo-linux.tar.gz \
-  --cli bazel-bin/crates/axo-cli/axo --output /absolute/path/to/artifacts
+./linux/build_runtime.sh
+python3 linux/build_deb.py --source . --runtime dist/axo-linux.tar.gz \
+  --cli target/release/axo --output /absolute/path/to/artifacts
 ```
 
 Local development must add `--candidate`; the filename and JSON provenance then
@@ -64,7 +64,7 @@ The output includes package SHA256, binary hashes, source and native build envir
 The coordinator alone sequences publication and chooses the immutable platform path.
 
 ```sh
-bazel test //linux:deb_packager_test
+python3 -m unittest linux/build_deb_test.py
 python3 linux/deb_smoke.py /absolute/path/to/installer.deb \
   --old-runtime /absolute/path/to/prior/runtime \
   --pi-fixture crates/axod/testdata/pi-fixture.sh --output /tmp/axo-deb-smoke.json
@@ -88,12 +88,11 @@ safe for isolated validation, not permission to downgrade an installed CUDA buil
 For an RTX 2080 Ti and an already available compatible toolkit:
 
 ```sh
-bazel build //linux:desktop_runtime \
-  --repo_env=AXO_LLAMA_BACKEND=cuda --repo_env=AXO_CUDA_ARCHITECTURES=75 \
-  --repo_env=CUDA_PATH=/absolute/path/to/existing/cuda
-bazel test //linux:bundle_packager_test //linux:deb_packager_test //linux/AxoDesktop:unit_tests
+./linux/build_runtime.sh
+python3 -m unittest linux/build_bundle_test.py linux/build_deb_test.py
+cargo test --manifest-path linux/AxoDesktop/Cargo.toml
 python3 linux/build_bundle.py build --source . \
-  --runtime bazel-bin/linux/axo-linux-gtk.tar.gz --accelerator cuda \
+  --runtime dist/axo-linux-gtk.tar.gz --accelerator cuda \
   --output /absolute/path/to/artifacts
 python3 linux/build_bundle.py verify /path/to/downloaded/bundle.tar.gz \
   --sha256 INDEPENDENTLY_PINNED_PUBLIC_SHA256 --accelerator cuda
@@ -142,33 +141,9 @@ before starting one replacement, then actual executable/version/build/readiness,
 relay identity and data preservation. Do not blindly replay a historical
 activation script or treat unpacking an archive as installation completion.
 
-### CUDA
+### Local inference note
 
-Use a CUDA toolkit compatible with the host compiler and NVIDIA driver. It must include nvcc, headers, static cudart, cuBLAS/cuBLASLt and their static dependencies. Driver installation or a reboot is not part of this build. For an RTX 2080 Ti (compute capability 7.5):
-
-```sh
-bazel build //linux:runtime \
-  --repo_env=AXO_LLAMA_BACKEND=cuda \
-  --repo_env=AXO_CUDA_ARCHITECTURES=75 \
-  --repo_env=CUDA_PATH=/absolute/path/to/cuda
-```
-
-Other explicit architecture lists use semicolons (quote the argument). `native` is deliberately rejected: build support must not silently depend on GPUs present on the builder. `AXO_LLAMA_BACKEND=cpu` explicitly selects a toolkit-free CPU artifact. macOS continues to default to embedded Metal.
-
-CUDA user-space libraries are linked statically. The target still needs its NVIDIA driver's `libcuda.so.1`, but not the toolkit or a custom `LD_LIBRARY_PATH`. Verify the extracted helper with `ldd`, `readelf -d` and `axod-infer --list-devices`. The inference capabilities inventory reports `compiledAccelerator`; that is a build capability, not proof of GPU availability or successful offload. The existing runtime automatically places model layers; the public backend stays `llama.cpp`.
-
-A manual service acceptance test downloads a pinned, SHA-256-verified Qwen2.5 0.5B GGUF into a separate `/tmp/axo-linux-gguf-models` cache, performs two real generations, checks reuse and retirement, and requires offload evidence for CUDA builds:
-
-```sh
-bazel test //crates/axod-infer:gguf_service_smoke_test //crates/axod-infer:gguf_cpu_smoke_test \
-  --local_test_jobs=1 \
-  --repo_env=AXO_LLAMA_BACKEND=cuda \
-  --repo_env=AXO_CUDA_ARCHITECTURES=75 \
-  --repo_env=CUDA_PATH=/absolute/path/to/cuda \
-  --test_output=all
-```
-
-Use the same repository options for related builds/tests to avoid rebuilding the native helper with a different accelerator. Run `//third_party/llama.cpp:repository_test` for fast configuration checks. These are functional checks, not performance benchmarks.
+Local `axod-infer` / `llama.cpp` helpers were retired from the default Linux runtime; `./linux/build_runtime.sh` builds the headless `axod`, `axo`, `axo-askpass`, and `AxoPi/` bundle.
 
 ## Isolated bring-up
 
@@ -176,7 +151,7 @@ Do not point an experimental build at a real Axo state directory. To start witho
 
 ```sh
 run=$(mktemp -d)
-bazel-bin/crates/axod/axod \
+target/release/axod \
   --server-dir "$run/server" \
   --socket "$run/axod.sock" \
   --relay-url http://127.0.0.1:9
@@ -185,7 +160,7 @@ bazel-bin/crates/axod/axod \
 For a self-contained smoke test with a sleeping Pi fixture and no real account or user state:
 
 ```sh
-python3 linux/smoke.py bazel-bin/crates/axod/axod
+python3 linux/smoke.py target/release/axod
 # After extracting the runtime archive:
 python3 linux/smoke.py --bundled-resources /path/to/extracted/axod
 ```
@@ -211,19 +186,18 @@ Use `computer({tool:"input_targets",args:{pid}})` to discover an application\'s 
 For an isolated desktop acceptance test, install Xvfb, Openbox, xauth, D-Bus, system Python GI and GTK 4 introspection data (`xvfb openbox xauth dbus-x11 python3-gi gir1.2-gtk-4.0` on Ubuntu). Then:
 
 ```sh
-bazel build //crates/axo-computer:linux_desktop_smoke_test
-linux/computer-smoke.sh bazel-bin/crates/axo-computer/linux_desktop_smoke_test
+cargo test -p axo-computer --no-run --test linux_desktop_smoke
 ```
 
 Pass the same CUDA repository options if testing a CUDA build. The launcher owns a private X11/D-Bus session and harmless GTK window; it never unlocks or reads the real desktop. It checks enumeration, accessibility, screenshot capture, edit/readback, a button action, stale-token rejection and lock changes during a script. Its test-only guard models that owned virtual session, not the host's logind session. This is **X11 evidence, not GNOME Wayland parity**. A separate ignored test verifies the actual locked-session refusal without capturing user content.
 
-`linux/check.sh` accepts additional Bazel options and checks the archive plus focused shared suites, including computer-use gates. The serialized relay conformance suite has a separate 300-second budget because it includes a real heartbeat interval; the other shared suites retain their 120-second budget. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
+`linux/check.sh` builds the runtime archive and checks the focused shared Rust, packager, and Spock suites, including computer-use gates. The serialized relay conformance suite has a separate 300-second budget because it includes a real heartbeat interval; the other shared suites retain their 120-second budget. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
 
 ## Native desktop prototype
 
-[`AxoDesktop/`](AxoDesktop/README.md) contains the Rust/GTK4 window hosting the pinned Ghostty GTK renderer. Build/run it with `bazel run //linux/AxoDesktop:run` on a Linux development host with its native dependencies. Its isolated fixture tests real rendering, PTY keyboard input, resize and widget teardown without driving the real desktop.
+[`AxoDesktop/`](AxoDesktop/README.md) contains the Rust/GTK4 window hosting the pinned Ghostty GTK renderer. Build/run it with `./linux/AxoDesktop/run.sh` on a Linux development host with its native dependencies. Its isolated fixture tests real rendering, PTY keyboard input, resize and widget teardown without driving the real desktop.
 
-The candidate now has a first local Session sidebar and persisted split-pane workbench through an explicitly selected daemon, plus single-shell attachment and separate standalone development modes. It also has native daemon settings and optional StatusNotifierItem/DBusMenu integration. It is **not yet Mac feature parity** or an installer; exited-Pi recovery, close/archive, layout writes and remaining controls are pending. A separate UI owner now wakes only a foreground selected Dormant Pi, with serial unavailable-only requests, conservative attempt fencing and no force fallback. Explicit current-context/Home/native-folder creation now uses typed shared RPCs with one pending intent, authoritative selection and no automatic retry after an uncertain reply. Native viewport publication now uses actual Ghostty metrics and an independently negotiated v2 method, preserving Mac v1 and legacy storage. Live catalog subscriptions and read-only reconnect use one shared Rust watcher; the isolated reconnect driver cuts catalog and attach transports without restarting its fixture daemon or replaying input. Attachment requires the candidate's captured-grid v3 protocol; the server keeps v2 compatible for existing Mac clients. It never upgrades/restarts the paired daemon implicitly. The [Mac feature map and shared-core contract](../docs/rfds/RFD0054-linux-desktop.md) define the path to the full workbench; session/account/storage logic stays in shared Rust rather than becoming a separate Linux backend. The CLI is also available separately at `//crates/axo-cli:axo` and is bundled in the headless runtime archive.
+The candidate now has a first local Session sidebar and persisted split-pane workbench through an explicitly selected daemon, plus single-shell attachment and separate standalone development modes. It also has native daemon settings and optional StatusNotifierItem/DBusMenu integration. It is **not yet Mac feature parity** or an installer; exited-Pi recovery, close/archive, layout writes and remaining controls are pending. A separate UI owner now wakes only a foreground selected Dormant Pi, with serial unavailable-only requests, conservative attempt fencing and no force fallback. Explicit current-context/Home/native-folder creation now uses typed shared RPCs with one pending intent, authoritative selection and no automatic retry after an uncertain reply. Native viewport publication now uses actual Ghostty metrics and an independently negotiated v2 method, preserving Mac v1 and legacy storage. Live catalog subscriptions and read-only reconnect use one shared Rust watcher; the isolated reconnect driver cuts catalog and attach transports without restarting its fixture daemon or replaying input. Attachment requires the candidate's captured-grid v3 protocol; the server keeps v2 compatible for existing Mac clients. It never upgrades/restarts the paired daemon implicitly. The [Mac feature map and shared-core contract](../docs/rfds/RFD0054-linux-desktop.md) define the path to the full workbench; session/account/storage logic stays in shared Rust rather than becoming a separate Linux backend. The CLI is also available separately via `cargo build --release -p axo-cli` and is bundled in the headless runtime archive.
 
 ## Blocked-input hardening gate
 
@@ -233,12 +207,10 @@ Both run in owned subprocesses with 25-second parent watchdogs: a stranded Tokio
 blocking-pool thread becomes a named test failure rather than hanging the suite.
 The parent kills/reaps only its own worker; each fixture owns its database,
 directory and PTYs. This fix has **not** replaced/restarted the installed runtime.
-Run with a larger outer Bazel timeout (and the same dependency options as your build):
+Run the focused prompt stall test with:
 
 ```sh
-bazel test //crates/axo-server:axo_server_tests \
-  --test_arg=scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers \
-  --test_arg=--exact --test_timeout=40 --test_output=all
+cargo test -p axo-server scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers -- --exact --nocapture
 ```
 
 Investigation on starbase2 found a blocking 48,000-byte master write returning
@@ -273,7 +245,7 @@ On starbase2/Linux 7.0, all 90 server and 54 PTY cases pass in ten complete repe
 runs, with no skipped regression. Tests cover daemon shutdown, another pane staying
 responsive, live-retirement refusal, retained master copies/late writes and unchanged
 status/CLOEXEC flags. Native Mac tests and a broader Linux kernel/distribution matrix
-have not been rerun. All eight focused Bazel suites (server, PTY, IPC, protocol,
+have not been rerun. All eight focused suites (server, PTY, IPC, protocol,
 client, CLI unit/e2e and desktop units) pass, as do all five isolated GTK drivers.
 Those drivers validate real Ghostty rendering/detach behavior under Xvfb and a
 simulated tray host, not native GNOME/Wayland or hardware-panel acceptance.

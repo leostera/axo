@@ -31,9 +31,8 @@ Ideas and pain points from brainstorming, not yet designed or built. Each become
 ## Building Axo
 
 - **A worktree per Session.** Concurrent Sessions share one checkout. That means `index.lock` collisions, and one Session's uncommitted edits make the checkout unreleasable (0.50 was built from a fresh worktree because of this). Make a worktree per Session the default for repository work.
-- **A shared Bazel cache.** One Session's long test run holds the Bazel server for the rest (15 minutes behind the phone UI tests), and a fresh worktree builds cold. Add a shared disk or remote cache, and perhaps a Bazel server per worktree.
 - **CI.** Every test runs by hand, including the 64-second relay conformance suite. Run CI on every push, with `mac_studio` as the runner.
-- **A repository brief.** Agents re-learn the Bazel rules, the end-to-end test commands and the release steps every time. Write them into the repository as skills or a brief, the `<axo>` brief idea applied to each project.
+- **A repository brief.** Agents re-learn the native build/test commands and release steps every time. Write them into the repository as skills or a brief, the `<axo>` brief idea applied to each project.
 - **Docs that cannot drift.** The audit had to reconcile 30 RFDs, and AXP's `sessions` extension still has Workspaces (RFD0038 removed them). Add checks that tie RFD claims to code, as the conformance inventory does for methods.
 
 ## Axo features

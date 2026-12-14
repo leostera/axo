@@ -19,6 +19,6 @@ Every type is parsed at the boundary: deserializing one establishes its invarian
 ## Build and test
 
 ```sh
-bazel build //crates/axo-protocol
-bazel test //crates/axo-protocol:axo_protocol_tests
+cargo build -p axo-protocol
+cargo test -p axo-protocol
 ```

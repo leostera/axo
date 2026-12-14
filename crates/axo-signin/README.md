@@ -9,6 +9,6 @@ Used by `axo-relay`'s `signin` module.
 ## Build and test
 
 ```sh
-bazel build //crates/axo-signin
-bazel test //crates/axo-signin:axo_signin_tests
+cargo build -p axo-signin
+cargo test -p axo-signin
 ```

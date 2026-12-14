@@ -9,6 +9,6 @@ The emulator never answers the program: queries such as device attributes are dr
 ## Build and test
 
 ```sh
-bazel build //crates/axo-vt
-bazel test //crates/axo-vt:axo_vt_tests
+cargo build -p axo-vt
+cargo test -p axo-vt
 ```

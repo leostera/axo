@@ -26,5 +26,5 @@ Any MCP server backed by PTYs (a terminal emulator, `tmux`, a container runtime,
 ## Validate
 
 ```bash
-bazel test //mcp/terminals:schema_test
+node --import tsx --test mcp/terminals/tests/schema.test.ts
 ```

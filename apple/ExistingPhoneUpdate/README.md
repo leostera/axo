@@ -3,7 +3,7 @@
 The installed phone is still `dev.leostera.axo.phone`. The person requested shipping the
 existing improvements before making AxoMobile or migrating to the new Apple identity.
 
-This **manual-only** Bazel package signs the current shared universal implementation with the
+This **manual-only** identity-preserving bundle layout signs the current shared universal implementation with the
 installed phone/watch/widget identifiers and development profiles. Explicitly approved owned-device
 testing uses the same build on iPhone and iPad; each device must be included in its provisioning. It preserves the app container,
 default UserDefaults (including the Secure Enclave representation), exact phone Keychain group
@@ -11,8 +11,7 @@ and token-service name. There is no new signer, credential export, importer or s
 The canonical targets and generated Xcode project remain under `dev.leostera.axo`.
 
 ```sh
-bazel test //apple/ExistingPhoneUpdate:archive_test --jobs=4 --test_output=errors
-bazel build //apple/ExistingPhoneUpdate:ipa --jobs=4
+python3 -m unittest tools/apple/preservation_probe_info_test.py tools/apple/distribution_preflight_test.py
 ```
 
 The universal main app uses the manually managed **Axo owned devices development** profile. It retains the existing development signing certificate and original device coverage, adding the owned iPad. The Xcode-managed phone-only profile is left intact; watch/widget profiles and all bundle/Keychain identities are unchanged. Install the downloaded profile locally in Xcode’s provisioning-profile directory before building. Never commit or publicly upload a development profile or IPA: it contains private device metadata.

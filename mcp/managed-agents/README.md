@@ -29,4 +29,4 @@ Executable artifacts:
 - **Frozen snapshot (`2026-12-10`):** [`specification/2026-12-10/managed-agents.md`](specification/2026-12-10/managed-agents.md) and [`schema/2026-12-10/managed-agents.schema.json`](schema/2026-12-10/managed-agents.schema.json)
 - **Working draft schema:** [`schema/draft/schema.ts`](schema/draft/schema.ts) and generated [`schema/draft/managed-agents.schema.json`](schema/draft/managed-agents.schema.json)
 - **Formal model:** [`specs/agents/managed-agents.spock`](../../specs/agents/managed-agents.spock)
-- **Conformance kit:** [`conformance/`](conformance/) (`bazel test //mcp/managed-agents:all`)
+- **Conformance kit:** [`conformance/`](conformance/) (`node --import tsx --test mcp/managed-agents/tests/*.test.ts`)

@@ -1,6 +1,6 @@
 # Apple distribution foundations
 
-Bazel remains the build. Xcode is generated with `bazel run //apple:xcodeproj`.
+Native SwiftPM (`apple/Package.swift`) and XcodeGen (`apple/project.yml`) own the Apple build. Generate Xcode with `xcodegen generate --spec apple/project.yml --project apple`.
 Building or inspecting an artifact never authorizes signing-account changes, an identity
 migration, a restart, notarization, TestFlight/App Store upload, or public publication.
 
@@ -18,22 +18,22 @@ these foundations, and none are performed by these commands.
 
 ## Direct-download Mac releases
 
-See [RFD0087](../docs/rfds/RFD0087-verified-macos-downloads.md). Public Mac releases require Developer ID Application signing for the configured team, secure timestamps, Hardened Runtime, a stapled app ticket and Gatekeeper acceptance. Development/ad-hoc fallback is local-only. `AXO_NOTARIZED_ARCHIVE` supplies the verified stapled ZIP to `bazel run //:publish`; its code-directory identity must match the exact Bazel build. Apple submission, publication and installation have separate approval gates. Preserve every embedded signing identifier, including launchd\'s `axod`; do not repair Keychain ACLs or remove quarantine to pass verification.
+See [RFD0087](../docs/rfds/RFD0087-verified-macos-downloads.md). Public Mac releases require Developer ID Application signing for the configured team, secure timestamps, Hardened Runtime, a stapled app ticket and Gatekeeper acceptance. Development/ad-hoc fallback is local-only. `AXO_NOTARIZED_ARCHIVE` supplies the verified stapled ZIP to `./tools/release/publish.sh`; its code-directory identity must match the exact built `dist/Axo.app`. Apple submission, publication and installation have separate approval gates. Preserve every embedded signing identifier, including launchd\'s `axod`; do not repair Keychain ACLs or remove quarantine to pass verification.
 
 ## Inspect signing without changing it
 
 ```sh
-bazel run //bazel/apple:distribution_preflight -- \
+python3 tools/apple/distribution_preflight.py \
   --channel development --existing-installation /absolute/path/Phone.ipa
 
 # Require the signed app AND its embedded profile to have sandbox APNs enabled:
-bazel run //bazel/apple:distribution_preflight -- \
+python3 tools/apple/distribution_preflight.py \
   --channel development --existing-installation --require-apns /absolute/path/Phone.ipa
 
 # Future canonical distribution artifacts; no upload occurs:
-bazel run //bazel/apple:distribution_preflight -- \
+python3 tools/apple/distribution_preflight.py \
   --channel app-store-connect --require-apns /absolute/path/Axo.ipa
-bazel run //bazel/apple:distribution_preflight -- \
+python3 tools/apple/distribution_preflight.py \
   --channel developer-id /absolute/path/Axo.app
 ```
 
@@ -94,12 +94,13 @@ production distribution remain independent gates. Local fake-APNs tests alone ar
 Focused executable gates:
 
 ```sh
-bazel test //specs:push_test //packages/axo-api-worker:apns_test \
-  //packages/axo-api-worker:elicitations_test //apple/AxoMobile:AxoMobileModelTests \
-  //apple/AxoClient:AxoClientTests //bazel/apple:distribution_preflight_test
+node specs/check-spock.mjs specs/push/
+pnpm --dir packages/axo-api-worker exec tsx --test tests/apns-registration.test.ts tests/elicitations.test.ts
+swift test --package-path apple --filter 'AxoMobileModelTests|AxoClientTests'
+python3 -m unittest tools/apple/distribution_preflight_test.py
 ```
 
-`//specs:push_test` runs the finite admission models with the Bazel-pinned Spock checker; it does not use a global Bun installation.
+`node specs/check-spock.mjs` runs the finite admission models with the checksum-pinned Spock checker (`tools/spock/ensure-spock.mjs`); it does not use a global Bun installation.
 Native development launch may set `AXO_PUSH_TEST_RUN_ID` to copy only the fixed non-secret
 `Documents/axo-push-test.json` report. An `enrolled` status is not delivery: only a received status
 or direct on-device observation establishes receipt. Do not export the OS notification contents,
@@ -110,11 +111,10 @@ private defaults, credential containers or raw device tokens through the harness
 The coordinated rollout is now explicitly approved under [RFD0067](../docs/rfds/RFD0067-preserving-apple-identity-migration.md).
 That is task-specific authority, not an expansion of routine-update approval.
 
-Build/check the source family with the temporary, default-off staging switch:
+Check the preservation probe metadata tests with:
 
 ```sh
-bazel test //apple/ExistingPhoneUpdate:preservation_archive_test \
-  --//bazel/config:identity_preservation_probe=true --test_output=errors
+python3 -m unittest tools/apple/preservation_probe_info_test.py
 ```
 
 The canonical development profile names in `config.json` are **Axo canonical mobile development**,
@@ -158,17 +158,9 @@ The person separately approved an in-place canonical Watch companion update usin
 
 ## Mobile token/preferences transfer
 
-After physical preservation checks, the separate default-off switch
-`--//bazel/config:identity_mobile_transfer=true` builds the signed source exporter and isolated
-mobile importer. Do not combine it with `identity_preservation_probe`. Gates:
-
-```sh
-bazel test //apple/ExistingPhoneUpdate:mobile_transfer_archive_test \
-  //apple/AxoMobile:mobile_transfer_archive_test \
-  --//bazel/config:identity_mobile_transfer=true --watchos_cpus=device_arm64
-```
-
-`//apple/AxoMobile:AxoMobileMigration_ipa` contains no Watch/widget update. Its canonical-root
+After physical preservation checks, the separate default-off migration build switches build the
+signed source exporter and isolated mobile importer. Do not combine them with the preservation
+probe. Keep Watch/widget updates excluded from the migration IPA. Its canonical-root
 sandbox APNs entitlement does not by itself enable enrollment or delivery. Startup remains gated
 until live account verification, exact key/absence and preferences checks, and the durable journal
 commit. Source/destination launch correlations are `AXO_IDENTITY_TRANSFER_RUN_ID` and destination

@@ -60,5 +60,5 @@ never impersonates `Peer::Relay`, launches/upgrades axod, reads credentials or
 changes pairing. Native workbench policy and presentation remain separate from
 wire framing. Swift currently retains its existing native client implementation.
 
-Run `bazel test //crates/axo-client:test //crates/axo-cli:all` (the CLI e2e target
+Run `cargo test -p axo-client -p axo-cli` (the CLI e2e target
 requires the platform daemon build dependencies).

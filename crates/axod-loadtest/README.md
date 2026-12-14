@@ -5,8 +5,11 @@ Load test for axod. It starts its own isolated daemon (temporary HOME and server
 Never point it at a person's daemon; it never connects to one.
 
 ```sh
-bazel run -c opt //crates/axod-loadtest -- --profile heavy
-bazel run -c opt //crates/axod-loadtest -- --profile smoke --seconds 5
+cargo build --release -p axod --bin axod --bin fake_pi
+AXOD_BINARY=target/release/axod AXO_TEST_FAKE_PI=target/release/fake_pi \
+  cargo run --release -p axod-loadtest -- --profile heavy
+AXOD_BINARY=target/release/axod AXO_TEST_FAKE_PI=target/release/fake_pi \
+  cargo run --release -p axod-loadtest -- --profile smoke --seconds 5
 ```
 
 | Profile | Load | Pass bar |
@@ -14,7 +17,7 @@ bazel run -c opt //crates/axod-loadtest -- --profile smoke --seconds 5
 | `heavy` (default) | 8 Sessions × 3 terminals, 32 catalog and 4 stream subscribers, 4 flooders, 2 attach churners, 4 probes, 20 s | control-plane p99 < 10 ms, lifecycle p99 < 100 ms |
 | `smoke` | 2 × 2, light load, 3 s | p99 < 250 ms (guards against stalls on a busy machine) |
 
-`--axod` and `--fake-pi` default to `$AXOD_BINARY` and `$AXO_TEST_FAKE_PI`; `bazel run` sets both. Input and attachments go through each Session's fake Pi, since only the person or a Session's own processes type into its panes (RFD0073).
+`--axod` and `--fake-pi` default to `$AXOD_BINARY` and `$AXO_TEST_FAKE_PI`. Input and attachments go through each Session's fake Pi, since only the person or a Session's own processes type into its panes (RFD0073).
 
 | Module | Owns |
 | --- | --- |
@@ -26,5 +29,5 @@ bazel run -c opt //crates/axod-loadtest -- --profile smoke --seconds 5
 ## Test
 
 ```sh
-bazel test //crates/axod-loadtest:unit_tests //crates/axod-loadtest:smoke_test
+cargo test -p axod-loadtest
 ```

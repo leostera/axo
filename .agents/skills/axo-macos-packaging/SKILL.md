@@ -5,34 +5,34 @@ description: Build, validate, publish and deliver Axo's Finder-launchable Mac ap
 
 # Axo macOS packaging
 
-Resolve paths from the Axo root (`../../..`). **Every `bazel build` puts the signed app at `dist/Axo.app`** (`dist.mac_app` in `config.json`), swapping it in only when it changed; run one after every validated Mac app, helper or Pi-extension change. Follow the [native app](../axo-macos-native-apps/SKILL.md) skill for structure and tests.
+Resolve paths from the Axo root (`../../..`). **`./tools/apple/build_mac_app.sh` (or `pnpm run build:mac`) puts the signed app at `dist/Axo.app`** (`dist.mac_app` in `config.json`) and archives it at `dist/Axo.app.zip`; run it after every validated Mac app, helper or Pi-extension change. Follow the [native app](../axo-macos-native-apps/SKILL.md) skill for structure and tests.
 
 ## The package
 
-- One signed `dist/Axo.app` built from `//apple/AxoMac:AxoApp` (the `AxoMacMain` entry over the `AxoMac` library). It embeds `Contents/Helpers/axod` and `axo`, the Pi extension at `Contents/Resources/AxoPi/`, the vendored xterm-ghostty terminfo and the per-user LaunchAgent plist `dev.leostera.axo.axod.plist`. Vanilla Pi is an external runtime dependency.
-- Signed with the team's Apple Development or Developer ID identity (`apple.team` in `config.json`), hardened runtime and secure timestamp; not notarized. Without one the build signs ad hoc and says so in `bazel-bin/report.txt`, but launchd needs a real signature for the helper. App and helper share a team.
-- The bundled axod is `//crates/axod/release`: axod rebuilt in `opt` mode (`opt-level=3`) and stripped of symbols (`bazel/rust/release.bzl`), about a quarter of the development build's size. Tests and `//crates/axod` stay in `fastbuild` (`opt-level=0`). Its unstripped binary is the `unstripped` output group, for reading panic addresses with `atos`.
-- Minimum macOS is `apple.macos_min` in `config.json` (14.0) for both executables; `//apple/AxoMac:package_test` checks it, the build numbers, the team and the signature against config.
+- One signed `dist/Axo.app` built from the `Axo` scheme in `apple/project.yml` (the `AxoMacMain` entry over the `AxoMac` library). It embeds `Contents/Helpers/axod` and `axo`, the Pi extension at `Contents/Resources/AxoPi/`, the vendored xterm-ghostty terminfo and the per-user LaunchAgent plist `dev.leostera.axo.axod.plist`. Vanilla Pi is an external runtime dependency.
+- Signed with the team's Apple Development or Developer ID identity (`apple.team` in `config.json`), hardened runtime and secure timestamp; notarized separately via `tools/apple/sign_macos.ts`. Without a signing identity `tools/apple/sign_mac_app.sh` signs ad hoc, though launchd needs a real signature for the helper. App and helper share a team.
+- The bundled `axod` and `axo` are compiled with `cargo build --release` and stripped via `tools/apple/strip_mac_app.sh`. Unstripped release binaries remain in `target/release/` for reading panic addresses with `atos`.
+- Minimum macOS is `apple.macos_min` in `config.json` (14.0) for both executables; `tools/apple/package_test.sh` (run automatically by `build_mac_app.sh`) checks it, the build numbers, the team and the signature against config.
 - `DaemonController` registers the LaunchAgent through `SMAppService` and restarts axod when its build number differs from the app's.
 - **Bump `builds.axod` in `config.json` in its own commit every time anything axod runs changes (`crates/axod`, `axo-server`, `axo-relay` or any crate they use) before building the app.** Otherwise Axo keeps the running axod and the change never reaches the Mac. Bump `builds.mac` when a build should be told apart from the last one (always before publishing).
-- **Every publish raises the semantic version's minor** (`version` in `config.json`: 0.1 → 0.2 → 0.3), as well as `builds.mac`, in one commit before `bazel run //:publish`, which refuses an app whose version or build is not above the published one. The version is major.minor only. Every build keeps its own build number; About shows the semantic version, the commit hash and the build number.
+- **Every publish raises the semantic version's minor** (`version` in `config.json`: 0.1 → 0.2 → 0.3), as well as `builds.mac`, in one commit before `./tools/release/publish.sh`, which refuses an app whose version or build is not above the published one. The version is major.minor only. Every build keeps its own build number; About shows the semantic version, the commit hash and the build number.
 
 ## Build and verify
 
 ```bash
 cd <axo-root>
-bazel test //apple/... //crates/... //packages/pi-axo/...
-bazel build //...
-cat bazel-bin/report.txt
+cargo test --workspace --exclude axo-sudo
+pnpm --dir packages/pi-axo test
+swift test --package-path apple
+./tools/apple/build_mac_app.sh
 ```
 
-- The report says how the app was signed, whether `dist/Axo.app` was installed, and the build numbers and `AXOGitCommit` (the commit at HEAD; the build does not mark changes). `package_test` runs with the tests.
-- `dist/Axo.app` is swapped in atomically; the previous bundle is kept at `dist/.Axo.app.previous` for rollback. Never delete `dist/Axo.app` first.
+- `build_mac_app.sh` prints how the app was signed, embeds `AXOGitCommit` (the commit at `HEAD`), runs `tools/apple/package_test.sh`, and writes `dist/Axo.app` and `dist/Axo.app.zip`.
 - For a delivered build, report the build number, `AXOGitCommit`, signature status and which test lanes ran.
 
 ## Publishing
 
-`bazel run //:publish` uploads the signed app from a checkout without changes to the `axo-cdn` bucket (`publish` in `config.json`), served at `https://axo.leostera.dev/cdn/Axo.app`; `curl -fsSL https://axo.leostera.dev/install | sh` installs it on another Mac (see `sites/axo.leostera.dev/README.md`). Never copy the bundle to another Mac through a browser or AirDrop: it gets quarantined and translocated, and then it cannot register axod.
+`./tools/release/publish.sh` (or `pnpm run publish:mac`) uploads the signed, notarized app from a clean checkout to the `axo-cdn` bucket (`publish` in `config.json`), served at `https://axo.leostera.dev/cdn/latest.json`; `curl -fsSL https://axo.leostera.dev/install | sh` installs it on another Mac (see `sites/axo.leostera.dev/README.md`). Never copy the bundle to another Mac through a browser or AirDrop: it gets quarantined and translocated, and then it cannot register axod.
 
 ### Always publish and deploy safe changes
 
@@ -40,7 +40,7 @@ cat bazel-bin/report.txt
 
 A publish is safe when all of these hold:
 
-- The full lanes pass: `bazel test //apple/... //crates/... //packages/pi-axo/...`.
+- The full lanes pass: `cargo test --workspace --exclude axo-sudo`, `swift test --package-path apple`, `pnpm run test:js`, `pnpm run test:tools`.
 - You are in the main clone on `main`, the tree is clean (stash another Session's untracked files for the publish, then check they come back unchanged), and `HEAD` equals `origin/main`, with your commits pushed.
 - No other Session is mid-publish or mid-way through a change that would ship half-done: look at `git log`, uncommitted files and recent transcripts. If one is, wait for it and say so, rather than shipping its work in progress.
 - Nothing irreversible ships unreviewed: no destructive data migration, no protocol change that clients already in use can't speak, nothing Leo said to hold back.
@@ -48,7 +48,7 @@ A publish is safe when all of these hold:
 Then:
 
 1. Raise `version`'s minor and `builds.mac` (and `builds.axod` in its own commit if axod changed), add a `CHANGELOG.md` entry that covers everything shipping since the last publish, including other Sessions' changes, then commit and push.
-2. Run `bazel build //:report` and check `bazel-bin/report.txt` shows the new commit, then `bazel run //:publish`, and confirm `https://axo.leostera.dev/cdn/Axo.app.json`.
+2. Run `./tools/apple/build_mac_app.sh`, sign & notarize with `bun tools/apple/sign_macos.ts --mode release ...`, then run `AXO_NOTARIZED_ARCHIVE=... ./tools/release/publish.sh` and confirm `https://axo.leostera.dev/cdn/latest.json`.
 3. Deploy whatever else changed, following its own procedure: the phone app ([phone deploy](../axo-phone-deploy/SKILL.md)), and Workers or sites under the Cloudflare Access rules.
 4. In your reply, give the version, the builds and the commit. If axod's build changed, say that updating restarts axod: turns in progress and terminal processes are lost, and Pi Sessions resume, with interrupted ones told they may continue.
 

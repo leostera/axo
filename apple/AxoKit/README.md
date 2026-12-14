@@ -9,4 +9,4 @@ Apple screens compose controls; AxoKit owns their appearance and interaction sta
 - Contrast alone does not establish accessibility: verify accessible name, role, keyboard activation, focus, Dynamic Type and target size on the platforms adopting the control.
 - Migrate existing screens incrementally. Web, Windows and Linux can share component roles, state names and contrast requirements, not the SwiftUI implementation. Their renderers need their own tests.
 
-Run `bazel test //apple/AxoKit:AxoKitTests`. The first consumer is the shared Mac/iPhone/iPad fork confirmation. This suite does not yet cover every existing screen.
+Run `swift test --package-path apple --filter AxoKitTests`. The first consumer is the shared Mac/iPhone/iPad fork confirmation. This suite does not yet cover every existing screen.

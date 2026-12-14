@@ -57,7 +57,7 @@ replay reproduces a live run exactly; keep it passing when you change `sim.ts`.
 Because old links store a different shape, changing the rules in `sim.ts` can change what an old
 link replays to. That is fine for an explainer; there is no compatibility promise.
 
-Run the tests with `bazel test //docs/explainers/remote-access/...`.
+Run the tests with `pnpm --dir docs/explainers/remote-access exec tsc --noEmit && node --import tsx --test docs/explainers/remote-access/test/*.test.ts`.
 
 ## How to Use
 
@@ -82,10 +82,8 @@ Run the tests with `bazel test //docs/explainers/remote-access/...`.
 ```bash
 pnpm install                                                    # once, at the repository root
 pnpm --dir docs/explainers/remote-access dev                    # dev server
-bazel run //docs/explainers/remote-access:update_index_html     # rebuild the committed index.html
+pnpm --dir docs/explainers/remote-access exec vite build        # rebuild dist/index.html
 ```
-
-`bazel test //...` fails while `index.html` differs from what the sources build.
 
 The simulator in `src/sim.ts` mirrors the real implementation in:
 - `crates/axo-relay/src/link.rs` (Rust)
