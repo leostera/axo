@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.117 (Mac app build 386, axod 131)
+
+- Standard MCP Elicitations (`elicitation/create`, form and URL modes): added `form` (`requestedSchema` flat primitive JSON Schema, max 16 fields) and `url` (strict `https://`) modes across `axo-protocol`, `axo-questions`, `axo-mcp`, `axo-relay`, `axo-server`, `AxoProtocol`, `axo-api`, `axo-api-worker` (including third-party MCP client interactive SSE `onElicit`), and `axo-web-app` (`FormCard`, `UrlCard`), preserving human-only consent.
+- Standard MCP Apps (`io.modelcontextprotocol/ui`) + MCP Resources & out-of-band File Uploads (`dev.leostera.mcp/file-uploads`): added JSON-RPC 2.0 `postMessage` host bridge in `axo-api` and dual-protocol `WidgetFrame` in `axo-web-app`, `io.modelcontextprotocol/ui` + `listResources`/`readResource` in `mcp-client`, and `resources/list`, `resources/templates/list` (`axo://assets/{sha256}`, `ui://axo/widget/{sha256}`), `resources/read`, and `files_upload_prepare` / `files_list` / `files_delete` on `https://axo.leostera.dev/mcp`.
+- Added reusable MCP server protocol specifications, Zod v4 / JSON Schema 2020-12 bundles, and schema tests under `mcp/{timers,terminals,computer-use}/` (`dev.leostera.mcp/{timers,terminals,computer-use}`).
+- Mac app, `axod`/`axo` CLI, Linux runtime (`starbase_2`), and `axo.leostera.dev` web/API/relay are updated; Windows, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.116 (Mac app build 385, axod 130)
 
 - Durable session logs over MCP (`dev.leostera.mcp/sessions`): drafted the RFC 2119 specification, Zod v4 / JSON Schema 2020-12 bundle, and Spock formal model (`specs/sessions/mcp-sessions.spock`), and implemented all 14 `sessions_*` tools across `axod`, `axo-mcp`, and `https://axo.leostera.dev/mcp`.
