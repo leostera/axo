@@ -8,6 +8,12 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.118 (Mac app build 387, axod 132)
+
+- Implemented reusable MCP server protocols (`dev.leostera.mcp/timers`, `dev.leostera.mcp/terminals`, and `dev.leostera.mcp/computer-use`) end-to-end across local `axod mcp` and account-wide `https://axo.leostera.dev/mcp` (plus focused profile endpoints `/mcp/timers`, `/mcp/terminals`, and `/mcp/computer-use`).
+- Added 20 typed tools across the fleet (`timers_{create_after,create_interval,list,get,cancel}`, `terminals_{list,create,write,read,resize,signal,close}`, and `computer_{capabilities,list_apps,list_windows,get_window_state,screenshot,act,run_steps,request_input}`) plus the `terminal://{terminalId}/screen` MCP resource template, preserving owner/scope isolation, zero-payload timer metadata, human-only computer-use confirmation gates (with no bypass fields), and receipt-only out-of-band credential input.
+- Mac app, `axod`/`axo` CLI, and `axo.leostera.dev` web/API/relay are updated; Windows, Linux, iPhone/iPad and Watch are unchanged and are not republished.
+
 ## 0.117 (Mac app build 386, axod 131)
 
 - Standard MCP Elicitations (`elicitation/create`, form and URL modes): added `form` (`requestedSchema` flat primitive JSON Schema, max 16 fields) and `url` (strict `https://`) modes across `axo-protocol`, `axo-questions`, `axo-mcp`, `axo-relay`, `axo-server`, `AxoProtocol`, `axo-api`, `axo-api-worker` (including third-party MCP client interactive SSE `onElicit`), and `axo-web-app` (`FormCard`, `UrlCard`), preserving human-only consent.
