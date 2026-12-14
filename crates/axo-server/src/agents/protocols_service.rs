@@ -117,7 +117,8 @@ async fn check_session_access(
     }
 }
 
-/// Dispatches any `timers_*`, `terminals_*`, or `computer_*` tool call.
+/// Dispatches any `timers_*`, `terminals_*`, `computer_*`, `elicitation_create`, or
+/// managed-agent lifecycle extensions (`agents_update`, `agents_wake`, `agents_models`, `agents_configure`).
 pub(crate) async fn dispatch(
     core: &Arc<Core>,
     principal: &Principal,
@@ -132,6 +133,15 @@ pub(crate) async fn dispatch(
     }
     if name.starts_with("computer_") {
         return Some(dispatch_computer(core, principal, name, args).await);
+    }
+    if name == "elicitation_create" {
+        return Some(dispatch_elicitation_create(core, principal, args).await);
+    }
+    if matches!(
+        name,
+        "agents_update" | "agents_wake" | "agents_models" | "agents_configure"
+    ) {
+        return Some(dispatch_agent_ext(core, principal, name, args).await);
     }
     None
 }
@@ -1375,6 +1385,324 @@ async fn dispatch_computer(
         other => Err(ProtocolError::never(
             "invalid_argument",
             format!("unknown computer tool: {other}"),
+        )),
+    }
+}
+
+// ─── Standard MCP Elicitation (`elicitation_create`) ────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ElicitationCreateArgs {
+    message: String,
+    mode: Option<String>,
+    requested_schema: Option<Value>,
+    url: Option<String>,
+    title: Option<String>,
+    session_id: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn dispatch_elicitation_create(
+    core: &Arc<Core>,
+    principal: &Principal,
+    args: Value,
+) -> ProtocolResult {
+    use axo_protocol::elicitation::{Asker, RequestElicitation};
+    use std::time::Duration;
+
+    let req: ElicitationCreateArgs = serde_json::from_value(args)
+        .map_err(|e| ProtocolError::never("invalid_argument", e.to_string()))?;
+
+    if req.message.trim().is_empty() {
+        return Err(ProtocolError::never(
+            "invalid_argument",
+            "message must not be blank",
+        ));
+    }
+    if let Some(mode) = req.mode.as_deref() {
+        match mode {
+            "form" => {
+                if req.url.is_some() {
+                    return Err(ProtocolError::never(
+                        "invalid_argument",
+                        "mode=\"form\" cannot also specify url",
+                    ));
+                }
+            }
+            "url" => {
+                if req.url.is_none() {
+                    return Err(ProtocolError::never(
+                        "invalid_argument",
+                        "mode=\"url\" requires an https:// url",
+                    ));
+                }
+                if req.requested_schema.is_some() {
+                    return Err(ProtocolError::never(
+                        "invalid_argument",
+                        "mode=\"url\" cannot also specify requestedSchema",
+                    ));
+                }
+            }
+            other => {
+                return Err(ProtocolError::never(
+                    "invalid_argument",
+                    format!("unsupported elicitation mode: {other} (expected \"form\" or \"url\")"),
+                ));
+            }
+        }
+    }
+
+    let session_id = match req.session_id.as_deref() {
+        Some(raw) => {
+            let sid = SessionId::parse(raw).ok_or_else(|| {
+                ProtocolError::never("invalid_argument", format!("invalid sessionId: {raw}"))
+            })?;
+            check_session_access(core, principal, sid, false).await?;
+            sid
+        }
+        None => pick_computer_session(core, principal)?,
+    };
+
+    let timeout_ms = req.timeout_ms.unwrap_or(300_000).clamp(1_000, 300_000);
+    let request = RequestElicitation {
+        session_id,
+        title: req.title,
+        message: req.message,
+        asked_by: Asker::Agent,
+        requested_schema: req.requested_schema,
+        url: req.url,
+    };
+
+    let outcome = core
+        .questions
+        .request(core.as_ref(), request, Duration::from_millis(timeout_ms))
+        .await
+        .map_err(|err| ProtocolError::never("invalid_argument", err.message))?;
+
+    serde_json::to_value(outcome)
+        .map_err(|e| ProtocolError::never("internal", e.to_string()))
+}
+
+// ─── Managed Agents v2 extensions (`agents_update`, `agents_wake`, `agents_models`, `agents_configure`) ───
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentsUpdateArgs {
+    agent_id: String,
+    name: Option<String>,
+    emoji: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentsWakeArgs {
+    agent_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentsModelsArgs {
+    agent_id: Option<String>,
+    harness: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentsConfigureArgs {
+    agent_id: String,
+    provider: Option<String>,
+    model_id: Option<String>,
+    thinking_level: Option<String>,
+}
+
+fn parse_thinking_level(raw: &str) -> Result<axo_protocol::ThinkingLevel, ProtocolError> {
+    use axo_protocol::ThinkingLevel;
+    match raw {
+        "off" => Ok(ThinkingLevel::Off),
+        "minimal" => Ok(ThinkingLevel::Minimal),
+        "low" => Ok(ThinkingLevel::Low),
+        "medium" => Ok(ThinkingLevel::Medium),
+        "high" => Ok(ThinkingLevel::High),
+        "xhigh" => Ok(ThinkingLevel::Xhigh),
+        "max" => Ok(ThinkingLevel::Max),
+        other => Err(ProtocolError::never(
+            "invalid_argument",
+            format!("unknown thinkingLevel: {other} (expected off|minimal|low|medium|high|xhigh|max)"),
+        )),
+    }
+}
+
+async fn dispatch_agent_ext(
+    core: &Arc<Core>,
+    principal: &Principal,
+    name: &str,
+    args: Value,
+) -> ProtocolResult {
+    match name {
+        "agents_update" => {
+            let req: AgentsUpdateArgs = serde_json::from_value(args)
+                .map_err(|e| ProtocolError::never("invalid_argument", e.to_string()))?;
+            if req.name.is_none() && req.emoji.is_none() {
+                return Err(ProtocolError::never(
+                    "invalid_argument",
+                    "agents_update requires at least one of name or emoji",
+                ));
+            }
+            let sid = SessionId::parse(&req.agent_id).ok_or_else(|| {
+                ProtocolError::never("unknownAgent", "No such agent.")
+            })?;
+            check_session_access(core, principal, sid, true)
+                .await
+                .map_err(|_| ProtocolError::never("unknownAgent", "No such agent."))?;
+            let record = ops::describe(core, sid, req.name, req.emoji)
+                .await
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::InvalidInput => {
+                        ProtocolError::never("invalid_argument", e.to_string())
+                    }
+                    std::io::ErrorKind::NotFound => {
+                        ProtocolError::never("unknownAgent", "No such agent.")
+                    }
+                    _ => ProtocolError::never("internal", e.to_string()),
+                })?;
+            let (agent, _) = crate::agents::service::session_record_to_agent(&record);
+            Ok(json!({ "agent": agent }))
+        }
+        "agents_wake" => {
+            let req: AgentsWakeArgs = serde_json::from_value(args)
+                .map_err(|e| ProtocolError::never("invalid_argument", e.to_string()))?;
+            let sid = SessionId::parse(&req.agent_id).ok_or_else(|| {
+                ProtocolError::never("unknownAgent", "No such agent.")
+            })?;
+            check_session_access(core, principal, sid, true)
+                .await
+                .map_err(|_| ProtocolError::never("unknownAgent", "No such agent."))?;
+            let wake_requested = ops::wake(core, sid, None).await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ProtocolError::never("unknownAgent", "No such agent.")
+                } else {
+                    ProtocolError::never("agentUnavailable", e.to_string())
+                }
+            })?;
+            let record = core.catalog.record(sid).ok_or_else(|| {
+                ProtocolError::never("unknownAgent", "No such agent.")
+            })?;
+            let (agent, _) = crate::agents::service::session_record_to_agent(&record);
+            Ok(json!({
+                "agent": agent,
+                "wakeRequested": wake_requested,
+            }))
+        }
+        "agents_models" => {
+            let req: AgentsModelsArgs = serde_json::from_value(args)
+                .map_err(|e| ProtocolError::never("invalid_argument", e.to_string()))?;
+            if let Some(agent_id) = req.agent_id.as_deref() {
+                let sid = SessionId::parse(agent_id).ok_or_else(|| {
+                    ProtocolError::never("unknownAgent", "No such agent.")
+                })?;
+                check_session_access(core, principal, sid, false)
+                    .await
+                    .map_err(|_| ProtocolError::never("unknownAgent", "No such agent."))?;
+                let record = core.catalog.record(sid).ok_or_else(|| {
+                    ProtocolError::never("unknownAgent", "No such agent.")
+                })?;
+                let current = record.pi.as_ref().map(|pi| {
+                    let mut m = Map::new();
+                    if let Some(model) = &pi.model {
+                        m.insert("provider".into(), json!(model.provider));
+                        m.insert("modelId".into(), json!(model.id));
+                    }
+                    m.insert("thinkingLevel".into(), json!(pi.thinking_level.as_str()));
+                    Value::Object(m)
+                });
+                let models = match ops::pi_models(core, sid).await {
+                    Ok(live) if !live.is_empty() => live,
+                    _ => axo_agent::catalog::models(&core.home, record.agent)
+                        .await
+                        .unwrap_or_default(),
+                };
+                let mut out = Map::new();
+                out.insert("harness".into(), json!(record.agent.as_str()));
+                if let Some(cur) = current {
+                    out.insert("current".into(), cur);
+                }
+                out.insert("models".into(), json!(models));
+                return Ok(Value::Object(out));
+            }
+            let harness_raw = req.harness.as_deref().unwrap_or("pi");
+            let kind: axo_agent::AgentKind = harness_raw.parse().map_err(|_| {
+                ProtocolError::never(
+                    "invalid_argument",
+                    format!("unsupported harness: {harness_raw}"),
+                )
+            })?;
+            let models = axo_agent::catalog::models(&core.home, kind)
+                .await
+                .map_err(|_| {
+                    ProtocolError::never(
+                        "agentUnavailable",
+                        format!("could not read model catalog for {harness_raw}"),
+                    )
+                })?;
+            Ok(json!({
+                "harness": kind.as_str(),
+                "models": models,
+            }))
+        }
+        "agents_configure" => {
+            let req: AgentsConfigureArgs = serde_json::from_value(args)
+                .map_err(|e| ProtocolError::never("invalid_argument", e.to_string()))?;
+            let model_pair = match (req.provider.clone(), req.model_id.clone()) {
+                (Some(p), Some(m)) => Some((p, m)),
+                (None, None) => None,
+                _ => {
+                    return Err(ProtocolError::never(
+                        "invalid_argument",
+                        "agents_configure requires both provider and modelId when changing model",
+                    ));
+                }
+            };
+            let thinking = req
+                .thinking_level
+                .as_deref()
+                .map(parse_thinking_level)
+                .transpose()?;
+            if model_pair.is_none() && thinking.is_none() {
+                return Err(ProtocolError::never(
+                    "invalid_argument",
+                    "agents_configure requires model (provider + modelId) or thinkingLevel",
+                ));
+            }
+            let sid = SessionId::parse(&req.agent_id).ok_or_else(|| {
+                ProtocolError::never("unknownAgent", "No such agent.")
+            })?;
+            check_session_access(core, principal, sid, true)
+                .await
+                .map_err(|_| ProtocolError::never("unknownAgent", "No such agent."))?;
+            ops::set_model(core, sid, model_pair.clone(), thinking)
+                .await
+                .map_err(|e| ProtocolError::never("agentUnavailable", e.to_string()))?;
+            let record = core.catalog.record(sid).ok_or_else(|| {
+                ProtocolError::never("unknownAgent", "No such agent.")
+            })?;
+            let (agent, _) = crate::agents::service::session_record_to_agent(&record);
+            let mut applied = Map::new();
+            if let Some((p, m)) = model_pair {
+                applied.insert("provider".into(), json!(p));
+                applied.insert("modelId".into(), json!(m));
+            }
+            if let Some(level) = thinking {
+                applied.insert("thinkingLevel".into(), json!(level.as_str()));
+            }
+            Ok(json!({
+                "agent": agent,
+                "applied": Value::Object(applied),
+            }))
+        }
+        other => Err(ProtocolError::never(
+            "invalid_argument",
+            format!("unknown agent extension tool: {other}"),
         )),
     }
 }

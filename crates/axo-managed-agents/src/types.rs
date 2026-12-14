@@ -133,7 +133,11 @@ pub enum AgentStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Agent {
     pub id: ManagedId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<ManagedId>,
     pub name: AgentName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
     pub harness: ManagedId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

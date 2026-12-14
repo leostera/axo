@@ -88,13 +88,26 @@ export const COMPUTER_USE_TOOL_NAMES = new Set<string>([
   "computer_request_input",
 ]);
 
+export const ELICITATION_TOOL_NAMES = new Set<string>([
+  "elicitation_create",
+]);
+
+export const AGENT_EXT_TOOL_NAMES = new Set<string>([
+  "agents_update",
+  "agents_wake",
+  "agents_models",
+  "agents_configure",
+]);
+
 export const PROTOCOL_TOOL_NAMES = new Set<string>([
   ...TIMERS_TOOL_NAMES,
   ...TERMINALS_TOOL_NAMES,
   ...COMPUTER_USE_TOOL_NAMES,
+  ...ELICITATION_TOOL_NAMES,
+  ...AGENT_EXT_TOOL_NAMES,
 ]);
 
-export type McpProfile = "all" | "timers" | "terminals" | "computer-use";
+export type McpProfile = "all" | "timers" | "terminals" | "computer-use" | "elicitations";
 
 export const TERMINAL_RESOURCE_TEMPLATE = {
   uriTemplate: "terminal://{terminalId}/screen",
@@ -121,6 +134,7 @@ export interface FleetProtocolContext {
 
 const DEFAULT_DEADLINE_MS = 30_000;
 const COMPUTER_INTERACTIVE_DEADLINE_MS = 130_000;
+const ELICITATION_DEADLINE_MS = 315_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -222,6 +236,12 @@ export async function handleFleetProtocolToolCall(
   }
   if (COMPUTER_USE_TOOL_NAMES.has(toolName)) {
     return handleComputerTool(ctx, rpcId, toolName, rawArgs);
+  }
+  if (ELICITATION_TOOL_NAMES.has(toolName)) {
+    return handleElicitationTool(ctx, rpcId, rawArgs);
+  }
+  if (AGENT_EXT_TOOL_NAMES.has(toolName)) {
+    return handleAgentExtTool(ctx, rpcId, toolName, rawArgs);
   }
   return protocolError("invalid_argument", `Unknown protocol tool: ${toolName}`);
 }
@@ -575,6 +595,155 @@ async function handleComputerTool(
       content: [{ type: "text", text: JSON.stringify(extracted.data) }],
       structuredContent: extracted.data,
     };
+  }
+  return protocolSuccess(extracted.data);
+}
+
+// ─── Standard MCP Elicitation (`elicitation_create`) ────────────────────────
+
+async function handleElicitationTool(
+  ctx: FleetProtocolContext,
+  rpcId: string | number | null,
+  rawArgs: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const { host: explicitHost, sessionId: rawSid, ...rest } = rawArgs;
+  let targetHostRef: unknown = explicitHost;
+  let forwardedSid: unknown = rawSid;
+
+  if (typeof rawSid === "string" && rawSid.trim()) {
+    const decoded = ctx.decodeFleetId(rawSid.trim());
+    if (decoded) {
+      targetHostRef = decoded.hostName;
+      forwardedSid = decoded.rawId;
+    }
+  }
+
+  const resolved = resolveTargetHost(ctx, targetHostRef);
+  if ("error" in resolved) return resolved.error;
+  const { host } = resolved;
+
+  const forwardedArgs: Record<string, unknown> = { ...rest };
+  if (forwardedSid !== undefined) forwardedArgs.sessionId = forwardedSid;
+
+  const outcome = await ctx.callHost(
+    host.hostId,
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? "elicitation_create",
+      method: "tools/call",
+      params: { name: "elicitation_create", arguments: forwardedArgs },
+    },
+    ELICITATION_DEADLINE_MS,
+  );
+  const extracted = extractHostToolPayload(outcome);
+  if (!extracted) {
+    return protocolError("target_unavailable", `Host ${host.name} unreachable.`, "afterBackoff");
+  }
+  if (extracted.isError) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+      structuredContent: extracted.data,
+    };
+  }
+  return protocolSuccess(extracted.data);
+}
+
+// ─── Managed Agents v2 extensions (`agents_update`, `agents_wake`, `agents_models`, `agents_configure`) ───
+
+function prefixFleetAgent(
+  hostName: string,
+  agent: unknown,
+  encode: FleetProtocolContext["encodeFleetId"],
+): unknown {
+  if (!isRecord(agent)) return agent;
+  const out: Record<string, unknown> = { ...agent };
+  if (typeof out.id === "string") out.id = encode(hostName, out.id);
+  if (typeof out.sessionId === "string") out.sessionId = encode(hostName, out.sessionId);
+  if (typeof out.workspace === "string") {
+    const cleaned = out.workspace.startsWith("/") ? out.workspace : `/${out.workspace}`;
+    out.workspace = `file://${hostName}${cleaned}`;
+  }
+  return out;
+}
+
+async function handleAgentExtTool(
+  ctx: FleetProtocolContext,
+  rpcId: string | number | null,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (toolName === "agents_models" && typeof rawArgs.agentId !== "string") {
+    const { host: explicitHost, ...forwardedArgs } = rawArgs;
+    const resolved = resolveTargetHost(ctx, explicitHost);
+    if ("error" in resolved) return resolved.error;
+    const { host } = resolved;
+    const outcome = await ctx.callHost(
+      host.hostId,
+      {
+        jsonrpc: "2.0",
+        id: rpcId ?? toolName,
+        method: "tools/call",
+        params: { name: toolName, arguments: forwardedArgs },
+      },
+      DEFAULT_DEADLINE_MS,
+    );
+    const extracted = extractHostToolPayload(outcome);
+    if (!extracted) {
+      return protocolError("agentUnavailable", `Host ${host.name} unreachable.`, "afterBackoff");
+    }
+    if (extracted.isError) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+        structuredContent: extracted.data,
+      };
+    }
+    return protocolSuccess(extracted.data);
+  }
+
+  const rawAgentId = typeof rawArgs.agentId === "string" ? rawArgs.agentId.trim() : "";
+  const decoded = ctx.decodeFleetId(rawAgentId);
+  if (!decoded) {
+    return protocolError("unknownAgent", "No such agent.");
+  }
+  const host = ctx.findHostByRef(decoded.hostName);
+  if (!host || !host.online) {
+    return protocolError("unknownAgent", "No such agent.");
+  }
+
+  const forwardedArgs: Record<string, unknown> = {
+    ...rawArgs,
+    agentId: decoded.rawId,
+  };
+  delete forwardedArgs.host;
+
+  const outcome = await ctx.callHost(
+    host.hostId,
+    {
+      jsonrpc: "2.0",
+      id: rpcId ?? toolName,
+      method: "tools/call",
+      params: { name: toolName, arguments: forwardedArgs },
+    },
+    DEFAULT_DEADLINE_MS,
+  );
+  const extracted = extractHostToolPayload(outcome);
+  if (!extracted) {
+    return protocolError("agentUnavailable", `Host ${host.name} unreachable.`, "afterBackoff");
+  }
+  if (extracted.isError) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(extracted.data) }],
+      structuredContent: extracted.data,
+    };
+  }
+  if (isRecord(extracted.data) && "agent" in extracted.data) {
+    return protocolSuccess({
+      ...extracted.data,
+      agent: prefixFleetAgent(host.name, extracted.data.agent, ctx.encodeFleetId),
+    });
   }
   return protocolSuccess(extracted.data);
 }
@@ -974,8 +1143,98 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
     },
   ];
 
+  const elicitationTools = [
+    {
+      name: "elicitation_create",
+      description:
+        "Ask the human a yes/no confirmation, structured form (requestedSchema), or HTTPS URL prompt on their devices (standard MCP elicitation/create request/result shape; strictly human-only).",
+      inputSchema: {
+        type: "object",
+        required: ["message"],
+        properties: {
+          host: hostProp,
+          sessionId: { ...idSchema, description: "Optional session/agent ID (<host>:<sessionId>) to associate the prompt with." },
+          message: { type: "string", minLength: 1, maxLength: 4_000 },
+          mode: { type: "string", enum: ["form", "url"] },
+          requestedSchema: {
+            type: "object",
+            description: "Flat JSON Schema object of primitive fields (string/number/integer/boolean, max 16 fields) for mode=\"form\".",
+          },
+          url: {
+            type: "string",
+            minLength: 8,
+            maxLength: 2_048,
+            description: "Strict https:// URL for out-of-band human action (mode=\"url\").",
+          },
+          title: { type: "string", minLength: 1, maxLength: 120 },
+          timeoutMs: { type: "integer", minimum: 1_000, maximum: 300_000 },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const agentExtTools = [
+    {
+      name: "agents_update",
+      description: "Update a managed agent's title (name) and/or emoji (<host>:<agentId>).",
+      inputSchema: {
+        type: "object",
+        required: ["agentId"],
+        properties: {
+          agentId: idSchema,
+          name: { type: "string", minLength: 1, maxLength: 80 },
+          emoji: { type: "string", minLength: 1, maxLength: 16 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "agents_wake",
+      description: "Wake a dormant managed agent harness (<host>:<agentId>) without sending a prompt or interrupting an active turn.",
+      inputSchema: {
+        type: "object",
+        required: ["agentId"],
+        properties: { agentId: idSchema },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "agents_models",
+      description: "List available providers, models, thinking levels, and current model selection for a managed agent (<host>:<agentId>) or a host's harness.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          host: hostProp,
+          agentId: idSchema,
+          harness: { type: "string", minLength: 1, maxLength: 64 },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "agents_configure",
+      description: "Switch a managed agent's live model (provider + modelId) and/or thinkingLevel (<host>:<agentId>).",
+      inputSchema: {
+        type: "object",
+        required: ["agentId"],
+        properties: {
+          agentId: idSchema,
+          provider: { type: "string", minLength: 1, maxLength: 128 },
+          modelId: { type: "string", minLength: 1, maxLength: 256 },
+          thinkingLevel: {
+            type: "string",
+            enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+
   if (profile === "timers") return timersTools;
   if (profile === "terminals") return terminalsTools;
   if (profile === "computer-use") return computerTools;
-  return [...timersTools, ...terminalsTools, ...computerTools];
+  if (profile === "elicitations") return elicitationTools;
+  return [...timersTools, ...terminalsTools, ...computerTools, ...elicitationTools, ...agentExtTools];
 }

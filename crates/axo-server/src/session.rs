@@ -649,6 +649,40 @@ impl Session {
         Ok(self.record())
     }
 
+    pub(crate) async fn describe(
+        &mut self,
+        name: Option<String>,
+        emoji: Option<String>,
+    ) -> io::Result<SessionRecord> {
+        if let Some(ref title) = name
+            && !record::valid_session_title(title)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Session name must be between 1 and 80 characters",
+            ));
+        }
+        if let Some(ref sym) = emoji
+            && !record::valid_session_emoji(sym)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Session emoji must be 1-16 non-whitespace characters",
+            ));
+        }
+        let id = self.id;
+        if let Some(title) = name {
+            self.write(move |database| axo_store::set_manual_session_name(database, id, &title))
+                .await?;
+        }
+        if let Some(sym) = emoji {
+            self.write(move |database| axo_store::describe_session(database, id, None, Some(&sym)))
+                .await?;
+        }
+        self.publish();
+        Ok(self.record())
+    }
+
     fn running(&self, shell_id: ShellId) -> io::Result<&Running> {
         self.panes.get(&shell_id).ok_or_else(|| not_open("shell"))
     }

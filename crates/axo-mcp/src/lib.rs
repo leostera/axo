@@ -109,6 +109,11 @@ const PROTOCOL_TOOLS: &[&str] = &[
     "computer_act",
     "computer_run_steps",
     "computer_request_input",
+    "elicitation_create",
+    "agents_update",
+    "agents_wake",
+    "agents_models",
+    "agents_configure",
 ];
 
 fn is_managed_agent_tool(name: &str) -> bool {
@@ -736,6 +741,8 @@ const TOOLS: &[Tool] = &[
                 "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 },
                 "harness": { "type": "string" },
                 "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "emoji": { "type": "string", "minLength": 1, "maxLength": 16 },
+                "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
                 "model": { "type": "string" },
                 "instructions": { "type": "string", "maxLength": 100000 },
                 "workspace": { "type": "string" }
@@ -1394,6 +1401,88 @@ const TOOLS: &[Tool] = &[
         destructive: true,
     },
     Tool {
+        name: "elicitation_create",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Ask the human a yes/no confirmation, structured form (requestedSchema), or HTTPS URL prompt on their devices (standard MCP elicitation/create shape; strictly human-only).",
+        properties: || {
+            json!({
+                "message": { "type": "string", "minLength": 1, "maxLength": 4000 },
+                "mode": { "type": "string", "enum": ["form", "url"] },
+                "requestedSchema": { "type": "object" },
+                "url": { "type": "string", "minLength": 8, "maxLength": 2048 },
+                "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 300000 }
+            })
+        },
+        required: &["message"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "agents_update",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Update a managed agent's title (name) and/or emoji (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "emoji": { "type": "string", "minLength": 1, "maxLength": 16 }
+            })
+        },
+        required: &["agentId"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "agents_wake",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Wake a dormant managed agent harness without sending a prompt or interrupting an active turn (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string", "minLength": 1, "maxLength": 128 }
+            })
+        },
+        required: &["agentId"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
+        name: "agents_models",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "List available providers, models, thinking levels, and current model selection for an agent or harness (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "harness": { "type": "string", "minLength": 1, "maxLength": 64 }
+            })
+        },
+        required: &[],
+        output: None,
+        read_only: true,
+        destructive: false,
+    },
+    Tool {
+        name: "agents_configure",
+        method: Some(method::MCP_PROTOCOL_CALL),
+        description: "Switch a managed agent's live model (provider + modelId) and/or thinkingLevel (dev.leostera.mcp/managed-agents).",
+        properties: || {
+            json!({
+                "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "provider": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "modelId": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "thinkingLevel": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] }
+            })
+        },
+        required: &["agentId"],
+        output: None,
+        read_only: false,
+        destructive: false,
+    },
+    Tool {
         name: COMPUTER,
         method: None,
         description: "Sees and operates the apps on this Mac, in the background where the app allows it (no focus change, no pointer movement). `tool` is one of the computer tools (see `computer_tools`) and `args` its input, e.g. { tool: \"get_window_state\", args: { pid, window_id, query: \"button\" } } returns the window's elements (row [N] is element_token \"<snapshot_id>:N\") and a screenshot; { tool: \"run_steps\", args: { pid, window_id, steps: [{ tool: \"click\", args: { role: \"AXButton\", name: \"Send\" } }], observe: {} } } acts and reports what changed. This acts as the person in their real apps: an action that may be destructive or hard to undo is checked on this Mac and, if flagged, the person is asked on their own devices first (up to 5 minutes); it runs only if they allow it. Pass `confirm: true` to have them asked whatever the check says. Nothing you pass can approve for them. For a password, login or one-time code call { tool: \"request_input\", args: { pid, window_id, fields: [{ kind: \"email\" }, { kind: \"password\" }], submit: \"Sign in\" } }: the person fills it in on their own device and you get only a receipt. On Linux use request_input with { target: { kind: \"sudo\", argv: [\"/absolute/program\", ...] } } instead: an explicitly approved noninteractive sudo invocation returns only an exit receipt, with no password or command output. Linux GUI forms also accept pid/window_id/fields, using 64-bit AT-SPI accessibility handles rather than compositor IDs. Unsupported or unconfirmed edits fail without keyboard/clipboard fallback. After GUI fills, screenshots are withheld and text redaction survives restarts. Existing terminal prompts remain unsupported.",
@@ -1694,7 +1783,7 @@ impl McpServer {
         if is_protocol_tool(tool.name) {
             let timeout = if matches!(
                 tool.name,
-                "computer_act" | "computer_run_steps" | "computer_request_input"
+                "computer_act" | "computer_run_steps" | "computer_request_input" | "elicitation_create"
             ) {
                 Duration::from_secs(330)
             } else {

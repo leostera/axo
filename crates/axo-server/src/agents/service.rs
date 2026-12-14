@@ -50,6 +50,8 @@ pub(crate) struct CreateParams {
     pub(crate) idempotency_key: String,
     pub(crate) harness: String,
     pub(crate) name: Option<String>,
+    pub(crate) emoji: Option<String>,
+    pub(crate) session_id: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) instructions: Option<String>,
     pub(crate) workspace: Option<String>,
@@ -171,7 +173,7 @@ fn clamp_agent_name(raw: &str, fallback_id: &str) -> AgentName {
         .expect("fallback agent id is a valid name")
 }
 
-fn session_record_to_agent(record: &SessionRecord) -> (Agent, i64) {
+pub(crate) fn session_record_to_agent(record: &SessionRecord) -> (Agent, i64) {
     let id_str = record.id.to_string();
     let display = record.manual_name.as_deref().unwrap_or(&record.name);
     let sort_ts = record.last_message_at.unwrap_or(record.created_at);
@@ -180,9 +182,12 @@ fn session_record_to_agent(record: &SessionRecord) -> (Agent, i64) {
         .as_ref()
         .and_then(|pi| pi.model.as_ref())
         .map(|m| format!("{}/{}", m.provider, m.id));
+    let id = ManagedId::parse(id_str.clone()).expect("UUID is valid ManagedId");
     let agent = Agent {
-        id: ManagedId::parse(id_str.clone()).expect("UUID is valid ManagedId"),
+        id: id.clone(),
+        session_id: Some(id),
         name: clamp_agent_name(display, &id_str),
+        emoji: record.emoji.clone(),
         harness: harness_id(record.agent),
         model,
         status: open_session_status(record),
@@ -202,9 +207,12 @@ fn archived_record_to_agent(record: &ArchivedSessionRecord) -> (Agent, i64) {
         .last_message_at
         .or(record.archived_at)
         .unwrap_or(0);
+    let id = ManagedId::parse(id_str.clone()).expect("UUID is valid ManagedId");
     let agent = Agent {
-        id: ManagedId::parse(id_str.clone()).expect("UUID is valid ManagedId"),
+        id: id.clone(),
+        session_id: Some(id),
         name: clamp_agent_name(display, &id_str),
+        emoji: None,
         harness: ManagedId::parse("pi").expect("static harness id"),
         model: None,
         status: AgentStatus::Archived,
@@ -605,27 +613,62 @@ pub(crate) async fn create(
         }
     }
 
-    let record = sessions::create_in(
-        core,
-        folder,
-        sessions::Transcript::New,
-        session_name,
-        agent_kind,
-    )
-    .await
-    .map_err(|e| {
-        let missing_harness = e.kind() == std::io::ErrorKind::NotFound
-            || e.get_ref()
-                .and_then(|inner| inner.downcast_ref::<axo_agent::discovery::DiscoveryError>())
-                .is_some()
-            || e.to_string().contains("is not installed");
-        let code = if missing_harness {
-            ErrorCode::AgentUnavailable
-        } else {
-            ErrorCode::Internal
-        };
-        ManagedError::new(code, e.to_string())
-    })?;
+    let record = if let Some(raw_sid) = params.session_id.as_deref() {
+        let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
+            ManagedError::new(ErrorCode::Unsupported, format!("invalid sessionId: {raw_sid}"))
+        })?;
+        // Verify visibility before attaching compute to an existing durable session log.
+        let owner = core
+            .store
+            .read(move |db| axo_store::find_agent_owner_by_session(db, target_sid))
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
+            .map(|row| row.principal);
+        check_visible(principal, owner.as_ref())?;
+        sessions::attach_compute(
+            core,
+            target_sid,
+            agent_kind,
+            session_name.as_ref().map(|n| n.as_str().to_owned()),
+        )
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                ManagedError::new(ErrorCode::UnknownAgent, format!("unknown sessionId: {raw_sid}"))
+            }
+            _ => ManagedError::new(ErrorCode::Internal, e.to_string()),
+        })?
+    } else {
+        sessions::create_in(
+            core,
+            folder,
+            sessions::Transcript::New,
+            session_name,
+            agent_kind,
+        )
+        .await
+        .map_err(|e| {
+            let missing_harness = e.kind() == std::io::ErrorKind::NotFound
+                || e.get_ref()
+                    .and_then(|inner| inner.downcast_ref::<axo_agent::discovery::DiscoveryError>())
+                    .is_some()
+                || e.to_string().contains("is not installed");
+            let code = if missing_harness {
+                ErrorCode::AgentUnavailable
+            } else {
+                ErrorCode::Internal
+            };
+            ManagedError::new(code, e.to_string())
+        })?
+    };
+
+    let record = if let Some(emoji) = params.emoji.clone() {
+        ops::describe(core, record.id, None, Some(emoji))
+            .await
+            .unwrap_or(record)
+    } else {
+        record
+    };
 
     let owner_result = {
         let principal = principal.clone();

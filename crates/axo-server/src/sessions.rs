@@ -823,6 +823,55 @@ pub(crate) async fn close(core: &Core, session_id: SessionId) -> io::Result<()> 
         .await
 }
 
+/// Attaches live agent + terminal compute to an existing log-only or archived session.
+/// If the session is already open in `core.registry`, returns its current record without restarting.
+pub(crate) async fn attach_compute(
+    core: &Arc<Core>,
+    session_id: SessionId,
+    agent: axo_protocol::agent::AgentKind,
+    name_override: Option<String>,
+) -> io::Result<SessionRecord> {
+    if let Ok(existing) = handle(core, session_id) {
+        return existing.with(|session| session.record()).await;
+    }
+    let _reopening = Reopening::begin(core, session_id)?;
+    let _ = crate::relay_host::restore_transcript(
+        core,
+        crate::relay_host::TranscriptRequest::Session(session_id),
+    )
+    .await;
+    if core.is_stopping() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Axod is shutting down",
+        ));
+    }
+    if let Ok(existing) = handle(core, session_id) {
+        return existing.with(|session| session.record()).await;
+    }
+    let pane_id = new_uuid_v4()?;
+    let split_id = new_uuid_v4()?;
+    let stored = core
+        .store
+        .call(move |database| {
+            axo_store::attach_compute_to_session(
+                database,
+                session_id,
+                agent,
+                name_override.as_deref(),
+                &pane_id,
+                &split_id,
+            )
+        })
+        .await?;
+    let (waiter, started) = oneshot::channel();
+    let handle = session::open(core, stored, PiStart::Now, Some(waiter)).await?;
+    if let Err(error) = wait_for_start(started).await {
+        log::warn!("event=session.attach_compute_unavailable session_id={session_id} reason={error}");
+    }
+    handle.with(|session| session.record()).await
+}
+
 /// Records the latest client's viewport and sizes every pane no client is attached to.
 pub(crate) async fn set_viewport(core: &Core, viewport: Viewport) -> io::Result<()> {
     if *core.viewport.borrow() == Some(viewport) {

@@ -31,6 +31,17 @@ pub(crate) async fn rename(core: &Core, id: SessionId, name: String) -> io::Resu
         .await?
 }
 
+pub(crate) async fn describe(
+    core: &Core,
+    id: SessionId,
+    name: Option<String>,
+    emoji: Option<String>,
+) -> io::Result<SessionRecord> {
+    handle(core, id)?
+        .call(move |session| Box::pin(session.describe(name, emoji)))
+        .await?
+}
+
 pub(crate) async fn create_shell(core: &Core, id: SessionId) -> io::Result<ShellRecord> {
     handle(core, id)?
         .call(|session| Box::pin(session.create_shell()))

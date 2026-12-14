@@ -203,16 +203,18 @@ export async function serveAccountManagedAgentsMcp(
             ? { [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES }
             : profile === "computer-use"
               ? { [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES }
-              : {
-                  [EXTENSION_ID]: caps,
-                  [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
-                  [TASKS_EXTENSION_ID]: {},
-                  [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
-                  [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
-                  [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
-                  [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
-                  [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
-                };
+              : profile === "elicitations"
+                ? {}
+                : {
+                    [EXTENSION_ID]: caps,
+                    [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
+                    [TASKS_EXTENSION_ID]: {},
+                    [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
+                    [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
+                    [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
+                    [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
+                    [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
+                  };
       return jsonRpcResult(body.id, {
         protocolVersion,
         capabilities: {
@@ -456,7 +458,8 @@ async function handleAccountToolCall(
       profile === "all" ||
       (profile === "timers" && toolName.startsWith("timers_")) ||
       (profile === "terminals" && toolName.startsWith("terminals_")) ||
-      (profile === "computer-use" && toolName.startsWith("computer_"));
+      (profile === "computer-use" && toolName.startsWith("computer_")) ||
+      (profile === "elicitations" && toolName === "elicitation_create");
     if (!allowedByProfile) {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
@@ -623,7 +626,29 @@ async function handleFleetAgentsCreate(
   const parsedWorkspace = parseWorkspaceTarget(rawWorkspace, hosts);
 
   let target: ResolvedHost | null = null;
-  if (parsedWorkspace.hostQuery !== null) {
+  let forwardedSessionId: string | undefined;
+  if (typeof args.sessionId === "string" && args.sessionId.trim()) {
+    const decodedSid = decodeFleetId(args.sessionId.trim());
+    if (decodedSid) {
+      forwardedSessionId = decodedSid.rawId;
+      target = findHostByRef(hosts, decodedSid.hostName);
+      if (!target) {
+        return jsonRpcResult(
+          rpcId,
+          managedAgentsErrorResult("unknownAgent", `Unknown sessionId "${args.sessionId}".`, "never"),
+        );
+      }
+      if (!target.online) {
+        return jsonRpcResult(
+          rpcId,
+          managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is currently offline.`, "safe"),
+        );
+      }
+    } else {
+      forwardedSessionId = args.sessionId.trim();
+    }
+  }
+  if (!target && parsedWorkspace.hostQuery !== null) {
     target = findHostByRef(hosts, parsedWorkspace.hostQuery);
     if (!target) {
       const names = hosts.map((h) => h.name).join(", ") || "none";
@@ -646,7 +671,7 @@ async function handleFleetAgentsCreate(
         ),
       );
     }
-  } else {
+  } else if (!target) {
     target = await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx);
     if (!target) {
       return jsonRpcResult(
@@ -661,6 +686,9 @@ async function handleFleetAgentsCreate(
   }
 
   const forwardedArgs: Record<string, unknown> = { ...args };
+  if (forwardedSessionId !== undefined) {
+    forwardedArgs.sessionId = forwardedSessionId;
+  }
   if (parsedWorkspace.workspace !== undefined) {
     forwardedArgs.workspace = parsedWorkspace.workspace;
   } else {
@@ -1342,6 +1370,7 @@ export function decodeFleetId(fleetId: string): { hostName: string; rawId: strin
 function rewriteAgentForFleet(hostName: string, agent: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...agent };
   if (typeof out.id === "string") out.id = encodeFleetId(hostName, out.id);
+  if (typeof out.sessionId === "string") out.sessionId = encodeFleetId(hostName, out.sessionId);
   if (typeof out.workspace === "string") out.workspace = formatFleetWorkspace(hostName, out.workspace);
   return out;
 }
@@ -1580,13 +1609,15 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
     {
       name: "agents_create",
       description:
-        "Create a new managed agent on a machine in this Axo account. Pass workspace as file://<host>/<path> (e.g. file://old_macbook_pro/tmp) to select a specific machine from hosts_list, or a plain path / omit to use the default online machine.",
+        "Create a new managed agent on a machine in this Axo account, or attach compute to an existing durable session log by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> (e.g. file://old_macbook_pro/tmp) to select a specific machine from hosts_list.",
       inputSchema: {
         type: "object",
         properties: {
           idempotencyKey: keySchema,
           harness: idSchema,
           name: { type: "string", minLength: 1, maxLength: 80 },
+          emoji: { type: "string", minLength: 1, maxLength: 16 },
+          sessionId: idSchema,
           model: { type: "string", minLength: 1 },
           instructions: { type: "string", maxLength: 100_000 },
           workspace: { type: "string", minLength: 1 },

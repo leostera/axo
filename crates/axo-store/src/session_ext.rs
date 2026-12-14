@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 
 use axo_managed_agents::sessions::{SessionParent, SessionRelation};
 use axo_managed_agents::{Fingerprint, ManagedId};
-use axo_protocol::SessionId;
+use axo_protocol::{agent::AgentKind, Layout, SessionId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::rows::unix_timestamp;
+use crate::rows::{inserted_shell_id, unix_timestamp};
+use crate::sessions::{StoredSession, read_open_sessions, write_session_layout};
+use crate::shells::insert_terminal_shell;
 
 /// Stored lineage and labels for a session (`session_metadata`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -452,4 +454,88 @@ pub fn ensure_session_transcript_path(
         )
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+/// Attaches live compute panes (agent + terminal + default side-by-side layout) to an existing
+/// log-only or archived session in one transaction, returning the ready `StoredSession`.
+pub fn attach_compute_to_session(
+    database: &mut Connection,
+    session_id: SessionId,
+    agent: AgentKind,
+    name_override: Option<&str>,
+    pane_id: &str,
+    split_id: &str,
+) -> io::Result<StoredSession> {
+    let sid = session_id.to_string();
+    let tx = database.transaction().map_err(io::Error::other)?;
+    let initial_pwd: PathBuf = tx
+        .query_row(
+            "SELECT initial_pwd FROM sessions WHERE id = ?",
+            params![&sid],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session does not exist"))?;
+
+    tx.execute(
+        "UPDATE sessions
+         SET state = 'open',
+             archived_at = NULL,
+             termination_reason = NULL,
+             agent = ?1,
+             name = COALESCE(?2, name),
+             manual_name = COALESCE(?2, manual_name)
+         WHERE id = ?3",
+        params![agent.as_str(), name_override, &sid],
+    )
+    .map_err(io::Error::other)?;
+
+    // Reopen any previously archived session-close panes, or create fresh panes for a log-only session.
+    let open_shells: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM shells WHERE session_id = ? AND state = 'open'",
+            params![&sid],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    if open_shells == 0 {
+        let reopened = tx
+            .execute(
+                "UPDATE shells
+                 SET state = 'open', archived_at = NULL, termination_reason = NULL
+                 WHERE session_id = ? AND state = 'archived' AND termination_reason = 'explicit_close'",
+                params![&sid],
+            )
+            .map_err(io::Error::other)?;
+        if reopened == 0 {
+            tx.execute(
+                "INSERT INTO shells (session_id, initial_pwd, state, created_at, role, pane_id)
+                 VALUES (?, ?, 'open', ?, 'pi', ?)",
+                params![
+                    &sid,
+                    initial_pwd.to_string_lossy().as_ref(),
+                    unix_timestamp(),
+                    pane_id,
+                ],
+            )
+            .map_err(io::Error::other)?;
+            let pi = inserted_shell_id(&tx)?;
+            let terminal = insert_terminal_shell(&tx, session_id, &initial_pwd)?;
+            let layout = Layout::side_by_side(pi, terminal, split_id.to_owned())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            write_session_layout(&tx, session_id, &layout)?;
+        }
+    }
+    tx.commit().map_err(io::Error::other)?;
+    read_open_sessions(database)?
+        .into_iter()
+        .find(|record| record.id == session_id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "attached Session record is missing",
+            )
+        })
 }

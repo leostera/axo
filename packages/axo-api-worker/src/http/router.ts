@@ -140,6 +140,15 @@ app.all("/mcp/computer-use", context =>
     "computer-use",
   ),
 );
+app.all("/mcp/elicitations", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    "elicitations",
+  ),
+);
 
 app.all("/api/auth/cloudflare/start", context =>
   startLogin(

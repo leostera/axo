@@ -797,5 +797,30 @@ fn timers_terminals_and_computer_protocols_work_over_local_mcp() {
     );
     let _ = mcp.err("computer_run_steps", json!({ "steps": [] }));
     let _ = mcp.err("computer_request_input", json!({ "target": { "kind": "unknown" } }));
+
+    // 4. Standard MCP Elicitation tool (`elicitation_create`) & Managed Agents v2 tools.
+    let _ = mcp.err(
+        "elicitation_create",
+        json!({ "message": "bad url", "mode": "url", "url": "http://insecure.example" }),
+    );
+    let updated = mcp.ok(
+        "agents_update",
+        json!({ "agentId": &id, "name": "updated-via-mcp", "emoji": "🚀" }),
+    );
+    assert_eq!(updated["agent"]["name"], "updated-via-mcp");
+    assert_eq!(updated["agent"]["emoji"], "🚀");
+    assert_eq!(updated["agent"]["sessionId"], id);
+
+    let woke = mcp.ok("agents_wake", json!({ "agentId": &id }));
+    assert_eq!(woke["agent"]["id"], id);
+
+    let models = mcp.ok("agents_models", json!({ "agentId": &id }));
+    assert_eq!(models["harness"], "pi");
+    assert!(models["models"].is_array());
+
+    let _ = mcp.err(
+        "agents_configure",
+        json!({ "agentId": &id, "thinkingLevel": "not-a-level" }),
+    );
 }
 

@@ -315,6 +315,11 @@ fn unbound_mcp_advertises_extension_and_runs_end_to_end_lifecycle() {
             "computer_act",
             "computer_run_steps",
             "computer_request_input",
+            "elicitation_create",
+            "agents_update",
+            "agents_wake",
+            "agents_models",
+            "agents_configure",
         ],
         "{tools:?}"
     );

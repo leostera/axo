@@ -42,7 +42,10 @@ pub fn record_agent_owner(
     database
         .execute(
             "INSERT INTO agent_owners (session_id, principal, idempotency_key, fingerprint, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+                idempotency_key = COALESCE(agent_owners.idempotency_key, excluded.idempotency_key),
+                fingerprint = COALESCE(agent_owners.fingerprint, excluded.fingerprint)",
             params![
                 session_id.to_string(),
                 principal.canonical_key(),

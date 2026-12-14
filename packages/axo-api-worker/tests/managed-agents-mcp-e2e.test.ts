@@ -1166,9 +1166,29 @@ test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, an
       "computer_act",
       "computer_run_steps",
       "computer_request_input",
+      "elicitation_create",
+      "agents_update",
+      "agents_wake",
+      "agents_models",
+      "agents_configure",
     ]) {
       assert.ok(toolNames.has(expected), `expected ${expected} in /mcp tools/list`);
     }
+
+    // Focused profile endpoint /mcp/elicitations exposes only hosts_list + elicitation_create.
+    const elicitProfileResp = await fetch(`${accountMcpUrl}/elicitations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...primary.headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "profile-elicit", method: "tools/list", params: {} }),
+    });
+    assert.equal(elicitProfileResp.status, 200);
+    const elicitProfileJson = (await elicitProfileResp.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    assert.deepEqual(
+      elicitProfileJson.result.tools.map((t) => t.name).sort(),
+      ["elicitation_create", "hosts_list"],
+    );
 
     // Focused profile endpoint /mcp/timers exposes only hosts_list + timers_* tools.
     const timersProfileResp = await fetch(`${accountMcpUrl}/timers`, {
@@ -1305,6 +1325,63 @@ test("KeystoneDB 0.4.0 durable offline inbox, qlen cap, cancel-before-pickup, an
     assert.equal(bypassResult.isError, true);
     assert.equal(bypassResult.structuredContent?.error?.code, "invalid_argument");
 
+    // 4. Managed Agents v2: sessionId composition, agents_update, agents_wake, agents_models, agents_configure, elicitation_create.
+    const logSession = (await callSessionOk("sessions_create", {
+      idempotencyKey: `compose-sess-${Date.now()}`,
+      name: "Composed session",
+      workspace: `file://${fleetHost}/tmp`,
+      entries: [{ kind: "user", text: "Pre-seeded log entry" }],
+    })) as { session: { id: string } };
+
+    const attachedAgent = (await callSessionOk("agents_create", {
+      idempotencyKey: `compose-attach-${Date.now()}`,
+      harness: "pi",
+      sessionId: logSession.session.id,
+      emoji: "🧪",
+    })) as { agent: { id: string; sessionId: string; emoji?: string } };
+    assert.equal(attachedAgent.agent.id, logSession.session.id);
+    assert.equal(attachedAgent.agent.sessionId, logSession.session.id);
+    assert.equal(attachedAgent.agent.emoji, "🧪");
+
+    const updatedAgent = (await callSessionOk("agents_update", {
+      agentId: attachedAgent.agent.id,
+      name: "Composed & Renamed",
+      emoji: "🚀",
+    })) as { agent: { id: string; sessionId: string; name: string; emoji?: string } };
+    assert.equal(updatedAgent.agent.name, "Composed & Renamed");
+    assert.equal(updatedAgent.agent.emoji, "🚀");
+    assert.equal(updatedAgent.agent.sessionId, attachedAgent.agent.id);
+
+    const wokenAgent = (await callSessionOk("agents_wake", {
+      agentId: attachedAgent.agent.id,
+    })) as { agent: { id: string }; wakeRequested: boolean };
+    assert.equal(wokenAgent.agent.id, attachedAgent.agent.id);
+    assert.equal(typeof wokenAgent.wakeRequested, "boolean");
+
+    const listedModels = (await callSessionOk("agents_models", {
+      agentId: attachedAgent.agent.id,
+    })) as { harness: string; models: unknown[] };
+    assert.equal(listedModels.harness, "pi");
+    assert.ok(Array.isArray(listedModels.models));
+
+    const badCfgResp = await mcpRpc("tools/call", {
+      name: "agents_configure",
+      arguments: { agentId: attachedAgent.agent.id, thinkingLevel: "invalid-level" },
+    });
+    assert.equal((badCfgResp.result as { isError?: boolean }).isError, true);
+
+    const badElicitResp = await mcpRpc("tools/call", {
+      name: "elicitation_create",
+      arguments: {
+        sessionId: attachedAgent.agent.id,
+        message: "Open insecure link",
+        mode: "url",
+        url: "http://insecure.example",
+      },
+    });
+    assert.equal((badElicitResp.result as { isError?: boolean }).isError, true);
+
+    await callSessionOk("agents_delete", { agentId: attachedAgent.agent.id, mode: "archive" });
     await callSessionOk("agents_delete", { agentId: targetSessionId, mode: "archive" });
   } finally {
     await otherClient?.close().catch(() => {});
