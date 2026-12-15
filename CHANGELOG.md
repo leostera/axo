@@ -8,6 +8,12 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.122 (Mac app build 391, axod 136)
+
+- Added ambient kernel-verified `SUDO_ASKPASS` (`axo-askpass` helper + `~/.axo/server/shims/sudo` + macOS `zdotdir` bootstrap) across macOS and Linux sessions so unexpected `sudo` prompts inside running shells or agent commands pause cleanly, raise an HPKE-sealed password card on Mac, Web, and iPhone, and hand the zeroized password directly to verified `/usr/bin/sudo` without ever exposing secrets to the PTY, agent, or cloud relay.
+- Direct invocation of `$SUDO_ASKPASS` without a verified root setuid `/usr/bin/sudo` parent and private pipe/socket stdout is rejected at the kernel boundary with zero output and no elicitation card; Ctrl-C or command exit immediately withdraws the pending card.
+- Mac app, `axod`/`axo` CLI, `axo-askpass`, and headless Linux (`starbase_2`) are updated; `axo.leostera.dev` web/API/relay, Windows, iPhone/iPad, and Watch are unchanged and are not republished.
+
 ## 0.121 (Mac app build 390, axod 135)
 
 - Fixed `axod` relay deadlock when resolving MCP elicitations: `axo.elicitation.resolve` now executes immediately instead of queueing behind serial `HostRequest::Call`, and `axo.remote.mcp` runs on bounded concurrent tasks (64 permits).
