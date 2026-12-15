@@ -1,29 +1,55 @@
-# MCP specifications under `dev.leostera.mcp`
+# MCP extensions under `dev.leostera.mcp`
 
-Specifications published under the `dev.leostera.mcp/` namespace (`mcp.leostera.dev`). They are unofficial and are not endorsed by MCP's maintainers.
+Specifications and MCP TypeScript SDK (`@modelcontextprotocol/server@2.5+` / `@modelcontextprotocol/client@2.5+`) extensions published under the `dev.leostera.mcp/` namespace (`mcp.leostera.dev`). They are unofficial and are not endorsed by MCP's maintainers.
 
-## MCP Extensions
+## Extensions
 
-Protocol-level [MCP](https://modelcontextprotocol.io) extensions ([SEP-2133](https://modelcontextprotocol.io/seps/2133-extensions)), negotiated under `capabilities.extensions`:
+Every directory below implements the [MCP Extensions framework](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/advanced/extensions.md) (`ServerExtension` & `ClientExtension` via `{ id, setup(ctx) }`, negotiated under `capabilities.extensions`), backed by executable Zod 4 schemas and generated JSON Schema 2020-12 bundles:
 
-| Extension | Status | What |
-| --- | --- | --- |
-| [`dev.leostera.mcp/sessions`](sessions/) | Draft | Durable append-only session logs: list, read, append, search, fork, merge, rebase, redact, translate, archive and share. |
-| [`dev.leostera.mcp/managed-agents`](managed-agents/) | Draft | Create, prompt, observe and stop durable agents hosted by an MCP server. |
+| Extension | ID | Factory | What |
+| --- | --- | --- | --- |
+| [`managed-agents`](managed-agents/) | `dev.leostera.mcp/managed-agents` | `managedAgentsExtension` | Create, prompt, observe, cancel, and delete durable agents. |
+| [`sessions`](sessions/) | `dev.leostera.mcp/sessions` | `sessionsExtension` | Durable append-only session logs: list, read, append, search, fork, merge, rebase, redact, translate, archive, and share. |
+| [`timers`](timers/) | `dev.leostera.mcp/timers` | `timersExtension` | One-shot (`after`) and recurring (`interval`) delayed message timers with owner isolation and no catch-up bursts. |
+| [`terminals`](terminals/) | `dev.leostera.mcp/terminals` | `terminalsExtension` | Interactive PTY management (7 tools + optional `terminal://{terminalId}/screen` resource template). |
+| [`computer-use`](computer-use/) | `dev.leostera.mcp/computer-use` | `computerUseExtension` | Accessibility-first, human-gated desktop automation with an out-of-band zero-secret input side channel. |
 
-## MCP Server Protocols
+## Usage with the MCP TypeScript SDK (v2.5+)
 
-Reusable server-side tool contracts and wire schemas built on standard MCP `tools/list` and `tools/call`. Any MCP server may implement one of these contracts so any MCP client or agent can drive it programmatically without product-specific adapters:
+```ts
+import { McpServer } from "@modelcontextprotocol/server";
+import { Client } from "@modelcontextprotocol/client";
+import {
+  managedAgentsExtension,
+  managedAgentsClientExtension,
+  createManagedAgentsClient,
+  timersExtension,
+  terminalsExtension,
+} from "./index.ts";
 
-| Protocol | Status | What |
-| --- | --- | --- |
-| [`dev.leostera.mcp/timers`](timers/) | Draft | One-shot (`after`) and recurring (`interval`) delayed message timers with owner isolation and no catch-up bursts. |
-| [`dev.leostera.mcp/terminals`](terminals/) | Draft | Interactive PTY management: list, create, write, read screen/scrollback, resize, signal, and close. |
-| [`dev.leostera.mcp/computer-use`](computer-use/) | Draft | Accessibility-first, human-gated desktop automation with an out-of-band zero-secret input side channel. |
+const server = new McpServer(
+  { name: "my-hub", version: "1.0.0" },
+  {
+    extensions: [
+      managedAgentsExtension({ capabilities: managedAgentsCaps, backend: managedAgentsBackend }),
+      timersExtension({ capabilities: timersCaps, backend: timersBackend }),
+      terminalsExtension({ capabilities: terminalsCaps, backend: terminalsBackend }),
+    ],
+  },
+);
+
+const client = new Client(
+  { name: "my-client", version: "1.0.0" },
+  { extensions: [managedAgentsClientExtension()] },
+);
+
+const agents = createManagedAgentsClient(client);
+const { agents: list } = await agents.list();
+```
 
 ## Conventions
 
-- Each specification has `specification/draft/<name>.md`, executable Zod schemas in `schema/draft/schema.ts`, and a generated JSON Schema 2020-12 bundle `schema/draft/<name>.schema.json`.
+- Each extension has `specification/draft/<name>.md`, executable Zod schemas in `schema/draft/schema.ts`, a generated JSON Schema 2020-12 bundle `schema/draft/<name>.schema.json`, and SDK extension adapters in `extension.ts` / `index.ts`.
 - Once released, dated snapshots live under `specification/<YYYY-MM-DD>/` and never change.
 - A breaking change gets a new identifier (`…-v2`).
 - Identifiers name the protocol, never a product: any server or client may implement them.

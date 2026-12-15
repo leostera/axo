@@ -1,0 +1,137 @@
+/**
+ * MCP TypeScript SDK (v2.5+) ServerExtension & ClientExtension for
+ * `dev.leostera.mcp/managed-agents`.
+ */
+import type { Client, ClientExtension } from "@modelcontextprotocol/client";
+import type { JSONObject, ServerExtension } from "@modelcontextprotocol/server";
+import {
+  createToolClient,
+  createToolClientExtension,
+  createToolServerExtension,
+  McpExtensionError,
+  type ExtensionBackend,
+  type ToolSpecMap,
+} from "../shared/extension.ts";
+import {
+  EXTENSION_ID,
+  ExtensionSettingsSchema,
+  TOOLS,
+  type ErrorCode,
+  type ExtensionSettings,
+} from "./schema/draft/schema.ts";
+
+export { EXTENSION_ID, ExtensionSettingsSchema, type ExtensionSettings };
+
+export class ManagedAgentsError extends McpExtensionError<ErrorCode> {
+  constructor(error: {
+    code: ErrorCode;
+    message: string;
+    retry: "safe" | "unknown" | "never";
+    details?: Record<string, unknown>;
+  }) {
+    super(error);
+    this.name = "ManagedAgentsError";
+  }
+}
+
+export const MANAGED_AGENTS_TOOL_SPECS = {
+  agents_list: {
+    input: TOOLS.agents_list.input,
+    output: TOOLS.agents_list.output,
+    description: "List durable managed agents visible to the caller.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  agents_get: {
+    input: TOOLS.agents_get.input,
+    output: TOOLS.agents_get.output,
+    description: "Fetch the current state of one managed agent by id.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  agents_create: {
+    input: TOOLS.agents_create.input,
+    output: TOOLS.agents_create.output,
+    description: "Create a durable managed agent (idempotent on idempotencyKey).",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  agents_prompt: {
+    input: TOOLS.agents_prompt.input,
+    output: TOOLS.agents_prompt.output,
+    description: "Submit a message to a managed agent with explicit delivery semantics.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  agents_submission: {
+    input: TOOLS.agents_submission.input,
+    output: TOOLS.agents_submission.output,
+    description: "Inspect or wait for the state of a submitted prompt.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  agents_history: {
+    input: TOOLS.agents_history.input,
+    output: TOOLS.agents_history.output,
+    description: "Read paginated conversation and action history for a managed agent.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
+  agents_cancel: {
+    input: TOOLS.agents_cancel.input,
+    output: TOOLS.agents_cancel.output,
+    description: "Cancel a managed agent's in-flight work or queued submission.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  agents_delete: {
+    input: TOOLS.agents_delete.input,
+    output: TOOLS.agents_delete.output,
+    description: "Archive or permanently delete a managed agent.",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  },
+} as const satisfies ToolSpecMap;
+
+export type ManagedAgentsBackend = ExtensionBackend<typeof MANAGED_AGENTS_TOOL_SPECS>;
+
+export interface ManagedAgentsExtensionOptions {
+  capabilities: ExtensionSettings;
+  backend: ManagedAgentsBackend;
+  require?: readonly `${string}/${string}`[];
+}
+
+export function managedAgentsExtension(options: ManagedAgentsExtensionOptions): ServerExtension {
+  return createToolServerExtension({
+    id: EXTENSION_ID,
+    settingsSchema: ExtensionSettingsSchema,
+    tools: MANAGED_AGENTS_TOOL_SPECS,
+    capabilities: options.capabilities,
+    backend: options.backend,
+    require: options.require,
+  });
+}
+
+export function managedAgentsClientExtension(settings?: JSONObject): ClientExtension {
+  return createToolClientExtension(EXTENSION_ID, settings);
+}
+
+export function createManagedAgentsClient(client: Client) {
+  const base = createToolClient(
+    client,
+    EXTENSION_ID,
+    ExtensionSettingsSchema,
+    MANAGED_AGENTS_TOOL_SPECS,
+  );
+  return {
+    ...base,
+    list: (input: Parameters<typeof base.call<"agents_list">>[1] = {}) =>
+      base.call("agents_list", input),
+    get: (input: Parameters<typeof base.call<"agents_get">>[1]) =>
+      base.call("agents_get", input),
+    create: (input: Parameters<typeof base.call<"agents_create">>[1]) =>
+      base.call("agents_create", input),
+    prompt: (input: Parameters<typeof base.call<"agents_prompt">>[1]) =>
+      base.call("agents_prompt", input),
+    submission: (input: Parameters<typeof base.call<"agents_submission">>[1]) =>
+      base.call("agents_submission", input),
+    history: (input: Parameters<typeof base.call<"agents_history">>[1]) =>
+      base.call("agents_history", input),
+    cancel: (input: Parameters<typeof base.call<"agents_cancel">>[1]) =>
+      base.call("agents_cancel", input),
+    delete: (input: Parameters<typeof base.call<"agents_delete">>[1]) =>
+      base.call("agents_delete", input),
+  };
+}

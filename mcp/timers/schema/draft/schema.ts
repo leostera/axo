@@ -6,7 +6,8 @@
  */
 import { z } from "zod";
 
-export const PROTOCOL_ID = "dev.leostera.mcp/timers" as const;
+export const EXTENSION_ID = "dev.leostera.mcp/timers" as const;
+export const PROTOCOL_ID = EXTENSION_ID;
 export const PROTOCOL_REVISION = "draft" as const;
 export const SCHEMA_ID =
   "https://mcp.leostera.dev/timers/draft/timers.schema.json" as const;

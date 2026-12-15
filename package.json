@@ -21,6 +21,9 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.3.0",
     "@leostera/feynman": "^0.16.0",
+    "@modelcontextprotocol/client": "2.5.0",
+    "@modelcontextprotocol/core": "2.5.0",
+    "@modelcontextprotocol/server": "2.5.0",
     "@types/node": "^24.0.0",
     "semguard": "0.1.0",
     "tsx": "^4.20.0",
