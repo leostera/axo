@@ -195,3 +195,23 @@ targets:
         TEST_TARGET_NAME: AxoMobile
     dependencies:
       - target: AxoMobile
+
+schemes:
+  Axo:
+    build:
+      targets:
+        Axo: all
+    test:
+      targets:
+        - AxoMascotRiveTests
+  AxoMobile:
+    build:
+      targets:
+        AxoMobile: all
+    test:
+      targets:
+        - AxoMobileUITests
+  AxoWatch:
+    build:
+      targets:
+        AxoWatch: all
