@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.123 (Mac app build 392, axod 137)
+
+- Fixed Pi sessions wedging permanently in `starting` on daemon restart: `axo-agent` now preserves and logs `Record::ProtocolError.message`, retries transient `awaiting_authentication` timeouts up to 5 times with backoff, and emits `AgentEvent::LinkFailed` so `axod` terminates and cleanly restarts wedged unbound Pis instead of leaving zombie processes.
+- Eliminated restart thundering-herd bridge auth timeouts by bounding concurrent Pi launches in `axod` (4 permits with wave stagger under contention), raising `BRIDGE_AUTH_TIMEOUT_MS` in `pi-axo` from 5s to 15s, and processing unauthenticated `authenticate` frames immediately without queueing behind `commandQueue`.
+- Allowed `axo session recover` (`restart_unavailable`) to recover provably wedged `starting` Pis whose link task has exited, and allowed `wake()` (on prompt or wake) to restart unexpectedly exited `Unavailable` sessions.
+- Mac app, `axod`/`axo` CLI, `AxoPi`, and headless Linux (`starbase_2`) are updated; `axo.leostera.dev` web/API/relay, Windows, iPhone/iPad, and Watch are unchanged and are not republished.
+
 ## 0.122 (Mac app build 391, axod 136)
 
 - Added ambient kernel-verified `SUDO_ASKPASS` (`axo-askpass` helper + `~/.axo/server/shims/sudo` + macOS `zdotdir` bootstrap) across macOS and Linux sessions so unexpected `sudo` prompts inside running shells or agent commands pause cleanly, raise an HPKE-sealed password card on Mac, Web, and iPhone, and hand the zeroized password directly to verified `/usr/bin/sudo` without ever exposing secrets to the PTY, agent, or cloud relay.
