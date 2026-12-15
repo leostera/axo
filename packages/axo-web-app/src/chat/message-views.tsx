@@ -486,7 +486,7 @@ function FormCard({ question, canAnswer, onAnswer }: {
 
   return (
     <form
-      className="tool-card elicitation-card"
+      className="tool-card elicitation-card elicitation-form-card"
       aria-label={title}
       onSubmit={event => {
         event.preventDefault();
@@ -500,99 +500,107 @@ function FormCard({ question, canAnswer, onAnswer }: {
         {answering ? <span className="spinner" aria-hidden="true" /> : null}
       </div>
       <p className="elicitation-message">{elicitation.message}</p>
-      {entries.map(([key, prop]) => {
-        const label = prop.title || key;
-        const isReq = required.has(key);
-        const options = enumOptionsOf(prop);
-        if (prop.type === "boolean") {
+      <div className="elicitation-fields">
+        {entries.map(([key, prop]) => {
+          const label = prop.title || key;
+          const isReq = required.has(key);
+          const options = enumOptionsOf(prop);
+          if (prop.type === "boolean") {
+            return (
+              <label key={key} className="elicitation-checkbox">
+                <input
+                  type="checkbox"
+                  name={key}
+                  disabled={disabled}
+                  checked={Boolean(draft[key])}
+                  onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.checked }))}
+                />
+                <span className="elicitation-checkbox-text">
+                  <strong>{label}</strong>
+                  {prop.description ? <small>{prop.description}</small> : null}
+                </span>
+              </label>
+            );
+          }
+          if (prop.type === "array" && options) {
+            const selected = Array.isArray(draft[key]) ? (draft[key] as string[]) : [];
+            return (
+              <fieldset key={key} className="elicitation-fieldset">
+                <legend className="elicitation-label">{label}{isReq ? <span className="elicitation-required"> *</span> : null}</legend>
+                <div className="elicitation-choices">
+                  {options.map(opt => (
+                    <label key={opt.value} className="elicitation-checkbox compact">
+                      <input
+                        type="checkbox"
+                        disabled={disabled}
+                        checked={selected.includes(opt.value)}
+                        onChange={event => {
+                          const next = event.target.checked
+                            ? [...selected, opt.value]
+                            : selected.filter(v => v !== opt.value);
+                          setDraft(cur => ({ ...cur, [key]: next }));
+                        }}
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            );
+          }
+          if (prop.type === "string" && options) {
+            return (
+              <label key={key} className="elicitation-field">
+                <span className="elicitation-label">{label}{isReq ? <span className="elicitation-required"> *</span> : null}</span>
+                <select
+                  name={key}
+                  disabled={disabled}
+                  required={isReq}
+                  value={String(draft[key] ?? "")}
+                  onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.value }))}
+                >
+                  <option value="">Select…</option>
+                  {options.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                </select>
+                {prop.description ? <span className="elicitation-note">{prop.description}</span> : null}
+              </label>
+            );
+          }
+          const inputType = prop.type === "number" || prop.type === "integer"
+            ? "number"
+            : prop.type === "string" && prop.format === "email"
+              ? "email"
+              : prop.type === "string" && prop.format === "uri"
+                ? "url"
+                : prop.type === "string" && prop.format === "date"
+                  ? "date"
+                  : prop.type === "string" && prop.format === "date-time"
+                    ? "datetime-local"
+                    : "text";
           return (
             <label key={key} className="elicitation-field">
+              <span className="elicitation-label">{label}{isReq ? <span className="elicitation-required"> *</span> : null}</span>
               <input
-                type="checkbox"
                 name={key}
-                disabled={disabled}
-                checked={Boolean(draft[key])}
-                onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.checked }))}
-              />
-              <span>{label}{prop.description ? ` — ${prop.description}` : ""}</span>
-            </label>
-          );
-        }
-        if (prop.type === "array" && options) {
-          const selected = Array.isArray(draft[key]) ? (draft[key] as string[]) : [];
-          return (
-            <fieldset key={key} className="elicitation-field">
-              <legend>{label}{isReq ? " *" : ""}</legend>
-              {options.map(opt => (
-                <label key={opt.value}>
-                  <input
-                    type="checkbox"
-                    disabled={disabled}
-                    checked={selected.includes(opt.value)}
-                    onChange={event => {
-                      const next = event.target.checked
-                        ? [...selected, opt.value]
-                        : selected.filter(v => v !== opt.value);
-                      setDraft(cur => ({ ...cur, [key]: next }));
-                    }}
-                  />
-                  <span>{opt.label}</span>
-                </label>
-              ))}
-            </fieldset>
-          );
-        }
-        if (prop.type === "string" && options) {
-          return (
-            <label key={key} className="elicitation-field">
-              <span>{label}{isReq ? " *" : ""}</span>
-              <select
-                name={key}
-                disabled={disabled}
+                type={inputType}
+                step={prop.type === "integer" ? "1" : prop.type === "number" ? "any" : undefined}
+                min={prop.type === "number" || prop.type === "integer" ? prop.minimum : undefined}
+                max={prop.type === "number" || prop.type === "integer" ? prop.maximum : undefined}
+                minLength={prop.type === "string" ? prop.minLength : undefined}
+                maxLength={prop.type === "string" ? (prop.maxLength ?? 2000) : undefined}
+                placeholder={prop.description}
                 required={isReq}
+                disabled={disabled}
                 value={String(draft[key] ?? "")}
                 onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.value }))}
-              >
-                <option value="">Select…</option>
-                {options.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-              </select>
+              />
             </label>
           );
-        }
-        const inputType = prop.type === "number" || prop.type === "integer"
-          ? "number"
-          : prop.type === "string" && prop.format === "email"
-            ? "email"
-            : prop.type === "string" && prop.format === "uri"
-              ? "url"
-              : prop.type === "string" && prop.format === "date"
-                ? "date"
-                : prop.type === "string" && prop.format === "date-time"
-                  ? "datetime-local"
-                  : "text";
-        return (
-          <label key={key} className="elicitation-field">
-            <span>{label}{isReq ? " *" : ""}</span>
-            <input
-              name={key}
-              type={inputType}
-              step={prop.type === "integer" ? "1" : prop.type === "number" ? "any" : undefined}
-              min={prop.type === "number" || prop.type === "integer" ? prop.minimum : undefined}
-              max={prop.type === "number" || prop.type === "integer" ? prop.maximum : undefined}
-              minLength={prop.type === "string" ? prop.minLength : undefined}
-              maxLength={prop.type === "string" ? (prop.maxLength ?? 2000) : undefined}
-              placeholder={prop.description}
-              required={isReq}
-              disabled={disabled}
-              value={String(draft[key] ?? "")}
-              onChange={event => setDraft(cur => ({ ...cur, [key]: event.target.value }))}
-            />
-          </label>
-        );
-      })}
+        })}
+      </div>
       <div className="elicitation-actions">
-        <button type="submit" className="elicitation-button primary" disabled={disabled || !validContent}>Submit</button>
         <button type="button" className="elicitation-button" disabled={disabled} onClick={() => onAnswer("decline")}>Decline</button>
+        <button type="submit" className="elicitation-button primary" disabled={disabled || !validContent}>{answering === "accept" ? "Submitting…" : "Submit"}</button>
       </div>
     </form>
   );
@@ -610,20 +618,20 @@ function UrlCard({ question, canAnswer, onAnswer }: {
   const disabled = !canAnswer || answering !== null;
   const title = elicitation.title || "External action required";
   return (
-    <div className="tool-card elicitation-card" role="group" aria-label={title}>
+    <div className="tool-card elicitation-card elicitation-form-card" role="group" aria-label={title}>
       <div className="tool-heading">
         <Icon name="question" size={18} />
         <span className="tool-name">{title}</span>
         {answering ? <span className="spinner" aria-hidden="true" /> : null}
       </div>
       <p className="elicitation-message">{elicitation.message}</p>
-      <p className="elicitation-place">
-        <strong>{origin}</strong>
-        <span><a href={targetUrl} target="_blank" rel="noopener noreferrer">Open link</a></span>
-      </p>
+      <a className="elicitation-url-row" href={targetUrl} target="_blank" rel="noopener noreferrer">
+        <span className="elicitation-url-origin">{origin}</span>
+        <span className="elicitation-url-cta">Open ↗</span>
+      </a>
       <div className="elicitation-actions">
-        <button type="button" className="elicitation-button primary" disabled={disabled} onClick={() => onAnswer("accept")}>Done</button>
         <button type="button" className="elicitation-button" disabled={disabled} onClick={() => onAnswer("decline")}>Decline</button>
+        <button type="button" className="elicitation-button primary" disabled={disabled} onClick={() => onAnswer("accept")}>{answering === "accept" ? "Confirming…" : "Done"}</button>
       </div>
     </div>
   );

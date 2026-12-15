@@ -345,31 +345,67 @@ button:disabled { cursor: default; }
 .inline-approval .elicitation-actions { justify-content: flex-end; gap: 12px; padding-top: 12px; }
 .inline-approval .elicitation-button { min-height: 44px; padding-inline: 18px; border: none; color: var(--text); background: var(--fill-strong); }
 .inline-approval .elicitation-button.primary { color: var(--bg); background: var(--text); }
-.tool-card.elicitation-card { --tint: var(--blue); }
+.tool-card.elicitation-card {
+  --tint: var(--blue);
+  gap: 12px; padding: 16px 18px; border: 1px solid var(--separator); border-radius: 16px;
+  background: var(--raised);
+}
+.elicitation-card .tool-heading { font-size: 15px; font-weight: 600; }
 .elicitation-card .tool-heading .icon { color: var(--blue); }
 .elicitation-card .spinner { width: 14px; height: 14px; }
-.elicitation-message { margin: 0; font-size: 15px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.elicitation-actions { display: flex; gap: 8px; }
+.elicitation-message { margin: 0; font-size: 14px; line-height: 1.45; color: var(--secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.elicitation-fields { display: flex; flex-direction: column; gap: 12px; }
+.elicitation-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .elicitation-place { margin: 0; display: flex; flex-direction: column; gap: 2px; font-size: 15px; overflow-wrap: anywhere; }
 .elicitation-place span { color: var(--secondary); font-size: 13px; }
-.elicitation-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
-.elicitation-field input { font: inherit; font-size: 15px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--separator); background: transparent; color: inherit; }
-.elicitation-field input:focus { outline: 2px solid var(--blue); outline-offset: -1px; }
+.elicitation-label { font-size: 13px; font-weight: 500; color: var(--text); }
+.elicitation-required { color: var(--blue); font-weight: 600; }
+.elicitation-field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.elicitation-field input:not([type="checkbox"]),
+.elicitation-field select {
+  width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 9px 12px;
+  border-radius: 10px; border: 1px solid var(--separator); background: var(--bg); color: var(--text);
+}
+.elicitation-field input:not([type="checkbox"]):focus,
+.elicitation-field select:focus { outline: 2px solid var(--blue); outline-offset: -1px; border-color: transparent; }
+.elicitation-checkbox {
+  display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--separator); background: var(--bg);
+  font-size: 14px; cursor: pointer; user-select: none;
+}
+.elicitation-checkbox.compact { padding: 7px 10px; }
+.elicitation-checkbox input[type="checkbox"] {
+  width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--blue); cursor: pointer;
+}
+.elicitation-checkbox-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.elicitation-checkbox-text strong { font-weight: 500; font-size: 14px; color: var(--text); }
+.elicitation-checkbox-text small { font-size: 12px; color: var(--secondary); }
+.elicitation-fieldset { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px; }
+.elicitation-fieldset legend { padding: 0; margin-bottom: 2px; }
+.elicitation-choices { display: flex; flex-wrap: wrap; gap: 6px; }
+.elicitation-url-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--separator); background: var(--bg);
+  color: var(--text); text-decoration: none; font-size: 14px;
+}
+.elicitation-url-row:hover { background: var(--fill); }
+.elicitation-url-origin { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.elicitation-url-cta { flex: none; color: var(--blue); font-weight: 600; font-size: 13px; }
 .elicitation-note { margin: 0; font-size: 12px; color: var(--secondary); }
 .elicitation-button {
-  min-width: 64px; height: 32px; padding: 0 14px; border: 0.5px solid var(--separator); border-radius: 999px;
-  color: var(--text); background: var(--bg); font-size: 14px; font-weight: 600;
+  min-width: 72px; height: 36px; padding: 0 16px; border: 1px solid var(--separator); border-radius: 999px;
+  color: var(--text); background: var(--bg); font-size: 14px; font-weight: 600; cursor: pointer;
 }
 .elicitation-button:hover:not(:disabled) { background: var(--fill-strong); }
 .elicitation-button.primary { border-color: transparent; color: #fff; background: var(--blue); }
 .elicitation-button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--blue) 85%, #000); }
-.elicitation-button:disabled { opacity: 0.45; }
+.elicitation-button:disabled { opacity: 0.45; cursor: default; }
 
 
 .conversation-footer { position: absolute; bottom: 0; left: 0; right: 0; flex-direction: column; align-items: stretch; gap: 10px; padding: 0 16px max(16px, env(safe-area-inset-bottom)); }
 .conversation-footer > * { width: 100%; max-width: 760px; margin: 0 auto; }
-/* What waits for the person, above the message box; several scroll among themselves, never past a third of the screen. */
-.footer-questions { display: flex; flex-direction: column; gap: 10px; max-height: 33vh; overflow-y: auto; overscroll-behavior: contain; }
+/* What waits for the person, above the message box; several scroll among themselves. */
+.footer-questions { display: flex; flex-direction: column; gap: 10px; max-height: min(55vh, 480px); overflow-y: auto; overscroll-behavior: contain; }
 .footer-questions > .tool-card { margin: 0; box-shadow: 0 6px 24px color-mix(in srgb, var(--text) 12%, transparent); background: var(--raised); }
 .chat-failure { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 14px; border-radius: 18px; background: color-mix(in srgb, var(--surface) 85%, transparent); backdrop-filter: blur(30px) saturate(1.6); color: var(--orange); font-size: 12px; }
 .chat-failure span { flex: 1; }

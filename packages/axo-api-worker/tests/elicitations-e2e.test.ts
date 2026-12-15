@@ -121,7 +121,7 @@ test("an agent's question reaches the person's phone, their answer returns to th
     await phone.resolveElicitation(host.hostId, elicitation.id, "accept");
     const outcome = await question;
     assert.equal(outcome.result?.isError, undefined);
-    assert.deepEqual(outcome.result?.structuredContent, { action: "accept" });
+    assert.deepEqual(outcome.result?.structuredContent, { id: elicitation.id, action: "accept" });
     await waitFor("the card dismissed on both devices", 10_000, async () => settled.length >= 2 ? true : undefined, daemon);
     assert.ok(settled.every((entry) => entry.resolved.id === elicitation.id && entry.resolved.action === "accept"));
 
@@ -139,6 +139,39 @@ test("an agent's question reaches the person's phone, their answer returns to th
     assert.equal(next.elicitation.askedBy, "agent");
     await browser.resolveElicitation(host.hostId, next.elicitation.id, "decline");
     assert.equal((await second).result?.structuredContent?.action, "decline");
+
+    // Standard MCP form-mode elicitation returns structured `content` over Protocol 3 without deadlocking.
+    const formCall = callMcp("tools/call", {
+      name: "elicitation_create",
+      arguments: {
+        sessionId: fleetSessionId,
+        mode: "form",
+        title: "Deploy details",
+        message: "Confirm release metadata",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            device: { type: "string", title: "Device" },
+            ready: { type: "boolean", title: "Ready?" },
+          },
+          required: ["device"],
+        },
+      },
+    });
+    const formShown = await waitFor("the form elicitation", 15_000, async () =>
+      asked.find((entry) => entry.elicitation.kind === "form"), daemon);
+    assert.equal(formShown.elicitation.title, "Deploy details");
+    await browser.resolveElicitation(host.hostId, formShown.elicitation.id, "accept", undefined, undefined, {
+      device: "web",
+      ready: true,
+    });
+    const formOutcome = await formCall;
+    assert.equal(formOutcome.result?.isError, undefined);
+    assert.deepEqual(formOutcome.result?.structuredContent, {
+      id: formShown.elicitation.id,
+      action: "accept",
+      content: { device: "web", ready: true },
+    });
 
     // Tools ask; agents cannot approve. The answer to the agent's own question approves nothing:
     // `computer_act` rejects any bypass/approval field before anything runs.

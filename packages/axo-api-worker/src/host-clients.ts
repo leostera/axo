@@ -473,9 +473,9 @@ export class HostClients {
     const presence = this.host.presence();
     if (!params.success || params.data.hostId !== hostId) return failure(id, -32602, "Invalid params");
     if (presence.hostGeneration === null) return failure(id, -32005, "Host offline; nothing sent");
-    const { elicitationId, action, sealed, device } = params.data;
+    const { elicitationId, action, sealed, content, device } = params.data;
     const outcome = await this.host
-      .resolveElicitation({ target: { hostId, hostGeneration: presence.hostGeneration }, elicitationId, action, ...(sealed ? { sealed } : {}), ...(device ? { device } : {}) })
+      .resolveElicitation({ target: { hostId, hostGeneration: presence.hostGeneration }, elicitationId, action, ...(sealed ? { sealed } : {}), ...(content ? { content } : {}), ...(device ? { device } : {}) })
       .catch((): HostCommandOutcome => ({ error: { code: -32004, message: "Outcome unknown" } }));
     return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message) : success(id, outcome.result);
   }

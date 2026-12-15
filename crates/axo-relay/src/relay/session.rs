@@ -132,13 +132,13 @@ pub(super) struct RelaySessionContext {
     pub(super) prompts: super::prompts::PromptLanes,
 }
 
+/// Bounded concurrency for `axo.remote.mcp` calls so long-lived MCP tools (such as
+/// `elicitation_create` or `computer_request_input`) never block ordered relay RPCs or each other.
+static REMOTE_MCP_CALLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+
 /// A request from the cloud that the host answers at once, in the order they came.
 pub(super) enum HostRequest {
     ComputerStatus {
-        id: Value,
-        params: Value,
-    },
-    ResolveElicitation {
         id: Value,
         params: Value,
     },
@@ -302,13 +302,47 @@ fn take_message(
             },
             None => return Ok(()),
         },
-        Some(ELICITATION_RESOLVE) => match id {
-            Some(id) => HostRequest::ResolveElicitation {
-                id,
-                params: params.clone(),
-            },
-            None => return Ok(()),
-        },
+        // Resolving an elicitation is an in-memory wake-up; run it immediately so it can never
+        // deadlock behind an in-flight `axo.remote.mcp` or other relay call waiting on the human.
+        Some(ELICITATION_RESOLVE) => {
+            if let Some(id) = id {
+                let outcome = resolve_elicitation(params, context)
+                    .map(|()| serde_json::json!({ "resolved": true }));
+                context.replies.reply(&id, outcome);
+            }
+            return Ok(());
+        }
+        // MCP calls may wait on the human (e.g. `elicitation_create`, `computer_request_input`)
+        // or run concurrently across agents; spawn each on its own bounded task.
+        Some("axo.remote.mcp") => {
+            if let Some(id) = id {
+                let Ok(permit) = REMOTE_MCP_CALLS.try_acquire() else {
+                    context.replies.reply(
+                        &id,
+                        Err(axo_protocol::rpc::MethodError::new(
+                            axo_protocol::rpc::error_code::BUSY,
+                            "too many concurrent MCP calls on this host",
+                        )),
+                    );
+                    return Ok(());
+                };
+                let sessions = Arc::clone(&context.sessions);
+                let replies = context.replies.clone();
+                let message = value.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(reply) = forward::answer(&message, sessions.as_ref()).await {
+                        match serde_json::to_string(&reply) {
+                            Ok(text) => replies.send(text),
+                            Err(error) => {
+                                log::warn!("event=relay.reply_unserializable error={error}");
+                            }
+                        }
+                    }
+                });
+            }
+            return Ok(());
+        }
         _ => HostRequest::Call(value.clone()),
     };
     let _ = requests.send(request);
@@ -335,11 +369,6 @@ async fn answer(request: HostRequest, context: &RelaySessionContext) {
                 Ok(()) => Ok(context.sessions.computer_status().await),
                 Err(error) => Err(error),
             };
-            context.replies.reply(&id, outcome);
-        }
-        HostRequest::ResolveElicitation { id, params } => {
-            let outcome = resolve_elicitation(&params, context)
-                .map(|()| serde_json::json!({ "resolved": true }));
             context.replies.reply(&id, outcome);
         }
         HostRequest::Call(message) => {
