@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.121 (Mac app build 390, axod 135)
+
+- Fixed `axod` relay deadlock when resolving MCP elicitations: `axo.elicitation.resolve` now executes immediately instead of queueing behind serial `HostRequest::Call`, and `axo.remote.mcp` runs on bounded concurrent tasks (64 permits).
+- Fixed Protocol 3 `HostClients.resolve()` in `axo-api-worker` to forward MCP form-mode `content`, and redesigned Web `FormCard` and `UrlCard` styling.
+- Added native standard MCP `form` (`requestedSchema` flat primitives) and `url` (`https://`) elicitation support across `AxoProtocol`, `AxoClient`, Mac (`QuestionsPanel`, `BubbleConversation`), and iOS (`FormElicitationCard`, `UrlElicitationCard`, `PhoneWorkbench`).
+- Migrated all build/test/release workflows to native Cargo, pnpm, SwiftPM, and XcodeGen toolchains (removing Bazel) and dropped Linux GTK4 / Windows WPF desktop UIs while keeping headless hosts.
+- Mac app, `axod`/`axo` CLI, and `axo.leostera.dev` web/API/relay are updated; iPhone/iPad source updated (`phone` build 99); Windows, Linux, and Watch are not republished in this Mac cut.
+
 ## 0.120 (Mac app build 389, axod 134)
 
 - Fixed `agents_create({ sessionId })` session composition so attaching live Pi compute to a freshly created log-only session persists its `pi_bridge_socket_path` immediately instead of requiring an `axod` restart.
