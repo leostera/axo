@@ -108,6 +108,7 @@ set_plist() {
   /usr/libexec/PlistBuddy -c "Set :$key $value" "$PLIST" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Add :$key string $value" "$PLIST"
 }
+set_plist CFBundleIdentifier "$(read_config apple.bundle_ids.mac)"
 set_plist CFBundleShortVersionString "$VERSION"
 set_plist CFBundleVersion "$MAC_BUILD"
 set_plist LSMinimumSystemVersion "$MACOS_MIN"
