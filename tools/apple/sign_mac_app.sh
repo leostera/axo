@@ -41,6 +41,8 @@ sign_all() {
     "$app/Contents/Helpers/axod" || return 1
   /usr/bin/codesign --force --sign "$id" --identifier dev.leostera.axo.cli "$@" \
     "$app/Contents/Helpers/axo" || return 1
+  /usr/bin/codesign --force --sign "$id" --identifier dev.leostera.axo.askpass "$@" \
+    "$app/Contents/Helpers/axo-askpass" || return 1
   for framework in "$app"/Contents/Frameworks/*.framework; do
     [[ -e "$framework" ]] || continue
     # Vendor frameworks must use the app's team for hardened-runtime library validation.

@@ -9,6 +9,10 @@ name = "axod"
 path = "src/main.rs"
 
 [[bin]]
+name = "axo-askpass"
+path = "src/askpass.rs"
+
+[[bin]]
 name = "fake_pi"
 path = "testdata/fake_pi.rs"
 
@@ -50,6 +54,7 @@ path = "tests/conformance/inventory.rs"
 
 [dependencies]
 axo-server.workspace = true
+axo-sudo.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 log.workspace = true

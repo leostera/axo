@@ -735,6 +735,7 @@ dependencies = [
  "axo-relay",
  "axo-seal",
  "axo-store",
+ "axo-sudo",
  "core-foundation",
  "jsonrpc-core",
  "libc",
@@ -795,6 +796,7 @@ version = "0.120.0"
 dependencies = [
  "axo-protocol",
  "axo-server",
+ "axo-sudo",
  "clap",
  "env_logger",
  "libc",

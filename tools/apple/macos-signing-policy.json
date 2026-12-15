@@ -5,6 +5,7 @@
   "executables": [
     "Contents/Frameworks/RiveRuntime.framework/Versions/A/RiveRuntime",
     "Contents/Helpers/axo",
+    "Contents/Helpers/axo-askpass",
     "Contents/Helpers/axod",
     "Contents/MacOS/Axo"
   ],

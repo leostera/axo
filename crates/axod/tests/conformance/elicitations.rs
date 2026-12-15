@@ -267,3 +267,113 @@ fn obsolete_device_enrollment_methods_are_not_offered() {
     assert_eq!(axod.err("axo.device.decide", json!({})).code, -32601);
     assert_eq!(axod.err("axo.device.revoke", json!({})).code, -32601);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ambient_sudo_askpass_is_wired_into_shells_and_rejects_direct_invocation() {
+    let axod = Axod::start();
+    let session = axod.new_session()["id"].clone();
+    let shell = axod.ok("axo.shell.create", json!({ "sessionId": session }));
+    let shell_id = shell["id"].as_u64().unwrap();
+
+    // Run a command in the real shell pane that records:
+    //  1. which sudo (must resolve to axod's shim ahead of /usr/bin/sudo)
+    //  2. SUDO_ASKPASS / AXO_ASKPASS_SOCKET / AXO_ASKPASS_TOKEN presence
+    //  3. direct invocation of "$SUDO_ASKPASS" through a pipe (must fail with 0 bytes & no card!)
+    let report = axod.home().join("askpass-probe.txt");
+    let cmd = format!(
+        "echo \"WHICH=$(command -v sudo)\" > \"{r}\"; \
+         echo \"ASKPASS=$SUDO_ASKPASS\" >> \"{r}\"; \
+         echo \"SOCKET=$AXO_ASKPASS_SOCKET\" >> \"{r}\"; \
+         echo \"TOKEN_LEN=${{#AXO_ASKPASS_TOKEN}}\" >> \"{r}\"; \
+         out=$(\"$SUDO_ASKPASS\" 'Password:' 2>/dev/null); rc=$?; \
+         echo \"DIRECT_RC=$rc\" >> \"{r}\"; \
+         echo \"DIRECT_LEN=${{#out}}\" >> \"{r}\"; \
+         echo DONE >> \"{r}\"\n",
+        r = report.display()
+    );
+    axod.agent(&session).ok(
+        "axo.terminal.write",
+        json!({ "sessionId": session, "shellId": shell_id, "text": cmd }),
+    );
+    let contents = axod.wait_for("shell probe to finish", || {
+        let text = std::fs::read_to_string(&report).ok()?;
+        text.contains("DONE").then_some(text)
+    });
+
+    let server_dir = std::fs::canonicalize(axod.server_directory()).unwrap();
+    let shims_sudo = server_dir.join("shims/sudo");
+    let askpass_sock = server_dir.join("askpass.sock");
+    assert!(
+        contents.contains(&format!("WHICH={}", shims_sudo.display())),
+        "expected sudo to resolve to axod shim ({}), got:\n{contents}\naxod log:\n{}",
+        shims_sudo.display(),
+        axod.log()
+    );
+    assert!(
+        contents.contains("ASKPASS=") && contents.contains("axo-askpass"),
+        "expected SUDO_ASKPASS to point to axo-askpass, got:\n{contents}"
+    );
+    assert!(
+        contents.contains(&format!("SOCKET={}", askpass_sock.display())),
+        "expected AXO_ASKPASS_SOCKET to point to askpass.sock, got:\n{contents}"
+    );
+    assert!(
+        contents.contains("TOKEN_LEN=64"),
+        "expected 64-char hex token, got:\n{contents}"
+    );
+    assert!(
+        contents.contains("DIRECT_RC=1") && contents.contains("DIRECT_LEN=0"),
+        "direct invocation of $SUDO_ASKPASS must fail with 0 stdout bytes, got:\n{contents}"
+    );
+    assert!(
+        pending(&axod).is_empty(),
+        "direct invocation of $SUDO_ASKPASS must never open an elicitation card"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn real_sudo_raises_sealed_input_card_and_ctrl_c_withdraws_it() {
+    let axod = Axod::start();
+    let session = axod.new_session()["id"].clone();
+    let shell = axod.ok("axo.shell.create", json!({ "sessionId": session }));
+    let shell_id = shell["id"].as_u64().unwrap();
+
+    // Run real `sudo -k echo axo-sudo-test` without passing -A (the PATH shim injects -A).
+    axod.agent(&session).ok(
+        "axo.terminal.write",
+        json!({ "sessionId": session, "shellId": shell_id, "text": "sudo -k echo axo-sudo-test\n" }),
+    );
+
+    let question = axod.wait_for("sealed sudo input elicitation", || {
+        pending(&axod).into_iter().next()
+    });
+    assert_eq!(question["sessionId"], session);
+    assert_eq!(question["kind"], "input", "{question:#?}");
+    assert_eq!(question["askedBy"], "computerUse", "{question:#?}");
+    assert_eq!(question["input"]["app"], "sudo", "{question:#?}");
+    assert_eq!(
+        question["input"]["window"], "sudo -k echo axo-sudo-test",
+        "{question:#?}"
+    );
+    assert_eq!(
+        question["input"]["fields"][0]["kind"], "password",
+        "{question:#?}"
+    );
+    assert!(
+        question["input"]["key"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty()),
+        "input card must include host HPKE public key: {question:#?}"
+    );
+
+    // Send Ctrl-C to the shell: sudo kills axo-askpass, and axod withdraws the card immediately.
+    axod.agent(&session).ok(
+        "axo.terminal.write",
+        json!({ "sessionId": session, "shellId": shell_id, "text": "\x03" }),
+    );
+    axod.wait_for("sudo card withdrawn after Ctrl-C", || {
+        pending(&axod).is_empty().then_some(())
+    });
+}

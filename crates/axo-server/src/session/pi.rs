@@ -29,7 +29,7 @@ use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
 use super::controls::{PiCatalogEvent, PiControlEvent, PiControls};
-use super::panes::{Running, RuntimeId, pi_environment};
+use super::panes::{Running, RuntimeId, session_agent_environment};
 use super::prompts::{MAX_QUEUED_PI_PROMPTS, Prompt, PromptError, QueuedPrompt, Receipt};
 use super::{Message, Session};
 use crate::catalog::PiPhase;
@@ -304,6 +304,7 @@ pub(crate) struct LaunchedPi {
 
 /// What a launch needs, owned so it can run on the blocking pool.
 struct LaunchRequest {
+    session_id: axo_protocol::SessionId,
     agent_command: AgentCommand,
     folder: PathBuf,
     session_file: PathBuf,
@@ -318,6 +319,7 @@ struct LaunchRequest {
 
 fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io::Result<Launched> {
     let LaunchRequest {
+        session_id,
         agent_command,
         folder,
         session_file,
@@ -353,7 +355,7 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
     };
     let bridge_token = axo_protocol::new_uuid_v4()?;
     let home = crate::current_user_home_directory()?;
-    let environment = pi_environment(&core.agent_socket);
+    let environment = session_agent_environment(core, session_id);
     let process = axo_agent::pi::spawn(
         &PiLaunch {
             agent_command: &agent_command,
@@ -401,7 +403,7 @@ async fn launch_codex(
         initial_pwd: request.folder,
         session_uuid: request.session_uuid,
         pane_id: request.pane_id,
-        environment: pi_environment(&core.agent_socket),
+        environment: session_agent_environment(&core, request.session_id),
         home: request.home,
         thread_id: request.conversation,
         thread_name: request.name,
@@ -457,7 +459,7 @@ async fn launch_opencode(
         initial_pwd: request.folder,
         session_uuid: request.session_uuid,
         pane_id: request.pane_id,
-        environment: pi_environment(&core.agent_socket),
+        environment: session_agent_environment(&core, request.session_id),
         home: request.home,
         session_id: request.conversation,
         session_name: request.name,
@@ -503,7 +505,7 @@ async fn launch_claude(
             .unwrap_or_else(|| request.session_uuid.clone()),
         session_uuid: request.session_uuid,
         pane_id: request.pane_id,
-        environment: pi_environment(&core.agent_socket),
+        environment: session_agent_environment(&core, request.session_id),
         config_dir: axo_agent::claude::config_directory(&request.home),
         home: request.home,
         brief: Some(agent_brief(request.session_id)),
@@ -736,6 +738,7 @@ impl Session {
                     || invalid_data("Pi Session is missing its persisted bridge socket path"),
                 )?))?;
             Ok(LaunchRequest {
+                session_id: id,
                 agent_command: core.settings().agent_command,
                 folder: self.row.folder.clone(),
                 session_file,

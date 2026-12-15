@@ -33,6 +33,11 @@ impl Password {
         }
         Ok(Self(value))
     }
+
+    #[cfg(unix)]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
 }
 pub enum PasswordAnswer {
     Accept(Password),
@@ -97,6 +102,7 @@ enum RawTarget {
 }
 
 /// Parsed command intent; no password, answer or authorization can be supplied.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Invocation {
     argv: Vec<String>,
 }
@@ -118,6 +124,7 @@ impl Invocation {
         }
         Ok(Self { argv })
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn preview(&self, directory: &Path) -> Result<String, Failure> {
         let argv = serde_json::to_string(&self.argv).map_err(|_| Failure::InvalidTarget)?;
         let directory = serde_json::to_string(directory.to_str().ok_or(Failure::InvalidTarget)?)
@@ -132,6 +139,7 @@ impl Invocation {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Context {
     directory: PathBuf,
     helper: PathBuf,
@@ -145,7 +153,11 @@ impl Context {
     }
 }
 
+#[cfg(target_os = "linux")]
 mod linux;
+
+#[cfg(unix)]
+pub mod ambient;
 
 pub async fn run(
     invocation: Invocation,
@@ -153,12 +165,31 @@ pub async fn run(
     prompter: &dyn Prompter,
     timeout: Duration,
 ) -> Receipt {
-    linux::run(invocation, context, prompter, timeout).await
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(invocation, context, prompter, timeout).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (invocation, context, prompter, timeout);
+        Receipt::Failed {
+            reason: Failure::Unavailable,
+            may_have_run: false,
+        }
+    }
 }
 
 /// Only the dedicated askpass executable calls this. No secret is printed on failure.
 pub fn askpass() -> bool {
-    linux::askpass().is_ok()
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AXO_SUDO_ASKPASS_SOCKET").is_some() {
+        return linux::askpass().is_ok();
+    }
+    #[cfg(unix)]
+    if std::env::var_os(ambient::SOCKET_ENV).is_some() {
+        return ambient::askpass_client().is_ok();
+    }
+    false
 }
 
 #[cfg(test)]

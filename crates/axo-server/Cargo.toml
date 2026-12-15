@@ -30,6 +30,7 @@ windows-sys.workspace = true
 axo-apps.workspace = true
 axo-assets.workspace = true
 axo-pty.workspace = true
+axo-sudo.workspace = true
 core-foundation.workspace = true
 libc.workspace = true
 notify.workspace = true

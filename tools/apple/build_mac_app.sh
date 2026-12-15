@@ -94,7 +94,8 @@ mkdir -p \
 
 cp "$REPO_ROOT/target/release/axod" "$STAGED_APP/Contents/Helpers/axod"
 cp "$REPO_ROOT/target/release/axo" "$STAGED_APP/Contents/Helpers/axo"
-chmod 755 "$STAGED_APP/Contents/Helpers/axod" "$STAGED_APP/Contents/Helpers/axo"
+cp "$REPO_ROOT/target/release/axo-askpass" "$STAGED_APP/Contents/Helpers/axo-askpass"
+chmod 755 "$STAGED_APP/Contents/Helpers/axod" "$STAGED_APP/Contents/Helpers/axo" "$STAGED_APP/Contents/Helpers/axo-askpass"
 
 cp "$REPO_ROOT/apple/AxoMac/Resources/dev.leostera.axo.axod.plist" "$STAGED_APP/Contents/Library/LaunchAgents/"
 cp "$REPO_ROOT/apple/AxoMac/Resources/dev.leostera.axo.app.plist" "$STAGED_APP/Contents/Library/LaunchAgents/"

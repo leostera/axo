@@ -223,7 +223,7 @@ impl Session {
                 PaneRole::Terminal => {
                     let size = self.pane_size(*shell_id);
                     let settings = self.core.settings();
-                    match spawn_shell(&settings.shell_command, &stored.initial_pwd, size) {
+                    match spawn_shell(&self.core, self.id, &settings.shell_command, &stored.initial_pwd, size) {
                         Ok(running) => self.install(*shell_id, running),
                         Err(error) => {
                             log::warn!(
@@ -477,6 +477,9 @@ impl Session {
         self.core.catalog.remove(self.id);
         self.core.registry.remove(self.id);
         self.core.timers.close_session(self.id);
+        if let Some(askpass) = &self.core.askpass {
+            askpass.revoke(self.id);
+        }
         crate::core::lock(&self.core.provenance).forget(self.id);
         if let Some(pi) = &mut self.pi {
             pi.let_go();
@@ -560,7 +563,7 @@ impl Session {
             .await?;
         let size = self.pane_size(shell_id);
         let settings = self.core.settings();
-        let running = match spawn_shell(&settings.shell_command, &self.row.folder, size) {
+        let running = match spawn_shell(&self.core, self.id, &settings.shell_command, &self.row.folder, size) {
             Ok(running) => running,
             Err(error) => {
                 let _ = self

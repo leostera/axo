@@ -32,7 +32,7 @@ check() {
 check CFBundleVersion "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" "$build"
 check AXODBuildNumber "$(/usr/libexec/PlistBuddy -c 'Print :AXODBuildNumber' "$plist")" "$axod_build"
 check LSMinimumSystemVersion "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" "$macos_min"
-for executable in "$app/Contents/MacOS/Axo" "$app/Contents/Helpers/axod" "$app/Contents/Helpers/axo"; do
+for executable in "$app/Contents/MacOS/Axo" "$app/Contents/Helpers/axod" "$app/Contents/Helpers/axo" "$app/Contents/Helpers/axo-askpass"; do
   check "minos of ${executable##*/}" "$(xcrun vtool -show-build "$executable" | awk '/minos/ { print $2; exit }')" "$macos_min"
 done
 for helper in axod-infer axod-infer-mlx axod-infer-coreml; do
@@ -47,6 +47,7 @@ if [[ -e "$app/Contents/Resources/MLX" ]]; then
 fi
 check "axod --version" "$("$app/Contents/Helpers/axod" --version | sed -n 's/.*(build \([0-9]*\)).*/\1/p')" "$axod_build"
 check "CLI signing identifier" "$(codesign -dv "$app/Contents/Helpers/axo" 2>&1 | awk -F= '/^Identifier=/ { print $2 }')" dev.leostera.axo.cli
+check "askpass signing identifier" "$(codesign -dv "$app/Contents/Helpers/axo-askpass" 2>&1 | awk -F= '/^Identifier=/ { print $2 }')" dev.leostera.axo.askpass
 "$app/Contents/Helpers/axo" --help >/dev/null
 "$app/Contents/Helpers/axo" capabilities --json | /usr/bin/plutil -convert xml1 -o /dev/null -
 for agent in dev.leostera.axo.axod dev.leostera.axo.app; do
@@ -77,6 +78,7 @@ check "axod's signing identifier" "$(codesign -dv "$app/Contents/Helpers/axod" 2
 if [[ "$team" != - ]]; then
   check "app's team" "$(codesign -dv --verbose=4 "$app" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
   check "CLI team" "$(codesign -dv --verbose=4 "$app/Contents/Helpers/axo" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
+  check "askpass team" "$(codesign -dv --verbose=4 "$app/Contents/Helpers/axo-askpass" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
   check "axod's team" "$(codesign -dv --verbose=4 "$app/Contents/Helpers/axod" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')" "$team"
 fi
 # Audit every shipped native file, not just today’s known helper names. Resources are not

@@ -232,7 +232,7 @@ pub(crate) fn terminal_environment() -> Vec<(&'static str, PathBuf)> {
 }
 
 /// A Pi's environment: the terminal resources, plus where axod listens (`AXO_SOCKET`) and the
-/// `axod` executable (`AXOD`), so pi-axo can start `axod mcp` for its Session.
+/// `axod` executable (`AXOD`), so pi-axo can reach its daemon.
 pub(crate) fn pi_environment(agent_socket: &Path) -> Vec<(&'static str, PathBuf)> {
     let mut environment = terminal_environment();
     environment.push(("AXO_SOCKET", agent_socket.to_path_buf()));
@@ -242,7 +242,22 @@ pub(crate) fn pi_environment(agent_socket: &Path) -> Vec<(&'static str, PathBuf)
     environment
 }
 
+/// Environment for a local Session's agent process (Pi, Codex, OpenCode, Claude Code),
+/// including ambient kernel-verified `SUDO_ASKPASS` wiring when available.
+pub(crate) fn session_agent_environment(
+    core: &crate::core::Core,
+    session_id: SessionId,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut environment = pi_environment(&core.agent_socket);
+    if let Some(askpass) = &core.askpass {
+        environment.extend(askpass.env_for(session_id, None));
+    }
+    environment
+}
+
 pub(crate) fn spawn_shell(
+    core: &crate::core::Core,
+    session_id: SessionId,
     shell_command: &ShellCommand,
     initial_pwd: &Path,
     size: WindowSize,
@@ -260,6 +275,11 @@ pub(crate) fn spawn_shell(
         .env("TERM", "xterm-ghostty");
     for (name, value) in terminal_environment() {
         command.env(name, value);
+    }
+    if let Some(askpass) = &core.askpass {
+        for (name, value) in askpass.env_for(session_id, Some(&shell)) {
+            command.env(name, value);
+        }
     }
     let pty = process::spawn(command, size, &[])?;
     Running::new(

@@ -14,6 +14,7 @@ use jsonrpc_core::IoHandler;
 
 mod agents;
 mod ai;
+mod askpass;
 mod attachments;
 mod callers;
 mod catalog;
@@ -273,6 +274,7 @@ pub fn serve_ipc(
     );
     let _bridges = runtime.block_on(async {
         attachments::listen(&core, stop.clone(), terminal_clients::may_attach)?;
+        askpass::listen(&core, stop.clone());
         let watched = watch_bridges(&core);
         sessions::restore(&core, previous_stop).await?;
         agents::tracker::spawn_tracker(Arc::clone(&core), stop.clone());
@@ -348,6 +350,9 @@ pub fn serve_ipc(
         sessions::stop(&core).await;
     });
     attachments::remove_socket(&core.attach_socket_path);
+    if let Some(askpass) = &core.askpass {
+        askpass.remove_socket();
+    }
     // Requests still running get a moment to finish; then they are cut short.
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     log::info!("event=daemon.server_stopped");
@@ -391,6 +396,7 @@ fn open_core(
         settings,
         viewport,
         lifeline: axo_agent::Lifeline::new()?,
+        askpass: askpass::Askpass::prepare(&server_directory),
     }));
     Ok((core, previous_stop))
 }
