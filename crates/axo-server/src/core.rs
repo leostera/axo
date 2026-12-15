@@ -60,6 +60,8 @@ pub(crate) struct Core {
     pub(crate) submissions: crate::agents::tracker::SubmissionTracker,
     /// Pis being launched, or stopped because their Session moved on meanwhile.
     pub(crate) pi_launches: crate::session::pi::PiLaunches,
+    /// Limits simultaneous Pi process launches (prevents restart thundering-herd auth timeouts).
+    pub(crate) pi_launch_permits: Arc<tokio::sync::Semaphore>,
     /// Archived Sessions being reopened: their transcripts are not deleted meanwhile (RFD0027).
     pub(crate) reopening: Mutex<HashSet<SessionId>>,
     /// Each Session's folder as git saw it when its agent last settled (RFD0022).
@@ -142,6 +144,7 @@ impl Core {
             timers: crate::timers::Timers::default(),
             submissions: crate::agents::tracker::SubmissionTracker::default(),
             pi_launches: Default::default(),
+            pi_launch_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             reopening: Mutex::default(),
             workspace_states: WorkspaceStates::default(),
             peers: Peers::default(),

@@ -127,12 +127,16 @@ pub(crate) struct Pi {
     flushing: bool,
     /// Start again once the running one exits.
     restart: bool,
+    /// Callers waiting on a restart that must first let a wedged Pi exit.
+    restart_waiters: Vec<Waiter>,
     /// Become dormant once the running one exits (RFD0045).
     sleep: bool,
     /// When anything last happened in the running Pi but its screen: it started, said
     /// something on its bridge, or was prompted.
     active_at: Instant,
     attempts: u64,
+    /// Consecutive startup link failures before this Pi ever bound; resets on `bound()`.
+    startup_link_failures: u32,
     recovery: Recovery,
     /// A normal Send must not abort a request or the work approved during this run.
     human_turn_protected: bool,
@@ -170,9 +174,11 @@ impl Pi {
             queued: Vec::new(),
             flushing: false,
             restart: false,
+            restart_waiters: Vec::new(),
             sleep: false,
             active_at: Instant::now(),
             attempts: 0,
+            startup_link_failures: 0,
             recovery: Recovery::None,
             human_turn_protected: false,
             ui_questions: std::collections::HashMap::new(),
@@ -243,6 +249,9 @@ impl Pi {
         // Each dropped prompt tells whoever waits for it (`QueuedPrompt`'s `Drop`).
         self.queued.clear();
         self.flushing = false;
+        for waiter in self.restart_waiters.drain(..) {
+            let _ = waiter.send(Err("the Session closed".to_owned()));
+        }
     }
 }
 
@@ -759,8 +768,13 @@ impl Session {
         };
         let mailbox = self.mailbox();
         let in_flight = core.pi_launches.begin();
-        tokio::task::spawn_blocking(move || {
-            let result = launch(&core, request, in_flight);
+        let permits = Arc::clone(&core.pi_launch_permits);
+        tokio::spawn(async move {
+            let permit = permits.clone().acquire_owned().await.ok();
+            let contended = permits.available_permits() == 0;
+            let result = tokio::task::spawn_blocking(move || launch(&core, request, in_flight))
+                .await
+                .unwrap_or_else(|error| Err(io::Error::other(error.to_string())));
             match mailbox.upgrade() {
                 Some(mailbox) => {
                     if let Err(unsent) = mailbox.send(Message::Launched { attempt, result }) {
@@ -769,6 +783,12 @@ impl Session {
                 }
                 None => stop_unwanted(Message::Launched { attempt, result }),
             }
+            if contended {
+                // Brief wave stagger only when >4 Pis are booting simultaneously (e.g. daemon
+                // restart), preventing Node/V8 CPU contention from starving bridge auth handshakes.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            drop(permit);
         });
     }
 
@@ -1065,6 +1085,7 @@ impl Session {
     pub(super) async fn pi_exited(&mut self) {
         let Some(pi) = &mut self.pi else { return };
         let restart = std::mem::take(&mut pi.restart);
+        let restart_waiters = std::mem::take(&mut pi.restart_waiters);
         let sleep = std::mem::take(&mut pi.sleep);
         let queued = std::mem::take(&mut pi.queued);
         if pi.resumable_work() && !sleep && queued.is_empty() {
@@ -1073,9 +1094,25 @@ impl Session {
         pi.let_go();
         if restart {
             pi.queued = queued;
-        } else if sleep {
-            pi.state = PiState::Dormant;
-            log::info!("event=session.pi_slept session_id={}", self.id);
+        } else {
+            for waiter in restart_waiters.into_iter() {
+                let _ = waiter.send(Err("Pi exited without restarting".to_owned()));
+            }
+            if sleep {
+                pi.state = PiState::Dormant;
+                log::info!("event=session.pi_slept session_id={}", self.id);
+            }
+            let id = self.id;
+            if let Err(error) = self
+                .core
+                .store
+                .call(move |database| axo_store::store_pi_process(database, id, None))
+                .await
+            {
+                log::warn!("event=session.pi_process_unsaved session_id={id} reason={error}");
+            }
+            self.publish();
+            return;
         }
         let id = self.id;
         if let Err(error) = self
@@ -1087,8 +1124,10 @@ impl Session {
             log::warn!("event=session.pi_process_unsaved session_id={id} reason={error}");
         }
         self.publish();
-        if restart {
-            self.start_pi(None).await;
+        let mut waiters = restart_waiters.into_iter();
+        self.start_pi(waiters.next()).await;
+        for waiter in waiters {
+            self.start_pi(Some(waiter)).await;
         }
     }
 
@@ -1114,18 +1153,25 @@ impl Session {
         }
     }
 
-    /// Starts a dormant Pi, for anyone who wants the Session: a prompt, a client showing it,
-    /// typing into it. `only` limits it to that pane. Whether it was dormant.
+    /// Starts a dormant or unexpectedly exited (unavailable) Pi when someone wants the Session:
+    /// a prompt, a client showing it, typing into it. `only` limits it to that pane.
     pub(crate) async fn wake(&mut self, only: Option<ShellId>) -> bool {
-        let dormant = self
-            .pi
-            .as_ref()
-            .is_some_and(|pi| pi.is_dormant() && only.is_none_or(|only| only == pi.shell_id));
-        if dormant {
-            log::info!("event=session.pi_woken session_id={}", self.id);
+        let from = self.pi.as_ref().and_then(|pi| {
+            if !only.is_none_or(|only| only == pi.shell_id) {
+                return None;
+            }
+            match pi.state {
+                PiState::Dormant => Some("dormant"),
+                PiState::Unavailable => Some("unavailable"),
+                PiState::Launching { .. } | PiState::Running { .. } => None,
+            }
+        });
+        if let Some(from) = from {
+            log::info!("event=session.pi_woken session_id={} from={from}", self.id);
             self.start_pi(None).await;
+            return true;
         }
-        dormant
+        false
     }
 
     /// A local pin keeps the process available, never inventing a prompt or force-restarting work.
@@ -1147,12 +1193,41 @@ impl Session {
         }
     }
 
-    /// Starts the Pi of `shell_id`, which must not be running; `waiter` hears when it is up.
+    /// Starts the Pi of `shell_id`, which must not be healthy-running (either absent/launching
+    /// or provably wedged in `starting` with a finished link task); `waiter` hears when it is up.
     pub(crate) async fn restart_unavailable(
         &mut self,
         shell_id: ShellId,
         waiter: Waiter,
     ) -> io::Result<()> {
+        let wedged_runtime = self.pi.as_ref().and_then(|pi| {
+            if pi.shell_id != shell_id {
+                return None;
+            }
+            match &pi.state {
+                PiState::Running {
+                    runtime_id,
+                    link_task,
+                    ..
+                } if pi.activity.is_none() && link_task.is_finished() => Some(*runtime_id),
+                _ => None,
+            }
+        });
+        if let Some(runtime_id) = wedged_runtime {
+            log::warn!(
+                "event=session.pi_recovering_wedged session_id={} shell_id={}",
+                self.id,
+                shell_id.get()
+            );
+            if let Some(pi) = &mut self.pi {
+                pi.restart = true;
+                pi.sleep = false;
+                pi.restart_waiters.push(waiter);
+            }
+            self.terminate_wedged_pi(runtime_id);
+            self.publish();
+            return Ok(());
+        }
         let unavailable = self.pi.as_ref().is_some_and(|pi| {
             pi.shell_id == shell_id && !matches!(pi.state, PiState::Running { .. })
         });
@@ -1164,6 +1239,27 @@ impl Session {
         }
         self.start_pi(Some(waiter)).await;
         Ok(())
+    }
+
+    /// Stops a running Pi whose link has already failed/exited: SIGTERM now, SIGKILL after grace.
+    fn terminate_wedged_pi(&self, runtime_id: RuntimeId) {
+        if let Some(pi) = &self.pi
+            && let Some(running) = self.panes.get(&pi.shell_id)
+        {
+            log::warn!(
+                "event=session.pi_wedged_sigterm session_id={} pid={}",
+                self.id,
+                running.child.id()
+            );
+            axo_pty::process::signal(&running.child, libc::SIGTERM);
+        }
+        let mailbox = self.mailbox();
+        tokio::spawn(async move {
+            tokio::time::sleep(EXIT_GRACE).await;
+            if let Some(mailbox) = mailbox.upgrade() {
+                let _ = mailbox.send(Message::KillPi { runtime_id });
+            }
+        });
     }
 
     /// Restarts the Pi for a person away from the Mac, whether it runs, is stuck, or has exited:
@@ -1470,6 +1566,32 @@ impl Session {
                 }
                 self.publish();
             }
+            AgentEvent::LinkFailed { reason } => {
+                const MAX_STARTUP_LINK_RESTARTS: u32 = 2;
+                let action = self.pi.as_mut().and_then(|pi| {
+                    let connected = pi.connected();
+                    log::warn!(
+                        "event=session.pi_link_failed session_id={} connected={connected} startup_failures={} reason={reason}",
+                        self.id,
+                        pi.startup_link_failures
+                    );
+                    if !matches!(pi.state, PiState::Running { .. }) || pi.activity.is_some() {
+                        return None;
+                    }
+                    // Pi never bound and its link permanently exited: terminate the wedged
+                    // process instead of leaving the Session stuck in `starting` forever.
+                    if pi.startup_link_failures < MAX_STARTUP_LINK_RESTARTS && !self.core.is_stopping() {
+                        pi.startup_link_failures += 1;
+                        pi.restart = true;
+                        pi.sleep = false;
+                    }
+                    Some(runtime_id)
+                });
+                if let Some(runtime_id) = action {
+                    self.terminate_wedged_pi(runtime_id);
+                }
+                self.publish();
+            }
             AgentEvent::ResumeRequested {
                 target_session_file,
             } => {
@@ -1529,6 +1651,7 @@ impl Session {
             log::warn!("event=session.pi_bind_failed session_id={id} reason={error}");
         }
         let Some(pi) = &mut self.pi else { return };
+        pi.startup_link_failures = 0;
         pi.activity.get_or_insert_default().connected = true;
         // Never deliver replacement-runtime work back to the old Pi while it exits. A flush
         // still running takes what queued behind it when it ends.

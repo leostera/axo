@@ -87,6 +87,8 @@ pub enum AgentEvent {
     Bound { agent_session_id: String },
     /// A bound connection ended; the link tries again.
     Disconnected,
+    /// The link gave up permanently (protocol/binding failure or exhausted auth retries).
+    LinkFailed { reason: String },
     /// The agent's own file of the conversation (a Codex rollout), which axod converts into the
     /// Session's transcript (RFD0072, Transcripts).
     Conversation { file: std::path::PathBuf },

@@ -90,6 +90,11 @@ pub enum Rejection {
         phase: &'static str,
         record: &'static str,
     },
+    /// Pi's bridge explicitly reported a protocol error (e.g. auth timeout or auth failure).
+    ProtocolError {
+        phase: &'static str,
+        message: String,
+    },
     IdentityMismatch(IdentityMatch),
     InvalidPiSessionId,
     InvalidStreamId,
@@ -211,6 +216,10 @@ impl<'a> Connection<'a> {
             (Phase::Bound { .. }, Record::CommandResult { request_id, result }) => {
                 Ok(Step::CommandResult { request_id, result })
             }
+            (phase, Record::ProtocolError { message }) => Err(Rejection::ProtocolError {
+                phase: phase.name(),
+                message,
+            }),
             (phase, record) => Err(Rejection::Unexpected {
                 phase: phase.name(),
                 record: record_name(&record),
@@ -523,5 +532,19 @@ mod tests {
             // Each accepted record advances the stream, malformed or not.
             connection = bound();
         }
+    }
+
+    #[test]
+    fn protocol_error_preserves_phase_and_message() {
+        let mut connection = connection();
+        assert_eq!(
+            connection.receive(Record::ProtocolError {
+                message: "bridge authentication timed out".into(),
+            }),
+            Err(Rejection::ProtocolError {
+                phase: "awaiting_authentication",
+                message: "bridge authentication timed out".into(),
+            })
+        );
     }
 }

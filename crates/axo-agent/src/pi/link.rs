@@ -29,6 +29,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// sockets' directory (`wake`) tries again at once; these only bound a change nothing reported.
 const RETRY_FIRST: Duration = Duration::from_millis(50);
 const RETRY_LAST: Duration = Duration::from_secs(1);
+/// Transient auth timeouts under heavy multi-Pi startup load are retried before giving up.
+const MAX_AUTH_TIMEOUT_RETRIES: u32 = 5;
+const AUTH_TIMEOUT_BACKOFF_STEP: Duration = Duration::from_millis(250);
 /// Commands waiting to be written; more wait for room.
 const QUEUED_COMMANDS: usize = 32;
 
@@ -268,9 +271,13 @@ impl LinkRequests {
 enum Outcome {
     /// The stream ended; connect again.
     Closed,
-    /// The connection broke the protocol, or the Session refused what it said: never trust
-    /// this Pi again.
-    Invalid,
+    /// Pi's bridge closed the socket because authentication timed out under startup load;
+    /// safe to reconnect up to `MAX_AUTH_TIMEOUT_RETRIES`.
+    AuthTimedOut { message: String },
+    /// The Session dropped this link (request channel closed or report returned false).
+    Stopped,
+    /// The connection broke the protocol: notify the Session and stop following this Pi.
+    Invalid { reason: String },
 }
 
 /// Follows Pi until it breaks the protocol or `report` refuses an event; meanwhile reconnects
@@ -285,6 +292,7 @@ pub async fn run(
     let context = config.log_context.clone();
     let mut retry = RETRY_FIRST;
     let mut has_connected = false;
+    let mut auth_timeout_retries: u32 = 0;
     loop {
         requests.refuse_waiting();
         let woken = wake.notified();
@@ -332,11 +340,37 @@ pub async fn run(
         )
         .await;
         if connection.is_bound() {
+            auth_timeout_retries = 0;
             report(AgentEvent::Disconnected);
         }
-        if let Outcome::Invalid = outcome {
-            requests.refuse_waiting();
-            return;
+        match outcome {
+            Outcome::Closed => {}
+            Outcome::AuthTimedOut { message } => {
+                auth_timeout_retries += 1;
+                if auth_timeout_retries <= MAX_AUTH_TIMEOUT_RETRIES {
+                    let pause = AUTH_TIMEOUT_BACKOFF_STEP * auth_timeout_retries;
+                    log::warn!(
+                        "event=pi.bridge_auth_retry {context} attempt={auth_timeout_retries}/{MAX_AUTH_TIMEOUT_RETRIES} backoff_ms={} message={message:?}",
+                        pause.as_millis()
+                    );
+                    tokio::time::sleep(pause).await;
+                    continue;
+                }
+                requests.refuse_waiting();
+                let _ = report(AgentEvent::LinkFailed {
+                    reason: format!("bridge authentication timed out after {MAX_AUTH_TIMEOUT_RETRIES} retries: {message}"),
+                });
+                return;
+            }
+            Outcome::Stopped => {
+                requests.refuse_waiting();
+                return;
+            }
+            Outcome::Invalid { reason } => {
+                requests.refuse_waiting();
+                let _ = report(AgentEvent::LinkFailed { reason });
+                return;
+            }
         }
     }
 }
@@ -400,7 +434,7 @@ async fn follow(
             }
             request = requests.0.recv() => {
                 // The Session has let this Pi go.
-                let Some(Request { action, reply }) = request else { break Outcome::Invalid };
+                let Some(Request { action, reply }) = request else { break Outcome::Stopped };
                 if !connection.is_bound() {
                     let _ = reply.send(Err(not_bound()));
                     continue;
@@ -450,7 +484,7 @@ fn drain_records(
         let line = start..start + length;
         start = line.end + 1;
         if line.len() > MAX_RECORD_BYTES {
-            break Some(Outcome::Invalid);
+            break Some(Outcome::Invalid { reason: "oversized bridge record".into() });
         }
         if let Some(outcome) = apply_record(&buffer[line], connection, pending, report, context) {
             break Some(outcome);
@@ -470,13 +504,25 @@ fn apply_record(
 ) -> Option<Outcome> {
     let Ok(record) = parse_record(line) else {
         log::warn!("event=pi.bridge_protocol_rejected {context} reason=malformed_record");
-        return Some(Outcome::Invalid);
+        return Some(Outcome::Invalid {
+            reason: "malformed_record".into(),
+        });
     };
     let step = match connection.receive(record) {
         Ok(step) => step,
         Err(rejection) => {
             log_rejection(&rejection, context);
-            return Some(Outcome::Invalid);
+            if let Rejection::ProtocolError { phase, message } = &rejection
+                && *phase == "awaiting_authentication"
+                && message.to_ascii_lowercase().contains("timed out")
+            {
+                return Some(Outcome::AuthTimedOut {
+                    message: message.clone(),
+                });
+            }
+            return Some(Outcome::Invalid {
+                reason: format!("{rejection:?}"),
+            });
         }
     };
     let accepted = match step {
@@ -522,7 +568,7 @@ fn apply_record(
             true
         }
     };
-    (!accepted).then_some(Outcome::Invalid)
+    (!accepted).then_some(Outcome::Stopped)
 }
 
 fn log_rejection(rejection: &Rejection, context: &str) {
@@ -537,6 +583,11 @@ fn log_rejection(rejection: &Rejection, context: &str) {
         ),
         Rejection::InvalidPiSessionId => {
             log::warn!("event=pi.binding_rejected {context} reason=invalid_pi_session_id")
+        }
+        Rejection::ProtocolError { phase, message } => {
+            log::warn!(
+                "event=pi.bridge_protocol_rejected {context} phase={phase} record=protocolError message={message:?}"
+            )
         }
         Rejection::Unexpected { phase, record } => {
             log::warn!("event=pi.bridge_protocol_rejected {context} phase={phase} record={record}")
@@ -733,6 +784,78 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), link)
             .await
             .expect("the link gives up on a Pi that breaks the protocol")
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_timeout_protocol_error_retries_and_binds_cleanly() {
+        let directory = crate::test_directory();
+        let (_commands, requests) = command_channel();
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let listener = UnixListener::bind(directory.join("b.sock")).unwrap();
+        let link = tokio::spawn(run(
+            config(&directory),
+            requests,
+            Arc::new(Notify::new()),
+            move |event| events.send(event).is_ok(),
+        ));
+
+        // First attempt: bridge simulates startup auth timeout.
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_reader, mut writer) = stream.into_split();
+        send(
+            &mut writer,
+            json!({ "type": "protocolError", "message": "bridge authentication timed out" }),
+        )
+        .await;
+        drop(writer);
+
+        // Second attempt: link reconnects automatically and binds cleanly.
+        let (_lines, _writer) = accept_as_pi(&listener, &directory).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), heard.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            AgentEvent::Bound { .. }
+        ));
+        link.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_protocol_error_reports_link_failed_instead_of_exiting_silently() {
+        let directory = crate::test_directory();
+        let (_commands, requests) = command_channel();
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let listener = UnixListener::bind(directory.join("b.sock")).unwrap();
+        let link = tokio::spawn(run(
+            config(&directory),
+            requests,
+            Arc::new(Notify::new()),
+            move |event| events.send(event).is_ok(),
+        ));
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_reader, mut writer) = stream.into_split();
+        send(
+            &mut writer,
+            json!({ "type": "protocolError", "message": "bridge authentication failed" }),
+        )
+        .await;
+        let event = tokio::time::timeout(Duration::from_secs(5), heard.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            AgentEvent::LinkFailed { reason } => {
+                assert!(reason.contains("bridge authentication failed"), "{reason}");
+            }
+            other => panic!("expected LinkFailed, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), link)
+            .await
+            .unwrap()
             .unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }

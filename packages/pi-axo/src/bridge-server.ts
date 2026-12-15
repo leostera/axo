@@ -12,7 +12,7 @@ import {
 
 const MAX_CACHED_COMMANDS = 256;
 /** How long a connection has to authenticate before it is closed (RFD0070). */
-export const BRIDGE_AUTH_TIMEOUT_MS = 5_000;
+export const BRIDGE_AUTH_TIMEOUT_MS = 15_000;
 /** Connections still authenticating at once; more are closed on arrival. */
 const MAX_UNAUTHENTICATED = 8;
 
@@ -175,7 +175,12 @@ export class AxoPiBridgeServer {
         this.protocolError(socket, "bridge record exceeds its size limit");
         return;
       }
-      this.enqueueCommand(socket, line);
+      // Authenticate immediately without waiting behind queued commands.
+      if ((socket as SocketWithInput).axoAuthenticated !== true) {
+        this.handleAuthenticationLine(socket, line);
+      } else {
+        this.enqueueCommand(socket, line);
+      }
       newline = state.buffer.indexOf(0x0a);
     }
 
@@ -184,6 +189,20 @@ export class AxoPiBridgeServer {
       return;
     }
     (socket as SocketWithInput).axoInput = state;
+  }
+
+  private handleAuthenticationLine(socket: Socket, line: Buffer): void {
+    if (socket.destroyed) return;
+    let value: unknown;
+    try {
+      value = JSON.parse(line.toString("utf8"));
+    } catch {
+      this.protocolError(socket, "bridge record is not valid JSON");
+      return;
+    }
+    if (!this.authenticate(value, socket as SocketWithInput)) {
+      this.protocolError(socket, "bridge authentication failed");
+    }
   }
 
   private enqueueCommand(socket: Socket, line: Buffer): void {
