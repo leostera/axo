@@ -15,7 +15,8 @@ public protocol AccountFeed: ChatFeed {
   func refresh() async throws -> ClientHello
   func renameHost(_ host: UUID, to name: String) async throws -> String
   func resolveElicitation(
-    _ id: String, on host: UUID, action: ElicitationAnswer, device: DeviceProof?, sealed: SealedInput?) async throws
+    _ id: String, on host: UUID, action: ElicitationAnswer, device: DeviceProof?, sealed: SealedInput?,
+    content: [String: JSONValue]?) async throws
 }
 
 /// What a Mac's agent asks the person (RFD0029), until the Mac says it is settled.
@@ -362,18 +363,28 @@ public final class PhoneWorkbench {
 
   /// Answers what a Mac's agent asks. The card stays until the Mac says it is settled; an answer
   /// that came too late (another device answered, or it expired) removes it.
-  public func answer(_ id: String, _ action: ElicitationAnswer, values: [String: String]? = nil) async {
+  public func answer(
+    _ id: String,
+    _ action: ElicitationAnswer,
+    values: [String: String]? = nil,
+    content: [String: JSONValue]? = nil
+  ) async {
     guard answersInFlight[id] == nil, let question = questions.first(where: { $0.id == id }),
       question.answering == nil else { return }
     let destination = Selection(host: question.hostID, session: question.elicitation.sessionId)
     protectedInteractions.insert(destination)
-    let result = Task { await performAnswer(id, action, values: values) }
+    let result = Task { await performAnswer(id, action, values: values, content: content) }
     answersInFlight[id] = AnswerOperation(destination: destination, result: result)
     _ = await result.value
     answersInFlight[id] = nil
   }
 
-  private func performAnswer(_ id: String, _ action: ElicitationAnswer, values: [String: String]? = nil) async -> Bool {
+  private func performAnswer(
+    _ id: String,
+    _ action: ElicitationAnswer,
+    values: [String: String]? = nil,
+    content: [String: JSONValue]? = nil
+  ) async -> Bool {
     guard let index = questions.firstIndex(where: { $0.id == id }), questions[index].answering == nil else { return false }
     let host = questions[index].hostID
     var sealed: SealedInput?
@@ -387,9 +398,14 @@ public final class PhoneWorkbench {
         return false
       }
     }
+    if questions[index].elicitation.form != nil, action == .accept, content == nil {
+      return false
+    }
     questions[index].answering = action
     do {
-      try await feed.resolveElicitation(id, on: host, action: action, device: nil, sealed: sealed)
+      try await feed.resolveElicitation(
+        id, on: host, action: action, device: nil, sealed: sealed,
+        content: action == .accept ? content : nil)
       answerFailure = nil
       return true
     } catch {

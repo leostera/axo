@@ -158,6 +158,18 @@ struct ElicitationCards: View {
         ) { action, values in
           Task { await phone.answer(question.id, action, values: values) }
         }
+      } else if let form = question.elicitation.form {
+        FormElicitationCard(
+          question: question, form: form, canAnswer: canAnswer, failure: phone.answerFailure
+        ) { action, content in
+          Task { await phone.answer(question.id, action, content: content) }
+        }
+      } else if let urlRequest = question.elicitation.url {
+        UrlElicitationCard(
+          question: question, urlRequest: urlRequest, canAnswer: canAnswer, failure: phone.answerFailure
+        ) { action in
+          Task { await phone.answer(question.id, action) }
+        }
       } else {
         ElicitationCard(question: question, canAnswer: canAnswer, failure: phone.answerFailure) { action in
           Task { await phone.answer(question.id, action) }

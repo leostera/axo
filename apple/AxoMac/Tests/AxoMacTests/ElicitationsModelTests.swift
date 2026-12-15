@@ -9,13 +9,17 @@ private final class FakeElicitationClient: AxodElicitationClient {
   var pending: [Elicitation] = []
   var answers: [(String, ElicitationAnswer)] = []
   var values: [[String: String]?] = []
+  var contents: [[String: JSONValue]?] = []
   var rejection: Error?
 
   func pendingElicitations() async throws -> [Elicitation] { pending }
 
-  func resolveElicitation(_ id: String, action: ElicitationAnswer, values: [String: String]?) async throws {
+  func resolveElicitation(
+    _ id: String, action: ElicitationAnswer, values: [String: String]?, content: [String: JSONValue]?
+  ) async throws {
     answers.append((id, action))
     self.values.append(values)
+    self.contents.append(content)
     if let rejection { throw rejection }
   }
 }
@@ -100,5 +104,35 @@ final class ElicitationsModelTests: XCTestCase {
     client.pending = [question("new", askedBy: .computerUse)]
     await model.refresh()
     XCTAssertEqual(model.questions.map(\.id), ["new"])
+  }
+
+  func testAnMCPFormRequiresContentOnAcceptAndParsesSchema() async {
+    let client = FakeElicitationClient()
+    let model = ElicitationsModel(client: client)
+    let schemaValue: JSONValue = .object([
+      "type": .string("object"),
+      "properties": .object([
+        "device": .object(["type": .string("string"), "enum": .array([.string("mac"), .string("web")]), "default": .string("mac")]),
+        "ready": .object(["type": .string("boolean"), "default": .bool(true)]),
+      ]),
+      "required": .array([.string("device")]),
+    ])
+    let parsed = ElicitationFormSchema(requestedSchema: schemaValue)
+    XCTAssertEqual(parsed.fields.map(\.key), ["device", "ready"])
+    XCTAssertNil(parsed.validatedContent(strings: [:], booleans: ["ready": true], multiSelections: [:]))
+    let valid = parsed.validatedContent(strings: ["device": "mac"], booleans: ["ready": true], multiSelections: [:])
+    XCTAssertEqual(valid, ["device": .string("mac"), "ready": .bool(true)])
+
+    let form = Elicitation.FormRequest(requestedSchema: schemaValue)
+    _ = model.apply(
+      .elicitationRequested(
+        Elicitation(
+          id: "mcp-form", sessionId: 1, kind: .form, askedBy: .agent,
+          message: "Pick a device.", title: "Quick check", form: form, createdAt: 1, expiresAt: 2)))
+    await model.answer("mcp-form", .accept)
+    XCTAssertTrue(client.answers.isEmpty, "a standard MCP form is not accepted without content")
+    await model.answer("mcp-form", .accept, content: valid)
+    XCTAssertEqual(client.answers.first?.0, "mcp-form")
+    XCTAssertEqual(client.contents.first ?? nil, valid)
   }
 }

@@ -150,12 +150,14 @@ public final class AccountConnection: Sendable {
   /// The signed-in account authorizes the answer; no device enrollment is required.
   /// allowed in Axo there.
   public func resolveElicitation(
-    _ id: String, on host: UUID, action: ElicitationAnswer, device: DeviceProof? = nil, sealed: SealedInput? = nil
+    _ id: String, on host: UUID, action: ElicitationAnswer, device: DeviceProof? = nil,
+    sealed: SealedInput? = nil, content: [String: JSONValue]? = nil
   ) async throws {
     let _: Resolved = try await connection(for: host).call(
       "axo.elicitation.resolve",
       params: ResolveParams(
-        hostId: host.uuidString.lowercased(), elicitationId: id, action: action, sealed: sealed, device: device),
+        hostId: host.uuidString.lowercased(), elicitationId: id, action: action,
+        sealed: sealed, content: content, device: device),
       timeout: .seconds(20))
   }
 
@@ -529,6 +531,7 @@ private struct ResolveParams: Encodable, Sendable {
   let elicitationId: String
   let action: ElicitationAnswer
   let sealed: SealedInput?
+  let content: [String: JSONValue]?
   let device: DeviceProof?
 
   func encode(to encoder: Encoder) throws {
@@ -537,10 +540,11 @@ private struct ResolveParams: Encodable, Sendable {
     try container.encode(elicitationId, forKey: .elicitationId)
     try container.encode(action, forKey: .action)
     try container.encodeIfPresent(sealed, forKey: .sealed)
+    try container.encodeIfPresent(content, forKey: .content)
     try container.encodeIfPresent(device, forKey: .device)
   }
 
-  private enum CodingKeys: String, CodingKey { case hostId, elicitationId, action, sealed, device }
+  private enum CodingKeys: String, CodingKey { case hostId, elicitationId, action, sealed, content, device }
 }
 private struct Resolved: Decodable, Sendable { let resolved: Bool }
 private struct ElicitationRequestedNotice: Decodable {

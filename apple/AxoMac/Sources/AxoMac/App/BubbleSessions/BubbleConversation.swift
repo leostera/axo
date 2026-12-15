@@ -95,12 +95,15 @@ struct BubbleConversation: View {
             // Return belongs to the composer. Never make approval a default button here.
             QuestionRow(question: question, session: model.sessionName(id), answering: model.answering.contains(question.id),
               isFirst: false, showSession: { sessions.openInTerminal(id) },
-              answer: { action, values in Task { await model.answer(question.id, action, values: values) } })
+              answer: { action, values, content in
+                Task { await model.answer(question.id, action, values: values, content: content) }
+              })
           }
           if let failure = model.failure { Text(failure).font(.caption).foregroundStyle(.red) }
         }
       }
-      .frame(maxHeight: 190).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+      .frame(maxHeight: pending.contains(where: { $0.form != nil }) ? 340 : 190)
+      .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
       .padding(.horizontal, 14)
     }
   }

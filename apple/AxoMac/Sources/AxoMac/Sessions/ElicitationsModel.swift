@@ -9,7 +9,9 @@ import Observation
 @MainActor
 protocol AxodElicitationClient: AnyObject {
   func pendingElicitations() async throws -> [Elicitation]
-  func resolveElicitation(_ id: String, action: ElicitationAnswer, values: [String: String]?) async throws
+  func resolveElicitation(
+    _ id: String, action: ElicitationAnswer, values: [String: String]?, content: [String: JSONValue]?
+  ) async throws
 }
 
 extension AxodConnection: AxodElicitationClient {}
@@ -75,16 +77,25 @@ final class ElicitationsModel {
   }
 
   /// The person's answer. The card stays until axod says the question is settled.
-  /// An accepted form goes with its `values`, straight to axod on this Mac.
-  func answer(_ id: String, _ action: ElicitationAnswer, values: [String: String]? = nil) async {
+  /// An accepted input form goes with `values`, and a standard MCP form goes with `content`.
+  func answer(
+    _ id: String,
+    _ action: ElicitationAnswer,
+    values: [String: String]? = nil,
+    content: [String: JSONValue]? = nil
+  ) async {
     guard let client, let question = questions.first(where: { $0.id == id }), !answering.contains(id) else {
       return
     }
     if question.input != nil, action == .accept, values == nil { return }
+    if question.form != nil, action == .accept, content == nil { return }
     answering.insert(id)
     failure = nil
     do {
-      try await client.resolveElicitation(id, action: action, values: action == .accept ? values : nil)
+      try await client.resolveElicitation(
+        id, action: action,
+        values: action == .accept ? values : nil,
+        content: action == .accept ? content : nil)
     } catch AxoClientError.serverRejected(let code, _) where code == ElicitationError.notPending {
       settle(id)
     } catch {

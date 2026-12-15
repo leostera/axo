@@ -26,6 +26,20 @@ final class QuestionsPanelTests: XCTestCase {
     _ = model.apply(
       .elicitationRequested(
         Elicitation(id: "f", sessionId: 1, kind: .input, askedBy: .computerUse, message: "Fill.", input: input, createdAt: 1, expiresAt: 2)))
+    let form = Elicitation.FormRequest(requestedSchema: .object([
+      "type": .string("object"),
+      "properties": .object([
+        "device": .object(["type": .string("string"), "enum": .array([.string("mac"), .string("web")])]),
+        "ready": .object(["type": .string("boolean"), "title": .string("Ready?")]),
+      ]),
+      "required": .array([.string("device")]),
+    ]))
+    _ = model.apply(
+      .elicitationRequested(
+        Elicitation(id: "m", sessionId: 1, kind: .form, askedBy: .agent, message: "Fill this form.", title: "MCP Form", form: form, createdAt: 1, expiresAt: 2)))
+    _ = model.apply(
+      .elicitationRequested(
+        Elicitation(id: "u", sessionId: 2, kind: .url, askedBy: .agent, message: "Sign in on GitHub.", title: "Connect", url: .init(url: "https://github.com/login"), createdAt: 1, expiresAt: 2)))
     var closed = 0
     let hosting = NSHostingView(rootView: QuestionsList(model: model, close: { closed += 1 }))
     let size = hosting.fittingSize

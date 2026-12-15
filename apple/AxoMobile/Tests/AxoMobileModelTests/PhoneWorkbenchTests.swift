@@ -669,6 +669,30 @@ final class PhoneWorkbenchTests: XCTestCase {
     await answering.value
   }
 
+  func testAnMCPFormForwardsStructuredContentOnAccept() async throws {
+    let a = Mac("A", online: true, sessions: [1])
+    let world = PhoneWorld([a], answers: false)
+    try await world.start()
+    let workbench = world.workbench!
+    let channel = try await world.transport.channel()
+    let id = "6c4e2f0a-1b2c-4d3e-8f9a-0b1c2d3e4f61"
+    channel.notify("axo.elicitation.requested",
+      #"{"hostId":"\#(a.id.uuidString.lowercased())","elicitation":{"id":"\#(id)","sessionId":"\#((1 as SessionID).rawValue)","kind":"form","askedBy":"agent","title":"Quick check","message":"Pick a device.","form":{"requestedSchema":{"type":"object","properties":{"device":{"type":"string","enum":["ios","web"]},"ready":{"type":"boolean"}},"required":["device"]}},"createdAt":1,"expiresAt":2}}"#)
+    try await eventually { workbench.questions.count == 1 }
+    XCTAssertEqual(workbench.questions.first?.elicitation.kind, .form)
+    XCTAssertNotNil(workbench.questions.first?.elicitation.form)
+    let answering = Task {
+      await workbench.answer(id, .accept, content: ["device": .string("ios"), "ready": .bool(true)])
+    }
+    let request = try await channel.nextRequest("axo.elicitation.resolve")
+    XCTAssertEqual(request.params["action"] as? String, "accept")
+    let content = request.params["content"] as? [String: Any]
+    XCTAssertEqual(content?["device"] as? String, "ios")
+    XCTAssertEqual(content?["ready"] as? Bool, true)
+    channel.reply(to: request.id, result: #"{"resolved":true}"#)
+    await answering.value
+  }
+
   func testAnAnswerThatCameTooLateRemovesTheCard() async throws {
     let a = Mac("A", online: true, sessions: [1])
     let world = PhoneWorld([a], answers: false)

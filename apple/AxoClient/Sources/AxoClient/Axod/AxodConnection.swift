@@ -134,12 +134,18 @@ public final class AxodConnection: Sendable {
   /// An input request's `values` go in the clear: this socket is axod's own, and it takes answers
   /// on it only from Axo.app. They go only to a listener checked to be axod (RFD0077); a build
   /// that cannot check one sends none.
-  public func resolveElicitation(_ id: String, action: ElicitationAnswer, values: [String: String]? = nil) async throws {
+  public func resolveElicitation(
+    _ id: String,
+    action: ElicitationAnswer,
+    values: [String: String]? = nil,
+    content: [String: JSONValue]? = nil
+  ) async throws {
     if values != nil, let local = transport as? UnixSocketTransport, !local.peer.isVerified {
       throw AxoClientError.untrustedPeer("this build of Axo cannot check that it is axod, so it sends no typed values")
     }
     let result = try await call(
-      AxodMethods.elicitationResolve, LocalElicitationAnswer(elicitationId: id, action: action, values: values))
+      AxodMethods.elicitationResolve,
+      LocalElicitationAnswer(elicitationId: id, action: action, values: values, content: content))
     guard result.resolved else {
       throw AxoClientError.invalidResponse("axod did not take the answer")
     }

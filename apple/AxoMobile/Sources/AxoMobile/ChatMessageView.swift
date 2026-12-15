@@ -581,6 +581,274 @@ struct InputCard: View {
   }
 }
 
+/// Standard MCP form-mode elicitation (`requestedSchema` flat primitives).
+struct FormElicitationCard: View {
+  let question: AskedQuestion
+  let schema: ElicitationFormSchema
+  let canAnswer: Bool
+  var failure: String?
+  let answer: (ElicitationAnswer, [String: JSONValue]?) -> Void
+
+  @State private var strings: [String: String]
+  @State private var booleans: [String: Bool]
+  @State private var multiSelections: [String: Set<String>]
+
+  init(
+    question: AskedQuestion,
+    form: Elicitation.FormRequest,
+    canAnswer: Bool,
+    failure: String? = nil,
+    answer: @escaping (ElicitationAnswer, [String: JSONValue]?) -> Void
+  ) {
+    self.question = question
+    let parsed = ElicitationFormSchema(requestedSchema: form.requestedSchema)
+    self.schema = parsed
+    self.canAnswer = canAnswer
+    self.failure = failure
+    self.answer = answer
+
+    var initStrings: [String: String] = [:]
+    var initBooleans: [String: Bool] = [:]
+    var initMulti: [String: Set<String>] = [:]
+    for field in parsed.fields {
+      switch field.kind {
+      case .string(_, _, _, let def):
+        if let def { initStrings[field.key] = def }
+      case .number(let isInt, _, _, let def):
+        if let def {
+          initStrings[field.key] = isInt && def.rounded() == def ? String(Int(def)) : String(def)
+        }
+      case .boolean(let def):
+        initBooleans[field.key] = def ?? false
+      case .singleSelect(_, let def):
+        if let def { initStrings[field.key] = def }
+      case .multiSelect(_, let def):
+        initMulti[field.key] = Set(def ?? [])
+      }
+    }
+    _strings = State(initialValue: initStrings)
+    _booleans = State(initialValue: initBooleans)
+    _multiSelections = State(initialValue: initMulti)
+  }
+
+  private var disabled: Bool { !canAnswer || question.answering != nil }
+  private var content: [String: JSONValue]? {
+    schema.validatedContent(strings: strings, booleans: booleans, multiSelections: multiSelections)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      AskedHeader(
+        title: question.elicitation.title ?? "Form requested",
+        symbol: "list.clipboard",
+        answering: question.answering != nil)
+      Text(question.elicitation.message)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+      ForEach(schema.fields) { field in
+        fieldView(for: field)
+      }
+      HStack(spacing: 10) {
+        Spacer(minLength: 0)
+        AnswerButton(title: "Decline", prominent: false, fill: false) { answer(.decline, nil) }
+          .disabled(disabled)
+          .accessibilityIdentifier("formDecline")
+        AnswerButton(title: "Submit", prominent: true, fill: false) { submit() }
+          .disabled(disabled || content == nil)
+          .accessibilityIdentifier("formSubmit")
+      }
+      if let failure {
+        Text(failure).font(.caption).foregroundStyle(.secondary)
+      }
+    }
+    .askedCard()
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("formCard")
+  }
+
+  @ViewBuilder
+  private func fieldView(for field: ElicitationFormField) -> some View {
+    let labelText = field.required ? "\(field.title) *" : field.title
+    switch field.kind {
+    case .boolean:
+      VStack(alignment: .leading, spacing: 2) {
+        Toggle(
+          labelText,
+          isOn: Binding(
+            get: { booleans[field.key] ?? false },
+            set: { booleans[field.key] = $0 })
+        )
+        .font(.subheadline)
+        .disabled(disabled)
+        if let description = field.description {
+          Text(description).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    case .singleSelect(let options, _):
+      VStack(alignment: .leading, spacing: 4) {
+        HStack {
+          Text(labelText).font(.subheadline.weight(.medium))
+          Spacer(minLength: 8)
+          Picker(
+            labelText,
+            selection: Binding(
+              get: { strings[field.key] ?? "" },
+              set: { strings[field.key] = $0 })
+          ) {
+            Text("Choose…").tag("")
+            ForEach(options) { option in
+              Text(option.label).tag(option.value)
+            }
+          }
+          .labelsHidden()
+          .pickerStyle(.menu)
+          .disabled(disabled)
+        }
+        if let description = field.description {
+          Text(description).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    case .multiSelect(let options, _):
+      VStack(alignment: .leading, spacing: 4) {
+        Text(labelText).font(.subheadline.weight(.medium))
+        ForEach(options) { option in
+          Toggle(
+            option.label,
+            isOn: Binding(
+              get: { multiSelections[field.key]?.contains(option.value) ?? false },
+              set: { on in
+                var current = multiSelections[field.key] ?? []
+                if on { current.insert(option.value) } else { current.remove(option.value) }
+                multiSelections[field.key] = current
+              })
+          )
+          .font(.subheadline)
+          .disabled(disabled)
+        }
+        if let description = field.description {
+          Text(description).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    case .string(let format, _, let maxLength, _):
+      VStack(alignment: .leading, spacing: 4) {
+        Text(labelText).font(.subheadline.weight(.medium))
+        stringInput(for: field, format: format, maxLength: maxLength)
+          .textFieldStyle(.roundedBorder)
+          .disabled(disabled)
+        if let description = field.description {
+          Text(description).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    case .number(let isInteger, _, _, _):
+      VStack(alignment: .leading, spacing: 4) {
+        Text(labelText).font(.subheadline.weight(.medium))
+        TextField(
+          isInteger ? "Integer" : "Number",
+          text: Binding(
+            get: { strings[field.key] ?? "" },
+            set: { strings[field.key] = String($0.prefix(64)) })
+        )
+        .keyboardType(isInteger ? .numberPad : .decimalPad)
+        .textFieldStyle(.roundedBorder)
+        .disabled(disabled)
+        if let description = field.description {
+          Text(description).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func stringInput(for field: ElicitationFormField, format: String?, maxLength: Int?) -> some View {
+    let binding = Binding(
+      get: { strings[field.key] ?? "" },
+      set: { next in
+        let cap = min(maxLength ?? 2_000, 2_000)
+        strings[field.key] = String(next.prefix(cap))
+      })
+    let placeholder = field.description ?? field.title
+    switch format {
+    case "email":
+      TextField(placeholder, text: binding)
+        .keyboardType(.emailAddress)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+    case "uri":
+      TextField(placeholder, text: binding)
+        .keyboardType(.URL)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+    default:
+      TextField(placeholder, text: binding)
+    }
+  }
+
+  private func submit() {
+    guard !disabled, let validated = content else { return }
+    answer(.accept, validated)
+  }
+}
+
+/// Standard MCP URL-mode elicitation (`https://` out-of-band link).
+struct UrlElicitationCard: View {
+  @Environment(\.openURL) private var openURL
+  let question: AskedQuestion
+  let urlRequest: Elicitation.UrlRequest
+  let canAnswer: Bool
+  var failure: String?
+  let answer: (ElicitationAnswer) -> Void
+
+  private var disabled: Bool { !canAnswer || question.answering != nil }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      AskedHeader(
+        title: question.elicitation.title ?? "Open link",
+        symbol: "safari",
+        answering: question.answering != nil)
+      Text(question.elicitation.message)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+      if let safeURL = urlRequest.httpsURL {
+        HStack(spacing: 8) {
+          Text(urlRequest.url)
+            .font(.caption.monospaced())
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          Button("Open") { openURL(safeURL) }
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("urlOpen")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+      }
+      HStack(spacing: 10) {
+        Spacer(minLength: 0)
+        AnswerButton(title: "Decline", prominent: false, fill: false) { answer(.decline) }
+          .disabled(disabled)
+          .accessibilityIdentifier("urlDecline")
+        AnswerButton(title: "Done", prominent: true, fill: false) { answer(.accept) }
+          .disabled(disabled)
+          .accessibilityIdentifier("urlDone")
+      }
+      if let failure {
+        Text(failure).font(.caption).foregroundStyle(.secondary)
+      }
+    }
+    .askedCard()
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("urlCard")
+  }
+}
+
 /// What the agent is asking, with a way to answer it from here when that can be done.
 struct QuestionCard: View {
   let question: ChatQuestion
