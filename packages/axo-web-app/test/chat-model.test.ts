@@ -2652,3 +2652,230 @@ test("storage: steady-state live updates throttle background localStorage writes
   assert.equal(setCalls, afterInitial + 1);
   assert.equal(cache.read()?.drafts[0]?.[1], "typing fast");
 });
+
+test("incremental open after a cut preserves kept records cut by reset instead of blanking the chat", async () => {
+  const sessionId = "4e4e7f91-3d8f-4f97-8f71-4fc7d53313c6";
+  let events!: AccountEvents;
+  let epoch = 1;
+  let serverRecords = Array.from({ length: 60 }, (_, i) => said(i + 1, i % 2 === 0 ? "user" : "assistant", `msg ${i + 1}`));
+  const listing = () => ({
+    hosts: [{ hostId, hostGeneration, label: "Mac", hostKind: "mac" as const, online: true, lastSeenAt: "2026-10-16T12:00:00Z" }],
+    sessions: [{
+      hostId, sessionId, status: "idle" as const, epoch: 1, head: 60,
+      metadata: { name: "Chat", emoji: null, folderName: "repo", hasAgent: true, agent: "pi" as const, createdAt: 1, lastMessageAt: 2, archived: false },
+    }],
+  });
+  const link: AccountLink = {
+    active: true,
+    hello: listing(),
+    refresh: async () => listing(),
+    renameHost: async () => ({ label: "Mac" }),
+    open: async (req) => {
+      if ("have" in req && req.have) {
+        if (req.have.epoch !== epoch) {
+          // Matches HostClients.open / AxoClientDO.openSession: emits reset(epoch=2, keep=55),
+          // then returns records after keep (none) and older: null.
+          events.reset?.(sessionId, epoch, serverRecords.length);
+          return { epoch, records: [], cursor: serverRecords.length, older: null, progress: [] };
+        }
+        return { epoch, records: [], cursor: req.have.cursor, older: null, progress: [] };
+      }
+      const last = req.window?.last ?? initialPageSize;
+      const start = Math.max(1, serverRecords.length - last + 1);
+      return { epoch, records: serverRecords.slice(start - 1), cursor: serverRecords.length, older: start > 1 ? start : null, progress: [] };
+    },
+    older: async () => ({ epoch, records: [], older: null }),
+    closeSession: () => {},
+    command: async () => ({}),
+    resolveElicitation: async () => ({}),
+    close: () => {},
+  };
+  const wb = new ChatWorkbench({ connect: async (_id, ev) => { events = ev; return link; } }, { current: () => "c1", reset: () => "c1" });
+  wb.start();
+  await Promise.resolve();
+  wb.selectChat(hostId, sessionId);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(wb.chat(sessionId).transcript?.records.length, initialPageSize);
+
+  // Server silently cuts to epoch 2, keep = 55; client triggers incremental open({ have: { epoch: 1, cursor: 60 } }).
+  epoch = 2;
+  serverRecords = serverRecords.slice(0, 55);
+  await wb.openChat(sessionId);
+
+  const recs = wb.chat(sessionId).transcript?.records ?? [];
+  assert.ok(recs.length > 0, "kept records 21..55 must remain visible after reset + incremental open");
+  assert.equal(recs.at(-1)?.cursor, 55);
+  assert.equal(wb.chat(sessionId).history.kind, "loaded");
+  if (wb.chat(sessionId).history.kind === "loaded") {
+    assert.equal(wb.chat(sessionId).history.hasOlder, recs[0]!.cursor > 1, "older pointer must be preserved for records before firstCursor");
+  }
+});
+
+test("stale loadOlderHistory response completing after jumpToLatest does not create a transcript gap or drop older pointer", async () => {
+  const sessionId = "5e5e7f91-3d8f-4f97-8f71-4fc7d53313c6";
+  const serverRecords = Array.from({ length: 80 }, (_, i) => said(i + 1, i % 2 === 0 ? "user" : "assistant", `msg ${i + 1}`));
+  let resolveOlder!: (page: { epoch: number; records: ClientRecord[]; older: number | null }) => void;
+  let openCalls = 0;
+  const listing = () => ({
+    hosts: [{ hostId, hostGeneration, label: "Mac", hostKind: "mac" as const, online: true, lastSeenAt: "2026-10-16T12:00:00Z" }],
+    sessions: [{
+      hostId, sessionId, status: "idle" as const, epoch: 1, head: 80,
+      metadata: { name: "Chat", emoji: null, folderName: "repo", hasAgent: true, agent: "pi" as const, createdAt: 1, lastMessageAt: 2, archived: false },
+    }],
+  });
+  const link: AccountLink = {
+    active: true,
+    hello: listing(),
+    refresh: async () => listing(),
+    renameHost: async () => ({ label: "Mac" }),
+    open: async () => {
+      openCalls += 1;
+      // First open holds cursors 21..40 (older=21); second open (jumpToLatest) jumps to tail 41..80 (older=41).
+      if (openCalls === 1) return { epoch: 1, records: serverRecords.slice(20, 40), cursor: 40, older: 21, progress: [] };
+      return { epoch: 1, records: serverRecords.slice(40, 80), cursor: 80, older: 41, progress: [] };
+    },
+    older: () => new Promise(resolve => { resolveOlder = resolve; }),
+    closeSession: () => {},
+    command: async () => ({}),
+    resolveElicitation: async () => ({}),
+    close: () => {},
+  };
+  const wb = new ChatWorkbench({ connect: async () => link }, { current: () => "c1", reset: () => "c1" });
+  wb.start();
+  await Promise.resolve();
+  wb.selectChat(hostId, sessionId);
+  await new Promise(r => setTimeout(r, 0));
+
+  // Start loading older page before cursor 21; while in flight, jumpToLatest opens fresh window 41..80.
+  const olderPromise = wb.loadOlderHistory(sessionId);
+  await wb.jumpToLatest(sessionId);
+
+  // Now the stale older(before=21) response arrives with cursors 1..20 and older=null.
+  resolveOlder({ epoch: 1, records: serverRecords.slice(0, 20), older: null });
+  await olderPromise;
+
+  const recs = wb.chat(sessionId).transcript?.records ?? [];
+  for (let i = 1; i < recs.length; i++) {
+    assert.equal(recs[i]!.cursor, recs[i - 1]!.cursor + 1, `transcript must remain contiguous without gaps (saw ${recs[i - 1]!.cursor} -> ${recs[i]!.cursor})`);
+  }
+  assert.equal(recs[0]?.cursor, 41);
+  assert.equal(wb.chat(sessionId).history.kind === "loaded" && wb.chat(sessionId).history.hasOlder, true, "older pointer for cursors 1..40 must not be clobbered");
+});
+
+test("retrying an uncertain prompt uses the host's latest hostGeneration and checks that host rather than the selected host", async () => {
+  const sessionId = "6e6e7f91-3d8f-4f97-8f71-4fc7d53313c6";
+  const otherHostId = "7e7e7f91-3d8f-4f97-8f71-4fc7d53313c6";
+  const newGeneration = "aaaaaaaa-3b2d-42a8-bb19-9a8c0b8cf231";
+  let events!: AccountEvents;
+  const sentGenerations: string[] = [];
+  const listing = (gen = hostGeneration) => ({
+    hosts: [
+      { hostId, hostGeneration: gen, label: "Mac 1", hostKind: "mac" as const, online: true, lastSeenAt: "2026-10-16T12:00:00Z" },
+      { hostId: otherHostId, hostGeneration: "bbbbbbbb-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac 2", hostKind: "mac" as const, online: false, lastSeenAt: "2026-10-16T12:00:00Z" },
+    ],
+    sessions: [{
+      hostId, sessionId, status: "idle" as const, epoch: 1, head: 1,
+      metadata: { name: "Chat", emoji: null, folderName: "repo", hasAgent: true, agent: "pi" as const, createdAt: 1, lastMessageAt: 2, archived: false },
+    }],
+  });
+  const link: AccountLink = {
+    active: true,
+    hello: listing(),
+    refresh: async () => listing(),
+    renameHost: async () => ({ label: "Mac 1" }),
+    open: async () => ({ epoch: 1, records: [said(1, "user", "hi")], cursor: 1, older: null, progress: [] }),
+    older: async () => ({ epoch: 1, records: [], older: null }),
+    closeSession: () => {},
+    command: async (method, params) => {
+      if (method === "axo.remote.session.prompt") {
+        const gen = (params as { target: { hostGeneration: string } }).target.hostGeneration;
+        sentGenerations.push(gen);
+        if (sentGenerations.length === 1) throw new AxoRpcError("Outcome unknown", -32004);
+        return { accepted: true };
+      }
+      return {};
+    },
+    resolveElicitation: async () => ({}),
+    close: () => {},
+  };
+  const wb = new ChatWorkbench(
+    { connect: async (_id, ev) => { events = ev; return link; } },
+    { current: () => "c1", reset: () => "c1" },
+    [10],
+    () => "cmd-retry-1",
+    20,
+  );
+  wb.start();
+  await Promise.resolve();
+  wb.selectChat(hostId, sessionId);
+  await new Promise(r => setTimeout(r, 0));
+
+  // Send prompt on Mac 1 -> uncertain (-32004), schedules retry.
+  wb.setDraft("retry me");
+  await wb.send("followUp");
+  assert.deepEqual(sentGenerations, [hostGeneration]);
+
+  // Mac 1 restarts with a new hostGeneration AND user switches UI to offline Mac 2.
+  events.hosts?.(listing(newGeneration).hosts);
+  wb.openMac(otherHostId);
+
+  // Wait for retry timer to fire.
+  await new Promise(r => setTimeout(r, 60));
+  wb.dispose();
+
+  assert.deepEqual(sentGenerations, [hostGeneration, newGeneration], "retry must send to Mac 1's latest hostGeneration even when another host is selected");
+  assert.notEqual(wb.failure, "Mac 2 is offline.", "background retry for Mac 1 must not report Mac 2 offline as an error");
+});
+
+test("stale openChat response from an older epoch completing after receiveReset does not rewind epoch or create a transcript gap", async () => {
+  const sessionId = "8e8e7f91-3d8f-4f97-8f71-4fc7d53313c6";
+  let events!: AccountEvents;
+  const serverRecords = Array.from({ length: 60 }, (_, i) => said(i + 1, i % 2 === 0 ? "user" : "assistant", `msg ${i + 1}`));
+  let resolveSecondOpen!: (res: { epoch: number; records: ClientRecord[]; cursor: number; older: number | null; progress: [] }) => void;
+  let openCalls = 0;
+  const listing = () => ({
+    hosts: [{ hostId, hostGeneration, label: "Mac", hostKind: "mac" as const, online: true, lastSeenAt: "2026-10-16T12:00:00Z" }],
+    sessions: [{
+      hostId, sessionId, status: "idle" as const, epoch: 2, head: 55,
+      metadata: { name: "Chat", emoji: null, folderName: "repo", hasAgent: true, agent: "pi" as const, createdAt: 1, lastMessageAt: 2, archived: false },
+    }],
+  });
+  const link: AccountLink = {
+    active: true,
+    hello: listing(),
+    refresh: async () => listing(),
+    renameHost: async () => ({ label: "Mac" }),
+    open: () => {
+      openCalls += 1;
+      if (openCalls === 1) return Promise.resolve({ epoch: 2, records: serverRecords.slice(35, 55), cursor: 55, older: 36, progress: [] });
+      if (openCalls === 2) return new Promise(resolve => { resolveSecondOpen = resolve; });
+      return Promise.resolve({ epoch: 3, records: [], cursor: 52, older: null, progress: [] });
+    },
+    older: async () => ({ epoch: 3, records: [], older: null }),
+    closeSession: () => {},
+    command: async () => ({}),
+    resolveElicitation: async () => ({}),
+    close: () => {},
+  };
+  const wb = new ChatWorkbench({ connect: async (_id, ev) => { events = ev; return link; } }, { current: () => "c1", reset: () => "c1" });
+  wb.start();
+  await Promise.resolve();
+  wb.selectChat(hostId, sessionId);
+  await new Promise(r => setTimeout(r, 0));
+
+  // Start incremental open in epoch 2 from cursor 55 (captures held = { epoch: 2, cursor: 55 }).
+  const secondOpen = wb.openChat(sessionId);
+  // Before it resolves, server pushes reset(epoch=3, keep=52) cutting transcript to 36..52.
+  events.reset?.(sessionId, 3, 52);
+  // Now the stale epoch-2 open resolves with dead epoch-2 records [56, 57].
+  resolveSecondOpen({ epoch: 2, records: serverRecords.slice(55, 57), cursor: 57, older: null, progress: [] });
+  await secondOpen;
+
+  const chat = wb.chat(sessionId);
+  assert.equal(chat.epoch, 3, "stale epoch-2 open must not rewind chat.epoch from 3 back to 2");
+  const recs = chat.transcript?.records ?? [];
+  assert.equal(recs.at(-1)?.cursor, 52, "dead epoch-2 records 56..57 must not be appended after cut to 52");
+  for (let i = 1; i < recs.length; i++) {
+    assert.equal(recs[i]!.cursor, recs[i - 1]!.cursor + 1, "transcript must stay contiguous");
+  }
+});
