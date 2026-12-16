@@ -267,6 +267,8 @@ export class Chat {
   older: number | null = null;
   /** Only the newest open operation may install its snapshot. */
   openRequest: object | null = null;
+  /** Only the newest older-history page request may update the transcript. */
+  olderRequest: object | null = null;
 
   /**
    * The person's messages the agent has not recorded yet: the ones sent from here, then the ones the
@@ -599,6 +601,7 @@ export class ChatWorkbench {
     // Never use browser data as a trusted epoch/cursor: open a fresh window on reconnect.
     chat.epoch = null;
     chat.older = null;
+    chat.olderRequest = null;
     chat.history = { kind: "loaded", records: records.length, hasOlder: false };
   }
 
@@ -1143,6 +1146,8 @@ export class ChatWorkbench {
       this.releaseChatData(sessionId, chat, false);
       return;
     }
+    if (chat.epoch !== null && epoch <= chat.epoch) return;
+    chat.olderRequest = null;
     chat.epoch = epoch;
     const first = chat.transcript.firstCursor;
     chat.transcript.cut(keep);
@@ -1192,9 +1197,13 @@ export class ChatWorkbench {
     if (!hostId || !connection?.active) return;
     const request = {};
     chat.openRequest = request;
+    chat.olderRequest = null;
     if (this.opened && this.opened.sessionId !== sessionId) {
       const previous = this.chats.get(this.opened.sessionId);
-      if (previous) previous.openRequest = null;
+      if (previous) {
+        previous.openRequest = null;
+        previous.olderRequest = null;
+      }
       connection.closeSession(this.opened.sessionId);
     }
     this.opened = { hostId, sessionId };
@@ -1206,17 +1215,25 @@ export class ChatWorkbench {
     // Only resume incrementally when caught up or within one small window of the server head;
     // if a warm session fell far behind (or changed epoch), jump straight to the tail in one fetch
     // instead of pumping hundreds of intermediate records sequentially.
-    const farBehind = knownEpoch !== null && (knownEpoch !== chat.epoch || knownHead - cursor > initialPageSize);
-    const held = !chat.cached && chat.transcript && chat.epoch !== null && !farBehind ? { epoch: chat.epoch, cursor } : null;
+    const farBehind = knownEpoch !== null && (chat.epoch === null || knownEpoch > chat.epoch || (knownEpoch === chat.epoch && knownHead - cursor > initialPageSize));
+    const held = !chat.cached && chat.transcript && chat.transcript.records.length > 0 && chat.epoch !== null && !farBehind ? { epoch: chat.epoch, cursor } : null;
+    const epochBefore = chat.epoch;
     if (!held) chat.history = { kind: "loading" };
     this.changed(false);
     try {
       const result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: initialPageSize } });
       if (this.opened?.sessionId !== sessionId || this.chats.get(sessionId) !== chat || chat.openRequest !== request) return;
       chat.openRequest = null;
-      if (!held || result.epoch !== held.epoch) {
+      if (chat.epoch !== epochBefore && chat.epoch !== null && result.epoch !== null && result.epoch < chat.epoch) {
+        void this.openChat(sessionId);
+        return;
+      }
+      const keptAfterReset = Boolean(held && chat.epoch === result.epoch && chat.transcript !== null);
+      const hasGap = keptAfterReset && result.records[0] !== undefined
+        && result.records[0].cursor > chat.transcript!.lastCursor + 1;
+      if (!held || !keptAfterReset || hasGap) {
         chat.transcript = null;
-        chat.older = result.older;
+        chat.older = result.older ?? (result.records[0] && result.records[0].cursor > 1 ? result.records[0].cursor : null);
       }
       chat.epoch = result.epoch;
       chat.cached = false;
@@ -1241,20 +1258,26 @@ export class ChatWorkbench {
     const chat = this.chat(sessionId);
     const connection = this.connection;
     if (!connection?.active || chat.history.kind !== "loaded" || chat.older === null || this.opened?.sessionId !== sessionId) return;
+    const request = {};
+    const before = chat.older;
     const records = chat.history.records;
+    chat.olderRequest = request;
     chat.history = { kind: "loadingOlder", records };
     this.changed();
     try {
-      const page = await connection.older(sessionId, chat.older, historyPageSize);
-      if (this.chats.get(sessionId) !== chat) return;
-      if (page.epoch === chat.epoch) {
+      const page = await connection.older(sessionId, before, historyPageSize);
+      if (this.opened?.sessionId !== sessionId || this.chats.get(sessionId) !== chat || chat.olderRequest !== request) return;
+      chat.olderRequest = null;
+      if (page.epoch === chat.epoch && chat.older === before) {
         chat.older = page.older;
         this.changeChat(sessionId, transcript => transcript.prepend(page.records));
         chat.feed.restoreHistory(chat.transcript, chat.waiting);
       }
       chat.history = { kind: "loaded", records: chat.transcript?.records.length ?? 0, hasOlder: chat.older !== null };
     } catch (error) {
-      chat.history = { kind: "loaded", records, hasOlder: true };
+      if (this.chats.get(sessionId) !== chat || chat.olderRequest !== request) return;
+      chat.olderRequest = null;
+      chat.history = { kind: "loaded", records: chat.transcript?.records.length ?? records, hasOlder: chat.older !== null };
       this.failure = describe(error);
     }
     this.changed();
@@ -1263,7 +1286,10 @@ export class ChatWorkbench {
   private closeOpened(): void {
     if (this.opened) {
       const openedChat = this.chats.get(this.opened.sessionId);
-      if (openedChat) openedChat.openRequest = null;
+      if (openedChat) {
+        openedChat.openRequest = null;
+        openedChat.olderRequest = null;
+      }
       this.connection?.closeSession(this.opened.sessionId);
     }
     this.opened = null;
@@ -1826,8 +1852,10 @@ export class ChatWorkbench {
       this.retries.delete(pending.id);
       const still = this.chats.get(sessionId)?.pending.some(candidate => candidate.id === pending.id);
       if (!still) return;
-      if (!this.ready()) return this.scheduleRetry(host, sessionId, pending, attempt);
-      void this.deliver(host, sessionId, pending, attempt).then(() => this.changed());
+      const liveHost = this.hosts.find(candidate => candidate.hostId === host.hostId);
+      const connected = this.connection?.active === true && this.link === "connected" && this.hostsPhase === "loaded";
+      if (!connected || liveHost?.status !== "online") return this.scheduleRetry(liveHost ?? host, sessionId, pending, attempt);
+      void this.deliver(liveHost, sessionId, pending, attempt).then(() => this.changed());
     }, this.retryDelay));
   }
 
