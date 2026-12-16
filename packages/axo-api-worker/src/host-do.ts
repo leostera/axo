@@ -215,6 +215,10 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
     // RFD0044: what R2 holds of each Session, as its SessionDO last said; added only.
     addColumns(sql, "session_index", { stored: "INTEGER" });
   },
+  (sql) => {
+    // Durable retry deadline for KeystoneDB inbox drain, composed with transport and push alarms.
+    sql.exec("CREATE TABLE IF NOT EXISTS inbox_drain (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), next_at INTEGER NOT NULL)");
+  },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -857,11 +861,6 @@ export class AxoHostDO extends AxoHostRelay {
     });
   }
 
-  /** Alarm handler for retrying KeystoneDB inbox drain when an agent was `busy`. */
-  override async alarm(): Promise<void> {
-    await this.drainMcpInbox();
-  }
-
   /**
    * Drains durable offline MCP prompt submissions from KeystoneDB into this host daemon
    * in per-agent FIFO order, stamping `deliveredAt` read receipts on acceptance.
@@ -942,7 +941,13 @@ export class AxoHostDO extends AxoHostRelay {
     });
 
     if (result.retryNeeded) {
-      await this.ctx.storage.setAlarm(Date.now() + 2_500);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO inbox_drain (singleton, next_at) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET next_at = excluded.next_at",
+        Date.now() + 2_500,
+      );
+      await this.schedule();
+    } else {
+      this.ctx.storage.sql.exec("DELETE FROM inbox_drain WHERE singleton = 1");
     }
   }
 
@@ -1166,7 +1171,7 @@ export class AxoHostDO extends AxoHostRelay {
 
   protected override nextWorkDeadline(): number | null {
     return this.ctx.storage.sql.exec<{ deadline: number | null }>(
-      "SELECT MIN(next_at) AS deadline FROM (SELECT next_at FROM request_push UNION ALL SELECT next_at FROM resolution_push)").one().deadline;
+      "SELECT MIN(next_at) AS deadline FROM (SELECT next_at FROM request_push UNION ALL SELECT next_at FROM resolution_push UNION ALL SELECT next_at FROM inbox_drain)").one().deadline;
   }
 
   protected override async runScheduledWork(): Promise<void> {
@@ -1195,6 +1200,12 @@ export class AxoHostDO extends AxoHostRelay {
       }
       if (route && next !== null && next >= route.expiresAt) next = null;
       sql.exec("UPDATE request_push SET next_at=?, attempts=attempts+1 WHERE id=?", next, work.id);
+    }
+    const inboxDue = sql.exec<{ next_at: number }>(
+      "SELECT next_at FROM inbox_drain WHERE singleton = 1 AND next_at <= ?", Date.now()).toArray();
+    if (inboxDue.length > 0) {
+      sql.exec("DELETE FROM inbox_drain WHERE singleton = 1 AND next_at <= ?", Date.now());
+      await this.drainMcpInbox();
     }
   }
 
