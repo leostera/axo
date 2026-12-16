@@ -145,3 +145,62 @@ test("a stopped or failed message ends in error, once", () => {
   const last = stopped.events.at(-1)!;
   assert.equal(last.type === "error" && last.error.errorMessage, "Stopped on Mac Studio");
 });
+
+test("AssistantStream closes all started blocks before done/error when a record diverges or stops mid-stream", () => {
+  function assertBalanced(events: AssistantMessageEvent[]) {
+    const open = new Map<number, string>();
+    let terminal = 0;
+    for (const ev of events) {
+      if (ev.type === "text_start" || ev.type === "thinking_start" || ev.type === "toolcall_start") {
+        const kind = ev.type.replace("_start", "");
+        assert.equal(open.has(ev.contentIndex), false, `duplicate start at ${ev.contentIndex}`);
+        open.set(ev.contentIndex, kind);
+      } else if (ev.type === "text_end" || ev.type === "thinking_end" || ev.type === "toolcall_end") {
+        const kind = ev.type.replace("_end", "");
+        assert.equal(open.get(ev.contentIndex), kind, `mismatched end at ${ev.contentIndex}`);
+        open.delete(ev.contentIndex);
+      } else if (ev.type === "done" || ev.type === "error") {
+        assert.equal(open.size, 0, `unclosed blocks before ${ev.type}: ${JSON.stringify([...open.entries()])}`);
+        terminal += 1;
+      }
+    }
+    assert.equal(terminal, 1);
+  }
+
+  // Case 1: block 0 changes type and block 1 disappears in final record.
+  const diverged = sink();
+  const s1 = new AssistantStream({ push: diverged.push }, model);
+  s1.follow(reply([{ type: "thinking", thinking: "hmm" }, { type: "text", text: "partial" }], "stop"));
+  s1.finish(reply([{ type: "text", text: "final answer" }], "stop"));
+  assertBalanced(diverged.events);
+
+  // Case 2: aborted empty record after streaming two blocks.
+  const aborted = sink();
+  const s2 = new AssistantStream({ push: aborted.push }, model);
+  s2.follow(reply([{ type: "thinking", thinking: "hmm" }, { type: "toolCall", id: "c1", name: "bash", arguments: {} }], "toolUse"));
+  s2.finish(reply([], "aborted"));
+  assertBalanced(aborted.events);
+
+  // Case 3: stop() mid-block.
+  const stopped = sink();
+  const s3 = new AssistantStream({ push: stopped.push }, model);
+  s3.follow(reply([{ type: "thinking", thinking: "hmm" }, { type: "text", text: "hi" }], "stop"));
+  s3.stop("Stopped on Mac Studio");
+  assertBalanced(stopped.events);
+});
+
+test("MirrorTurn.toolResult returns null instead of hanging when a new user turn arrives without the toolResult", async () => {
+  const copy = new Copy();
+  copy.add({ role: "user", content: "turn 1" });
+  copy.add(reply([{ type: "toolCall", id: "c-lost", name: "bash", arguments: {} }], "toolUse"));
+  const turn = new MirrorTurn(copy, 0);
+  const waiting = turn.toolResult("c-lost", undefined, () => {});
+  copy.add({ role: "user", content: "turn 2 steer" });
+  const outcome = await Promise.race([
+    waiting.then(r => ({ kind: "resolved" as const, value: r })),
+    new Promise<{ kind: "timeout" }>(resolve => setTimeout(() => resolve({ kind: "timeout" }), 200)),
+  ]);
+  turn.giveUp();
+  copy.wake();
+  assert.deepEqual(outcome, { kind: "resolved", value: null });
+});

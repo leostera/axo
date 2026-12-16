@@ -185,3 +185,57 @@ test("Escape names at most the newest 32 of this Mac's prompts", async () => {
   assert.equal(stop.params.turnId, undefined, "nothing of the run is held");
   session.dispose();
 });
+
+test("duplicate or gapped views do not corrupt cursor and stale epochs do not rewind epoch", () => {
+  const session = new RemoteSession(config, axod().link);
+  session.apply(view([message("e1", "user", "one"), message("e2", "assistant", "two")]));
+  assert.equal(session.cursor, 2);
+
+  // Duplicate record must not rewind cursor below held prefix.
+  assert.equal(session.apply(view([message("e1", "user", "one")], { cursor: 1 }, 1)).added, 0);
+  assert.equal(session.cursor, 2);
+
+  // Gapped record past records.length + 1 must not advance cursor past missing records.
+  assert.equal(session.apply(view([message("e9", "user", "later")], { cursor: 9 }, 9)).added, 0);
+  assert.equal(session.cursor, 2);
+  assert.equal(session.apply(view([message("e3", "user", "three")], { cursor: 3 }, 3)).added, 1);
+  assert.equal(session.cursor, 3);
+
+  // Cut advances epoch; a stale non-reset view from an older epoch must not rewind epoch.
+  session.apply(view([message("f1", "user", "after cut")], { reset: true, epoch: 2, cursor: 1 }));
+  assert.equal(session.epoch, 2);
+  session.apply(view([], { reset: false, epoch: 1, cursor: 1 }, 2));
+  assert.equal(session.epoch, 2);
+});
+
+test("a prompt whose receipt and user message already landed before the RPC errors is treated as accepted, not refused", async () => {
+  const session = new RemoteSession(config, {
+    command: async (_method, params) => {
+      const cid = String(params.commandId);
+      session.apply(view([receipt("r1", cid), message("u1", "user", "already landed")]));
+      throw new AxodCallError("Host offline", -32005);
+    },
+  }, () => {}, 60_000, newId);
+  const outcome = await session.send("already landed");
+  assert.deepEqual(outcome, { kind: "accepted" });
+  assert.equal(session.pending.length, 0);
+  session.dispose();
+});
+
+test("a non-matching stop or a new user turn clears stopping so Escape is never wedged", async () => {
+  const { sent, link } = axod([{ outcome: "noMatch", stopped: false }, { stopped: true }, { stopped: true }]);
+  const session = new RemoteSession(config, link);
+  session.apply(view([message("e1", "user", "turn 1")], { status: "working" }));
+
+  // First stop does not match -> must not wedge stopping = true.
+  assert.equal(await session.stop(), false);
+  assert.equal(session.stopping, false);
+  assert.equal(await session.stop(), true);
+  assert.equal(sent.length, 2);
+
+  // A new user turn arrives while still working -> must allow Escape on the new turn.
+  session.apply(view([message("e2", "user", "turn 2")], { status: "working", cursor: 2 }, 2));
+  assert.equal(session.stopping, false);
+  assert.equal(await session.stop(), true);
+  assert.equal(sent.length, 3);
+});
