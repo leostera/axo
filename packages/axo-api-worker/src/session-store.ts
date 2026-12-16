@@ -124,6 +124,8 @@ type StorageEpoch = {
   /** The last cursor R2 gave back equal to what this object holds. */
   verified: number;
   header_saved: number;
+  header: string | null;
+  header_hash: string | null;
 };
 type StoragePending = { kind: "header" | "segment"; epoch: number; from: number | null; to: number | null; stored: number };
 type StorageRow = { generation: string; due_at: number | null; failures: number; refused: string | null };
@@ -196,6 +198,10 @@ const SESSION_SCHEMA: readonly SchemaStep[] = [
   (sql) => {
     // A cut keeps what it deletes with or without R2 (cutKeepsUnstored); its size bounds the side table.
     addColumns(sql, "storage_cut", { bytes: "INTEGER NOT NULL DEFAULT 0" });
+  },
+  (sql) => {
+    // Preserve each cut epoch's header so replacing the header after truncate(0) never rewrites an older epoch.
+    addColumns(sql, "storage_epochs", { header: "TEXT", header_hash: "TEXT" });
   },
 ];
 
@@ -450,7 +456,8 @@ export class AxoSessionDO extends DurableObject<Env> {
     const transcript = this.transcript();
     if (this.segments() && transcript) {
       this.ensureEpoch(transcript.epoch);
-      if (this.nextUnit() !== null) this.ctx.storage.sql.exec("UPDATE storage SET due_at = ? WHERE refused IS NULL", Date.now());
+      const hasPending = this.ctx.storage.sql.exec("SELECT 1 FROM storage_pending").toArray().length > 0;
+      if (hasPending || this.nextUnit() !== null) this.ctx.storage.sql.exec("UPDATE storage SET due_at = ? WHERE refused IS NULL", Date.now());
       await this.scheduleAlarm();
     }
     return this.storageStatus();
@@ -580,7 +587,11 @@ export class AxoSessionDO extends DurableObject<Env> {
         sql.exec(`INSERT OR IGNORE INTO storage_cut_parts (epoch, cursor, kind, idx, data)
           SELECT ?, cursor, '${kind}', idx, data FROM ${table} WHERE cursor > ? AND cursor <= ?`, owner, from, to);
     }
-    sql.exec("UPDATE storage_epochs SET last = ?, translated = MIN(?, ?) WHERE epoch = ?", count, this.translation()?.atxf_through ?? 0, count, epoch);
+    const current = this.transcript();
+    sql.exec(
+      "UPDATE storage_epochs SET last = ?, translated = MIN(?, ?), header = COALESCE(header, ?), header_hash = COALESCE(header_hash, ?) WHERE epoch = ?",
+      count, this.translation()?.atxf_through ?? 0, count, current?.header ?? null, current?.header_hash ?? null, epoch,
+    );
     // The next epoch's first `keep` records are its parent's, which stores them.
     sql.exec("INSERT OR IGNORE INTO storage_epochs (epoch, keep, parent, through, verified) VALUES (?, ?, ?, ?, ?)", next, keep, epoch, keep, keep);
     this.armStore();
@@ -609,9 +620,9 @@ export class AxoSessionDO extends DurableObject<Env> {
     const count = this.count();
     for (const row of sql.exec<StorageEpoch>("SELECT * FROM storage_epochs ORDER BY epoch").toArray()) {
       const { last, translated } = this.epochLimits(row, transcript.epoch, count);
-      if (last === 0 || last <= row.keep) continue;
+      if (last === 0) continue;
       if (row.header_saved === 0) return { kind: "header", epoch: row.epoch, from: null, to: null, stored: 0 };
-      if (row.through >= translated) continue;
+      if (last <= row.keep || row.through >= translated) continue;
       let to = row.through;
       let bytes = 0;
       for (const record of this.storableRows(row.epoch, transcript.epoch, row.through + 1, Math.min(translated, row.through + SEGMENT_RECORDS))) {
@@ -667,10 +678,12 @@ export class AxoSessionDO extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const row = sql.exec<StorageEpoch>("SELECT * FROM storage_epochs WHERE epoch = ?", unit.epoch).one();
     if (unit.kind === "header") {
-      const header = new AtxfTranslator().start(transcript.header);
+      const headerLine = row.header ?? transcript.header;
+      const headerHash = row.header_hash ?? transcript.header_hash;
+      const header = new AtxfTranslator().start(headerLine);
       const axo: AxoHeaderExt = {
         accountId: binding.accountId, hostId: binding.hostId, sessionId: binding.sessionId, generation,
-        epoch: unit.epoch, keep: row.keep, parent: row.parent, headerLine: transcript.header, headerHash: transcript.header_hash, converter: ATXF_CONVERTER,
+        epoch: unit.epoch, keep: row.keep, parent: row.parent, headerLine, headerHash, converter: ATXF_CONVERTER,
       };
       const json = JSON.stringify({ ...header, ext: { ...(header as { ext?: Record<string, unknown> }).ext, axo } });
       return { key: prefix + headerName(unit.epoch), body: encoder.encode(json), meta: { epoch: String(unit.epoch) }, lines: [], offsets: [] };
@@ -741,8 +754,7 @@ export class AxoSessionDO extends DurableObject<Env> {
         }
         this.ctx.storage.transactionSync(() => {
           sql.exec("UPDATE storage_pending SET stored = 1");
-          if (pending.kind === "header") sql.exec("UPDATE storage_epochs SET header_saved = 1 WHERE epoch = ?", pending.epoch);
-          else {
+          if (pending.kind === "segment") {
             sql.exec("UPDATE storage_epochs SET through = MAX(through, ?) WHERE epoch = ?", pending.to, pending.epoch);
             // Rows of the current epoch learn their segment; a cut since moved the rest aside.
             if (this.transcript()?.epoch === pending.epoch) {
@@ -766,7 +778,9 @@ export class AxoSessionDO extends DurableObject<Env> {
       }
       this.ctx.storage.transactionSync(() => {
         sql.exec("DELETE FROM storage_pending");
-        if (pending.kind === "segment") {
+        if (pending.kind === "header") {
+          sql.exec("UPDATE storage_epochs SET header_saved = 1 WHERE epoch = ?", pending.epoch);
+        } else {
           sql.exec("UPDATE storage_epochs SET verified = MAX(verified, ?) WHERE epoch = ?", pending.to, pending.epoch);
           // What a cut moved aside goes only once R2 gave it back.
           sql.exec("DELETE FROM storage_cut WHERE epoch = ? AND cursor BETWEEN ? AND ?", pending.epoch, pending.from, pending.to);
