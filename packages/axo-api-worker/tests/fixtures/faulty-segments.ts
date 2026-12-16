@@ -17,12 +17,14 @@ export type SegmentFaults = {
   failGet: number;
   /** The next this many PUTs of a segment store other bytes than those sent. */
   corruptPut: number;
+  /** The next this many PUTs of a header store other bytes than those sent. */
+  corruptHeaderPut?: number;
   /** The most cut records the object keeps, in place of its real limit. */
   cutLimit: number | null;
 };
 
 export class AxoSessionDO extends ReleaseSessionDO {
-  private readonly faults: SegmentFaults = { offline: false, loseAnswer: 0, failGet: 0, corruptPut: 0, cutLimit: null };
+  private readonly faults: SegmentFaults = { offline: false, loseAnswer: 0, failGet: 0, corruptPut: 0, corruptHeaderPut: 0, cutLimit: null };
 
   async injectFaults(faults: Partial<SegmentFaults>): Promise<void> {
     Object.assign(this.faults, faults);
@@ -42,6 +44,13 @@ export class AxoSessionDO extends ReleaseSessionDO {
     return {
       async put(key: string, value: Uint8Array, options?: R2PutOptions) {
         offline();
+        if ((faults.corruptHeaderPut ?? 0) > 0 && key.endsWith("/header.json")) {
+          faults.corruptHeaderPut = (faults.corruptHeaderPut ?? 0) - 1;
+          const other = value.slice();
+          other[0] = " ".charCodeAt(0);
+          const { sha256: _, ...rest } = options ?? {};
+          return bucket.put(key, other, rest);
+        }
         if (faults.corruptPut > 0 && key.endsWith(".atxf.jsonl")) {
           faults.corruptPut -= 1;
           const other = value.slice();

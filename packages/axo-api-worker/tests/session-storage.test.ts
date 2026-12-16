@@ -446,3 +446,95 @@ test("a cut that would keep more than the limit is refused and deletes nothing",
   assert.equal((await s.truncate(10, transcript.chainAt(10)!)).outcome, "truncated");
   assert.equal((await s.status()).cutRecords, 10);
 });
+
+test("chained cuts without an intervening append still store intermediate epoch headers so R2 restores and stored reaches count", async (t) => {
+  const h = await harness({ r2: ["SESSIONS"] });
+  t.after(() => h.close());
+  const s = await session(h);
+  const first = await file(s.binding, piLines(20));
+  await upload(s, first, 1);
+
+  // Two consecutive cuts with no append in epoch 2: epoch 2 has last === keep (12),
+  // and epoch 3 inherits records 1..6 through parent epoch 2.
+  assert.equal((await s.truncate(12, first.chainAt(12)!)).outcome, "truncated");
+  assert.equal((await s.truncate(6, first.chainAt(6)!)).outcome, "truncated");
+  const third = await file(s.binding, [...piLines(20).slice(0, 6), ...piLines(4, "c", "e5")]);
+  await upload(s, third, 7, 3);
+
+  await s.arm();
+  const status = await until(s, (st) => st.pending === null && st.dueAt === null, "settled");
+  assert.equal(status.stored, 10, "current epoch must count as stored once every ancestor header and segment is verified");
+  assert.equal(status.cutRecords, 0);
+  sameAs(await restored(h, s, status.generation, 1), first);
+  sameAs(await restored(h, s, status.generation, 3), third);
+});
+
+test("replacing the header after a cut to zero preserves the cut epoch header in R2 and does not refuse retries", async (t) => {
+  const h = await harness({ r2: ["SESSIONS"], entry: FAULTY });
+  t.after(() => h.close());
+  const s = await session(h);
+  const firstHeader = JSON.stringify({ type: "session", version: 3, id: s.binding.sessionId, timestamp: "2026-11-08T10:00:00.000Z", cwd: "/w/v1" });
+  const secondHeader = JSON.stringify({ type: "session", version: 3, id: s.binding.sessionId, timestamp: "2026-11-08T10:00:05.000Z", cwd: "/w/v2" });
+
+  const first = await Pi3Transcript.start(firstHeader);
+  for (const line of piLines(5)) assert.ok(await first.push(line));
+  await upload(s, first, 1, 1);
+
+  // Epoch 1 header PUT lands with v1, then its answer is lost before read-back.
+  await s.faults({ loseAnswer: 1 });
+  await s.arm();
+  await until(s, (st) => st.failures === 1, "lost PUT answer recorded");
+
+  // Cut back to 0 and start epoch 2 with a replacement header (v2).
+  assert.equal((await s.truncate(0, first.chainAt(0)!)).outcome, "truncated");
+  const second = await Pi3Transcript.start(secondHeader);
+  for (const line of piLines(4, "b")) assert.ok(await second.push(line));
+  await upload(s, second, 1, 2);
+
+  await s.arm();
+  const status = await until(s, (st) => st.refused !== null || (st.pending === null && st.dueAt === null), "settled");
+  assert.equal(status.refused, null, `storage must not self-refuse epoch 1 retry: ${status.refused}`);
+  assert.equal(status.stored, 4);
+  sameAs(await restored(h, s, status.generation, 1), first);
+  sameAs(await restored(h, s, status.generation, 2), second);
+});
+
+test("armStorage clears backoff for an unverified pending unit whose PUT already succeeded", async (t) => {
+  const h = await harness({ r2: ["SESSIONS"], entry: FAULTY });
+  t.after(() => h.close());
+  const s = await session(h);
+  const transcript = await file(s.binding, piLines(10));
+  await upload(s, transcript, 1);
+
+  await s.faults({ failGet: 1 });
+  await s.arm();
+  const backedOff = await until(s, (st) => st.pending?.stored === 1 && st.failures === 1, "segment PUT stored, GET failed");
+  assert.ok(backedOff.dueAt !== null && backedOff.dueAt > Date.now() + 60_000, "waiting on backoff");
+
+  const rearmed = await s.arm();
+  assert.ok(rearmed.dueAt !== null && rearmed.dueAt <= Date.now() + 5_000, `armStorage must pull dueAt forward for unverified pending unit, got delta ${rearmed.dueAt! - Date.now()}ms`);
+  const status = await until(s, (st) => settled(st) && st.stored === 10, "verified after immediate re-arm");
+  sameAs(await restored(h, s, status.generation, 1), transcript);
+});
+
+test("a corrupted epoch header that fails read-back is never reported as headerSaved or counted in stored", async (t) => {
+  const h = await harness({ r2: ["SESSIONS"], entry: FAULTY });
+  t.after(() => h.close());
+  const s = await session(h);
+  const first = await file(s.binding, piLines(10));
+  await upload(s, first, 1);
+  await s.arm();
+  await until(s, (st) => settled(st) && st.stored === 10, "epoch 1 stored");
+
+  // Cut back to 6 records (epoch 2 inherits verified=6 from epoch 1) and corrupt epoch 2 header PUT.
+  assert.equal((await s.truncate(6, first.chainAt(6)!)).outcome, "truncated");
+  const second = await file(s.binding, [...piLines(10).slice(0, 6), ...piLines(2, "b", "e5")]);
+  await upload(s, second, 7, 2);
+
+  await s.faults({ corruptHeaderPut: 1 });
+  await s.arm();
+  const refused = await until(s, (st) => st.refused !== null, "corrupted header refused on read-back");
+  const epoch2 = refused.epochs.find((e) => e.epoch === 2)!;
+  assert.equal(epoch2.headerSaved, false, "unverified corrupted header must not be marked headerSaved");
+  assert.equal(refused.stored, 0, "stored must stay 0 when the current epoch header failed read-back");
+});
