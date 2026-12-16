@@ -64,7 +64,7 @@ function harness() {
     send(raw: string) {
       frames.push(JSON.parse(raw));
     },
-    close() {
+    close(this: { readyState: number }) {
       this.readyState = WebSocket.CLOSED;
     },
   } as unknown as WebSocket;
