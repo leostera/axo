@@ -141,6 +141,7 @@ export class RecentRecords {
   add(sessionId: string, epoch: number, records: ClientRecord[]): void {
     if (records.length === 0) return;
     let kept = this.sessions.get(sessionId);
+    if (kept && (kept.epoch > epoch || (kept.epoch === epoch && kept.records.at(-1)!.cursor >= records.at(-1)!.cursor))) return;
     this.forget(sessionId);
     if (!kept || kept.epoch !== epoch || kept.records.at(-1)!.cursor + 1 !== records[0]!.cursor) kept = { epoch, records: [], characters: 0 };
     for (const record of records) {
@@ -451,7 +452,8 @@ export class HostClients {
     if (!params.success || !open) return failure(id, -32602, "Invalid params");
     const read = await this.read(open.session_id, { epoch: open.epoch, before: params.data.before, limit: params.data.limit });
     if (read.kind === "reset") {
-      this.reset(socket, open, read);
+      const current = this.row(peer.socketId, params.data.sessionId);
+      if (current && (current.epoch === null || read.epoch > current.epoch)) this.reset(socket, current, read);
       return success(id, { epoch: read.epoch, records: [], older: null });
     }
     return success(id, { epoch: read.epoch, records: read.records, older: read.older });
@@ -546,15 +548,21 @@ export class HostClients {
       ? await this.read(sessionId, { epoch: params.have.epoch, after: params.have.cursor, limit: SYNC.clientRecords })
       : await this.read(sessionId, { epoch: null, last: params.window?.last ?? SYNC.defaultWindow, limit: SYNC.clientRecords });
     if (read.kind === "reset") {
+      if (this.reads.get(this.key(socketId, sessionId)) !== readId || !this.row(socketId, sessionId)) throw new Error("superseded");
       // The client's copy is from an older epoch: it drops past the cut, then reads on from there.
       const socket = this.socket(socketId);
       if (socket) this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.reset, params: { sessionId, epoch: read.epoch, keep: read.keep } });
       read = await this.read(sessionId, { epoch: read.epoch, after: Math.min(params.have!.cursor, read.keep), limit: SYNC.clientRecords });
     }
-    if (read.kind === "reset" || this.reads.get(this.key(socketId, sessionId)) !== readId || !this.row(socketId, sessionId)) throw new Error("superseded");
+    const currentRow = this.row(socketId, sessionId);
+    if (read.kind === "reset" || this.reads.get(this.key(socketId, sessionId)) !== readId || !currentRow) throw new Error("superseded");
+    const nowHead = this.host.head(sessionId);
+    if (read.epoch !== null && ((currentRow.epoch !== null && read.epoch < currentRow.epoch) || (nowHead?.epoch != null && read.epoch < nowHead.epoch))) {
+      throw new Error("superseded");
+    }
     const cursor = read.records.at(-1)?.cursor ?? (params.have ? Math.min(params.have.cursor, read.count) : read.count);
     // Warm HostDO RAM cache when a tail read reaches the Session's head so re-opens skip SessionDO.
-    if (read.epoch !== null && read.records.length > 0 && cursor === read.count) {
+    if (read.epoch !== null && read.records.length > 0 && cursor === read.count && (nowHead?.epoch == null || read.epoch >= nowHead.epoch)) {
       this.recent.add(sessionId, read.epoch, read.records);
     }
     this.update(open.socket_id, sessionId, { epoch: read.epoch, sent: cursor, acked: cursor });
@@ -611,12 +619,14 @@ export class HostClients {
     const current = this.row(socketId, sessionId);
     if (!read || !current || this.reads.get(this.key(socketId, sessionId)) !== readId) return;
     if (read.kind === "reset") {
+      if (current.epoch !== null && read.epoch <= current.epoch) return;
       this.reset(socket, current, read);
       return this.pump(socketId, sessionId, { reads: reads + 1 });
     }
     const now = this.host.head(sessionId);
     if (now?.epoch != null && read.epoch !== null && read.epoch < now.epoch) return this.pump(socketId, sessionId, { epochMoved: true, reads: reads + 1 });
-    if (read.epoch !== null) this.recent.add(sessionId, read.epoch, read.records);
+    if (read.epoch !== null && (now?.epoch == null || read.epoch >= now.epoch)) this.recent.add(sessionId, read.epoch, read.records);
+    if (current.epoch !== request.epoch || current.acked !== request.after) return;
     if (current.sent !== current.acked || read.records.length === 0) {
       if (current.epoch === null && read.epoch !== null) this.update(socketId, sessionId, { epoch: read.epoch });
       return;
@@ -626,12 +636,16 @@ export class HostClients {
 
   private sendBatch(socket: WebSocket, open: OpenRow, epoch: number, records: ClientRecord[]): void {
     const cursor = records.at(-1)!.cursor;
+    if (cursor <= open.acked || (open.epoch !== null && epoch < open.epoch)) return;
+    this.nextRead(open.socket_id, open.session_id);
     this.update(open.socket_id, open.session_id, { epoch, sent: cursor, sent_at: Date.now() });
     this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.records, params: { sessionId: open.session_id, epoch, records, cursor } });
   }
 
   /** Tells the client its copy was cut back, and continues in the new epoch from the cut. */
   private reset(socket: WebSocket, open: OpenRow, read: Extract<ReadResult, { kind: "reset" }>): void {
+    if (open.epoch !== null && read.epoch <= open.epoch) return;
+    this.nextRead(open.socket_id, open.session_id);
     const keep = Math.min(open.acked, read.keep);
     this.update(open.socket_id, open.session_id, { epoch: read.epoch, sent: keep, acked: keep });
     this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.reset, params: { sessionId: open.session_id, epoch: read.epoch, keep: read.keep } });
