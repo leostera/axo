@@ -80,8 +80,8 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 12;
-const SESSION_STEPS = 5;
+const HOST_STEPS = 13;
+const SESSION_STEPS = 6;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
 const hasTable = (h: Harness, className: string, table: string) =>
@@ -104,6 +104,17 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.ok(hasTable(h, "AxoHostDO", "client_opens"));
   assert.ok(hasTable(h, "AxoHostDO", "resolution_push"));
   assert.ok(hasTable(h, "AxoHostDO", "settled_requests"));
+  assert.ok(hasTable(h, "AxoHostDO", "inbox_drain"));
+
+  // Hosts already at step 12 must pick up inbox retries without losing session state.
+  await h.restart(() => {
+    objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=12; DROP TABLE inbox_drain", true);
+  });
+  daemon = await connectHost(h, session, host);
+  assert.equal((await sync(daemon, host, transcript, 2)).sessions.length, 1);
+  daemon.close();
+  assert.deepEqual(version(h, "AxoHostDO"), [HOST_STEPS]);
+  assert.ok(hasTable(h, "AxoHostDO", "inbox_drain"));
 
   // Upgrade the prior release in place: new cleanup state is an appended migration,
   // not an edit to a migration that existing objects have already applied.
@@ -121,7 +132,7 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   // step once, and they change nothing it holds.
   await h.restart(() => {
     objectRows(h, "AxoHostDO", "DROP TABLE schema_version; DROP TABLE client_opens", true);
-    objectRows(h, "AxoSessionDO", "DROP TABLE schema_version", true);
+    objectRows(h, "AxoSessionDO", "DROP TABLE schema_version; ALTER TABLE storage_epochs DROP COLUMN header; ALTER TABLE storage_epochs DROP COLUMN header_hash", true);
   });
   daemon = await connectHost(h, session, host);
   assert.deepEqual((await sync(daemon, host, transcript, 2)).sessions.map((row) => [row.state, "count" in row && row.count]), [["known", 1]]);
@@ -133,6 +144,9 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.deepEqual(version(h, "AxoHostDO"), [HOST_STEPS]);
   assert.deepEqual(version(h, "AxoSessionDO"), [SESSION_STEPS]);
   assert.ok(hasTable(h, "AxoHostDO", "client_opens"));
+
+  const epochColumns = objectRows<{ name: string }>(h, "AxoSessionDO", "PRAGMA table_info(storage_epochs)").map(row => row.name);
+  assert.ok(epochColumns.includes("header") && epochColumns.includes("header_hash"));
 
   // A version past this release's steps was written by a newer release: nothing runs, so a table
   // this release would have created stays absent, and the object still serves its Mac.
