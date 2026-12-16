@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 
-BINARIES = ("axo", "axod", "axod-infer", "axo-askpass")
+BINARIES = ("axo", "axod", "axo-askpass")
 RETENTION_COMMITS = ("fcb6cce7259b9c74c40ce387687a8ac6463494f6", "eaa98a0dc5c0d83a4c5bc0ba2b00031931175ae4")
 UNIT = """[Unit]
 Description=Axo personal host daemon
@@ -98,7 +98,7 @@ def unpack_runtime(archive, destination):
             total += member.size
             if total > 2 * 1024**3:
                 raise ValueError("runtime exceeds package limits")
-        if not {"axod", "axod-infer", "axo-askpass", "AxoPi/index.js"} <= seen:
+        if not {"axod", "axo-askpass", "AxoPi/index.js"} <= seen:
             raise ValueError("incomplete runtime")
         package.extractall(destination, members=members, filter="data")
     for path in destination.rglob("*"):

@@ -94,7 +94,7 @@ class RuntimeContract(unittest.TestCase):
             return database.execute("SELECT value FROM daemon_metadata WHERE key='host_id'").fetchone()[0]
 
     def test_archive_is_a_complete_headless_runtime(self):
-        for name in ("axo", "axod", "axo-askpass", "axod-infer"):
+        for name in ("axo", "axod", "axo-askpass"):
             self.assertTrue(os.access(self.runtime / name, os.X_OK), f"missing executable: {name}")
         self.assertTrue((self.runtime / "AxoPi/index.js").is_file())
         health = self.start(self.runtime)

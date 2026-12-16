@@ -18,7 +18,7 @@ class PackageBoundary(unittest.TestCase):
     def archive(self, extra=None):
         path = self.root / "runtime.tar.gz"
         with tarfile.open(path, "w:gz") as archive:
-            for name in ("axo", "axod", "axod-infer", "axo-askpass", "AxoPi/index.js"):
+            for name in ("axo", "axod", "axo-askpass", "AxoPi/index.js"):
                 member = tarfile.TarInfo(name)
                 member.size = 1
                 archive.addfile(member, io.BytesIO(b"x"))
