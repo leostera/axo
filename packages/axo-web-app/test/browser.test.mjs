@@ -1072,6 +1072,35 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: /^Browser Agent/ }));
 
+    // Settings keeps the selected chat in place. Both layouts edit the same preferences.
+    const settingsButton = chats.getByRole("button", { name: "Settings", exact: true });
+    const preferences = page.getByRole("dialog", { name: "Settings", exact: true });
+    const sections = preferences.getByRole("navigation", { name: "Settings sections" });
+    const chatSettings = sections.getByRole("button", { name: "Chats" });
+    const activeFor = preferences.getByRole("combobox", { name: "Active for" });
+    await settingsButton.click();
+    await preferences.getByRole("radio", { name: "Dark" }).check();
+    await chatSettings.click();
+    await activeFor.selectOption("10");
+    await page.keyboard.press("Escape");
+    await preferences.waitFor({ state: "hidden" });
+    await page.reload({ waitUntil: "networkidle" });
+    assert.equal(await page.locator("html").getAttribute("data-appearance"), "dark");
+    await settingsButton.click();
+    await preferences.getByRole("radio", { name: "System" }).check();
+    await page.setViewportSize({ width: 375, height: 667 });
+    await chatSettings.click();
+    assert.equal(await activeFor.inputValue(), "10");
+    await activeFor.selectOption("3");
+    assert.ok(await sections.evaluate(nav => nav.scrollWidth <= nav.clientWidth));
+    await sections.getByRole("button", { name: "Computers" }).click();
+    await expect(preferences.getByRole("button", { name: "Pair a Mac" }));
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await sections.getByRole("button", { name: "Apps" }).click();
+    await preferences.waitFor({ state: "hidden" });
+    await expect(page.getByRole("region", { name: "Apps", exact: true }));
+    await page.getByRole("button", { name: "Close settings" }).click();
+
     // The direct sidebar action opens the account's existing Apps page.
     await chats.getByRole("button", { name: "Apps", exact: true }).click();
     await expect(page.getByRole("region", { name: "Apps", exact: true }));

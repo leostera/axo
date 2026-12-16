@@ -50,19 +50,23 @@ function useWide(): boolean {
 
 function useAppearance(): [Appearance, (value: Appearance) => void] {
   const [appearance, setAppearance] = useState<Appearance>(() => {
-    const stored = localStorage.getItem(APPEARANCE_KEY);
-    return stored === "light" || stored === "dark" ? stored : "system";
+    try {
+      const stored = localStorage.getItem(APPEARANCE_KEY);
+      return stored === "light" || stored === "dark" ? stored : "system";
+    } catch { return "system"; }
   });
-  useEffect(() => {
-    if (appearance === "system") {
-      delete document.documentElement.dataset.appearance;
-      localStorage.removeItem(APPEARANCE_KEY);
-    } else {
-      document.documentElement.dataset.appearance = appearance;
-      localStorage.setItem(APPEARANCE_KEY, appearance);
-    }
+  useLayoutEffect(() => {
+    if (appearance === "system") delete document.documentElement.dataset.appearance;
+    else document.documentElement.dataset.appearance = appearance;
   }, [appearance]);
-  return [appearance, setAppearance];
+  const chooseAppearance = (value: Appearance) => {
+    setAppearance(value);
+    try {
+      if (value === "system") localStorage.removeItem(APPEARANCE_KEY);
+      else localStorage.setItem(APPEARANCE_KEY, value);
+    } catch { /* The theme still applies while storage is unavailable. */ }
+  };
+  return [appearance, chooseAppearance];
 }
 
 /**
@@ -152,6 +156,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const dictation = useMemo(() => BrowserDictation.supported ? new DraftDictation(workbench, new BrowserDictation()) : null, [workbench]);
   useEffect(() => dictation?.connect(), [dictation]);
   const wide = useWide();
+  const [appearance, setAppearance] = useAppearance();
   const [layer, setLayer] = useState<Layer>("conversation");
   const [infoOpen, setInfoOpen] = useState(false);
   const [sheet, setSheet] = useState<"settings" | "pair" | "search" | null>(null);
@@ -229,6 +234,12 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     workbench.newChat();
     show("conversation");
   }, [workbench, show]);
+  const openMac = (hostId: string) => {
+    setSheet(null);
+    workbench.newChat(hostId);
+    show("conversation");
+  };
+  const pairMac = pairingUrl ? () => setSheet("pair") : undefined;
   const handleShowAccount = useCallback(() => show("account"), [show]);
   const handleOpenSearch = useCallback(() => setSheet("search"), []);
   const handleOpenSettings = useCallback(() => setSheet("settings"), []);
@@ -251,12 +262,9 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           <AccountPanel
             workbench={workbench}
             profile={profile}
-            onOpenMac={hostId => {
-              workbench.newChat(hostId);
-              show("conversation");
-            }}
+            onOpenMac={openMac}
             onShowChats={() => show("chats")}
-            onPair={pairingUrl ? () => setSheet("pair") : undefined}
+            onPair={pairMac}
             onApps={appsUrl ? openApps : undefined}
             onSettings={() => setSheet("settings")}
           />
@@ -305,8 +313,14 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           show("conversation");
         }} />
       ) : null}
-      {sheet === "settings" ? <SettingsSheet onClose={() => setSheet(null)} onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
-        onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined} /> : null}
+      {sheet === "settings" ? (
+        <SettingsSheet profile={profile} appearance={appearance} onAppearance={setAppearance}
+          onClose={() => setSheet(null)} onPair={pairMac}
+          onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
+          onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined}>
+          <ComputerList workbench={workbench} onOpenMac={openMac} />
+        </SettingsSheet>
+      ) : null}
       {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={() => setSheet(null)} /> : null}
       {settings && appsUrl ? (
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
@@ -439,7 +453,7 @@ function MacRow({ host, selected, onOpen, onRename }: {
         <input className="mac-name-input" value={name} maxLength={64} autoFocus disabled={saving}
           aria-label={`Name for ${host.label}`} placeholder="Empty goes back to the Mac's own name"
           onChange={event => setName(event.target.value)}
-          onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setEditing(false); } }} />
+          onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setEditing(false); } }} />
         <button type="submit" className="plain-icon-button" aria-label="Save the name" disabled={saving}><Icon name="check" size={16} /></button>
       </form>
     );
@@ -466,6 +480,32 @@ function initials(name: string): string {
   return name.split(/[ @.]/).filter(Boolean).slice(0, 2).map(word => word[0]!.toUpperCase()).join("") || "?";
 }
 
+function Profile({ profile }: { profile?: AccountProfile }) {
+  const name = profile?.name || profile?.email || "Signed in";
+  return (
+    <div className="profile">
+      <span className="avatar" aria-hidden="true">{initials(name)}</span>
+      <span className="profile-copy">
+        <strong>{name}</strong>
+        {profile?.email && profile.name ? <span>{profile.email}</span> : null}
+        <small>Signed in with Cloudflare</small>
+      </span>
+    </div>
+  );
+}
+
+function ComputerList({ workbench, onOpenMac }: { workbench: ChatWorkbench; onOpenMac: (hostId: string) => void }) {
+  return (
+    <>
+      {workbench.hosts.map(host => (
+        <MacRow key={host.hostId} host={host} selected={host.hostId === workbench.openHostId}
+          onOpen={() => onOpenMac(host.hostId)} onRename={name => workbench.renameHost(host.hostId, name)} />
+      ))}
+      {workbench.hostsPhase === "loaded" && workbench.hosts.length === 0 ? <p className="panel-note">No Macs yet. Pair one to chat with it from here.</p> : null}
+    </>
+  );
+}
+
 function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onApps, onSettings }: {
   workbench: ChatWorkbench;
   profile?: AccountProfile;
@@ -475,7 +515,6 @@ function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onAp
   onApps?: () => void;
   onSettings: () => void;
 }) {
-  const name = profile?.name || profile?.email || "Signed in";
   return (
     <nav className="panel account-panel" aria-label="Account">
       <header className="layer-bar top panel-header">
@@ -484,20 +523,9 @@ function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onAp
         <button className="circle-button wide-only" onClick={onShowChats} aria-label="Back to chats"><Icon name="close" size={16} /></button>
       </header>
       <div className="panel-scroll">
-        <div className="profile">
-          <span className="avatar" aria-hidden="true">{initials(name)}</span>
-          <span className="profile-copy">
-            <strong>{name}</strong>
-            {profile?.email && profile.name ? <span>{profile.email}</span> : null}
-            <small>Signed in with Cloudflare</small>
-          </span>
-        </div>
+        <Profile profile={profile} />
         <h2 className="section-title"><span>Computers</span></h2>
-        {workbench.hosts.map(host => (
-          <MacRow key={host.hostId} host={host} selected={host.hostId === workbench.openHostId}
-            onOpen={() => onOpenMac(host.hostId)} onRename={name => workbench.renameHost(host.hostId, name)} />
-        ))}
-        {workbench.hostsPhase === "loaded" && workbench.hosts.length === 0 ? <p className="panel-note">No Macs yet. Pair one to chat with it from here.</p> : null}
+        <ComputerList workbench={workbench} onOpenMac={onOpenMac} />
         {onApps ? (
           <>
             <h2 className="section-title"><span>Apps</span></h2>
@@ -613,47 +641,100 @@ function Sheet({ title, onClose, onBack, children }: { title: string; onClose: (
   );
 }
 
-/** Settings, in the phone's inset groups: the theme, then signing out. */
-function SettingsSheet({ onClose, onSignOut, onApps }: { onClose: () => void; onSignOut?: () => void; onApps?: () => void }) {
-  const [appearance, setAppearance] = useAppearance();
+function ThemePreview({ theme }: { theme: Appearance }) {
+  const preview = (
+    <svg viewBox="0 0 176 92" preserveAspectRatio="none" fill="currentColor">
+      <rect width="49" height="92" opacity=".06" />
+      <rect x="6" y="23" width="37" height="11" rx="3" opacity=".12" />
+      <path d="M11 14h21m-21 15h26m-26 13h15m-15 12h22M64 41h77M64 51h52"
+        fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" opacity=".28" />
+      <rect x="101" y="12" width="61" height="16" rx="6" fill="#548efa" opacity=".23" />
+      <rect x="63" y="67" width="99" height="15" rx="6" opacity=".09" />
+    </svg>
+  );
   return (
-    <Sheet title="Settings" onClose={onClose}>
-      {onApps ? (
-        <div className="grouped">
-          <button className="grouped-row nav-row" onClick={onApps}>
-            <Icon name="plug" size={18} />
-            <span className="grouped-label">Apps</span>
-            <Icon name="chevronRight" size={16} />
-          </button>
-        </div>
-      ) : null}
-      <NotificationSettings />
-      <ChatListSettings />
-      <h3 className="sheet-section">Theme</h3>
-      <div className="grouped">
-        <label className="grouped-row">
-          <Icon name="moon" size={18} />
-          <span className="grouped-label">Appearance</span>
-          <select value={appearance} onChange={event => setAppearance(event.target.value as Appearance)}>
-            <option value="system">System</option>
-            <option value="light">Light</option>
-            <option value="dark">Dark</option>
-          </select>
-        </label>
-      </div>
-      {onSignOut ? (
-        <>
-          <div className="grouped spaced">
-            <button className="grouped-row destructive" onClick={onSignOut}>
-              <Icon name="signOut" size={18} />
-              <span className="grouped-label">Sign out</span>
+    <span className={`theme-preview ${theme}`} aria-hidden="true">
+      {preview}
+      {theme === "system" ? preview : null}
+    </span>
+  );
+}
+
+const settingsSections = [
+  { title: "General", icon: "gear" },
+  { title: "Chats", icon: "chat" },
+  { title: "Computers", icon: "desktop" },
+] as const;
+
+function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, onPair, onApps, children }: {
+  profile?: AccountProfile;
+  appearance: Appearance;
+  onAppearance: (value: Appearance) => void;
+  onClose: () => void;
+  onSignOut?: () => void;
+  onPair?: () => void;
+  onApps?: () => void;
+  children: ReactNode;
+}) {
+  const [section, setSection] = useState<typeof settingsSections[number]["title"]>("General");
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return (
+    <dialog className="preferences" ref={dialog} aria-labelledby="settings-title" onCancel={onClose}
+      onKeyDown={event => event.stopPropagation()} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="preferences-layout">
+        <header className="preferences-header">
+          <h2 id="settings-title">Settings</h2>
+          <button className="circle-button" onClick={onClose} aria-label="Close Settings"><Icon name="close" size={18} /></button>
+        </header>
+        <nav aria-label="Settings sections">
+          {settingsSections.map(({ title, icon }) => (
+            <button key={title} aria-current={section === title ? "page" : undefined} onClick={() => setSection(title)}>
+              <Icon name={icon} size={17} />{title}
             </button>
-          </div>
-          <p className="sheet-note">Signing out ends this browser's session. Your Macs and conversations stay on your account.</p>
-        </>
-      ) : null}
-      <p className="sheet-build">axo web · {__AXO_WEB_BUILD__}</p>
-    </Sheet>
+          ))}
+          {onApps ? (
+            <button onClick={onApps}><Icon name="apps" size={17} />Apps<span className="spacer" /><Icon name="chevronRight" size={14} /></button>
+          ) : null}
+        </nav>
+        <span className="preferences-build">Axo Web · {__AXO_WEB_BUILD__}</span>
+        <section className="preferences-content" key={section} aria-label={section}>
+          {section === "General" ? (
+            <>
+              <h3>General</h3>
+              <div className="preferences-account">
+                <Profile profile={profile} />
+                {onSignOut ? <button className="pill-button" onClick={onSignOut}><Icon name="signOut" size={16} /> Sign out</button> : null}
+              </div>
+              {onSignOut ? <p className="sheet-note">Signing out ends this browser's session. Your Macs and conversations stay on your account.</p> : null}
+              <h4 id="appearance">Appearance</h4>
+              <div className="preferences-themes" role="radiogroup" aria-labelledby="appearance">
+                {(["system", "light", "dark"] as const).map(theme => (
+                  <label key={theme}>
+                    <input type="radio" name="appearance" value={theme} checked={theme === appearance} onChange={() => onAppearance(theme)} />
+                    <ThemePreview theme={theme} />
+                    {theme}
+                  </label>
+                ))}
+              </div>
+              <NotificationSettings />
+            </>
+          ) : section === "Chats" ? <ChatListSettings /> : (
+            <>
+              <div className="preferences-computers">
+                <h3>Computers</h3>
+                {onPair ? <button className="pill-button" onClick={onPair}><Icon name="pair" size={16} /> Pair a Mac</button> : null}
+              </div>
+              {children}
+            </>
+          )}
+        </section>
+      </div>
+    </dialog>
   );
 }
 

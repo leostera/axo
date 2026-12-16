@@ -344,7 +344,7 @@ export function ChatListSettings() {
   const seconds = (value: number) => value < 60 ? `${value} seconds` : value === 60 ? "1 minute" : `${value / 60} minutes`;
   return (
     <>
-      <h3 className="sheet-section">Chats</h3>
+      <h3>Chats</h3>
       <div className="grouped">
         <label className="grouped-row">
           <span className="grouped-label">Active for</span>
@@ -360,7 +360,8 @@ export function ChatListSettings() {
         </label>
       </div>
       <p className="sheet-note">A chat is Active while it's working or asking you, or for a while after its last activity. Unread chats can remain in Earlier.</p>
-      <div className="grouped spaced">
+      <h4>Order and visibility</h4>
+      <div className="grouped">
         <OrderRow label="Pinned" value={settings.pinnedOrder} choices={pinnedOrders} onChange={value => set("pinnedOrder", value)} />
         <OrderRow label="Active" value={settings.activeOrder} choices={groupOrders} onChange={value => set("activeOrder", value)} />
         <OrderRow label="Earlier" value={settings.earlierOrder} choices={groupOrders} onChange={value => set("earlierOrder", value)} />
@@ -375,7 +376,8 @@ export function ChatListSettings() {
           <input type="checkbox" checked={settings.earlierCollapsed} onChange={event => set("earlierCollapsed", event.target.checked)} />
         </label>
       </div>
-      <div className="grouped spaced">
+      <h4>Display</h4>
+      <div className="grouped">
         <label className="grouped-row">
           <span className="grouped-label">New activity shows as</span>
           <select aria-label="New activity shows as" value={settings.unseenMarker} onChange={event => set("unseenMarker", event.target.value as GroupingSettings["unseenMarker"])}>

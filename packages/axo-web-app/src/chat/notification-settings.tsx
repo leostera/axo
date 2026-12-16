@@ -17,13 +17,13 @@ export function NotificationSettings() {
     catch { setState(permission()); }
   };
   return <>
-    <h3 className="sheet-section">Notifications</h3>
+    <h4>Notifications</h4>
     <div className="grouped">
       <div className="grouped-row">
         <Icon name="bell" size={18} />
         <span className="grouped-label">Desktop notifications</span>
         {state === "default"
-          ? <button className="pill-button" onClick={() => void enable()}>Enable desktop notifications</button>
+          ? <button className="pill-button" onClick={() => void enable()} aria-label="Enable desktop notifications">Enable</button>
           : <span>{state === "granted" ? "Enabled" : state === "denied" ? "Blocked" : "Unavailable"}</span>}
       </div>
     </div>
@@ -33,6 +33,6 @@ export function NotificationSettings() {
         ? "Requests notify you on this browser. Change permission in your browser’s site settings."
         : state === "unavailable"
           ? "This browser does not support desktop notifications. Requests still appear in chats."
-          : "Get notified when a Session needs your answer."}</p>
+          : "Get notified when a session needs your answer."}</p>
   </>;
 }
