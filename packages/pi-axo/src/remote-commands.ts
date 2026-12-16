@@ -129,7 +129,11 @@ export class RemoteCommands {
     for (const command of queued) {
       if (receipts.has(command.commandId) || cancelled.has(command.commandId) || this.isHeld(command.commandId)) continue;
       this.seen.add(command.commandId);
-      this.held.push(command);
+      if (command.delivery === "interrupt") {
+        this.held.splice(this.interrupts(), 0, command);
+      } else {
+        this.held.push(command);
+      }
     }
   }
 
@@ -165,7 +169,8 @@ export class RemoteCommands {
 
   stop(request: StopRequest): StopOutcome {
     const commandIds = new Set(request.commandIds ?? []);
-    if (commandIds.size > 0) {
+    const targetedCancel = request.turnId === undefined && request.seen === undefined && commandIds.size === 1;
+    if (targetedCancel) {
       const dequeued: HeldPrompt[] = [];
       this.held = this.held.filter(command => {
         if (commandIds.has(command.commandId)) {
@@ -178,6 +183,13 @@ export class RemoteCommands {
         this.pi.appendCancelled({ commandId: command.commandId });
       }
       if (dequeued.length > 0) return "stopped";
+      if (this.steering !== null && commandIds.has(this.steering.commandId)) {
+        const cancelled = this.steering;
+        this.steering = null;
+        this.pi.appendCancelled({ commandId: cancelled.commandId });
+        if (!this.pi.isIdle()) this.pi.abort();
+        return "stopped";
+      }
     }
     if (this.pi.isIdle()) return "idle";
     const entries = this.pi.entries();
