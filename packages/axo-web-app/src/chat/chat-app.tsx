@@ -172,10 +172,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, [basePath, appsUrl]);
-  const openSettings = (route: SettingsRoute) => {
+  const openSettings = useCallback((route: SettingsRoute) => {
     window.history.pushState(null, "", settingsPath(basePath, route));
     setSettings(route);
-  };
+  }, [basePath]);
+  const openApps = useCallback(() => openSettings({ kind: "apps" }), [openSettings]);
   // Closing settings goes back to the chat that was open: the chats put it in the URL.
   const closeSettings = () => setSettings(null);
   useChatRoute(workbench, basePath, settings !== null, () => setLayer("conversation"));
@@ -256,7 +257,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             }}
             onShowChats={() => show("chats")}
             onPair={pairingUrl ? () => setSheet("pair") : undefined}
-            onApps={appsUrl ? () => openSettings({ kind: "apps" }) : undefined}
+            onApps={appsUrl ? openApps : undefined}
             onSettings={() => setSheet("settings")}
           />
         </div>
@@ -273,7 +274,9 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             askingKey={askingKey}
             onSelect={handleSelectChat}
             onNewChat={handleNewChat}
+            profile={profile}
             onAccount={handleShowAccount}
+            onApps={appsUrl ? openApps : undefined}
             onSearch={handleOpenSearch}
             onSettings={handleOpenSettings}
           />
@@ -281,7 +284,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
           <Conversation workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
             onShowChats={() => show("chats")} onToggleInfo={toggleInfo}
-            onApps={appsUrl ? () => openSettings({ kind: "apps" }) : undefined} />
+            onApps={appsUrl ? openApps : undefined} />
         </div>
         {!wide && (layer === "chats" || layer === "account") ? (
           // The strip of the next layer is a way back to it, as on the phone.
@@ -303,7 +306,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         }} />
       ) : null}
       {sheet === "settings" ? <SettingsSheet onClose={() => setSheet(null)} onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
-        onApps={appsUrl ? () => { setSheet(null); openSettings({ kind: "apps" }); } : undefined} /> : null}
+        onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined} /> : null}
       {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={() => setSheet(null)} /> : null}
       {settings && appsUrl ? (
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
@@ -316,7 +319,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 const ChatsPanel = memo(function ChatsPanel({
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, askingKey, navigationEnabled,
-  onSelect, onNewChat, onAccount, onSearch, onSettings,
+  onSelect, onNewChat, profile, onAccount, onApps, onSearch, onSettings,
 }: {
   navigationEnabled: boolean;
   workbench: ChatWorkbench;
@@ -329,7 +332,9 @@ const ChatsPanel = memo(function ChatsPanel({
   askingKey: string;
   onSelect: (hostId: string, sessionId: string) => void;
   onNewChat: () => void;
+  profile?: AccountProfile;
   onAccount: () => void;
+  onApps?: () => void;
   onSearch: () => void;
   onSettings: () => void;
 }) {
@@ -345,15 +350,24 @@ const ChatsPanel = memo(function ChatsPanel({
     [openHostId, selectedSessionId],
   );
   const pageVisible = usePageVisible();
+  const accountName = profile?.name || "Account";
   return (
     <nav className="panel chats-panel" aria-label="Chats">
       <header className="layer-bar top panel-header">
         <AxoMascot className="header-mascot" loading={hostsPhase === "loading"} />
+        <span className="wordmark" aria-hidden="true">Axo</span>
         <span className="spacer" />
         <MarkAllRead entries={entries} />
-        <button className="circle-button" onClick={onAccount} aria-label="Account and computers"><Icon name="person" /></button>
-        <button className="circle-button" onClick={onSearch} aria-label="Search chats"><Icon name="search" /></button>
       </header>
+      <div className="chat-actions">
+        <button onClick={onNewChat} aria-label="New chat" aria-keyshortcuts="Meta+k Control+k">
+          <Icon name="compose" /> New chat
+          <kbd className="wide-only" aria-hidden="true">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"}</kbd>
+        </button>
+        <button onClick={onSearch} aria-label="Search chats"><Icon name="search" /> Search</button>
+        <ElicitationInbox workbench={workbench} />
+        {onApps ? <button onClick={onApps}><Icon name="apps" /> Apps</button> : null}
+      </div>
       <div className="panel-scroll">
         {failure ? <p className="panel-warning">{failure}</p> : null}
         {entries.length > 0 ? (
@@ -376,10 +390,12 @@ const ChatsPanel = memo(function ChatsPanel({
         )}
       </div>
       <footer className="layer-bar bottom panel-footer">
-        <button className="pill-button primary" onClick={onNewChat} aria-label="New chat"><Icon name="compose" size={18} /> Chat</button>
-        <span className="spacer" />
-        <ElicitationInbox workbench={workbench} />
-        <button className="circle-button" onClick={onSettings} aria-label="Settings"><Icon name="gear" /></button>
+        <button className="account-button" onClick={onAccount} aria-label="Account and computers" title="Account and computers">
+          {profile?.name ? <span className="avatar" aria-hidden="true">{initials(accountName)}</span> : <Icon name="person" />}
+          <span className="account-name">{accountName}</span>
+          <Icon name="chevronDown" size={13} />
+        </button>
+        <button className="circle-button" onClick={onSettings} aria-label="Settings" title="Settings"><Icon name="gear" /></button>
       </footer>
     </nav>
   );
@@ -446,6 +462,10 @@ function MacRow({ host, selected, onOpen, onRename }: {
   );
 }
 
+function initials(name: string): string {
+  return name.split(/[ @.]/).filter(Boolean).slice(0, 2).map(word => word[0]!.toUpperCase()).join("") || "?";
+}
+
 function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onApps, onSettings }: {
   workbench: ChatWorkbench;
   profile?: AccountProfile;
@@ -456,7 +476,6 @@ function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onAp
   onSettings: () => void;
 }) {
   const name = profile?.name || profile?.email || "Signed in";
-  const initials = name.split(/[ @.]/).filter(Boolean).slice(0, 2).map(word => word[0]!.toUpperCase()).join("") || "?";
   return (
     <nav className="panel account-panel" aria-label="Account">
       <header className="layer-bar top panel-header">
@@ -466,7 +485,7 @@ function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onAp
       </header>
       <div className="panel-scroll">
         <div className="profile">
-          <span className="avatar" aria-hidden="true">{initials}</span>
+          <span className="avatar" aria-hidden="true">{initials(name)}</span>
           <span className="profile-copy">
             <strong>{name}</strong>
             {profile?.email && profile.name ? <span>{profile.email}</span> : null}
@@ -520,6 +539,7 @@ function InfoPanel({ workbench, onClose }: { workbench: ChatWorkbench; onClose: 
   return (
     <aside className="panel info-panel" aria-label="Chat info">
       <header className="layer-bar top panel-header">
+        <h2 className="panel-title">Chat info</h2>
         <span className="spacer" />
         <button className="circle-button" onClick={onClose} aria-label="Close chat info"><Icon name="close" size={16} /></button>
       </header>

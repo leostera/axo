@@ -242,6 +242,13 @@ function StatusDot({ status }: { status: Host["sessions"][number]["status"] }) {
   }
 }
 
+// Leave space for the chat title. Keep numeric suffixes that distinguish similar machines.
+function compactHost(label: string): string {
+  const words = label.trim().split(/\s+/);
+  if (words.length === 1 || label.length <= 6) return label;
+  return words.map(word => /^\d+$/.test(word) ? word : Array.from(word)[0]?.toUpperCase()).join("");
+}
+
 /**
  * A chat in the list, which opens it. A pinned chat keeps its pin; any other shows one under the
  * pointer. Right-click (or a long press on a touch screen) opens its menu.
@@ -279,8 +286,8 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, st
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
         {dot ? <span className="unseen-dot" aria-label="New activity" /> : null}
-        <span className={bold ? "chat-row-name unseen" : "chat-row-name"}>{chatTitle(session)}</span>
-        {showHost ? <span className="chat-row-host" title={`On ${host.label}`}>{host.label}</span> : null}
+        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
+        {showHost ? <abbr className="chat-row-host" title={`On ${host.label}`} aria-label={host.label}>{compactHost(host.label)}</abbr> : null}
         <StatusDot status={status} />
         <span className="chat-row-age">{active > 0 ? shortAge(active, now) : ""}</span>
       </button>

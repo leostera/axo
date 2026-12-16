@@ -44,11 +44,11 @@ export function ElicitationInbox({ workbench }: { workbench: ChatWorkbench }) {
   }, [open]);
 
   return <>
-    <button className={`circle-button elicitation-bell${questions.length ? " has-requests" : ""}`}
+    <button className={`elicitation-bell${questions.length ? " has-requests" : ""}`}
       data-testid="elicitation-bell" aria-label={`Requests, ${questions.length} pending`}
       title={questions.length ? "Requests" : "No pending requests"} disabled={questions.length === 0}
       onClick={() => { if (questions.length) setOpen(true); }}>
-      <Icon name="bell" size={19} />
+      <Icon name="bell" /> <span className="request-label">Requests</span>
       {questions.length ? <span className="elicitation-count" aria-live="polite">{questions.length}</span> : null}
     </button>
     {/* Keep notification-opened requests usable while the sidebar is hidden or inert. */}

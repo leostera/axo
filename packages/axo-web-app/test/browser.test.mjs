@@ -596,6 +596,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     const chats = page.getByRole("navigation", { name: "Chats" });
     // Chats in groups, as on the Mac: Active (the one a minute old), then Earlier by last activity,
     // each with how long ago. Chats only: a bare terminal Session is not a chat.
+    assert.equal(await chats.getByRole("button", { name: "Apps", exact: true }).count(), 0, "no Apps action without an apps API");
     const recent = chats.locator(".chat-list");
     const group = (name) => chats.getByRole("region", { name });
     await expect(recent.getByRole("button", { name: /^Old idea/ }));
@@ -630,7 +631,9 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await shot("new-chat");
 
     // With two Macs, each chat says which it is on, and a new chat picks its Mac right by the message box.
-    assert.deepEqual(await recent.locator(".chat-row-host").allTextContents(), ["Browser fixture Mac", "Browser fixture Mac", "Browser fixture Mac"]);
+    const machines = recent.locator(".chat-row-host");
+    assert.deepEqual(await machines.allTextContents(), ["BFM", "BFM", "BFM"]);
+    assert.equal(await recent.locator('.chat-row-host[aria-label="Browser fixture Mac"][title="On Browser fixture Mac"]').count(), 3);
     const composer = page.locator(".conversation-footer .composer");
     await page.getByLabel("Message").fill("Check the disk");
     await composer.getByRole("button", { name: "Host: Browser fixture Mac" }).click();
@@ -1068,6 +1071,13 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     authenticated = true;
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: /^Browser Agent/ }));
+
+    // The direct sidebar action opens the account's existing Apps page.
+    await chats.getByRole("button", { name: "Apps", exact: true }).click();
+    await expect(page.getByRole("region", { name: "Apps", exact: true }));
+    assert.equal(new URL(page.url()).pathname, "/app/settings/apps");
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await expect(chats.getByRole("button", { name: /^Browser Agent/ }));
 
     // A server's sign-in comes back to Settings › Apps › MCP servers, which says how it went
     // and drops the query from the URL.

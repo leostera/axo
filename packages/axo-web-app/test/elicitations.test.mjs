@@ -64,7 +64,7 @@ test("global inbox reaches both devices and Yes followed by voice Send never int
     cloud.ask(question); // replay is not another request or native notification
     for (const page of pages) {
       await page.waitForFunction(() => document.querySelector('[data-testid="elicitation-bell"]')?.getAttribute("aria-label") === "Requests, 1 pending");
-      assert.equal(await page.locator('.chats-panel .panel-footer [data-testid="elicitation-bell"]').count(), 1);
+      assert.equal(await page.locator('.chats-panel .chat-actions [data-testid="elicitation-bell"]').count(), 1);
       await page.waitForFunction(() => window.__notices.length === 1);
       assert.equal(await page.evaluate(() => window.__permissionRequests), 0);
       assert.ok(!(await page.evaluate(() => JSON.stringify(window.__notices))).includes("private request"));
@@ -109,11 +109,11 @@ test("global inbox reaches both devices and Yes followed by voice Send never int
     });
     const placement = await sidebarBell.evaluate(element => {
       const bell = element.getBoundingClientRect();
-      const footer = element.closest("footer").getBoundingClientRect();
-      return { position: getComputedStyle(element).position, contained: bell.left >= footer.left && bell.right <= footer.right && bell.top >= footer.top && bell.bottom <= footer.bottom };
+      const actions = element.closest(".chat-actions").getBoundingClientRect();
+      return { position: getComputedStyle(element).position, contained: bell.left >= actions.left && bell.right <= actions.right && bell.top >= actions.top && bell.bottom <= actions.bottom };
     });
-    assert.equal(placement.position, "relative");
-    assert.ok(placement.contained, "the bell belongs to the sidebar footer, not the conversation overlay");
+    assert.equal(placement.position, "static");
+    assert.ok(placement.contained, "Requests sits inside the sidebar actions");
     const output = process.env.TEST_UNDECLARED_OUTPUTS_DIR;
     if (output) {
       await phone.screenshot({ path: resolve(output, "web-requests-sidebar-phone.png") });

@@ -90,6 +90,17 @@ test("composer: host, actual agent, model and thinking stay separate on one tool
     assert.equal(cloud.prompts.length, 0);
     assert.equal(await field.inputValue(), "Keep this unsent", "badges do not move or send the draft");
 
+    await page.setViewportSize({ width: 900, height: 844 });
+    await page.getByRole("button", { name: "Chat info", exact: true }).click();
+    const label = page.locator(".model-picker > button:first-child .model-picker-label");
+    assert.ok((await label.boundingBox()).width >= 20, "the model stays readable between both sidebars");
+    await label.click();
+    const menu = await page.getByRole("dialog", { name: "Choose model" }).boundingBox();
+    const chat = await page.locator(".layer-conversation").boundingBox();
+    assert.ok(menu.x >= chat.x && menu.x + menu.width <= chat.x + chat.width, "the picker stays inside the conversation");
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Close chat info", exact: true }).click();
+
     await page.setViewportSize({ width: 1100, height: 844 });
     await page.getByRole("button", { name: "New chat", exact: true }).click();
     await page.getByRole("button", { name: "Model: Host default", exact: true }).click();

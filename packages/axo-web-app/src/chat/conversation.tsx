@@ -27,11 +27,7 @@ const INITIAL_VISIBLE_ROWS = 20;
 /** Additional already-loaded rows revealed locally per upward scroll step before hitting the network. */
 const REVEAL_OLDER_STEP = 30;
 
-/**
- * The open chat, or a new one, as on the phone: no title (its name only takes room; screen readers
- * still hear it), the menu button, the Mac's trouble when it has any, the transcript, what Axo is
- * doing with a way to stop it, and the message box.
- */
+/** The current chat or draft. Narrow layouts reach the sidebar through the menu button. */
 export function Conversation({ workbench, wide, visible, onShowChats, onToggleInfo, onApps, dictation }: {
   workbench: ChatWorkbench;
   wide: boolean;
@@ -171,8 +167,8 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
     if (scroller.current) followEnd(scroller.current);
   }, [session?.sessionId, selection?.kind]);
 
-  // The bars float over the transcript, as in the phone app: the transcript leaves room under its
-  // last message for however tall the message box has grown, and stays at the end if it was there.
+  // Leave room below the last message for the floating footer as it grows. Keep following
+  // the end if it was already in view.
   const section = useRef<HTMLElement>(null);
   const footer = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -315,7 +311,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
   return (
     <section className="conversation" aria-label="Conversation" ref={section}>
       <header className="layer-bar top conversation-header">
-        {wide ? <span className="circle-placeholder" /> : (
+        {wide ? <Icon name="chat" size={17} /> : (
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
         <h1 className="conversation-title" title={chatTitle(session)}>{chatTitle(session)}</h1>
