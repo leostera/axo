@@ -389,3 +389,71 @@ test("stopping a queued commandId dequeues it with a tombstone, leaves the runni
   assert.equal(send(restarted, second, "cancel me", "followUp"), "taken");
   assert.deepEqual(next.asked, ["keep me"]);
 });
+
+test("a client stop with turnId/seen and pending commandIds aborts the running turn and leaves queued prompts intact", () => {
+  const pi = fakePi();
+  const remote = new RemoteCommands(pi);
+  assert.equal(send(remote, first, "running turn", "followUp"), "taken");
+  runStarts(pi, remote);
+  assert.equal(send(remote, second, "queued follow-up", "followUp"), "held");
+
+  const turnId = pi.log[1]!.id;
+  const seen = pi.log.at(-1)!.id;
+  // Matches workbench.ts / remote-view.ts Stop/Escape payload: turnId + seen + pending commandIds.
+  assert.equal(remote.stop({ turnId, seen, commandIds: [second] }), "stopped");
+  assert.equal(pi.aborts, 1, "running turn must be aborted");
+  assert.equal(remote.heldCount, 1, "queued follow-up must survive a run stop");
+  assert.equal(
+    pi.log.some(e => e.type === "custom" && e.customType === CANCELLED_ENTRY && (e.data as CommandReceipt).commandId === second),
+    false,
+    "run stop must not tombstone queued follow-ups",
+  );
+
+  runEnds(pi, remote);
+  runStarts(pi, remote);
+  assert.deepEqual(written(pi).slice(-2), [`receipt ${second}`, "user queued follow-up"]);
+});
+
+test("restore preserves interrupt priority ahead of queued follow-ups across restart", () => {
+  const pi = fakePi();
+  const remote = new RemoteCommands(pi);
+  assert.equal(send(remote, first, "one", "followUp"), "taken");
+  runStarts(pi, remote);
+  assert.equal(send(remote, second, "later follow-up", "followUp"), "held");
+  assert.equal(send(remote, third, "urgent interrupt", "interrupt"), "held");
+
+  // Pi crashes/restarts before either queued prompt runs.
+  const next = fakePi(pi.log);
+  const restarted = new RemoteCommands(next);
+  restarted.restore();
+  restarted.resume();
+  runStarts(next, restarted);
+  runEnds(next, restarted);
+  runStarts(next, restarted);
+  assert.deepEqual(
+    written(next).filter(line => line.startsWith("user")),
+    ["user one", "user urgent interrupt", "user later follow-up"],
+  );
+});
+
+test("cancelling a steer handed to Pi before it writes its user message does not resurrect it on settled", () => {
+  const pi = fakePi();
+  const remote = new RemoteCommands(pi);
+  assert.equal(send(remote, first, "one", "followUp"), "taken");
+  runStarts(pi, remote);
+  assert.equal(send(remote, second, "cancel steer", "steer"), "held");
+
+  // Hand steer to Pi at turn end, before Pi writes its user message.
+  remote.turnEnded(false);
+  assert.deepEqual(pi.steers, ["cancel steer"]);
+
+  // Targeted cancellation of `second` via agents_cancel ({ commandIds: [second] }).
+  assert.equal(remote.stop({ commandIds: [second] }), "stopped");
+  assert.ok(pi.log.some(e => e.type === "custom" && e.customType === CANCELLED_ENTRY && (e.data as CommandReceipt).commandId === second));
+
+  // When the run settles without consuming the steer, the cancelled steer must NOT start a new turn.
+  pi.steers.length = 0;
+  runEnds(pi, remote);
+  assert.deepEqual(pi.asked, []);
+  assert.equal(remote.heldCount, 0);
+});
