@@ -903,7 +903,7 @@ export class AxoHostDO extends AxoHostRelay {
           if (outcome.error.code === -32601) {
             return { kind: "permanentRefusal", code: "unsupported", message: "Host does not support managed agents." };
           }
-          return { kind: "offline" };
+          return { kind: "unknown" };
         }
 
         const rawResult = outcome.result as Record<string, unknown> | null;

@@ -1017,6 +1017,12 @@ async function executeManagedAgentToolOnHost(input: {
     if (cancelRes.kind === "settled") {
       return respondToolData({ stopped: cancelRes.stopped, submission: cancelRes.submission });
     }
+    if (cancelRes.kind === "busy") {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("busy", "Submission is actively being delivered or updated; retry cancellation.", "safe"),
+      );
+    }
     if (cancelRes.kind === "forward" && cancelRes.record.axodSubmissionId) {
       if (!target.online) {
         return jsonRpcResult(

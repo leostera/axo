@@ -102,6 +102,7 @@ export type EnqueueResult =
 
 export type CancelInboxResult =
   | { readonly kind: "notFound" }
+  | { readonly kind: "busy"; readonly submission: WireSubmission }
   | { readonly kind: "settled"; readonly stopped: boolean; readonly submission: WireSubmission }
   | { readonly kind: "forward"; readonly record: InboxSubmissionRecord };
 
@@ -109,7 +110,8 @@ export type DrainSendOutcome =
   | { readonly kind: "accepted"; readonly axodSubmissionId: string; readonly deliveredAt: string }
   | { readonly kind: "busy" }
   | { readonly kind: "permanentRefusal"; readonly code: string; readonly message: string }
-  | { readonly kind: "offline" };
+  | { readonly kind: "offline" }
+  | { readonly kind: "unknown" };
 
 const COLOCATION_DEPTH = 2;
 const MAX_QUEUE_CAPACITY = 32;
@@ -646,6 +648,7 @@ export async function cancelInboxSubmission(
     const kSub = subKey(input.hostId, input.submissionId);
     const kQlen = qlenKey(input.hostId, input.agentId);
 
+    let lastRecord: InboxSubmissionRecord | null = null;
     for (let attempt = 0; attempt < 6; attempt++) {
       const subRes = await db.get(kSub);
       if (!subRes.found || subRes.version === undefined) return { kind: "notFound" };
@@ -653,6 +656,7 @@ export async function cancelInboxSubmission(
       if (!record || record.clientId !== input.clientId || record.agentId !== input.agentId) {
         return { kind: "notFound" };
       }
+      lastRecord = record;
       if (record.state === "cancelled" || record.state === "dropped") {
         return { kind: "settled", stopped: false, submission: inboxRecordToWire(record) };
       }
@@ -714,7 +718,7 @@ export async function cancelInboxSubmission(
       }
       // Retry on concurrent qlen/sub update (e.g. drainer just delivered it).
     }
-    return { kind: "notFound" };
+    return lastRecord ? { kind: "busy", submission: inboxRecordToWire(lastRecord) } : { kind: "notFound" };
   } finally {
     disposeDb(db);
   }
@@ -738,6 +742,7 @@ export async function drainHostInbox(
   const lockOwner = crypto.randomUUID();
   const kLock = drainLockKey(input.hostId);
   let acquired = false;
+  let lockVersion: LamportVersion | undefined;
   let delivered = 0;
   let dropped = 0;
   let retryNeeded = false;
@@ -752,6 +757,7 @@ export async function drainHostInbox(
       return { delivered: 0, dropped: 0, retryNeeded: true };
     }
     acquired = true;
+    lockVersion = lockRes.version;
 
     const busyAgents = new Set<string>();
     const inboxPrefix: TupleKey = ["h", input.hostId, "inbox"];
@@ -786,22 +792,23 @@ export async function drainHostInbox(
           continue;
         }
 
-        // Atomically claim (`queued -> claiming`) BEFORE dispatching to axod so a concurrent
-        // offline `agents_cancel` can never report `cancelled` while we send to axod.
-        let claimed = record;
-        let claimedVersion: LamportVersion = subRes.version;
-        if (record.state === "queued") {
-          const claimingDoc: InboxSubmissionRecord = {
-            ...record,
-            state: "claiming",
-            updatedAt: new Date().toISOString(),
-          };
-          const claimRes = await db.put(kSub, claimingDoc, { expectedVersion: subRes.version });
-          if (!claimRes.swapped) {
-            // Lost race to `agents_cancel`; re-check on next pass.
-            continue;
-          }
-          claimed = claimingDoc;
+        // Atomically claim (`queued -> claiming`) or fence an existing `claiming` takeover
+        // BEFORE dispatching to axod so neither a concurrent `agents_cancel` nor an expired
+        // prior drainer can roll back an active in-flight delivery.
+        const claimedFromQueued = record.state === "queued";
+        const claimingDoc: InboxSubmissionRecord = {
+          ...record,
+          state: "claiming",
+          updatedAt: new Date().toISOString(),
+        };
+        const claimRes = await db.put(kSub, claimingDoc, { expectedVersion: subRes.version });
+        if (!claimRes.swapped) {
+          // Lost race to `agents_cancel` or another drainer; re-check on next pass.
+          continue;
+        }
+        const claimed = claimingDoc;
+        let claimedVersion: LamportVersion | undefined = claimRes.version;
+        if (claimedVersion === undefined) {
           const refreshed = await db.get(kSub);
           if (refreshed.found && refreshed.version !== undefined) {
             claimedVersion = refreshed.version;
@@ -810,19 +817,30 @@ export async function drainHostInbox(
 
         const outcome = await input.sendToHost(claimed);
 
+        if (outcome.kind === "unknown") {
+          // Dispatch outcome is uncertain (e.g. -32004 timeout/disconnect mid-flight):
+          // keep `claiming` so cancel cannot falsely certify non-execution; retry later.
+          return { delivered, dropped, retryNeeded: true };
+        }
+
         if (outcome.kind === "offline") {
-          // Host disconnected before send; roll back `claiming -> queued` and stop drain.
-          await db
-            .put(kSub, { ...claimed, state: "queued", updatedAt: new Date().toISOString() }, { expectedVersion: claimedVersion })
-            .catch(() => {});
+          // Only roll back `claiming -> queued` when this drain freshly claimed a queued record
+          // and still owns the CAS version (never roll back crash-recovered claiming items).
+          if (claimedFromQueued && claimedVersion !== undefined) {
+            await db
+              .put(kSub, { ...claimed, state: "queued", updatedAt: new Date().toISOString() }, { expectedVersion: claimedVersion })
+              .catch(() => {});
+          }
           return { delivered, dropped, retryNeeded: false };
         }
 
         if (outcome.kind === "busy") {
-          // Preserve per-agent FIFO: roll back `claiming -> queued` and retry via alarm.
-          await db
-            .put(kSub, { ...claimed, state: "queued", updatedAt: new Date().toISOString() }, { expectedVersion: claimedVersion })
-            .catch(() => {});
+          // Preserve per-agent FIFO: roll back only freshly claimed items and retry via alarm.
+          if (claimedFromQueued && claimedVersion !== undefined) {
+            await db
+              .put(kSub, { ...claimed, state: "queued", updatedAt: new Date().toISOString() }, { expectedVersion: claimedVersion })
+              .catch(() => {});
+          }
           busyAgents.add(agentId);
           retryNeeded = true;
           continue;
@@ -835,6 +853,7 @@ export async function drainHostInbox(
             axodSubmissionId: outcome.axodSubmissionId,
           });
           if (settled) delivered++;
+          else retryNeeded = true;
           continue;
         }
 
@@ -844,6 +863,7 @@ export async function drainHostInbox(
             error: { code: outcome.code, message: outcome.message },
           });
           if (settled) dropped++;
+          else retryNeeded = true;
           continue;
         }
       }
@@ -857,7 +877,7 @@ export async function drainHostInbox(
     return { delivered, dropped, retryNeeded: true };
   } finally {
     if (acquired) {
-      await db.rm(kLock).catch(() => {});
+      await db.rm(kLock, lockVersion !== undefined ? { expectedVersion: lockVersion } : undefined).catch(() => {});
     }
     disposeDb(db);
   }
