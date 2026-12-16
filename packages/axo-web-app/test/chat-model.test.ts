@@ -1617,6 +1617,33 @@ test("a follow-up goes without a delivery, as before; a prompt to a waking agent
   workbench.dispose();
 });
 
+test("sidebar actions reject a changed host generation while confirmation was open", async () => {
+  const { workbench, account } = await workbenchWith();
+  const entry = workbench.recentChats[0]!;
+  account.events.hosts?.([{ ...account.hello.hosts[0]!, hostGeneration: sid(33) }]);
+  assert.equal(await workbench.restart(entry.session.sessionId, entry.host), false);
+  assert.equal(await workbench.archive(entry), false);
+  assert.ok(!account.commands.some(({ method }) => method.endsWith(".restart") || method.endsWith(".close")));
+  workbench.dispose();
+});
+
+test("archive keeps the chat on failure and clears an open chat only after the host confirms", async () => {
+  const { workbench, account } = await workbenchWith();
+  const entry = workbench.recentChats[0]!;
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  account.failNext = new Error("Host offline");
+  assert.equal(await workbench.archive(entry), false);
+  assert.equal(workbench.selectedSession?.sessionId, sid(1));
+  assert.equal(workbench.recentChats.length, 1);
+  account.answers.set("axo.remote.session.close", { closed: true, sessionId: sid(1) });
+  assert.equal(await workbench.archive(entry), true);
+  assert.deepEqual(workbench.selection, { kind: "new" });
+  assert.equal(workbench.recentChats.length, 0);
+  assert.ok(account.closed.includes(sid(1)));
+  workbench.dispose();
+});
+
 test("restart asks the Mac once and says Restarting until the agent is ready again", async () => {
   const { workbench, account } = await workbenchWith();
   workbench.selectChat(hostId, sid(1));

@@ -6,7 +6,7 @@ import { Conversation } from "./conversation.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
 import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
-import { ChatList, ChatListSettings, MarkAllRead } from "./chat-list.tsx";
+import { ChatList, ChatListSettings, MarkAllRead, type ChatRowAction } from "./chat-list.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
@@ -159,6 +159,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const [appearance, setAppearance] = useAppearance();
   const [layer, setLayer] = useState<Layer>("conversation");
   const [infoOpen, setInfoOpen] = useState(false);
+  const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<"settings" | "pair" | "search" | null>(null);
   // Settings › Apps is a page with its own URL. A sign-in comes back to an app's page (or, from
   // before, to `<base>/apps`) with how it went in the query, which is then dropped.
@@ -230,6 +231,13 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     workbench.selectChat(hostId, sessionId);
     show("conversation");
   }, [workbench, show]);
+  const handleAction = useCallback((next: ChatRowAction) => {
+    const { host, session } = next.entry;
+    if (next.kind === "fork" && !workbench.chatActionError(host, session.sessionId)) {
+      handleSelectChat(host.hostId, session.sessionId);
+    }
+    setAction(next);
+  }, [workbench, handleSelectChat]);
   const handleNewChat = useCallback(() => {
     workbench.newChat();
     show("conversation");
@@ -271,7 +279,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         </div>
         <div className="layer layer-chats" inert={wide ? sidebar !== "chats" : layer !== "chats"}>
           <ChatsPanel
-            navigationEnabled={!settings && !sheet}
+            navigationEnabled={!settings && !sheet && !action}
             workbench={workbench}
             entries={workbench.recentChats}
             hostsCount={workbench.hosts.length}
@@ -281,6 +289,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             selectedSessionId={selectedSessionId}
             askingKey={askingKey}
             onSelect={handleSelectChat}
+            onAction={handleAction}
             onNewChat={handleNewChat}
             profile={profile}
             onAccount={handleShowAccount}
@@ -306,6 +315,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           <button className="layer-edge info-edge" onClick={() => show("conversation")} aria-label="Conversation" />
         ) : null}
       </div>
+      {action ? <ChatActionDialog workbench={workbench} action={action} onClose={() => setAction(null)} /> : null}
       {sheet === "search" ? (
         <SearchSheet workbench={workbench} onClose={() => setSheet(null)} onChoose={(hostId, sessionId) => {
           setSheet(null);
@@ -333,7 +343,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 const ChatsPanel = memo(function ChatsPanel({
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, askingKey, navigationEnabled,
-  onSelect, onNewChat, profile, onAccount, onApps, onSearch, onSettings,
+  onSelect, onAction, onNewChat, profile, onAccount, onApps, onSearch, onSettings,
 }: {
   navigationEnabled: boolean;
   workbench: ChatWorkbench;
@@ -345,6 +355,7 @@ const ChatsPanel = memo(function ChatsPanel({
   selectedSessionId: string | null;
   askingKey: string;
   onSelect: (hostId: string, sessionId: string) => void;
+  onAction: (action: ChatRowAction) => void;
   onNewChat: () => void;
   profile?: AccountProfile;
   onAccount: () => void;
@@ -392,6 +403,7 @@ const ChatsPanel = memo(function ChatsPanel({
             pageVisible={pageVisible}
             isSelected={isSelected}
             onSelect={onSelect}
+            onAction={onAction}
           />
         ) : (
           hostsPhase === "loaded" && hostsCount === 0 ? (
@@ -674,6 +686,77 @@ function useModalDialog() {
     return () => element.close();
   }, []);
   return dialog;
+}
+
+function ChatActionDialog({ workbench, action, onClose }: {
+  workbench: ChatWorkbench;
+  action: ChatRowAction;
+  onClose: () => void;
+}) {
+  const dialog = useModalDialog();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { kind, entry } = action;
+  const { host, session } = entry;
+  const id = session.sessionId;
+  const chat = workbench.peekChat(id);
+  const problem = workbench.chatActionError(host, id);
+  const label = { fork: "Fork", restart: "Restart", archive: "Archive" }[kind];
+  const destinations = workbench.hosts.filter(candidate => candidate.hostId !== host.hostId);
+  const ready = workbench.openHostId === host.hostId && workbench.forkHistory?.sessionId === id;
+  const dismiss = () => { if (!busy) onClose(); };
+
+  async function confirm() {
+    if (busy || problem) return;
+    setBusy(true);
+    setError(null);
+    const ok = kind === "archive" ? await workbench.archive(entry) : await workbench.restart(id, host);
+    if (ok) onClose();
+    else {
+      setBusy(false);
+      setError(workbench.failure ?? "Could not reach this chat.");
+    }
+  }
+
+  return (
+    <dialog ref={dialog} className="alert chat-action" aria-labelledby="chat-action-title"
+      onKeyDown={event => event.stopPropagation()} onCancel={event => { event.preventDefault(); dismiss(); }}>
+      <div className="alert-copy">
+        <h2 id="chat-action-title">{label} “{chatTitle(session)}”?</h2>
+        {kind === "fork" ? (
+          <>
+            <p>Copy the conversation from {host.label} to another computer. Project files stay on the original computer.</p>
+            {problem ? null : !destinations.some(candidate => candidate.status === "online") ? (
+              <p role="status">Bring another computer online to fork this chat.</p>
+            ) : !ready ? (
+              <p role="status">{chat?.history.kind === "failed" ? chat.history.message : "Loading the latest conversation…"}</p>
+            ) : null}
+            {destinations.map(candidate => (
+              <button key={candidate.hostId} className="host-menu-item" disabled={!!problem || !ready || candidate.status !== "online"}
+                onClick={() => { onClose(); workbench.chooseHost(candidate.hostId); }}>
+                <Icon name={hostIcon(candidate)} size={16} />
+                <span className="host-picker-label">{candidate.label}</span>
+                <small>{candidate.status === "online" ? "Online" : "Offline"}</small>
+              </button>
+            ))}
+          </>
+        ) : (
+          <p>{kind === "archive"
+            ? `This closes the chat on ${host.label} and stops its running processes. The conversation stays in the archive.`
+            : `This stops any current reply and restarts the agent on ${host.label}. The conversation and queued messages are kept.`}</p>
+        )}
+        {!busy && (problem || error) ? <p role="alert">{problem || error}</p> : null}
+      </div>
+      <div className="alert-buttons">
+        <button disabled={busy} onClick={dismiss}>Cancel</button>
+        {kind !== "fork" ? (
+          <button className="destructive" disabled={busy || !!problem} onClick={confirm}>
+            {busy ? (kind === "archive" ? "Archiving…" : "Restarting…") : label}
+          </button>
+        ) : null}
+      </div>
+    </dialog>
+  );
 }
 
 function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, onPair, onApps, children }: {

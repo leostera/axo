@@ -73,6 +73,8 @@ export function useChatListStore(): ChatListStore {
   return chatList;
 }
 
+export type ChatRowAction = { kind: "fork" | "restart" | "archive"; entry: ChatMenuEntry };
+
 // MARK: - The list
 
 /**
@@ -80,8 +82,9 @@ export function useChatListStore(): ChatListStore {
  * or recently active), then Earlier. Groups are worked out on a slow tick, so chats leave
  * Active a few at a time rather than one by one; rows hold still while the pointer is over the list.
  */
-export function ChatList({ entries, showHost, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect }: {
+export function ChatList({ entries, showHost, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction }: {
   entries: readonly ChatMenuEntry[];
+  onAction: (action: ChatRowAction) => void;
   /** The chats whose agent waits for the person's answer (RFD0029). */
   asking: ReadonlySet<string>;
   showHost: boolean;
@@ -98,6 +101,7 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
   // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
   const now = useMinute();
   const [menu, setMenu] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
   const handleTogglePin = useCallback((sessionId: string) => store.togglePin(sessionId), [store]);
   const handleMenu = useCallback((entry: ChatMenuEntry, x: number, y: number) => setMenu({ entry, x, y }), []);
   const [showAllEarlier, setShowAllEarlier] = useState(false);
@@ -200,7 +204,8 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
       {menu ? (
         <ChatRowMenu x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
           onTogglePin={() => { store.togglePin(menu.entry.session.sessionId); setMenu(null); }}
-          onClose={() => setMenu(null)} />
+          onAction={kind => { setMenu(null); onAction({ kind, entry: menu.entry }); }}
+          onClose={closeMenu} />
       ) : null}
     </div>
   );
@@ -271,7 +276,7 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, st
   const press = useRef<{ timer: ReturnType<typeof setTimeout>; fired: boolean } | null>(null);
   const endPress = () => { if (press.current) clearTimeout(press.current.timer); };
   const onPointerDown = (event: ReactPointerEvent) => {
-    if (event.pointerType !== "touch") return;
+    if (event.pointerType !== "touch") { press.current = null; return; }
     const { clientX, clientY } = event;
     const current = { fired: false, timer: setTimeout(() => { current.fired = true; onMenu(entry, clientX, clientY); }, 500) };
     press.current = current;
@@ -281,7 +286,13 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, st
   const dot = unseen === "dotAndBold" || unseen === "dot";
   return (
     <div className={["chat-row-wrap", selected ? "selected" : "", pinned ? "pinned" : ""].join(" ").trim()}
-      onContextMenu={event => { event.preventDefault(); endPress(); if (!press.current?.fired) onMenu(entry, event.clientX, event.clientY); }}
+      onContextMenu={event => {
+        event.preventDefault();
+        endPress();
+        if (press.current?.fired) return;
+        if (press.current) press.current.fired = true;
+        onMenu(entry, event.clientX, event.clientY);
+      }}
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
@@ -311,21 +322,57 @@ function useMinute(): number {
 }
 
 /** A chat's menu, where the pointer was; Escape or a click elsewhere closes it. */
-function ChatRowMenu({ x, y, pinned, onTogglePin, onClose }: { x: number; y: number; pinned: boolean; onTogglePin: () => void; onClose: () => void }) {
+function ChatRowMenu({ x, y, pinned, onTogglePin, onAction, onClose }: {
+  x: number;
+  y: number;
+  pinned: boolean;
+  onTogglePin: () => void;
+  onAction: (kind: ChatRowAction["kind"]) => void;
+  onClose: () => void;
+}) {
   const menu = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    menu.current?.querySelector("button")?.focus();
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
-    const onDown = (event: PointerEvent) => { if (!menu.current?.contains(event.target as Node)) onClose(); };
-    window.addEventListener("keydown", onKey);
+  const pressedInMenu = useRef(false);
+  useLayoutEffect(() => {
+    const element = menu.current!;
+    pressedInMenu.current = false;
+    // The mobile sidebar slides under the conversation. Keep the whole menu above both layers.
+    element.showPopover();
+    const place = () => {
+      element.style.left = `${Math.max(8, Math.min(x, window.innerWidth - element.offsetWidth - 8))}px`;
+      const top = y + element.offsetHeight + 12 <= window.innerHeight ? y + 4 : y - element.offsetHeight - 4;
+      element.style.top = `${Math.max(8, top)}px`;
+    };
+    place();
+    element.querySelector("button")?.focus({ preventScroll: true });
+    const onDown = (event: PointerEvent) => { if (!element.contains(event.target as Node)) onClose(); };
+    window.addEventListener("resize", place);
     window.addEventListener("pointerdown", onDown);
-    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("pointerdown", onDown); };
-  }, [onClose]);
-  const left = Math.min(x, window.innerWidth - 180);
-  const top = Math.min(y, window.innerHeight - 60);
+    return () => {
+      element.hidePopover();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("pointerdown", onDown);
+    };
+  }, [x, y, onClose]);
   return (
-    <div ref={menu} className="context-menu" role="menu" style={{ left, top }}>
+    <div ref={menu} popover="manual" className="context-menu" role="menu" aria-label="Chat actions"
+      onPointerDown={() => { pressedInMenu.current = true; }}
+      onClickCapture={event => {
+        // A long press can synthesize a click on the item that just appeared under the finger.
+        if (event.detail > 0 && !pressedInMenu.current) event.stopPropagation();
+      }}
+      onKeyDown={event => {
+        if (event.key === "Escape" || event.key === "Tab") { onClose(); return; }
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        event.preventDefault();
+        const items = Array.from(event.currentTarget.querySelectorAll("button"));
+        const index = items.findIndex(item => item === document.activeElement);
+        items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+      }}>
       <button role="menuitem" onClick={onTogglePin}><Icon name={pinned ? "pinFill" : "pin"} size={15} />{pinned ? "Unpin" : "Pin to the top"}</button>
+      <button role="menuitem" onClick={() => onAction("fork")}><Icon name="fork" size={15} />Fork…</button>
+      <button role="menuitem" onClick={() => onAction("restart")}><Icon name="restart" size={15} />Restart…</button>
+      <hr />
+      <button role="menuitem" onClick={() => onAction("archive")}><Icon name="archive" size={15} />Archive…</button>
     </div>
   );
 }

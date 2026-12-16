@@ -146,6 +146,7 @@ export interface AccountLink {
   command(method: "axo.remote.session.fork.plan", params: ForkSnapshot): Promise<ForkPlan>;
   command(method: "axo.remote.session.fork", params: ForkParams): Promise<{ session: CreatedSession }>;
   command(method: "axo.remote.session.prompt", params: { target: HostRef; sessionId: string; text: string; commandId: string; attachments?: Attachment[]; delivery?: Delivery }): Promise<unknown>;
+  command(method: "axo.remote.session.close", params: { target: HostRef; sessionId: string }): Promise<AppRemoteResult<"axo.remote.session.close">>;
   command(method: "axo.remote.session.restart", params: { target: HostRef; sessionId: string }): Promise<unknown>;
   command(method: "axo.remote.session.commands", params: { target: HostRef; sessionId: string }): Promise<{ commands: PiCommand[] }>;
   command(method: "axo.remote.session.models", params: { target: HostRef; sessionId: string }): Promise<{ models: PiModel[] }>;
@@ -1343,19 +1344,27 @@ export class ChatWorkbench {
     this.changed();
   }
 
+  /** Only offer destinations once the selected chat has a live, forkable snapshot. */
+  get forkHistory() {
+    const selection = this.selection;
+    if (selection?.kind !== "chat" || this.opened?.sessionId !== selection.sessionId || this.opened.hostId !== this.openHostId) return null;
+    const chat = this.chats.get(selection.sessionId);
+    if (!chat || chat.cached || chat.epoch === null || !chat.transcript || chat.openRequest
+      || (chat.history.kind !== "loaded" && chat.history.kind !== "loadingOlder")) return null;
+    return { sessionId: selection.sessionId, epoch: chat.epoch, head: chat.transcript.lastCursor };
+  }
+
   private offerHostFork(selection: Extract<Selection, { kind: "chat" }>, target: Host): void {
     const source = this.openHost;
     if (!source || !this.ready()) return;
     if (target.status !== "online") { this.report(`${target.label} is offline.`); return; }
-    const chat = this.chats.get(selection.sessionId);
-    if (!chat || chat.cached || chat.epoch === null || !chat.transcript || this.opened?.sessionId !== selection.sessionId
-      || (chat.history.kind !== "loaded" && chat.history.kind !== "loadingOlder")) {
+    const history = this.forkHistory;
+    if (!history) {
       this.report("The live history is not ready to fork yet.");
       return;
     }
     const sourceRef = this.reference(source);
-    const snapshot = { target: this.reference(target), sourceHostId: source.hostId,
-      sessionId: selection.sessionId, epoch: chat.epoch, head: chat.transcript.lastCursor };
+    const snapshot = { target: this.reference(target), sourceHostId: source.hostId, ...history };
     const previous = this.forkAttempts.get(forkKey(sourceRef, snapshot));
     if (previous?.sending) { this.report("The fork is still awaiting a reply from the destination."); return; }
 
@@ -1912,14 +1921,49 @@ export class ChatWorkbench {
     this.changed();
   }
 
+  /** Recheck the clicked row, including its host generation, when a confirmation is accepted. */
+  chatActionError(source: Host, sessionId: string): string | null {
+    if (!this.connection?.active || this.link !== "connected" || this.hostsPhase !== "loaded") return "Waiting for a connection.";
+    const host = this.hosts.find(candidate => candidate.hostId === source.hostId);
+    if (!host || host.hostGeneration !== source.hostGeneration ||
+      !host.sessions.some(session => session.sessionId === sessionId && isChat(session))) return "This chat is no longer available.";
+    if (host.status !== "online") return `${host.label} is offline.`;
+    if (this.chats.get(sessionId)?.restarting) return "This chat is restarting.";
+    return null;
+  }
+
+  /** The host archives the session and stops its panes. Only remove the row after acknowledgement. */
+  async archive({ host, session }: ChatMenuEntry): Promise<boolean> {
+    const { sessionId } = session;
+    const connection = this.connection;
+    if (!connection || this.chatActionError(host, sessionId)) return false;
+    try {
+      const result = await connection.command("axo.remote.session.close", { target: this.reference(host), sessionId });
+      if (!result.closed || result.sessionId !== sessionId) throw new Error("Unexpected close confirmation.");
+    } catch (error) {
+      this.report(`Could not archive the chat: ${describe(error)}`);
+      return false;
+    }
+    if (!this.hosts.some(current => current.hostId === host.hostId && current.hostGeneration === host.hostGeneration)) return true;
+    if (this.opened?.hostId === host.hostId && this.opened.sessionId === sessionId) this.closeOpened();
+    if (this.openHostId === host.hostId && this.selection?.kind === "chat" && this.selection.sessionId === sessionId) {
+      this.selection = { kind: "new" };
+      this.navigationRevision += 1;
+    }
+    this.sessions.get(host.hostId)?.delete(sessionId);
+    this.pruneUnlistedSessions();
+    this.rebuildHosts();
+    this.changed();
+    return true;
+  }
+
   /**
    * Restarts the chat's agent on the same conversation (RFD0033). A reply it is writing stops; the
    * messages waiting for it are in the log, so they survive. "Restarting…" shows until it is ready.
    */
-  async restart(sessionId: string): Promise<void> {
-    const host = this.openHost;
+  async restart(sessionId: string, host = this.openHost): Promise<boolean> {
+    if (!host || this.chatActionError(host, sessionId)) return false;
     const chat = this.chat(sessionId);
-    if (!host || chat.restarting || !this.ready()) return;
     chat.restarting = true;
     chat.restartLeftReady = false;
     // A restart so quick no listing shows it leaving ready is over by then.
@@ -1934,9 +1978,11 @@ export class ChatWorkbench {
       await this.connection!.command("axo.remote.session.restart", { target: this.reference(host), sessionId });
     } catch (error) {
       this.endRestart(chat);
-      this.failure = `Could not restart the agent: ${describe(error)}`;
+      this.report(`Could not restart the agent: ${describe(error)}`);
+      return false;
     }
     this.changed();
+    return true;
   }
 
   private endRestart(chat: Chat): void {
