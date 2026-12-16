@@ -14,7 +14,7 @@ import { runtimeLabel } from "./pi-controls.ts";
 import { relativeTime } from "./message-views.tsx";
 import { parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
 import {
-  chatTitle, ChatWorkbench, isChat, lastActivity,
+  chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
 } from "./workbench.ts";
 import { assetUploader } from "./assets.ts";
@@ -666,6 +666,16 @@ const settingsSections = [
   { title: "Computers", icon: "desktop" },
 ] as const;
 
+function useModalDialog() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return dialog;
+}
+
 function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, onPair, onApps, children }: {
   profile?: AccountProfile;
   appearance: Appearance;
@@ -677,12 +687,7 @@ function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, 
   children: ReactNode;
 }) {
   const [section, setSection] = useState<typeof settingsSections[number]["title"]>("General");
-  const dialog = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
-    return () => element.close();
-  }, []);
+  const dialog = useModalDialog();
   return (
     <dialog className="preferences" ref={dialog} aria-labelledby="settings-title" onCancel={onClose}
       onKeyDown={event => event.stopPropagation()} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
@@ -738,48 +743,91 @@ function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, 
   );
 }
 
-/** Finds a chat by its name or its folder, across every Mac. Names only, not conversation text. */
+/** Find a chat by its title or folder across computers. */
 function SearchSheet({ workbench, onClose, onChoose }: {
   workbench: ChatWorkbench;
   onClose: () => void;
   onChoose: (hostId: string, sessionId: string) => void;
 }) {
+  const dialog = useModalDialog();
+  const input = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
   const words = query.trim().toLocaleLowerCase();
-  const matches = words ? workbench.recentChats.filter(({ session }) =>
-    chatTitle(session).toLocaleLowerCase().includes(words) || (session.folderName ?? "").toLocaleLowerCase().includes(words)) : [];
+  const chats = workbench.recentChats;
+  const matches = useMemo(() => words ? chats.filter(({ session }) =>
+    chatTitle(session).toLocaleLowerCase().includes(words) || session.folderName?.toLocaleLowerCase().includes(words))
+    : chats.slice(0, 8), [chats, words]);
+  // Keep the selected chat through incoming updates that change the order.
+  const index = selected ? Math.max(0, matches.findIndex(entry => chatKey(entry) === selected)) : 0;
+  const current = matches[index];
+  const now = Date.now();
+
+  function changeQuery(value: string) {
+    setQuery(value);
+    setSelected(null);
+    if (results.current) results.current.scrollTop = 0;
+  }
+
   return (
-    <Sheet title="Search" onClose={onClose}>
-      <div className="grouped">
-        <label className="grouped-row search-row">
-          <Icon name="search" size={18} />
-          <input autoFocus value={query} onChange={event => setQuery(event.target.value)} placeholder="Chat or folder name"
-            aria-label="Search chats" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+    <dialog className="chat-search" ref={dialog} aria-label="Search" onCancel={onClose}
+      onKeyDown={event => event.stopPropagation()} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="search-layout">
+        <header className="search-bar">
+          <Icon name="search" size={20} />
+          <input ref={input} autoFocus value={query} onChange={event => changeQuery(event.target.value)}
+            placeholder="Search chats by name or folder" aria-label="Search chats" autoCapitalize="off" autoCorrect="off"
+            spellCheck={false} aria-controls="chat-results" aria-activedescendant={current ? `chat-match-${index}` : undefined}
             onKeyDown={event => {
-              const first = matches[0];
-              if (event.key === "Enter" && first) onChoose(first.host.hostId, first.session.sessionId);
+              if (!current || event.nativeEvent.isComposing) return;
+              if (event.key === "Enter") onChoose(current.host.hostId, current.session.sessionId);
+              if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+              event.preventDefault();
+              const next = Math.max(0, Math.min(matches.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+              setSelected(chatKey(matches[next]!));
+              results.current?.children[next]?.scrollIntoView({ block: "nearest" });
             }} />
-          {query ? <button className="plain-icon-button" onClick={() => setQuery("")} aria-label="Clear search"><Icon name="closeCircle" size={18} /></button> : null}
-        </label>
-      </div>
-      {!words ? (
-        <div className="sheet-empty"><Icon name="search" size={28} /><strong>Search chats</strong><p>Search by chat or folder name.</p></div>
-      ) : matches.length === 0 ? (
-        <div className="sheet-empty"><Icon name="search" size={28} /><strong>No results for “{query.trim()}”</strong><p>Check the spelling or try a new search.</p></div>
-      ) : (
-        <div className="grouped spaced">
-          {matches.map(({ host, session }) => (
-            <button key={`${host.hostId}/${session.sessionId}`} className="grouped-row search-result" onClick={() => onChoose(host.hostId, session.sessionId)}>
-              <span className="search-result-copy">
-                <span>{chatTitle(session)}</span>
-                <small>{[session.folderName, host.label].filter(Boolean).join(" · ")}</small>
-              </span>
+          {query ? (
+            <button className="plain-icon-button" onClick={() => { changeQuery(""); input.current?.focus(); }} aria-label="Clear search">
+              <Icon name="closeCircle" size={17} />
             </button>
-          ))}
+          ) : null}
+          <button className="plain-icon-button search-close" onClick={onClose} aria-label="Close Search">
+            <kbd>Esc</kbd><Icon name="close" size={18} />
+          </button>
+        </header>
+        <div className="search-results" id="chat-results" role="group" aria-label={words ? "Search results" : "Recent chats"} ref={results}>
+          {matches.map((entry, position) => {
+            const { host, session } = entry;
+            const title = chatTitle(session);
+            const detail = [session.folderName, host.label].filter(Boolean).join(" · ");
+            const time = lastActivity(session);
+            return (
+              <button key={chatKey(entry)} id={`chat-match-${position}`} className="search-result" title={`${title} — ${detail}`}
+                aria-current={position === index ? "true" : undefined} onClick={() => onChoose(host.hostId, session.sessionId)}>
+                <Icon name="chat" size={16} />
+                <span className="search-result-copy">
+                  <span>{title}</span>
+                  <small>{detail}</small>
+                </span>
+                <span className="search-age">{time > 0 ? shortAge(time, now) : ""}</span>
+              </button>
+            );
+          })}
+          {!current ? (
+            <div className="search-empty">
+              <strong>{words ? "No matching chats" : "No recent chats"}</strong>
+              <span>{words ? "Try a different chat or folder name." : "Your chats will appear here."}</span>
+            </div>
+          ) : null}
         </div>
-      )}
-      <p className="sheet-note">Search uses chat and folder names only, not conversation text.</p>
-    </Sheet>
+        <footer className="search-footer">
+          <span role="status">{words ? `${matches.length} ${matches.length === 1 ? "result" : "results"}` : "Recent chats"}</span>
+          {current ? <span aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> Navigate <kbd>↵</kbd> Open</span> : null}
+        </footer>
+      </div>
+    </dialog>
   );
 }
 

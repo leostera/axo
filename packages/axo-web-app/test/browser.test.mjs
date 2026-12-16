@@ -974,10 +974,19 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await expect(group("Active").getByRole("button", { name: /^Session 2/ }));
     assert.equal(new URL(page.url()).pathname, `/__tests__/chat/${hostId}/${sid(2)}`);
 
-    // Search finds a chat by its name.
+    // Search across folders and titles without taking focus from the query.
     await chats.getByRole("button", { name: "Search chats" }).click();
     const search = page.getByRole("dialog", { name: "Search" });
-    await search.getByRole("textbox", { name: "Search chats" }).fill("week");
+    const query = search.getByRole("textbox", { name: "Search chats" });
+    await expect(search.getByRole("group", { name: "Recent chats" }));
+    await query.fill("browser-project");
+    await query.press("ArrowDown");
+    assert.equal(await query.getAttribute("aria-activedescendant"), await search.getByRole("button", { name: /Old idea/ }).getAttribute("id"));
+    await query.fill("no matching chat");
+    await expect(search.getByText("No matching chats", { exact: true }));
+    await search.getByRole("button", { name: "Clear search" }).click();
+    assert.ok(await query.evaluate(input => input === document.activeElement));
+    await query.fill("week");
     await search.getByRole("button", { name: /Plan the week/ }).click();
     await expect(page.getByRole("heading", { name: "Plan the week", exact: true }));
     await chats.getByRole("button", { name: /^Session 2/ }).click();
