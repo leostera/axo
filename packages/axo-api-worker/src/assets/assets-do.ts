@@ -37,6 +37,8 @@ type Loopback = { AxoAssetCache?: (options: { props: { accountId: string } }) =>
 export class AxoAssetsDO extends DurableObject<AssetsEnv> {
   private readonly sql: SqlStorage;
   private readonly uploads: MultipartUploads;
+  /** Hashes whose deleteReadyObject() is currently awaiting R2 in this isolate. */
+  private readonly deleting = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: AssetsEnv) {
     super(ctx, env);
@@ -203,22 +205,52 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
   }
 
   private async deleteReadyObject(accountId: string, hash: string) {
+    this.deleting.add(hash);
     this.sql.exec("UPDATE assets SET state = 'deleting' WHERE hash = ?", hash);
     try {
+      await this.schedule();
       await this.env.AXO_ASSETS.delete(assetKey(accountId, hash));
     } catch (error) {
       this.sql.exec("UPDATE assets SET state = 'ready' WHERE hash = ? AND state = 'deleting'", hash);
       throw error;
+    } finally {
+      this.deleting.delete(hash);
     }
     this.sql.exec("UPDATE assets SET state = 'deleted' WHERE hash = ? AND state = 'deleting'", hash);
   }
 
-  /** Releases reservations past their time, and runs the purges that are due. */
+  /** Finishes unpinned deletes whose isolate crashed or evicted while awaiting R2.delete(). */
+  private async recoverOrphanedDeletes(accountId: string, now: number): Promise<void> {
+    const orphaned = this.sql.exec<{ hash: string }>(
+      `SELECT hash FROM assets WHERE state = 'deleting'
+        AND NOT EXISTS (SELECT 1 FROM video_pins WHERE video_pins.hash = assets.hash) LIMIT 32`,
+    ).toArray();
+    for (const { hash } of orphaned) {
+      if (this.deleting.has(hash)) continue;
+      this.deleting.add(hash);
+      try {
+        await this.env.AXO_ASSETS.delete(assetKey(accountId, hash));
+        this.sql.exec("UPDATE assets SET state = 'deleted', reserved_until = NULL WHERE hash = ? AND state = 'deleting'", hash);
+        this.sql.exec("INSERT INTO late_purges (hash, at) VALUES (?, ?) ON CONFLICT (hash) DO UPDATE SET at = excluded.at",
+          hash, now + ASSET_LIMITS.latePurgeMs);
+        await this.purge(accountId, hash);
+      } catch (error) {
+        console.error(JSON.stringify({ event: "assets.delete_recovery_failed", accountId, hash, error: String(error) }));
+      } finally {
+        this.deleting.delete(hash);
+      }
+    }
+  }
+
+  /** Releases reservations past their time, finishes crashed deletes, and runs due purges. */
   override async alarm(): Promise<void> {
     const now = Date.now();
     this.releaseExpired(now);
     const accountId = this.account();
-    if (accountId) await this.uploads.expire(accountId, now);
+    if (accountId) {
+      await this.recoverOrphanedDeletes(accountId, now);
+      await this.uploads.expire(accountId, now);
+    }
     const due = this.sql.exec<{ hash: string }>("SELECT hash FROM late_purges WHERE at <= ?", now).toArray();
     for (const { hash } of due) {
       if (accountId && !(await this.purge(accountId, hash))) continue;
@@ -231,11 +263,14 @@ export class AxoAssetsDO extends DurableObject<AssetsEnv> {
     this.sql.exec("UPDATE assets SET state = 'deleted', reserved_until = NULL WHERE state = 'reserved' AND reserved_until <= ? AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.hash = assets.hash AND uploads.version = assets.version)", now);
   }
 
-  /** Sets the alarm for the next reservation to expire or purge to run. */
+  /** Sets the alarm for the next reservation to expire, crashed delete to finish, or purge to run. */
   private async schedule(): Promise<void> {
+    const now = Date.now();
     const next = this.sql.exec<{ at: number | null }>(`SELECT MIN(at) AS at FROM (
       SELECT reserved_until AS at FROM assets WHERE state = 'reserved'
-      UNION ALL SELECT at FROM late_purges)`).one().at;
+      UNION ALL SELECT ? AS at FROM assets WHERE state = 'deleting'
+        AND NOT EXISTS (SELECT 1 FROM video_pins WHERE video_pins.hash = assets.hash)
+      UNION ALL SELECT at FROM late_purges)`, now + 1_000).one().at;
     if (next === null) return;
     const current = await this.ctx.storage.getAlarm();
     // A failed purge leaves its row due: try again in a minute rather than spin.

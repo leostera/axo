@@ -50,6 +50,7 @@ export class MultipartUploads {
       // If creation was delayed beyond reservation expiry, never adopt an old handle.
       const live = this.sql.exec("SELECT 1 FROM assets WHERE hash = ? AND state = 'reserved' AND version = ? AND reserved_until > ?", input.hash, result.version, Date.now()).toArray();
       if (!live.length) { await r2.abort(); return missing(); }
+      this.sql.exec("DELETE FROM upload_parts WHERE hash = ?", input.hash);
       this.sql.exec("INSERT OR REPLACE INTO uploads VALUES (?, ?, ?, ?)", input.hash, uploadId, r2.uploadId, result.version);
       return reply({uploadId, partBytes, parts: Math.ceil(input.size / partBytes)}, 201);
     });
@@ -91,7 +92,11 @@ export class MultipartUploads {
     if (!body || !Number.isSafeInteger(n) || n < 1 || expected <= 0 || (length !== null && Number(length) !== expected)) return invalidPart();
     // Enforce the actual stream length too; RPC/HTTP callers needn't supply Content-Length.
     const stream = new FixedLengthStream(expected);
-    const [pipe, stored] = await Promise.allSettled([body.pipeTo(stream.writable), handle.uploadPart(n, stream.readable)]);
+    const upload = handle.uploadPart(n, stream.readable).catch(async error => {
+      await stream.readable.cancel(error).catch(() => {});
+      throw error;
+    });
+    const [pipe, stored] = await Promise.allSettled([body.pipeTo(stream.writable), upload]);
     if (pipe.status === "rejected") return invalidPart();
     if (stored.status === "rejected") throw stored.reason;
     this.sql.exec("INSERT OR REPLACE INTO upload_parts VALUES (?, ?, ?)", session.hash, n, stored.value.etag);
@@ -123,18 +128,29 @@ export class MultipartUploads {
     const expired = this.sql.exec<{hash: string}>(`SELECT hash FROM uploads JOIN assets USING(hash, version)
       WHERE state = 'reserved' AND reserved_until <= ? LIMIT 32`, now).toArray();
     for (const {hash} of expired) {
-      await this.exclusive(hash, async () => {
-        const current = this.session(hash);
-        if (current?.state === "reserved" && Number(current.reserved_until) <= now) await this.discard(account, current);
-        return empty();
-      });
+      try {
+        await this.exclusive(hash, async () => {
+          const current = this.session(hash);
+          if (current?.state === "reserved" && Number(current.reserved_until) <= now) await this.discard(account, current);
+          return empty();
+        });
+      } catch (error) {
+        console.error(JSON.stringify({ event: "assets.upload_expire_failed", accountId: account, hash, error: String(error) }));
+      }
     }
   }
 
   private async discard(account: string, session: Session) {
     const key = assetKey(account, session.hash);
-    if ((await this.bucket.head(key))?.customMetadata?.uploadId === session.id) await this.bucket.delete(key);
-    else await this.bucket.resumeMultipartUpload(key, session.r2).abort();
+    if ((await this.bucket.head(key))?.customMetadata?.uploadId === session.id) {
+      await this.bucket.delete(key);
+    } else {
+      try {
+        await this.bucket.resumeMultipartUpload(key, session.r2).abort();
+      } catch (error) {
+        if (!isMissingMultipartUpload(error)) throw error;
+      }
+    }
     this.release(session.hash);
   }
 
@@ -143,4 +159,11 @@ export class MultipartUploads {
     this.sql.exec("DELETE FROM uploads WHERE hash = ?", hash);
     this.sql.exec("UPDATE assets SET state = 'deleted', reserved_until = NULL WHERE hash = ?", hash);
   }
+}
+
+function isMissingMultipartUpload(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === 10024 || code === 404 || code === "NoSuchUpload") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /NoSuchUpload|multipart upload does not exist|upload does not exist/i.test(message);
 }
