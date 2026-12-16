@@ -203,14 +203,17 @@ export class RemoteSession {
     this.working = view.status === "working";
     if (!this.working) this.stopping = false;
     this.progress = new Map(view.progress.map(({ slot, snapshot }) => [slot, snapshot]));
+    if (!view.reset && this.epoch !== null && view.epoch !== null && view.epoch < this.epoch) {
+      return { reset: false, added: 0 };
+    }
     if (view.reset) {
       this.records = [];
       this.entries = [];
       this.receipt = null;
       this.lastUserEntry = null;
+      this.stopping = false;
     }
     this.epoch = view.epoch;
-    this.cursor = view.cursor;
     let added = 0;
     for (const record of view.records) {
       // Each record has its place; one already held, or past a gap, is not this copy's next.
@@ -223,11 +226,14 @@ export class RemoteSession {
         const commandId = asObject(entry.data)?.commandId;
         if (typeof commandId === "string") this.receipt = commandId;
       } else if (roleOf(entry) === "user") {
-        this.lastUserEntry = typeof entry?.id === "string" ? entry.id : null;
+        const nextUserEntry = typeof entry?.id === "string" ? entry.id : null;
+        if (nextUserEntry !== this.lastUserEntry) this.stopping = false;
+        this.lastUserEntry = nextUserEntry;
         if (this.receipt) this.delivered.add(this.receipt);
         this.receipt = null;
       }
     }
+    this.cursor = this.records.length;
     this.loaded = !view.more;
     this.retireDelivered();
     return { reset: view.reset, added };
@@ -274,6 +280,7 @@ export class RemoteSession {
         ? { kind: "uncertain" }
         : { kind: "refused", message: error instanceof Error ? error.message : String(error), offline };
     }
+    if (this.delivered.has(prompt.commandId)) return { kind: "accepted" };
     if (!this.pending.includes(prompt)) return outcome;
     if (outcome.kind === "accepted") prompt.state = this.working ? "queued" : "sent";
     else if (outcome.kind === "uncertain" || attempt > 0) {
@@ -309,7 +316,12 @@ export class RemoteSession {
     this.stopping = true;
     this.changed();
     try {
-      await this.link.command("axo.remote.session.stop", { sessionId: this.config.sessionId, ...target });
+      const result = asObject(await this.link.command("axo.remote.session.stop", { sessionId: this.config.sessionId, ...target }));
+      if (result?.stopped === false || result?.outcome === "noMatch") {
+        this.stopping = false;
+        this.changed();
+        return false;
+      }
       return true;
     } catch {
       this.stopping = false;
@@ -422,6 +434,7 @@ class RemoteController implements MirrorSource {
   /** How many records of the copy the screen shows, or -1 when it shows none of this copy. */
   private shownEnd = -1;
   private views = 0;
+  private copyGeneration = 0;
   private viewPath: string | null = null;
   /** When the other Mac was first seen idle while a turn plays here. */
   private otherSince: number | null = null;
@@ -646,6 +659,7 @@ class RemoteController implements MirrorSource {
         if (this.session.loaded) this.firstLoadEnd ??= this.session.records.length;
         if (change.reset) {
           // Everything drawn of the old copy is stale, the turn playing here included.
+          this.copyGeneration += 1;
           this.shownEnd = -1;
           this.mirroredUser = -1;
           this.firstLoadEnd = this.session.loaded ? this.session.records.length : null;
@@ -724,6 +738,7 @@ class RemoteController implements MirrorSource {
   /** Opens a fresh view: what a redraw asked for, or the whole copy when typed by hand. */
   private async openView(ctx: ExtensionCommandContext): Promise<void> {
     const redraw = this.redrawing ?? { end: this.session.records.length };
+    const generation = this.copyGeneration;
     this.redrawing = redraw;
     const previous = this.viewPath;
     this.views += 1;
@@ -737,7 +752,7 @@ class RemoteController implements MirrorSource {
       const result = await ctx.switchSession(path, {
         withSession: async () => {
           this.viewPath = path;
-          this.shownEnd = redraw.end;
+          if (this.copyGeneration === generation) this.shownEnd = redraw.end;
           if (previous) rmSync(previous, { force: true });
         },
       });
@@ -753,7 +768,7 @@ class RemoteController implements MirrorSource {
       return;
     }
     this.redrawing = null;
-    if (redraw.then) redraw.then();
+    if (this.copyGeneration === generation && redraw.then) redraw.then();
     else this.reconcile();
   }
 

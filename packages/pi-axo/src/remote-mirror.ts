@@ -103,6 +103,7 @@ export class MirrorTurn {
             isError: message.isError === true,
           };
         }
+        if (message?.role === "user") return null;
       }
       const partial = this.source.toolProgress(toolCallId)?.partialResult;
       if (partial !== undefined) progress(partial);
@@ -136,6 +137,7 @@ function textKey(type: unknown): TextKey | null {
 export class AssistantStream {
   readonly out: AssistantMessage;
   private readonly started: boolean[] = [];
+  private readonly ended: boolean[] = [];
   private closed = false;
 
   constructor(private readonly sink: EventSink, private readonly model: MirrorModel) {
@@ -173,6 +175,7 @@ export class AssistantStream {
       }
       if (final) {
         content[index] = block as unknown as Block;
+        this.ended[index] = true;
         this.push({ type: "toolcall_end", contentIndex: index, toolCall: block });
       }
       return true;
@@ -196,9 +199,26 @@ export class AssistantStream {
     }
     if (final) {
       content[index] = block as unknown as Block;
+      this.ended[index] = true;
       this.push({ type: `${key}_end`, contentIndex: index, content: want });
     }
     return true;
+  }
+
+  private closeOpenBlocks(): void {
+    const content = this.out.content as unknown as Json[];
+    for (let index = 0; index < this.started.length; index += 1) {
+      if (!this.started[index] || this.ended[index]) continue;
+      this.ended[index] = true;
+      const block = content[index];
+      if (!block) continue;
+      if (block.type === "toolCall") {
+        this.push({ type: "toolcall_end", contentIndex: index, toolCall: block });
+      } else {
+        const key = textKey(block.type);
+        if (key) this.push({ type: `${key}_end`, contentIndex: index, content: String(block[key] ?? "") });
+      }
+    }
   }
 
   /** Ends with the other Mac's record: the message Pi keeps is exactly what was written there. */
@@ -207,6 +227,7 @@ export class AssistantStream {
     this.closed = true;
     const blocks = Array.isArray(record.content) ? record.content : [];
     const followed = blocks.every((value, index) => this.extend(index, asObject(value), true));
+    this.closeOpenBlocks();
     const message = { ...record, api: this.model.api, provider: this.model.provider, model: this.model.id } as unknown as AssistantMessage;
     // Should the record not extend what was drawn, the message still ends as written there.
     if (!followed) (this.out as { content: unknown }).content = message.content;
@@ -220,6 +241,7 @@ export class AssistantStream {
   stop(why: string): void {
     if (this.closed) return;
     this.closed = true;
+    this.closeOpenBlocks();
     const message = { ...this.out, stopReason: "aborted", errorMessage: why } as AssistantMessage;
     this.sink.push({ type: "error", reason: "aborted", error: message });
   }
