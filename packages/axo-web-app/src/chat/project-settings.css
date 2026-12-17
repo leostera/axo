@@ -1,0 +1,31 @@
+.project-settings-heading h1 { flex: none; }
+.project-settings-back {
+  display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--secondary);
+  background: none; border: 0; border-right: 1px solid var(--separator); padding: 2px 12px 2px 0;
+}
+.project-settings-back:hover { color: var(--text); }
+.project-settings-back > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.project-settings {
+  margin-inline: auto; max-width: 680px; padding: clamp(22px, 5cqw, 48px) var(--gutter) calc(24px + env(safe-area-inset-bottom));
+}
+.project-settings form, .project-settings fieldset { display: grid; gap: 16px; }
+.project-settings fieldset { min-width: 0; border: 0; margin: 0; padding: 0; }
+.project-settings fieldset:disabled { opacity: .65; }
+.project-settings fieldset > label { font-size: 14px; }
+.project-settings textarea { min-height: clamp(116px, 20dvh, 208px); }
+.project-settings p { font-size: 12.5px; }
+.project-settings .project-guidance { margin-top: -10px; }
+.project-settings footer, .project-settings-archive, .project-settings [role="status"] {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.project-settings footer { justify-content: end; }
+.project-settings [role="status"] { gap: 4px; color: var(--secondary); font-size: 12.5px; }
+.project-settings .pill-button { border-radius: 8px; min-height: 32px; padding: 0 12px; gap: 6px; font-size: 13px; font-weight: 500; }
+.project-settings-archive { padding-top: 20px; margin-top: 24px; border-top: 1px solid var(--separator); gap: 14px; }
+.project-settings-archive p { flex: 1 1 260px; }
+.project-settings-archive .pill-button { background: transparent; }
+@container sessions (max-width: 480px) {
+  .project-settings .pill-button { min-height: 38px; }
+  .project-settings .project-icons label { flex-basis: 100%; margin-top: 10px; }
+  .project-settings-archive .pill-button { margin-left: auto; }
+}

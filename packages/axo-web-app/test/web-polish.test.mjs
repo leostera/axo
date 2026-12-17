@@ -142,7 +142,7 @@ test("web polish: bracket navigation follows the displayed pinned, held and coll
       await page.waitForFunction(name => document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent === name, order[index]);
     }
     await page.mouse.move(900, 400);
-    await page.getByRole("button", { name: /^Earlier/ }).click();
+    await page.getByRole("button", { name: "Sessions", exact: true }).click();
     const collapsed = await names();
     assert.ok(collapsed.length < order.length);
     await rows.first().click();
@@ -210,8 +210,8 @@ test("bracket navigation holds the visible order while opening unread sessions m
     await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sid(4)}`, { waitUntil: "networkidle" });
     const names = () => page.locator(".chat-row-name").allTextContents();
     const order = await names();
-    assert.deepEqual(order, ["A", "B", "C", "D"], "old sessions stay Earlier even while unread");
-    assert.equal(await page.locator('.chat-section[aria-label="Earlier"] .chat-row-name.unseen').count(), 3);
+    assert.deepEqual(order, ["A", "B", "C", "D"], "unread sessions stay in recency order");
+    assert.equal(await page.locator('.chat-section[aria-label="Sessions"] .chat-row-name.unseen').count(), 3);
     assert.equal(await page.locator('.chat-section[aria-label="Active"]').count(), 0);
     for (const name of ["C", "B", "A"]) {
       await page.keyboard.press("Meta+BracketLeft");
@@ -229,11 +229,11 @@ test("bracket navigation holds the visible order while opening unread sessions m
   } finally { await app?.close(); }
 });
 
-test("an Active chat stays Active while viewed but opening Earlier does not promote it", browserOptions, async () => {
+test("sessions keep their order while aging and opening an older chat", browserOptions, async () => {
   const now = Math.floor(Date.now() / 1000);
   const sessions = ["Viewed", "Other"].map((name, index) => {
     const row = listed(sid(index + 1), name, 1);
-    row.metadata.lastMessageAt = now - 5;
+    row.metadata.lastMessageAt = now - 5 - index;
     return row;
   });
   const cloud = await startCloud(new Map(sessions.map(row => [row.sessionId, [record(1, { role: "user", content: row.metadata.name })]])), sessions);
@@ -243,18 +243,18 @@ test("an Active chat stays Active while viewed but opening Earlier does not prom
     const page = await app.browser.newPage({ viewport: { width: 1100, height: 800 } });
     await page.clock.install({ time: new Date(now * 1000) });
     await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
-    assert.equal(await page.locator('.chat-section[aria-label="Active"] .chat-row-name').count(), 2);
+    const rows = page.locator('.chat-section[aria-label="Sessions"] .chat-row-name');
+    const order = await rows.allTextContents();
+    assert.equal(order.length, 2);
     await page.clock.fastForward(4 * 60_000);
-    await page.waitForFunction(() => document.querySelectorAll('.chat-section[aria-label="Earlier"] .chat-row-name').length === 1);
-    assert.deepEqual(await page.locator('.chat-section[aria-label="Active"] .chat-row-name').allTextContents(), ["Viewed"]);
-    await page.locator(".chat-row-name").filter({ hasText: /^Other$/ }).click();
+    assert.deepEqual(await rows.allTextContents(), order);
+    await rows.filter({ hasText: /^Other$/ }).click();
     await page.getByRole("textbox", { name: "Message", exact: true }).click();
-    await page.waitForFunction(() => document.querySelectorAll('.chat-section[aria-label="Earlier"] .chat-row-name').length === 2);
-    assert.equal(await page.locator('.chat-section[aria-label="Active"]').count(), 0);
+    assert.deepEqual(await rows.allTextContents(), order);
   } finally { await app?.close(); }
 });
 
-test("mark all read clears badges without moving unread Earlier chats on desktop and phone", browserOptions, async () => {
+test("mark all read clears badges without moving unread chats on desktop and phone", browserOptions, async () => {
   const now = Math.floor(Date.now() / 1000);
   const sessions = ["A", "B", "C"].map((name, index) => {
     const row = listed(sid(index + 1), name, 1);
@@ -273,13 +273,13 @@ test("mark all read clears badges without moving unread Earlier chats on desktop
       });
       await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
       if (viewport.width < 600) await page.getByRole("button", { name: "Chats menu" }).click();
-      const earlier = page.locator('.chat-section[aria-label="Earlier"]');
-      assert.equal(await earlier.locator(".chat-row-name.unseen").count(), 2);
+      const section = page.locator('.chat-section[aria-label="Sessions"]');
+      assert.equal(await section.locator(".chat-row-name.unseen").count(), 2);
       assert.equal(await page.locator('.chat-section[aria-label="Active"]').count(), 0);
-      const order = await earlier.locator(".chat-row-name").allTextContents();
+      const order = await section.locator(".chat-row-name").allTextContents();
       await page.getByRole("button", { name: "Mark all read", exact: true }).click();
       await page.waitForFunction(() => !document.querySelector(".chat-row-name.unseen"));
-      assert.deepEqual(await earlier.locator(".chat-row-name").allTextContents(), order);
+      assert.deepEqual(await section.locator(".chat-row-name").allTextContents(), order);
       assert.equal(await page.locator('.chat-section[aria-label="Active"]').count(), 0);
       await page.close();
     }

@@ -8,6 +8,7 @@ import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
 import { chatList, ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
 import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
+import { HideSidebar, SidebarContext, useSidebar } from "./sidebar-toggle.tsx";
 import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
@@ -16,9 +17,10 @@ import { runtimeLabel } from "./pi-controls.ts";
 import { relativeTime } from "./message-views.tsx";
 import { ProjectLink, ProjectsProvider, projectRef, useProjects } from "./projects.tsx";
 import { projectSearch } from "./project-search.ts";
+import { ProjectWorkspace } from "./project-workspace.tsx";
 import { ProjectsPage } from "./projects-page.tsx";
 import { SessionsPage } from "./sessions-page.tsx";
-import { followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
+import { followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type ProjectView, type SettingsRoute } from "./route.ts";
 import {
   agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
@@ -80,18 +82,18 @@ function useAppearance(): [Appearance, (value: Appearance) => void] {
  * Back and Forward move between the chats opened. The sessions directory and settings pages
  * own the URL while open.
  */
-function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: boolean): void {
+function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: boolean) {
   const initial = useRef<ChatRoute | null>(parseRoute(basePath, window.location.pathname));
   const initialNavigation = useRef(workbench.navigationRevision);
 
-  const follow = (route: ChatRoute) => {
+  const follow = useCallback((route: ChatRoute) => {
     const host = route.kind === "chat" ? workbench.hosts.find(candidate => candidate.hostId === route.hostId) : undefined;
     if (route.kind === "chat" && host) {
       const split = /^#at-(\d{1,10})$/.exec(window.location.hash);
       if (split || workbench.openHostId !== host.hostId || workbench.selection?.kind !== "chat"
         || workbench.selection.sessionId !== route.sessionId) workbench.selectChat(host.hostId, route.sessionId, split ? { cursor: Number(split[1]) } : undefined);
     } else workbench.newChat(null, route.kind === "new" ? route.projectId : null);
-  };
+  }, [workbench]);
 
   // What is on screen, in the URL. The first listing of the Macs opens the chat the URL names, if
   // it is still there; until then the URL waits to be read.
@@ -100,8 +102,10 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
     : routePath(basePath, workbench.openHostId, workbench.selection) + (typeof cursor === "number" ? "#at-" + cursor : "");
   // Resolve the destination before paint, so live readiness cannot expose Send on an old route.
   useLayoutEffect(() => {
+    // A directory owns its URL, even on reload. A path like /projects/<id> under
+    // the app base can otherwise look like a pending chat on a host called “projects”.
+    if (pageOpen || workbench.navigationRevision !== initialNavigation.current) initial.current = null;
     if (!["loaded", "cached"].includes(workbench.hostsPhase) || pageOpen) return;
-    if (workbench.navigationRevision !== initialNavigation.current) initial.current = null;
     const route = initial.current;
     if (route?.kind === "new" && route.projectId) {
       initial.current = null;
@@ -139,14 +143,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
     else window.history.pushState(null, "", path);
   }, [path, workbench.hostsPhase, workbench.navigationRevision, pageOpen]);
 
-  useEffect(() => {
-    const onPopState = () => {
-      if (parseDirectory(basePath, window.location.pathname) || parseSettingsRoute(basePath, window.location.pathname)) return;
-      follow(parseRoute(basePath, window.location.pathname));
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, [workbench, basePath]);
+  return follow;
 }
 
 /** The signed-in app: chats with Axo on your Macs, as on the phone. */
@@ -173,6 +170,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const dictation = useMemo(() => BrowserDictation.supported ? new DraftDictation(workbench, new BrowserDictation()) : null, [workbench]);
   useEffect(() => dictation?.connect(), [dictation]);
   const wide = useWide();
+  const sidebar = useSidebar(wide);
   const [appearance, setAppearance] = useAppearance();
   const [layer, setLayer] = useState<Layer>("conversation");
   const [directory, setDirectory] = useState(() => parseDirectory(basePath, window.location.pathname));
@@ -191,17 +189,23 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     if (settings) window.history.replaceState(null, "", settingsPath(basePath, settings));
     else if (parseSettingsRoute(basePath, window.location.pathname)) window.history.replaceState(null, "", basePath);
   }, []);
+  const followChat = useChatRoute(workbench, basePath, settings !== null || directory !== null);
   useEffect(() => {
     const onPopState = () => {
-      setSettings(appsUrl ? parseSettingsRoute(basePath, window.location.pathname) : null);
-      setDirectory(parseDirectory(basePath, window.location.pathname));
+      const { pathname } = window.location;
+      const settings = appsUrl ? parseSettingsRoute(basePath, pathname) : null;
+      const directory = parseDirectory(basePath, pathname);
+      // Restore the destination before closing a directory can write the previous chat into its URL.
+      if (!settings && !directory) followChat(parseRoute(basePath, pathname));
+      setSettings(settings);
+      setDirectory(directory);
       setLayer("conversation");
       setSheet(null);
       setAction(null);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [basePath, appsUrl]);
+  }, [basePath, appsUrl, followChat]);
   const openSettings = useCallback((route: SettingsRoute) => {
     window.history.pushState(null, "", settingsPath(basePath, route));
     setDirectory(null);
@@ -210,15 +214,17 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const openApps = useCallback(() => openSettings({ kind: "apps" }), [openSettings]);
   // Closing settings goes back to the chat that was open: the chats put it in the URL.
   const closeSettings = () => setSettings(null);
-  useChatRoute(workbench, basePath, settings !== null || directory !== null);
   const openSessions = useCallback(() => {
     if (!isSessionsPath(basePath, window.location.pathname)) window.history.pushState({ fromChat: true }, "", sessionsPath(basePath));
     setDirectory({ kind: "sessions" });
     setLayer("conversation");
   }, [basePath]);
-  const openProject = useCallback((id: string | null) => {
-    const path = projectPath(basePath, id);
-    if (window.location.pathname + window.location.search !== path) window.history.pushState({ fromChat: true }, "", path);
+  const openProject = useCallback((id: string | null, view?: ProjectView) => {
+    const path = projectPath(basePath, id) + (view ? "?view=" + view : "");
+    if (window.location.pathname + window.location.search !== path) {
+      window.history.pushState({ fromChat: true, projectView: view }, "", path);
+    }
+    setInfoOpen(false);
     setDirectory({ kind: "projects", id });
     setLayer("conversation");
   }, [basePath]);
@@ -308,7 +314,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   // No swipes: the panes open and close by the bars' buttons alone, so selecting a message's text
   // (a drag, or a long press on a phone) is never taken for a swipe.
   const stackClass = wide
-    ? `stack wide${infoOpen && !directory ? " info-open" : ""}`
+    ? `stack wide${sidebar?.collapsed ? " sidebar-collapsed" : ""}${infoOpen && !directory ? " info-open" : ""}`
     : `stack narrow at-${layer}`;
   const infoVisible = !directory && (wide ? infoOpen : layer === "info");
   const questions = workbench.questions();
@@ -316,17 +322,27 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
   const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
 
+  const pageProps = {
+    workbench, basePath, asking, wide, onSelect: handleSelectChat, onAction: handleAction,
+    onClose: closeSessions, onShowChats: () => show("chats"),
+  };
+  const chatProps = {
+    workbench, basePath, dictation, wide, visible: !settings && !sheet && (wide || layer === "conversation"),
+    onShowChats: pageProps.onShowChats, onToggleInfo: toggleInfo, onApps: appsUrl ? openApps : undefined,
+  };
+
   return (
     <ProjectsProvider workbench={workbench} basePath={basePath} activeId={directory?.kind === "projects" ? directory.id : null}
       open={openProject} start={startProject}>
+    <SidebarContext.Provider value={sidebar}>
     <main className="chat-app">
       <div className={stackClass} inert={settings !== null}>
-        <div className="layer layer-chats" inert={!wide && layer !== "chats"}>
+        <div id="chat-sidebar" className="layer layer-chats" inert={sidebar?.collapsed ?? (layer !== "chats")}>
           <ChatsPanel
             sessionsOpen={directory?.kind === "sessions"} projectsOpen={directory?.kind === "projects"}
             sessionsHref={sessionsPath(basePath)}
             onShowAll={openSessions}
-            navigationEnabled={!directory && !settings && !sheet && !action}
+            navigationEnabled={!sidebar?.collapsed && !directory && !settings && !sheet && !action}
             workbench={workbench}
             entries={workbench.recentChats}
             hostsCount={workbench.hosts.length}
@@ -347,19 +363,15 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
           {directory?.kind === "projects" ? (
-            <ProjectsPage key={directory.id} route={directory}
-              conversation={<Conversation coordinator basePath={basePath} workbench={workbench} dictation={dictation} wide={wide}
-                visible={!settings && !sheet && (wide || layer === "conversation")} onShowChats={() => show("chats")}
-                onToggleInfo={toggleInfo} onApps={appsUrl ? openApps : undefined} />}
-              onLeaveCoordinator={() => setDirectory(null)} workbench={workbench} basePath={basePath} asking={asking} wide={wide}
-              onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
+            <ProjectsPage {...pageProps} key={directory.id} route={directory}
+              conversation={<Conversation {...chatProps} coordinator />}
+              onLeaveCoordinator={() => setDirectory(null)} />
           ) : directory ? (
-            <SessionsPage workbench={workbench} basePath={basePath} asking={asking} wide={wide}
-              onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
+            <SessionsPage {...pageProps} />
           ) : (
-            <Conversation basePath={basePath} workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
-              onShowChats={() => show("chats")} onToggleInfo={toggleInfo}
-              onApps={appsUrl ? openApps : undefined} />
+            <ProjectWorkspace {...pageProps}>
+              <Conversation {...chatProps} />
+            </ProjectWorkspace>
           )}
         </div>
         {!wide && layer === "chats" ? (
@@ -393,6 +405,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
       ) : null}
     </main>
+    </SidebarContext.Provider>
     </ProjectsProvider>
   );
 }
@@ -444,6 +457,7 @@ const ChatsPanel = memo(function ChatsPanel({
         <span className="wordmark" aria-hidden="true">Axo</span>
         <span className="spacer" />
         <MarkAllRead entries={entries} />
+        <HideSidebar />
       </header>
       <div className="chat-actions">
         <button onClick={onNewChat} aria-label="New chat" aria-keyshortcuts="Meta+k Control+k">

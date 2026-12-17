@@ -18,7 +18,7 @@ import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, si
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
-import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
+import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
@@ -463,23 +463,25 @@ test("pins toggle, drop duplicates and anything that is not an id, and keep only
   assert.equal(many.ids[0], "s44", "the oldest pins go first");
 });
 
-test("sidebar defaults and saved preferences keep Earlier bounded", () => {
+test("sidebar defaults and saved preferences keep Sessions bounded", () => {
   assert.deepEqual(parseGrouping(undefined), defaultGrouping);
   assert.deepEqual(defaultGrouping, {
     activeWindowMinutes: 3, regroupIntervalSeconds: 30, unseenMarker: "dotAndBold",
-    pinnedOrder: "pinned", activeOrder: "name", earlierOrder: "activity", showsGroupTitles: true,
-    earlierCollapsed: false, earlierLimit: 50,
+    pinnedOrder: "pinned", sessionsOrder: "activity", showsGroupTitles: true,
+    sessionsCollapsed: false, sessionsLimit: 50,
   });
-  const odd = parseGrouping({ activeWindowMinutes: 0, regroupIntervalSeconds: 99_999, activeOrder: "pinned", unseenMarker: "glow", earlierLimit: -3, earlierCollapsed: "yes" });
+  const odd = parseGrouping({ activeWindowMinutes: 0, regroupIntervalSeconds: 99_999, sessionsOrder: "pinned", unseenMarker: "glow", sessionsLimit: -3, sessionsCollapsed: "yes" });
   assert.equal(odd.activeWindowMinutes, 1);
   assert.equal(odd.regroupIntervalSeconds, 3_600);
-  assert.equal(odd.activeOrder, "name", "Active cannot be in pinned order");
+  assert.equal(odd.sessionsOrder, "activity", "Sessions cannot be in pinned order");
   assert.equal(odd.unseenMarker, "dotAndBold");
-  assert.equal(odd.earlierLimit, 50);
-  assert.equal(parseGrouping({ earlierLimit: null }).earlierLimit, 50);
-  assert.equal(parseGrouping({ earlierLimit: 1000 }).earlierLimit, 50);
-  assert.equal(odd.earlierCollapsed, false);
-  assert.equal(parseGrouping({ earlierLimit: 10 }).earlierLimit, 10);
+  assert.equal(odd.sessionsLimit, 50);
+  assert.equal(parseGrouping({ sessionsLimit: null }).sessionsLimit, 50);
+  assert.equal(parseGrouping({ sessionsLimit: 1000 }).sessionsLimit, 50);
+  assert.equal(odd.sessionsCollapsed, false);
+  assert.equal(parseGrouping({ sessionsLimit: 10 }).sessionsLimit, 10);
+  assert.deepEqual(parseGrouping({ earlierLimit: 10, earlierOrder: "name", earlierCollapsed: true }),
+    { ...defaultGrouping, sessionsLimit: 10, sessionsOrder: "name" }, "legacy history settings never hide all sessions");
   assert.deepEqual(parseGrouping({ unseenStayActive: true }), defaultGrouping, "obsolete stored preference cannot restore unread-as-active");
 });
 
@@ -495,7 +497,7 @@ test("a pending request and a silent agent can both be active", () => {
   assert.deepEqual(sessionActivity({ ...online, host: host([busy], "offline") }), { status: "offline", working: false });
 });
 
-test("chats group as on the Mac: pinned, then working, asking or recently active, then earlier even if unread", () => {
+test("sidebar has one recent-first list after pins and the directory keeps activity filters", () => {
   const now = Date.parse("2026-10-27T12:00:00Z");
   const seconds = (minutesAgo: number) => Math.floor((now - minutesAgo * 60_000) / 1000);
   const mac = host([
@@ -515,9 +517,10 @@ test("chats group as on the Mac: pinned, then working, asking or recently active
   const sections = chatSections(entries, state);
   assert.deepEqual(sections.map(section => [section.group, section.entries.map(entry => entry.session.name)]), [
     ["pinned", ["Pinned old"]],
-    ["active", ["Alpha", "Asking", "Busy", "Zeta"]],
-    ["earlier", ["Quiet", "Older"]],
+    ["sessions", ["Zeta", "Alpha", "Quiet", "Busy", "Older", "Asking"]],
   ]);
+  assert.deepEqual(entries.filter(entry => groupOf(entry, state) === "active").map(entry => entry.session.name),
+    ["Zeta", "Alpha", "Busy", "Asking"]);
   // A longer window keeps the hour-old chat Active.
   assert.equal(groupOf(entries.find(entry => entry.session.name === "Quiet")!, { ...state, settings: { ...defaultGrouping, activeWindowMinutes: 61 } }), "active");
   // Unread markers survive in Earlier; reading cannot change group membership.
@@ -526,31 +529,23 @@ test("chats group as on the Mac: pinned, then working, asking or recently active
   assert.equal(unseen.isUnseen(older), true);
   assert.equal(groupOf(older, { ...state, seen: unseen }), "earlier");
   assert.equal(groupOf(older, { ...state, seen: unseen.marked(older, now) }), "earlier");
-  assert.deepEqual(chatSections(entries, { ...state, seen: unseen }), chatSections(entries, { ...state, seen: unseen.allMarked(entries, now) }), "Mark all read never reclassifies chats");
 });
 
-test("viewing latches an Active group only until focus moves or the page is hidden", () => {
-  let focus = updateActivityFocus({ viewed: null, keepingActive: null }, "host/a", true);
-  focus = updateActivityFocus(focus, "host/a", false);
-  assert.equal(focus.keepingActive, "host/a", "aging does not move the viewed Active chat");
-  focus = updateActivityFocus(focus, "host/b", false);
-  assert.equal(focus.keepingActive, null, "opening Earlier is not activity");
-  focus = updateActivityFocus(focus, "host/b", true);
-  assert.equal(focus.keepingActive, "host/b", "real new work can become Active while viewed");
-  focus = updateActivityFocus(focus, "another-host/b", false);
-  assert.equal(focus.keepingActive, null, "focus does not cross hosts");
-  focus = updateActivityFocus(focus, "host/a", true);
-  focus = updateActivityFocus(focus, null, false);
-  focus = updateActivityFocus(focus, "host/a", false);
-  assert.equal(focus.keepingActive, null, "returning to an old chat does not restore an expired latch");
+test("the session sort preference applies across active and older sessions", () => {
+  const entries = recentChatList([host([
+    session(1, "Axo", { name: "Zeta", status: "working", lastMessageAt: 300 }),
+    session(2, "Axo", { name: "Alpha", lastMessageAt: 1 }),
+  ])]);
+  const sections = chatSections(entries, { pins: new SessionPins(), settings: { ...defaultGrouping, sessionsOrder: "name" } });
+  assert.deepEqual(sections.map(section => section.entries.map(entry => entry.session.name)), [["Alpha", "Zeta"]]);
 });
 
 test("keyboard neighbors use rendered sections, not recency, and skip folded or limited rows", () => {
   const entries = recentChatList([host([session(1), session(2), session(3), session(4)])]);
   const row = (n: number) => entries.find(entry => entry.session.sessionId === sid(n))!;
-  const sections = [{ group: "pinned" as const, entries: [row(3)] }, { group: "active" as const, entries: [row(1)] },
-    { group: "earlier" as const, entries: [row(4), row(2)] }];
-  const shown = shownChatSections(sections, false, 1).flatMap(section => section.shown);
+  const sections = [{ group: "pinned" as const, entries: [row(3)] },
+    { group: "sessions" as const, entries: [row(1), row(4), row(2)] }];
+  const shown = shownChatSections(sections, false, 2).flatMap(section => section.shown);
   assert.deepEqual(shown.map(entry => entry.session.sessionId), [3, 1, 4].map(sid));
   assert.equal(adjacentChat(shown, row(3), "next"), row(1));
   assert.equal(adjacentChat(shown, row(3), "previous"), row(3));
@@ -558,7 +553,7 @@ test("keyboard neighbors use rendered sections, not recency, and skip folded or 
   assert.equal(adjacentChat(shown, null, "next"), row(3));
   assert.equal(adjacentChat(shown, null, "previous"), row(4));
   assert.equal(adjacentChat([], null, "next"), null);
-  assert.deepEqual(shownChatSections(sections, true, 1).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1].map(sid));
+  assert.deepEqual(shownChatSections(sections, true, 1).flatMap(section => section.shown).map(entry => entry.session.sessionId), [sid(3)]);
   assert.deepEqual(shownChatSections(sections, false, 50).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1, 4, 2].map(sid));
 });
 
@@ -586,15 +581,13 @@ test("rows hold still under the pointer: held chats keep their group and place, 
   const after = recentChatList([host([
     session(1, "Axo", { name: "A", lastMessageAt: seconds(1) }),
     session(2, "Axo", { name: "B", lastMessageAt: seconds(100) }),
-    session(3, "Axo", { name: "C", lastMessageAt: seconds(200), status: "working" }),
-    session(4, "Axo", { name: "D", lastMessageAt: seconds(0) }),
+    session(3, "Axo", { name: "C", lastMessageAt: seconds(0), status: "working" }),
+    session(4, "Axo", { name: "D", lastMessageAt: seconds(1) }),
   ])]);
-  const live = chatSections(after, { ...state, now: now + 10 * 60_000, pins: new SessionPins([sid(2)]) });
+  const live = chatSections(after, { ...state, pins: new SessionPins([sid(2)]) });
   const names = (sections: ReturnType<typeof holdingSections>) => sections.map(section => [section.group, section.entries.map(entry => entry.session.name)]);
-  // Ten minutes on, D (new) and A are past the Active window, and C works. Held, A and C stay put
-  // and D leads Earlier, where it belongs now; released, everything takes its place.
-  assert.deepEqual(names(holdingSections(held, live)), [["pinned", ["B"]], ["active", ["A"]], ["earlier", ["D", "C"]]]);
-  assert.deepEqual(names(holdingSections(null, live)), [["pinned", ["B"]], ["active", ["C"]], ["earlier", ["D", "A"]]]);
+  assert.deepEqual(names(holdingSections(held, live)), [["pinned", ["B"]], ["sessions", ["D", "A", "C"]]]);
+  assert.deepEqual(names(holdingSections(null, live)), [["pinned", ["B"]], ["sessions", ["C", "D", "A"]]]);
 });
 
 test("ages are short, as on the Mac", () => {

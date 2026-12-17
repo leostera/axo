@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { chromePath, hostId, listed, now, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
-test("Earlier fits the sidebar and both links open the complete filterable list", {
+test("Sessions fit the sidebar and both links open the complete filterable list", {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {
   const serverId = sid(101);
@@ -31,22 +31,23 @@ test("Earlier fits the sidebar and both links open the complete filterable list"
     const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
     const base = `${app.appUrl}/__tests__/chat`;
     await page.goto(`${base}/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
-    const earlier = page.getByRole("region", { name: "Earlier" }).locator(".chat-row-name");
-    await earlier.first().waitFor();
-    const initial = await earlier.count();
+    const sidebarRows = page.getByRole("region", { name: "Sessions", exact: true }).locator(".chat-row-name");
+    await sidebarRows.first().waitFor();
+    const initial = await sidebarRows.count();
     assert.ok(initial > 0 && initial < 50);
     const navigation = page.getByRole("navigation", { name: "Chats" });
     const sessionsLink = navigation.getByRole("link", { name: "Sessions", exact: true });
     const showAll = navigation.getByRole("link", { name: "Show all" });
     assert.equal(await sessionsLink.getAttribute("href"), await showAll.getAttribute("href"));
     await page.setViewportSize({ width: 1200, height: 600 });
-    await page.waitForFunction(n => document.querySelectorAll('[aria-label="Earlier"] .chat-row').length < n, initial);
-    assert.ok(await earlier.count() > 0);
+    await page.waitForFunction(n => document.querySelectorAll('[aria-label="Sessions"] .chat-row').length < n, initial);
+    assert.ok(await sidebarRows.count() > 0);
     assert.ok(await page.locator(".chat-list").evaluate(list => list.scrollHeight <= list.clientHeight));
     await page.setViewportSize({ width: 1200, height: 2250 });
-    await earlier.nth(49).waitFor();
-    assert.equal(await earlier.count(), 50);
-    assert.equal(await earlier.last().textContent(), "Build 50");
+    await sidebarRows.nth(49).waitFor();
+    assert.equal(await sidebarRows.count(), 50);
+    assert.equal(await sidebarRows.first().textContent(), "Current");
+    assert.equal(await sidebarRows.last().textContent(), "Build 49");
     await page.setViewportSize({ width: 1200, height: 800 });
     await showAll.click();
     await page.getByRole("heading", { name: "Sessions", exact: true }).waitFor();
@@ -85,7 +86,7 @@ test("Earlier fits the sidebar and both links open the complete filterable list"
     await list.getByText("1–50 of 999").waitFor();
     await list.getByRole("button", { name: "Close sessions" }).click();
     await search.waitFor({ state: "hidden" });
-    await navigation.getByRole("button", { name: /^Earlier/ }).click();
+    await navigation.getByRole("button", { name: "Sessions", exact: true }).click();
     await showAll.waitFor({ state: "hidden" });
     await sessionsLink.click();
     await list.getByText("1–50 of 1000").waitFor();
@@ -156,7 +157,7 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     await nav.locator('.chat-row-archive[title*="2h ago"]').waitFor();
     await checkActions();
     assert.equal(await nav.locator(".chat-row-age").count(), 0);
-    await nav.getByRole("region", { name: "Active" }).getByRole("img", { name: "Working" }).waitFor();
+    await nav.getByRole("region", { name: "Sessions", exact: true }).getByRole("img", { name: "Working" }).waitFor();
     assert.equal(await spinner.evaluate(el => getComputedStyle(el).animationIterationCount), "infinite");
     await page.getByTestId("agent-activity").getByText("Using tools…").waitFor();
     await nav.getByRole("link", { name: "Sessions" }).click();
@@ -246,5 +247,52 @@ test("search and Sessions show each reported agent logo and leave older sessions
       await checkBrands(".sessions-agent");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
+  } finally { await app.close(); }
+});
+
+test("desktop sidebar gives its space to the current view and leaves mobile navigation independent", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const transcripts = new Map([[sid(1), [record(1, { role: "user", content: "First" })]]]);
+  const app = await startApp(await startCloud(transcripts, [listed(sid(1), "Build", 1)]));
+  try {
+    const desktop = { width: 1200, height: 800 };
+    const page = await app.browser.newPage({ viewport: desktop });
+    page.setDefaultTimeout(6000);
+    const base = app.appUrl + "/__tests__/chat";
+    const button = name => page.getByRole("button", { name, exact: true });
+    const show = button("Show sidebar");
+    const hide = button("Hide sidebar");
+    const chats = page.getByRole("navigation", { name: "Chats" });
+    const content = page.locator(".layer-conversation");
+
+    await page.goto(base + "/" + hostId + "/" + sid(1));
+    await chats.waitFor();
+    await hide.press("Enter");
+    await show.waitFor();
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Show sidebar");
+    assert.equal(await chats.count(), 0);
+    assert.equal((await content.boundingBox()).width, desktop.width);
+    await button("Chat info").click();
+    await page.getByRole("complementary", { name: "Chat info" }).waitFor();
+    assert.equal((await content.boundingBox()).x, 0);
+
+    await page.reload();
+    await show.waitFor();
+    await page.setViewportSize({ width: 390, height: 800 });
+    await button("Chats menu").click();
+    await chats.waitFor();
+    assert.equal(await hide.count(), 0);
+    await button("Conversation").click();
+    await page.setViewportSize(desktop);
+    await show.waitFor();
+
+    await page.goto(base + "/sessions/");
+    await page.getByRole("heading", { name: "Sessions", exact: true }).waitFor();
+    await show.click();
+    await chats.waitFor();
+    assert.ok((await content.boundingBox()).x > 0);
+    await page.reload();
+    await hide.waitFor();
   } finally { await app.close(); }
 });

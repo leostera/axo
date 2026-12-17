@@ -1,15 +1,16 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project, ProjectRef, ProjectRequest, ProjectSnapshot } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { projectSearch } from "./project-search.ts";
-import { followInApp, projectPath } from "./route.ts";
+import { followInApp, projectPath, type ProjectView } from "./route.ts";
 import { chatKey, chatTitle, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 import "./projects.css";
 
 type Mutation = Exclude<ProjectRequest, { op: "list" }>;
+type ProjectDetails = Pick<Project, "name" | "icon" | "instructions" | "pinned">;
 type FormState =
   | { kind: "create"; sessions: ProjectRef[] }
-  | { kind: "edit" | "add"; project: Project };
+  | { kind: "add"; project: Project };
 
 type Dialog = FormState
   | { kind: "archive"; project: Project }
@@ -25,11 +26,11 @@ interface Projects {
   activeId: string | null;
   href(id?: string | null): string;
   of(ref: ProjectRef): Project | undefined;
-  open(id: string | null): void;
+  open(id: string | null, view?: ProjectView): void;
   start(project: Project): void;
   refresh(): void;
   create(): void;
-  edit(project: Project): void;
+  save(project: Project, details: ProjectDetails): Promise<boolean>;
   add(project: Project): void;
   move(sessions: ProjectRef[]): void;
   pin(project: Project): void;
@@ -93,7 +94,10 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
     href: id => projectPath(basePath, id), open, start,
     refresh: () => void workbench.refreshProjects(),
     create: () => setDialog({ kind: "create", sessions: [] }),
-    edit: project => setDialog({ kind: "edit", project }),
+    save: async (project, details) => {
+      if (!snapshot || pending) return false;
+      return workbench.updateProjects({ op: "update", id: project.id, revision: snapshot.revision, ...details });
+    },
     add: project => setDialog({ kind: "add", project }),
     move: sessions => setDialog({ kind: "move", sessions }),
     archive: project => setDialog({ kind: "archive", project }),
@@ -125,7 +129,7 @@ function ProjectDialog({ state, workbench, close, create }: {
   const project = "project" in state ? state.project : null;
   const archive = project?.archived ? "Restore project" : "Archive project";
   const promote = project?.coordinator ? "Change coordinator" : "Make coordinator";
-  const title = { create: "New project", edit: "Edit project", move: "Move to project", add: "Add sessions", archive, promote }[state.kind];
+  const title = { create: "New project", move: "Move to project", add: "Add sessions", archive, promote }[state.kind];
   useLayoutEffect(() => {
     const element = ref.current!;
     element.showModal();
@@ -238,26 +242,69 @@ function MovePicker({ sessions, create, submit, snapshot }: {
   </div>;
 }
 
+function sameDetails(a: ProjectDetails, b: ProjectDetails) {
+  return a.name === b.name && a.icon === b.icon && a.instructions === b.instructions && a.pinned === b.pinned;
+}
+
+// Keep following account updates until editing begins. A remote rename must never
+// overwrite an unsaved draft, and adding a session should not invalidate it.
+export function useProjectFields(project?: Project, onNameChange?: () => void) {
+  const { projects } = useProjects();
+  const guidance = useId();
+  const [draft, setDraft] = useState<{ original?: Project; value: ProjectDetails } | null>(null);
+  const { name, icon, instructions, pinned }: ProjectDetails = draft?.value ?? project
+    ?? { name: "", icon: "folder", instructions: "", pinned: true };
+  const details = { name: name.trim(), icon, instructions: instructions.trim(), pinned };
+  const duplicate = projects.some(item => item.id !== project?.id && item.name.toLocaleLowerCase() === details.name.toLocaleLowerCase());
+  const bytes = new TextEncoder().encode(details.instructions).length;
+  const dirty = !!project && !!draft && !sameDetails(project, details);
+  const conflict = dirty && !!draft?.original && !sameDetails(project, draft.original);
+  const valid = !!details.name && !duplicate && !conflict && bytes <= 15000;
+
+  function change(patch: Partial<ProjectDetails>) {
+    const value = { name, icon, instructions, pinned, ...patch };
+    setDraft(project && sameDetails(project, value) ? null : { original: draft?.original ?? project, value });
+  }
+
+  const fields = <>
+    <label>Project name
+      <input placeholder="e.g. Spock" value={name} required maxLength={80}
+        onChange={event => { change({ name: event.target.value }); onNameChange?.(); }} />
+    </label>
+    {duplicate && <div role="alert">A project already has this name.</div>}
+    <div className="project-icons" role="group" aria-label="Project icon">
+      {icons.map(item => <button key={item} type="button" aria-label={item} title={item} aria-pressed={icon === item} onClick={() => change({ icon: item })}>
+        <ProjectIcon icon={item} size={18} />
+      </button>)}
+      <label><input type="checkbox" checked={pinned} onChange={event => change({ pinned: event.target.checked })} />Pin to sidebar</label>
+    </div>
+    <label>Project instructions
+      <textarea rows={3} value={instructions} aria-describedby={guidance} maxLength={32768}
+        placeholder="How should agents work on this project?" onChange={event => change({ instructions: event.target.value })} />
+    </label>
+    <p id={guidance} className="project-guidance">Included in the first message of new sessions started here. Existing chats stay unchanged.</p>
+    {bytes > 12000 && <div role={bytes > 15000 ? "alert" : "status"}>{bytes.toLocaleString()} of 15,000 bytes. Instructions and your first message share a 16,000 byte limit.</div>}
+    {conflict && <div role="alert">Project settings changed elsewhere. Discard your changes to review the latest settings.</div>}
+  </>;
+  return { fields, details, dirty, valid, reset: () => setDraft(null) };
+}
+
 function ProjectForm({ state, entries, snapshot, submit, close }: {
   state: FormState;
   entries: readonly ChatMenuEntry[]; snapshot: ProjectSnapshot; submit: Submit; close(): void;
 }) {
   const { of, pending } = useProjects();
   const project = state.kind === "create" ? null : state.project;
-  const [name, setName] = useState(project?.name ?? "");
-  const [icon, setIcon] = useState<Project["icon"]>(project?.icon ?? "folder");
-  const [instructions, setInstructions] = useState(project?.instructions ?? "");
-  const [pinned, setPinned] = useState(project?.pinned ?? true);
   const [selected, setSelected] = useState(() => new Map(
     state.kind === "create" ? state.sessions.map(ref => [key(ref), ref]) : []));
   const [query, setQuery] = useState<string | null>(state.kind === "add" ? "" : null);
   const [limit, setLimit] = useState(50);
   const [review, setReview] = useState(state.kind === "create" && state.sessions.length > 0);
-  const clean = name.trim();
-  const search = query ?? clean;
+  const { fields, details, valid } = useProjectFields(undefined, () => setLimit(50));
+  const search = query ?? details.name;
   const matches = useMemo(() => {
     if (review) return entries.filter(entry => selected.has(chatKey(entry)));
-    if (state.kind === "edit" || (query === null && !search)) return [];
+    if (query === null && !search) return [];
     const filter = projectSearch(search);
     return entries.filter(entry => {
       const owner = of(projectRef(entry));
@@ -265,78 +312,51 @@ function ProjectForm({ state, entries, snapshot, submit, close }: {
       const text = [chatTitle(entry.session), entry.session.folderName, entry.host.label, owner?.name].join(" ").toLocaleLowerCase();
       return filter.terms.every(term => text.includes(term));
     });
-  }, [entries, state.kind, project, query, search, of, review, selected]);
+  }, [entries, project, query, search, of, review, selected]);
 
-  const duplicate = snapshot.projects.some(item => item.id !== project?.id && item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
-  const current = project && snapshot.projects.find(item => item.id === project.id);
-  const conflict = state.kind === "edit" && project && (current?.name !== project.name
-    || current.icon !== project.icon || current.instructions !== project.instructions || current.pinned !== project.pinned);
-  const bytes = new TextEncoder().encode(instructions.trim()).length;
-  const disabled = pending || (state.kind === "add" ? !selected.size : !clean || duplicate || !!conflict || bytes > 15000);
+  const disabled = pending || (state.kind === "add" ? !selected.size : !valid);
   const sessions = [...selected.values()];
   const moving = sessions.filter(ref => of(ref)).length;
   function save() {
     if (disabled) return;
     const revision = snapshot.revision;
     if (state.kind === "add") return submit({ op: "move", revision, id: state.project.id, sessions });
-    const fields = { name: clean, icon, pinned, instructions: instructions.trim(), revision };
-    if (project) return submit({ op: "update", id: project.id, ...fields });
-    return submit({ op: "create", id: crypto.randomUUID(), ...fields, sessions });
+    return submit({ op: "create", id: crypto.randomUUID(), revision, ...details, sessions });
   }
-  const label = state.kind === "create" ? "Create project" : state.kind === "edit" ? "Save changes" : "Add sessions";
+  const label = state.kind === "create" ? "Create project" : "Add sessions";
   return <form onSubmit={event => { event.preventDefault(); void save(); }}>
-    {state.kind !== "add" && <>
-      <label>Project name
-        <input placeholder="e.g. Spock" value={name} required maxLength={80} onChange={event => { setName(event.target.value); setLimit(50); }} />
-      </label>
-      {duplicate && <div role="alert">A project already has this name.</div>}
-      <div className="project-icons" role="group" aria-label="Project icon">
-        {icons.map(item => <button key={item} type="button" aria-label={item} title={item} aria-pressed={icon === item} onClick={() => setIcon(item)}>
-          <ProjectIcon icon={item} size={18} />
-        </button>)}
-        <label><input type="checkbox" checked={pinned} onChange={event => setPinned(event.target.checked)} />Pin to sidebar</label>
-      </div>
-      <label>Project instructions
-        <textarea rows={3} value={instructions} aria-describedby="project-guidance" maxLength={32768}
-          placeholder="How should agents work on this project?" onChange={event => setInstructions(event.target.value)} />
-      </label>
-      <p id="project-guidance">Included in the first message of new sessions started here. Existing chats stay unchanged.</p>
-      {bytes > 12000 && <div role={bytes > 15000 ? "alert" : "status"}>{bytes.toLocaleString()} of 15,000 bytes. Instructions and your first message share a 16,000 byte limit.</div>}
-      {conflict && <div role="alert">Project settings changed elsewhere. Reopen the editor to review the latest settings.</div>}
-    </>}
-    {state.kind !== "edit" && <>
-      <div className="project-pick-heading">
-        <strong>{project ? project.name : "Existing sessions"}</strong>
-        <button type="button" disabled={!selected.size && !review} aria-pressed={review} onClick={() => { setReview(!review); setLimit(50); }}>
-          {review ? "Back to matches" : selected.size + " selected"}
-        </button>
-        {state.kind === "create" && !review && <button type="button" onClick={() => { setQuery(query === null ? "" : null); setLimit(50); }}>
-          {query === null ? "Browse all" : "Show suggestions"}</button>}
-      </div>
-      {!review && query !== null && <input type="search" placeholder="Search sessions" aria-label="Search sessions" value={query}
-        onChange={event => { setQuery(event.target.value); setLimit(50); }} />}
-      {!review && !search && query === null ? <p>Enter a name to find related sessions.</p> :
-        <div className="project-options" key={search}>
-          {matches.slice(0, limit).map(entry => {
-            const id = chatKey(entry);
-            const ref = projectRef(entry);
-            const checked = selected.has(id);
-            const owner = of(ref);
-            return <button key={id} type="button" aria-pressed={checked} onClick={() => {
-              const next = new Map(selected);
-              if (checked) next.delete(id);
-              else next.set(id, ref);
-              setSelected(next);
-            }}>
-              <Icon name={checked ? "check" : "plus"} size={15} />
-              <span>{chatTitle(entry.session)}<small>{[owner?.name, entry.session.folderName, entry.host.label].filter(Boolean).join(" · ")}</small></span>
-            </button>;
-          })}
-          {matches.length > limit && <button type="button" onClick={() => setLimit(limit + 50)}>Show more</button>}
-          {!matches.length && <p>{review ? "No sessions selected." : "No matching sessions."}</p>}
-        </div>}
-      {!!moving && <p>{moving === 1 ? "One session will move from its current project." : moving + " sessions will move from their current projects."}</p>}
-    </>}
+    {state.kind === "create" && fields}
+    <div className="project-pick-heading">
+      <strong>{project ? project.name : "Existing sessions"}</strong>
+      <button type="button" disabled={!selected.size && !review} aria-pressed={review} onClick={() => { setReview(!review); setLimit(50); }}>
+        {review ? "Back to matches" : selected.size + " selected"}
+      </button>
+      {state.kind === "create" && !review && <button type="button" onClick={() => { setQuery(query === null ? "" : null); setLimit(50); }}>
+        {query === null ? "Browse all" : "Show suggestions"}</button>}
+    </div>
+    {!review && query !== null && <input type="search" placeholder="Search sessions" aria-label="Search sessions" value={query}
+      onChange={event => { setQuery(event.target.value); setLimit(50); }} />}
+    {!review && !search && query === null ? <p>Enter a name to find related sessions.</p> :
+      <div className="project-options" key={search}>
+        {matches.slice(0, limit).map(entry => {
+          const id = chatKey(entry);
+          const ref = projectRef(entry);
+          const checked = selected.has(id);
+          const owner = of(ref);
+          return <button key={id} type="button" aria-pressed={checked} onClick={() => {
+            const next = new Map(selected);
+            if (checked) next.delete(id);
+            else next.set(id, ref);
+            setSelected(next);
+          }}>
+            <Icon name={checked ? "check" : "plus"} size={15} />
+            <span>{chatTitle(entry.session)}<small>{[owner?.name, entry.session.folderName, entry.host.label].filter(Boolean).join(" · ")}</small></span>
+          </button>;
+        })}
+        {matches.length > limit && <button type="button" onClick={() => setLimit(limit + 50)}>Show more</button>}
+        {!matches.length && <p>{review ? "No sessions selected." : "No matching sessions."}</p>}
+      </div>}
+    {!!moving && <p>{moving === 1 ? "One session will move from its current project." : moving + " sessions will move from their current projects."}</p>}
     <Footer label={label} disabled={disabled} close={close} />
   </form>;
 }

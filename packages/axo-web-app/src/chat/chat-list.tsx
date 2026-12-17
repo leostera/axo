@@ -3,9 +3,9 @@ import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
 import { followInApp } from "./route.ts";
 import {
-  activeWindowChoices, adjacentChat, chatSections, groupOf, updateActivityFocus, shownChatSections, earlierLimitChoices, groupOrders, groupTitles, holdingSections, pinnedOrders,
-  regroupIntervalChoices, rowOrderTitles, sessionActivity, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
-  type ChatSection, type ChatActivityFocus, type SessionActivity, type GroupingSettings, type RowOrder, SessionPins, type SessionSeen,
+  adjacentChat, chatSections, shownChatSections, sessionLimitChoices, groupOrders, sidebarTitles, holdingSections, pinnedOrders,
+  rowOrderTitles, sessionActivity, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
+  type ChatSection, type SessionActivity, type GroupingSettings, type RowOrder, SessionPins, type SessionSeen,
 } from "./sidebar.ts";
 import { chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry } from "./workbench.ts";
 
@@ -86,11 +86,7 @@ export type ChatRowAction = { kind: "fork" | "restart" | "archive"; entry: ChatM
 
 // MARK: - The list
 
-/**
- * Every chat in its group, as the Mac's sidebar lists them: Pinned, then Active (working, asking,
- * or recently active), then Earlier. Groups are worked out on a slow tick, so chats leave
- * Active a few at a time rather than one by one; rows hold still while the pointer is over the list.
- */
+/** Pinned shortcuts above a single list of recent sessions. */
 export function ChatList({ entries, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
   entries: readonly ChatMenuEntry[];
   onAction: (action: ChatRowAction) => void;
@@ -111,29 +107,27 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
   const pinned = useMemo(() => projects.projects.filter(p => p.pinned && !p.archived)
     .sort((a, b) => a.name.localeCompare(b.name)), [projects.projects]);
   const activity = useMemo(() => {
-    const counts = new Map<string, { total: number; working: number; requests: number; unread: boolean }>();
-    if (!pinned.length) return counts;
+    const markers = new Map<string, { working: boolean; attention: boolean; unread: boolean }>();
+    if (!pinned.length) return markers;
     for (const entry of entries) {
       const project = projects.of(projectRef(entry));
       if (!project?.pinned || project.archived) continue;
-      const count = counts.get(project.id) ?? { total: 0, working: 0, requests: 0, unread: false };
+      const marker = markers.get(project.id) ?? { working: false, attention: false, unread: false };
       const status = sessionActivity(entry, asking);
-      count.total++;
-      if (status.working) count.working++;
-      if (status.status === "needsAttention") count.requests++;
-      if (seen.isUnseen(entry)) count.unread = true;
-      counts.set(project.id, count);
+      marker.working ||= status.working;
+      marker.attention ||= status.status === "needsAttention";
+      marker.unread ||= seen.isUnseen(entry);
+      markers.set(project.id, marker);
     }
-    return counts;
+    return markers;
   }, [entries, projects.of, asking, seen, pinned]);
-  const clock = useClock(settings.regroupIntervalSeconds * 1000);
   // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
   const now = useMinute();
   const { menu, showMenu } = useChatRowMenu(onAction);
   const handleTogglePin = useCallback((sessionId: string) => store.togglePin(sessionId), [store]);
-  const [foldedByUser, setEarlierFolded] = useState(settings.earlierCollapsed);
-  const earlierFolded = settings.showsGroupTitles && foldedByUser;
-  useEffect(() => setEarlierFolded(settings.earlierCollapsed), [settings.earlierCollapsed]);
+  const [foldedByUser, setSessionsFolded] = useState(settings.sessionsCollapsed);
+  const sessionsFolded = settings.showsGroupTitles && foldedByUser;
+  useEffect(() => setSessionsFolded(settings.sessionsCollapsed), [settings.sessionsCollapsed]);
 
   // The chat on screen is seen, and so is what lands in it while it shows.
   const openActivity = openChat ? lastActivity(openChat.session) : 0;
@@ -141,34 +135,25 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
     if (openChat && pageVisible) store.markSeen(openChat, Date.now());
   }, [openChat?.session.sessionId, openActivity, pageVisible]);
 
-  const [activityFocus, setActivityFocus] = useState<ChatActivityFocus>({ viewed: null, keepingActive: null });
-  const viewed = openChat && pageVisible && navigationEnabled ? chatKey(openChat) : null;
-  const baseGroup = openChat ? groupOf(openChat, { pins, seen, now: Date.now(), settings, asking }) : null;
-  useLayoutEffect(() => {
-    setActivityFocus(previous => updateActivityFocus(previous, viewed, baseGroup === "active"));
-  }, [viewed, baseGroup]);
-  const keepingActive = activityFocus.viewed === viewed ? activityFocus.keepingActive : null;
-  // Project totals use all entries. Only deliberate shortcuts also belong in this list.
+  // Project sessions contribute to the marker above. Only explicit pins also get their own row.
   const visible = useMemo(() => entries.filter(entry => pins.has(entry.session.sessionId)
     || (projects.filed ? !projects.filed.has(chatKey(entry)) : !!projects.error)), [entries, pins, projects.filed, projects.error]);
-  const live = useMemo(() => chatSections(visible, { pins, seen, now: clock, settings, asking, keepingActive }),
-    [visible, pins, seen, clock, settings, asking, keepingActive]);
+  const live = useMemo(() => chatSections(visible, { pins, settings }), [visible, pins, settings]);
   const [held, setHeld] = useState<ChatSection[] | null>(null);
-  // Activity and focus can change groups. Keep the *displayed* order fixed while navigating,
-  // not just a private keyboard cursor, until another user action ends keyboard navigation.
+  // Keep the displayed order fixed during keyboard navigation even as new activity arrives.
   const [keyboardHeld, setKeyboardHeld] = useState<ChatSection[] | null>(null);
   const ordered = holdingSections(keyboardHeld ?? held, live);
   const area = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const earlierStart = useRef<HTMLDivElement>(null);
-  const [slots, setSlots] = useState(settings.earlierLimit);
-  const earlierCount = ordered.find(section => section.group === "earlier")?.entries.length ?? 0;
-  // Measure the space after the other groups, independent of how many Earlier rows we render.
+  const sessionsStart = useRef<HTMLDivElement>(null);
+  const [slots, setSlots] = useState(settings.sessionsLimit);
+  const sessionsCount = ordered.find(section => section.group === "sessions")?.entries.length ?? 0;
+  // Measure from the first session after any pinned shortcuts and section headings.
   // One slot belongs to Show all when the rest of the list won't fit.
   const layout = ordered.map(section => section.group + section.entries.length).join("/");
   useLayoutEffect(() => {
     const container = area.current;
-    const start = earlierStart.current;
+    const start = sessionsStart.current;
     if (!container || !start) return;
     const measure = () => {
       const row = parseFloat(getComputedStyle(container).getPropertyValue("--chat-row-height"));
@@ -178,10 +163,10 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
     const observer = new ResizeObserver(measure);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [layout, settings.showsGroupTitles, earlierFolded, pinned.length]);
-  const overflow = earlierCount > Math.min(settings.earlierLimit, slots);
-  const limit = Math.min(settings.earlierLimit, Math.max(0, slots - (overflow ? 1 : 0)));
-  const sections = shownChatSections(ordered, earlierFolded, limit);
+  }, [layout, settings.showsGroupTitles, sessionsFolded, pinned.length]);
+  const overflow = sessionsCount > Math.min(settings.sessionsLimit, slots);
+  const limit = Math.min(settings.sessionsLimit, Math.max(0, slots - (overflow ? 1 : 0)));
+  const sections = shownChatSections(ordered, sessionsFolded, limit);
   if (pinned.length && !sections.some(section => section.group === "pinned")) {
     sections.unshift({ group: "pinned", entries: [], shown: [], folded: false });
   }
@@ -226,36 +211,33 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
     <div className="chat-list-area" ref={area}>
       <div className="chat-list" ref={list} onPointerEnter={event => { if (event.pointerType === "mouse") setHeld(ordered); }} onPointerLeave={() => setHeld(null)}>
         {sections.map((section, index) => {
-          const earlier = section.group === "earlier";
+          const sessions = section.group === "sessions";
           const { folded, shown } = section;
           return (
-            <section key={section.group} className={index === 0 ? "chat-section first" : "chat-section"} aria-label={groupTitles[section.group]}>
+            <section key={section.group} className={index === 0 ? "chat-section first" : "chat-section"} aria-label={sidebarTitles[section.group]}>
               {settings.showsGroupTitles ? (
-                earlier ? (
-                  <button className="chat-group-title foldable" aria-expanded={!folded} onClick={() => setEarlierFolded(!folded)}>
-                    {groupTitles.earlier}
+                sessions ? (
+                  <button className="chat-group-title foldable" aria-expanded={!folded} onClick={() => setSessionsFolded(!folded)}>
+                    {sidebarTitles.sessions}
                     <span className={folded ? "chat-group-chevron folded" : "chat-group-chevron"}><Icon name="chevronDown" size={11} /></span>
                     {folded ? <span className="chat-group-count">{section.entries.length}</span> : null}
                   </button>
-                ) : <h2 className="chat-group-title">{groupTitles[section.group]}</h2>
+                ) : <h2 className="chat-group-title">{sidebarTitles[section.group]}</h2>
               ) : index > 0 ? <hr className="chat-group-rule" /> : null}
               {section.group === "pinned" && pinned.map(project => {
-                const counts = activity.get(project.id);
-                const requests = counts?.requests ?? 0;
-                const working = counts?.working ?? 0;
+                const marker = activity.get(project.id);
                 return <div className="pinned-project" key={project.id}>
                   <ProjectLink className="pinned-project-link" project={project}>
-                    <SessionMarker activity={{ working: working > 0, status: requests ? "needsAttention" : "ready" }}
-                      unread={!!counts?.unread && (settings.unseenMarker === "dot" || settings.unseenMarker === "dotAndBold")} />
-                    <small title={requests ? "Waiting for your answer" : working ? "Working" : "Sessions"}>
-                      {requests || working || counts?.total || 0}
-                    </small>
+                    <span className="pinned-project-marker">
+                      <SessionMarker activity={{ working: !!marker?.working, status: marker?.attention ? "needsAttention" : "ready" }}
+                        unread={!!marker?.unread && (settings.unseenMarker === "dot" || settings.unseenMarker === "dotAndBold")} />
+                    </span>
                   </ProjectLink>
                   <button className="plain-icon-button" disabled={projects.pending} aria-label={"Unpin project " + project.name}
                     title="Unpin project" onClick={() => projects.pin(project)}><Icon name="pinFill" size={15} /></button>
                 </div>;
               })}
-              {earlier ? <div ref={earlierStart} /> : null}
+              {sessions ? <div ref={sessionsStart} /> : null}
               {shown.map(entry => (
                 <ChatRow key={chatKey(entry)} entry={entry} now={now}
                   pinned={pins.has(entry.session.sessionId)}
@@ -271,7 +253,7 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
           );
         })}
       </div>
-      {overflow && !earlierFolded ? (
+      {overflow && !sessionsFolded ? (
         <a className="chat-show-more" href={sessionsHref} onClick={event => {
           if (!followInApp(event.nativeEvent)) return;
           event.preventDefault();
@@ -301,7 +283,7 @@ export function MarkAllRead({ entries }: { entries: readonly ChatMenuEntry[] }) 
   );
 }
 
-/** The time groups are worked out at, moved every `interval` milliseconds. */
+/** Refresh time-sensitive directory filters and timestamps. */
 export function useClock(interval: number): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -489,48 +471,26 @@ function ChatRowMenu({ entry, x, y, onAction, onClose }: {
 
 // MARK: - Settings
 
-/**
- * Settings › Chats: how the list groups chats, as the Mac's Settings › Sessions has it, saved in
- * this browser.
- */
 export function ChatListSettings() {
   const store = useChatListStore();
   const settings = store.settings;
   const set = <K extends keyof GroupingSettings>(key: K, value: GroupingSettings[K]) => store.setSettings({ ...settings, [key]: value });
-  const minutes = (value: number) => value < 60 ? `${value} ${value === 1 ? "minute" : "minutes"}` : "1 hour";
-  const seconds = (value: number) => value < 60 ? `${value} seconds` : value === 60 ? "1 minute" : `${value / 60} minutes`;
   return (
     <>
       <h3>Chats</h3>
-      <div className="grouped">
-        <label className="grouped-row">
-          <span className="grouped-label">Active for</span>
-          <select aria-label="Active for" value={settings.activeWindowMinutes} onChange={event => set("activeWindowMinutes", Number(event.target.value))}>
-            {activeWindowChoices.map(value => <option key={value} value={value}>{minutes(value)}</option>)}
-          </select>
-        </label>
-        <label className="grouped-row">
-          <span className="grouped-label">Move chats between groups every</span>
-          <select aria-label="Move chats between groups every" value={settings.regroupIntervalSeconds} onChange={event => set("regroupIntervalSeconds", Number(event.target.value))}>
-            {regroupIntervalChoices.map(value => <option key={value} value={value}>{seconds(value)}</option>)}
-          </select>
-        </label>
-      </div>
-      <p className="sheet-note">A chat is Active while it's working or asking you, or for a while after its last activity. Unread chats can remain in Earlier.</p>
       <h4>Order and visibility</h4>
       <div className="grouped">
         <OrderRow label="Pinned" value={settings.pinnedOrder} choices={pinnedOrders} onChange={value => set("pinnedOrder", value)} />
-        <OrderRow label="Active" value={settings.activeOrder} choices={groupOrders} onChange={value => set("activeOrder", value)} />
-        <OrderRow label="Earlier" value={settings.earlierOrder} choices={groupOrders} onChange={value => set("earlierOrder", value)} />
+        <OrderRow label="Sessions" value={settings.sessionsOrder} choices={groupOrders} onChange={value => set("sessionsOrder", value)} />
         <label className="grouped-row">
-          <span className="grouped-label">Earlier shows</span>
-          <select aria-label="Earlier shows" value={settings.earlierLimit} onChange={event => set("earlierLimit", Number(event.target.value))}>
-            {earlierLimitChoices.map(value => <option key={value} value={value}>Up to {value} chats</option>)}
+          <span className="grouped-label">Session limit</span>
+          <select aria-label="Session limit" value={settings.sessionsLimit} onChange={event => set("sessionsLimit", Number(event.target.value))}>
+            {sessionLimitChoices.map(value => <option key={value} value={value}>Up to {value} sessions</option>)}
           </select>
         </label>
         <label className="grouped-row">
-          <span className="grouped-label">Fold Earlier away</span>
-          <input type="checkbox" checked={settings.earlierCollapsed} onChange={event => set("earlierCollapsed", event.target.checked)} />
+          <span className="grouped-label">Collapse Sessions by default</span>
+          <input type="checkbox" checked={settings.sessionsCollapsed} onChange={event => set("sessionsCollapsed", event.target.checked)} />
         </label>
       </div>
       <h4>Display</h4>

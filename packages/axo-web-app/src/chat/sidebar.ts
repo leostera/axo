@@ -1,8 +1,4 @@
-/**
- * The chat list's groups, as the Mac's sidebar has them (SessionNavigation.swift): Pinned, then
- * Active, then Earlier. Pins, what was seen and how to group live in this browser alone: they never
- * reach the Mac, the cloud or another device. The web sidebar also limits Earlier to the rows that fit.
- */
+/** Pins, seen marks and sidebar preferences stay local to this browser. */
 import { chatKey, chatTitle, lastActivity, type ChatMenuEntry } from "./workbench.ts";
 
 // MARK: - Pins
@@ -120,44 +116,38 @@ export const unseenMarkerTitles: Record<UnseenMarker, string> = {
 };
 export const pinnedOrders: readonly RowOrder[] = ["pinned", "name", "activity"];
 export const groupOrders: readonly RowOrder[] = ["name", "created", "activity"];
-export const activeWindowChoices = [1, 3, 5, 10, 15, 30, 60] as const;
-export const regroupIntervalChoices = [10, 30, 60, 300] as const;
-export const maxEarlier = 50;
-export const earlierLimitChoices = [5, 10, 20, maxEarlier] as const;
+export const maxSidebarSessions = 50;
+export const sessionLimitChoices = [5, 10, 20, maxSidebarSessions] as const;
 
 /** How the list groups chats, from Settings › Chats, saved in this browser. */
 export interface GroupingSettings {
-  /** How long a chat stays Active after its last activity. */
+  /** Only the full sessions directory uses the Active and Earlier filters. */
   readonly activeWindowMinutes: number;
-  /** How often chats move between groups, in seconds. */
   readonly regroupIntervalSeconds: number;
   readonly unseenMarker: UnseenMarker;
   readonly pinnedOrder: RowOrder;
-  readonly activeOrder: RowOrder;
-  readonly earlierOrder: RowOrder;
+  readonly sessionsOrder: RowOrder;
   readonly showsGroupTitles: boolean;
-  /** Whether Earlier starts folded away under its title. */
-  readonly earlierCollapsed: boolean;
-  /** Only the sidebar is capped. The sessions page lists all chats. */
-  readonly earlierLimit: number;
+  readonly sessionsCollapsed: boolean;
+  readonly sessionsLimit: number;
 }
 
-/** Follow the Mac's defaults with a bounded Earlier section on the web. */
 export const defaultGrouping: GroupingSettings = {
   activeWindowMinutes: 3,
   regroupIntervalSeconds: 30,
   unseenMarker: "dotAndBold",
   pinnedOrder: "pinned",
-  activeOrder: "name",
-  earlierOrder: "activity",
+  sessionsOrder: "activity",
   showsGroupTitles: true,
-  earlierCollapsed: false,
-  earlierLimit: maxEarlier,
+  sessionsCollapsed: false,
+  sessionsLimit: maxSidebarSessions,
 };
 
 /** Settings as stored: anything missing, unknown or out of range takes its default, so a newer or older Axo's settings always load. */
 export function parseGrouping(stored: unknown): GroupingSettings {
-  const value = stored && typeof stored === "object" ? stored as Record<string, unknown> : {};
+  const saved = stored && typeof stored === "object" ? stored as Record<string, unknown> : {};
+  // Carry over the history sort and cap. Folding old history should never hide recent work.
+  const value: Record<string, unknown> = { sessionsOrder: saved.earlierOrder, sessionsLimit: saved.earlierLimit, ...saved };
   const number = (key: keyof GroupingSettings, min: number, max: number) => {
     const raw = value[key];
     return typeof raw === "number" && Number.isFinite(raw) ? Math.min(Math.max(Math.round(raw), min), max) : defaultGrouping[key] as number;
@@ -165,17 +155,16 @@ export function parseGrouping(stored: unknown): GroupingSettings {
   const flag = (key: keyof GroupingSettings) => typeof value[key] === "boolean" ? value[key] as boolean : defaultGrouping[key] as boolean;
   const pick = <T extends string>(key: keyof GroupingSettings, choices: readonly T[]) =>
     choices.includes(value[key] as T) ? value[key] as T : defaultGrouping[key] as T;
-  const limit = value.earlierLimit;
+  const limit = value.sessionsLimit;
   return {
     activeWindowMinutes: number("activeWindowMinutes", 1, 24 * 60),
     regroupIntervalSeconds: number("regroupIntervalSeconds", 5, 3_600),
     unseenMarker: pick("unseenMarker", Object.keys(unseenMarkerTitles) as UnseenMarker[]),
     pinnedOrder: pick("pinnedOrder", pinnedOrders),
-    activeOrder: pick("activeOrder", groupOrders),
-    earlierOrder: pick("earlierOrder", groupOrders),
+    sessionsOrder: pick("sessionsOrder", groupOrders),
     showsGroupTitles: flag("showsGroupTitles"),
-    earlierCollapsed: flag("earlierCollapsed"),
-    earlierLimit: typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, maxEarlier) : maxEarlier,
+    sessionsCollapsed: flag("sessionsCollapsed"),
+    sessionsLimit: typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, maxSidebarSessions) : maxSidebarSessions,
   };
 }
 
@@ -183,29 +172,18 @@ export function parseGrouping(stored: unknown): GroupingSettings {
 
 export type ChatGroup = "pinned" | "active" | "earlier";
 export const groupTitles: Record<ChatGroup, string> = { pinned: "Pinned", active: "Active", earlier: "Earlier" };
-const groupOrder: readonly ChatGroup[] = ["pinned", "active", "earlier"];
+
+export const sidebarTitles = { pinned: "Pinned", sessions: "Sessions" };
 
 export interface ChatSection {
-  readonly group: ChatGroup;
+  readonly group: keyof typeof sidebarTitles;
   readonly entries: readonly ChatMenuEntry[];
 }
 
-export interface ChatActivityFocus {
-  readonly viewed: string | null;
-  readonly keepingActive: string | null;
-}
-
-/** Only genuine activity can latch Active; merely selecting an Earlier chat cannot. */
-export function updateActivityFocus(previous: ChatActivityFocus, viewed: string | null, isActive: boolean): ChatActivityFocus {
-  const keepingActive = viewed && (isActive || previous.viewed === viewed && previous.keepingActive !== null) ? viewed : null;
-  return previous.viewed === viewed && previous.keepingActive === keepingActive ? previous : { viewed, keepingActive };
-}
-
 export interface GroupingState {
-  readonly keepingActive?: string | null;
   readonly pins: SessionPins;
   readonly seen: SessionSeen;
-  /** When the groups are worked out, in milliseconds: moved on a slow tick, so chats leave Active a few at a time. */
+  /** Directory filter clock, in milliseconds. */
   readonly now: number;
   readonly settings: GroupingSettings;
   /** Chats whose agent waits for the person's answer (RFD0029), which need them like `needsAttention`. */
@@ -239,29 +217,27 @@ export function sessionActivity({ host, session }: ChatMenuEntry, asking?: Reado
 export function groupOf(entry: ChatMenuEntry, state: GroupingState): ChatGroup {
   const { session } = entry;
   if (state.pins.has(session.sessionId)) return "pinned";
-  if (state.keepingActive === chatKey(entry)) return "active";
   const { status } = sessionActivity(entry, state.asking);
   if (status === "working" || status === "needsAttention") return "active";
   if (state.now - lastActivity(session) < state.settings.activeWindowMinutes * 60_000) return "active";
   return "earlier";
 }
 
-/** The chats in their groups, top to bottom; a group without chats is left out. */
-export function chatSections(entries: readonly ChatMenuEntry[], state: GroupingState): ChatSection[] {
-  const byGroup = new Map<ChatGroup, ChatMenuEntry[]>();
+/** The workbench supplies recent-first entries. Status is a marker, never a sidebar group. */
+export function chatSections(entries: readonly ChatMenuEntry[], { pins, settings }: Pick<GroupingState, "pins" | "settings">): ChatSection[] {
+  const pinned: ChatMenuEntry[] = [];
+  const sessions: ChatMenuEntry[] = [];
   for (const entry of entries) {
-    const group = groupOf(entry, state);
-    const bucket = byGroup.get(group);
-    if (bucket) bucket.push(entry);
-    else byGroup.set(group, [entry]);
+    if (pins.has(entry.session.sessionId)) pinned.push(entry);
+    else sessions.push(entry);
   }
-  const orderOf: Record<ChatGroup, RowOrder> = {
-    pinned: state.settings.pinnedOrder, active: state.settings.activeOrder, earlier: state.settings.earlierOrder,
-  };
-  return groupOrder.flatMap(group => {
-    const members = byGroup.get(group);
-    return members?.length ? [{ group, entries: ordered(members, orderOf[group], state.pins) }] : [];
+  const sections: ChatSection[] = [];
+  if (pinned.length) sections.push({ group: "pinned", entries: ordered(pinned, settings.pinnedOrder, pins) });
+  if (sessions.length) sections.push({
+    group: "sessions",
+    entries: settings.sessionsOrder === "activity" ? sessions : ordered(sessions, settings.sessionsOrder, pins),
   });
+  return sections;
 }
 
 export function ordered(entries: readonly ChatMenuEntry[], order: RowOrder, pins: SessionPins): ChatMenuEntry[] {
@@ -280,47 +256,32 @@ export function ordered(entries: readonly ChatMenuEntry[], order: RowOrder, pins
   }
 }
 
-const sessionKey = (entry: ChatMenuEntry) => entry.session.sessionId;
-
-/**
- * `live` shown as `held` remembers it, so rows do not move under the pointer: each held chat keeps
- * its group and place, chats new since go first in their live group, and gone ones drop out. Pins
- * apply at once, so a chat pinned under the pointer moves up.
- */
+/** Keep rows in place while pointing or navigating. Pins, additions and removals apply immediately. */
 export function holdingSections(held: readonly ChatSection[] | null, live: readonly ChatSection[]): ChatSection[] {
-  if (!held) return [...live];
-  const liveById = new Map<string, { entry: ChatMenuEntry; group: ChatGroup }>();
-  for (const section of live) for (const entry of section.entries) liveById.set(sessionKey(entry), { entry, group: section.group });
-  const heldGroup = new Map<string, ChatGroup>();
-  for (const section of held) for (const entry of section.entries) heldGroup.set(sessionKey(entry), section.group);
-  const placement = (id: string): ChatGroup | null => {
-    const now = liveById.get(id);
-    if (!now) return null;
-    if (now.group === "pinned") return "pinned";
-    const before = heldGroup.get(id);
-    return before === undefined || before === "pinned" ? now.group : before;
-  };
-  return groupOrder.flatMap(group => {
-    let members: ChatMenuEntry[];
-    if (group === "pinned") {
-      members = [...(live.find(section => section.group === "pinned")?.entries ?? [])];
-    } else {
-      const fresh = (live.find(section => section.group === group)?.entries ?? [])
-        .filter(entry => { const before = heldGroup.get(sessionKey(entry)); return before === undefined || before === "pinned"; });
-      const kept = (held.find(section => section.group === group)?.entries ?? [])
-        .flatMap(entry => placement(sessionKey(entry)) === group ? [liveById.get(sessionKey(entry))!.entry] : []);
-      members = [...fresh, ...kept];
+  const previous = held?.find(section => section.group === "sessions");
+  if (!previous) return [...live];
+  return live.map(section => {
+    if (section.group === "pinned") return section;
+    const fresh = new Map(section.entries.map(entry => [chatKey(entry), entry]));
+    const kept: ChatMenuEntry[] = [];
+    for (const entry of previous.entries) {
+      const key = chatKey(entry);
+      const current = fresh.get(key);
+      if (current) {
+        kept.push(current);
+        fresh.delete(key);
+      }
     }
-    return members.length ? [{ group, entries: members }] : [];
+    return { ...section, entries: [...fresh.values(), ...kept] };
   });
 }
 
-/** One projection for rendering and keyboard navigation, including collapsed/limited Earlier. */
-export function shownChatSections(sections: readonly ChatSection[], earlierFolded: boolean, earlierLimit: number) {
+/** Rendering and keyboard navigation share the same visible slice. */
+export function shownChatSections(sections: readonly ChatSection[], sessionsFolded: boolean, sessionsLimit: number) {
   return sections.map(section => {
-    const earlier = section.group === "earlier";
-    const folded = earlier && earlierFolded;
-    const shown = folded ? [] : earlier ? section.entries.slice(0, Math.min(earlierLimit, maxEarlier)) : section.entries;
+    const sessions = section.group === "sessions";
+    const folded = sessions && sessionsFolded;
+    const shown = folded ? [] : sessions ? section.entries.slice(0, Math.min(sessionsLimit, maxSidebarSessions)) : section.entries;
     return { ...section, folded, shown };
   });
 }

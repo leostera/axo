@@ -14,7 +14,7 @@ async function capture(page, name) {
   });
 }
 
-async function fixture({ extraProject, projectUsage } = {}) {
+async function fixture({ extraProject, projectUsage, extraSessions = [] } = {}) {
   const hosts = [
     { hostId, hostGeneration: sid(51), label: "Mac Studio", hostKind: "macos", online: true, lastSeenAt: now },
     { hostId: sid(52), hostGeneration: sid(53), label: "Starbase 2", hostKind: "linux", online: true, lastSeenAt: now },
@@ -24,6 +24,7 @@ async function fixture({ extraProject, projectUsage } = {}) {
     { ...listed(sid(2), "Spock replay", 1), hostId: sid(52), status: "working" },
     listed(sid(3), "AlloyKit benchmarks", 1),
     listed(sid(4), "Check timer ordering", 1),
+    ...extraSessions,
   ];
   sessions[0].metadata.lastMessageAt -= 86_400; // Earlier, alongside the active replay on the other host.
   const transcripts = new Map(sessions.map(s => [s.sessionId, [record(1, { role: "user", content: s.metadata.name })]]));
@@ -56,7 +57,7 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     await button(dialog, "Back to matches").click();
     await capture(page, "create");
     await button(dialog, "Create project").click();
-    await heading(page, "Spock");
+    await page.locator(".conversation-project").filter({ hasText: "Spock" }).waitFor();
     const project = cloud.projectState.projects.find(p => p.name === "Spock");
     assert.deepEqual(project.sessions, [{ hostId, sessionId: sid(1) }, { hostId: sid(52), sessionId: sid(2) }]);
     const path = base + "/projects/" + project.id + "/";
@@ -68,6 +69,7 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     assert.equal(await detail.locator(".sessions-row a").count(), 2);
     assert.equal(await nav.locator(".chat-row").filter({ hasText: "Spock" }).count(), 0);
     await nav.locator(".pinned-project-link").getByRole("img", { name: "Working" }).waitFor();
+    assert.equal(await nav.locator(".pinned-project-link").textContent(), "Spock");
     await capture(page, "detail");
     await button(detail, "Actions for Spock replay").click();
     await detail.getByRole("menuitem", { name: "Pin to the top" }).click();
@@ -90,13 +92,18 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     await list.getByRole("link", { name: /Spock replay/ }).waitFor();
     await button(list, "Clear filters").click();
     await list.getByRole("link", { name: /Check timer ordering/ }).waitFor();
-    await button(detail, "Edit project").click();
-    await dialog.getByLabel("Project name").fill("Spock DST");
-    await button(dialog, "Save changes").click();
-    await heading(page, "Spock DST");
+    await button(detail, "Project settings").click();
+    const settings = page.getByRole("region", { name: "Project settings" });
+    await settings.getByLabel("Project name").fill("Spock DST");
+    await button(settings, "Save changes").click();
+    await settings.getByText("Saved", { exact: true }).waitFor();
+    await capture(page, "settings");
     await other.locator(".pinned-project-link").filter({ hasText: "Spock DST" }).waitFor({ timeout: 5000 });
-    await button(detail, "Unpin project").click();
-    await button(detail, "Pin project").waitFor();
+    await settings.getByLabel("Pin to sidebar").uncheck();
+    await button(settings, "Save changes").click();
+    await settings.getByText("Saved", { exact: true }).waitFor();
+    await button(settings, "Back to project").click();
+    await heading(page, "Spock DST");
     assert.equal(await nav.locator(".pinned-project-link").count(), 0);
     await button(detail, "Add sessions").click();
     await dialog.getByRole("button", { name: /Check timer ordering/ }).click();
@@ -111,16 +118,22 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     await button(dialog, "Make coordinator").click();
     await detail.locator(".sessions-row").filter({ hasText: "Spock DST manager" }).getByText(/Coordinator/).waitFor();
     assert.deepEqual(project.coordinator, { hostId, sessionId: sid(1) });
-    await button(detail, "Archive project").click();
+    await button(detail, "Project settings").click();
+    await button(settings, "Archive project").click();
     await button(dialog, "Archive project").click();
-    await button(detail, "Restore project").waitFor();
+    await button(settings, "Restore project").waitFor();
+    await button(settings, "Back to project").click();
+    await detail.waitFor();
     assert.deepEqual(await nav.locator(".chat-row-name").allTextContents(), ["AlloyKit benchmarks"]);
     await link(detail, "All projects").click();
     const directory = page.getByRole("region", { name: "Projects" });
     await directory.getByRole("button", { name: /^Archived/ }).click();
     await link(directory, "Spock DST").click();
-    await button(detail, "Restore project").click();
+    await button(detail, "Project settings").click();
+    await button(settings, "Restore project").click();
     await button(dialog, "Restore project").click();
+    await button(settings, "Archive project").waitFor();
+    await button(settings, "Back to project").click();
     await button(page, "Sessions 3").click();
     await button(detail, "New session").waitFor();
     assert.equal(project.sessions.length, 3);
@@ -154,8 +167,8 @@ test("move a session, find it by project, and start a scoped chat without changi
     await dialog.getByLabel("Search chats").fill("project:alloykit");
     assert.equal(await dialog.locator(".search-result").count(), 1);
     await dialog.locator(".search-result").click();
-    await page.locator(".conversation-project").click();
-    await heading(page, "AlloyKit");
+    await heading(page, "AlloyKit benchmarks");
+    await page.locator(".conversation-project").filter({ hasText: "AlloyKit" }).waitFor();
     await button(page, "Sessions 1").click();
     await button(page, "New session").click();
     await page.reload();
@@ -169,15 +182,16 @@ test("move a session, find it by project, and start a scoped chat without changi
     assert.equal(await composer.inputValue(), "Run the corpus");
     await composer.press("Enter");
     await page.waitForURL(base + "/" + hostId + "/*");
-    await page.locator(".conversation-project").waitFor();
+    await page.locator(".conversation-project").filter({ hasText: "AlloyKit" }).waitFor();
     assert.equal(project.sessions.length, 2);
     assert.equal(cloud.prompts.length, 1);
     assert.equal(cloud.prompts[0].sessionId, project.sessions[1].sessionId);
     assert.match(cloud.prompts[0].text, /Run the corpus[\s\S]+Check the baseline first/);
     await page.setViewportSize({ width: 390, height: 750 });
-    await page.locator(".conversation-project").click();
-    await heading(page, "AlloyKit");
+    await button(page, "Open workspace").click();
+    await button(page, "Sessions 2").waitFor();
     await capture(page, "phone");
+    await button(page, "Close workspace").click();
     await button(page, "Chats menu").click();
     await link(nav, "Sessions").click();
     const list = page.getByRole("region", { name: "All sessions" });
@@ -217,7 +231,7 @@ test("opening a project is passive and its first coordinator message binds exact
     const composer = page.getByPlaceholder("Message Axo");
     await composer.fill("Plan the benchmark runs");
     await button(page, "Sessions 1").click();
-    await button(page, "Coordinator").click();
+    await button(page, "Back to project").click();
     assert.equal(await composer.inputValue(), "Plan the benchmark runs");
     await composer.press("Enter");
     await button(page, "Sessions 2").waitFor();
@@ -231,9 +245,9 @@ test("opening a project is passive and its first coordinator message binds exact
     assert.equal(page.url(), url);
     await page.reload();
     await page.locator(".project-workspace .conversation-header").waitFor();
-    assert.equal(await page.locator(".project-member").count(), 1);
+    assert.equal(await page.locator(".project-member").count(), 2);
     assert.equal(await page.locator(".chat-row-name").filter({ hasText: "New session" }).count(), 0);
-    await page.locator(".project-member").click();
+    await page.locator(".project-member").filter({ hasText: "AlloyKit benchmarks" }).click();
     await page.waitForURL(base + "/" + hostId + "/" + sid(3));
     assert.equal(cloud.prompts.length, 1);
     assert.deepEqual(errors, []);
@@ -251,6 +265,110 @@ const spock = {
   sessions: [coordinator, replay, timer], coordinator,
 };
 
+test("the project workspace follows member links, settings and scoped drafts without an extra navbar", options, async () => {
+  const { app, cloud, page, base } = await fixture({ extraProject: spock });
+  const workspace = page.getByRole("complementary", { name: "Workspace" });
+  const input = page.getByPlaceholder("Message Axo");
+  const home = base + "/projects/" + spock.id + "/";
+  const member = base + "/" + replay.hostId + "/" + replay.sessionId;
+  try {
+    await page.goto(home);
+    await heading(page, "Spock DST manager");
+    assert.equal(await page.getByRole("group", { name: "Project view" }).count(), 0);
+    assert.equal(await button(page, "Archive project").count(), 0);
+    const chat = page.getByRole("region", { name: "Conversation" });
+    const before = await chat.boundingBox();
+    assert.ok(before.x > 0 && before.y === 0);
+    assert.equal(before.x + before.width, (await workspace.boundingBox()).x);
+    cloud.ask({ id: sid(81), sessionId: timer.sessionId, kind: "confirm", askedBy: "agent",
+      message: "Compare the timer runs?", createdAt: Date.now(), expiresAt: Date.now() + 300_000 });
+    await workspace.getByText("Needs you · 1").waitFor();
+    assert.deepEqual((await workspace.locator("summary").allTextContents()).map(text => text.trim()), ["Needs you · 1", "Working · 1", "Idle · 1"]);
+    await capture(page, "workspace");
+    const search = workspace.getByLabel("Search workspace sessions");
+    await search.fill("starbase");
+    assert.equal(await workspace.locator(".project-member").count(), 1);
+    await search.press("Escape");
+    cloud.settle(sid(81));
+    await workspace.getByText("Idle · 2").waitFor();
+    const resize = page.getByRole("separator", { name: "Resize workspace" });
+    await resize.press("ArrowLeft");
+    assert.ok((await chat.boundingBox()).width < before.width);
+    await button(workspace, "Close workspace").click();
+    await workspace.waitFor({ state: "hidden" });
+    await button(page, "Open workspace").click();
+    await workspace.waitFor();
+    await button(page, "Hide sidebar").click();
+    assert.equal((await chat.boundingBox()).x, 0);
+    await workspace.locator(".project-member").filter({ hasText: "Spock replay" }).click();
+    await page.waitForURL(member);
+    await heading(page, "Spock replay");
+    await page.reload();
+    await workspace.locator('.project-member[aria-current="true"]').filter({ hasText: "Spock replay" }).waitFor();
+    await input.fill("Compare seed 42");
+    await capture(page, "member");
+    await button(page, "Project settings").click();
+    await page.waitForURL(home + "?view=settings");
+    await button(page, "Show sidebar").click();
+    await button(page, "Back to project").click();
+    await page.waitForURL(member);
+    await heading(page, "Spock replay");
+    assert.equal(await input.inputValue(), "Compare seed 42");
+    await button(workspace, "New session").click();
+    await page.waitForURL(home + "new");
+    await workspace.waitFor();
+    assert.equal(await input.inputValue(), "");
+    await input.fill("My session draft");
+    await workspace.getByRole("button", { name: /Coordinator/ }).click();
+    await page.waitForURL(home);
+    await heading(page, "Spock DST manager");
+    await page.goBack();
+    await page.waitForURL(home + "new");
+    assert.equal(await input.inputValue(), "My session draft");
+    await page.setViewportSize({ width: 900, height: 800 });
+    await button(page, "Open workspace").click();
+    assert.ok((await workspace.boundingBox()).x > 0);
+    await button(workspace, "Close workspace").click();
+    await page.setViewportSize({ width: 390, height: 800 });
+    await button(page, "Open workspace").click();
+    await workspace.waitFor();
+    await page.keyboard.press("Escape");
+    await button(page, "Open workspace").waitFor();
+    await button(page, "Project settings").click();
+    await heading(page, "Project settings");
+    await capture(page, "settings-phone");
+    await button(page, "Back to project").click();
+    await page.waitForURL(home + "new");
+    assert.equal(await input.inputValue(), "My session draft");
+    assert.equal(cloud.prompts.length, 0);
+  } catch (error) {
+    await capture(page, "workspace-failure");
+    throw error;
+  } finally { await app.close(); }
+});
+
+test("the workspace bounds long lists and keeps the open session reachable", options, async () => {
+  const extraSessions = Array.from({ length: 60 }, (_, i) => listed(sid(100 + i), "Replay " + i, 1));
+  extraSessions[59].metadata.lastMessageAt -= 172800;
+  const project = { ...spock, sessions: [...spock.sessions, ...extraSessions.map(({ sessionId }) => ({ hostId, sessionId }))] };
+  const { app, page, base } = await fixture({ extraProject: project, extraSessions });
+  try {
+    await page.goto(base + "/" + hostId + "/" + sid(159));
+    await heading(page, "Replay 59");
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    await workspace.locator('.project-member[aria-current="true"]').filter({ hasText: "Replay 59" }).waitFor();
+    assert.equal(await workspace.locator("details").filter({ hasText: "Idle" }).locator(".project-member").count(), 50);
+    await button(workspace, "Show all 63 sessions").click();
+    await page.getByLabel("Search sessions").fill("Replay 59");
+    await page.getByText("1–1 of 1").waitFor();
+    await button(page, "Clear filters").click();
+    await page.reload();
+    await page.getByText("1–50 of 63").waitFor();
+    await button(page, "Back to project").click();
+    await heading(page, "Replay 59");
+  } finally { await app.close(); }
+});
+
 test("promote across machines without moving chats, preserving drafts and offering a brief for review", options, async () => {
   const project = { ...spock, instructions: "Compare the same seed." };
   const { app, cloud, page, base } = await fixture({ extraProject: project });
@@ -261,8 +379,13 @@ test("promote across machines without moving chats, preserving drafts and offeri
     const dialog = page.getByRole("dialog");
     const composer = page.getByPlaceholder("Message Axo");
     await composer.fill("Unsent work on the original machine");
+    assert.equal(await button(page, "Archive project").count(), 0);
+    await button(page, "Project settings").click();
     await button(page, "Archive project").click();
     await button(dialog, "Cancel").click();
+    await button(page, "Back to project").click();
+    await heading(page, "Spock DST manager");
+    assert.equal(await composer.inputValue(), "Unsent work on the original machine");
     const row = page.locator(".project-member").filter({ hasText: "Spock replay" });
     await row.hover();
     await button(page, "Actions for Spock replay").click();
@@ -289,13 +412,14 @@ test("promote across machines without moving chats, preserving drafts and offeri
     assert.ok(brief.includes(hostId + "/" + coordinator.sessionId));
     assert.ok(!brief.includes(replay.sessionId));
     await capture(page, "brief-mobile");
+    await button(page, "Open workspace").click();
     await button(page, "Sessions 3").click();
     await button(page, "Actions for Spock DST manager").click();
     await page.getByRole("menuitem", { name: "Make coordinator" }).click();
     assert.ok(await button(dialog, "Promote and draft brief").isDisabled());
     await button(dialog, "Make coordinator").click();
     await dialog.waitFor({ state: "hidden" });
-    await button(page, "Coordinator").click();
+    await button(page, "Back to project").click();
     await heading(page, "Spock DST manager");
     assert.equal(await composer.inputValue(), "Unsent work on the original machine");
     assert.deepEqual(project.coordinator, coordinator);
@@ -362,7 +486,7 @@ test("usage loads on demand across hosts, shows partial coverage and drills into
     cloud.pause();
     await button(page, "Usage").click();
     const usage = usageRegion(page);
-    await button(usage, "Archive project").waitFor();
+    await button(usage, "Project settings").waitFor();
     const totals = usage.getByRole("region", { name: "Project totals" });
     await totals.getByText("Partial totals · 3 pending").waitFor();
     cloud.resume();
@@ -420,7 +544,7 @@ test("usage is readable on archived projects, retries errors and distinguishes u
     const scope = usageRegion(page);
     await scope.getByRole("alert").waitFor();
     assert.equal(await button(scope, "Coordinator").count(), 0);
-    await button(scope, "Restore project").waitFor();
+    await button(scope, "Project settings").waitFor();
     usage = { ...managerUsage, pricedMessages: 0, costUSD: 0 };
     await button(scope, "Try again").click();
     const totals = scope.getByRole("region", { name: "Project totals" });
@@ -476,5 +600,37 @@ test("usage rolls staged reads forward once per session across result pages", op
     assert.equal(await usage.getByRole("rowheader").count(), 1);
     assert.match(await totals.innerText(), /367,990,500/);
     assert.equal(reads.length, 52);
+  } finally { await app.close(); }
+});
+
+test("project settings preserve a draft across an external rename and save instructions after review", options, async () => {
+  const { app, cloud, page, base } = await fixture();
+  try {
+    const project = cloud.projectState.projects[0];
+    const url = base + "/projects/" + project.id + "/?view=settings";
+    await page.goto(url);
+    const settings = page.getByRole("form", { name: "Project settings" });
+    const instructions = settings.getByLabel("Project instructions");
+    const draft = "Run the benchmark on both machines.";
+    await instructions.fill(draft);
+
+    const other = await app.browser.newPage();
+    other.setDefaultTimeout(6000);
+    await other.goto(url);
+    await other.getByLabel("Project name").fill("AlloyKit benchmarks");
+    await button(other, "Save changes").click();
+    await settings.getByRole("alert").filter({ hasText: "changed elsewhere" }).waitFor();
+    assert.equal(await instructions.inputValue(), draft);
+    assert.ok(await button(settings, "Save changes").isDisabled());
+
+    await button(settings, "Discard changes").click();
+    assert.equal(await settings.getByLabel("Project name").inputValue(), "AlloyKit benchmarks");
+    assert.equal(await instructions.inputValue(), "");
+    await instructions.fill(draft);
+    await button(settings, "Save changes").click();
+    await settings.getByText("Saved", { exact: true }).waitFor();
+    assert.equal(project.name, "AlloyKit benchmarks");
+    assert.equal(project.instructions, draft);
+    assert.deepEqual(cloud.prompts, []);
   } finally { await app.close(); }
 });

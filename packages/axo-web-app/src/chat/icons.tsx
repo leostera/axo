@@ -3,7 +3,7 @@ import type { ToolActivity, ToolKind } from "./transcript.ts";
 
 /** The few symbols the chat uses, drawn after their SF Symbols counterparts on the phone. */
 export type IconName =
-  | "orbit" | "cube" | "bolt" | "layers"
+  | "chart" | "orbit" | "cube" | "bolt" | "layers" | "sidebar"
   | "branch" | "origin" | "northEast" | "history" | "backtrack"
   | "queued" | "grip" | "steer" | "trash"
   | "chat" | "skill" | "sessions" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
@@ -13,6 +13,7 @@ export type IconName =
   | "bell" | "macStudio" | "macMini" | "desktop" | "tower" | "linux" | "windows";
 
 const paths: Record<IconName, string> = {
+  chart: "M4 3v17h17M9 15v-4m5 4V5m5 10V8",
   orbit: "M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm-1-9a9 9 0 0 0-9 13m1.5 2.5a9 9 0 0 0 14-11M19 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",
   cube: "m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5m-9 5v10",
   bolt: "M14 2 4 14h7l-1 8 10-12h-7z",
@@ -33,6 +34,7 @@ const paths: Record<IconName, string> = {
   sessions: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM7 10h.1m3.9 0h6M7 14h.1m3.9 0h6",
   more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
   menu: "M5 9h14M5 15h14",
+  sidebar: "M5 3.5h14a3 3 0 0 1 3 3v11a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3v-11a3 3 0 0 1 3-3ZM9 3.5v17",
   info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-10v6m0-9.5v.5",
   person: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-8a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm-6 5.5c1.2-2 3.4-3 6-3s4.8 1 6 3",
   gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3c0-.5 0-1-.1-1.4l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2.4-1.4L14 2.6h-4l-.5 2.6c-.9.3-1.7.8-2.4 1.4l-2.4-1-2 3.4 2 1.6a7.7 7.7 0 0 0 0 2.8l-2 1.6 2 3.4 2.4-1c.7.6 1.5 1.1 2.4 1.4l.5 2.6h4l.5-2.6c.9-.3 1.7-.8 2.4-1.4l2.4 1 2-3.4-2-1.6c.1-.4.1-.9.1-1.4Z",

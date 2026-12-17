@@ -7,6 +7,7 @@ import { Icon } from "./icons.tsx";
 import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath, routePath, sessionsPath } from "./route.ts";
+import { ShowSidebar } from "./sidebar-toggle.tsx";
 import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { agentLabel, chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 
@@ -27,7 +28,7 @@ export interface SessionsPageProps {
 }
 
 /** The URL holds list state, so opening a session or project and going Back restores the results. */
-export function useListQuery(path: string, loading: boolean) {
+export function useListQuery(path: string, loading: boolean, projectSessions = false) {
   const [params, setParams] = useState(() => new URLSearchParams(window.location.search));
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -50,6 +51,7 @@ export function useListQuery(path: string, loading: boolean) {
     next.delete("page");
     if (key && value) next.set(key, value);
     else if (key) next.delete(key);
+    if (projectSessions) next.set("view", "sessions");
     const search = next.toString();
     window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "", path + (search ? "?" + search : ""));
     setParams(next);
@@ -86,7 +88,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
   const projects = useProjects();
   const loading = workbench.hostsPhase === "loading";
   const path = project ? projectPath(basePath, project.id) : sessionsPath(basePath);
-  const { params, update, scroller, rememberScroll, paginate } = useListQuery(path, loading);
+  const { params, update, scroller, rememberScroll, paginate } = useListQuery(path, loading, !!project);
   const [selection, setSelection] = useState<Set<string> | null>(null);
   const { menu, showMenu } = useChatRowMenu(onAction);
   const query = params.get("q") ?? "";
@@ -153,6 +155,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
   return (
     <section className="sessions-page" aria-label={project ? "Project sessions" : "All sessions"}>
       {header ?? <header className="sessions-heading">
+        <ShowSidebar />
         {!wide ? (
           <button className="plain-icon-button" aria-label="Chats menu" onClick={onShowChats}><Icon name="menu" size={20} /></button>
         ) : null}

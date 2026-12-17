@@ -119,6 +119,9 @@ button:disabled { cursor: default; }
 /* Keep 416px for the conversation when both side panels are open. */
 .stack.wide.info-open { grid-template-columns: min(var(--sidebar-width), calc(100vw - 676px)) minmax(0, 1fr) clamp(260px, 23vw, 320px); }
 .stack.wide .layer-chats { grid-column: 1; grid-row: 1; border-right: 0.5px solid var(--separator); }
+.stack.wide.sidebar-collapsed { --sidebar-width: 0px; }
+.stack.wide.sidebar-collapsed .layer-chats { display: none; }
+.sidebar-toggle { flex: none; width: 32px; height: 32px; }
 .stack.wide .layer-conversation { grid-column: 2; grid-row: 1; }
 .stack.wide .layer-info { grid-column: 3; grid-row: 1; border-left: 0.5px solid var(--separator); }
 .stack.wide:not(.info-open) .layer-info { display: none; }
@@ -483,7 +486,7 @@ button:disabled { cursor: default; }
 }
 .chat-row-age { color: var(--tertiary); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
 
-/* Groups: Pinned, Active, Earlier, as the Mac's sidebar has them. */
+/* Pinned shortcuts and sessions */
 .chat-group-title { display: flex; align-items: center; gap: 4px; margin: 0; padding: 0 10px 5px; border: 0; background: none; color: var(--secondary); font-size: 13px; font-weight: 500; text-align: left; }
 .chat-group-title.foldable { cursor: pointer; }
 .chat-group-title.foldable:hover { color: var(--text); }

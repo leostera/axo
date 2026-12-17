@@ -1181,7 +1181,7 @@ export class ChatWorkbench {
   coordinatorBrief(project: Project, ref: ProjectRef): { text: string } | { error: string } {
     const key = ref.hostId + "/chat/" + ref.sessionId;
     if (this.isSending) return { error: "Wait for sending to finish before drafting a brief." };
-    if (this.drafts.has(key) || this.draftFiles.has(key) || this.draftSkills.has(key))
+    if (this.hasDraft(key))
       return { error: "This session already has a draft. Clear it first to draft a coordinator brief." };
     const text = firstMessage("", { ...project, coordinator: ref }, true);
     if (new TextEncoder().encode(text).length > maxMessageBytes)
@@ -1596,8 +1596,13 @@ export class ChatWorkbench {
   newChat(hostId: string | null = null, projectId: string | null = null, coordinator = false): void {
     this.branchFocus = undefined;
     this.navigationRevision += 1;
+    const next: Selection = projectId ? { kind: "new", projectId, ...(coordinator && { coordinator }) } : { kind: "new" };
+    // Returning from a member on another machine must recover the project draft on its original host.
+    if (projectId && !hostId && !this.hasDraft(this.draftKey(next))) {
+      hostId = this.hosts.find(host => this.hasDraft(this.draftKey(next, host.hostId)))?.hostId ?? null;
+    }
     if (hostId && hostId !== this.openHostId) this.openMac(hostId);
-    this.selection = projectId ? { kind: "new", projectId, ...(coordinator && { coordinator }) } : { kind: "new" };
+    this.selection = next;
     this.closeOpened();
     this.evictInactiveChats();
     this.failure = null;
@@ -1914,10 +1919,14 @@ export class ChatWorkbench {
 
   // MARK: - Drafts and sending
 
-  private draftKey(selection: Selection): string {
-    if (selection.kind === "chat") return `${this.openHostId}/chat/${selection.sessionId}`;
+  private hasDraft(key: string): boolean {
+    return this.drafts.has(key) || this.draftFiles.has(key) || this.draftSkills.has(key);
+  }
+
+  private draftKey(selection: Selection, hostId = this.openHostId): string {
+    if (selection.kind === "chat") return `${hostId}/chat/${selection.sessionId}`;
     const scope = selection.coordinator ? "coordinator" : "new";
-    return selection.projectId ? `${this.openHostId}/${scope}/${selection.projectId}` : `${this.openHostId}/new`;
+    return selection.projectId ? `${hostId}/${scope}/${selection.projectId}` : `${hostId}/new`;
   }
 
   get selectedDraftKey(): string | null {

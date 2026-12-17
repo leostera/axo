@@ -13,6 +13,8 @@ import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
 import { ProjectLink, useProjects } from "./projects.tsx";
+import { WorkspaceControls } from "./project-workspace.tsx";
+import { ShowSidebar } from "./sidebar-toggle.tsx";
 import { agentLabel, chatTitle, firstMessage, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
 import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, useBranchScope } from "./branches.tsx";
 import { rowAt, type Split } from "./branch-history.ts";
@@ -364,16 +366,18 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   return (
     <BranchContext.Provider value={scope}>
     <section className="conversation" aria-label="Conversation" ref={section}>
-      {(!coordinator || session || trouble) && <header className="layer-bar top conversation-header">
-        {!wide && !coordinator && (
+      <header className="layer-bar top conversation-header">
+        <ShowSidebar />
+        {!wide && (
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
-        {!coordinator && project && <ProjectLink className="conversation-project" project={project} />}
-        <h1 className="conversation-title" title={chatTitle(session)}>{chatTitle(session)}</h1>
+        {project && <ProjectLink className="conversation-project" project={project} />}
+        <h1 className="conversation-title" title={coordinator && !session ? "Coordinator" : chatTitle(session)}>{coordinator && !session ? "Coordinator" : chatTitle(session)}</h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
         <BranchPicker key={sessionKey} />
         {!coordinator && <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>}
-      </header>}
+        <WorkspaceControls />
+      </header>
       {!readOnly && focus?.cursor === "end" && focus.notice && <BranchNotice key={"notice-" + sessionKey} notice={focus.notice} />}
       {readOnly && <SavedVersion key={sessionKey} workbench={workbench} />}
 

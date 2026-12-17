@@ -1,10 +1,13 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { Project } from "@axo/protocol";
-import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock } from "./chat-list.tsx";
+import { useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
+import { ProjectSettings } from "./project-settings.tsx";
+import { ProjectCog, ProjectWorkspace, WorkspaceControls } from "./project-workspace.tsx";
+import { ShowSidebar } from "./sidebar-toggle.tsx";
 import { ProjectUsagePage } from "./project-usage.tsx";
 import { projectSearch } from "./project-search.ts";
-import { ProjectIcon, projectRef, useProjects } from "./projects.tsx";
+import { ProjectIcon, ProjectLink, projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath, type Directory } from "./route.ts";
 import { SessionsPage, useListQuery, type SessionsPageProps } from "./sessions-page.tsx";
 import { rowOrderTitles, sessionActivity } from "./sidebar.ts";
@@ -14,7 +17,8 @@ import "./projects-page.css";
 
 function currentProjectView() {
   const params = new URLSearchParams(window.location.search);
-  // Session list links predating the switch only contain their filter query.
+  // Older session list links only contain a filter query.
+  if (params.get("view") === "settings") return "settings";
   if (params.get("view") === "usage") return "usage";
   return window.location.search ? "sessions" : "coordinator";
 }
@@ -27,46 +31,44 @@ export function ProjectsPage({ route, conversation, onLeaveCoordinator, ...props
   const projectId = route.id;
   const projects = useProjects();
   const project = projects.projects.find(item => item.id === projectId);
-  const [requested, setView] = useState(currentProjectView);
+  const requested = currentProjectView();
   const view = project?.archived && requested === "coordinator" ? "sessions" : requested;
-  const archive = project?.archived ? "Restore project" : "Archive project";
-  // Both browser history and opening a brief for this same project can change the requested tab.
-  useLayoutEffect(() => setView(currentProjectView()), [route]);
-  const show = (next: ReturnType<typeof currentProjectView>) => {
-    if (view === next) return;
-    window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "",
-      projectPath(props.basePath, projectId) + (next === "coordinator" ? "" : "?view=" + next));
-    setView(next);
+  const back = () => {
+    if (window.history.state?.projectView) window.history.back();
+    else projects.open(projectId);
   };
   const header = (
     <header className="sessions-heading projects-heading">
+      <ShowSidebar />
       {!props.wide && (
         <button className="plain-icon-button" aria-label="Chats menu" onClick={props.onShowChats}><Icon name="menu" /></button>
       )}
-      {project ? <ProjectTitle basePath={props.basePath} project={project} /> : <h1>Projects</h1>}
-      <span className="spacer" />
-      {!projects.loaded && projects.projects.length > 0 && <span role="status">Showing saved projects</span>}
-      {project && projects.loaded && (
-        <div className="project-switch" role="group" aria-label="Project view">
-          {!project.archived && <button aria-pressed={view === "coordinator"} onClick={() => show("coordinator")}>Coordinator</button>}
-          <button aria-pressed={view === "sessions"} onClick={() => show("sessions")}>Sessions <span>{project.sessions.length}</span></button>
-          <button aria-pressed={view === "usage"} onClick={() => show("usage")}>Usage</button>
-        </div>
-      )}
-      {project && projects.loaded && (
-        <button className="pill-button quiet project-archive" title={archive} aria-label={archive} disabled={projects.pending}
-          onClick={() => projects.archive(project)}>
-          <Icon name={project.archived ? "history" : "archive"} size={15} /><span>{project.archived ? "Restore" : "Archive"}</span>
+      {project ? <>
+        {project.archived ? <a href={projectPath(props.basePath)} className="projects-back" aria-label="All projects" onClick={event => {
+          if (!followInApp(event.nativeEvent)) return;
+          event.preventDefault();
+          projects.open(null);
+        }}><Icon name="chevronLeft" size={15} /><span>Projects</span></a>
+          : <button className="plain-icon-button" aria-label="Back to project" onClick={back}><Icon name="chevronLeft" size={17} /></button>}
+        <h1 title={project.name}><ProjectIcon icon={project.icon} size={17} /><span>{project.name}</span></h1>
+        <span className="project-subpage">{view === "usage" ? "Usage" : "Sessions"}</span>
+        <span className="spacer" />
+        {view === "sessions" && <button className="plain-icon-button" title="Usage" aria-label="Usage"
+          onClick={() => projects.open(project.id, "usage")}><Icon name="chart" size={17} /></button>}
+        <ProjectCog project={project} />
+      </> : <>
+        <h1>Projects</h1>
+        <span className="spacer" />
+        {!projects.loaded && projects.projects.length > 0 && <span role="status">Showing saved projects</span>}
+        {!projectId && projects.loaded && (
+          <button className="pill-button primary" onClick={() => projects.create()} disabled={projects.pending}>
+            <Icon name="plus" size={15} />New project
+          </button>
+        )}
+        <button className="plain-icon-button" aria-label="Close projects" title="Close projects" onClick={props.onClose}>
+          <Icon name="close" size={18} />
         </button>
-      )}
-      {!projectId && projects.loaded && (
-        <button className="pill-button primary" onClick={() => projects.create()} disabled={!projects.loaded || projects.pending}>
-          <Icon name="plus" size={15} />New project
-        </button>
-      )}
-      <button className="plain-icon-button" aria-label="Close projects" title="Close projects" onClick={props.onClose}>
-        <Icon name="close" size={18} />
-      </button>
+      </>}
     </header>
   );
   const failure = projects.error && (
@@ -74,6 +76,11 @@ export function ProjectsPage({ route, conversation, onLeaveCoordinator, ...props
       {projects.error} <button className="link" onClick={projects.refresh}>Try again</button>
     </div>
   );
+  if (project && projects.loaded && view === "settings") {
+    return <section className="sessions-page" aria-label="Project settings">
+      <ProjectSettings project={project} onClose={back} />
+    </section>;
+  }
   if (project && projects.loaded && view === "usage") {
     return <section className="sessions-page" aria-label="Project usage">
       {header}
@@ -85,11 +92,10 @@ export function ProjectsPage({ route, conversation, onLeaveCoordinator, ...props
     return <SessionsPage {...props} key={project.id} project={project}
       header={<>{header}{failure}<ProjectActions project={project} /></>} />;
   }
-  if (project) {
-    return <section className="sessions-page" aria-label="Project coordinator">
-      {header}
+  if (project && view === "coordinator") {
+    return <section className="project-home" aria-label="Project coordinator">
       {failure}
-      <CoordinatorHome {...props} project={project} onOpenList={() => show("sessions")} onLeave={onLeaveCoordinator}>
+      <CoordinatorHome {...props} project={project} onLeave={onLeaveCoordinator}>
         {conversation}
       </CoordinatorHome>
     </section>;
@@ -105,18 +111,15 @@ export function ProjectsPage({ route, conversation, onLeaveCoordinator, ...props
   );
 }
 
-function CoordinatorHome({ project, children, workbench, asking, onOpenList, onSelect, onAction, onLeave }: SessionsPageProps & {
-  project: Project; children: ReactNode; onOpenList: () => void; onLeave: () => void;
+function CoordinatorHome({ project, children, onLeave, ...props }: SessionsPageProps & {
+  project: Project; children: ReactNode; onLeave: () => void;
 }) {
   const projects = useProjects();
-  const { seen } = useChatListStore();
-  const { menu, showMenu } = useChatRowMenu(onAction);
-  const now = useClock(30_000);
+  const { workbench } = props;
   const lead = project.coordinator;
   const { selection, openHostId, hostsPhase, isSending } = workbench;
-  const members = workbench.recentChats.filter(entry => projects.of(projectRef(entry))?.id === project.id);
-  const coordinator = lead && members.find(({ host, session }) => host.hostId === lead.hostId && session.sessionId === lead.sessionId);
-  const others = members.filter(entry => entry !== coordinator);
+  const coordinator = lead && workbench.recentChats.find(({ host, session }) =>
+    host.hostId === lead.hostId && session.sessionId === lead.sessionId);
   const ready = projects.loaded && hostsPhase === "loaded";
   const selected = lead
     ? openHostId === lead.hostId && selection?.kind === "chat" && selection.sessionId === lead.sessionId
@@ -136,61 +139,22 @@ function CoordinatorHome({ project, children, workbench, asking, onOpenList, onS
     else workbench.newChat(null, project.id, true);
   }, [ready, isSending, lead, coordinator, selected, destination, project.id, workbench, onLeave, selection]);
 
-  return <div className="project-workspace">
-    {selected && projects.loaded ? children : <div className="sessions-empty" role="status">
-      {hostsPhase === "failed" ? workbench.failure : ready && lead && !coordinator && !isSending
-        ? "The coordinator isn’t in this machine’s session list. Check its connection in Settings."
-        : "Opening coordinator…"}
-    </div>}
-    <aside className="project-rail" aria-label="Other project sessions">
-      <div className="project-rail-header">
-        <button className="link" onClick={onOpenList} disabled={!projects.loaded}>Sessions <Icon name="chevronRight" size={13} /></button>
-        <span className="spacer" />
-        <button className="plain-icon-button" title="Add sessions" aria-label="Add sessions"
-          disabled={!projects.loaded || projects.pending} onClick={() => projects.add(project)}><Icon name="plus" size={16} /></button>
-        <button className="plain-icon-button" title="New session" aria-label="New session"
-          disabled={!projects.loaded || projects.pending} onClick={() => projects.start(project)}><Icon name="compose" size={16} /></button>
+  return <ProjectWorkspace {...props} project={project}>
+    {selected && projects.loaded ? children : <>
+      <header className="layer-bar top">
+        <ShowSidebar />
+        {!props.wide && <button className="plain-icon-button" aria-label="Chats menu" onClick={props.onShowChats}><Icon name="menu" /></button>}
+        <ProjectLink className="conversation-project" project={project} />
+        <h1 className="conversation-title">Coordinator</h1>
+        <WorkspaceControls />
+      </header>
+      <div className="sessions-empty" role="status">
+        {hostsPhase === "failed" ? workbench.failure : ready && lead && !coordinator && !isSending
+          ? "The coordinator isn’t in this machine’s session list. Check its connection in Settings."
+          : "Opening coordinator…"}
       </div>
-      {others.length === 0 && ready && <p>Start a session or add one to this project.</p>}
-      {others.slice(0, 50).map(entry => {
-        const { host, session } = entry;
-        const title = chatTitle(session);
-        return <div className="project-member-row" key={host.hostId + "/" + session.sessionId}
-          onContextMenu={event => { event.preventDefault(); showMenu(entry, event.clientX, event.clientY); }}>
-          <button className="project-member" onClick={() => onSelect(host.hostId, session.sessionId)} title={title}>
-            <span>{title}</span>
-            <SessionMarker activity={sessionActivity(entry, asking)} unread={seen.isUnseen(entry)}
-              fallback={<small>{shortAge(lastActivity(session), now)}</small>} />
-          </button>
-          <ChatActionsButton entry={entry} showMenu={showMenu} />
-        </div>;
-      })}
-      {others.length > 50 && <button className="link" onClick={onOpenList}>Show all {members.length} sessions</button>}
-    </aside>
-    {menu}
-  </div>;
-}
-
-function ProjectTitle({ project, basePath }: { project: Project; basePath: string }) {
-  const projects = useProjects();
-  const pin = project.pinned ? "Unpin project" : "Pin project";
-  return (
-    <>
-      <a href={projectPath(basePath)} className="projects-back" aria-label="All projects" onClick={event => {
-        if (!followInApp(event.nativeEvent)) return;
-        event.preventDefault();
-        projects.open(null);
-      }}>
-        <Icon name="chevronLeft" size={15} /><span>Projects</span>
-      </a>
-      <h1 title={project.name}><ProjectIcon icon={project.icon} size={17} /><span>{project.name}</span></h1>
-      {!project.archived && (
-        <button className="plain-icon-button" title={pin} aria-label={pin} disabled={!projects.loaded || projects.pending} onClick={() => projects.pin(project)}>
-          <Icon name={project.pinned ? "pinFill" : "pin"} size={16} />
-        </button>
-      )}
-    </>
-  );
+    </>}
+  </ProjectWorkspace>;
 }
 
 function ProjectActions({ project }: { project: Project }) {
@@ -205,9 +169,6 @@ function ProjectActions({ project }: { project: Project }) {
           <button className="pill-button" onClick={() => projects.add(project)} disabled={!projects.loaded || projects.pending}>
             <Icon name="plus" size={15} />Add sessions
           </button>
-          <span className="spacer" />
-          <button className="plain-icon-button" title="Edit project" aria-label="Edit project" disabled={!projects.loaded || projects.pending}
-            onClick={() => projects.edit(project)}><Icon name="pencil" size={16} /></button>
         </>}
       </div>
       {project.instructions && (

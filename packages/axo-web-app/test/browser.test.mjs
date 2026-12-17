@@ -595,14 +595,14 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.addInitScript(mockDictation, { text: "and check the logs", needsDownload: true });
     await page.goto(`${appUrl}/__tests__/chat`, { waitUntil: "networkidle" });
     const chats = page.getByRole("navigation", { name: "Chats" });
-    // Chats in groups, as on the Mac: Active (the one a minute old), then Earlier by last activity,
-    // each with how long ago. Chats only: a bare terminal Session is not a chat.
+    // One recent-first list. A bare terminal session is not a chat.
     assert.equal(await chats.getByRole("button", { name: "Apps", exact: true }).count(), 0, "no Apps action without an apps API");
     const recent = chats.locator(".chat-list");
     const group = (name) => chats.getByRole("region", { name });
     await expect(recent.getByRole("button", { name: /^Old idea/ }));
-    assert.deepEqual(await group("Active").locator(".chat-row-name").allTextContents(), ["Browser Agent"]);
-    assert.deepEqual(await group("Earlier").locator(".chat-row-name").allTextContents(), ["Plan the week", "Old idea"]);
+    assert.equal(await group("Active").count(), 0);
+    assert.equal(await group("Earlier").count(), 0);
+    assert.deepEqual(await group("Sessions").locator(".chat-row-name").allTextContents(), ["Browser Agent", "Plan the week", "Old idea"]);
     assert.deepEqual(await recent.locator(".chat-row-age").allTextContents(), ["1m", "2h", "3w"]);
     // Pinning puts a chat on top, from its pin under the pointer or from its menu, and the pin is kept.
     await recent.getByRole("button", { name: /^Old idea/ }).hover();
@@ -613,7 +613,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.getByRole("menuitem", { name: "Pin to the top" }).click();
     await page.mouse.move(0, 0);
     assert.deepEqual(await group("Pinned").locator(".chat-row-name").allTextContents(), ["Old idea", "Plan the week"], "in the order pinned");
-    assert.equal(await group("Earlier").count(), 0);
+    assert.deepEqual(await group("Sessions").locator(".chat-row-name").allTextContents(), ["Browser Agent"]);
     await shot("pinned-chats");
     assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("sidebar.pinnedSessions.v1")).length), 2);
     await recent.getByRole("button", { name: /^Plan the week/ }).click({ button: "right" });
@@ -621,7 +621,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await recent.getByRole("button", { name: "Unpin Old idea" }).click();
     await page.mouse.move(0, 0);
     assert.equal(await group("Pinned").count(), 0);
-    assert.deepEqual(await group("Earlier").locator(".chat-row-name").allTextContents(), ["Plan the week", "Old idea"]);
+    assert.deepEqual(await group("Sessions").locator(".chat-row-name").allTextContents(), ["Browser Agent", "Plan the week", "Old idea"]);
     assert.equal(await page.getByText("Standalone Shell").count(), 0);
     assert.equal(await chats.getByRole("button", { name: "browser-project", exact: true }).count(), 0, "no folder tree");
     await shot("recent-chats");
@@ -973,8 +973,8 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await listening.getByRole("button", { name: "Send" }).click();
     await expect(page.getByText("Done with: and check the logs", { exact: true }));
     assert.deepEqual(prompts[2], { sessionId: sid(2), text: "and check the logs" });
-    // The new chat is Active, and in the URL.
-    await expect(group("Active").getByRole("button", { name: /^Session 2/ }));
+    // The new chat appears in Sessions and in the URL.
+    await expect(group("Sessions").getByRole("button", { name: /^Session 2/ }));
     assert.equal(new URL(page.url()).pathname, `/__tests__/chat/${hostId}/${sid(2)}`);
 
     // Search across folders and titles without taking focus from the query.
@@ -1116,11 +1116,12 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     const settingsButton = chats.getByRole("button", { name: "Settings", exact: true });
     const sections = preferences.getByRole("navigation", { name: "Settings sections" });
     const chatSettings = sections.getByRole("button", { name: "Chats" });
-    const activeFor = preferences.getByRole("combobox", { name: "Active for" });
+    const sessionLimit = preferences.getByRole("combobox", { name: "Session limit" });
     await settingsButton.click();
     await preferences.getByRole("radio", { name: "Dark" }).check();
     await chatSettings.click();
-    await activeFor.selectOption("10");
+    assert.equal(await preferences.getByRole("combobox", { name: "Active for" }).count(), 0);
+    await sessionLimit.selectOption("10");
     await page.keyboard.press("Escape");
     await preferences.waitFor({ state: "hidden" });
     await page.reload({ waitUntil: "networkidle" });
@@ -1129,8 +1130,8 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await preferences.getByRole("radio", { name: "System" }).check();
     await page.setViewportSize({ width: 375, height: 667 });
     await chatSettings.click();
-    assert.equal(await activeFor.inputValue(), "10");
-    await activeFor.selectOption("3");
+    assert.equal(await sessionLimit.inputValue(), "10");
+    await sessionLimit.selectOption("50");
     assert.ok(await sections.evaluate(nav => nav.scrollWidth <= nav.clientWidth));
     await sections.getByRole("button", { name: "Machines" }).click();
     assert.ok(await machines.evaluate(el => el.scrollWidth <= el.clientWidth));

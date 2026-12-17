@@ -20,6 +20,7 @@ export function projectPath(base: string, id?: string | null): string {
   return id ? root + encodeURIComponent(id) + "/" : root;
 }
 
+export type ProjectView = "sessions" | "settings" | "usage";
 export type Directory = { kind: "sessions" } | { kind: "projects"; id: string | null };
 const projectRoute = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/new)?\/?$/;
 
