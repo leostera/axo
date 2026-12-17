@@ -21,14 +21,9 @@ export function branchHistory(snapshot: BranchSnapshot, session: Session) {
   }];
   const current = entries.find(entry => same(entry, session));
   const branches = entries.filter(entry => !entry.version);
-  const versions = entries.filter(entry => entry.version);
+  const versions = entries.filter(entry => entry.version && entry.branchId === current?.branchId);
   const numbers = new Map<BranchEntry, number>();
-  const counts = new Map<string, number>();
-  for (const entry of versions) {
-    const number = (counts.get(entry.branchId) ?? 0) + 1;
-    counts.set(entry.branchId, number);
-    numbers.set(entry, number);
-  }
+  versions.forEach((entry, i) => numbers.set(entry, i + 1));
   const active = branches.find(entry => entry.branchId === current?.branchId);
   const parent = (entry: BranchEntry) => entry.parent && entries.find(other => same(other, entry.parent!));
   const title = (entry: BranchEntry) => {
@@ -45,7 +40,7 @@ export function branchHistory(snapshot: BranchSnapshot, session: Session) {
     if (child.parent && same(child.parent, session)) at(child.parent.cursor).forks.push(child);
   }
   for (const version of versions.reverse()) {
-    if (active && same(active, session) && version.branchId === active.branchId) at(version.keep ?? 0).history.push(version);
+    if (active && same(active, session)) at(version.keep ?? 0).history.push(version);
   }
   return { branches, versions, active, current, parent, title, splits };
 }

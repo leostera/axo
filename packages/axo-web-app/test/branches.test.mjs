@@ -38,6 +38,17 @@ async function open(t, phone, transcripts, sessions, branches, hosts) {
   return { page, cloud, errors, url, shot };
 }
 
+async function openPicker(page, name) {
+  const button = page.locator(".conversation-header").getByRole("button", { name, exact: true });
+  await button.waitFor();
+  assert.equal((await button.innerText()).trim(), "", name + " is icon-only");
+  assert.equal(await button.locator("svg").count(), 1, name + " uses a single icon");
+  await button.click();
+  const menu = page.getByRole("menu", { name, exact: true });
+  await menu.waitFor();
+  return menu;
+}
+
 const options = { skip: !existsSync(chromePath) && "Chrome/Chromium is required", timeout: 60_000 };
 for (const phone of [false, true]) test("Branch at a message, edit, follow history, restore and backtrack on " + (phone ? "phone" : "desktop"), options, async t => {
   const transcripts = new Map([[sid(1), [...original]]]);
@@ -88,9 +99,11 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
     await menu.waitFor();
   };
   await page.goto(url(1));
-  const picker = page.getByRole("button", { name: "Branches" });
+  const picker = page.getByRole("button", { name: "Branches", exact: true });
+  const versions = page.getByRole("button", { name: "Versions", exact: true });
   await reply.getByRole("button", { name: "More actions" }).waitFor();
   assert.equal(await picker.count(), 0);
+  assert.equal(await versions.count(), 0);
   await input.fill("Unsent draft");
   await actions(reply);
   await shot("menu");
@@ -102,7 +115,8 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   await dialog.getByText("Create fork").click();
   const origin = page.getByRole("link", { name: /Forked from/ });
   await origin.waitFor();
-  await picker.getByText("2", { exact: true }).waitFor();
+  await picker.waitFor();
+  assert.equal(await versions.count(), 0);
   assert.equal(page.url(), url(2));
   assert.deepEqual(calls[0].at, point(2));
   assert.equal(calls[0].name, fork.name);
@@ -130,6 +144,13 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   assert.equal(calls[1].text, "Use the original frame instead.");
   assert.equal(await input.inputValue(), "Unsent draft");
   assert.deepEqual(await pins(), [sid(3)]);
+  const branches = await openPicker(page, "Branches");
+  assert.equal(await branches.getByRole("menuitem").count(), 2, "Only the two active branches are listed");
+  await branches.getByRole("menuitem", { name: /Compare in FFmpeg/ }).click();
+  await origin.waitFor();
+  assert.equal(page.url(), url(2) + "#at-2");
+  assert.equal(await versions.count(), 0, "The fork has no versions of its own");
+  await origin.click();
   await page.getByRole("link", { name: "Previous version" }).click();
   const restore = page.getByRole("button", { name: "Restore version" });
   await restore.waitFor();
@@ -144,8 +165,10 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   assert.equal(page.url(), url(1) + "#at-2");
   assert.equal(await page.getByText("Later native activity").count(), 0);
   await user.getByRole("button", { name: "More actions" }).waitFor();
-  await picker.click();
-  await page.getByRole("menuitem", { name: /Before edit/ }).waitFor();
+  const history = await openPicker(page, "Versions");
+  await history.getByRole("menuitem", { name: /Before edit/ }).waitFor();
+  assert.equal(await history.getByRole("menuitem").count(), 1, "Versions excludes active branches");
+  assert.equal(await history.getByText(fork.name).count(), 0);
   await shot("history");
   await page.keyboard.press("Escape");
   await restore.click();
@@ -180,7 +203,8 @@ test("A split link loads older pages, and a saved version refuses a mismatched t
   assert.equal(await page.getByRole("button", { name: "Branches" }).count(), 0, "A saved version is not a second branch");
   const bounds = await link.boundingBox();
   assert.ok(bounds.y > 0 && bounds.y < 750, "A deep link lands at its split");
-  await link.click();
+  const history = await openPicker(page, "Versions");
+  await history.getByRole("menuitem", { name: /Before backtrack/ }).click();
   await page.getByText(/The saved transcript has changed/).waitFor();
   assert.equal(await page.getByRole("button", { name: "Restore version" }).isDisabled(), true);
   assert.equal(await page.locator(".user-message").count(), 0);

@@ -87,7 +87,7 @@ function BranchLink({ scope, entry, cursor, close, children }: {
 }
 
 function BranchList({ scope, split, entries, label, children }: {
-  scope: Scope; split?: number; entries?: BranchEntry[]; label?: string; children: ReactNode;
+  scope: Scope; split?: number; entries: BranchEntry[]; label?: string; children: ReactNode;
 }) {
   const [position, open] = useState<Position | null>(null);
   const { history, workbench } = scope;
@@ -104,22 +104,27 @@ function BranchList({ scope, split, entries, label, children }: {
     </BranchLink>;
   };
   return <>
-    <button type="button" className={entries ? undefined : "branch-picker"} aria-label={label} aria-haspopup="menu" aria-expanded={!!position}
+    <button type="button" className={label ? "circle-button" : undefined} title={label} aria-label={label} aria-haspopup="menu" aria-expanded={!!position}
       onClick={e => open(position ? null : below(e.currentTarget, true))}>{children}</button>
-    {position && <Menu label="Choose a branch" position={position} close={close}>
-      <h3>{entries ? "At this message" : "Branches"}</h3>
-      {(entries ?? history.branches).map(row)}
-      {!entries && history.versions.length > 0 && <><hr /><h3>Previous versions</h3>{history.versions.map(row)}</>}
+    {position && <Menu label={label ?? "At this message"} position={position} close={close}>
+      <h3>{label ?? "At this message"}</h3>
+      {entries.map(row)}
     </Menu>}
   </>;
 }
 
 export function BranchPicker() {
   const scope = useContext(BranchContext);
-  if (!scope || scope.history.branches.length < 2) return null;
-  return <BranchList scope={scope} label="Branches">
-    <Icon name="branch" size={16} /><span>Branches</span><b>{scope.history.branches.length}</b><Icon name="chevronDown" size={13} />
-  </BranchList>;
+  if (!scope) return null;
+  const { branches, versions } = scope.history;
+  return <>
+    {branches.length > 1 && <BranchList scope={scope} entries={branches} label="Branches">
+      <Icon name="branch" />
+    </BranchList>}
+    {versions.length > 0 && <BranchList scope={scope} entries={versions} label="Versions">
+      <Icon name="history" />
+    </BranchList>}
+  </>;
 }
 
 export function BranchTrails({ split }: { split: Split }) {
