@@ -216,10 +216,10 @@ struct PendingPromptView: View {
   }
 }
 
-/// A message Pi took while busy and has not started on, as the log holds it (RFD0033): the user's
-/// bubble, dimmed, saying when Pi takes it: next, at its next step, or once the turn ends.
+/// A command already accepted by the host is read-only while the agent finishes its work.
 struct QueuedPromptView: View {
   let prompt: QueuedPrompt
+  @State private var expanded = false
 
   static func label(_ delivery: PromptDelivery) -> String {
     switch delivery {
@@ -237,29 +237,33 @@ struct QueuedPromptView: View {
     }
   }
 
-  var body: some View {
-    VStack(alignment: .trailing, spacing: 12) {
-      if !prompt.attachments.isEmpty {
-        Text(prompt.attachments.map { "📎 \($0)" }.joined(separator: "\n"))
-          .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-      }
-      if !prompt.text.isEmpty {
-        Text(prompt.text)
-          .font(.body).textSelection(.enabled)
-          .padding(.horizontal, 17).padding(.vertical, 13)
-          .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 23))
-          .overlay(RoundedRectangle(cornerRadius: 23).stroke(Color.blue.opacity(0.24), lineWidth: 0.5))
-          .padding(.leading, 48)
-          .opacity(0.85)
-      }
-      HStack(spacing: 4) {
-        Image(systemName: Self.icon(prompt.delivery))
-        Text(Self.label(prompt.delivery))
-      }
-      .font(.caption).foregroundStyle(.secondary)
+  private var status: String {
+    switch prompt.delivery {
+    case .interrupt: "Interrupting"
+    case .steer: "Steering"
+    case .followUp: "On host"
     }
-    .frame(maxWidth: .infinity, alignment: .trailing)
-    .accessibilityElement(children: .combine)
+  }
+
+  var body: some View {
+    let files = prompt.attachments.joined(separator: ", ")
+    let message = prompt.text.isEmpty ? files : prompt.text
+    Button { expanded.toggle() } label: {
+      HStack(spacing: 0) {
+        Image(systemName: Self.icon(prompt.delivery)).font(.footnote).foregroundStyle(.secondary).frame(width: 36)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(message).font(.subheadline).lineLimit(expanded ? nil : 1)
+          if !prompt.text.isEmpty && !files.isEmpty {
+            Label(files, systemImage: "paperclip").font(.caption).lineLimit(expanded ? nil : 1)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        Text(status).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+      }
+      .frame(minHeight: 44).contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("\(status), \(message)")
+    .accessibilityHint(Self.label(prompt.delivery))
     .accessibilityIdentifier("queuedPrompt")
   }
 }

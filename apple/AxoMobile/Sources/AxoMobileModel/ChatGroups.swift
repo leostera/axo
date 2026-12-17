@@ -8,8 +8,7 @@ import Observation
 public enum ChatGroup: Int, CaseIterable, Comparable, Sendable {
   /// Pinned chats, in the order they were pinned.
   case pinned
-  /// Chats working or waiting on the person, active in the last few minutes, or with activity
-  /// not yet seen.
+  /// Chats working, waiting on the person or active in the last few minutes.
   case active
   /// Everything else.
   case earlier
@@ -173,13 +172,12 @@ public enum ChatUnseenMarker: String, Codable, CaseIterable, Identifiable, Senda
   public var showsBold: Bool { self == .dotAndBold || self == .bold }
 }
 
-/// How the list groups chats, from Settings › Chats, saved on this phone. The defaults are the
-/// Mac's; Earlier starts open with every chat, as the Mac lists it.
+/// Settings › Chats, saved on this device. The sidebar limits Earlier to the available space.
 public struct ChatGroupingSettings: Codable, Equatable, Sendable {
   public static let activeWindowChoices = [1, 3, 5, 10, 15, 30, 60]
   public static let regroupIntervalChoices = [10, 30, 60, 300]
-  /// How many Earlier chats show before "Show all"; nil is every one.
-  public static let earlierLimitChoices: [Int?] = [nil, 5, 10, 20, 50]
+  public static let maxEarlier = 50
+  public static let earlierLimitChoices: [Int?] = [5, 10, 20, maxEarlier]
 
   public var activeWindowMinutes = 3
   public var regroupIntervalSeconds = 30
@@ -190,7 +188,7 @@ public struct ChatGroupingSettings: Codable, Equatable, Sendable {
   public var showsGroupTitles = true
   /// Whether Earlier starts folded away under its title.
   public var earlierCollapsed = false
-  /// How many Earlier chats show before "Show all"; nil shows every one.
+  /// Older settings stored nil for "All". Use the sidebar maximum for that setting.
   public var earlierLimit: Int?
 
   public init() {}
@@ -206,14 +204,15 @@ public struct ChatGroupingSettings: Codable, Equatable, Sendable {
     activeWindowMinutes = min(max(value(.activeWindowMinutes, defaults.activeWindowMinutes), 1), 24 * 60)
     regroupIntervalSeconds = min(max(value(.regroupIntervalSeconds, defaults.regroupIntervalSeconds), 5), 3_600)
     unseenMarker = value(.unseenMarker, defaults.unseenMarker)
-    pinnedOrder = value(.pinnedOrder, defaults.pinnedOrder)
+    let pinned = value(.pinnedOrder, defaults.pinnedOrder)
+    pinnedOrder = ChatRowOrder.forPinned.contains(pinned) ? pinned : defaults.pinnedOrder
     let active = value(.activeOrder, defaults.activeOrder)
     activeOrder = Self.groupOrderOrDefault(active, defaults.activeOrder)
     earlierOrder = Self.groupOrderOrDefault(value(.earlierOrder, defaults.earlierOrder), defaults.earlierOrder)
     showsGroupTitles = value(.showsGroupTitles, defaults.showsGroupTitles)
     earlierCollapsed = value(.earlierCollapsed, defaults.earlierCollapsed)
     let limit: Int? = value(.earlierLimit, nil)
-    earlierLimit = limit.flatMap { $0 > 0 ? min($0, 1_000) : nil }
+    earlierLimit = limit.flatMap { $0 > 0 ? min($0, Self.maxEarlier) : nil }
   }
 
   private static func groupOrderOrDefault(_ order: ChatRowOrder, _ fallback: ChatRowOrder) -> ChatRowOrder {
@@ -227,6 +226,24 @@ public struct ChatGroupingSettings: Codable, Equatable, Sendable {
   public var storedValue: Data? { try? JSONEncoder().encode(self) }
 
   public var activeWindow: Int64 { Int64(activeWindowMinutes) * 60 }
+
+  public var earlierCap: Int {
+    get { min(Self.maxEarlier, max(1, earlierLimit ?? Self.maxEarlier)) }
+    set { earlierLimit = min(Self.maxEarlier, max(1, newValue)) }
+  }
+
+  /// Hiding the header also hides its disclosure control. Always reveal the rows in that case.
+  public func earlierFolded(override: Bool?) -> Bool {
+    showsGroupTitles && (override ?? earlierCollapsed)
+  }
+
+  /// Reserve a row for Show all only when something would be hidden.
+  public func earlierRowLimit(slots: Int?, count: Int) -> Int {
+    guard let slots else { return earlierCap }
+    let available = max(0, slots)
+    let overflow = count > min(available, earlierCap)
+    return min(earlierCap, max(0, available - (overflow ? 1 : 0)))
+  }
 }
 
 // MARK: - Grouping
@@ -265,12 +282,14 @@ public enum ChatGrouping {
   /// do not change a chat's group.
   public static func group(
     of entry: ChatMenuEntry, pins: ChatPins, seen: ChatSeen, now: Int64,
-    settings: ChatGroupingSettings = .init(), asking: Set<SessionID> = [], keepingActive: ChatMenuEntry.Key? = nil
+    settings: ChatGroupingSettings = .init(), asking: Set<ChatMenuEntry.Key> = [], keepingActive: ChatMenuEntry.Key? = nil
   ) -> ChatGroup {
     let session = entry.session
     if pins.contains(session.sessionId) { return .pinned }
-    if keepingActive == entry.key { return .active }
-    if session.status == .working || session.status == .needsAttention || asking.contains(session.sessionId) {
+    if asking.contains(entry.key) { return .active }
+    // An offline machine can retain a stale working status until it next connects.
+    if entry.host.status == .online &&
+      (keepingActive == entry.key || session.status == .working || session.status == .needsAttention) {
       return .active
     }
     if now - lastActivity(of: session) < settings.activeWindow { return .active }
@@ -280,7 +299,7 @@ public enum ChatGrouping {
   /// The chats in their groups, top to bottom; a group without chats is left out.
   public static func sections(
     _ entries: [ChatMenuEntry], pins: ChatPins, seen: ChatSeen, now: Int64,
-    settings: ChatGroupingSettings = .init(), asking: Set<SessionID> = [], keepingActive: ChatMenuEntry.Key? = nil
+    settings: ChatGroupingSettings = .init(), asking: Set<ChatMenuEntry.Key> = [], keepingActive: ChatMenuEntry.Key? = nil
   ) -> [ChatGroupSection] {
     let byGroup = Dictionary(grouping: entries) {
       group(of: $0, pins: pins, seen: seen, now: now, settings: settings, asking: asking, keepingActive: keepingActive)
@@ -307,8 +326,8 @@ public enum ChatGrouping {
     var heldGroup: [ChatMenuEntry.Key: ChatGroup] = [:]
     for section in held { for entry in section.chats { heldGroup[entry.key] = section.group } }
     func placement(_ key: ChatMenuEntry.Key) -> ChatGroup? {
-      guard let (_, liveGroup) = liveByKey[key] else { return nil }
-      if liveGroup == .pinned { return .pinned }
+      guard let (entry, liveGroup) = liveByKey[key] else { return nil }
+      if liveGroup == .pinned || entry.host.status != .online { return liveGroup }
       guard let group = heldGroup[key], group != .pinned else { return liveGroup }
       return group
     }
@@ -318,7 +337,7 @@ public enum ChatGrouping {
         members = live.first { $0.group == .pinned }?.chats ?? []
       } else {
         let fresh = live.first { $0.group == group }?.chats.filter {
-          heldGroup[$0.key] == nil || heldGroup[$0.key] == .pinned
+          heldGroup[$0.key] != group && placement($0.key) == group
         } ?? []
         let kept = held.first { $0.group == group }?.chats.compactMap { entry in
           placement(entry.key) == group ? liveByKey[entry.key]?.0 : nil
@@ -390,6 +409,13 @@ public final class ChatListPreferences {
 
   public func togglePin(_ id: SessionID) {
     pins.toggle(id)
+    defaults.set(pins.storedValue, forKey: Key.pins)
+  }
+
+  /// Follow an edited session without sending its pin to the end of the list.
+  public func replacePin(_ previous: SessionID, with next: SessionID) {
+    guard previous != next, pins.contains(previous) else { return }
+    pins = ChatPins(pins.ids.map { $0 == previous ? next : $0 })
     defaults.set(pins.storedValue, forKey: Key.pins)
   }
 

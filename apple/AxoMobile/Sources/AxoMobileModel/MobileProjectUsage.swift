@@ -35,6 +35,7 @@ public struct UsageSummary {
   public let expected: Int
   private var tokenSessions = 0
   private var costSessions = 0
+  private var hasPartialPrices = false
 
   public init(rows: some Sequence<ProjectUsageRow>, expected: Int) {
     self.expected = expected
@@ -43,6 +44,7 @@ public struct UsageSummary {
       available += 1
       if usage.reportsTokens { tokenSessions += 1 }
       if usage.reportsCost { costSessions += 1 }
+      if usage.pricedMessages > 0 && usage.pricedMessages < usage.assistantMessages { hasPartialPrices = true }
       if !usage.complete { unfinished += 1 }
       inherited += row.inherited
       messages += usage.messages
@@ -61,7 +63,7 @@ public struct UsageSummary {
 
   public var partial: Bool { available < expected || unfinished > 0 }
   public var tokens: Coverage { coverage(tokenSessions) }
-  public var cost: Coverage { coverage(costSessions) }
+  public var cost: Coverage { hasPartialPrices ? .partial : coverage(costSessions) }
 
   private func coverage(_ sessions: Int) -> Coverage {
     if sessions == 0 { return .unknown }
@@ -74,6 +76,7 @@ public final class MobileProjectUsage {
   private(set) var rows = [ProjectSession: ProjectUsageRow]()
   private var loadedRevision: Int?
   public private(set) var loading = false
+  public private(set) var updatedAt: Date?
   public private(set) var error: String?
   private var read = UUID()
 
@@ -92,6 +95,7 @@ public final class MobileProjectUsage {
       read = UUID()
       loading = false
       loadedRevision = nil
+      updatedAt = nil
       rows = [:]
       error = "Project unavailable."
       return
@@ -117,10 +121,11 @@ public final class MobileProjectUsage {
     error = nil
     rows = [:]
     loadedRevision = revision
+    updatedAt = nil
     defer {
       if token == read {
         loading = false
-        if !current() { rows = [:]; error = nil }
+        if !current() { rows = [:]; error = nil; updatedAt = nil }
       }
     }
     var pending = project.sessions
@@ -152,6 +157,7 @@ public final class MobileProjectUsage {
             }
             rows[row.session] = row
           }
+          updatedAt = .now
           if offset + batch.count < pending.count || !next.isEmpty {
             try await Task.sleep(until: resume, clock: .continuous)
           }

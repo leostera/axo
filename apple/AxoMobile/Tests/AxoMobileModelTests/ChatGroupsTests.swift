@@ -8,16 +8,18 @@ final class ChatGroupsTests: XCTestCase {
   private let now: Int64 = 1_800_000_000
   private let hostID = UUID()
 
-  private func entry(_ id: UInt32, name: String? = nil, ago: Int64, status: String = "ready", createdAgo: Int64? = nil)
+  private func entry(_ id: UInt32, name: String? = nil, ago: Int64, status: String = "ready", createdAgo: Int64? = nil,
+                     on machine: UUID? = nil, online: Bool = true)
     -> ChatMenuEntry
   {
+    let hostID = machine ?? self.hostID
     let created = now - (createdAgo ?? ago)
     let session = try! JSONDecoder().decode(RemoteSession.self, from: Data("""
       {"hostId":"\(hostID.uuidString)","sessionId":"\(SessionID.fixture(id))","name":"\(name ?? "S\(id)")",
       "hasAgent":true,"status":"\(status)","shells":[],"layout":null,"updatedAt":"2026-01-01T00:00:00Z",
       "lastMessageAt":\(now - ago),"createdAt":\(created)}
       """.utf8))
-    let host = RemoteHost(ClientHost(hostId: hostID, hostGeneration: UUID(), label: "Studio", online: true), sessions: [session])
+    let host = RemoteHost(ClientHost(hostId: hostID, hostGeneration: UUID(), label: "Studio", online: online), sessions: [session])
     return ChatMenuEntry(host: host, session: session)
   }
 
@@ -73,6 +75,44 @@ final class ChatGroupsTests: XCTestCase {
     XCTAssertEqual(ChatGroupingSettings(storedValue: settings.storedValue), settings, "round trips")
   }
 
+  func testEarlierUsesTheAvailableHeightAndReservesShowAllOnlyOnOverflow() {
+    var settings = ChatGroupingSettings()
+    XCTAssertEqual(settings.earlierCap, 50)
+    XCTAssertEqual(settings.earlierRowLimit(slots: nil, count: 900), 50)
+    XCTAssertEqual(settings.earlierRowLimit(slots: 5, count: 5), 5)
+    XCTAssertEqual(settings.earlierRowLimit(slots: 5, count: 6), 4)
+    XCTAssertEqual(settings.earlierRowLimit(slots: 1, count: 2), 0)
+    XCTAssertEqual(settings.earlierRowLimit(slots: -1, count: 20), 0)
+    settings.earlierCap = 10
+    XCTAssertEqual(settings.earlierRowLimit(slots: 10, count: 11), 9)
+    XCTAssertEqual(settings.earlierRowLimit(slots: 11, count: 11), 10)
+    XCTAssertEqual(settings.earlierRowLimit(slots: 90, count: 100), 10)
+    let legacy = ChatGroupingSettings(storedValue: Data(#"{"earlierLimit":1000,"pinnedOrder":"created"}"#.utf8))
+    XCTAssertEqual(legacy.earlierLimit, 50)
+    XCTAssertEqual(legacy.pinnedOrder, .pinned)
+  }
+
+  @MainActor
+  func testRegroupingCadenceAndFoldPreferencesSurviveHidingGroupTitles() throws {
+    let suite = "ChatGroupSettings-\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let prefs = ChatListPreferences(defaults: defaults)
+    prefs.settings.regroupIntervalSeconds = 300
+    prefs.settings.earlierCap = 20
+    prefs.settings.earlierCollapsed = true
+    XCTAssertTrue(prefs.settings.earlierFolded(override: nil))
+    XCTAssertFalse(prefs.settings.earlierFolded(override: false))
+    prefs.settings.showsGroupTitles = false
+    let restored = ChatListPreferences(defaults: defaults)
+    XCTAssertEqual(restored.settings.regroupIntervalSeconds, 300)
+    XCTAssertEqual(restored.settings.earlierCap, 20)
+    XCTAssertFalse(restored.settings.earlierFolded(override: nil))
+    XCTAssertFalse(restored.settings.earlierFolded(override: true))
+    restored.settings.showsGroupTitles = true
+    XCTAssertTrue(restored.settings.earlierFolded(override: nil))
+  }
+
   func testPinnedThenActiveAToZThenEarlierByLatestActivity() {
     let entries = [
       entry(1, name: "zeta", ago: 30),
@@ -103,6 +143,23 @@ final class ChatGroupsTests: XCTestCase {
     XCTAssertTrue(seen.markSeen(old.session, now: now))
     XCTAssertFalse(seen.markSeen(old.session, now: now + 1), "already seen")
     XCTAssertEqual(ChatGrouping.group(of: old, pins: ChatPins(), seen: seen, now: now), .earlier)
+  }
+
+  func testRequestsAreHostScopedAndOfflineStatusCannotKeepStaleWorkActive() {
+    let asked = entry(1, name: "asked", ago: 600)
+    let sameID = entry(1, name: "unrelated", ago: 600, on: UUID())
+    let working = entry(2, name: "working", ago: 600, status: "working")
+    let offline = entry(2, name: "working", ago: 600, status: "working", online: false)
+    let stale = entry(3, name: "stale", ago: 600, status: "needsAttention", online: false)
+    let recent = entry(4, name: "recent", ago: 10, online: false)
+    let seen = ChatSeen(baseline: now)
+    let held = ChatGrouping.sections([working], pins: ChatPins(), seen: seen, now: now)
+    let live = ChatGrouping.sections([asked, sameID, offline, stale, recent], pins: ChatPins(), seen: seen,
+      now: now, asking: [asked.key], keepingActive: offline.key)
+    XCTAssertEqual(names(live)["Active"], ["asked", "recent"])
+    XCTAssertEqual(Set(names(live)["Earlier"] ?? []), ["working", "unrelated", "stale"])
+    XCTAssertEqual(names(ChatGrouping.holding(held, live: live)), names(live))
+    XCTAssertEqual(ChatGrouping.group(of: offline, pins: ChatPins(), seen: seen, now: now, asking: [offline.key]), .active)
   }
 
   func testFocusRetainsActiveWithoutPromotingEarlierOrCrossingHosts() {
@@ -142,6 +199,23 @@ final class ChatGroupsTests: XCTestCase {
     let sections = ChatGrouping.sections([entry(5, ago: 30)], pins: ChatPins([.fixture(77), .fixture(5)]),
       seen: ChatSeen(baseline: now), now: now)
     XCTAssertEqual(sections.map(\.group), [.pinned])
+  }
+
+  @MainActor
+  func testEditedSessionInheritsTheSamePinPositionAndExistingPinsAreDeduplicated() throws {
+    let suite = "ChatReplacement-\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let prefs = ChatListPreferences(defaults: defaults)
+    for id in [1, 2, 3, 4] as [SessionID] { prefs.togglePin(id) }
+    prefs.replacePin(2, with: 5)
+    XCTAssertEqual(prefs.pins.ids, [1, 5, 3, 4])
+    prefs.replacePin(5, with: 4)
+    XCTAssertEqual(prefs.pins.ids, [1, 4, 3])
+    prefs.replacePin(3, with: 1)
+    prefs.replacePin(1, with: 1)
+    prefs.replacePin(6, with: 7)
+    XCTAssertEqual(ChatListPreferences(defaults: defaults).pins.ids, [1, 4])
   }
 
   func testMarkAllReadSeesEveryChatAndKeepsOnlyLaterMarks() {

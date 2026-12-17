@@ -40,6 +40,8 @@ final class AxoMobileProjectsTests: XCTestCase {
     tap("Coordinator")
     XCTAssertTrue(app.buttons["Sessions in Spock"].waitForExistence(timeout: 8))
     XCTAssertEqual(title.label, "Project chat 1")
+    XCTAssertTrue(app.buttons["conversation-project-usage"].exists)
+    XCTAssertTrue(app.buttons["Switch project session"].exists)
     tap("Sessions in Spock")
     tap("project-usage")
     XCTAssertTrue(app.navigationBars["Usage"].waitForExistence(timeout: 8))
@@ -49,6 +51,11 @@ final class AxoMobileProjectsTests: XCTestCase {
     tap("refresh-usage")
     XCTAssertTrue(coverage.waitForExistence(timeout: 8))
     Snapshots.save(app.screenshot().pngRepresentation, named: "project-usage")
+    let search = app.searchFields["Find a session"].firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    search.tapWhereItIs()
+    search.typeText("nonexistent")
+    XCTAssertTrue(app.staticTexts["No matching sessions"].waitForExistence(timeout: 5))
   }
 
   @MainActor
@@ -62,7 +69,8 @@ final class AxoMobileProjectsTests: XCTestCase {
       XCTAssertTrue(button.waitForExistence(timeout: 10), "Missing button \(id)")
       button.tapWhereItIs()
     }
-    tap("Chats menu")
+    let sessions = app.buttons["Sessions"]
+    if !sessions.waitForExistence(timeout: 2) || !sessions.isHittable { tap("Chats menu") }
     tap("Sessions")
     tap("Select")
     let rows = app.buttons.matching(identifier: "directory-session-row")

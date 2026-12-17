@@ -23,17 +23,18 @@ struct DirectorySessionTitle: View {
   }
 }
 
-extension PhoneWorkbench {
-  func working(_ entry: ChatMenuEntry) -> Bool {
-    if entry.session.status == .working || entry.session.status == .starting { return true }
-    guard selection == Selection(host: entry.host.hostId, session: entry.session.sessionId) else { return false }
-    return current?.chat(entry.session.sessionId).transcript?.activity == .working
-  }
+private enum SessionScope: String, CaseIterable {
+  case all = "All groups", pinned = "Pinned", active = "Active", earlier = "Earlier", unread = "Unread"
 }
 
-private enum SessionScope: String, CaseIterable {
-  case all = "All", pinned = "Pinned", unread = "Unread", working = "Working", waiting = "Needs input", idle = "Idle"
+private enum SessionState: String, CaseIterable {
+  case all = "All statuses", working = "Working", waiting = "Needs input", ready = "Ready"
+  case starting = "Starting", stopped = "Stopped", offline = "Offline", unknown = "Unknown"
 }
+
+private enum DirectoryHarness: Hashable { case all, unknown, agent(CodingAgent) }
+
+private enum Membership: Hashable { case standalone, all, project(UUID) }
 
 private enum DirectoryOrder: String, CaseIterable {
   case activity = "Latest activity", created = "Newest first", name = "Name"
@@ -42,8 +43,13 @@ private enum DirectoryOrder: String, CaseIterable {
 private struct SessionFilters: Equatable {
   var scope = SessionScope.all
   var host: UUID?
-  var agent: CodingAgent?
-  var project: UUID?
+  var state = SessionState.all
+  var harness = DirectoryHarness.all
+  var membership = Membership.standalone
+  var projectID: UUID? {
+    if case .project(let id) = membership { return id }
+    return nil
+  }
   var order = DirectoryOrder.activity
 }
 
@@ -67,22 +73,45 @@ struct MobileSessionDirectory: View {
 
   private func includes(_ entry: ChatMenuEntry) -> Bool {
     if let host = filters.host, host != entry.host.hostId { return false }
-    if let agent = filters.agent, agent != entry.session.agent { return false }
-    if let id = project?.id ?? filters.project, workbench.projects.project(of: entry.projectRef)?.id != id { return false }
-    switch filters.scope {
-    case .all: return true
-    case .pinned: return prefs.pins.contains(entry.session.sessionId)
-    case .unread: return unseen(entry)
-    case .working: return workbench.working(entry)
-    case .waiting: return workbench.needsInput(entry)
-    case .idle: return !workbench.working(entry) && !workbench.needsInput(entry)
+    switch filters.harness {
+    case .all: break
+    case .unknown: if entry.session.agent != nil { return false }
+    case .agent(let agent): if entry.session.agent != agent { return false }
     }
+    if let id = project?.id ?? filters.projectID, workbench.projects.project(of: entry.projectRef)?.id != id { return false }
+    if filters.scope == .all && filters.state == .all { return true }
+    let state = workbench.activity(of: entry)
+    switch filters.scope {
+    case .all: break
+    case .pinned: if !prefs.pins.contains(entry.session.sessionId) { return false }
+    case .unread: if !unseen(entry) { return false }
+    case .active, .earlier:
+      let group = ChatGrouping.group(of: entry, pins: prefs.pins, seen: prefs.seen,
+        now: Int64(Date.now.timeIntervalSince1970), settings: prefs.settings,
+        asking: state.needsAttention ? [entry.key] : [], keepingActive: state.working ? entry.key : nil)
+      if group != (filters.scope == .active ? .active : .earlier) { return false }
+    }
+    switch filters.state {
+    case .all: return true
+    case .working: return state.working
+    case .waiting: return state.needsAttention
+    case .ready: return entry.host.status == .online && entry.session.status == .ready && !state.working && !state.needsAttention
+    case .starting: return entry.host.status == .online && entry.session.status == .starting
+    case .stopped: return state.stopped
+    case .offline: return entry.host.status == .offline
+    case .unknown: return entry.session.status == nil && !state.working && !state.needsAttention
+    }
+  }
+
+  private var showStandalone: Bool {
+    project == nil && filters.membership == .standalone
+      && (workbench.projects.revision != nil || workbench.projects.error == nil)
   }
 
   private var matches: [ChatMenuEntry] {
     let matches = SessionQuery(query).matches(
       in: workbench.directoryEntries.filter(includes), projectsLoaded: workbench.projects.revision != nil,
-      standalone: project == nil && filters.project == nil, project: workbench.projects.project(of:))
+      standalone: showStandalone, project: workbench.projects.project(of:))
     switch filters.order {
     case .activity: return matches
     case .created: return matches.sorted { ($0.session.createdAt ?? 0) > ($1.session.createdAt ?? 0) }
@@ -114,7 +143,7 @@ struct MobileSessionDirectory: View {
     .navigationTitle(project?.name ?? "Sessions").navigationBarTitleDisplayMode(.inline)
     .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions or project:spock")
     .autocorrectionDisabled().textInputAutocapitalization(.never)
-    .refreshable { await workbench.refreshProjects() }
+    .refreshable { await workbench.refresh() }
     .toolbar {
       if let project {
         ToolbarItem(placement: .topBarTrailing) {
@@ -123,12 +152,12 @@ struct MobileSessionDirectory: View {
         }
       }
       ToolbarItem(placement: .primaryAction) {
-        Menu { filterControls } label: {
+        Menu { filterControls.pickerStyle(.menu) } label: {
           Label("Filter and sort", systemImage: filters == SessionFilters() ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
         }
       }
     }
-    .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
+    .safeAreaInset(edge: .bottom) { if selecting { selectionBar(rows) } }
     .sheet(item: $editor) { edit in
       MobileProjectEditor(workbench: workbench, edit: edit) { _ in editor = nil }
     }
@@ -147,19 +176,24 @@ struct MobileSessionDirectory: View {
     Picker("Show", selection: $filters.scope) {
       ForEach(SessionScope.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
     }
+    Picker("Status", selection: $filters.state) {
+      ForEach(SessionState.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
+    }
     Picker("Computer", selection: $filters.host) {
       Text("All computers").tag(nil as UUID?)
       ForEach(workbench.hosts.hosts, id: \.hostId) { host in Text(host.label).tag(Optional(host.hostId)) }
     }
-    Picker("Harness", selection: $filters.agent) {
-      Text("All harnesses").tag(nil as CodingAgent?)
-      ForEach(CodingAgent.allCases) { agent in Label(agent.displayName, image: agent.logoName).tag(Optional(agent)) }
+    Picker("Harness", selection: $filters.harness) {
+      Text("All harnesses").tag(DirectoryHarness.all)
+      Text("Unknown harness").tag(DirectoryHarness.unknown)
+      ForEach(CodingAgent.allCases) { agent in Label(agent.displayName, image: agent.logoName).tag(DirectoryHarness.agent(agent)) }
     }
     if project == nil {
-      Picker("Project", selection: $filters.project) {
-        Text("Standalone").tag(nil as UUID?)
+      Picker("Project", selection: $filters.membership) {
+        Text("Standalone").tag(Membership.standalone)
+        Text("All sessions").tag(Membership.all)
         ForEach(workbench.projects.projects.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { project in
-          Text(project.name).tag(Optional(project.id))
+          Text(project.name).tag(Membership.project(project.id))
         }
       }
     }
@@ -183,7 +217,7 @@ struct MobileSessionDirectory: View {
         } label: {
           Label("Coordinator", systemImage: project.icon.symbol)
             .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
-        }.disabled(workbench.hosts.hosts.isEmpty)
+        }.disabled(!workbench.canOpenCoordinator(project))
         Spacer()
         Button("New session", systemImage: "square.and.pencil") {
           workbench.beginNewChat(in: project.id)
@@ -194,6 +228,11 @@ struct MobileSessionDirectory: View {
           ProjectMenu(workbench: workbench, project: project) { editor = $0 }
         } label: { Label("Project actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
       }.buttonStyle(.borderless)
+      if !workbench.canOpenCoordinator(project) {
+        Text(project.coordinator == nil ? "Pair a computer in Settings to start the coordinator."
+          : "The coordinator is missing from its computer’s session list. Pull to refresh or check Machines in Settings.")
+          .font(.subheadline).foregroundStyle(.secondary)
+      }
     }
     if !project.instructions.isEmpty {
       DisclosureGroup("Project instructions") {
@@ -204,8 +243,8 @@ struct MobileSessionDirectory: View {
 
   private func listHeader(_ rows: [ChatMenuEntry]) -> some View {
     HStack {
-      let title = filters.project.flatMap { workbench.projects.project($0)?.name }
-        ?? (project == nil && !SessionQuery(query).hasProjectFilter ? "Standalone" : "Sessions")
+      let title = filters.projectID.flatMap { workbench.projects.project($0)?.name }
+        ?? (showStandalone && !SessionQuery(query).hasProjectFilter ? "Standalone" : "Sessions")
       Text("\(title) · \(rows.count)").lineLimit(1)
       Spacer()
       if selecting {
@@ -222,12 +261,13 @@ struct MobileSessionDirectory: View {
     }.font(.subheadline).textCase(nil)
   }
 
-  private var selectionBar: some View {
-    HStack {
-      Text("\(selection.count) selected")
+  private func selectionBar(_ rows: [ChatMenuEntry]) -> some View {
+    let active = workbench.projects.movable(selection, in: rows)
+    return HStack {
+      Text("\(active.count) selected")
       Spacer()
-      Button("Move to project", systemImage: "folder") { move = .move(Array(selection)) }
-        .disabled(selection.isEmpty || selection.count > 4096 || workbench.projects.saving)
+      Button("Move to project", systemImage: "folder") { move = .move(active) }
+        .disabled(active.isEmpty || active.count > 4096 || workbench.projects.saving)
     }.font(.callout).padding().background(.bar)
   }
 
@@ -237,8 +277,7 @@ struct MobileSessionDirectory: View {
     let coordinator = owner?.coordinator == ref
     let pinned = prefs.pins.contains(ref.sessionId)
     let unread = unseen(entry)
-    let needs = workbench.needsInput(entry)
-    let busy = workbench.working(entry)
+    let state = workbench.activity(of: entry)
     return Button {
       if selecting {
         if !selection.insert(ref).inserted { selection.remove(ref) }
@@ -254,8 +293,8 @@ struct MobileSessionDirectory: View {
         }
         DirectorySessionTitle(entry: entry, project: owner, unread: unread)
         if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
-        if busy || unread || needs {
-          SessionMarker(busy: busy, needs: needs, unread: unread)
+        if state.working || unread || state.needsAttention || state.stopped {
+          SessionMarker(busy: state.working, needs: state.needsAttention, unread: unread, stopped: state.stopped)
         } else {
           Text(ChatMenu.age(of: ChatMenu.activity(entry.session), now: .now)).font(.caption).foregroundStyle(.secondary)
         }

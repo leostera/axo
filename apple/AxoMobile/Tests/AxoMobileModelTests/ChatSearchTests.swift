@@ -13,11 +13,28 @@ final class ChatSearchTests: XCTestCase {
       RemoteSession(hostId: hostID, sessionId: .fixture(4), name: "database migration", hasAgent: false, lastMessageAt: 200),
     ]
     let host = RemoteHost(ClientHost(hostId: hostID, hostGeneration: UUID(), label: "Studio", online: true), sessions: sessions)
+    let byID = ChatSearch.matches(sessions[2].sessionId.rawValue, hosts: [host], sessionsOf: { _ in sessions })
+    XCTAssertEqual(byID.map(\.session.sessionId), [.fixture(3)])
     let matches = ChatSearch.matches("dbmig", hosts: [host], sessionsOf: { _ in sessions })
     XCTAssertEqual(matches.map(\.session.sessionId), [.fixture(2), .fixture(1), .fixture(3)])
     XCTAssertEqual(ChatSearch.matches("", hosts: [host], sessionsOf: { _ in sessions }).map(\.session.sessionId),
                    [.fixture(3), .fixture(2), .fixture(1)])
     XCTAssertTrue(ChatSearch.matches("zzzzzz", hosts: [host], sessionsOf: { _ in sessions }).isEmpty)
+  }
+
+  func testRequestsAndRunsShareOneMarkerAndOfflineHostsDoNotKeepSpinning() throws {
+    func entry(online: Bool, status: RemoteSessionStatus) throws -> ChatMenuEntry {
+      let host = RemoteHost(ClientHost(hostId: UUID(), hostGeneration: UUID(), label: "Studio", online: online), sessions: [])
+      return try XCTUnwrap(ChatMenu.recent(hosts: [host]) {
+        [RemoteSession(hostId: $0.hostId, sessionId: .fixture(1), status: status)]
+      }.first)
+    }
+    let asked = MobileSessionActivity(entry: try entry(online: true, status: .working), pending: true, running: false)
+    XCTAssertTrue(asked.working && asked.needsAttention)
+    let offline = MobileSessionActivity(entry: try entry(online: false, status: .working), pending: false, running: true)
+    XCTAssertFalse(offline.working || offline.needsAttention)
+    let stopped = MobileSessionActivity(entry: try entry(online: true, status: .unavailable), pending: false, running: true)
+    XCTAssertTrue(stopped.stopped && !stopped.working)
   }
 
   func testProjectQualifiersIncludeExactNamesAndCombineWithFuzzyWordsAcrossMachines() {

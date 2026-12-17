@@ -51,6 +51,8 @@ public final class ConversationFeed {
 
   /// The rows, top to bottom.
   public private(set) var items: [Item] = []
+  /// Accepted by the host, still waiting for an agent. Observed separately from streaming replies.
+  public private(set) var queuedPrompts: [QueuedPrompt] = []
   /// Whether the agent is working: a tool that has not answered yet is running.
   public private(set) var working = false
   /// Whether a tool it called has not answered yet.
@@ -262,6 +264,8 @@ public final class ConversationFeed {
     }
     for item in items where !kept.contains(where: { $0 === item }) { byID[item.id] = nil }
     let next = top + kept + bottom
+    let accepted = next.compactMap { $0.row.queuedPrompt }
+    if accepted != queuedPrompts { queuedPrompts = accepted }
     if next.map(ObjectIdentifier.init) != items.map(ObjectIdentifier.init) { items = next }
 
     let last = items.last

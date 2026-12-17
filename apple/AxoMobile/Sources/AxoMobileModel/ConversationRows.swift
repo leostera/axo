@@ -25,6 +25,18 @@ public enum ConversationRow: Identifiable, Equatable, Sendable {
     }
   }
 
+  /// A host receipt replaces the optimistic pending item under the same command ID.
+  /// The phone presents these on its queue shelf. Watch still renders them inline.
+  public var queuedPrompt: QueuedPrompt? {
+    switch self {
+    case .queued(let prompt): return prompt
+    case .pending(let prompt) where prompt.state == .queued:
+      return QueuedPrompt(commandId: prompt.id.uuidString.lowercased(), delivery: prompt.delivery,
+        text: prompt.text, attachments: prompt.attachments.map(\.name))
+    default: return nil
+    }
+  }
+
   /// `shown` is the conversation's messages in order, then the reply being written; it may stop
   /// short of them all (a reply still being let out holds back what follows it).
   public static func rows(

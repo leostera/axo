@@ -626,6 +626,26 @@ final class PhoneWorkbenchTests: XCTestCase {
 
   // MARK: - What the agents ask (RFD0029)
 
+  func testRequestsBelongToOneHostAndExpireWithoutAnotherServerMessage() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1])
+    let world = PhoneWorld([mac], answers: false)
+    try await world.start()
+    let phone = try XCTUnwrap(world.workbench)
+    let channel = try await world.transport.channel()
+    let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+    let id = UUID().uuidString.lowercased()
+    let session = (1 as SessionID).rawValue
+    let ask = #"{"hostId":"\#(mac.id.uuidString.lowercased())","elicitation":{"id":"\#(id)","sessionId":"\#(session)","kind":"confirm","message":"Deploy?","createdAt":\#(now),"expiresAt":\#(now + 550)}}"#
+    channel.notify("axo.elicitation.requested", ask)
+    try await eventually { phone.pending(in: 1, on: mac.id).count == 1 }
+    XCTAssertTrue(phone.pending(in: 1, on: UUID()).isEmpty)
+    let entry = try XCTUnwrap(ChatMenu.recent(hosts: phone.hosts.hosts, sessionsOf: phone.sessions(of:)).first)
+    XCTAssertTrue(phone.activity(of: entry).needsAttention)
+    try await eventually { phone.pendingQuestions.isEmpty }
+    XCTAssertFalse(phone.activity(of: entry).needsAttention)
+    XCTAssertEqual(phone.questions.first?.id, id, "The feed still owns acknowledgement of expired questions")
+  }
+
   func testWhatAMacAsksShowsInItsChatUntilSettledAndOnlyOneAnswerGoes() async throws {
     let a = Mac("A", online: true, sessions: [1])
     let world = PhoneWorld([a], answers: false)
@@ -802,6 +822,43 @@ final class PhoneWorkbenchTests: XCTestCase {
     try await eventually { workbench.link == .connected }
     XCTAssertEqual(world.transport.connects, 2)
     workbench.stop()
+  }
+
+  func testBackgroundingDuringProjectReadDoesNotReportFailureOrReopenTheSocket() async throws {
+    let world = PhoneWorld([Mac("A", online: true)])
+    try await world.start(answerProjectLists: false)
+    let workbench = world.workbench!
+    defer { workbench.stop() }
+    let first = try await world.transport.channel(number: 1)
+    _ = try await first.nextRequest("axo.client.projects.v2")
+
+    // One read is waiting for a reply and a second one is scheduled by the pull.
+    await workbench.refresh()
+    workbench.suspend()
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(world.transport.connects, 1)
+    XCTAssertNil(workbench.projects.error)
+
+    await workbench.resume()
+    let second = try await world.transport.channel(number: 2)
+    let read = try await second.nextRequest("axo.client.projects.v2")
+    second.reply(to: read.id, result: #"{"revision":1,"projects":[]}"#)
+    try await eventually { workbench.projects.revision == 1 }
+    XCTAssertEqual(world.transport.connects, 2)
+    XCTAssertEqual(workbench.link, .connected)
+  }
+
+  func testImmediateResumeStillGetsAFreshConnection() async throws {
+    let world = PhoneWorld([Mac("A", online: true)])
+    try await world.start()
+    let workbench = world.workbench!
+    defer { workbench.stop() }
+    for index in 2...5 {
+      workbench.suspend()
+      await workbench.resume()
+      try await eventually { workbench.link == .connected }
+      XCTAssertEqual(world.transport.connects, index)
+    }
   }
 
   func testBecomingActiveWithoutHavingBeenAwayDoesNothing() async throws {

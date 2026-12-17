@@ -113,6 +113,23 @@ final class ConversationFeedTests: XCTestCase {
     XCTAssertEqual(feed.items.first?.id, "e1")
   }
 
+  func testQueueShelfReconcilesLocalAcknowledgementWithTheLogAndRetiresOnDelivery() {
+    var (feed, transcript) = opened([user(1, "hi")])
+    let sent = HostWorkbenchModel.PendingPrompt(id: UUID(), text: "later", delivery: .steer, state: .queued, behindReply: true)
+    let id = sent.id.uuidString.lowercased()
+    feed.update(transcript: transcript, pending: [sent])
+    XCTAssertEqual(feed.queuedPrompts.map(\.commandId), [id])
+    XCTAssertEqual(feed.queuedPrompts.first?.delivery, .steer)
+    transcript.append([custom(2, "axo.command.queued", #"{"commandId":"\#(id)","delivery":"steer","text":"later"}"#)])
+    feed.update(transcript: transcript, pending: [sent])
+    XCTAssertEqual(feed.queuedPrompts.map(\.text), ["later"])
+    XCTAssertEqual(feed.items.filter { $0.row.queuedPrompt == nil }.map(\.id), ["e1"])
+    transcript.append([custom(3, "axo.command", #"{"commandId":"\#(id)"}"#), user(4, "later")])
+    feed.update(transcript: transcript, pending: [])
+    XCTAssertTrue(feed.queuedPrompts.isEmpty)
+    XCTAssertEqual(feed.items.filter { $0.row.queuedPrompt == nil }.map(\.id), ["e1", sent.key])
+  }
+
   func testAQueuedPromptBecomesItsMessageInTheSameRow() {
     let command = UUID().uuidString.lowercased()
     var (feed, transcript) = opened([user(1, "hi")])

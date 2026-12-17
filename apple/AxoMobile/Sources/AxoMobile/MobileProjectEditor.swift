@@ -47,6 +47,9 @@ struct MobileProjectEditor: View {
   private var instructions: String { draft.instructions.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var validation: String? {
     if selected.count > 4_096 { return "Select at most 4,096 sessions at once." }
+    if !selected.isEmpty && workbench.projects.movable(selected, in: workbench.directoryEntries).count != selected.count {
+      return "Some selected sessions are no longer available. Clear the selection and try again."
+    }
     switch edit {
     case .edit(let original):
       guard let live = workbench.projects.project(original.id), live.name == original.name,
@@ -153,6 +156,9 @@ struct MobileProjectEditor: View {
           Button(browse ? "Suggestions" : "Browse all") { browse.toggle() }
         }
       }.buttonStyle(.borderless).font(.subheadline)
+      if review && !selected.isEmpty {
+        Button("Clear selection") { selected.removeAll(); review = false }
+      }
       if !review && browse {
         TextField("Search sessions or project:spock", text: $query)
           .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -204,10 +210,14 @@ struct ProjectDestination: View {
 
   var body: some View {
     let items = SessionQuery(query).projects(in: workbench.projects.projects.filter { !$0.archived })
+    let valid = workbench.projects.movable(Set(sessions), in: workbench.directoryEntries).count == sessions.count
     let assigned = Set(sessions.map { workbench.projects.project(of: $0)?.id })
     NavigationStack {
       List {
         DirectoryStatus(workbench: workbench)
+        if !valid && workbench.projects.revision != nil {
+          Text("Some selected sessions are no longer available. Cancel and select again.").foregroundStyle(.secondary)
+        }
         Section {
           Button("New project", systemImage: "folder.badge.plus") { editor = .create(sessions) }
           if assigned.contains(where: { $0 != nil }) {
@@ -231,7 +241,7 @@ struct ProjectDestination: View {
           if items.isEmpty && workbench.projects.revision != nil { Text("No matching projects.").foregroundStyle(.secondary) }
         }
       }
-      .disabled(workbench.projects.saving)
+      .disabled(workbench.projects.saving || !valid)
       .navigationTitle("Move to project").navigationBarTitleDisplayMode(.inline)
       .searchable(text: $query, prompt: "Find a project")
       .toolbar {

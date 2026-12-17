@@ -33,6 +33,20 @@ public struct AskedQuestion: Identifiable, Equatable, Sendable {
   public var id: String { elicitation.id }
 }
 
+/// Work and a pending question are independent. Both may be true for one session.
+public struct MobileSessionActivity: Equatable, Sendable {
+  public let working: Bool
+  public let needsAttention: Bool
+  public let stopped: Bool
+
+  public init(entry: ChatMenuEntry, pending: Bool, running: Bool) {
+    let online = entry.host.status == .online
+    stopped = online && entry.session.status == .unavailable
+    needsAttention = pending || (online && entry.session.status == .needsAttention)
+    working = online && !stopped && (entry.session.status == .working || entry.session.status == .starting || running)
+  }
+}
+
 extension AccountConnection: AccountFeed {}
 
 /// Everything the phone shows: the account's Macs, and the one open Session on one of them.
@@ -205,7 +219,35 @@ public final class PhoneWorkbench {
     }
   }
   /// What the Macs' agents ask now, oldest first (RFD0029).
-  public private(set) var questions: [AskedQuestion] = []
+  public private(set) var questions: [AskedQuestion] = [] {
+    didSet { updatePendingQuestions() }
+  }
+  public private(set) var pendingQuestions: [AskedQuestion] = []
+  @ObservationIgnored private var nextExpiry: Task<Void, Never>?
+
+  // Keep the transport's unresolved list for acknowledgements. Invalidate all visible
+  // badges and answer cards together, without polling every row on a timer.
+  private func updatePendingQuestions() {
+    nextExpiry?.cancel()
+    let now = Date().timeIntervalSince1970 * 1_000
+    pendingQuestions = questions.filter { Double($0.elicitation.expiresAt) > now }
+    guard let end = pendingQuestions.map({ $0.elicitation.expiresAt }).min() else { return }
+    nextExpiry = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(max(1, Double(end) - now))) } catch { return }
+      self?.updatePendingQuestions()
+    }
+  }
+
+  public func pending(in session: SessionID, on host: UUID?) -> [AskedQuestion] {
+    pendingQuestions.filter { $0.hostID == host && $0.elicitation.sessionId == session }
+  }
+
+  public func activity(of entry: ChatMenuEntry) -> MobileSessionActivity {
+    let id = entry.session.sessionId
+    let running = selection?.host == entry.host.hostId && selection?.session == id &&
+      current?.chat(id).transcript?.activity == .working
+    return MobileSessionActivity(entry: entry, pending: !pending(in: id, on: entry.host.hostId).isEmpty, running: running)
+  }
   @ObservationIgnored private var settledQuestions: [String: Int64] = [:]
   public private(set) var notificationResolutionRevision = UUID()
   public var settledRequestIDs: Set<UUID> { Set(settledQuestions.keys.compactMap(UUID.init(uuidString:))) }
@@ -217,6 +259,11 @@ public final class PhoneWorkbench {
   @ObservationIgnored private var protectedInteractions: Set<Selection> = []
   /// Why the last answer did not go, until the next one does.
   public private(set) var answerFailure: String?
+  private var failedQuestion: String?
+
+  public func failure(for question: AskedQuestion) -> String? {
+    failedQuestion == question.id ? answerFailure : nil
+  }
   /// A message is on its way; a second tap must not start a second chat.
   public private(set) var isSending = false
   /// The files in each chat's box (RFD0030), uploading or ready, kept like the words.
@@ -243,6 +290,8 @@ public final class PhoneWorkbench {
   private var eventTask: Task<Void, Never>?
   private var lossTask: Task<Void, Never>?
   private var reconnectTask: Task<Void, Never>?
+  @ObservationIgnored private var disconnectTask: Task<Void, Never>?
+  @ObservationIgnored private var socketReads: [UUID: Task<Void, Never>] = [:]
 
   public init(
     hosts: HostsModel, feed: any AccountFeed, account: AccountSession,
@@ -298,6 +347,7 @@ public final class PhoneWorkbench {
     do {
       try await feed.connect()
     } catch {
+      guard started, !suspended else { return }
       if account.noteFailure(error) { return }
       hosts.failed(error.localizedDescription)
       reconnect()
@@ -305,6 +355,24 @@ public final class PhoneWorkbench {
   }
 
   // MARK: - The account's socket
+
+  /// Keep the event stream moving during reads, but retire them before disconnecting.
+  /// Otherwise a delayed RPC can open a new socket while the app is in the background.
+  private func readWhileConnected(_ read: @escaping @MainActor (PhoneWorkbench) async -> Void) {
+    guard link == .connected else { return }
+    let id = UUID()
+    socketReads[id] = Task { [weak self] in
+      guard let self else { return }
+      defer { self.socketReads[id] = nil }
+      guard !Task.isCancelled, self.link == .connected else { return }
+      await read(self)
+    }
+  }
+
+  private func cancelSocketReads() {
+    for read in socketReads.values { read.cancel() }
+    socketReads.removeAll()
+  }
 
   private func apply(_ event: AccountEvent) async {
     switch event {
@@ -320,17 +388,17 @@ public final class PhoneWorkbench {
       hosts.adopt(listing)
       listingChanged()
       if selection == nil { beginNewChat() }
-      Task { await projects.refresh(using: feed) }
+      readWhileConnected { await $0.refreshProjects() }
       await current?.reconnected()
     case .projectsChanged(let revision):
       if revision > (projects.revision ?? -1) {
-        Task { await projects.refresh(using: feed) }
+        readWhileConnected { await $0.refreshProjects() }
       }
     case .branchesChanged(let host, let session):
-      if selection == Selection(host: host, session: session) { Task { await refreshBranches() } }
+      if selection == Selection(host: host, session: session) { readWhileConnected { await $0.refreshBranches() } }
     case .queueChanged(let host, let session, let revision):
       let change = AccountQueueChange(hostId: host, sessionId: session, revision: revision)
-      Task { await composer.queueChanged(change, using: feed) }
+      readWhileConnected { await $0.composer.queueChanged(change, using: $0.feed) }
     case .hosts(let listed):
       hosts.update(hosts: listed)
       listingChanged()
@@ -419,6 +487,7 @@ public final class PhoneWorkbench {
       do {
         sealed = try InputSeal.seal(values, to: input.key, requestID: id, origin: input.origin)
       } catch {
+        failedQuestion = id
         answerFailure = "The values could not be encrypted for this Mac."
         return false
       }
@@ -431,7 +500,7 @@ public final class PhoneWorkbench {
       try await feed.resolveElicitation(
         id, on: host, action: action, device: nil, sealed: sealed,
         content: action == .accept ? content : nil)
-      answerFailure = nil
+      if failedQuestion == id { answerFailure = nil; failedQuestion = nil }
       return true
     } catch {
       if case AxoClientError.serverRejected(let code, _) = error, code == ElicitationError.notPending {
@@ -439,6 +508,7 @@ public final class PhoneWorkbench {
         return true
       } else {
         if let again = questions.firstIndex(where: { $0.id == id }) { questions[again].answering = nil }
+        failedQuestion = id
         answerFailure = error.localizedDescription
         return false
       }
@@ -491,13 +561,14 @@ public final class PhoneWorkbench {
 
   /// The app went to the background: let the socket go rather than have it die unnoticed.
   public func suspend() {
-    guard started, link != .suspended else { return }
+    guard started, !suspended else { return }
     suspended = true
     cancelAgentDiscovery()
+    cancelSocketReads()
     reconnectTask?.cancel()
     reconnectTask = nil
     link = .suspended
-    Task { [feed] in await feed.disconnect() }
+    disconnectTask = Task { [feed] in await feed.disconnect() }
   }
 
   /// The app is active again (from the background, or just from a passing alert, which needs
@@ -505,6 +576,11 @@ public final class PhoneWorkbench {
   public func resume() async {
     guard suspended else { return }
     suspended = false
+    // A quick return must not reuse the socket that suspend is still closing.
+    let closing = disconnectTask
+    await closing?.value
+    guard started, !suspended, disconnectTask == closing else { return }
+    disconnectTask = nil
     reconnect()
   }
 
@@ -512,7 +588,7 @@ public final class PhoneWorkbench {
   public func refresh() async {
     do {
       hosts.adopt(try await feed.refresh())
-      Task { await projects.refresh(using: feed) }
+      readWhileConnected { await $0.refreshProjects() }
       listingChanged()
       if selection == nil { beginNewChat() }
     } catch {
@@ -1082,6 +1158,7 @@ public final class PhoneWorkbench {
   /// Stops following the account: the socket goes.
   public func stop() {
     cancelAgentDiscovery()
+    cancelSocketReads()
     eventTask?.cancel()
     lossTask?.cancel()
     reconnectTask?.cancel()
@@ -1089,6 +1166,7 @@ public final class PhoneWorkbench {
     lossTask = nil
     reconnectTask = nil
     started = false
+    suspended = false
     link = .idle
     Task { [feed] in await feed.disconnect() }
   }

@@ -101,11 +101,6 @@ extension PhoneWorkbench {
     ChatMenu.recent(hosts: hosts.hosts, sessionsOf: sessions(of:))
   }
 
-  func needsInput(_ entry: ChatMenuEntry) -> Bool {
-    entry.session.status == .needsAttention ||
-      questions.contains { $0.hostID == entry.host.hostId && $0.elicitation.sessionId == entry.session.sessionId }
-  }
-
   func updateProject(_ project: AccountProject, change: (inout AccountProject) -> Void) {
     guard let revision = projects.revision, var updated = projects.project(project.id) else { return }
     change(&updated)
@@ -165,8 +160,9 @@ private struct ProjectListView: View {
       var value = result[id] ?? ProjectSummary()
       if value.latest == nil { value.latest = entry }
       value.count += 1
-      if workbench.working(entry) { value.working += 1 }
-      if workbench.needsInput(entry) { value.waiting += 1 }
+      let state = workbench.activity(of: entry)
+      if state.working { value.working += 1 }
+      if state.needsAttention { value.waiting += 1 }
       result[id] = value
     }
     return result
@@ -240,7 +236,7 @@ private struct ProjectListView: View {
   private func projectRow(_ project: AccountProject, summary: ProjectSummary) -> some View {
     HStack(spacing: 12) {
       Button {
-        if project.archived { inspect(project.id) }
+        if !workbench.canOpenCoordinator(project) { inspect(project.id) }
         else { workbench.openCoordinator(project); open() }
       } label: {
         HStack(alignment: .top, spacing: 12) {
@@ -265,7 +261,7 @@ private struct ProjectListView: View {
           }
         }.contentShape(Rectangle())
       }
-      .accessibilityHint(project.archived ? "Show sessions" : "Open coordinator")
+      .accessibilityHint(workbench.canOpenCoordinator(project) ? "Open coordinator" : "Show sessions")
       .accessibilityIdentifier("project-row")
       Button { inspect(project.id) } label: {
         Image(systemName: "list.bullet").frame(width: 44, height: 44).contentShape(Rectangle())

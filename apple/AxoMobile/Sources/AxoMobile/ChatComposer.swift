@@ -84,9 +84,10 @@ struct ChatComposer: View {
     VStack(spacing: 10) {
       if let voice { VoiceStatusCard(voice: voice) }
       if !files.isEmpty { AttachmentStrip(files: files, detach: detach, retry: retryAttachment) }
-      if let phone, let queue = phone.followUps, skillPicker == nil, slashQuery == nil {
-        QueuedMessages(queue: queue, preferences: phone.composer, enabled: phone.link == .connected && !phone.isSending)
-          .id(ObjectIdentifier(queue))
+      if let phone, let session = phone.selection?.session, skillPicker == nil, slashQuery == nil {
+        QueuedMessages(queue: phone.followUps, accepted: phone.current?.chat(session).feed.queuedPrompts ?? [],
+          preferences: phone.composer, enabled: phone.link == .connected && !phone.isSending)
+          .id(phone.selection)
       }
       if let picker = skillPicker {
         SlashCommandList(commands: skillCatalog, query: picker.token.query, skills: true) { command in
@@ -490,69 +491,94 @@ private struct ModelMenu: View {
   let thinkingOnly: Bool
   let done: () -> Void
 
+  @State private var query = ""
   private var current: PiModel? { pi.models?.first { $0.isModel(pi.runtime?.model) } }
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 2) {
-        if !thinkingOnly, let useDefault = pi.useDefault {
-          row("Use host default", chosen: pi.runtime == nil, id: "model-host-default") {
-            useDefault()
-            done()
+    VStack(alignment: .leading, spacing: 0) {
+      if !thinkingOnly {
+        HStack(spacing: 7) {
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+          TextField("Search model or provider", text: $query)
+            .autocorrectionDisabled().textInputAutocapitalization(.never)
+            .accessibilityIdentifier("model-search")
+          if !query.isEmpty {
+            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+              .accessibilityLabel("Clear model search")
           }
         }
-        if let failure = pi.modelsFailure {
-          Text(failure).font(.footnote).foregroundStyle(.secondary).padding(10)
-          Button("Retry") { Task { await pi.loadModels() } }
-            .padding(10).accessibilityIdentifier("model-retry")
-        }
-        if pi.catalogOnly {
-          Text("Claude Code’s advertised models. Choose the model in Claude Code.")
-            .font(.footnote).foregroundStyle(.secondary).padding(10)
-        }
-        if let models = pi.models {
-          if !thinkingOnly {
-            ForEach(Self.providers(models), id: \.provider) { group in
-              header(Self.providerName(group.provider))
-              ForEach(group.models) { model in
-                if pi.catalogOnly {
-                  Text(model.name).font(.body).padding(10)
-                } else {
-                  row(model.name, chosen: model.isModel(pi.runtime?.model), id: "model-\(model.id)") {
-                    pi.choose(model)
-                    done()
+        .font(.subheadline).padding(10)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 11)).padding(10)
+        Divider()
+      }
+      ScrollView {
+        VStack(alignment: .leading, spacing: 2) {
+          if !thinkingOnly, query.isEmpty, let useDefault = pi.useDefault {
+            row("Use host default", chosen: pi.runtime == nil, id: "model-host-default") {
+              useDefault()
+              done()
+            }
+          }
+          if let failure = pi.modelsFailure {
+            Text(failure).font(.footnote).foregroundStyle(.secondary).padding(10)
+            Button("Retry") { Task { await pi.loadModels() } }
+              .padding(10).accessibilityIdentifier("model-retry")
+          }
+          if pi.catalogOnly {
+            Text("Claude Code’s advertised models. Choose the model in Claude Code.")
+              .font(.footnote).foregroundStyle(.secondary).padding(10)
+          }
+          if let models = pi.models {
+            if !thinkingOnly {
+              let matches = MobileComposer.matchingModels(models, query: query)
+              if matches.isEmpty, pi.modelsFailure == nil {
+                Text(models.isEmpty ? "No models available." : "No matching models.")
+                  .font(.footnote).foregroundStyle(.secondary).padding(10)
+              }
+              ForEach(Self.providers(matches), id: \.provider) { group in
+                header(Self.providerName(group.provider))
+                ForEach(group.models) { model in
+                  if pi.catalogOnly {
+                    Text(model.name).font(.body).padding(10)
+                  } else {
+                    row(model.name, detail: model.id == model.name ? nil : model.id, chosen: model.isModel(pi.runtime?.model), id: "model-\(model.id)") {
+                      pi.choose(model)
+                      done()
+                    }
                   }
                 }
               }
             }
-          }
-          if thinkingOnly, let levels = current?.thinkingLevels, !levels.isEmpty {
-            header("Thinking")
-            ForEach(levels, id: \.self) { level in
-              row(level.title, chosen: pi.runtime?.thinkingLevel == level, id: "thinking-\(level.rawValue)") {
-                pi.chooseLevel(level)
-                done()
+            if thinkingOnly, let levels = current?.thinkingLevels, !levels.isEmpty {
+              header("Thinking")
+              ForEach(levels, id: \.self) { level in
+                row(level.title, chosen: pi.runtime?.thinkingLevel == level, id: "thinking-\(level.rawValue)") {
+                  pi.chooseLevel(level)
+                  done()
+                }
               }
+            } else if thinkingOnly && !pi.catalogOnly {
+              Text("No thinking options advertised for this model.")
+                .font(.footnote).foregroundStyle(.secondary).padding(10)
             }
-          } else if thinkingOnly && !pi.catalogOnly {
-            Text("No thinking options advertised for this model.")
-              .font(.footnote).foregroundStyle(.secondary).padding(10)
+          } else if pi.modelsFailure == nil {
+            HStack(spacing: 8) {
+              ProgressView()
+              Text("Reading the models…").foregroundStyle(.secondary)
+            }
+            .padding(12)
           }
-        } else if pi.modelsFailure == nil {
-          HStack(spacing: 8) {
-            ProgressView()
-            Text("Reading the models…").foregroundStyle(.secondary)
-          }
-          .padding(12)
         }
+        .padding(8)
       }
-      .padding(8)
+      .scrollDismissesKeyboard(.interactively)
     }
-    .frame(width: 260)
+    .frame(width: thinkingOnly ? 240 : 290)
     .frame(maxHeight: 420)
     .fixedSize(horizontal: false, vertical: true)
     .presentationBackground(.thinMaterial)
     .task { await pi.loadModels() }
+    .accessibilityElement(children: .contain)
     .accessibilityIdentifier(thinkingOnly ? "thinking-menu" : "model-menu")
   }
 
@@ -563,10 +589,15 @@ private struct ModelMenu: View {
       .accessibilityAddTraits(.isHeader)
   }
 
-  private func row(_ title: String, chosen: Bool, id: String, action: @escaping () -> Void) -> some View {
+  private func row(_ title: String, detail: String? = nil, chosen: Bool, id: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       HStack {
-        Text(title).font(.body)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.body)
+          if let detail {
+            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+          }
+        }
         Spacer(minLength: 8)
         if chosen { Image(systemName: "checkmark").font(.body.weight(.semibold)) }
       }

@@ -67,6 +67,7 @@ public final class MobileBranches {
   public fileprivate(set) var replacement: Replacement?
   public fileprivate(set) var changing = false
   fileprivate var latest: BranchHistory?
+  fileprivate var split: (navigation: Int, target: BranchTarget, cursor: Int64)?
 
   public init() {}
 
@@ -123,13 +124,36 @@ public extension PhoneWorkbench {
     }
   }
 
-  func followBranch(_ entry: BranchEntry) {
+  func followBranch(_ entry: BranchEntry, at cursor: Int64? = nil) {
     guard entry.version == nil, let host = hosts.hosts.first(where: { $0.hostId == entry.hostId }),
       sessions(of: host).contains(where: { $0.sessionId == entry.sessionId }) else {
       current?.report("This branch is unavailable. Refresh the session and try again.")
       return
     }
     select(host: entry.hostId, session: entry.sessionId)
+    branches.split = (cursor ?? entry.parent?.cursor).map { (navigationRevision, entry.id, $0) }
+  }
+
+  /// A split link is one-shot and applies only to the selection that followed it.
+  var pendingBranchCursor: Int64? {
+    guard let split = branches.split, split.navigation == navigationRevision, split.target == branchTarget else { return nil }
+    return split.cursor
+  }
+
+  /// Read older pages only until the split is present. One record can produce several
+  /// visible rows, and the branch links are attached to the last of those rows.
+  func resolveBranchSplit() async -> String? {
+    guard let cursor = pendingBranchCursor, let session = selection?.session, let current else { return nil }
+    let chat = current.chat(session)
+    guard case .loaded = chat.history else { return nil }
+    let navigation = navigationRevision
+    branches.split = nil
+    while case .loaded(_, true) = chat.history, let first = chat.transcript?.firstCursor, first > cursor {
+      await current.loadOlderHistory(of: session)
+      guard !Task.isCancelled, navigation == navigationRevision,
+        let older = chat.transcript?.firstCursor, older < first else { return nil }
+    }
+    return chat.transcript?.messages.last(where: { $0.checkpoint?.cursor == cursor })?.key
   }
 
   /// All cuts and resends are performed once, atomically, by Axo. The composer stays untouched.

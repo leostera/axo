@@ -47,7 +47,7 @@ public struct SessionQuery: Sendable {
     }
     guard !words.isEmpty else { return filtered }
     return SearchIndex(filtered) { entry in
-      let keywords = [project(entry.projectRef)?.name, entry.host.label, entry.session.agent?.displayName]
+      let keywords = [project(entry.projectRef)?.name, entry.host.label, entry.session.agent?.displayName, entry.session.sessionId.rawValue]
       return SearchDocument(title: entry.session.displayName, subtitle: entry.session.folderName ?? "",
                             keywords: keywords.compactMap { $0 })
     }.search(words)

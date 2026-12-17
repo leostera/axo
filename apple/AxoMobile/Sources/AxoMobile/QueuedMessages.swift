@@ -16,14 +16,15 @@ private struct QueueDrag: Codable, Transferable {
 }
 
 struct QueuedMessages: View {
-  let queue: FollowUpQueue
+  let queue: FollowUpQueue?
+  let accepted: [QueuedPrompt]
   let preferences: MobileComposer
   let enabled: Bool
   @State private var shelf = UUID()
   @State private var height: CGFloat = 44
 
   var body: some View {
-    if let failure = queue.failure {
+    if let queue, let failure = queue.failure {
       HStack {
         Text(failure).foregroundStyle(.secondary)
         Spacer()
@@ -32,25 +33,18 @@ struct QueuedMessages: View {
       }
       .font(.footnote).padding(.horizontal, 20)
     }
-    if let snapshot = queue.snapshot, !snapshot.items.isEmpty {
+    if !accepted.isEmpty || queue?.snapshot?.items.isEmpty == false {
       ScrollView {
         VStack(spacing: 0) {
-          ForEach(snapshot.items) { item in
-            if item.id != snapshot.items.first?.id { Divider().padding(.leading, 36) }
-            QueueRow(item: item, snapshot: snapshot, shelf: shelf, preferences: preferences) { action in
-              Task { await queue.change(action, id: item.id, revision: snapshot.revision) }
-            } drop: { source in
-              guard enabled, !queue.saving, queue.current, source.shelf == shelf,
-                source.revision == snapshot.revision, queue.snapshot?.revision == snapshot.revision,
-                snapshot.items.indices.contains(source.index) else { return false }
-              let id = snapshot.items[source.index].id
-              guard let action = FollowUpQueue.move(id, onto: item.id, in: snapshot.items) else { return false }
-              Task { await queue.change(action, id: id, revision: snapshot.revision) }
-              return true
-            }
+          ForEach(accepted) { prompt in
+            if prompt.id != accepted.first?.id { Divider().padding(.leading, 36) }
+            QueuedPromptView(prompt: prompt)
+          }
+          if let queue, let snapshot = queue.snapshot {
+            accountRows(queue, snapshot: snapshot)
+              .disabled(!enabled || queue.saving || !queue.current)
           }
         }
-        .disabled(!enabled || queue.saving || !queue.current)
         .onGeometryChange(for: CGFloat.self) { min(166, $0.size.height) } action: { height = $0 }
       }
       .scrollBounceBehavior(.basedOnSize)
@@ -60,6 +54,28 @@ struct QueuedMessages: View {
       .accessibilityIdentifier("message-queue")
     }
   }
+
+  /// The host can acknowledge a command before the account removes the sending row.
+  /// Keep the original indices and revision for a drop on this snapshot.
+  private func accountRows(_ queue: FollowUpQueue, snapshot: AccountQueueSnapshot) -> some View {
+    let held = Set(accepted.map(\.commandId))
+    return ForEach(snapshot.items) { item in
+      if !held.contains(item.id) {
+        if !held.isEmpty || item.id != snapshot.items.first?.id { Divider().padding(.leading, 36) }
+        QueueRow(item: item, snapshot: snapshot, shelf: shelf, preferences: preferences) { action in
+          await queue.change(action, id: item.id, revision: snapshot.revision)
+        } drop: { source in
+          guard enabled, !queue.saving, queue.current, source.shelf == shelf,
+            source.revision == snapshot.revision, queue.snapshot?.revision == snapshot.revision,
+            snapshot.items.indices.contains(source.index) else { return false }
+          let id = snapshot.items[source.index].id
+          guard let action = FollowUpQueue.move(id, onto: item.id, in: snapshot.items) else { return false }
+          Task { await queue.change(action, id: id, revision: snapshot.revision) }
+          return true
+        }
+      }
+    }
+  }
 }
 
 private struct QueueRow: View {
@@ -67,12 +83,20 @@ private struct QueueRow: View {
   let snapshot: AccountQueueSnapshot
   let shelf: UUID
   let preferences: MobileComposer
-  let change: (AccountQueueRequest.Action) -> Void
+  let apply: (AccountQueueRequest.Action) async -> Bool
   let drop: (QueueDrag) -> Bool
   @State private var expanded = false
   @State private var edit: String?
   @State private var targeted = false
   @State private var dismissing = false
+  @FocusState private var editingHere: Bool
+
+  private func change(_ action: AccountQueueRequest.Action) {
+    Task {
+      // Don't steal focus from a draft if someone started editing on a different device.
+      if await apply(action), action == .edit { editingHere = true }
+    }
+  }
 
   private var sending: Bool { snapshot.items.contains { $0.state == .sending } }
   private var text: String { item.text.isEmpty ? names : item.text }
@@ -111,6 +135,7 @@ private struct QueueRow: View {
       return drop(drag)
     } isTargeted: { targeted = $0 }
     .onChange(of: item.editing) { _, _ in edit = nil }
+    .onChange(of: item.text) { _, _ in edit = nil }
     .confirmationDialog("This message may already have arrived. Dismiss it from the queue?", isPresented: $dismissing, titleVisibility: .visible) {
       Button("Dismiss", role: .destructive) { change(.delete) }
       Button("Cancel", role: .cancel) {}
@@ -118,13 +143,14 @@ private struct QueueRow: View {
   }
 
   @ViewBuilder private var handle: some View {
-    if item.mutable, snapshot.items.count > 1, let index = snapshot.items.firstIndex(where: { $0.id == item.id }) {
+    if let index = snapshot.items.firstIndex(where: { $0.id == item.id }), FollowUpQueue.draggable(index, in: snapshot.items) {
       Image(systemName: "line.3.horizontal").font(.footnote).foregroundStyle(.secondary)
         .frame(width: 36, height: 44).contentShape(Rectangle())
         .draggable(QueueDrag(shelf: shelf, revision: snapshot.revision, index: index)) {
           Text(text).lineLimit(2).frame(maxWidth: 240).padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         }
         .accessibilityLabel("Drag to reorder")
+        .accessibilityIdentifier("queue-drag")
     } else {
       Image(systemName: "text.append").font(.footnote).foregroundStyle(.secondary).frame(width: 36)
     }
@@ -167,8 +193,10 @@ private struct QueueRow: View {
     let value = edit ?? item.text
     return VStack(alignment: .leading, spacing: 4) {
       TextField("Edit queued message", text: Binding(get: { value }, set: { edit = $0 }), axis: .vertical)
+        .focused($editingHere)
         .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.subheadline)
         .accessibilityLabel("Edit queued message")
+        .accessibilityIdentifier("queue-editor")
       HStack {
         if !names.isEmpty { Label(names, systemImage: "paperclip").foregroundStyle(.secondary).lineLimit(1) }
         Spacer()

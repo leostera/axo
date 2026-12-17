@@ -37,6 +37,8 @@ public final class MobileProjects {
   private var membership: [ProjectSession: UUID] = [:]
   private var byID: [UUID: AccountProject] = [:]
   private var latestRead = UUID()
+  // Filing may complete before the account's host listing includes the new chat.
+  fileprivate var latestCoordinator: (ref: ProjectSession, created: ContinuousClock.Instant)?
 
   public init() {}
   public func project(_ id: UUID) -> AccountProject? { byID[id] }
@@ -46,7 +48,21 @@ public final class MobileProjects {
     return project
   }
   public func sidebar(_ entries: [ChatMenuEntry], pins: ChatPins) -> [ChatMenuEntry] {
-    entries.filter { pins.contains($0.session.sessionId) || membership[$0.projectRef] == nil }
+    // Unknown membership is not standalone. Keep pins usable while the first listing
+    // loads, and fall back to all chats if that listing fails.
+    if revision == nil {
+      return error == nil ? entries.filter { pins.contains($0.session.sessionId) } : entries
+    }
+    return entries.filter { pins.contains($0.session.sessionId) || membership[$0.projectRef] == nil }
+  }
+
+  /// Resolve bulk selections against the current results at the moment the person acts.
+  public func movable(_ selection: Set<ProjectSession>, in entries: [ChatMenuEntry]) -> [ProjectSession] {
+    guard revision != nil, !selection.isEmpty else { return [] }
+    return entries.compactMap { entry in
+      let ref = entry.projectRef
+      return selection.contains(ref) && project(of: ref)?.coordinator != ref ? ref : nil
+    }
   }
 
   func receive(_ snapshot: ProjectSnapshot) {
@@ -67,10 +83,12 @@ public final class MobileProjects {
     let read = UUID()
     latestRead = read
     do {
-      receive(try await feed.projects(.list))
+      let snapshot = try await feed.projects(.list)
+      guard !Task.isCancelled else { return }
+      receive(snapshot)
       if read == latestRead && !saving { error = nil }
     } catch {
-      if read == latestRead && !saving { self.error = "Couldn’t load projects. Try again." }
+      if !Task.isCancelled, read == latestRead, !saving { self.error = "Couldn’t load projects. Try again." }
     }
   }
 
@@ -118,13 +136,23 @@ public final class MobileProjects {
       error = "The project changed. Check the draft before sending."
       return false
     }
+    if coordinator { latestCoordinator = (ref, .now) }
     return true
   }
 }
 
 extension PhoneWorkbench {
+  public func canOpenCoordinator(_ project: AccountProject) -> Bool {
+    guard let actual = projects.project(project.id), !actual.archived else { return false }
+    guard let ref = actual.coordinator else { return !hosts.hosts.isEmpty }
+    guard let host = hosts.hosts.first(where: { $0.hostId == ref.hostId }) else { return false }
+    if let session = sessions(of: host).first(where: { $0.sessionId == ref.sessionId }) { return session.hasAgent != false }
+    guard let latest = projects.latestCoordinator, latest.ref == ref else { return false }
+    return latest.created.duration(to: .now) < .seconds(30)
+  }
+
   public func openCoordinator(_ project: AccountProject) {
-    guard let actual = projects.project(project.id), !actual.archived else { return }
+    guard let actual = projects.project(project.id), canOpenCoordinator(actual) else { return }
     if let ref = actual.coordinator {
       select(host: ref.hostId, session: ref.sessionId)
     } else if let host = newChatHost ?? hosts.hosts.first {

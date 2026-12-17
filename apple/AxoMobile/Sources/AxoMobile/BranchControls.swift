@@ -61,17 +61,17 @@ struct BranchTrail: View {
       if !children.isEmpty || !versions.isEmpty || origin != nil {
         VStack(alignment: .leading, spacing: 8) {
           if let origin {
-            Button { actions.follow(origin, history: history) } label: {
+            Button { actions.follow(origin, history: history, at: cursor) } label: {
               Label("Forked from \(origin.name)", systemImage: "arrow.turn.up.left")
             }
           }
           if children.count == 1, let fork = children.first {
-            Button { actions.follow(fork, history: history) } label: {
-              Label(fork.name, systemImage: "arrow.triangle.branch")
+            Button { actions.follow(fork, history: history, at: cursor) } label: {
+              Label("Forked to \(fork.name)", systemImage: "arrow.triangle.branch")
             }
           } else if !children.isEmpty {
             Menu {
-              ForEach(children) { fork in Button(fork.name) { actions.follow(fork, history: history) } }
+              ForEach(children) { fork in Button(fork.name) { actions.follow(fork, history: history, at: cursor) } }
             } label: { Label("\(children.count) forks", systemImage: "arrow.triangle.branch") }
           }
           if versions.count == 1, let previous = versions.first {

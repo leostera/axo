@@ -13,6 +13,7 @@ struct ProjectUsageView: View {
   @State private var model = MobileProjectUsage()
   @State private var order = Order.tokens
   @State private var refreshID = UUID()
+  @State private var query = ""
 
   private enum Order: String, CaseIterable {
     case tokens = "Most tokens", cost = "Highest cost", messages = "Most messages"
@@ -44,7 +45,15 @@ struct ProjectUsageView: View {
   private var members: [Member] {
     let snapshot = rows
     let entries = Dictionary(workbench.directoryEntries.map { ($0.projectRef, $0) }, uniquingKeysWith: { first, _ in first })
+    let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
     return project.sessions.map { Member(id: $0, entry: entries[$0], row: snapshot[$0]) }
+      .filter { member in
+        guard !terms.isEmpty else { return true }
+        let text = [member.title, member.entry?.host.label, member.entry?.session.agent?.displayName,
+          member.id.sessionId.rawValue, member.id == project.coordinator ? "Coordinator" : nil]
+          .compactMap { $0 }.joined(separator: " ")
+        return terms.allSatisfy { text.localizedStandardContains($0) }
+      }
       .sorted { a, b in
         let lhs = order.value(a.row?.usage), rhs = order.value(b.row?.usage)
         if lhs != rhs { return lhs > rhs }
@@ -54,36 +63,23 @@ struct ProjectUsageView: View {
 
   var body: some View {
     let summary = UsageSummary(rows: rows.values, expected: project.sessions.count)
+    let results = members
     List {
       if project.sessions.isEmpty {
         ContentUnavailableView("No sessions yet", systemImage: "chart.bar",
           description: Text("Usage will appear when this project has a session."))
       } else {
+        if query.isEmpty { projectSummary(summary) }
         Section {
-          if model.loading {
-            ProgressView("Reading synced logs…", value: Double(rows.count), total: Double(summary.expected))
+          if results.isEmpty {
+            Text("No matching sessions").foregroundStyle(.secondary)
           }
-          if let error = model.error { Text(error).font(.callout).foregroundStyle(.secondary) }
-          if summary.partial {
-            Text(partialStatus(summary)).font(.callout).foregroundStyle(.secondary)
-          }
-          if summary.available > 0 {
-            UsageMetrics(summary: summary)
-          } else if !model.loading {
-            Text("No usage data available").foregroundStyle(.secondary)
-          }
-        } header: {
-          Label(project.name, systemImage: project.icon.symbol)
-        } footer: {
-          Text("\(summary.available) of \(summary.expected) sessions reporting. Messages include your prompts and assistant replies.")
-        }
-        Section {
-          ForEach(members) { member in
+          ForEach(results) { member in
             memberRow(member, totalTokens: summary.totalTokens)
           }
         } header: {
           HStack {
-            Text("Sessions")
+            Text("Sessions · \(results.count)")
             Spacer()
             Menu {
               Picker("Sort sessions", selection: $order) {
@@ -96,6 +92,8 @@ struct ProjectUsageView: View {
       }
     }
     .navigationTitle("Usage").navigationBarTitleDisplayMode(.inline)
+    .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find a session")
+    .textInputAutocapitalization(.never).autocorrectionDisabled()
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
         Button("Refresh usage", systemImage: "arrow.clockwise") { refreshID = UUID() }
@@ -107,6 +105,35 @@ struct ProjectUsageView: View {
     }
     .refreshable {
       if !model.loading { await model.refresh(projectID: project.id, on: workbench) }
+    }
+  }
+
+  private func projectSummary(_ summary: UsageSummary) -> some View {
+    Section {
+      if model.loading {
+        ProgressView("Reading synced logs…", value: Double(rows.count), total: Double(summary.expected))
+      }
+      if let error = model.error {
+        Text(error).font(.callout).foregroundStyle(.secondary)
+        Button("Try again") { refreshID = UUID() }
+      }
+      if summary.partial {
+        Text(partialStatus(summary)).font(.callout).foregroundStyle(.secondary)
+      }
+      if summary.available > 0 {
+        UsageMetrics(summary: summary)
+      } else if !model.loading {
+        Text("No usage data available").foregroundStyle(.secondary)
+      }
+    } header: {
+      VStack(alignment: .leading, spacing: 4) {
+        Label(project.name, systemImage: project.icon.symbol).font(.headline).foregroundStyle(.primary)
+        if let update = model.updatedAt, !model.loading {
+          Text("Updated \(update.formatted(date: .omitted, time: .standard))")
+        }
+      }.font(.subheadline).textCase(nil)
+    } footer: {
+      Text("\(summary.available) of \(summary.expected) sessions reporting. Messages include your prompts and assistant replies.").font(.subheadline)
     }
   }
 
@@ -137,7 +164,7 @@ struct ProjectUsageView: View {
       if let usage {
         UsageMetrics(summary: summary)
         if !usage.complete {
-          Text("Synced \(usage.through) of \(usage.head) records").font(.caption).foregroundStyle(.secondary)
+          Text("Synced \(usage.through) of \(usage.head) records").font(.subheadline).foregroundStyle(.secondary)
         }
       }
       if let entry {
@@ -146,26 +173,20 @@ struct ProjectUsageView: View {
           open()
         }
       } else {
-        Text(member.id.sessionId.rawValue).font(.caption.monospaced()).textSelection(.enabled)
+        Text(member.id.sessionId.rawValue).font(.subheadline.monospaced()).textSelection(.enabled)
       }
     } label: {
       VStack(alignment: .leading, spacing: 4) {
-        Text(member.title).lineLimit(2).font(.callout.weight(.medium))
-        Text(info).font(.caption).foregroundStyle(.secondary)
-        HStack(spacing: 8) {
-          if usage == nil {
-            Text(row != nil ? "Unavailable" : model.loading ? "Loading…" : "Pending")
-          } else {
-            Text(summary.tokenLabel)
-            Text(summary.price)
-            if summary.tokens != .unknown && totalTokens > 0 {
-              Text((Double(summary.totalTokens) / Double(totalTokens)).formatted(.percent.precision(.fractionLength(0...1))))
-                .foregroundStyle(.secondary)
-            }
-            if summary.unfinished > 0 { Text("Syncing") }
-          }
-        }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-      }.padding(.vertical, 3)
+        Text(member.title).font(.callout.weight(.medium))
+        Text(info).font(.subheadline).foregroundStyle(.secondary)
+        if usage == nil {
+          Text(row != nil ? "Unavailable" : model.loading ? "Loading…" : "Pending")
+            .font(.subheadline).foregroundStyle(.secondary)
+        } else {
+          Text(summary.details(projectTokens: totalTokens))
+            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+        }
+      }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 3)
     }
   }
 }
@@ -176,6 +197,17 @@ private extension UsageSummary {
     let money = costUSD > 0 && costUSD < 0.00001 ? "<$0.00001"
       : costUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...5)))
     return cost == .partial ? money + " (partial)" : money
+  }
+
+  func details(projectTokens: Int) -> String {
+    var result = [tokenLabel, cost == .unknown ? "Cost unknown" : price]
+    if tokens != .unknown && projectTokens > 0 {
+      let share = Double(totalTokens) / Double(projectTokens)
+      let label = share > 0 && share < 0.001 ? "<0.1%" : share.formatted(.percent.precision(.fractionLength(0...1)))
+      result.append(label + " of tokens")
+    }
+    if unfinished > 0 { result.append("Syncing") }
+    return result.joined(separator: " · ")
   }
 
   var tokenLabel: String {
@@ -204,7 +236,17 @@ private struct UsageMetrics: View {
     VStack(alignment: .leading, spacing: 10) {
       LabeledContent("Messages", value: summary.messages.formatted())
       LabeledContent("Tool calls", value: summary.toolCalls.formatted())
-      LabeledContent("Reported cost (USD)", value: summary.price)
+      ViewThatFits(in: .horizontal) {
+        HStack {
+          Text("Reported cost (USD)").fixedSize()
+          Spacer()
+          Text(summary.price).foregroundStyle(.secondary).fixedSize()
+        }
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Reported cost (USD)")
+          Text(summary.price).foregroundStyle(.secondary)
+        }
+      }
       LabeledContent(summary.tokens == .partial ? "Recorded tokens" : "Tokens",
         value: summary.tokens == .unknown ? "Unknown" : summary.totalTokens.formatted())
       if summary.tokens != .unknown && summary.totalTokens > 0 {
@@ -222,7 +264,7 @@ private struct UsageMetrics: View {
           .frame(height: 8).accessibilityHidden(true)
         } else {
           Text(count == 0 ? "No token breakdown reported." : "Token categories may overlap or be incomplete. The total comes from provider reports.")
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.subheadline).foregroundStyle(.secondary)
         }
         ForEach(count > 0 ? parts : []) { part in
           LabeledContent {
@@ -237,12 +279,12 @@ private struct UsageMetrics: View {
         }
       }
       Text("Per-reply reporting · \(summary.meteredMessages) of \(summary.assistantMessages) metered · \(summary.pricedMessages) priced")
-        .font(.caption).foregroundStyle(.secondary)
+        .font(.subheadline).foregroundStyle(.secondary)
         .accessibilityIdentifier("usage-coverage")
       if summary.inherited > 0 {
         Text("Excludes \(summary.inherited) records inherited from other sessions in this project.")
-          .font(.caption).foregroundStyle(.secondary)
+          .font(.subheadline).foregroundStyle(.secondary)
       }
-    }.font(.callout.monospacedDigit()).padding(.vertical, 4)
+    }.font(.callout.monospacedDigit()).fixedSize(horizontal: false, vertical: true).padding(.vertical, 4)
   }
 }

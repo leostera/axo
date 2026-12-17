@@ -1,8 +1,8 @@
 import UIKit
 import XCTest
 
-/// The first preview chat is working. Follow-ups stay in Axo's editable queue above
-/// the composer. Interrupt and steer go straight to the agent's transcript.
+/// The first preview chat is working. Axo follow-ups remain editable above the
+/// composer, alongside read-only messages already accepted by the host.
 final class AxoMobileSessionControlsTests: XCTestCase {
   override func setUp() {
     continueAfterFailure = false
@@ -137,6 +137,28 @@ final class AxoMobileSessionControlsTests: XCTestCase {
     XCTAssertEqual(model.label, "Model: GPT-5")
   }
 
+  @MainActor
+  func testModelSearchFiltersByProviderAndIdentifierAndKeepsTheDraft() {
+    let app = launch(chat: 2)
+    let composer = type("Hold my draft", in: app)
+    element(app, "model-picker").tapWhereItIs()
+    let search = app.textFields["model-search"]
+    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    search.tapWhereItIs()
+    search.typeText("OpenAI gpt")
+    let choice = element(app, "model-gpt-5")
+    XCTAssertTrue(choice.waitForExistence(timeout: 5))
+    XCTAssertFalse(element(app, "model-claude-opus-4-1").exists)
+    search.typeText(" unknown")
+    XCTAssertTrue(app.staticTexts["No matching models."].waitForExistence(timeout: 5))
+    app.buttons["Clear model search"].tapWhereItIs()
+    let original = element(app, "model-claude-opus-4-1")
+    XCTAssertTrue(original.waitForExistence(timeout: 5))
+    original.tapWhereItIs()
+    XCTAssertTrue(search.waitForNonExistence(timeout: 5))
+    XCTAssertEqual(composer.value as? String, "Hold my draft")
+  }
+
   // MARK: - Slash commands
 
   @MainActor
@@ -153,6 +175,22 @@ final class AxoMobileSessionControlsTests: XCTestCase {
     element(app, "slash-review").tap()
     XCTAssertEqual(composer.value as? String, "/review ", "ready for arguments")
     XCTAssertTrue(waitUntil(5) { !list.exists }, "the list goes once arguments start")
+  }
+
+  @MainActor
+  func testDollarSkillCompletesOnlyTheTokenAndClearingTheSkillKeepsTheText() {
+    let app = launch(chat: 2)
+    let composer = type("Try $hiv", in: app)
+    let skill = element(app, "skill-hivemind")
+    XCTAssertTrue(skill.waitForExistence(timeout: 5))
+    skill.tapWhereItIs()
+    let chosen = element(app, "selected-skill")
+    XCTAssertTrue(chosen.waitForExistence(timeout: 5))
+    XCTAssertEqual(composer.value as? String, "Try $hivemind ")
+    chosen.tapWhereItIs()
+    XCTAssertTrue(chosen.waitForNonExistence(timeout: 5))
+    XCTAssertEqual(composer.value as? String, "Try $hivemind ")
+    XCTAssertFalse(element(app, "pendingPrompt").exists)
   }
 
   // MARK: - Interrupt, steer or follow up
@@ -201,15 +239,19 @@ final class AxoMobileSessionControlsTests: XCTestCase {
     followUp.tap()
     let queue = app.scrollViews["message-queue"]
     XCTAssertTrue(queue.waitForExistence(timeout: 10))
-    let queued = queue.buttons["queuedPrompt"]
-    XCTAssertTrue(queued.label.contains("Then update the docs"), queued.label)
+    let queued = rows(app, "queuedPrompt", saying: "Then update the docs").firstMatch
+    XCTAssertTrue(queued.waitForExistence(timeout: 5))
+    XCTAssertTrue(queue.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Steering")).firstMatch.exists)
+    XCTAssertTrue(queue.buttons["Delete queued message"].exists)
     XCTAssertLessThanOrEqual(queue.frame.maxY, composer.frame.minY)
     XCTAssertTrue(queue.buttons["Steer"].exists)
     XCTAssertTrue(queue.buttons["Queued message actions"].exists)
     XCTAssertEqual(rows(app, "queuedPrompt", saying: "Then update the docs").count, 1)
     capture(app, named: "queued-light")
     queue.buttons["Delete queued message"].tapWhereItIs()
-    XCTAssertTrue(queue.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(queued.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(steering.exists, "the command already on the host remains visible")
+    XCTAssertFalse(queue.buttons["Delete queued message"].exists)
   }
 
   @MainActor
@@ -224,6 +266,38 @@ final class AxoMobileSessionControlsTests: XCTestCase {
     queue.buttons["Steer"].tapWhereItIs()
     XCTAssertTrue(queue.waitForNonExistence(timeout: 5))
     XCTAssertTrue(rows(app, "queuedPrompt", saying: "Interrupting").count == 0)
+  }
+
+  @MainActor
+  func testQueuedMessagesCanBeEditedReorderedAndDeleted() {
+    let app = launch(chat: 1, queueWhenBusy: true)
+    let queue = app.scrollViews["message-queue"]
+    let send = app.buttons["send-message"]
+    for word in ["First", "Second"] {
+      _ = type(word, in: app)
+      send.tapWhereItIs()
+      XCTAssertTrue(rows(app, "queuedPrompt", saying: word).firstMatch.waitForExistence(timeout: 5))
+    }
+    let first = rows(app, "queuedPrompt", saying: "First").firstMatch
+    let second = rows(app, "queuedPrompt", saying: "Second").firstMatch
+    XCTAssertLessThan(first.frame.midY, second.frame.midY)
+    let drag = queue.descendants(matching: .any).matching(identifier: "queue-drag").firstMatch
+    XCTAssertTrue(drag.waitForExistence(timeout: 5))
+    drag.press(forDuration: 0.9, thenDragTo: second)
+    XCTAssertTrue(waitUntil(5) { second.frame.midY < first.frame.midY })
+    queue.buttons.matching(identifier: "Queued message actions").firstMatch.tapWhereItIs()
+    app.buttons["Edit message"].tapWhereItIs()
+    let editor = element(app, "queue-editor")
+    XCTAssertTrue(editor.waitForExistence(timeout: 5))
+    editor.tapWhereItIs()
+    editor.typeText(" revised")
+    queue.buttons["Save"].tapWhereItIs()
+    let revised = rows(app, "queuedPrompt", saying: "revised").firstMatch
+    XCTAssertTrue(revised.waitForExistence(timeout: 5))
+    XCTAssertLessThan(revised.frame.midY, first.frame.midY)
+    queue.buttons.matching(identifier: "Delete queued message").firstMatch.tapWhereItIs()
+    XCTAssertTrue(revised.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(first.exists)
   }
 
   // MARK: - The box's look (compared against apple/AxoMobile/Snapshots/Phone)

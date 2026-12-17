@@ -188,7 +188,8 @@ struct ConversationList: UIViewRepresentable {
     private func apply(
       _ feed: ConversationFeed, to dataSource: UICollectionViewDiffableDataSource<Section, Entry>, reset: Bool = false
     ) {
-      let rows = feed.items.map { Entry.row($0.id) }
+      // Host-accepted prompts wait above the composer until their actual message is recorded.
+      let rows = feed.items.compactMap { $0.row.queuedPrompt == nil ? Entry.row($0.id) : nil }
       let current = dataSource.snapshot()
       let listed = current.sectionIdentifiers == [.top, .rows, .bottom] ? current.itemIdentifiers(inSection: .rows) : []
       if !reset, current.numberOfSections > 0, listed == rows { return }
@@ -226,6 +227,7 @@ struct ConversationList: UIViewRepresentable {
     // MARK: Scrolling
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+      scroll.readerMoved = true
       scroll.pull.touching = true
       (scrollView as? ConversationCollectionView)?.readerTookOver()
       _ = scroll.follow.scrollingChanged(to: .byReader, atEnd: (scrollView as? ConversationCollectionView)?.isAtEnd ?? true)
@@ -317,6 +319,9 @@ final class ConversationScroll {
   @ObservationIgnored var setInsets: (CGFloat, CGFloat) -> Void = { _, _ in }
   /// Scrolls to the end, animated: set by the list.
   @ObservationIgnored var goToEnd: () -> Void = {}
+  /// A late branch read must leave the person alone if they have already scrolled away.
+  @ObservationIgnored var readerMoved = false
+  @ObservationIgnored var showSplit: (String) -> Void = { _ in }
   /// Lays the list out again, which follows the end if it is following: set by the list.
   @ObservationIgnored var keepAtEnd: () -> Void = {}
 
@@ -337,6 +342,7 @@ final class ConversationCollectionView: UICollectionView {
   weak var scroll: ConversationScroll? {
     didSet {
       scroll?.goToEnd = { [weak self] in self?.goToEnd() }
+      scroll?.showSplit = { [weak self] id in self?.showSplit(id) }
       scroll?.keepAtEnd = { [weak self] in self?.setNeedsLayout() }
       scroll?.setInsets = { [weak self] top, bottom in self?.setInsets(top: top, bottom: bottom) }
       rowResized = { [weak scroll] atEnd in scroll?.follow.rowResized(atEnd: atEnd) }
@@ -456,6 +462,22 @@ final class ConversationCollectionView: UICollectionView {
     UIView.performWithoutAnimation { layoutIfNeeded() }
   }
 
+  /// The split sits below the checkpoint text. Center that edge of the cell even
+  /// when the message is taller than the screen, then keep its position as replies arrive.
+  private func showSplit(_ id: String) {
+    guard let scroll, !scroll.readerMoved, !held, let path = indexPathOf(.row(id)) else { return }
+    scroll.follow.rowResized(atEnd: false)
+    anchor = nil
+    scrollToItem(at: path, at: .centeredVertically, animated: false)
+    layoutIfNeeded()
+    if let frame = layoutAttributesForItem(at: path)?.frame {
+      let middle = contentInset.top + (bounds.height - contentInset.top - contentInset.bottom) / 2
+      contentOffset.y = min(end, max(-contentInset.top, frame.maxY - ConversationItemView.gap - middle))
+    }
+    anchor = readerRow()
+    scroll.follow.rowResized(atEnd: isAtEnd)
+  }
+
   /// To the end, at once.
   func pinToEnd() {
     guard bounds.height > 0 else { return }
@@ -523,7 +545,7 @@ private struct ConversationBottom: View {
       VStack(alignment: .leading, spacing: 30) {
         ConversationFooter(
           feed: content.feed, chat: content.chat, workbench: content.workbench, session: id, canSend: content.canSend,
-          personAsked: { [phone = content.phone] in !phone.questions(in: id).isEmpty })
+          personAsked: { [phone = content.phone] in !phone.pending(in: id, on: phone.selection?.host).isEmpty })
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       // The last row leaves a gap under itself; with no rows, this leaves it.

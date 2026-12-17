@@ -62,9 +62,9 @@ final class ConversationRowActions {
     branchSheet = BranchSheet(content: .change(intent, message, source))
   }
 
-  func follow(_ entry: BranchEntry, history: BranchHistory) {
+  func follow(_ entry: BranchEntry, history: BranchHistory, at cursor: Int64? = nil) {
     if entry.version != nil { branchSheet = BranchSheet(content: .version(entry, history)) }
-    else if entry.id != history.target { phone?.followBranch(entry) }
+    else if entry.id != history.target { phone?.followBranch(entry, at: cursor) }
   }
 
   func chat(_ session: SessionID?, workbench: HostWorkbenchModel?, phone: PhoneWorkbench) {
@@ -145,7 +145,7 @@ struct WaitingQuestions: View {
   private static let shown = 2
 
   var body: some View {
-    let questions = phone.questions(in: session)
+    let questions = phone.pending(in: session, on: phone.selection?.host)
     if !questions.isEmpty {
       VStack(alignment: .leading, spacing: 10) {
         ElicitationCards(phone: phone, questions: Array(questions.prefix(Self.shown)), canAnswer: canAnswer)
@@ -174,24 +174,24 @@ struct ElicitationCards: View {
     ForEach(questions) { question in
       if question.elicitation.input != nil {
         InputCard(
-          question: question, canAnswer: canAnswer, failure: phone.answerFailure,
+          question: question, canAnswer: canAnswer, failure: phone.failure(for: question),
         ) { action, values in
           Task { await phone.answer(question.id, action, values: values) }
         }
       } else if let form = question.elicitation.form {
         FormElicitationCard(
-          question: question, form: form, canAnswer: canAnswer, failure: phone.answerFailure
+          question: question, form: form, canAnswer: canAnswer, failure: phone.failure(for: question)
         ) { action, content in
           Task { await phone.answer(question.id, action, content: content) }
         }
       } else if let urlRequest = question.elicitation.url {
         UrlElicitationCard(
-          question: question, urlRequest: urlRequest, canAnswer: canAnswer, failure: phone.answerFailure
+          question: question, urlRequest: urlRequest, canAnswer: canAnswer, failure: phone.failure(for: question)
         ) { action in
           Task { await phone.answer(question.id, action) }
         }
       } else {
-        ElicitationCard(question: question, canAnswer: canAnswer, failure: phone.answerFailure) { action in
+        ElicitationCard(question: question, canAnswer: canAnswer, failure: phone.failure(for: question)) { action in
           Task { await phone.answer(question.id, action) }
         }
       }

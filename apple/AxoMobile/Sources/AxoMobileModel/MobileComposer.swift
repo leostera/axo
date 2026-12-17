@@ -41,6 +41,16 @@ public final class MobileComposer {
     return active
   }
 
+  /// Match every word across the provider, display name and model ID, in host order.
+  public static func matchingModels(_ models: [PiModel], query: String) -> [PiModel] {
+    let words = query.lowercased().split(whereSeparator: \.isWhitespace)
+    guard !words.isEmpty else { return models }
+    return models.filter { model in
+      let text = [model.provider, model.name, model.id].joined(separator: " ").lowercased()
+      return words.allSatisfy { text.contains($0) }
+    }
+  }
+
   func open(_ destination: PhoneWorkbench.Selection, using feed: any AccountFeed) -> FollowUpQueue? {
     if let existing = queue(for: destination) { return existing }
     guard let session = destination.session else { active = nil; return nil }
@@ -126,6 +136,12 @@ public final class FollowUpQueue {
       }
       return false
     }
+  }
+
+  /// A queued item with no movable neighbor cannot be dragged past an edit or a send.
+  public static func draggable(_ index: Int, in items: [AccountQueueItem]) -> Bool {
+    guard items.indices.contains(index), items[index].mutable else { return false }
+    return (index > 0 && items[index - 1].mutable) || (index + 1 < items.count && items[index + 1].mutable)
   }
 
   /// A drop on a lower row places the dragged item after it. Held items cannot be crossed.

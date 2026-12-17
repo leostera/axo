@@ -84,6 +84,12 @@ struct ConversationView: View {
         feed.opened()
       }
       .onChange(of: reduceMotion) { feed.animates = !reduceMotion }
+      .onChange(of: phone.pendingBranchCursor == nil ? nil : chat?.history, initial: true) { _, history in
+        guard case .loaded = history, session?.sessionId == phone.selection?.session else { return }
+        Task {
+          if let row = await phone.resolveBranchSplit() { scroll.showSplit(row) }
+        }
+      }
       .task(id: phone.link) {
         if session != nil { await phone.refreshBranches() }
       }

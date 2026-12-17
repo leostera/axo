@@ -15,6 +15,12 @@ extension EnvironmentValues {
   @Entry var sessionAction: @MainActor (MobileRowAction) -> Void = { _ in }
 }
 
+extension PhoneWorkbench {
+  func canArchive(_ entry: ChatMenuEntry) -> Bool {
+    entry.host.status == .online && projects.project(of: entry.projectRef)?.coordinator != entry.projectRef
+  }
+}
+
 struct SessionActions: View {
   let workbench: PhoneWorkbench
   let entry: ChatMenuEntry
@@ -26,7 +32,7 @@ struct SessionActions: View {
         .disabled(entry.host.status != .online)
     }
     Button("Archive…", systemImage: "archivebox", role: .destructive) { perform(.init(kind: .archive, entry: entry)) }
-      .disabled(entry.host.status != .online || workbench.projects.project(of: entry.projectRef)?.coordinator == entry.projectRef)
+      .disabled(!workbench.canArchive(entry))
   }
 }
 

@@ -401,16 +401,38 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Explain the relay")
     bell.tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Requests"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui? It has 3 unmerged commits."].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui?"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["It has 3 unmerged commits."].exists)
     capture(app, named: "phone-global-requests")
     app.buttons["notification-settings"].tapWhereItIs()
     XCTAssertTrue(app.switches["notification-rich-previews"].waitForExistence(timeout: 5))
     capture(app, named: "phone-notification-settings")
     app.buttons["notification-settings-done"].tapWhereItIs()
-    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui? It has 3 unmerged commits."].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui?"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["It has 3 unmerged commits."].exists)
     app.buttons["Done"].tap()
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Explain the relay")
     XCTAssertEqual(bell.label, "Requests, 1 pending")
+  }
+
+  @MainActor
+  func testAnswerFromRequestsKeepsTheCurrentConversation() {
+    let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1", "AXO_PHONE_PREVIEW_LIVE": "elicitation"])
+    let bell = app.buttons["elicitation-bell"]
+    let waiting = NSPredicate(format: "label == %@", "Requests, 1 pending")
+    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: waiting, object: bell)], timeout: 18), .completed)
+    let title = app.staticTexts["conversation-title"].label
+    bell.tapWhereItIs()
+    XCTAssertTrue(app.buttons["request-conversation"].waitForExistence(timeout: 8))
+    let decline = app.scrollViews["requests-list"].buttons["elicitationNo"].firstMatch
+    XCTAssertTrue(decline.waitForExistence(timeout: 5))
+    capture(app, named: "requests-answer")
+    decline.tapWhereItIs()
+    XCTAssertTrue(app.descendants(matching: .any)["requests-empty"].firstMatch.waitForExistence(timeout: 8))
+    XCTAssertFalse(app.buttons["request-conversation"].exists)
+    app.buttons["Done"].tapWhereItIs()
+    XCTAssertEqual(app.staticTexts["conversation-title"].label, title)
+    XCTAssertEqual(bell.label, "Requests, 0 pending")
   }
 
   @MainActor

@@ -77,6 +77,8 @@ struct WorkbenchView: View {
   /// Whether Earlier is folded away, and whether it shows past its limit. Not kept: each launch
   /// starts as Settings › Chats says.
   @State private var earlierFolded: Bool?
+  @State private var sidebarHeight: CGFloat = 0
+  @State private var regroupedAt = Date.now
   /// Voice prompting, one dictation at a time for the whole app.
   @State private var voice = Dictation.makeVoicePrompt()
   /// Downloads the pictures tools came back with that are kept in the account's assets.
@@ -186,6 +188,7 @@ struct WorkbenchView: View {
     .background(ChatColors.background.ignoresSafeArea())
     .environment(\.assetLoader, assetLoader)
     .environment(\.openProjectDirectory, { directory = .project($0) })
+    .environment(\.openProjectUsage, { directory = .usage($0) })
     .environment(\.sessionAction, { action = $0 })
     .sheet(item: $directory, onDismiss: {
       if let pendingAction { action = pendingAction; self.pendingAction = nil }
@@ -203,10 +206,7 @@ struct WorkbenchView: View {
       SessionActionSheet(workbench: workbench, action: choice) { show(.conversation) }
     }
     .onChange(of: workbench.branches.replacement) { _, replacement in
-      if let replacement, chatPrefs.pins.contains(replacement.old) {
-        chatPrefs.togglePin(replacement.old)
-        if !chatPrefs.pins.contains(replacement.new) { chatPrefs.togglePin(replacement.new) }
-      }
+      if let replacement { chatPrefs.replacePin(replacement.old, with: replacement.new) }
     }
     .sheet(isPresented: $showingRequests) {
       RequestsInbox(phone: workbench) { host, session in
@@ -221,12 +221,14 @@ struct WorkbenchView: View {
   var body: some View {
     let _ = RenderCount.note("Workbench")
     workbenchContent
+    .onChange(of: chatPrefs.settings.earlierCollapsed) { _, _ in earlierFolded = nil }
     .onChange(of: layer) { _, layer in
       // The keyboard belongs to the conversation's box; it goes when the conversation does.
       if layer != .conversation {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
       }
       // The list holds still while the chats show, and catches up when they show again.
+      if layer == .chats { regroupedAt = .now }
       held.groups = layer == .chats ? liveGroups(now: .now) : nil
     }
     // The open chat's messages are seen as they arrive.
@@ -289,7 +291,7 @@ struct WorkbenchView: View {
     .preferredColorScheme(appearance.colorScheme)
     .tint(accentColor.color)
     .sheet(isPresented: $showingSearch) {
-      SessionSearchView(workbench: workbench) { host, session in
+      SessionSearchView(workbench: workbench, preferences: chatPrefs) { host, session in
         workbench.select(host: host.hostId, session: session.sessionId)
         show(.conversation)
       }
@@ -555,8 +557,14 @@ struct WorkbenchView: View {
           Text(message).font(.caption).foregroundStyle(.orange)
             .padding(.horizontal, MenuLayout.rowInset + MenuLayout.rowTextInset)
         }
+        if workbench.projects.revision == nil, let error = workbench.projects.error {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(error).foregroundStyle(.secondary)
+            Button("Retry projects") { Task { await workbench.refreshProjects() } }
+          }.font(.footnote).padding(.horizontal, 20).padding(.top, 12)
+        }
         if !menuEntries.isEmpty { groupedChats }
-        if menuEntries.isEmpty {
+        if menuEntries.isEmpty && pinned.isEmpty {
           if workbench.hosts.hosts.isEmpty, workbench.hosts.phase == .loaded {
             ContentUnavailableView(
               "No Macs yet", systemImage: "laptopcomputer",
@@ -579,6 +587,20 @@ struct WorkbenchView: View {
     // causes); a reload of its own finishes, so the pull never ends in a cancellation.
     .refreshable { await Task { await workbench.refresh() }.value }
     .accessibilityIdentifier("workbench-menu")
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sidebarHeight = $0 }
+    .task(id: chatPrefs.settings.regroupIntervalSeconds) {
+      let interval = chatPrefs.settings.regroupIntervalSeconds
+      while !Task.isCancelled {
+        do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+        guard scenePhase == .active, horizontalSizeClass == .regular || layer == .chats else { continue }
+        if held.groups != nil { held.groups = nil }
+        regroupedAt = .now
+      }
+    }
+    .onChange(of: chatPrefs.settings) { _, _ in
+      held.groups = nil
+      regroupedAt = .now
+    }
     .layerBar(edge: .top) { menuHeader }
     .layerBar(edge: .bottom) { menuFooter }
   }
@@ -589,7 +611,7 @@ struct WorkbenchView: View {
     ChatGrouping.sections(
       workbench.projects.sidebar(menuEntries, pins: chatPrefs.pins),
       pins: chatPrefs.pins, seen: chatPrefs.seen, now: Int64(now.timeIntervalSince1970),
-      settings: chatPrefs.settings, asking: Set(workbench.questions.map { $0.elicitation.sessionId }),
+      settings: chatPrefs.settings, asking: Set(workbench.pendingQuestions.map { ChatMenuEntry.Key(host: $0.hostID, session: $0.elicitation.sessionId) }),
       keepingActive: activityFocus.viewed == focusObservation.key ? activityFocus.keepingActive : nil)
   }
 
@@ -616,14 +638,16 @@ struct WorkbenchView: View {
 
   private var groupedItems: [GroupedItem] {
     let settings = chatPrefs.settings
-    let groups = ChatGrouping.holding(held.groups, live: liveGroups(now: .now))
+    let groups = ChatGrouping.holding(held.groups, live: liveGroups(now: regroupedAt))
     var items: [GroupedItem] = []
     for section in groups {
-      let folded = section.group == .earlier && (earlierFolded ?? settings.earlierCollapsed)
-      if (settings.showsGroupTitles || section.group == .earlier) && (section.group != .pinned || pinned.isEmpty) {
+      let folded = section.group == .earlier && settings.earlierFolded(override: earlierFolded)
+      if settings.showsGroupTitles && (section.group != .pinned || pinned.isEmpty) {
         items.append(.header(section, folded: folded, first: section.id == groups.first?.id))
       }
-      let limit = section.group == .earlier ? min(50, settings.earlierLimit ?? 50) : nil
+      // Keep a screenful of history within reach even when active sessions already fill the menu.
+      let slots = sidebarHeight > 0 ? max(1, Int(sidebarHeight / MenuLayout.rowHeight)) : nil
+      let limit = section.group == .earlier ? settings.earlierRowLimit(slots: slots, count: section.chats.count) : nil
       let visible = ChatGrouping.visible(section.chats, folded: folded, limit: limit, keeping: selectedChatKey)
       items += visible.map { .chat($0, pinned: section.group == .pinned) }
       if !folded, limit != nil, section.chats.count > visible.count {
@@ -716,39 +740,27 @@ struct WorkbenchView: View {
     .padding(.horizontal, MenuLayout.rowInset)
   }
 
-  /// A chat in the menu, which opens it; a long press pins it to the top, or unpins it.
   private func chatRow(_ entry: ChatMenuEntry, pinned: Bool = false) -> some View {
     let marker = chatPrefs.settings.unseenMarker
     let unseen = chatPrefs.seen.isUnseen(entry.session)
       && workbench.selection != PhoneWorkbench.Selection(host: entry.host.hostId, session: entry.session.sessionId)
-    return Button {
+    let togglePin = {
+      withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+        chatPrefs.togglePin(entry.session.sessionId)
+        if held.groups != nil { held.groups = liveGroups(now: .now) }
+      }
+    }
+    return SidebarChat(
+      workbench: workbench, entry: entry, pinned: pinned, unseen: unseen ? marker : nil, togglePin: togglePin
+    ) {
       workbench.select(host: entry.host.hostId, session: entry.session.sessionId)
       show(.conversation)
-    } label: {
-      SessionRow(
-        workbench: workbench,
-        selection: PhoneWorkbench.Selection(host: entry.host.hostId, session: entry.session.sessionId),
-        name: entry.session.displayName,
-        status: entry.session.status,
-        lastActive: ChatMenu.activity(entry.session),
-        hostLabel: workbench.hosts.hosts.count > 1 ? entry.host.label : nil,
-        pinned: pinned,
-        unseen: unseen ? marker : nil)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
-    .buttonStyle(.layerRow)
     .padding(.horizontal, MenuLayout.rowInset)
     .contextMenu {
       Button("Move to project", systemImage: "folder") { directory = .move([entry.projectRef]) }
       SessionActions(workbench: workbench, entry: entry)
-      Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.slash" : "pin") {
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-          chatPrefs.togglePin(entry.session.sessionId)
-          // A pin applies at once, even while the list holds still.
-          if held.groups != nil { held.groups = liveGroups(now: .now) }
-        }
-      }
+      Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.slash" : "pin", action: togglePin)
     }
   }
 
@@ -798,7 +810,7 @@ struct WorkbenchView: View {
         .accessibilityLabel("Search chats").keyboardShortcut("k", modifiers: .command)
       navRow("Projects", "folder") { directory = .projects }
       navRow("Sessions", "rectangle.stack") { directory = .sessions }
-      navRow("Requests", "tray", count: workbench.questions.count) { showingRequests = true }
+      navRow("Requests", "tray", count: workbench.pendingQuestions.count) { showingRequests = true }
         .accessibilityLabel("Requests")
       navRow("Apps", "square.grid.2x2", action: openApps)
     }
@@ -817,9 +829,11 @@ struct WorkbenchView: View {
       }
       ForEach(pinned) { project in
         let rows = grouped[project.id] ?? []
-        let needs = rows.filter { $0.session.status == .needsAttention || !workbench.questions(in: $0.session.sessionId).isEmpty }.count
-        let busy = rows.filter { $0.session.status == .working }.count
+        let activities = rows.map(workbench.activity(of:))
+        let needs = activities.filter { $0.needsAttention }.count
+        let busy = activities.filter { $0.working }.count
         Button {
+          guard workbench.canOpenCoordinator(project) else { directory = .project(project.id); return }
           workbench.openCoordinator(project)
           show(.conversation)
         } label: {
@@ -827,7 +841,7 @@ struct WorkbenchView: View {
             Image(systemName: project.icon.symbol).frame(width: 18).foregroundStyle(project.icon.color)
             Text(project.name).lineLimit(1)
             Spacer()
-            SessionMarker(busy: busy > 0, needs: needs > 0, unread: rows.contains { chatPrefs.seen.isUnseen($0.session) })
+            SessionMarker(busy: busy > 0, needs: needs > 0, unread: chatPrefs.settings.unseenMarker.showsDot && rows.contains { chatPrefs.seen.isUnseen($0.session) })
             Text("\(needs > 0 ? needs : busy > 0 ? busy : rows.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
           }
           .font(.callout).padding(.horizontal, 10).frame(minHeight: 35).contentShape(Rectangle())
@@ -855,7 +869,12 @@ struct WorkbenchView: View {
         HStack(spacing: 10) {
           Text(name.prefix(1).uppercased()).font(.caption.bold()).foregroundStyle(.white)
             .frame(width: 28, height: 28).background(.teal, in: Circle())
-          Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(name).font(.subheadline.weight(.medium))
+            if let email = profile?.email, !email.isEmpty, email != name {
+              Text(email).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
+            }
+          }.lineLimit(1)
           Spacer()
           Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
         }.contentShape(Rectangle())
@@ -871,13 +890,65 @@ struct SessionMarker: View {
   let busy: Bool
   let needs: Bool
   let unread: Bool
+  var stopped = false
   var body: some View {
     if busy {
       ProgressView().controlSize(.mini).tint(needs ? .red : unread ? .blue : .secondary)
         .accessibilityLabel(needs ? "Working, needs your attention" : "Working")
     } else if needs || unread {
       Circle().fill(needs ? Color.red : .blue).frame(width: 8, height: 8)
+        .accessibilityLabel(needs ? "Needs your attention" : "Unread")
+    } else if stopped {
+      Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(.secondary)
+        .accessibilityLabel("Stopped")
     }
+  }
+}
+
+/// Keep the pointer controls beside the navigation button so an archive tap
+/// never also switches the open session. Touch uses the same actions on long press.
+private struct SidebarChat: View {
+  let workbench: PhoneWorkbench
+  let entry: ChatMenuEntry
+  let pinned: Bool
+  let unseen: ChatUnseenMarker?
+  let togglePin: () -> Void
+  let select: () -> Void
+  @Environment(\.sessionAction) private var perform
+  @State private var hovering = false
+
+  var body: some View {
+    Button(action: select) {
+      SessionRow(
+        workbench: workbench,
+        selection: PhoneWorkbench.Selection(host: entry.host.hostId, session: entry.session.sessionId),
+        name: entry.session.displayName,
+        entry: entry,
+        lastActive: ChatMenu.activity(entry.session),
+        hostLabel: workbench.hosts.hosts.count > 1 ? entry.host.label : nil,
+        pinned: pinned, unseen: unseen, hovering: hovering)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.layerRow)
+    .overlay(alignment: .trailing) {
+      if hovering {
+        HStack(spacing: 0) {
+          Button(action: togglePin) {
+            Image(systemName: pinned ? "pin.slash" : "pin").frame(width: 32, height: 34).contentShape(Rectangle())
+          }.accessibilityLabel(pinned ? "Unpin" : "Pin to the top")
+          Button {
+            perform(.init(kind: .archive, entry: entry))
+          } label: {
+            Image(systemName: "archivebox").frame(width: 32, height: 34).contentShape(Rectangle())
+          }
+          .accessibilityLabel("Archive")
+          .disabled(!workbench.canArchive(entry))
+        }
+        .buttonStyle(.plain).font(.subheadline).foregroundStyle(.secondary)
+        .padding(.trailing, 4)
+      }
+    }
+    .onHover { hovering = $0 }
   }
 }
 
@@ -885,25 +956,19 @@ private struct SessionRow: View {
   let workbench: PhoneWorkbench
   let selection: PhoneWorkbench.Selection
   let name: String
-  let status: RemoteSessionStatus?
+  let entry: ChatMenuEntry
   /// When the chat was last active, shown as a short age in the recent list; nil in folders.
   var lastActive: Date?
   /// The Mac the chat is on, when there is more than one to tell apart.
   var hostLabel: String?
-  /// Pinned to the top: a pin shows at the end of the row.
   var pinned = false
   /// How activity not yet seen shows, when there is some.
   var unseen: ChatUnseenMarker?
+  let hovering: Bool
 
   // Read here, in the row's own body, so the row redraws when the open chat changes: a lazy
   // stack does not re-run its rows for a change only the menu's body saw.
   private var isSelected: Bool { workbench.selection == selection }
-  /// A chat whose agent waits for the person's answer needs them (RFD0029).
-  private var shownStatus: RemoteSessionStatus? {
-    if let session = selection.session, !workbench.questions(in: session).isEmpty { return .needsAttention }
-    return status
-  }
-
   var body: some View {
     HStack(spacing: 8) {
       Text(name)
@@ -911,13 +976,14 @@ private struct SessionRow: View {
         .lineLimit(1)
         .layoutPriority(1)
       Spacer(minLength: 0)
-      let working = status == .working || status == .starting ||
-        (isSelected && selection.session.map { workbench.current?.chat($0).transcript?.activity == .working } == true)
-      if working || shownStatus == .needsAttention || unseen?.showsDot == true {
-        SessionMarker(busy: working, needs: shownStatus == .needsAttention, unread: unseen?.showsDot == true)
+      let activity = workbench.activity(of: entry)
+      if hovering {
+        Color.clear.frame(width: 62)
+      } else if activity.working || activity.needsAttention || activity.stopped || unseen?.showsDot == true {
+        SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unseen?.showsDot == true, stopped: activity.stopped)
       } else if let lastActive {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-          Text(ChatMenu.age(of: lastActive, now: context.date)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          Text(ChatMenu.age(of: lastActive, now: context.date)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
         }
       }
     }
@@ -941,35 +1007,10 @@ private struct SessionRow: View {
   private var spokenValue: String {
     let age = lastActive.map { $0.formatted(.relative(presentation: .named)) }
     let host = hostLabel.map { "on \($0)" }
-    return [isSelected ? "Selected" : "", pinned ? "Pinned" : "", unseen != nil ? "Unseen" : "", host ?? "", SessionStatusDot.spoken(shownStatus), age ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
-  }
-}
-
-/// Whether a chat's agent is busy or needs the person, at the end of its row.
-private struct SessionStatusDot: View {
-  let status: RemoteSessionStatus?
-
-  static func spoken(_ status: RemoteSessionStatus?) -> String {
-    switch status {
-    case .working: "Working"
-    case .needsAttention: "Needs your attention"
-    case .starting: "Starting"
-    case .unavailable: "Stopped"
-    case .ready, nil: ""
-    }
-  }
-
-  var body: some View {
-    switch status {
-    case .working:
-      Circle().fill(Color.orange).frame(width: 7, height: 7)
-    case .needsAttention:
-      Circle().fill(Color.red).frame(width: 8, height: 8)
-    case .unavailable:
-      Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.secondary)
-    case .starting, .ready, nil:
-      EmptyView()
-    }
+    let activity = workbench.activity(of: entry)
+    return [isSelected ? "Selected" : "", pinned ? "Pinned" : "", unseen != nil ? "Unseen" : "", host ?? "",
+            activity.working ? "Working" : "", activity.needsAttention ? "Needs your attention" : "",
+            activity.stopped ? "Stopped" : "", age ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
   }
 }
 
@@ -1052,6 +1093,7 @@ extension ClientID {
     }
 
     private var previewProjects = PreviewProjects()
+    private var previewBranches = PreviewBranches()
     private var agentChecks = 0
 
     private func notify(_ method: String, _ params: [String: Any]) {
@@ -1074,13 +1116,22 @@ extension ClientID {
             return String(data: try! JSONSerialization.data(withJSONObject: ["label": label]), encoding: .utf8)!
           }
         case "axo.client.session.open":
-          (params?["sessionId"] as? String).flatMap(SessionID.init(rawValue:)).map(PreviewFixture.opened(_:))
+          (params?["sessionId"] as? String).flatMap(SessionID.init(rawValue:)).map { id in
+            lock.withLock { previewBranches.opened(id) } ?? PreviewFixture.opened(id)
+          }
         case "axo.client.projects.v2":
           lock.withLock { previewProjects.respond(params ?? [:]) }
         case "axo.client.projects.usage":
           lock.withLock { previewProjects.usage(params ?? [:]) }
         case "axo.client.branches":
-          params?["op"] as? String == "list" ? #"{"revision":0,"entries":[]}"# : nil
+          lock.withLock { previewBranches.respond(params ?? [:]) }
+        case "axo.elicitation.resolve":
+          {
+            guard let host = params?["hostId"], let question = params?["elicitationId"],
+              let action = params?["action"] else { return nil }
+            notify("axo.elicitation.resolved", ["hostId": host, "id": question, "action": action])
+            return #"{"resolved":true}"#
+          }()
         case "axo.client.queue":
           lock.withLock {
             guard let params, let id = params["sessionId"] as? String else { return nil }

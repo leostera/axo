@@ -240,6 +240,7 @@ struct SettingsView: View {
 
   private var chatsPage: some View {
     List { ChatListSettingsSection(preferences: chatList) }
+      .pickerStyle(.menu)
       .listStyle(.insetGrouped).scrollContentBackground(.hidden)
       .background(ChatColors.background)
       .navigationTitle("Chats").navigationBarTitleDisplayMode(.inline)
@@ -383,24 +384,39 @@ private struct SettingsNavigationRow: View {
   }
 }
 
-/// Settings › Chats: how the list groups chats, as the Mac's Settings › Sessions sets it.
 private struct ChatListSettingsSection: View {
   @Bindable var preferences: ChatListPreferences
+
+  /// Keep a saved value selectable when a previous release offered different presets.
+  private func choices(_ values: [Int], including current: Int) -> [Int] {
+    values.contains(current) ? values : (values + [current]).sorted()
+  }
 
   var body: some View {
     Section {
       Picker(selection: $preferences.settings.activeWindowMinutes) {
-        ForEach(ChatGroupingSettings.activeWindowChoices, id: \.self) { minutes in
+        ForEach(choices(ChatGroupingSettings.activeWindowChoices, including: preferences.settings.activeWindowMinutes), id: \.self) { minutes in
           Text(minutes == 60 ? "1 hour" : "\(minutes) \(minutes == 1 ? "minute" : "minutes")").tag(minutes)
         }
       } label: {
         Label("Active for", systemImage: "clock")
       }
-      Picker(selection: $preferences.settings.unseenMarker) {
-        ForEach(ChatUnseenMarker.allCases) { Text($0.title).tag($0) }
+      Picker(selection: $preferences.settings.regroupIntervalSeconds) {
+        ForEach(choices(ChatGroupingSettings.regroupIntervalChoices, including: preferences.settings.regroupIntervalSeconds), id: \.self) { seconds in
+          let label = seconds == 60 ? "1 minute" : seconds % 60 == 0 ? "\(seconds / 60) minutes" : "\(seconds) seconds"
+          Text(label).tag(seconds)
+        }
       } label: {
-        Label("Unseen", systemImage: "textformat")
+        Label("Regroup every", systemImage: "timer")
       }
+      .accessibilityIdentifier("chat-regroup-interval")
+    } header: {
+      Text("Activity")
+    } footer: {
+      Text("Active chats are working, waiting on you or recently active. Unread chats can remain in Earlier.")
+    }
+
+    Section("Order and visibility") {
       Picker(selection: $preferences.settings.pinnedOrder) {
         ForEach(ChatRowOrder.forPinned) { Text($0.title).tag($0) }
       } label: {
@@ -416,24 +432,36 @@ private struct ChatListSettingsSection: View {
       } label: {
         Label("Earlier", systemImage: "archivebox")
       }
-      Toggle(isOn: $preferences.settings.earlierCollapsed) {
-        Label("Fold Earlier away", systemImage: "chevron.down")
-      }
-      Picker(selection: $preferences.settings.earlierLimit) {
-        ForEach(ChatGroupingSettings.earlierLimitChoices, id: \.self) { limit in
-          Text(limit.map { "\($0)" } ?? "All").tag(limit)
+      Picker(selection: $preferences.settings.earlierCap) {
+        let limits = ChatGroupingSettings.earlierLimitChoices.compactMap { $0 }
+        ForEach(choices(limits, including: preferences.settings.earlierCap), id: \.self) { limit in
+          Text("Up to \(limit)").tag(limit)
         }
       } label: {
         Label("Earlier chats shown", systemImage: "list.number")
       }
+      .accessibilityIdentifier("chat-earlier-limit")
+      Toggle(isOn: $preferences.settings.earlierCollapsed) {
+        Label("Fold Earlier away", systemImage: "chevron.down")
+      }
+      .disabled(!preferences.settings.showsGroupTitles)
+      .accessibilityIdentifier("chat-fold-earlier")
+    }
+
+    Section {
+      Picker(selection: $preferences.settings.unseenMarker) {
+        ForEach(ChatUnseenMarker.allCases) { Text($0.title).tag($0) }
+      } label: {
+        Label("Unseen", systemImage: "textformat")
+      }
       Toggle(isOn: $preferences.settings.showsGroupTitles) {
         Label("Group titles", systemImage: "textformat.size")
       }
+      .accessibilityIdentifier("chat-group-titles")
     } header: {
-      Text("Chats")
+      Text("Display")
     } footer: {
-      Text("Active chats are working, waiting on you, or active in the last few minutes. Unread chats can remain in Earlier. Pins and these settings stay on this device.")
+      Text("Pins and these settings stay on this device.")
     }
-    .pickerStyle(.menu)
   }
 }

@@ -93,6 +93,46 @@ import XCTest
     await reader.close(on: phone)
   }
 
+  func testFollowingASplitLoadsAnOlderPageAndFindsTheLastVisiblePieceOnlyOnce() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let world = PhoneWorld([mac])
+    let host = mac.id.uuidString.lowercased()
+    let original: SessionID = 1, fork: SessionID = 2
+    let json = #"""
+      {"hostId":"\#(host)","sessionId":"\#(fork)","branchId":"\#(fork)","name":"Fork","createdAt":1,
+       "parent":{"hostId":"\#(host)","sessionId":"\#(original)","cursor":2}}
+      """#
+    let entry = try JSONDecoder().decode(BranchEntry.self, from: Data(json.utf8))
+    let parts = piRecord(2, message: #"{"role":"assistant","content":[{"type":"thinking","thinking":"working"},{"type":"text","text":"done"}]}"#)
+    world.transport.responder = { request in
+      switch request.method {
+      case "axo.client.session.open": return .result(Wire.opened([said(3, "Next")], older: 3))
+      case "axo.client.session.older":
+        guard request.params["before"] as? Int == 3 else { return .error(-32602, "unexpected page") }
+        return .result(Wire.olderPage([said(1, "Start"), parts]))
+      default: return .error(-32601, "unknown")
+      }
+    }
+    try await world.start()
+    let phone = try XCTUnwrap(world.workbench)
+    defer { phone.stop() }
+    phone.followBranch(entry)
+    try await eventually { phone.current?.chat(fork).transcript?.firstCursor == 3 }
+    XCTAssertEqual(phone.pendingBranchCursor, 2)
+    let key = await phone.resolveBranchSplit()
+    let feed = try XCTUnwrap(phone.current?.chat(fork).feed)
+    guard let key, case .message(let row) = feed.item(key)?.row else { return XCTFail("missing split row") }
+    XCTAssertEqual(row.message.text, "done")
+    XCTAssertTrue(row.message.endsRecord)
+    XCTAssertNil(phone.pendingBranchCursor)
+    phone.followBranch(entry, at: 1)
+    XCTAssertEqual(phone.pendingBranchCursor, 1)
+    phone.select(host: mac.id, session: original)
+    XCTAssertNil(phone.pendingBranchCursor)
+    phone.select(host: mac.id, session: fork)
+    XCTAssertNil(phone.pendingBranchCursor, "a regular visit must not replay a stale link")
+  }
+
   func testForkFromVerifiedSavedVersionAndFollowOriginOnAnotherComputer() async throws {
     let first = Mac("Studio", online: true, sessions: [1])
     let second = Mac("Laptop", online: true, sessions: [2])

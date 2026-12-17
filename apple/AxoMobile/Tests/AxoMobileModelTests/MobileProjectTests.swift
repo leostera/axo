@@ -32,6 +32,56 @@ final class MobileProjectTests: XCTestCase {
     return (phone, channel)
   }
 
+  func testSidebarDefersUnknownMembershipExceptPinsAndRecoversAfterProjectFailure() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let world = PhoneWorld([mac])
+    try await world.start(answerProjectLists: false)
+    let phone = try XCTUnwrap(world.workbench)
+    defer { phone.stop() }
+    let channel = try await world.transport.channel()
+    let listing = try await channel.nextRequest(method)
+    let entries = ChatMenu.recent(hosts: phone.hosts.hosts, sessionsOf: phone.sessions(of:))
+    XCTAssertEqual(entries.count, 2)
+    XCTAssertTrue(phone.projects.sidebar(entries, pins: ChatPins()).isEmpty)
+    let pinned = ProjectSession(hostId: mac.id, sessionId: 1)
+    XCTAssertEqual(phone.projects.sidebar(entries, pins: ChatPins([1])).map(\.projectRef), [pinned])
+    channel.reply(to: listing.id, error: -32004, message: "Temporarily unavailable")
+    try await eventually { phone.projects.error != nil }
+    XCTAssertEqual(phone.projects.sidebar(entries, pins: ChatPins()), entries)
+    let recovery = Task { await phone.refreshProjects() }
+    let retry = try await channel.nextRequest(method)
+    let project = AccountProject(name: "Spock", sessions: [pinned])
+    channel.reply(to: retry.id, result: try directory(project, revision: 1))
+    await recovery.value
+    XCTAssertNil(phone.projects.error)
+    XCTAssertEqual(phone.projects.sidebar(entries, pins: ChatPins()).map(\.session.sessionId), [2])
+    XCTAssertEqual(phone.projects.sidebar(entries, pins: ChatPins([1])), entries)
+  }
+
+  func testMissingCoordinatorDoesNotRedirectAndBulkMovesExcludeHiddenOrProtectedRows() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let world = PhoneWorld([mac])
+    let regular = ProjectSession(hostId: mac.id, sessionId: 1)
+    let lead = ProjectSession(hostId: mac.id, sessionId: 2)
+    let missing = ProjectSession(hostId: mac.id, sessionId: 3)
+    var project = AccountProject(name: "Spock", sessions: [regular, missing])
+    project.coordinator = missing
+    let (phone, _) = try await start(world, with: project)
+    defer { phone.stop() }
+    phone.select(host: mac.id, session: 1)
+    XCTAssertFalse(phone.canOpenCoordinator(project))
+    phone.openCoordinator(project)
+    XCTAssertEqual(phone.selection?.session, 1)
+    project.coordinator = lead
+    project.sessions = [regular, lead]
+    phone.projects.receive(ProjectSnapshot(revision: 2, projects: [project]))
+    XCTAssertTrue(phone.canOpenCoordinator(project))
+    let entries = ChatMenu.recent(hosts: phone.hosts.hosts, sessionsOf: phone.sessions(of:))
+    let selected: Set<ProjectSession> = [regular, lead, missing]
+    XCTAssertEqual(phone.projects.movable(selected, in: entries), [regular])
+    XCTAssertTrue(phone.projects.movable(selected, in: entries.filter { $0.projectRef == lead }).isEmpty)
+  }
+
   func testCoordinatorStartsOnlyOnSendAndReopensOnTheChosenMachine() async throws {
     let first = Mac("Studio", online: true, sessions: [1])
     let second = Mac("Laptop", online: true)
@@ -301,6 +351,7 @@ extension MobileProjectTests {
     channel.reply(to: next.id, result: #"{"revision":1,"rows":[\#(complete)]}"#)
     await lookup.value
     XCTAssertFalse(model.loading)
+    XCTAssertNotNil(model.updatedAt)
     XCTAssertNil(model.error)
     XCTAssertEqual(model.rows.count, 2)
     XCTAssertNil(model.rows[b]?.usage)
@@ -418,6 +469,8 @@ extension MobileProjectTests {
     let reported = UsageSummary(rows: free.rows, expected: 1)
     XCTAssertEqual(reported.cost, .complete)
     XCTAssertEqual(reported.costUSD, 0)
+    let part = try page([usageRow(ref, priced: 1)])
+    XCTAssertEqual(UsageSummary(rows: part.rows, expected: 1).cost, .partial)
   }
 
   func testProjectUsageKeepsCumulativeTotalsIndependentOfReplyCoverageAndTokenCategories() throws {

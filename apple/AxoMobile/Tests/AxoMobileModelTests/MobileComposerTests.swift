@@ -7,6 +7,18 @@ import XCTest
 final class MobileComposerTests: XCTestCase {
   private let item = #"{"id":"first","text":"verify","attachments":[],"editing":false,"state":"queued","delivery":"followUp"}"#
 
+  func testModelSearchMatchesEachWordAgainstTheProviderNameAndRawIDInHostOrder() {
+    let models = [
+      PiModel(provider: "openai-codex", id: "gpt-5-edge", name: "GPT-5", thinkingLevels: [.high]),
+      PiModel(provider: "anthropic", id: "claude-opus", name: "Opus", thinkingLevels: []),
+      PiModel(provider: "openai", id: "gpt-5", name: "GPT-5", thinkingLevels: []),
+    ]
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "   "), models)
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "  OPENAI    GPT  "), [models[0], models[2]])
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "edge codex"), [models[0]])
+    XCTAssertTrue(MobileComposer.matchingModels(models, query: "anthropic GPT").isEmpty)
+  }
+
   func testSkillPickerReplacesOnlyTheTokenContainingTheCaret() throws {
     let text = "📚 Check ($mcX) before release"
     let caret = ("📚 Check ($mc" as NSString).length
@@ -55,6 +67,9 @@ final class MobileComposerTests: XCTestCase {
     let held = input.replacingOccurrences(of: second, with: second.replacingOccurrences(of: "false", with: "true"))
     let locked = try JSONDecoder().decode(AccountQueueSnapshot.self, from: Data(held.utf8)).items
     XCTAssertNil(FollowUpQueue.move("first", onto: "third", in: locked))
+    XCTAssertTrue(rows.indices.allSatisfy { FollowUpQueue.draggable($0, in: rows) })
+    XCTAssertFalse(locked.indices.contains { FollowUpQueue.draggable($0, in: locked) })
+    XCTAssertFalse(FollowUpQueue.draggable(0, in: [rows[0]]))
     let request = AccountQueueRequest(hostId: UUID(), sessionId: 1, id: "first", revision: 2, action: .move(beforeId: nil))
     let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any]
     XCTAssertTrue(encoded?["beforeId"] is NSNull)
