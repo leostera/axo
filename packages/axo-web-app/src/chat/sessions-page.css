@@ -3,18 +3,21 @@
   container: sessions / inline-size; position: relative;
   display: flex; flex-direction: column; height: 100%; font-size: 13px;
 }
-.sessions-heading, .sessions-controls, .sessions-options, .sessions-pagination {
+.sessions-heading, .sessions-controls, .sessions-options, .sessions-pagination, .sessions-selection {
   display: flex; align-items: center; flex: none; gap: 10px; padding-inline: var(--gutter);
 }
 .sessions-heading { min-height: 43px; padding-inline: 18px 12px; border-bottom: 1px solid var(--separator); }
 .sessions-heading h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.02em; }
 .sessions-heading [role="status"] { color: var(--secondary); font-size: 12px; }
 .sessions-controls { padding-block: 20px 10px; }
+.sessions-search-tools { display: flex; align-items: center; flex: 1; min-width: 0; gap: 6px; }
+.sessions-search-tools button { width: 32px; height: 32px; flex: none; }
+.sessions-search-tools [aria-pressed="true"] { background: var(--fill); color: var(--text); }
 .sessions-page select, .sessions-search {
   height: 34px; min-width: 0; padding: 0 10px; border: 1px solid var(--separator); border-radius: 8px;
   background: var(--bg); text-overflow: ellipsis; color: var(--text);
 }
-.sessions-page select { cursor: pointer; max-width: 22%; }
+.sessions-page select { cursor: pointer; max-width: 18%; }
 .sessions-search { display: flex; align-items: center; gap: 8px; flex: 1; background: var(--sidebar); color: var(--secondary); }
 .sessions-search input { flex: 1; min-width: 0; padding: 0; color: var(--text); border: none; outline: none; background: transparent; }
 .sessions-search:focus-within { border-color: var(--blue); box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 12%, transparent); }
@@ -27,7 +30,15 @@
 .sessions-groups button:hover, .sessions-groups [aria-pressed="true"] { color: var(--text); }
 .sessions-groups [aria-pressed="true"] { border-bottom-color: currentColor; font-weight: 550; }
 .sessions-groups span { font-size: 11px; color: var(--tertiary); font-variant-numeric: tabular-nums; }
-.sessions-options select { flex: none; padding-inline: 0; border: none; color: var(--secondary); font-size: 12px; }
+.sessions-sort { display: flex; align-items: center; flex: none; color: var(--secondary); }
+.sessions-sort .icon { display: none; }
+.sessions-sort select { max-width: none; padding-inline: 0; border: none; color: inherit; font-size: 12px; }
+.sessions-selection { min-height: 40px; padding-left: max(24px, var(--gutter)); border-bottom: 1px solid var(--separator); }
+.sessions-selection .link:disabled { color: var(--tertiary); text-decoration: none; }
+.sessions-page [type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--blue); cursor: pointer; }
+.sessions-row [type="checkbox"] { margin-right: 16px; }
+.sessions-row[data-selected="true"] { background: color-mix(in srgb, var(--blue) 7%, var(--bg)); }
+.sessions-page .sessions-head.selecting { padding-left: calc(max(24px, var(--gutter)) + 41px); }
 .sessions-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding-top: 34px; }
 .sessions-columns {
   display: grid; flex: 1; align-items: center; min-width: 0;
@@ -60,20 +71,26 @@
 
 @container sessions (max-width: 840px) {
   .sessions-columns { grid-template-columns: minmax(0, 1fr) 22% 100px 75px 50px; gap: 10px; }
-  .sessions-controls { gap: 6px; }
-  .sessions-controls select { padding-inline: 6px; }
+  .sessions-controls { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 8px; }
+  .sessions-controls:has(.sessions-project-filter) { grid-template-columns: 1fr 1.2fr 1fr 1fr; }
+  .sessions-search-tools { grid-column: 1 / -1; }
+  .sessions-controls select { max-width: none; width: 100%; padding-inline: 6px; }
 }
 @container sessions (max-width: 680px) {
   .sessions-heading { min-height: 50px; padding: env(safe-area-inset-top) 12px 0; }
-  .sessions-controls { display: grid; grid-template-columns: 1.2fr 1fr 1fr; padding-block: 12px 4px; gap: 8px; }
-  .sessions-search { grid-column: 1 / -1; height: 38px; font-size: 16px; }
-  .sessions-controls select { max-width: none; width: 100%; font-size: 12px; padding: 0 3px; }
-  .sessions-options { display: block; }
-  .sessions-options select { position: absolute; top: max(8px, env(safe-area-inset-top)); right: 52px; max-width: 39%; }
+  .sessions-controls { padding-block: 12px 4px; }
+  .sessions-search { height: 38px; font-size: 16px; }
+  .sessions-controls select { font-size: 12px; padding: 0 3px; }
+  .sessions-options { gap: 4px; }
+  .sessions-sort { position: relative; width: 30px; height: 32px; justify-content: center; }
+  .sessions-sort .icon { display: block; }
+  .sessions-sort select { position: absolute; inset: 0; width: 100%; opacity: 0; }
+  .sessions-sort:focus-within { outline: 2px solid var(--blue); border-radius: 6px; }
   .sessions-heading [role="status"] { display: none; }
-  .sessions-groups { justify-content: space-between; }
+  .sessions-groups { justify-content: space-between; flex: 1; gap: 8px; }
   .sessions-groups button { font-size: 12px; gap: 4px; }
   .sessions-head, .sessions-host .icon, .sessions-name small { display: none; }
+  .sessions-name .sessions-project { display: block; }
   .sessions-scroll { scroll-padding-top: 0; }
   .sessions-row { gap: 6px; padding-right: 10px; }
   .sessions-row a { min-height: 56px; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 8px; }
@@ -83,4 +100,17 @@
   .sessions-host { grid-area: 2 / 2; border-left: 1px solid var(--separator); padding-left: 8px; }
   .sessions-state { grid-area: 2 / 3; text-align: right; }
   .sessions-pagination { gap: 6px; }
+  .sessions-selection { gap: 6px; font-size: 12px; }
+}
+@container sessions (max-width: 460px) {
+  .sessions-controls:has(.sessions-project-filter) { grid-template-columns: 1fr 1fr; }
+  .sessions-options:has(.sessions-sort) button:not([aria-pressed="true"]) span { display: none; }
+}
+@container sessions (max-width: 365px) {
+  .sessions-controls { gap: 6px 4px; }
+  .sessions-controls select { font-size: 11px; padding: 0; }
+}
+@media (max-height: 450px) {
+  .sessions-page { overflow-y: auto; }
+  .sessions-scroll { min-height: 9rem; }
 }

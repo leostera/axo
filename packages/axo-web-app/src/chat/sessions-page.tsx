@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Project } from "@axo/protocol";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChatRowMenu, SessionMarker, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
-import { followInApp, routePath, sessionsPath } from "./route.ts";
+import { projectSearch } from "./project-search.ts";
+import { projectRef, useProjects } from "./projects.tsx";
+import { followInApp, projectPath, routePath, sessionsPath } from "./route.ts";
 import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { agentLabel, chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 
@@ -12,8 +15,7 @@ import "./sessions-page.css";
 const pageSize = 50;
 const groups = { all: "All", ...groupTitles, unread: "Unread" };
 
-/** The URL holds list state, so opening a session and going Back restores the same results. */
-export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAction, onClose, onShowChats }: {
+export interface SessionsPageProps {
   workbench: ChatWorkbench;
   basePath: string;
   asking: ReadonlySet<string>;
@@ -22,15 +24,76 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
   onAction: (action: ChatRowAction) => void;
   onClose: () => void;
   onShowChats: () => void;
-}) {
+}
+
+/** The URL holds list state, so opening a session or project and going Back restores the results. */
+export function useListQuery(path: string, loading: boolean) {
+  const [params, setParams] = useState(() => new URLSearchParams(window.location.search));
+  const scroller = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const restore = () => setParams(new URLSearchParams(window.location.search));
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (scroller.current && !loading) scroller.current.scrollTop = window.history.state?.sessionsScroll ?? 0;
+  }, [loading, params]);
+
+  function rememberScroll() {
+    window.history.replaceState({ ...window.history.state, sessionsScroll: scroller.current?.scrollTop }, "");
+  }
+
+  function update(key?: string, value?: string) {
+    const next = new URLSearchParams(key ? params : undefined);
+    next.delete("page");
+    if (key && value) next.set(key, value);
+    else if (key) next.delete(key);
+    const search = next.toString();
+    window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "", path + (search ? "?" + search : ""));
+    setParams(next);
+  }
+
+  function paginate<T>(matches: T[], filtered: boolean, noun: string) {
+    const pages = Math.max(1, Math.ceil(matches.length / pageSize));
+    const page = Math.max(1, Math.min(pages, Math.floor(Number(params.get("page"))) || 1));
+    const start = (page - 1) * pageSize;
+    const rows = matches.slice(start, start + pageSize);
+    const pagination = (
+      <footer className="sessions-pagination">
+        <span role="status">{matches.length ? `${start + 1}–${start + rows.length} of ${matches.length}` : `0 ${noun}`}</span>
+        {filtered ? <button className="link" onClick={() => update()}>Clear filters</button> : null}
+        <span className="spacer" />
+        <button className="plain-icon-button" aria-label="Previous page" disabled={page === 1}
+          onClick={() => update("page", page === 2 ? "" : String(page - 1))}><Icon name="chevronLeft" size={16} /></button>
+        <span>{page} / {pages}</span>
+        <button className="plain-icon-button" aria-label="Next page" disabled={page === pages}
+          onClick={() => update("page", String(page + 1))}><Icon name="chevronRight" size={16} /></button>
+      </footer>
+    );
+    return { rows, pagination };
+  }
+
+  return { params, update, scroller, rememberScroll, paginate };
+}
+
+export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAction, onClose, onShowChats, project, header }:
+  SessionsPageProps & { project?: Project; header?: ReactNode }) {
   const store = useChatListStore();
   const { pins, settings, seen } = store;
   const now = useClock(settings.regroupIntervalSeconds * 1000);
-  const [params, setParams] = useState(() => new URLSearchParams(window.location.search));
+  const projects = useProjects();
+  const loading = workbench.hostsPhase === "loading";
+  const path = project ? projectPath(basePath, project.id) : sessionsPath(basePath);
+  const { params, update, scroller, rememberScroll, paginate } = useListQuery(path, loading);
+  const [selection, setSelection] = useState<Set<string> | null>(null);
   const [menu, setMenu] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
-  const scroller = useRef<HTMLDivElement>(null);
   const query = params.get("q") ?? "";
+  const projectId = project?.id ?? params.get("project") ?? "";
+  const waitingForProjects = !projects.loaded && (!!projectId || /(?:^|\s)project:/i.test(query));
+  const projectOptions = useMemo(() => [...projects.projects].sort((a, b) => a.name.localeCompare(b.name)), [projects.projects]);
   const hostId = params.get("host") ?? "";
   const agentParam = params.get("agent") ?? "";
   const agent = agentParam === "unknown" || CODING_AGENTS.some(item => item.agent === agentParam) ? agentParam : "";
@@ -44,19 +107,24 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
 
   const { matches, counts } = useMemo(() => {
     const state = { pins, settings, seen, now, asking };
-    const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const search = projectSearch(query);
     const counts = { all: 0, pinned: 0, active: 0, earlier: 0, unread: 0 };
+    // An unknown membership doesn't mean the session has no project.
+    if (waitingForProjects) return { matches: [], counts };
     const filtered = entries.filter(entry => {
       const { session, host } = entry;
+      const assigned = projects.of(projectRef(entry));
+      if (projectId && (assigned?.id ?? "none") !== projectId) return false;
+      if (!search.matches(assigned)) return false;
       if (hostId && host.hostId !== hostId) return false;
       if (agent && (session.agent ?? "unknown") !== agent) return false;
       if (status) {
         const activity = sessionActivity(entry, asking);
         if (status === "working" ? !activity.working : activity.status !== status) return false;
       }
-      if (terms.length) {
-        const text = [chatTitle(session), session.folderName, host.label, agentLabel(session.agent), session.sessionId].join(" ").toLocaleLowerCase();
-        if (!terms.every(term => text.includes(term))) return false;
+      if (search.terms.length) {
+        const text = [chatTitle(session), assigned?.name, session.folderName, host.label, agentLabel(session.agent), session.sessionId].join(" ").toLocaleLowerCase();
+        if (!search.terms.every(term => text.includes(term))) return false;
       }
       const section = groupOf(entry, state);
       const unread = seen.isUnseen(entry);
@@ -67,38 +135,26 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
     });
     // The workbench already orders the live list by latest activity.
     return { matches: sort === "activity" ? filtered : ordered(filtered, sort, pins), counts };
-  }, [entries, query, hostId, agent, status, group, sort, pins, settings, seen, now, asking]);
+  }, [entries, query, projects.of, projectId, waitingForProjects, hostId, agent, status, group, sort, pins, settings, seen, now, asking]);
 
-  const pages = Math.max(1, Math.ceil(matches.length / pageSize));
-  const page = Math.max(1, Math.min(pages, Math.floor(Number(params.get("page"))) || 1));
-  const start = (page - 1) * pageSize;
-  const rows = matches.slice(start, start + pageSize);
-  const loading = workbench.hostsPhase === "loading";
-  const filtered = Boolean(query || hostId || agent || status || group !== "all");
-
-  useEffect(() => {
-    const restore = () => setParams(new URLSearchParams(window.location.search));
-    window.addEventListener("popstate", restore);
-    return () => window.removeEventListener("popstate", restore);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (scroller.current && !loading) scroller.current.scrollTop = window.history.state?.sessionsScroll ?? 0;
-  }, [workbench.hostsPhase, params]);
-
-  function update(key?: string, value?: string) {
-    const next = new URLSearchParams(key ? params : undefined);
-    next.delete("page");
-    if (key && value) next.set(key, value);
-    else if (key) next.delete(key);
-    const search = next.toString();
-    window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "", sessionsPath(basePath) + (search ? "?" + search : ""));
-    setParams(next);
+  const filtered = Boolean(query || (!project && projectId) || hostId || agent || status || group !== "all");
+  const { rows, pagination } = paginate(matches, filtered, "sessions");
+  // Only real, still-listed sessions can move. Selection follows their identities across pages and live reordering.
+  const selected = selection ? entries.filter(entry => selection.has(chatKey(entry)) &&
+    (!project || projects.of(projectRef(entry))?.id === project.id)) : [];
+  const selectedHere = rows.filter(entry => selection?.has(chatKey(entry))).length;
+  function select(items: ChatMenuEntry[], checked: boolean) {
+    const next = new Set(selection);
+    for (const item of items) {
+      if (checked) next.add(chatKey(item));
+      else next.delete(chatKey(item));
+    }
+    setSelection(next);
   }
 
   return (
-    <section className="sessions-page" aria-label="All sessions">
-      <header className="sessions-heading">
+    <section className="sessions-page" aria-label={project ? "Project sessions" : "All sessions"}>
+      {header ?? <header className="sessions-heading">
         {!wide ? (
           <button className="plain-icon-button" aria-label="Chats menu" onClick={onShowChats}><Icon name="menu" size={20} /></button>
         ) : null}
@@ -106,13 +162,30 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
         <span className="spacer" />
         {workbench.hostsPhase === "cached" ? <span role="status">Showing saved sessions</span> : null}
         <button className="plain-icon-button" aria-label="Close sessions" title="Back to chat" onClick={onClose}><Icon name="close" size={18} /></button>
-      </header>
+      </header>}
       <div className="sessions-controls">
-        <label className="sessions-search">
-          <Icon name="search" size={16} />
-          <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={query}
-            autoCapitalize="off" spellCheck={false} onChange={event => update("q", event.target.value)} />
-        </label>
+        <div className="sessions-search-tools">
+          <label className="sessions-search">
+            <Icon name="search" size={16} />
+            <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={query}
+              autoCapitalize="off" spellCheck={false} onChange={event => update("q", event.target.value)} />
+          </label>
+          {projects.loaded && (
+            <button className="plain-icon-button" title="Select sessions" aria-label="Select sessions"
+              aria-pressed={!!selection} onClick={() => setSelection(selection ? null : new Set())}>
+              <Icon name="checklist" size={17} />
+            </button>
+          )}
+        </div>
+        {!project && (projects.loaded || projectId) && (
+          <select className="sessions-project-filter" aria-label="Project" value={projectId} onChange={event => update("project", event.target.value)}>
+            <option value="">All projects</option>
+            <option value="none">No project</option>
+            {projectOptions.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? " (archived)" : ""}</option>)}
+            {projectId && projectId !== "none" && !projectOptions.some(item => item.id === projectId)
+              ? <option value={projectId}>Unavailable project</option> : null}
+          </select>
+        )}
         <select aria-label="Computer" value={hostId} onChange={event => update("host", event.target.value)}>
           <option value="">All computers</option>
           {workbench.hosts.map(host => <option key={host.hostId} value={host.hostId}>{host.label}</option>)}
@@ -128,7 +201,21 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
           {Object.entries(sessionStatusNames).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
         </select>
       </div>
-      <div className="sessions-options">
+      {selection ? (
+        <div className="sessions-selection">
+          <input type="checkbox" aria-label="Select page" title="Select page" disabled={!rows.length}
+            checked={rows.length > 0 && selectedHere === rows.length}
+            ref={box => { if (box) box.indeterminate = selectedHere > 0 && selectedHere < rows.length; }}
+            onChange={event => select(rows, event.target.checked)} />
+          <span role="status">{selected.length} selected</span>
+          <span className="spacer" />
+          <button className="link" disabled={!selected.length || projects.pending} onClick={() => {
+            projects.move(selected.map(projectRef));
+            setSelection(null);
+          }}>Move to project</button>
+          <button className="plain-icon-button" aria-label="Cancel selection" onClick={() => setSelection(null)}><Icon name="close" size={16} /></button>
+        </div>
+      ) : <div className="sessions-options">
         <div className="sessions-groups" role="group" aria-label="Session group">
           {Object.entries(groups).map(([id, title]) => (
             <button key={id} aria-pressed={id === group} onClick={() => update("group", id === "all" ? "" : id)}>
@@ -136,12 +223,15 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
             </button>
           ))}
         </div>
-        <select aria-label="Sort sessions" value={sort} onChange={event => update("sort", event.target.value)}>
-          {(["activity", "created", "name"] as const).map(order => <option key={order} value={order}>{rowOrderTitles[order]}</option>)}
-        </select>
-      </div>
+        <label className="sessions-sort" title={rowOrderTitles[sort]}>
+          <Icon name="arrowDown" size={16} />
+          <select aria-label="Sort sessions" value={sort} onChange={event => update("sort", event.target.value)}>
+            {(["activity", "created", "name"] as const).map(order => <option key={order} value={order}>{rowOrderTitles[order]}</option>)}
+          </select>
+        </label>
+      </div>}
       <div className="sessions-scroll" ref={scroller}>
-        <div className="sessions-head sessions-columns" aria-hidden="true">
+        <div className={selection ? "sessions-head sessions-columns selecting" : "sessions-head sessions-columns"} aria-hidden="true">
           <span>Session</span><span>Computer</span><span className="sessions-agent">Agent</span><span>Status</span><span>Updated</span>
         </div>
         {rows.map(entry => {
@@ -151,14 +241,20 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
           const unread = seen.isUnseen(entry);
           const updated = lastActivity(session);
           const activity = sessionActivity(entry, asking);
+          const assigned = project ? undefined : projects.of(projectRef(entry));
+          const subtitle = [assigned?.name, session.folderName].filter(Boolean).join(" · ");
+          const checked = selection?.has(chatKey(entry));
           return (
-            <div className="sessions-row" key={chatKey(entry)}
+            <div className="sessions-row" key={chatKey(entry)} data-selected={checked}
               onContextMenu={event => { event.preventDefault(); setMenu({ entry, x: event.clientX, y: event.clientY }); }}>
+              {selection && <input type="checkbox" aria-label={`Select ${title}`} checked={checked}
+                onChange={event => select([entry], event.target.checked)} />}
               <a className="sessions-columns" href={routePath(basePath, host.hostId, { kind: "chat", sessionId: session.sessionId })}
                 onClick={event => {
                   if (!followInApp(event.nativeEvent)) return;
                   event.preventDefault();
-                  window.history.replaceState({ ...window.history.state, sessionsScroll: scroller.current?.scrollTop }, "");
+                  if (selection) return select([entry], !checked);
+                  rememberScroll();
                   onSelect(host.hostId, session.sessionId);
                 }}>
                 <span className="sessions-name">
@@ -167,7 +263,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
                       fallback={pinned ? <span role="img" aria-label="Pinned"><Icon name="pinFill" size={13} /></span> : null} />
                   </span>
                   <span className={unread ? "unseen" : ""} title={title}>{title}</span>
-                  {session.folderName ? <small title={session.folderName}>{session.folderName}</small> : null}
+                  {subtitle && <small title={subtitle} className={assigned ? "sessions-project" : undefined}>{subtitle}</small>}
                 </span>
                 <span className="sessions-host" title={host.label}>
                   <Icon name={hostIcon(host)} size={14} /><span>{host.label}</span>
@@ -190,22 +286,15 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
         })}
         {!rows.length ? (
           <div className="sessions-empty">
-            {loading ? "Loading sessions…" : workbench.hostsPhase === "failed" ? workbench.failure : filtered ? "No matching sessions" : "No sessions yet"}
+            {loading ? "Loading sessions…" : workbench.hostsPhase === "failed" ? workbench.failure
+              : waitingForProjects ? projects.error ?? "Loading projects…" : filtered ? "No matching sessions" : "No sessions yet"}
+            {waitingForProjects && projects.error && <> <button className="link" onClick={projects.refresh}>Try again</button></>}
           </div>
         ) : null}
       </div>
-      <footer className="sessions-pagination">
-        <span role="status">{matches.length ? `${start + 1}–${start + rows.length} of ${matches.length}` : "0 sessions"}</span>
-        {filtered ? <button className="link" onClick={() => update()}>Clear filters</button> : null}
-        <span className="spacer" />
-        <button className="plain-icon-button" aria-label="Previous page" disabled={page === 1}
-          onClick={() => update("page", page === 2 ? "" : String(page - 1))}><Icon name="chevronLeft" size={16} /></button>
-        <span>{page} / {pages}</span>
-        <button className="plain-icon-button" aria-label="Next page" disabled={page === pages}
-          onClick={() => update("page", String(page + 1))}><Icon name="chevronRight" size={16} /></button>
-      </footer>
+      {pagination}
       {menu ? (
-        <ChatRowMenu x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
+        <ChatRowMenu entry={menu.entry} x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
           onTogglePin={() => { store.togglePin(menu.entry.session.sessionId); closeMenu(); }}
           onAction={kind => { closeMenu(); onAction({ kind, entry: menu.entry }); }} onClose={closeMenu} />
       ) : null}

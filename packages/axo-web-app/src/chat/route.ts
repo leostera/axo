@@ -4,7 +4,7 @@ import type { Selection } from "./workbench.ts";
  * Where the app is, in its URL, so a reload or a link opens the same chat: `<base>` is a new chat,
  * `<base>/<hostId>/<sessionId>` a chat on a Mac. The host says which Mac to route to.
  */
-export type ChatRoute = { kind: "new" } | { kind: "chat"; hostId: string; sessionId: string };
+export type ChatRoute = { kind: "new"; projectId?: string } | { kind: "chat"; hostId: string; sessionId: string };
 
 /** The public directory lives at /sessions/, test apps stay within their own base. */
 export function sessionsPath(base: string): string {
@@ -13,6 +13,22 @@ export function sessionsPath(base: string): string {
 
 export function isSessionsPath(base: string, pathname: string): boolean {
   return pathname.replace(/\/$/, "") === sessionsPath(base).slice(0, -1);
+}
+
+export function projectPath(base: string, id?: string | null): string {
+  const root = base === "/app" ? "/projects/" : base + "/projects/";
+  return id ? root + encodeURIComponent(id) + "/" : root;
+}
+
+export type Directory = { kind: "sessions" } | { kind: "projects"; id: string | null };
+const projectRoute = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/new)?\/?$/;
+
+export function parseDirectory(base: string, pathname: string): Directory | null {
+  if (isSessionsPath(base, pathname)) return { kind: "sessions" };
+  const root = projectPath(base);
+  if (pathname === root || pathname === root.slice(0, -1)) return { kind: "projects", id: null };
+  const match = pathname.startsWith(root) && projectRoute.exec(pathname.slice(root.length));
+  return match && !match[2] ? { kind: "projects", id: match[1]! } : null;
 }
 
 /** Preserve the browser's open-in-new-tab and modified-click behavior for real links. */
@@ -24,6 +40,9 @@ const chatPath = /^\/([A-Za-z0-9-]{1,64})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 /** The route `pathname` names under `base`; anything else is a new chat. */
 export function parseRoute(base: string, pathname: string): ChatRoute {
+  const root = projectPath(base);
+  const scoped = pathname.startsWith(root) && projectRoute.exec(pathname.slice(root.length));
+  if (scoped && scoped[2]) return { kind: "new", projectId: scoped[1]! };
   if (!pathname.startsWith(base)) return { kind: "new" };
   const match = chatPath.exec(pathname.slice(base.length));
   if (!match) return { kind: "new" };

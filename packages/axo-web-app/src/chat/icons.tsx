@@ -3,6 +3,7 @@ import type { ToolActivity, ToolKind } from "./transcript.ts";
 
 /** The few symbols the chat uses, drawn after their SF Symbols counterparts on the phone. */
 export type IconName =
+  | "orbit" | "cube" | "bolt" | "layers"
   | "branch" | "origin" | "northEast" | "history" | "backtrack"
   | "queued" | "grip" | "steer" | "trash"
   | "chat" | "skill" | "sessions" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
@@ -12,6 +13,10 @@ export type IconName =
   | "bell" | "macStudio" | "macMini" | "desktop" | "tower" | "linux" | "windows";
 
 const paths: Record<IconName, string> = {
+  orbit: "M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm-1-9a9 9 0 0 0-9 13m1.5 2.5a9 9 0 0 0 14-11M19 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",
+  cube: "m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5m-9 5v10",
+  bolt: "M14 2 4 14h7l-1 8 10-12h-7z",
+  layers: "m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5",
   branch: "M6 3v12m3 3a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm12-12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm-3 3a9 9 0 0 1-9 9",
   origin: "M9 14 4 9l5-5M4 9h12a4 4 0 0 1 4 4v7",
   northEast: "M6 18 18 6M6 6h12v12",

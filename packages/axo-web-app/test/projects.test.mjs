@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import { chromePath, hostId, listed, now, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
+
+const options = { skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000 };
+const button = (scope, name) => scope.getByRole("button", { name, exact: true });
+const link = (scope, name) => scope.getByRole("link", { name, exact: true });
+const heading = (page, name) => page.getByRole("heading", { name, exact: true }).waitFor();
+async function capture(page, name) {
+  if (process.env.TEST_UNDECLARED_OUTPUTS_DIR) await page.screenshot({
+    path: resolve(process.env.TEST_UNDECLARED_OUTPUTS_DIR, "projects-" + name + ".png"),
+  });
+}
+
+async function fixture() {
+  const hosts = [
+    { hostId, hostGeneration: sid(51), label: "Mac Studio", hostKind: "macos", online: true, lastSeenAt: now },
+    { hostId: sid(52), hostGeneration: sid(53), label: "Starbase 2", hostKind: "linux", online: true, lastSeenAt: now },
+  ];
+  const sessions = [
+    listed(sid(1), "Spock DST manager", 1),
+    { ...listed(sid(2), "Spock replay", 1), hostId: sid(52), status: "working" },
+    listed(sid(3), "AlloyKit benchmarks", 1),
+    listed(sid(4), "Check timer ordering", 1),
+  ];
+  const transcripts = new Map(sessions.map(s => [s.sessionId, [record(1, { role: "user", content: s.metadata.name })]]));
+  const projects = [{ id: sid(72), name: "AlloyKit", instructions: "", icon: "bolt", sessions: [], pinned: false, archived: false }];
+  const cloud = await startCloud(transcripts, sessions, { hosts, projects });
+  const app = await startApp(cloud);
+  const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
+  page.setDefaultTimeout(6000);
+  const base = app.appUrl + "/__tests__/chat";
+  return { app, cloud, page, base };
+}
+
+test("projects keep sessions on their own hosts, sync pins and edits, archive without closing chats", options, async () => {
+  const { app, cloud, page, base } = await fixture();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.goto(base);
+    const nav = page.getByRole("navigation", { name: "Chats" });
+    await link(nav, "Projects").click();
+    const dialog = page.getByRole("dialog");
+    await button(page, "New project").click();
+    await dialog.getByLabel("Project name").fill("Spock");
+    await button(dialog, "orbit").click();
+    await dialog.getByLabel("Project instructions").fill("Keep the same seed on both hosts.");
+    await dialog.getByRole("button", { name: /Spock DST manager/ }).click();
+    await dialog.getByRole("button", { name: /Spock replay/ }).click();
+    await button(dialog, "2 selected").click();
+    await button(dialog, "Back to matches").click();
+    await capture(page, "create");
+    await button(dialog, "Create project").click();
+    await heading(page, "Spock");
+    const project = cloud.projectState.projects.find(p => p.name === "Spock");
+    assert.deepEqual(project.sessions, [{ hostId, sessionId: sid(1) }, { hostId: sid(52), sessionId: sid(2) }]);
+    const path = base + "/projects/" + project.id + "/";
+    assert.equal(page.url(), path);
+    const detail = page.getByRole("region", { name: "Project sessions" });
+    assert.equal(await detail.locator(".sessions-row a").count(), 2);
+    await capture(page, "detail");
+    await page.reload();
+    await heading(page, "Spock");
+    const other = await app.browser.newPage();
+    await other.goto(base + "/projects/");
+    await other.locator(".pinned-project-link").filter({ hasText: "Spock" }).waitFor();
+    await button(detail, "Edit project").click();
+    await dialog.getByLabel("Project name").fill("Spock DST");
+    await button(dialog, "Save changes").click();
+    await heading(page, "Spock DST");
+    await other.locator(".pinned-project-link").filter({ hasText: "Spock DST" }).waitFor({ timeout: 5000 });
+    await other.close();
+    await button(detail, "Unpin project").click();
+    await button(detail, "Pin project").waitFor();
+    assert.equal(await nav.locator(".pinned-project-link").count(), 0);
+    await button(detail, "Add sessions").click();
+    await dialog.getByRole("button", { name: /Check timer ordering/ }).click();
+    await button(dialog, "Add sessions").click();
+    await detail.getByText("Check timer ordering", { exact: true }).waitFor();
+    await button(detail, "Archive project").click();
+    await button(dialog, "Archive project").click();
+    await button(detail, "Restore project").waitFor();
+    await link(detail, "All projects").click();
+    const directory = page.getByRole("region", { name: "Projects" });
+    await directory.getByRole("button", { name: /^Archived/ }).click();
+    await link(directory, "Spock DST").click();
+    await button(detail, "Restore project").click();
+    await button(dialog, "Restore project").click();
+    await button(detail, "New session").waitFor();
+    assert.equal(project.sessions.length, 3);
+    assert.equal(cloud.prompts.length, 0);
+    assert.deepEqual(errors, []);
+  } catch (error) {
+    await capture(page, "failure");
+    throw error;
+  } finally { await app.close(); }
+});
+
+test("move a session, find it by project, and start a scoped chat without changing global drafts", options, async () => {
+  const { app, cloud, page, base } = await fixture();
+  try {
+    const nav = page.getByRole("navigation", { name: "Chats" });
+    const dialog = page.getByRole("dialog");
+    const composer = page.getByPlaceholder("Message Axo");
+    const project = cloud.projectState.projects[0];
+    project.instructions = "Check the baseline first.";
+    await page.goto(base);
+    await button(nav, "New chat").click();
+    await composer.fill("My separate draft");
+    await nav.locator(".chat-row").filter({ hasText: "AlloyKit benchmarks" }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: /Move to project/ }).click();
+    await button(dialog, "AlloyKit").click();
+    await dialog.waitFor({ state: "hidden" });
+    await button(nav, "Search chats").click();
+    await dialog.getByLabel("Search chats").fill("project:alloykit");
+    assert.equal(await dialog.locator(".search-result").count(), 1);
+    await dialog.locator(".search-result").click();
+    await page.locator(".conversation-project").click();
+    await heading(page, "AlloyKit");
+    await button(page, "New session").click();
+    await page.reload();
+    await page.locator(".draft-instructions").waitFor();
+    assert.equal(await composer.inputValue(), "");
+    await composer.fill("Run the corpus");
+    await button(nav, "New chat").click();
+    assert.equal(await composer.inputValue(), "My separate draft");
+    await page.goBack();
+    await page.locator(".draft-instructions").waitFor();
+    assert.equal(await composer.inputValue(), "Run the corpus");
+    await composer.press("Enter");
+    await page.waitForURL(base + "/" + hostId + "/*");
+    await page.locator(".conversation-project").waitFor();
+    assert.equal(project.sessions.length, 2);
+    assert.equal(cloud.prompts.length, 1);
+    assert.equal(cloud.prompts[0].sessionId, project.sessions[1].sessionId);
+    assert.match(cloud.prompts[0].text, /Run the corpus[\s\S]+Check the baseline first/);
+    await page.setViewportSize({ width: 390, height: 750 });
+    await page.locator(".conversation-project").click();
+    await heading(page, "AlloyKit");
+    await capture(page, "phone");
+    await button(page, "Chats menu").click();
+    await link(nav, "Sessions").click();
+    const list = page.getByRole("region", { name: "All sessions" });
+    await list.getByLabel("Search sessions").fill("project:AlloyKit");
+    await button(list, "Select sessions").click();
+    await list.getByLabel("Select page").check();
+    await button(list, "Move to project").click();
+    await button(dialog, "Remove from project").click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(project.sessions.length, 0);
+    assert.equal(cloud.prompts.length, 1);
+  } catch (error) {
+    await capture(page, "flow-failure");
+    throw error;
+  } finally { await app.close(); }
+});

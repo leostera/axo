@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
 import { followInApp } from "./route.ts";
 import {
@@ -106,6 +107,25 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
 }) {
   const store = useChatListStore();
   const { pins, seen, settings } = store;
+  const projects = useProjects();
+  const pinned = useMemo(() => projects.projects.filter(p => p.pinned && !p.archived)
+    .sort((a, b) => a.name.localeCompare(b.name)), [projects.projects]);
+  const activity = useMemo(() => {
+    const counts = new Map<string, { total: number; working: number; requests: number; unread: boolean }>();
+    if (!pinned.length) return counts;
+    for (const entry of entries) {
+      const project = projects.of(projectRef(entry));
+      if (!project?.pinned || project.archived) continue;
+      const count = counts.get(project.id) ?? { total: 0, working: 0, requests: 0, unread: false };
+      const status = sessionActivity(entry, asking);
+      count.total++;
+      if (status.working) count.working++;
+      if (status.status === "needsAttention") count.requests++;
+      if (seen.isUnseen(entry)) count.unread = true;
+      counts.set(project.id, count);
+    }
+    return counts;
+  }, [entries, projects.of, asking, seen, pinned]);
   const clock = useClock(settings.regroupIntervalSeconds * 1000);
   // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
   const now = useMinute();
@@ -156,10 +176,13 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
     const observer = new ResizeObserver(measure);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [layout, settings.showsGroupTitles, earlierFolded]);
+  }, [layout, settings.showsGroupTitles, earlierFolded, pinned.length]);
   const overflow = earlierCount > Math.min(settings.earlierLimit, slots);
   const limit = Math.min(settings.earlierLimit, Math.max(0, slots - (overflow ? 1 : 0)));
   const sections = shownChatSections(ordered, earlierFolded, limit);
+  if (pinned.length && !sections.some(section => section.group === "pinned")) {
+    sections.unshift({ group: "pinned", entries: [], shown: [], folded: false });
+  }
   const rows = sections.flatMap(section => section.shown);
   useEffect(() => {
     const release = () => setKeyboardHeld(null);
@@ -214,6 +237,22 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
                   </button>
                 ) : <h2 className="chat-group-title">{groupTitles[section.group]}</h2>
               ) : index > 0 ? <hr className="chat-group-rule" /> : null}
+              {section.group === "pinned" && pinned.map(project => {
+                const counts = activity.get(project.id);
+                const requests = counts?.requests ?? 0;
+                const working = counts?.working ?? 0;
+                return <div className="pinned-project" key={project.id}>
+                  <ProjectLink className="pinned-project-link" project={project}>
+                    <SessionMarker activity={{ working: working > 0, status: requests ? "needsAttention" : "ready" }}
+                      unread={!!counts?.unread && (settings.unseenMarker === "dot" || settings.unseenMarker === "dotAndBold")} />
+                    <small title={requests ? "Waiting for your answer" : working ? "Working" : "Sessions"}>
+                      {requests || working || counts?.total || 0}
+                    </small>
+                  </ProjectLink>
+                  <button className="plain-icon-button" disabled={projects.pending} aria-label={"Unpin project " + project.name}
+                    title="Unpin project" onClick={() => projects.pin(project)}><Icon name="pinFill" size={15} /></button>
+                </div>;
+              })}
               {earlier ? <div ref={earlierStart} /> : null}
               {shown.map(entry => (
                 <ChatRow key={chatKey(entry)} entry={entry} now={now}
@@ -240,7 +279,7 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
         </a>
       ) : null}
       {menu ? (
-        <ChatRowMenu x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
+        <ChatRowMenu entry={menu.entry} x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
           onTogglePin={() => { store.togglePin(menu.entry.session.sessionId); setMenu(null); }}
           onAction={kind => { setMenu(null); onAction({ kind, entry: menu.entry }); }}
           onClose={closeMenu} />
@@ -368,7 +407,8 @@ function useMinute(): number {
 }
 
 /** A chat's menu, where the pointer was; Escape or a click elsewhere closes it. */
-export function ChatRowMenu({ x, y, pinned, onTogglePin, onAction, onClose }: {
+export function ChatRowMenu({ entry, x, y, pinned, onTogglePin, onAction, onClose }: {
+  entry: ChatMenuEntry;
   x: number;
   y: number;
   pinned: boolean;
@@ -376,6 +416,7 @@ export function ChatRowMenu({ x, y, pinned, onTogglePin, onAction, onClose }: {
   onAction: (kind: ChatRowAction["kind"]) => void;
   onClose: () => void;
 }) {
+  const projects = useProjects();
   const menu = useRef<HTMLDivElement>(null);
   const pressedInMenu = useRef(false);
   useLayoutEffect(() => {
@@ -415,6 +456,7 @@ export function ChatRowMenu({ x, y, pinned, onTogglePin, onAction, onClose }: {
         items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
       }}>
       <button role="menuitem" onClick={onTogglePin}><Icon name={pinned ? "pinFill" : "pin"} size={15} />{pinned ? "Unpin" : "Pin to the top"}</button>
+      <button role="menuitem" onClick={() => { onClose(); projects.move([projectRef(entry)]); }}><Icon name="folder" size={15} />Move to project…</button>
       <button role="menuitem" onClick={() => onAction("fork")}><Icon name="fork" size={15} />Fork…</button>
       <button role="menuitem" onClick={() => onAction("restart")}><Icon name="restart" size={15} />Restart…</button>
       <hr />

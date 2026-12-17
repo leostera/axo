@@ -12,7 +12,8 @@ import { dictationDownloadMB } from "./parakeet-assets.ts";
 import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
-import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
+import { ProjectLink, useProjects } from "./projects.tsx";
+import { agentLabel, chatTitle, firstMessage, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
 import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, useBranchScope } from "./branches.tsx";
 import { rowAt, type Split } from "./branch-history.ts";
 import { QueuedMessages } from "./queued-messages.tsx";
@@ -46,6 +47,10 @@ export function Conversation({ basePath, workbench, wide, visible, onShowChats, 
   noteRender("Conversation");
   const host = workbench.openHost;
   const session = workbench.selectedSession;
+  const projects = useProjects();
+  const project = workbench.newProjectId
+    ? projects.projects.find(p => p.id === workbench.newProjectId)
+    : host && session ? projects.of({ hostId: host.hostId, sessionId: session.sessionId }) : undefined;
   const selection = workbench.selection;
   const chat = session ? workbench.chat(session.sessionId) : null;
   const transcript = chat?.transcript ?? null;
@@ -364,6 +369,7 @@ export function Conversation({ basePath, workbench, wide, visible, onShowChats, 
         ) : (
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
+        {project && <ProjectLink className="conversation-project" project={project} />}
         <h1 className="conversation-title" title={chatTitle(session)}>{chatTitle(session)}</h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
         <BranchPicker key={sessionKey} />
@@ -447,7 +453,7 @@ export function Conversation({ basePath, workbench, wide, visible, onShowChats, 
           dictation={dictation}
           placeholder={!host ? "Choose a Mac to start a draft" : "Message Axo"}
           canCompose={canCompose}
-          canSend={online && !workbench.isSending}
+          canSend={online && !workbench.isSending && (!workbench.newProjectId || (!!project && !project.archived))}
           onSend={delivery => void send(delivery)}
           onEscape={stopReply}
           onApps={onApps}
@@ -487,7 +493,10 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const [dragging, setDragging] = useState(false);
   const hasDraft = draft.trim().length > 0 || files.length > 0;
   const skill = workbench.draftSkill;
-  const bytes = encoder.encode(skill ? skillPrompt(skill, draft) : draft).length;
+  const projects = useProjects();
+  const project = workbench.newProjectId ? projects.projects.find(p => p.id === workbench.newProjectId) : undefined;
+  const outgoing = firstMessage(draft, project);
+  const bytes = encoder.encode(skill ? skillPrompt(skill, outgoing) : outgoing).length;
   const tooLong = bytes > maxMessageBytes;
   const agentReady = workbench.selection?.kind !== "new" || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
   const ready = canSend && agentReady && workbench.canSendDraft && !tooLong && !workbench.isSending;
@@ -640,6 +649,13 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
 
   return (
     <div className="composer-stack">
+      {workbench.newProjectId && (project && !project.archived
+        ? project.instructions && <details className="draft-instructions" key={project.id}>
+          <summary>Project instructions included with your first message</summary>
+          <p>{project.instructions}</p>
+        </details>
+        : <p role="status" className="composer-note">{projects.error || (projects.loaded
+          ? "This project is archived or unavailable. Your draft is saved." : "Loading project…")}</p>)}
       {voice ? <VoiceStatusCard voice={voice} /> : null}
       {tooLong ? <p className="composer-note" role="status">Too long to send: {bytes.toLocaleString()} of {maxMessageBytes.toLocaleString()} bytes.</p> : null}
       {files.length ? (

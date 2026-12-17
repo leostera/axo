@@ -5,7 +5,7 @@ import { createServer as createNetServer } from "node:net";
 import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
-import { BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
+import { PROJECTS_METHOD, PROJECTS_CHANGED, PROJECT_CONFLICT, projectRequestSchema, BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
 import { chromium } from "playwright-core";
@@ -47,7 +47,8 @@ export async function freePort() {
  * A cloud with one Mac, whose socket the test drives: `transcripts` holds each chat's records, by
  * Session id, and `sessions` what the sidebar lists (see `listed`).
  */
-export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches } = {}) {
+export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [] } = {}) {
+  const projectState = { revision: 0, projects };
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
   const uploads = fakeAssetUploads();
   const modelSets = [];
@@ -122,6 +123,24 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         for (const elicitation of requests.values()) socket.send(JSON.stringify({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation } }));
         return;
       }
+      if (call.method === PROJECTS_METHOD) {
+        const { op, revision, ...params } = projectRequestSchema.parse(call.params);
+        if (op === "list") return reply(projectState);
+        if (revision !== projectState.revision) return socket.send(JSON.stringify({
+          jsonrpc: "2.0", id: call.id, error: { code: PROJECT_CONFLICT, message: "Stale snapshot" },
+        }));
+        if (op === "update") Object.assign(projects.find(p => p.id === params.id), params);
+        else {
+          for (const project of projects) project.sessions = project.sessions.filter(s =>
+            !params.sessions.some(ref => ref.hostId === s.hostId && ref.sessionId === s.sessionId));
+          if (op === "create") projects.push({ ...params, archived: false });
+          else if (params.id) projects.find(p => p.id === params.id).sessions.push(...params.sessions);
+        }
+        projectState.revision++;
+        reply(projectState);
+        send(PROJECTS_CHANGED, { revision: projectState.revision });
+        return;
+      }
       if (call.method === BRANCH_METHOD) {
         const request = branchRequestSchema.parse(call.params);
         const result = branches?.(request, send) ?? { revision: 0, entries: [] };
@@ -181,6 +200,15 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         send("axo.client.sessions", { hostId, sessions: [sessions[index]] });
         return;
       }
+      if (call.method === "axo.remote.session.create") {
+        const sessionId = crypto.randomUUID();
+        const row = { ...listed(sessionId, "New session", 0), hostId: call.params.target.hostId };
+        sessions.push(row);
+        transcripts.set(sessionId, []);
+        reply({ session: { hostId: row.hostId, sessionId, shells: [], layout: null, updatedAt: now } });
+        send("axo.client.sessions", { hostId: row.hostId, sessions: [row] });
+        return;
+      }
       if (call.method === "axo.remote.session.prompt") {
         prompts.push(call.params);
         if (skipPromptReply) { skipPromptReply = false; return; }
@@ -196,7 +224,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     });
   });
   return {
-    http, wss, modelSets, prompts, answers, uploads,
+    http, wss, modelSets, prompts, answers, uploads, projectState,
     skipNextPromptReply() { skipPromptReply = true; },
     holdAnswers() { holdAnswers = true; },
     releaseAnswers() { holdAnswers = false; for (const reply of answerReplies.splice(0)) reply(); },

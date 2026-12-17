@@ -1,0 +1,299 @@
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Project, ProjectRef, ProjectRequest, ProjectSnapshot } from "@axo/protocol";
+import { Icon } from "./icons.tsx";
+import { projectSearch } from "./project-search.ts";
+import { followInApp, projectPath } from "./route.ts";
+import { chatKey, chatTitle, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
+import "./projects.css";
+
+type Mutation = Exclude<ProjectRequest, { op: "list" }>;
+type FormState =
+  | { kind: "create"; sessions: ProjectRef[] }
+  | { kind: "edit" | "add"; project: Project };
+
+type Dialog = FormState
+  | { kind: "archive"; project: Project }
+  | { kind: "move"; sessions: ProjectRef[] };
+
+interface Projects {
+  projects: Project[];
+  loaded: boolean;
+  error: string | null;
+  pending: boolean;
+  activeId: string | null;
+  href(id?: string | null): string;
+  of(ref: ProjectRef): Project | undefined;
+  open(id: string | null): void;
+  start(project: Project): void;
+  refresh(): void;
+  create(): void;
+  edit(project: Project): void;
+  add(project: Project): void;
+  move(sessions: ProjectRef[]): void;
+  pin(project: Project): void;
+  archive(project: Project): void;
+}
+
+const ProjectsContext = createContext<Projects | null>(null);
+export function useProjects() {
+  const context = useContext(ProjectsContext);
+  if (!context) throw new Error("Project controls need an account");
+  return context;
+}
+
+export function projectRef({ host, session }: ChatMenuEntry): ProjectRef {
+  return { hostId: host.hostId, sessionId: session.sessionId };
+}
+
+const key = (ref: ProjectRef) => ref.hostId + "/" + ref.sessionId;
+const icons = ["folder", "orbit", "bolt", "cube", "layers", "cloud"] as const;
+export function ProjectIcon({ icon, size = 16 }: { icon: Project["icon"]; size?: number }) {
+  return <span className={"project-symbol symbol-" + icon}><Icon name={icon} size={size} /></span>;
+}
+
+export function ProjectLink({ project, children, className }: { project: Project; children?: ReactNode; className?: string }) {
+  const { open, activeId, href } = useProjects();
+  return <a className={className} href={href(project.id)} title={project.name}
+    aria-current={activeId === project.id ? "page" : undefined} onClick={event => {
+      if (!followInApp(event.nativeEvent)) return;
+      event.preventDefault();
+      open(project.id);
+    }}>
+    <ProjectIcon icon={project.icon} /><span className="project-link-name">{project.name}</span>{children}
+  </a>;
+}
+
+export function ProjectsProvider({ workbench, basePath, activeId, open, start, children }: {
+  workbench: ChatWorkbench; basePath: string; activeId: string | null; children: ReactNode;
+  open: Projects["open"]; start: Projects["start"];
+}) {
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [pinError, setPinError] = useState(false);
+  const { projectSnapshot: snapshot, projectPending: pending, projectError: error } = workbench;
+  useEffect(() => {
+    const clear = () => setDialog(null);
+    window.addEventListener("popstate", clear);
+    return () => window.removeEventListener("popstate", clear);
+  }, []);
+  // A session id alone is ambiguous across hosts. Build this once per account revision.
+  const of = useMemo(() => {
+    const index = new Map<string, Project>();
+    for (const project of snapshot?.projects ?? []) {
+      for (const session of project.sessions) index.set(key(session), project);
+    }
+    return (ref: ProjectRef) => index.get(key(ref));
+  }, [snapshot]);
+
+  const value = useMemo<Projects>(() => ({
+    projects: snapshot?.projects ?? [], loaded: !!snapshot, error, pending, activeId, of,
+    href: id => projectPath(basePath, id), open, start,
+    refresh: () => void workbench.refreshProjects(),
+    create: () => setDialog({ kind: "create", sessions: [] }),
+    edit: project => setDialog({ kind: "edit", project }),
+    add: project => setDialog({ kind: "add", project }),
+    move: sessions => setDialog({ kind: "move", sessions }),
+    archive: project => setDialog({ kind: "archive", project }),
+    pin: async project => {
+      if (!snapshot || pending) return;
+      const ok = await workbench.updateProjects({ op: "update", id: project.id, pinned: !project.pinned, revision: snapshot.revision });
+      setPinError(!ok);
+    },
+  }), [workbench, basePath, snapshot, pending, error, activeId, of, open, start]);
+
+  return <ProjectsContext.Provider value={value}>
+    {children}
+    {dialog && <ProjectDialog key={dialog.kind} state={dialog} workbench={workbench}
+      close={() => setDialog(null)} create={sessions => setDialog({ kind: "create", sessions })} />}
+    {pinError && error && <div className="project-warning" role="alert">{error}
+      <button aria-label="Dismiss" className="plain-icon-button" onClick={() => setPinError(false)}><Icon name="close" /></button>
+    </div>}
+  </ProjectsContext.Provider>;
+}
+
+function ProjectDialog({ state, workbench, close, create }: {
+  state: Dialog; workbench: ChatWorkbench; close(): void; create(sessions: ProjectRef[]): void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const { loaded, refresh, error, pending, open } = useProjects();
+  const [failed, setFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const project = "project" in state ? state.project : null;
+  const archive = project?.archived ? "Restore project" : "Archive project";
+  const title = { create: "New project", edit: "Edit project", move: "Move to project", add: "Add sessions", archive }[state.kind];
+  useLayoutEffect(() => {
+    const element = ref.current!;
+    element.showModal();
+    element.querySelector("input")?.focus();
+    return () => element.close();
+  }, []);
+
+  async function submit(change: Mutation) {
+    if (pending || saving) return;
+    setSaving(true);
+    const saved = await workbench.updateProjects(change);
+    setSaving(false);
+    if (!ref.current?.open) return;
+    if (!saved) return setFailed(true);
+    close();
+    if (change.op === "create") open(change.id);
+  }
+
+  const snapshot = workbench.projectSnapshot;
+  return <dialog className="project-dialog" ref={ref} aria-label={title}
+    onKeyDown={event => event.stopPropagation()}
+    onCancel={event => saving ? event.preventDefault() : close()}
+    onClick={event => { if (!saving && event.target === event.currentTarget) close(); }}>
+    <div className="project-dialog-body">
+      <header><h2>{title}</h2><button className="plain-icon-button" aria-label="Close" disabled={saving} onClick={close}><Icon name="close" size={18} /></button></header>
+      {(!loaded || failed) && error && <div role="alert">{error} <button onClick={refresh} disabled={pending}>Refresh</button></div>}
+      {!snapshot ? (!error && <p role="status">Loading projects…</p>)
+        : state.kind === "move" ? <MovePicker sessions={state.sessions} create={create} snapshot={snapshot} submit={submit} />
+        : state.kind === "archive" ? <>
+          <p>{state.project.archived ? "Restore " : "Archive "}<strong>{state.project.name}</strong>? {state.project.archived
+            ? "You can start sessions in this project again." : "Its sessions will keep running and stay in Sessions. Restore the project any time from Archived."}</p>
+          <Footer close={close} label={archive} action={() => submit({ op: "update", revision: snapshot.revision,
+            id: state.project.id, archived: !state.project.archived })} />
+        </> : <ProjectForm state={state} entries={workbench.recentChats} snapshot={snapshot} close={close} submit={submit} />}
+    </div>
+  </dialog>;
+}
+
+type Submit = (change: Mutation) => Promise<void>;
+
+function Footer({ label, close, disabled, action }: { label: string; close(): void; disabled?: boolean; action?: () => void }) {
+  const { pending } = useProjects();
+  return <footer>
+    <button type="button" disabled={pending} onClick={close}>Cancel</button>
+    <button type={action ? "button" : "submit"} disabled={disabled || pending} onClick={action}>{pending ? "Saving…" : label}</button>
+  </footer>;
+}
+
+function MovePicker({ sessions, create, submit, snapshot }: {
+  sessions: ProjectRef[]; create(sessions: ProjectRef[]): void; submit: Submit; snapshot: ProjectSnapshot;
+}) {
+  const [query, setQuery] = useState("");
+  const { of, pending } = useProjects();
+  const assigned = sessions.map(session => of(session)?.id);
+  const matches = snapshot.projects.filter(project => !project.archived && project.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const move = (id: string | null) => submit({ op: "move", id, sessions, revision: snapshot.revision });
+  return <div className="project-move">
+    {sessions.length > 1 && <p>{sessions.length} sessions selected</p>}
+    <input type="search" placeholder="Find a project" aria-label="Find a project" value={query} onChange={event => setQuery(event.target.value)} />
+    <div className="project-options">
+      {matches.map(project => {
+        const current = assigned.every(id => id === project.id);
+        return <button key={project.id} disabled={pending || current} onClick={() => move(project.id)}>
+          <ProjectIcon icon={project.icon} /><span>{project.name}</span>{current && <Icon name="check" size={15} />}
+        </button>;
+      })}
+      {!matches.length && <p>{query.trim() ? "No matching projects" : "No active projects yet"}</p>}
+    </div>
+    <div className="project-options">
+      <button disabled={pending} onClick={() => create(sessions)}><Icon name="plus" size={16} />New project</button>
+      {assigned.some(Boolean) && <button disabled={pending} onClick={() => move(null)}><Icon name="close" size={16} />Remove from project</button>}
+    </div>
+  </div>;
+}
+
+function ProjectForm({ state, entries, snapshot, submit, close }: {
+  state: FormState;
+  entries: readonly ChatMenuEntry[]; snapshot: ProjectSnapshot; submit: Submit; close(): void;
+}) {
+  const { of, pending } = useProjects();
+  const project = state.kind === "create" ? null : state.project;
+  const [name, setName] = useState(project?.name ?? "");
+  const [icon, setIcon] = useState<Project["icon"]>(project?.icon ?? "folder");
+  const [instructions, setInstructions] = useState(project?.instructions ?? "");
+  const [pinned, setPinned] = useState(project?.pinned ?? true);
+  const [selected, setSelected] = useState(() => new Map(
+    state.kind === "create" ? state.sessions.map(ref => [key(ref), ref]) : []));
+  const [query, setQuery] = useState<string | null>(state.kind === "add" ? "" : null);
+  const [limit, setLimit] = useState(50);
+  const [review, setReview] = useState(state.kind === "create" && state.sessions.length > 0);
+  const clean = name.trim();
+  const search = query ?? clean;
+  const matches = useMemo(() => {
+    if (review) return entries.filter(entry => selected.has(chatKey(entry)));
+    if (state.kind === "edit" || (query === null && !search)) return [];
+    const filter = projectSearch(search);
+    return entries.filter(entry => {
+      const owner = of(projectRef(entry));
+      if ((owner && owner.id === project?.id) || !filter.matches(owner)) return false;
+      const text = [chatTitle(entry.session), entry.session.folderName, entry.host.label, owner?.name].join(" ").toLocaleLowerCase();
+      return filter.terms.every(term => text.includes(term));
+    });
+  }, [entries, state.kind, project, query, search, of, review, selected]);
+
+  const duplicate = snapshot.projects.some(item => item.id !== project?.id && item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+  const current = project && snapshot.projects.find(item => item.id === project.id);
+  const conflict = state.kind === "edit" && project && (current?.name !== project.name
+    || current.icon !== project.icon || current.instructions !== project.instructions || current.pinned !== project.pinned);
+  const bytes = new TextEncoder().encode(instructions.trim()).length;
+  const disabled = pending || (state.kind === "add" ? !selected.size : !clean || duplicate || !!conflict || bytes > 15000);
+  const sessions = [...selected.values()];
+  const moving = sessions.filter(ref => of(ref)).length;
+  function save() {
+    if (disabled) return;
+    const revision = snapshot.revision;
+    if (state.kind === "add") return submit({ op: "move", revision, id: state.project.id, sessions });
+    const fields = { name: clean, icon, pinned, instructions: instructions.trim(), revision };
+    if (project) return submit({ op: "update", id: project.id, ...fields });
+    return submit({ op: "create", id: crypto.randomUUID(), ...fields, sessions });
+  }
+  const label = state.kind === "create" ? "Create project" : state.kind === "edit" ? "Save changes" : "Add sessions";
+  return <form onSubmit={event => { event.preventDefault(); void save(); }}>
+    {state.kind !== "add" && <>
+      <label>Project name
+        <input placeholder="e.g. Spock" value={name} required maxLength={80} onChange={event => { setName(event.target.value); setLimit(50); }} />
+      </label>
+      {duplicate && <div role="alert">A project already has this name.</div>}
+      <div className="project-icons" role="group" aria-label="Project icon">
+        {icons.map(item => <button key={item} type="button" aria-label={item} title={item} aria-pressed={icon === item} onClick={() => setIcon(item)}>
+          <ProjectIcon icon={item} size={18} />
+        </button>)}
+        <label><input type="checkbox" checked={pinned} onChange={event => setPinned(event.target.checked)} />Pin to sidebar</label>
+      </div>
+      <label>Project instructions
+        <textarea rows={3} value={instructions} aria-describedby="project-guidance" maxLength={32768}
+          placeholder="How should agents work on this project?" onChange={event => setInstructions(event.target.value)} />
+      </label>
+      <p id="project-guidance">Included in the first message of new sessions started here. Existing chats stay unchanged.</p>
+      {bytes > 12000 && <div role={bytes > 15000 ? "alert" : "status"}>{bytes.toLocaleString()} of 15,000 bytes. Instructions and your first message share a 16,000 byte limit.</div>}
+      {conflict && <div role="alert">Project settings changed elsewhere. Reopen the editor to review the latest settings.</div>}
+    </>}
+    {state.kind !== "edit" && <>
+      <div className="project-pick-heading">
+        <strong>{project ? project.name : "Existing sessions"}</strong>
+        <button type="button" disabled={!selected.size && !review} aria-pressed={review} onClick={() => { setReview(!review); setLimit(50); }}>
+          {review ? "Back to matches" : selected.size + " selected"}
+        </button>
+        {state.kind === "create" && !review && <button type="button" onClick={() => { setQuery(query === null ? "" : null); setLimit(50); }}>
+          {query === null ? "Browse all" : "Show suggestions"}</button>}
+      </div>
+      {!review && query !== null && <input type="search" placeholder="Search sessions" aria-label="Search sessions" value={query}
+        onChange={event => { setQuery(event.target.value); setLimit(50); }} />}
+      {!review && !search && query === null ? <p>Enter a name to find related sessions.</p> :
+        <div className="project-options" key={search}>
+          {matches.slice(0, limit).map(entry => {
+            const id = chatKey(entry);
+            const ref = projectRef(entry);
+            const checked = selected.has(id);
+            const owner = of(ref);
+            return <button key={id} type="button" aria-pressed={checked} onClick={() => {
+              const next = new Map(selected);
+              if (checked) next.delete(id);
+              else next.set(id, ref);
+              setSelected(next);
+            }}>
+              <Icon name={checked ? "check" : "plus"} size={15} />
+              <span>{chatTitle(entry.session)}<small>{[owner?.name, entry.session.folderName, entry.host.label].filter(Boolean).join(" · ")}</small></span>
+            </button>;
+          })}
+          {matches.length > limit && <button type="button" onClick={() => setLimit(limit + 50)}>Show more</button>}
+          {!matches.length && <p>{review ? "No sessions selected." : "No matching sessions."}</p>}
+        </div>}
+      {!!moving && <p>{moving === 1 ? "One session will move from its current project." : moving + " sessions will move from their current projects."}</p>}
+    </>}
+    <Footer label={label} disabled={disabled} close={close} />
+  </form>;
+}

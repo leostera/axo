@@ -14,8 +14,11 @@ import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
 import { runtimeLabel } from "./pi-controls.ts";
 import { relativeTime } from "./message-views.tsx";
+import { ProjectLink, ProjectsProvider, projectRef, useProjects } from "./projects.tsx";
+import { projectSearch } from "./project-search.ts";
+import { ProjectsPage } from "./projects-page.tsx";
 import { SessionsPage } from "./sessions-page.tsx";
-import { followInApp, isSessionsPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
+import { followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
 import {
   agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
@@ -87,18 +90,24 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
       const split = /^#at-(\d{1,10})$/.exec(window.location.hash);
       if (split || workbench.openHostId !== host.hostId || workbench.selection?.kind !== "chat"
         || workbench.selection.sessionId !== route.sessionId) workbench.selectChat(host.hostId, route.sessionId, split ? { cursor: Number(split[1]) } : undefined);
-    } else workbench.newChat();
+    } else workbench.newChat(null, route.kind === "new" ? route.projectId : null);
   };
 
   // What is on screen, in the URL. The first listing of the Macs opens the chat the URL names, if
   // it is still there; until then the URL waits to be read.
   const cursor = workbench.selection?.kind === "chat" ? workbench.branchFocus?.cursor : undefined;
-  const path = routePath(basePath, workbench.openHostId, workbench.selection) + (typeof cursor === "number" ? "#at-" + cursor : "");
+  const path = workbench.newProjectId ? projectPath(basePath, workbench.newProjectId) + "new"
+    : routePath(basePath, workbench.openHostId, workbench.selection) + (typeof cursor === "number" ? "#at-" + cursor : "");
   // Resolve the destination before paint, so live readiness cannot expose Send on an old route.
   useLayoutEffect(() => {
     if (!["loaded", "cached"].includes(workbench.hostsPhase) || pageOpen) return;
     if (workbench.navigationRevision !== initialNavigation.current) initial.current = null;
     const route = initial.current;
+    if (route?.kind === "new" && route.projectId) {
+      initial.current = null;
+      follow(route);
+      return;
+    }
     if (workbench.hostsPhase === "cached") {
       // A deep link not in the bounded cache must wait for the authoritative listing.
       if (route?.kind === "chat" && workbench.hosts.some(host => host.hostId === route.hostId
@@ -132,7 +141,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
 
   useEffect(() => {
     const onPopState = () => {
-      if (isSessionsPath(basePath, window.location.pathname) || parseSettingsRoute(basePath, window.location.pathname)) return;
+      if (parseDirectory(basePath, window.location.pathname) || parseSettingsRoute(basePath, window.location.pathname)) return;
       follow(parseRoute(basePath, window.location.pathname));
     };
     window.addEventListener("popstate", onPopState);
@@ -166,7 +175,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const wide = useWide();
   const [appearance, setAppearance] = useAppearance();
   const [layer, setLayer] = useState<Layer>("conversation");
-  const [sessionsOpen, setSessionsOpen] = useState(() => isSessionsPath(basePath, window.location.pathname));
+  const [directory, setDirectory] = useState(() => parseDirectory(basePath, window.location.pathname));
   const [infoOpen, setInfoOpen] = useState(false);
   const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<SettingsSection | "pair" | "search" | null>(null);
@@ -185,7 +194,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   useEffect(() => {
     const onPopState = () => {
       setSettings(appsUrl ? parseSettingsRoute(basePath, window.location.pathname) : null);
-      setSessionsOpen(isSessionsPath(basePath, window.location.pathname));
+      setDirectory(parseDirectory(basePath, window.location.pathname));
       setLayer("conversation");
       setSheet(null);
       setAction(null);
@@ -195,23 +204,34 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   }, [basePath, appsUrl]);
   const openSettings = useCallback((route: SettingsRoute) => {
     window.history.pushState(null, "", settingsPath(basePath, route));
-    setSessionsOpen(false);
+    setDirectory(null);
     setSettings(route);
   }, [basePath]);
   const openApps = useCallback(() => openSettings({ kind: "apps" }), [openSettings]);
   // Closing settings goes back to the chat that was open: the chats put it in the URL.
   const closeSettings = () => setSettings(null);
-  useChatRoute(workbench, basePath, settings !== null || sessionsOpen);
+  useChatRoute(workbench, basePath, settings !== null || directory !== null);
   const openSessions = useCallback(() => {
     if (!isSessionsPath(basePath, window.location.pathname)) window.history.pushState({ fromChat: true }, "", sessionsPath(basePath));
-    setSessionsOpen(true);
+    setDirectory({ kind: "sessions" });
     setLayer("conversation");
   }, [basePath]);
+  const openProject = useCallback((id: string | null) => {
+    const path = projectPath(basePath, id);
+    if (window.location.pathname !== path) window.history.pushState({ fromChat: true }, "", path);
+    setDirectory({ kind: "projects", id });
+    setLayer("conversation");
+  }, [basePath]);
+  const startProject = useCallback(({ id }: { id: string }) => {
+    setDirectory(null);
+    workbench.newChat(null, id);
+    setLayer("conversation");
+  }, [workbench]);
   const closeSessions = () => {
     if (window.history.state?.fromChat) window.history.back();
-    else setSessionsOpen(false);
+    else setDirectory(null);
   };
-  useEffect(() => { if (sessionsOpen) dictation?.composerHidden(); }, [sessionsOpen, dictation]);
+  useEffect(() => { if (directory) dictation?.composerHidden(); }, [directory, dictation]);
 
   useEffect(() => {
     workbench.start();
@@ -240,7 +260,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.repeat || !["k", "n"].includes(event.key.toLowerCase())) return;
       event.preventDefault();
-      setSessionsOpen(false);
+      setDirectory(null);
       workbench.newChat();
       setLayer("conversation");
     };
@@ -255,7 +275,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     else setLayer(current => current === "info" ? "conversation" : "info");
   }, [wide]);
   const handleSelectChat = useCallback((hostId: string, sessionId: string) => {
-    setSessionsOpen(false);
+    setDirectory(null);
     workbench.selectChat(hostId, sessionId);
     show("conversation");
   }, [workbench, show]);
@@ -267,13 +287,13 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     setAction(next);
   }, [workbench, handleSelectChat]);
   const handleNewChat = useCallback(() => {
-    setSessionsOpen(false);
+    setDirectory(null);
     workbench.newChat();
     show("conversation");
   }, [workbench, show]);
   const openMac = (hostId: string) => {
     setSheet(null);
-    setSessionsOpen(false);
+    setDirectory(null);
     workbench.newChat(hostId);
     show("conversation");
   };
@@ -285,30 +305,32 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   // No swipes: the panes open and close by the bars' buttons alone, so selecting a message's text
   // (a drag, or a long press on a phone) is never taken for a swipe.
   const stackClass = wide
-    ? `stack wide${infoOpen && !sessionsOpen ? " info-open" : ""}`
+    ? `stack wide${infoOpen && !directory ? " info-open" : ""}`
     : `stack narrow at-${layer}`;
-  const infoVisible = !sessionsOpen && (wide ? infoOpen : layer === "info");
+  const infoVisible = !directory && (wide ? infoOpen : layer === "info");
   const questions = workbench.questions();
   const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
   const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
   const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
 
   return (
+    <ProjectsProvider workbench={workbench} basePath={basePath} activeId={directory?.kind === "projects" ? directory.id : null}
+      open={openProject} start={startProject}>
     <main className="chat-app">
       <div className={stackClass} inert={settings !== null}>
         <div className="layer layer-chats" inert={!wide && layer !== "chats"}>
           <ChatsPanel
-            sessionsOpen={sessionsOpen}
+            sessionsOpen={directory?.kind === "sessions"} projectsOpen={directory?.kind === "projects"}
             sessionsHref={sessionsPath(basePath)}
             onShowAll={openSessions}
-            navigationEnabled={!sessionsOpen && !settings && !sheet && !action}
+            navigationEnabled={!directory && !settings && !sheet && !action}
             workbench={workbench}
             entries={workbench.recentChats}
             hostsCount={workbench.hosts.length}
             hostsPhase={workbench.hostsPhase}
             failure={workbench.hostsPhase === "failed" ? workbench.failure : null}
             openHostId={workbench.openHostId}
-            selectedSessionId={sessionsOpen ? null : selectedSessionId}
+            selectedSessionId={directory ? null : selectedSessionId}
             asking={asking}
             onSelect={handleSelectChat}
             onAction={handleAction}
@@ -321,7 +343,10 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           />
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
-          {sessionsOpen ? (
+          {directory?.kind === "projects" ? (
+            <ProjectsPage key={directory.id} projectId={directory.id} workbench={workbench} basePath={basePath} asking={asking} wide={wide}
+              onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
+          ) : directory ? (
             <SessionsPage workbench={workbench} basePath={basePath} asking={asking} wide={wide}
               onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
           ) : (
@@ -361,6 +386,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
       ) : null}
     </main>
+    </ProjectsProvider>
   );
 }
 
@@ -368,10 +394,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 const ChatsPanel = memo(function ChatsPanel({
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, navigationEnabled,
-  onSelect, onAction, onNewChat, profile, onMachines, onApps, onSearch, onSettings, sessionsOpen, sessionsHref, onShowAll,
+  onSelect, onAction, onNewChat, profile, onMachines, onApps, onSearch, onSettings, sessionsOpen, projectsOpen, sessionsHref, onShowAll,
 }: {
   navigationEnabled: boolean;
   sessionsOpen: boolean;
+  projectsOpen: boolean;
   sessionsHref: string;
   onShowAll: () => void;
   workbench: ChatWorkbench;
@@ -391,6 +418,7 @@ const ChatsPanel = memo(function ChatsPanel({
   onSearch: () => void;
   onSettings: () => void;
 }) {
+  const projects = useProjects();
   const openChat = useMemo(
     () => selectedSessionId ? entries.find(entry => entry.host.hostId === openHostId && entry.session.sessionId === selectedSessionId) ?? null : null,
     [entries, openHostId, selectedSessionId],
@@ -416,6 +444,14 @@ const ChatsPanel = memo(function ChatsPanel({
           <kbd className="wide-only" aria-hidden="true">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"}</kbd>
         </button>
         <button onClick={onSearch} aria-label="Search chats"><Icon name="search" /> Search</button>
+        <a href={projects.href()} aria-current={projectsOpen ? "page" : undefined}
+          onClick={event => {
+            if (!followInApp(event.nativeEvent)) return;
+            event.preventDefault();
+            projects.open(null);
+          }}>
+          <Icon name="folder" /> Projects
+        </a>
         <a href={sessionsHref} aria-current={sessionsOpen ? "page" : undefined}
           onClick={event => {
             if (!followInApp(event.nativeEvent)) return;
@@ -429,7 +465,7 @@ const ChatsPanel = memo(function ChatsPanel({
       </div>
       <div className="panel-scroll">
         {failure ? <p className="panel-warning">{failure}</p> : null}
-        {entries.length > 0 ? (
+        {entries.length > 0 || projects.projects.some(p => p.pinned && !p.archived) ? (
           <ChatList navigationEnabled={navigationEnabled} sessionsHref={sessionsHref} onShowAll={onShowAll}
             entries={entries}
             asking={asking}
@@ -599,6 +635,9 @@ function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; a
   const restarting = Boolean(chat?.restarting);
   const activity = host && session ? sessionActivity({ host, session }, asking) : null;
   const runs = runtimeLabel(session?.pi);
+  const projects = useProjects();
+  const target = session && host ? { hostId: host.hostId, sessionId: session.sessionId } : null;
+  const project = target && projects.of(target);
   return (
     <aside className="panel info-panel" aria-label="Chat info">
       <header className="layer-bar top panel-header">
@@ -612,6 +651,12 @@ function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; a
         <p className="info-subtitle">{subtitle}</p>
         {session && host && activity ? (
           <dl className="facts">
+            {target && <div><dt>Project</dt><dd className="info-project">
+              {project && <ProjectLink project={project} />}
+              <button className="plain-icon-button" onClick={() => projects.move([target])} aria-label="Move to project" title="Move to project">
+                {project ? <Icon name="pencil" size={14} /> : "Add to project"}
+              </button>
+            </dd></div>}
             <div><dt>Status</dt><dd className="info-status">
               {restarting ? "Restarting…" : <><SessionMarker activity={activity} />{sessionStatusNames[activity.status]}</>}
             </dd></div>
@@ -859,12 +904,20 @@ function SearchSheet({ workbench, asking, onClose, onChoose }: {
   const results = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const words = query.trim().toLocaleLowerCase();
+  const words = query.trim().toLowerCase();
   const { seen } = useChatListStore();
   const chats = workbench.recentChats;
-  const matches = useMemo(() => words ? chats.filter(({ session }) =>
-    chatTitle(session).toLocaleLowerCase().includes(words) || session.folderName?.toLocaleLowerCase().includes(words))
-    : chats.slice(0, 8), [chats, words]);
+  const { of } = useProjects();
+  const matches = useMemo(() => {
+    if (!words) return chats.slice(0, 8);
+    const filter = projectSearch(words);
+    return chats.filter(entry => {
+      const project = of(projectRef(entry));
+      if (!filter.matches(project)) return false;
+      const text = [chatTitle(entry.session), entry.session.folderName, entry.host.label, project?.name].join(" ").toLowerCase();
+      return filter.terms.every(term => text.includes(term));
+    });
+  }, [chats, words, of]);
   // Keep the selected chat through incoming updates that change the order.
   const index = selected ? Math.max(0, matches.findIndex(entry => chatKey(entry) === selected)) : 0;
   const current = matches[index];
@@ -883,7 +936,7 @@ function SearchSheet({ workbench, asking, onClose, onChoose }: {
         <header className="search-bar">
           <Icon name="search" size={20} />
           <input ref={input} autoFocus value={query} onChange={event => changeQuery(event.target.value)}
-            placeholder="Search chats by name or folder" aria-label="Search chats" autoCapitalize="off" autoCorrect="off"
+            placeholder="Search chats or filter by project:spock" aria-label="Search chats" autoCapitalize="off" autoCorrect="off"
             spellCheck={false} aria-controls="chat-results" aria-activedescendant={current ? `chat-match-${index}` : undefined}
             onKeyDown={event => {
               if (!current || event.nativeEvent.isComposing) return;
@@ -907,7 +960,7 @@ function SearchSheet({ workbench, asking, onClose, onChoose }: {
           {matches.map((entry, position) => {
             const { host, session } = entry;
             const title = chatTitle(session);
-            const detail = [session.folderName, host.label].filter(Boolean).join(" · ");
+            const detail = [of(projectRef(entry))?.name, session.folderName, host.label].filter(Boolean).join(" · ");
             const time = lastActivity(session);
             return (
               <button key={chatKey(entry)} id={`chat-match-${position}`} className="search-result" title={`${title} — ${detail}`}
