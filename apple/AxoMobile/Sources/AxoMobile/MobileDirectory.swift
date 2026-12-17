@@ -69,7 +69,6 @@ struct MobileDirectory: View {
         .environment(\.openProjectUsage, { path.append(.usage($0)) })
       }
     }
-    .task { if workbench.projects.revision == nil { await workbench.refreshProjects() } }
     .presentationDetents([.large])
   }
 

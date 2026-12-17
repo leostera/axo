@@ -85,10 +85,15 @@ public final class MobileProjects {
     do {
       let snapshot = try await feed.projects(.list)
       guard !Task.isCancelled else { return }
+      let initial = revision == nil
       receive(snapshot)
-      if read == latestRead && !saving { error = nil }
+      if !saving, initial || read == latestRead { error = nil }
     } catch {
-      if !Task.isCancelled, read == latestRead, !saving { self.error = "Couldn’t load projects. Try again." }
+      // An overlapping pull may have been dismissed. Never hide the standalone
+      // list indefinitely if the account's initial read also fails.
+      if !Task.isCancelled, !saving, revision == nil || read == latestRead {
+        self.error = "Couldn’t load projects. Try again."
+      }
     }
   }
 
@@ -166,7 +171,10 @@ extension PhoneWorkbench {
     return projects.project(of: ProjectSession(hostId: selection.host, sessionId: session))
   }
 
-  public func refreshProjects() async { await projects.refresh(using: feed) }
+  public func refreshProjects() async {
+    guard link == .connected, !Task.isCancelled else { return }
+    await projects.refresh(using: feed)
+  }
   public func updateProjects(_ request: ProjectRequest) async -> Bool {
     await projects.change(request, using: feed)
   }

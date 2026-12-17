@@ -45,6 +45,12 @@ final class MobileProjectTests: XCTestCase {
     XCTAssertTrue(phone.projects.sidebar(entries, pins: ChatPins()).isEmpty)
     let pinned = ProjectSession(hostId: mac.id, sessionId: 1)
     XCTAssertEqual(phone.projects.sidebar(entries, pins: ChatPins([1])).map(\.projectRef), [pinned])
+    let dismissed = Task { await phone.refreshProjects() }
+    let overlap = try await channel.nextRequest(method)
+    dismissed.cancel()
+    channel.reply(to: overlap.id, error: -32004, message: "Cancelled")
+    await dismissed.value
+    XCTAssertNil(phone.projects.error)
     channel.reply(to: listing.id, error: -32004, message: "Temporarily unavailable")
     try await eventually { phone.projects.error != nil }
     XCTAssertEqual(phone.projects.sidebar(entries, pins: ChatPins()), entries)
@@ -380,6 +386,41 @@ extension MobileProjectTests {
   private func page(_ rows: [String], revision: Int = 3) throws -> ProjectUsageResult {
     let json = #"{"revision":\#(revision),"rows":[\#(rows.joined(separator: ","))]}"#
     return try JSONDecoder().decode(ProjectUsageResult.self, from: Data(json.utf8))
+  }
+
+  func testUsageScanStopsWhenSuspendedAndCanResumeAtTheSameRevision() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1])
+    let ref = ProjectSession(hostId: mac.id, sessionId: 1)
+    let project = AccountProject(name: "Usage", sessions: [ref])
+    let world = PhoneWorld([mac])
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    let model = MobileProjectUsage()
+    let usage = "axo.client.projects.usage"
+    let first = Task { await model.refresh(projectID: project.id, on: phone) }
+    let initial = try await channel.nextRequest(usage)
+    channel.reply(to: initial.id, result: #"{"revision":1,"rows":[\#(usageRow(ref, through: 3))]}"#)
+    try await eventually { model.rows[ref] != nil }
+    phone.suspend()
+    await first.value
+    XCTAssertNil(model.error)
+    XCTAssertFalse(model.loading)
+    let idle = Task { await model.refresh(projectID: project.id, on: phone) }
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertEqual(world.transport.connects, 1)
+    idle.cancel()
+    await idle.value
+
+    await phone.resume()
+    let next = try await world.transport.channel(number: 2)
+    let list = try await next.nextRequest(method)
+    next.reply(to: list.id, result: try directory(project, revision: 1))
+    let refresh = Task { await model.refresh(projectID: project.id, on: phone) }
+    let request = try await next.nextRequest(usage)
+    next.reply(to: request.id, result: #"{"revision":1,"rows":[\#(usageRow(ref))]}"#)
+    await refresh.value
+    XCTAssertEqual(model.rows(at: 1)[ref]?.usage?.complete, true)
+    XCTAssertEqual(world.transport.connects, 2)
   }
 
   func testProjectUsageRefreshUsesLiveMembersAndDropsResultsFromAnOlderRevision() async throws {

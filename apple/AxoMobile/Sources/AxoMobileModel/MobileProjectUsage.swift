@@ -88,7 +88,7 @@ public final class MobileProjectUsage {
   }
 
   public func refresh(projectID: UUID, on workbench: PhoneWorkbench) async {
-    guard !Task.isCancelled else { return }
+    guard workbench.link == .connected, !Task.isCancelled else { return }
     // The pull-to-refresh closure can outlive the directory snapshot that created it.
     // Resolve the members and their revision together on the main actor.
     guard let revision = workbench.projects.revision, let project = workbench.projects.project(projectID) else {
@@ -100,7 +100,9 @@ public final class MobileProjectUsage {
       error = "Project unavailable."
       return
     }
-    await load(project: project, revision: revision, current: { workbench.projects.revision == revision }) { request in
+    await load(project: project, revision: revision, current: {
+      workbench.link == .connected && workbench.projects.revision == revision
+    }) { request in
       do {
         return try await workbench.feed.projectUsage(request)
       } catch AxoClientError.serverRejected(-32009, let message) {

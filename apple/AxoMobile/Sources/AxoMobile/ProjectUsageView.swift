@@ -97,10 +97,10 @@ struct ProjectUsageView: View {
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
         Button("Refresh usage", systemImage: "arrow.clockwise") { refreshID = UUID() }
-          .disabled(model.loading).accessibilityIdentifier("refresh-usage")
+          .disabled(model.loading || workbench.link != .connected).accessibilityIdentifier("refresh-usage")
       }
     }
-    .task(id: LoadKey(revision: workbench.projects.revision, refresh: refreshID)) {
+    .task(id: LoadKey(revision: workbench.projects.revision, refresh: refreshID, connected: workbench.link == .connected)) {
       await model.refresh(projectID: project.id, on: workbench)
     }
     .refreshable {
@@ -140,6 +140,7 @@ struct ProjectUsageView: View {
   private struct LoadKey: Equatable {
     let revision: Int?
     let refresh: UUID
+    let connected: Bool
   }
 
   private func partialStatus(_ summary: UsageSummary) -> String {
