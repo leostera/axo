@@ -129,10 +129,8 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
   const clock = useClock(settings.regroupIntervalSeconds * 1000);
   // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
   const now = useMinute();
-  const [menu, setMenu] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
-  const closeMenu = useCallback(() => setMenu(null), []);
+  const { menu, showMenu } = useChatRowMenu(onAction);
   const handleTogglePin = useCallback((sessionId: string) => store.togglePin(sessionId), [store]);
-  const handleMenu = useCallback((entry: ChatMenuEntry, x: number, y: number) => setMenu({ entry, x, y }), []);
   const [foldedByUser, setEarlierFolded] = useState(settings.earlierCollapsed);
   const earlierFolded = settings.showsGroupTitles && foldedByUser;
   useEffect(() => setEarlierFolded(settings.earlierCollapsed), [settings.earlierCollapsed]);
@@ -267,7 +265,7 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
                   onSelect={onSelect}
                   onTogglePin={handleTogglePin}
                   onAction={onAction}
-                  onMenu={handleMenu} />
+                  onMenu={showMenu} />
               ))}
             </section>
           );
@@ -282,12 +280,7 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
           Show all <Icon name="chevronRight" size={12} />
         </a>
       ) : null}
-      {menu ? (
-        <ChatRowMenu entry={menu.entry} x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
-          onTogglePin={() => { store.togglePin(menu.entry.session.sessionId); setMenu(null); }}
-          onAction={kind => { setMenu(null); onAction({ kind, entry: menu.entry }); }}
-          onClose={closeMenu} />
-      ) : null}
+      {menu}
     </div>
   );
 }
@@ -410,18 +403,38 @@ function useMinute(): number {
   return now;
 }
 
+export function useChatRowMenu(onAction: (action: ChatRowAction) => void) {
+  const [target, setTarget] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
+  const showMenu = useCallback((entry: ChatMenuEntry, x: number, y: number) => setTarget({ entry, x, y }), []);
+  const close = useCallback(() => setTarget(null), []);
+  const menu = target && <ChatRowMenu {...target} onClose={close}
+    onAction={kind => { close(); onAction({ kind, entry: target.entry }); }} />;
+  return { menu, showMenu };
+}
+
+export function ChatActionsButton({ entry, showMenu }: {
+  entry: ChatMenuEntry; showMenu: (entry: ChatMenuEntry, x: number, y: number) => void;
+}) {
+  return <button className="plain-icon-button" aria-label={`Actions for ${chatTitle(entry.session)}`} aria-haspopup="menu" onClick={event => {
+    const box = event.currentTarget.getBoundingClientRect();
+    showMenu(entry, box.left, box.bottom);
+  }}><Icon name="more" size={16} /></button>;
+}
+
 /** A chat's menu, where the pointer was; Escape or a click elsewhere closes it. */
-export function ChatRowMenu({ entry, x, y, pinned, onTogglePin, onAction, onClose }: {
+function ChatRowMenu({ entry, x, y, onAction, onClose }: {
   entry: ChatMenuEntry;
   x: number;
   y: number;
-  pinned: boolean;
-  onTogglePin: () => void;
   onAction: (kind: ChatRowAction["kind"]) => void;
   onClose: () => void;
 }) {
+  const store = useChatListStore();
+  const pinned = store.pins.has(entry.session.sessionId);
   const projects = useProjects();
   const project = projects.of(projectRef(entry));
+  const coordinator = project?.coordinator;
+  const isCoordinator = coordinator?.hostId === entry.host.hostId && coordinator.sessionId === entry.session.sessionId;
   const menu = useRef<HTMLDivElement>(null);
   const pressedInMenu = useRef(false);
   useLayoutEffect(() => {
@@ -460,10 +473,10 @@ export function ChatRowMenu({ entry, x, y, pinned, onTogglePin, onAction, onClos
         const index = items.findIndex(item => item === document.activeElement);
         items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
       }}>
-      <button role="menuitem" onClick={onTogglePin}><Icon name={pinned ? "pinFill" : "pin"} size={15} />{pinned ? "Unpin" : "Pin to the top"}</button>
+      <button role="menuitem" onClick={() => { store.togglePin(entry.session.sessionId); onClose(); }}><Icon name={pinned ? "pinFill" : "pin"} size={15} />{pinned ? "Unpin" : "Pin to the top"}</button>
       <button role="menuitem" disabled={!projects.loaded || projects.pending} onClick={() => { onClose(); projects.move([projectRef(entry)]); }}><Icon name="folder" size={15} />Move to project…</button>
-      {projects.loaded && project && !project.archived && !project.coordinator &&
-        <button role="menuitem" disabled={projects.pending} onClick={() => { onClose(); projects.coordinate(project, projectRef(entry)); }}>
+      {projects.loaded && project && !project.archived && !isCoordinator &&
+        <button role="menuitem" disabled={projects.pending} onClick={() => { onClose(); projects.promote(project, projectRef(entry)); }}>
           <Icon name="orbit" size={15} />Make coordinator
         </button>}
       <button role="menuitem" onClick={() => onAction("fork")}><Icon name="fork" size={15} />Fork…</button>

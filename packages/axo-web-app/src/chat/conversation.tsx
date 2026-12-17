@@ -2,7 +2,7 @@ import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEff
 import { ASSET_LIMITS } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
-import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
+import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { ElicitationCard, MessageView, PendingView, QuestionCard } from "./message-views.tsx";
@@ -365,9 +365,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     <BranchContext.Provider value={scope}>
     <section className="conversation" aria-label="Conversation" ref={section}>
       {(!coordinator || session || trouble) && <header className="layer-bar top conversation-header">
-        {wide || coordinator ? (
-          session?.agent ? <AgentLogo agent={session.agent} size={17} /> : <Icon name="chat" size={17} />
-        ) : (
+        {!wide && !coordinator && (
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
         {!coordinator && project && <ProjectLink className="conversation-project" project={project} />}

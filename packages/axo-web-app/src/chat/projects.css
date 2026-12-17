@@ -91,6 +91,9 @@ dialog.project-dialog {
 .project-dialog footer { justify-content: end; border-top: 1px solid var(--separator); padding-top: 14px; }
 .project-dialog footer button { padding: 8px 13px; border-radius: 8px; font-weight: 500; background: var(--fill); }
 .project-dialog footer button:last-child { color: var(--bg); background: var(--text); }
+@media (max-width: 460px) {
+  .project-dialog footer:has(> :nth-child(3)) { display: grid; justify-content: stretch; }
+}
 .project-warning {
   position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 10;
   display: flex; gap: 12px; padding: 12px; border-radius: 10px; font-size: 13px; align-items: center;

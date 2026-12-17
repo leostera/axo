@@ -13,6 +13,7 @@ type FormState =
 
 type Dialog = FormState
   | { kind: "archive"; project: Project }
+  | { kind: "promote"; project: Project; session: ProjectRef }
   | { kind: "move"; sessions: ProjectRef[] };
 
 interface Projects {
@@ -32,7 +33,7 @@ interface Projects {
   add(project: Project): void;
   move(sessions: ProjectRef[]): void;
   pin(project: Project): void;
-  coordinate(project: Project, session: ProjectRef): void;
+  promote(project: Project, session: ProjectRef): void;
   archive(project: Project): void;
 }
 
@@ -96,11 +97,7 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
     add: project => setDialog({ kind: "add", project }),
     move: sessions => setDialog({ kind: "move", sessions }),
     archive: project => setDialog({ kind: "archive", project }),
-    coordinate: async (project, ref) => {
-      if (!snapshot || pending) return;
-      const ok = await workbench.updateProjects({ op: "coordinate", id: project.id, sessions: [ref], revision: snapshot.revision });
-      setMutationError(!ok);
-    },
+    promote: (project, session) => setDialog({ kind: "promote", project, session }),
     pin: async project => {
       if (!snapshot || pending) return;
       const ok = await workbench.updateProjects({ op: "update", id: project.id, pinned: !project.pinned, revision: snapshot.revision });
@@ -127,7 +124,8 @@ function ProjectDialog({ state, workbench, close, create }: {
   const [saving, setSaving] = useState(false);
   const project = "project" in state ? state.project : null;
   const archive = project?.archived ? "Restore project" : "Archive project";
-  const title = { create: "New project", edit: "Edit project", move: "Move to project", add: "Add sessions", archive }[state.kind];
+  const promote = project?.coordinator ? "Change coordinator" : "Make coordinator";
+  const title = { create: "New project", edit: "Edit project", move: "Move to project", add: "Add sessions", archive, promote }[state.kind];
   useLayoutEffect(() => {
     const element = ref.current!;
     element.showModal();
@@ -135,7 +133,7 @@ function ProjectDialog({ state, workbench, close, create }: {
     return () => element.close();
   }, []);
 
-  async function submit(change: Mutation) {
+  async function submit(change: Mutation, draftBrief = false) {
     if (pending || saving) return;
     setSaving(true);
     const saved = await workbench.updateProjects(change);
@@ -144,6 +142,10 @@ function ProjectDialog({ state, workbench, close, create }: {
     if (!saved) return setFailed(true);
     close();
     if (change.op === "create") open(change.id);
+    if (change.op === "promote" && draftBrief) {
+      workbench.draftCoordinatorBrief(change.id, change.sessions[0]);
+      open(change.id);
+    }
   }
 
   const snapshot = workbench.projectSnapshot;
@@ -156,6 +158,8 @@ function ProjectDialog({ state, workbench, close, create }: {
       {(!loaded || failed) && error && <div role="alert">{error} <button onClick={refresh} disabled={pending}>Refresh</button></div>}
       {!snapshot ? (!error && <p role="status">Loading projects…</p>)
         : state.kind === "move" ? <MovePicker sessions={state.sessions} create={create} snapshot={snapshot} submit={submit} />
+        : state.kind === "promote" ? <ChangeCoordinator project={state.project} session={state.session}
+          workbench={workbench} revision={snapshot.revision} close={close} submit={submit} />
         : state.kind === "archive" ? <>
           <p>{state.project.archived ? "Restore " : "Archive "}<strong>{state.project.name}</strong>? {state.project.archived
             ? "You can start sessions in this project again." : "Its sessions will keep running. You can find them in this project under Archived."}</p>
@@ -168,12 +172,43 @@ function ProjectDialog({ state, workbench, close, create }: {
 
 type Submit = (change: Mutation) => Promise<void>;
 
-function Footer({ label, close, disabled, action }: { label: string; close(): void; disabled?: boolean; action?: () => void }) {
+function Footer({ label, close, disabled, action, children }: {
+  label: string; close(): void; disabled?: boolean; action?: () => void; children?: ReactNode;
+}) {
   const { pending } = useProjects();
   return <footer>
     <button type="button" disabled={pending} onClick={close}>Cancel</button>
+    {children}
     <button type={action ? "button" : "submit"} disabled={disabled || pending} onClick={action}>{pending ? "Saving…" : label}</button>
   </footer>;
+}
+
+function ChangeCoordinator({ project, session, workbench, revision, close, submit }: {
+  project: Project; session: ProjectRef; workbench: ChatWorkbench; revision: number; close(): void;
+  submit(change: Mutation, draftBrief: boolean): Promise<void>;
+}) {
+  const { of, pending } = useProjects();
+  const current = of(session);
+  const entries = workbench.recentChats;
+  const next = entries.find(entry => chatKey(entry) === key(session));
+  const prior = project.coordinator;
+  const previous = prior && entries.find(entry => chatKey(entry) === key(prior));
+  // A live directory update can arrive while this dialog is open. Only replace the coordinator the person saw.
+  const stale = !next || current?.id !== project.id || current.archived
+    || current.coordinator?.hostId !== prior?.hostId || current.coordinator?.sessionId !== prior?.sessionId;
+  const brief = workbench.coordinatorBrief(current ?? project, session);
+  const promote = (draft: boolean) => submit({ op: "promote", revision, id: project.id, sessions: [session] }, draft);
+  return <>
+    {stale ? <div role="alert">This project changed. Close this dialog and review its sessions.</div> : <>
+      <p>Make <strong>{chatTitle(next.session)}</strong> on {next.host.label} the coordinator for <strong>{current.name}</strong>?</p>
+      {prior && <p>{previous ? <strong>{chatTitle(previous.session)}</strong> : "The current coordinator"} stays in the project as a regular session.
+        Each session keeps its own history and machine.</p>}
+      <p>{"error" in brief ? brief.error : "The optional brief includes the role, project instructions and other sessions. You can edit it before sending."}</p>
+    </>}
+    <Footer label="Make coordinator" close={close} disabled={stale} action={() => promote(false)}>
+      <button type="button" disabled={pending || stale || "error" in brief} onClick={() => promote(true)}>Promote and draft brief</button>
+    </Footer>
+  </>;
 }
 
 function MovePicker({ sessions, create, submit, snapshot }: {

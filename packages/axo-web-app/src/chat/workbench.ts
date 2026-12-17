@@ -406,10 +406,23 @@ export function firstMessage(draft: string, project?: Project, coordinator = fal
   if (!project) return draft;
   const instructions = project.instructions.trim();
   if (coordinator) {
-    const roster = project.sessions.slice(0, 100).map(s => s.hostId + "/" + s.sessionId).join("\n");
-    return [draft.trim(), `You coordinate the project ${project.name}. Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.`,
-      instructions && "Project instructions\n" + instructions, roster && "Existing sessions at project start (host/session)\n" + roster]
-      .filter(Boolean).join("\n\n");
+    const lead = project.coordinator;
+    const brief = [draft.trim(), `You coordinate the project ${project.name}. Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.`,
+      instructions && "Project instructions\n" + instructions].filter(Boolean).join("\n\n");
+    // Keep instructions intact. Only the list of other sessions can be shortened to fit.
+    const heading = lead ? "\n\nOther project sessions (host/session)" : "\n\nExisting sessions at project start (host/session)";
+    const encoder = new TextEncoder();
+    let remaining = maxMessageBytes - encoder.encode(brief + heading).length;
+    const roster: string[] = [];
+    for (const ref of project.sessions) {
+      if (ref.hostId === lead?.hostId && ref.sessionId === lead.sessionId) continue;
+      const line = "\n" + ref.hostId + "/" + ref.sessionId;
+      const bytes = encoder.encode(line).length;
+      if (bytes > remaining || roster.length === 100) break;
+      remaining -= bytes;
+      roster.push(line);
+    }
+    return roster.length ? brief + heading + roster.join("") : brief;
   }
   if (!instructions) return draft;
   return `Request\n${draft.trim()}\n\nProject instructions (${project.name})\n${instructions}`;
@@ -1162,6 +1175,26 @@ export class ChatWorkbench {
 
   private projectOf({ hostId, sessionId }: ProjectRef): Project | undefined {
     return this.projectSnapshot?.projects.find(p => p.sessions.some(ref => ref.hostId === hostId && ref.sessionId === sessionId));
+  }
+
+  coordinatorBrief(project: Project, ref: ProjectRef): { text: string } | { error: string } {
+    const key = ref.hostId + "/chat/" + ref.sessionId;
+    if (this.isSending) return { error: "Wait for sending to finish before drafting a brief." };
+    if (this.drafts.has(key) || this.draftFiles.has(key) || this.draftSkills.has(key))
+      return { error: "This session already has a draft. Clear it first to draft a coordinator brief." };
+    const text = firstMessage("", { ...project, coordinator: ref }, true);
+    if (new TextEncoder().encode(text).length > maxMessageBytes)
+      return { error: "Shorten the project instructions to fit a coordinator brief." };
+    return { text };
+  }
+
+  /** The selected chat may be on another machine. Never put a brief into the currently focused box by accident. */
+  draftCoordinatorBrief(id: string, ref: ProjectRef): void {
+    const project = this.projectOf(ref);
+    if (!project || project.id !== id || project.archived || project.coordinator?.hostId !== ref.hostId
+      || project.coordinator.sessionId !== ref.sessionId) return;
+    const brief = this.coordinatorBrief(project, ref);
+    if ("text" in brief) this.writeDraft(ref.hostId + "/chat/" + ref.sessionId, brief.text);
   }
 
   /** A retry can find the session already filed. Never move it back from someone else's choice. */
@@ -2532,7 +2565,7 @@ export class ChatWorkbench {
     if (!connection || this.chatActionError(host, sessionId)) return false;
     const coordinator = this.projectOf({ hostId: host.hostId, sessionId })?.coordinator;
     if (coordinator?.hostId === host.hostId && coordinator.sessionId === sessionId) {
-      this.report("Remove the coordinator from its project before archiving it.");
+      this.report("Make another session coordinator or remove this session from its project before archiving it.");
       return false;
     }
     try {

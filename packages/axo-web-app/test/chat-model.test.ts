@@ -19,7 +19,7 @@ import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -1036,6 +1036,25 @@ function cacheStorage() {
 const projectFixture = (): Project => ({
   id: sid(51), name: "Spock", icon: "orbit", instructions: "Compare the replay seed.", pinned: true,
   archived: false, sessions: [{ hostId, sessionId: sid(1) }],
+});
+
+test("projects: a coordinator brief trims only whole roster lines and never truncates the instructions", async t => {
+  const { workbench } = await workbenchWith();
+  t.after(() => workbench.dispose());
+  const project = projectFixture();
+  const lead = project.sessions[0];
+  project.sessions.push(...Array.from({ length: 200 }, (_, i) => ({ hostId, sessionId: sid(i + 2) })));
+  project.instructions = "覚".repeat(5000);
+  const brief = workbench.coordinatorBrief(project, lead);
+  assert.ok("text" in brief);
+  assert.ok(brief.text.includes(project.instructions));
+  assert.ok(!brief.text.includes(lead.sessionId));
+  const bytes = new TextEncoder().encode(brief.text).length;
+  assert.ok(bytes <= maxMessageBytes && bytes + 74 > maxMessageBytes);
+  const rows = brief.text.split("Other project sessions (host/session)\n")[1].split("\n");
+  assert.deepEqual(rows, project.sessions.slice(1, rows.length + 1).map(ref => hostId + "/" + ref.sessionId));
+  project.instructions = "覚".repeat(5500);
+  assert.ok("error" in workbench.coordinatorBrief(project, lead));
 });
 
 test("projects: cached names are inert, then account hello replaces them before host indexes arrive", async t => {

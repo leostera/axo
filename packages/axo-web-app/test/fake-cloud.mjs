@@ -139,7 +139,8 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
           jsonrpc: "2.0", id: call.id, error: { code: PROJECT_CONFLICT, message: "Stale snapshot" },
         }));
         if (op === "coordinate") projects.find(p => p.id === params.id).coordinator = params.sessions[0];
-        if (op === "update") Object.assign(projects.find(p => p.id === params.id), params);
+        if (op === "promote") projects.find(p => p.id === params.id).coordinator = params.sessions[0];
+        else if (op === "update") Object.assign(projects.find(p => p.id === params.id), params);
         else {
           for (const project of projects) project.sessions = project.sessions.filter(s =>
             !params.sessions.some(ref => ref.hostId === s.hostId && ref.sessionId === s.sessionId));

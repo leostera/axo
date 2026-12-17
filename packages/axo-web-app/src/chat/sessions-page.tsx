@@ -1,6 +1,6 @@
 import type { Project } from "@axo/protocol";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChatRowMenu, SessionMarker, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock, type ChatRowAction } from "./chat-list.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
@@ -88,8 +88,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
   const path = project ? projectPath(basePath, project.id) : sessionsPath(basePath);
   const { params, update, scroller, rememberScroll, paginate } = useListQuery(path, loading);
   const [selection, setSelection] = useState<Set<string> | null>(null);
-  const [menu, setMenu] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
-  const closeMenu = useCallback(() => setMenu(null), []);
+  const { menu, showMenu } = useChatRowMenu(onAction);
   const query = params.get("q") ?? "";
   const search = useMemo(() => projectSearch(query), [query]);
   const projectId = project?.id || params.get("project") || (search.scoped ? "all" : "none");
@@ -248,7 +247,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
           const checked = selection?.has(chatKey(entry));
           return (
             <div className="sessions-row" key={chatKey(entry)} data-selected={checked}
-              onContextMenu={event => { event.preventDefault(); setMenu({ entry, x: event.clientX, y: event.clientY }); }}>
+              onContextMenu={event => { event.preventDefault(); showMenu(entry, event.clientX, event.clientY); }}>
               {selection && <input type="checkbox" aria-label={`Select ${title}`} checked={checked}
                 onChange={event => select([entry], event.target.checked)} />}
               <a className="sessions-columns" href={routePath(basePath, host.hostId, { kind: "chat", sessionId: session.sessionId })}
@@ -265,7 +264,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
                       fallback={pinned ? <span role="img" aria-label="Pinned"><Icon name="pinFill" size={13} /></span> : null} />
                   </span>
                   <span className={unread ? "unseen" : ""} title={title}>{title}</span>
-                  {subtitle && <small title={subtitle} className={assigned ? "sessions-project" : undefined}>{subtitle}</small>}
+                  {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
                 </span>
                 <span className="sessions-host" title={host.label}>
                   <Icon name={hostIcon(host)} size={14} /><span>{host.label}</span>
@@ -279,10 +278,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
                   {updated ? shortAge(updated, now) : "—"}
                 </span>
               </a>
-              <button className="plain-icon-button" aria-label={`Actions for ${title}`} aria-haspopup="menu" onClick={event => {
-                const box = event.currentTarget.getBoundingClientRect();
-                setMenu({ entry, x: box.left, y: box.bottom });
-              }}><Icon name="more" size={16} /></button>
+              <ChatActionsButton entry={entry} showMenu={showMenu} />
             </div>
           );
         })}
@@ -295,11 +291,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
         ) : null}
       </div>
       {pagination}
-      {menu ? (
-        <ChatRowMenu entry={menu.entry} x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
-          onTogglePin={() => { store.togglePin(menu.entry.session.sessionId); closeMenu(); }}
-          onAction={kind => { closeMenu(); onAction({ kind, entry: menu.entry }); }} onClose={closeMenu} />
-      ) : null}
+      {menu}
     </section>
   );
 }

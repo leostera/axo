@@ -234,6 +234,8 @@ test("search and Sessions show each reported agent logo and leave older sessions
       assert.deepEqual((await logos.evaluateAll(els => els.map(el => el.dataset.brand))).sort(), [...agents].sort());
       for (const logo of await logos.all()) assert.ok(await logo.isVisible());
     };
+    await page.locator(".conversation-header").getByText("Build 1", { exact: true }).waitFor();
+    assert.equal(await page.locator(".conversation-header [data-brand]").count(), 0);
     await page.getByRole("button", { name: "Search chats", exact: true }).click();
     await checkBrands(".search-result .agent-logo");
     await page.keyboard.press("Escape");

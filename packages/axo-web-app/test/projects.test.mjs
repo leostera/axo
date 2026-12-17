@@ -108,6 +108,7 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     await other.close();
     await button(detail, "Actions for Spock DST manager").click();
     await detail.getByRole("menuitem", { name: "Make coordinator" }).click();
+    await button(dialog, "Make coordinator").click();
     await detail.locator(".sessions-row").filter({ hasText: "Spock DST manager" }).getByText(/Coordinator/).waitFor();
     assert.deepEqual(project.coordinator, { hostId, sessionId: sid(1) });
     await button(detail, "Archive project").click();
@@ -249,6 +250,85 @@ const spock = {
   id: sid(74), name: "Spock", icon: "orbit", archived: false, pinned: false, instructions: "",
   sessions: [coordinator, replay, timer], coordinator,
 };
+
+test("promote across machines without moving chats, preserving drafts and offering a brief for review", options, async () => {
+  const project = { ...spock, instructions: "Compare the same seed." };
+  const { app, cloud, page, base } = await fixture({ extraProject: project });
+  try {
+    const url = base + "/projects/" + project.id + "/";
+    await page.goto(url);
+    await heading(page, "Spock DST manager");
+    const dialog = page.getByRole("dialog");
+    const composer = page.getByPlaceholder("Message Axo");
+    await composer.fill("Unsent work on the original machine");
+    await button(page, "Archive project").click();
+    await button(dialog, "Cancel").click();
+    const row = page.locator(".project-member").filter({ hasText: "Spock replay" });
+    await row.hover();
+    await button(page, "Actions for Spock replay").click();
+    await page.getByRole("menuitem", { name: "Make coordinator" }).click();
+    assert.match(await dialog.innerText(), /Spock replay on Starbase 2.*Spock DST manager/s);
+    await capture(page, "change-coordinator");
+    await button(dialog, "Cancel").click();
+    assert.deepEqual(project.coordinator, coordinator);
+    await button(page, "Sessions 3").click();
+    await button(page, "Actions for Spock DST manager").click();
+    assert.equal(await page.getByRole("menuitem", { name: "Make coordinator" }).count(), 0);
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 390, height: 750 });
+    await button(page, "Actions for Spock replay").click();
+    await page.getByRole("menuitem", { name: "Make coordinator" }).click();
+    await capture(page, "change-coordinator-mobile");
+    await button(dialog, "Promote and draft brief").click();
+    await heading(page, "Spock replay");
+    assert.equal(page.url(), url);
+    assert.deepEqual(project.coordinator, replay);
+    assert.deepEqual(project.sessions, [coordinator, replay, timer]);
+    const brief = await composer.inputValue();
+    assert.match(brief, /You coordinate the project Spock[\s\S]+Compare the same seed/);
+    assert.ok(brief.includes(hostId + "/" + coordinator.sessionId));
+    assert.ok(!brief.includes(replay.sessionId));
+    await capture(page, "brief-mobile");
+    await button(page, "Sessions 3").click();
+    await button(page, "Actions for Spock DST manager").click();
+    await page.getByRole("menuitem", { name: "Make coordinator" }).click();
+    assert.ok(await button(dialog, "Promote and draft brief").isDisabled());
+    await button(dialog, "Make coordinator").click();
+    await dialog.waitFor({ state: "hidden" });
+    await button(page, "Coordinator").click();
+    await heading(page, "Spock DST manager");
+    assert.equal(await composer.inputValue(), "Unsent work on the original machine");
+    assert.deepEqual(project.coordinator, coordinator);
+    assert.equal(cloud.prompts.length, 0);
+  } finally { await app.close(); }
+});
+
+test("a coordinator change on another device invalidates the open confirmation", options, async () => {
+  const project = { ...spock };
+  const { app, cloud, page, base } = await fixture({ extraProject: project });
+  try {
+    const url = base + "/projects/" + project.id + "/";
+    await page.goto(url);
+    await heading(page, "Spock DST manager");
+    await page.locator(".project-member").filter({ hasText: "Spock replay" }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Make coordinator" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    const other = await app.browser.newPage();
+    other.setDefaultTimeout(6000);
+    await other.goto(url + "?view=sessions");
+    await button(other, "Actions for Check timer ordering").click();
+    await other.getByRole("menuitem", { name: "Make coordinator" }).click();
+    await button(other.getByRole("dialog"), "Make coordinator").click();
+    await dialog.getByRole("alert").waitFor();
+    assert.ok(await button(dialog, "Make coordinator").isDisabled());
+    assert.ok(await button(dialog, "Promote and draft brief").isDisabled());
+    await button(dialog, "Cancel").click();
+    await heading(page, "Check timer ordering");
+    assert.deepEqual(project.coordinator, timer);
+    assert.equal(cloud.prompts.length, 0);
+  } finally { await app.close(); }
+});
 const managerUsage = {
   head: 120, through: 120, messages: 78, toolCalls: 34, assistantMessages: 40, meteredMessages: 40, pricedMessages: 40,
   input: 25300, output: 48700, cacheWrite: 341500, cacheRead: 6800000, totalTokens: 7215500, costUSD: 4.75,
@@ -282,6 +362,7 @@ test("usage loads on demand across hosts, shows partial coverage and drills into
     cloud.pause();
     await button(page, "Usage").click();
     const usage = usageRegion(page);
+    await button(usage, "Archive project").waitFor();
     const totals = usage.getByRole("region", { name: "Project totals" });
     await totals.getByText("Partial totals · 3 pending").waitFor();
     cloud.resume();
@@ -339,6 +420,7 @@ test("usage is readable on archived projects, retries errors and distinguishes u
     const scope = usageRegion(page);
     await scope.getByRole("alert").waitFor();
     assert.equal(await button(scope, "Coordinator").count(), 0);
+    await button(scope, "Restore project").waitFor();
     usage = { ...managerUsage, pricedMessages: 0, costUSD: 0 };
     await button(scope, "Try again").click();
     const totals = scope.getByRole("region", { name: "Project totals" });

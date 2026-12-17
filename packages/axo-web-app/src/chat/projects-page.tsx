@@ -1,11 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project } from "@axo/protocol";
-import { SessionMarker, useChatListStore, useClock } from "./chat-list.tsx";
+import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
 import { ProjectUsagePage } from "./project-usage.tsx";
 import { projectSearch } from "./project-search.ts";
 import { ProjectIcon, projectRef, useProjects } from "./projects.tsx";
-import { followInApp, projectPath } from "./route.ts";
+import { followInApp, projectPath, type Directory } from "./route.ts";
 import { SessionsPage, useListQuery, type SessionsPageProps } from "./sessions-page.tsx";
 import { rowOrderTitles, sessionActivity } from "./sidebar.ts";
 import { chatTitle, lastActivity, shortAge } from "./workbench.ts";
@@ -19,20 +19,19 @@ function currentProjectView() {
   return window.location.search ? "sessions" : "coordinator";
 }
 
-export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...props }: SessionsPageProps & {
-  projectId: string | null;
+export function ProjectsPage({ route, conversation, onLeaveCoordinator, ...props }: SessionsPageProps & {
+  route: Extract<Directory, { kind: "projects" }>;
   conversation: ReactNode;
   onLeaveCoordinator: () => void;
 }) {
+  const projectId = route.id;
   const projects = useProjects();
   const project = projects.projects.find(item => item.id === projectId);
   const [requested, setView] = useState(currentProjectView);
   const view = project?.archived && requested === "coordinator" ? "sessions" : requested;
-  useEffect(() => {
-    const restore = () => setView(currentProjectView());
-    window.addEventListener("popstate", restore);
-    return () => window.removeEventListener("popstate", restore);
-  }, []);
+  const archive = project?.archived ? "Restore project" : "Archive project";
+  // Both browser history and opening a brief for this same project can change the requested tab.
+  useLayoutEffect(() => setView(currentProjectView()), [route]);
   const show = (next: ReturnType<typeof currentProjectView>) => {
     if (view === next) return;
     window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "",
@@ -53,6 +52,12 @@ export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...p
           <button aria-pressed={view === "sessions"} onClick={() => show("sessions")}>Sessions <span>{project.sessions.length}</span></button>
           <button aria-pressed={view === "usage"} onClick={() => show("usage")}>Usage</button>
         </div>
+      )}
+      {project && projects.loaded && (
+        <button className="pill-button quiet project-archive" title={archive} aria-label={archive} disabled={projects.pending}
+          onClick={() => projects.archive(project)}>
+          <Icon name={project.archived ? "history" : "archive"} size={15} /><span>{project.archived ? "Restore" : "Archive"}</span>
+        </button>
       )}
       {!projectId && projects.loaded && (
         <button className="pill-button primary" onClick={() => projects.create()} disabled={!projects.loaded || projects.pending}>
@@ -100,11 +105,12 @@ export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...p
   );
 }
 
-function CoordinatorHome({ project, children, workbench, asking, onOpenList, onSelect, onLeave }: SessionsPageProps & {
+function CoordinatorHome({ project, children, workbench, asking, onOpenList, onSelect, onAction, onLeave }: SessionsPageProps & {
   project: Project; children: ReactNode; onOpenList: () => void; onLeave: () => void;
 }) {
   const projects = useProjects();
   const { seen } = useChatListStore();
+  const { menu, showMenu } = useChatRowMenu(onAction);
   const now = useClock(30_000);
   const lead = project.coordinator;
   const { selection, openHostId, hostsPhase, isSending } = workbench;
@@ -137,7 +143,7 @@ function CoordinatorHome({ project, children, workbench, asking, onOpenList, onS
         : "Opening coordinator…"}
     </div>}
     <aside className="project-rail" aria-label="Other project sessions">
-      <div>
+      <div className="project-rail-header">
         <button className="link" onClick={onOpenList} disabled={!projects.loaded}>Sessions <Icon name="chevronRight" size={13} /></button>
         <span className="spacer" />
         <button className="plain-icon-button" title="Add sessions" aria-label="Add sessions"
@@ -149,15 +155,19 @@ function CoordinatorHome({ project, children, workbench, asking, onOpenList, onS
       {others.slice(0, 50).map(entry => {
         const { host, session } = entry;
         const title = chatTitle(session);
-        return <button className="project-member" key={host.hostId + "/" + session.sessionId}
-          onClick={() => onSelect(host.hostId, session.sessionId)} title={title}>
-          <span>{title}</span>
-          <SessionMarker activity={sessionActivity(entry, asking)} unread={seen.isUnseen(entry)}
-            fallback={<small>{shortAge(lastActivity(session), now)}</small>} />
-        </button>;
+        return <div className="project-member-row" key={host.hostId + "/" + session.sessionId}
+          onContextMenu={event => { event.preventDefault(); showMenu(entry, event.clientX, event.clientY); }}>
+          <button className="project-member" onClick={() => onSelect(host.hostId, session.sessionId)} title={title}>
+            <span>{title}</span>
+            <SessionMarker activity={sessionActivity(entry, asking)} unread={seen.isUnseen(entry)}
+              fallback={<small>{shortAge(lastActivity(session), now)}</small>} />
+          </button>
+          <ChatActionsButton entry={entry} showMenu={showMenu} />
+        </div>;
       })}
       {others.length > 50 && <button className="link" onClick={onOpenList}>Show all {members.length} sessions</button>}
     </aside>
+    {menu}
   </div>;
 }
 
@@ -188,13 +198,7 @@ function ProjectActions({ project }: { project: Project }) {
   return (
     <div className="project-actions">
       <div>
-        {project.archived ? <>
-          <span>Archived</span>
-          <span className="spacer" />
-          <button className="pill-button" onClick={() => projects.archive(project)} disabled={!projects.loaded || projects.pending}>
-            <Icon name="history" size={15} />Restore project
-          </button>
-        </> : <>
+        {project.archived ? <span>Archived</span> : <>
           <button className="pill-button primary" onClick={() => projects.start(project)} disabled={!projects.loaded || projects.pending}>
             <Icon name="compose" size={15} />New session
           </button>
@@ -204,8 +208,6 @@ function ProjectActions({ project }: { project: Project }) {
           <span className="spacer" />
           <button className="plain-icon-button" title="Edit project" aria-label="Edit project" disabled={!projects.loaded || projects.pending}
             onClick={() => projects.edit(project)}><Icon name="pencil" size={16} /></button>
-          <button className="plain-icon-button" title="Archive project" aria-label="Archive project" disabled={!projects.loaded || projects.pending}
-            onClick={() => projects.archive(project)}><Icon name="archive" size={16} /></button>
         </>}
       </div>
       {project.instructions && (

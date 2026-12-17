@@ -218,7 +218,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   }, [basePath]);
   const openProject = useCallback((id: string | null) => {
     const path = projectPath(basePath, id);
-    if (window.location.pathname !== path) window.history.pushState({ fromChat: true }, "", path);
+    if (window.location.pathname + window.location.search !== path) window.history.pushState({ fromChat: true }, "", path);
     setDirectory({ kind: "projects", id });
     setLayer("conversation");
   }, [basePath]);
@@ -347,7 +347,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
           {directory?.kind === "projects" ? (
-            <ProjectsPage key={directory.id} projectId={directory.id}
+            <ProjectsPage key={directory.id} route={directory}
               conversation={<Conversation coordinator basePath={basePath} workbench={workbench} dictation={dictation} wide={wide}
                 visible={!settings && !sheet && (wide || layer === "conversation")} onShowChats={() => show("chats")}
                 onToggleInfo={toggleInfo} onApps={appsUrl ? openApps : undefined} />}
