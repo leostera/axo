@@ -80,7 +80,7 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 13;
+const HOST_STEPS = 14;
 const SESSION_STEPS = 6;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
@@ -105,6 +105,18 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.ok(hasTable(h, "AxoHostDO", "resolution_push"));
   assert.ok(hasTable(h, "AxoHostDO", "settled_requests"));
   assert.ok(hasTable(h, "AxoHostDO", "inbox_drain"));
+  assert.ok(hasTable(h, "AxoHostDO", "session_queues"));
+
+  // Upgrade an existing host from step 13. The queue starts empty and the synced history survives.
+  await h.restart(() => {
+    objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=13; DROP TABLE session_queues", true);
+  });
+  daemon = await connectHost(h, session, host);
+  assert.deepEqual((await sync(daemon, host, transcript, 2)).sessions.map(row => [row.state, "count" in row && row.count]), [["known", 1]]);
+  daemon.close();
+  assert.deepEqual(version(h, "AxoHostDO"), [HOST_STEPS]);
+  assert.ok(hasTable(h, "AxoHostDO", "session_queues"));
+  assert.deepEqual(objectRows(h, "AxoHostDO", "SELECT session_id FROM session_queues"), []);
 
   // Hosts already at step 12 must pick up inbox retries without losing session state.
   await h.restart(() => {
