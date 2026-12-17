@@ -12,6 +12,8 @@ struct ComposerTextView: UIViewRepresentable {
   var focusChanged: (Bool) -> Void = { _ in }
   /// Incremented when a tap elsewhere on the composer card asks to start typing.
   var focusRequest = 0
+  var selectionChanged: (NSRange?) -> Void = { _ in }
+  var requestedCaret: Int?
   /// The pictures on the clipboard, when Paste is chosen and there are any; the words on it are
   /// left out, as on the web.
   let pastePictures: ([[String: Any]]) -> Void
@@ -34,6 +36,8 @@ struct ComposerTextView: UIViewRepresentable {
     context.coordinator.parent = self
     // Only when it changed elsewhere (a slash command, dictation, a send): setting it while typing
     // moves the caret to the end and breaks marked text.
+    context.coordinator.updating = true
+    defer { context.coordinator.updating = false }
     if view.text != text { view.text = text }
     view.placeholder.text = placeholder
     view.placeholder.isHidden = !text.isEmpty
@@ -42,6 +46,9 @@ struct ComposerTextView: UIViewRepresentable {
     if context.coordinator.focusRequest != focusRequest {
       context.coordinator.focusRequest = focusRequest
       if enabled, !view.isFirstResponder { view.becomeFirstResponder() }
+      if let requestedCaret, requestedCaret <= text.utf16.count {
+        view.selectedRange = NSRange(location: requestedCaret, length: 0)
+      }
     }
   }
 
@@ -64,17 +71,30 @@ struct ComposerTextView: UIViewRepresentable {
   final class Coordinator: NSObject, UITextViewDelegate {
     var parent: ComposerTextView
     var focusRequest: Int
+    var updating = false
     init(_ parent: ComposerTextView) {
       self.parent = parent
       focusRequest = parent.focusRequest
     }
 
-    func textViewDidBeginEditing(_ view: UITextView) { parent.focusChanged(true) }
+    func textViewDidBeginEditing(_ view: UITextView) {
+      parent.focusChanged(true)
+      textViewDidChangeSelection(view)
+    }
 
-    func textViewDidEndEditing(_ view: UITextView) { parent.focusChanged(false) }
+    func textViewDidEndEditing(_ view: UITextView) {
+      parent.focusChanged(false)
+      parent.selectionChanged(nil)
+    }
+
+    func textViewDidChangeSelection(_ view: UITextView) {
+      guard !updating, view.isFirstResponder else { return }
+      parent.selectionChanged(view.markedTextRange == nil ? view.selectedRange : nil)
+    }
 
     func textViewDidChange(_ view: UITextView) {
       parent.text = view.text
+      textViewDidChangeSelection(view)
       (view as? PastingTextView)?.placeholder.isHidden = !view.text.isEmpty
     }
   }

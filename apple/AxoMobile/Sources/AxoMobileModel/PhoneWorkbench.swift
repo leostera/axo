@@ -13,6 +13,9 @@ public protocol AccountFeed: ChatFeed {
   func connect() async throws
   func disconnect() async
   func refresh() async throws -> ClientHello
+  func projects(_ request: ProjectRequest) async throws -> ProjectSnapshot
+  func queue(_ request: AccountQueueRequest) async throws -> AccountQueueSnapshot
+  func branches(_ request: BranchRequest) async throws -> BranchSnapshot
   func renameHost(_ host: UUID, to name: String) async throws -> String
   func resolveElicitation(
     _ id: String, on host: UUID, action: ElicitationAnswer, device: DeviceProof?, sealed: SealedInput?,
@@ -43,13 +46,21 @@ public final class PhoneWorkbench {
     public let host: UUID
     public let session: SessionID?
 
-    public init(host: UUID, session: SessionID?) {
+    public let projectID: UUID?
+    public let coordinator: Bool?
+
+    public init(host: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false) {
+      self.coordinator = session == nil && coordinator && projectID != nil ? true : nil
+      self.projectID = session == nil ? projectID : nil
       self.host = host
       self.session = session
     }
   }
 
   public let hosts: HostsModel
+  public let projects = MobileProjects()
+  public let branches = MobileBranches()
+  public let composer: MobileComposer
   public private(set) var selection: Selection?
   /// The open Mac, if any.
   public private(set) var current: HostWorkbenchModel?
@@ -75,6 +86,8 @@ public final class PhoneWorkbench {
   private struct DraftTarget: Hashable {
     let host: RemoteHostRef
     let place: NewChatPlace
+    let projectID: UUID?
+    let coordinator: Bool
     let agent: CodingAgent
   }
   /// The coding agent a new chat starts with (RFD0072); a Mac without it refuses the chat.
@@ -168,7 +181,7 @@ public final class PhoneWorkbench {
   }
 
   private var preparedChats: [DraftTarget: RemoteSession] = [:]
-  @ObservationIgnored private var navigationRevision = 0
+  @ObservationIgnored private(set) var navigationRevision = 0
 
   public func modelChoice(for destination: Selection) -> DraftModelChoice? {
     if destination.session != nil { return initialModels[destination] }
@@ -220,7 +233,7 @@ public final class PhoneWorkbench {
   /// Puts a file in the account's assets; what a prompt names it by.
   private let uploadAsset: @Sendable (ProtectedDraftFile, String, String) async throws -> Attachment
 
-  private let feed: any AccountFeed
+  let feed: any AccountFeed
   private let account: AccountSession
   private let makeWorkbench: @MainActor (RemoteHost) -> HostWorkbenchModel
   /// Pauses between reconnection attempts; tests make them short.
@@ -243,6 +256,7 @@ public final class PhoneWorkbench {
     self.hosts = hosts
     self.feed = feed
     self.account = account
+    self.composer = MobileComposer(accountID: account.accountID)
     self.draftStore = draftStore
     self.draftAccountID = account.accountID
     if let draftStore {
@@ -305,7 +319,17 @@ public final class PhoneWorkbench {
       hosts.adopt(listing)
       listingChanged()
       if selection == nil { beginNewChat() }
+      Task { await projects.refresh(using: feed) }
       await current?.reconnected()
+    case .projectsChanged(let revision):
+      if revision > (projects.revision ?? -1) {
+        Task { await projects.refresh(using: feed) }
+      }
+    case .branchesChanged(let host, let session):
+      if selection == Selection(host: host, session: session) { Task { await refreshBranches() } }
+    case .queueChanged(let host, let session, let revision):
+      let change = AccountQueueChange(hostId: host, sessionId: session, revision: revision)
+      Task { await composer.queueChanged(change, using: feed) }
     case .hosts(let listed):
       hosts.update(hosts: listed)
       listingChanged()
@@ -434,7 +458,7 @@ public final class PhoneWorkbench {
       // The Mac restarted: its commands must name the new run. Open it again, on the same chat.
       current.stop()
       self.current = nil
-      select(host: selection.host, session: selection.session)
+      select(host: selection.host, session: selection.session, projectID: selection.projectID, coordinator: selection.coordinator == true)
     }
   }
 
@@ -487,6 +511,7 @@ public final class PhoneWorkbench {
   public func refresh() async {
     do {
       hosts.adopt(try await feed.refresh())
+      Task { await projects.refresh(using: feed) }
       listingChanged()
       if selection == nil { beginNewChat() }
     } catch {
@@ -513,9 +538,9 @@ public final class PhoneWorkbench {
   public var isDrafting: Bool { selection != nil && selection?.session == nil }
 
   /// Goes to a blank new chat on the open Mac (or the first online one). Nothing is created.
-  public func beginNewChat() {
+  public func beginNewChat(in projectID: UUID? = nil) {
     guard let host = newChatHost ?? hosts.hosts.first else { return }
-    select(host: host.hostId, session: nil)
+    select(host: host.hostId, session: nil, projectID: projectID)
   }
 
   /// Leave execution admission behind without losing selection or drafts. Already-dispatched
@@ -540,7 +565,7 @@ public final class PhoneWorkbench {
     return true
   }
 
-  public func select(host hostID: UUID, session: SessionID?) {
+  public func select(host hostID: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false) {
     if session != nil || selection?.host != hostID { cancelAgentDiscovery() }
     guard let remote = hosts.hosts.first(where: { $0.hostId == hostID }) else { return }
     if current?.reference.hostId != hostID {
@@ -550,7 +575,7 @@ public final class PhoneWorkbench {
       current = workbench
     }
     navigationRevision += 1
-    selection = Selection(host: hostID, session: session)
+    selection = Selection(host: hostID, session: session, projectID: projectID, coordinator: coordinator)
     guard let workbench = current else { return }
     workbench.selectedSessionID = session
     if let session { Task { await workbench.follow(session) } } else { workbench.stop() }
@@ -567,7 +592,7 @@ public final class PhoneWorkbench {
     guard let draft = selection, draft.session == nil, draft.host != hostID,
       hosts.hosts.contains(where: { $0.hostId == hostID && $0.status == .online })
     else { return }
-    let destination = Selection(host: hostID, session: nil)
+    let destination = Selection(host: hostID, session: nil, projectID: draft.projectID, coordinator: draft.coordinator == true)
     voice?.retargetNewChat(from: draft, to: destination)
     let text = self.draft(for: draft)
     let files = attachments(for: draft)
@@ -575,11 +600,35 @@ public final class PhoneWorkbench {
     if !text.isEmpty { drafts[destination] = text }
     saveDraftTexts()
     draftFiles[draft] = nil
-    select(host: hostID, session: nil)
-    if !files.isEmpty { draftFiles[Selection(host: hostID, session: nil)] = files }
+    select(host: hostID, session: nil, projectID: draft.projectID, coordinator: draft.coordinator == true)
+    if !files.isEmpty { draftFiles[destination] = files }
+    composer.choose(composer.skill(for: draft), for: destination, text: text)
+    composer.draftChanged("", for: draft)
   }
 
   /// Freeze the cloud listing the person is about to confirm, not any subsequently arriving turn.
+  public func performSessionAction(_ entry: ChatMenuEntry, archive: Bool) async -> String? {
+    guard link == .connected, let host = hosts.hosts.first(where: { $0.reference == entry.host.reference }),
+      host.status == .online, sessions(of: host).contains(where: { $0.sessionId == entry.session.sessionId }) else {
+      return "This session is no longer available."
+    }
+    let target = current.flatMap { $0.reference == host.reference ? $0 : nil } ?? makeWorkbench(host)
+    target.link = link
+    if archive {
+      guard projects.project(of: entry.projectRef)?.coordinator != entry.projectRef else {
+        return "Move the coordinator out of its project before archiving."
+      }
+      await target.closeSession(entry.session.sessionId)
+      if target.failure == nil {
+        if selection == Selection(host: host.hostId, session: entry.session.sessionId) { beginNewChat() }
+        await refresh()
+      }
+    } else {
+      await target.restartPi(in: entry.session.sessionId)
+    }
+    return target.failure
+  }
+
   public func forkSnapshot() throws -> SessionForkSnapshot {
     guard let selection, let id = selection.session,
       let source = hosts.hosts.first(where: { $0.hostId == selection.host })?.sessions.first(where: { $0.sessionId == id })
@@ -645,6 +694,13 @@ public final class PhoneWorkbench {
     forkAttempts[route] = nil
     guard account.credentialRevision == credential else { return }
     hosts.registerFork(child)
+    let parent = ProjectSession(hostId: snapshot.hostID, sessionId: snapshot.sessionID)
+    if let owner = projects.project(of: parent), !owner.archived {
+      let ref = ProjectSession(hostId: child.hostId, sessionId: child.sessionId)
+      if !(await projects.fileNew(ref, in: owner, using: feed)) {
+        current?.report("Fork created. Check its project in Sessions.")
+      }
+    }
     if navigationRevision == navigation {
       select(host: child.hostId, session: child.sessionId)
     }
@@ -662,9 +718,20 @@ public final class PhoneWorkbench {
 
   // MARK: - Drafts and sending
 
+  func transferBranchDraft(from source: Selection, to destination: Selection) {
+    guard source != destination, draft(for: destination).isEmpty, attachments(for: destination).isEmpty else { return }
+    let text = draft(for: source)
+    drafts[destination] = drafts.removeValue(forKey: source)
+    draftFiles[destination] = draftFiles.removeValue(forKey: source)
+    composer.choose(composer.skill(for: source), for: destination, text: text)
+    composer.draftChanged("", for: source)
+    saveDraftTexts()
+  }
+
   public func draft(for selection: Selection) -> String { drafts[selection] ?? "" }
 
   public func setDraft(_ text: String, for selection: Selection) {
+    composer.draftChanged(text, for: selection)
     drafts[selection] = text.isEmpty ? nil : text
     saveDraftTexts()
   }
@@ -896,7 +963,18 @@ public final class PhoneWorkbench {
     guard let workbench = await openNewChatHost(for: draft) else { return .failed }
     let revision = navigationRevision
     let agent = newChatAgent
-    let target = DraftTarget(host: workbench.reference, place: place, agent: agent)
+    let target = DraftTarget(host: workbench.reference, place: place, projectID: draft.projectID, coordinator: draft.coordinator == true, agent: agent)
+    let original = self.draft(for: draft)
+    let selectedSkill = composer.skill(for: draft)
+    let project = projects.draftProject(for: draft)
+    if target.coordinator && project?.coordinator != nil {
+      workbench.report("A coordinator is already active. Open it from Projects.")
+      return .failed
+    }
+    if draft.projectID != nil && (project == nil || projects.saving) {
+      workbench.report("The project is unavailable. Check Projects before sending again.")
+      return .failed
+    }
     let choice = draftModels[CatalogScope(host: workbench.reference, agent: agent)]
     let id: SessionID
     if let prepared = preparedChats[target] {
@@ -909,10 +987,28 @@ public final class PhoneWorkbench {
     }
     // Navigation, including A/B/A, retires this Send; keep any prepared chat for an explicit retry.
     guard navigationRevision == revision, selection == draft, current === workbench else { return .failed }
+    if let project {
+      guard original == self.draft(for: draft), selectedSkill == composer.skill(for: draft) else {
+        workbench.report("Your draft changed. Review it and send again.")
+        return .failed
+      }
+      let ref = ProjectSession(hostId: draft.host, sessionId: id)
+      guard await projects.fileNew(ref, in: project, using: feed, coordinator: target.coordinator) else {
+        workbench.report(projects.error ?? "Check the project before sending again.")
+        return .failed
+      }
+      guard navigationRevision == revision, selection == draft, current === workbench else { return .failed }
+      guard original == self.draft(for: draft), selectedSkill == composer.skill(for: draft) else {
+        workbench.report("Your draft changed. Review it and send again.")
+        return .failed
+      }
+    }
     preparedChats[target] = nil
     // The words move to the chat they started; a refusal leaves them in its box.
     let chat = Selection(host: draft.host, session: id)
-    setDraft(self.draft(for: draft), for: chat)
+    let message = project?.firstMessage(original, coordinator: target.coordinator) ?? self.draft(for: draft)
+    setDraft(message, for: chat)
+    if agent == .pi { composer.choose(composer.skill(for: draft), for: chat, text: self.draft(for: chat)) }
     setDraft("", for: draft)
     draftFiles[chat] = draftFiles[draft]
     draftFiles[draft] = nil
@@ -931,15 +1027,19 @@ public final class PhoneWorkbench {
     }
     let text = text(of: selection)
     let files = attachments(for: selection)
+    let skill = composer.skill(for: selection)
     setDraft("", for: selection)
     draftFiles[selection] = nil
     let ready = files.compactMap { if case .ready(let a) = $0.state { a } else { nil } }
-    switch await workbench.sendPrompt(text, attachments: ready, delivery: delivery) {
+    switch await deliverDraft(text, attachments: ready, delivery: delivery, to: selection, skill: skill, with: workbench) {
     case .accepted: return .sent
     case .uncertain: return .uncertain
     case .notSent:
       // Refused on its first try: the words and the files come back to the box.
-      if draft(for: selection).isEmpty { setDraft(text, for: selection) }
+      if draft(for: selection).isEmpty {
+        setDraft(text, for: selection)
+        composer.choose(skill, for: selection, text: text)
+      }
       if attachments(for: selection).isEmpty, !files.isEmpty { draftFiles[selection] = files }
       return .failed
     }

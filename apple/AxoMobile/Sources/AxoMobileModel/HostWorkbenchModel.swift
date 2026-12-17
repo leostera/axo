@@ -43,7 +43,7 @@ public final class Chat {
   /// A model or thinking level picked here, shown until the chat's listing says what Pi runs.
   public fileprivate(set) var chosen: PiRuntime?
   /// The epoch the records held belong to.
-  fileprivate var epoch: Int64?
+  public fileprivate(set) var epoch: Int64?
   /// The `before` of the next older page; nil when the start is held.
   fileprivate var older: Int64?
   fileprivate var historyRequest: UUID?
@@ -714,13 +714,19 @@ public final class HostWorkbenchModel {
   @discardableResult
   public func loadCommands(in id: SessionID) async -> [PiCommand]? {
     do {
-      let commands = try await connection.piCommands(in: id)
-      chat(id).commands = commands
+      return try await freshSkillCommands(in: id)
     } catch is CancellationError {
     } catch {
       account.noteFailure(error)
     }
     return chatStore[id]?.commands
+  }
+
+  /// Only a fresh catalog can authorize a selected skill in the destination session.
+  func freshSkillCommands(in id: SessionID) async throws -> [PiCommand] {
+    let commands = try await connection.piCommands(in: id)
+    chat(id).commands = commands
+    return commands
   }
 
   /// Host metadata: no Session lookup and no agent turn.

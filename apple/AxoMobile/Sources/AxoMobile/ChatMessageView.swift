@@ -16,7 +16,11 @@ struct ChatMessageView: View {
   var group: ToolGroupPlace?
   /// A tool's: whether its row is open, and the way to open or fold it.
   var toolOpened: (isOpen: Bool, toggle: () -> Void)?
+  var actions: ConversationRowActions?
+  var forkSaved: (() -> Void)?
   @State private var copied = false
+  @State private var hovering = false
+  @State private var tapped = false
 
   /// A message written while its chat is on screen: its words let out, or a rise.
   struct Entrance {
@@ -42,8 +46,28 @@ struct ChatMessageView: View {
   }
 
   var body: some View {
-    content
-      .modifier(RiseIn(key: message.key, entrance: entrance))
+    Group {
+      if !isLive && !revealing && (message.role == .assistant || message.role == .user) {
+        VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 0) {
+          content
+            .contextMenu { messageActions }
+            .accessibilityActions { messageActions }
+            .simultaneousGesture(TapGesture().onEnded { tapped.toggle() })
+          if hovering || tapped {
+            HStack(spacing: 10) {
+              if !message.text.isEmpty { copyButton }
+              Menu { messageActions } label: {
+                Image(systemName: "ellipsis").frame(width: 44, height: 36).contentShape(Rectangle())
+              }.accessibilityLabel("Message actions")
+              if let timestamp = message.timestamp { MessageTimestamp(milliseconds: timestamp) }
+            }
+            .font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain)
+          }
+        }
+        .onHover { hovering = $0 }
+      } else { content }
+    }
+    .modifier(RiseIn(key: message.key, entrance: entrance))
   }
 
   @ViewBuilder private var content: some View {
@@ -53,6 +77,9 @@ struct ChatMessageView: View {
     switch message.role {
     case .user:
       VStack(alignment: .trailing, spacing: 12) {
+        if let skill = message.skill {
+          Label("$" + skill, systemImage: "cube").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        }
         if !message.images.isEmpty { ChatImagesView(images: message.images, alignment: .trailing) }
         if !message.text.isEmpty {
           Text(message.text)
@@ -61,25 +88,13 @@ struct ChatMessageView: View {
             .background(Color.blue.opacity(0.24), in: RoundedRectangle(cornerRadius: 23))
             .overlay(RoundedRectangle(cornerRadius: 23).stroke(Color.blue.opacity(0.34), lineWidth: 0.5))
             .padding(.leading, 48)
-            .contextMenu { copyButton; ShareLink(item: message.text) }
         }
-        if let timestamp = message.timestamp { MessageTimestamp(milliseconds: timestamp) }
       }
       .frame(maxWidth: .infinity, alignment: .trailing)
     case .assistant:
       VStack(alignment: .leading, spacing: 16) {
         if !message.images.isEmpty { ChatImagesView(images: message.images, alignment: .leading) }
         prose(isThinking: false)
-        if !isLive && !revealing {
-        HStack(spacing: 18) {
-          copyButton
-          ShareLink(item: message.text) { Image(systemName: "square.and.arrow.up") }
-            .accessibilityLabel("Share response")
-          if let timestamp = message.timestamp { MessageTimestamp(milliseconds: timestamp) }
-        }
-        .font(.system(size: 16)).foregroundStyle(.secondary)
-        .buttonStyle(.plain)
-        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     case .thinking:
@@ -111,6 +126,31 @@ struct ChatMessageView: View {
       if let page = message.tool?.page, message.tool?.status == .completed {
         WidgetBlock(page: page).id(page.hex)
       } else if let tool = message.tool { ToolTranscriptView(tool: tool, piIsWorking: piIsWorking, group: group, opened: toolOpened) }
+    }
+  }
+
+  @ViewBuilder private var messageActions: some View {
+    if let forkSaved, message.checkpoint != nil {
+      Button("Fork from here", systemImage: "arrow.triangle.branch", action: forkSaved)
+      Divider()
+    }
+    if let actions, let phone = actions.phone, let point = message.checkpoint,
+      let source = phone.branchSource, point.cursor <= source.head {
+      Button("Fork from here", systemImage: "arrow.triangle.branch") { actions.choose(.fork, for: message) }
+      if point.cursor < source.head {
+        Button("Backtrack to here", systemImage: "arrow.uturn.backward") { actions.choose(.backtrack, for: message) }
+      }
+      if message.canEdit {
+        Button("Edit & resend", systemImage: "pencil") { actions.choose(.edit, for: message) }
+      }
+      Divider()
+    }
+    if !message.text.isEmpty {
+      Button("Copy message", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
+      ShareLink(item: message.text)
+    }
+    if let timestamp = message.timestamp {
+      Text(Date(timeIntervalSince1970: Double(timestamp) / 1000).formatted(date: .abbreviated, time: .standard))
     }
   }
 
@@ -340,6 +380,7 @@ private struct MarkdownTable: View {
 }
 
 struct ChatEmptyState: View {
+  var title = "What are we working on?"
   let message: String
   /// The conversation's pull-to-refresh, which this Axo plays (`SlingMascotView`).
   var pull: ConversationPull?
@@ -350,7 +391,7 @@ struct ChatEmptyState: View {
         if let pull { SlingMascotView(pull: pull) } else { OwnMascotView() }
       }
       .frame(height: 72)
-      Text("What are we working on?").font(.title2.weight(.semibold))
+      Text(title).font(.title2.weight(.semibold))
       Text(message).font(.body).foregroundStyle(.secondary)
     }
     .multilineTextAlignment(.center)

@@ -9,7 +9,7 @@ final class AxoMobileTabletTests: XCTestCase {
   }
 
   @MainActor
-  func testSidebarBackgroundCoversTopAndBottomSafeAreasOnBothPages() {
+  func testSidebarBackgroundCoversTopAndBottomSafeAreasInBothAppearances() {
     continueAfterFailure = false
     XCUIDevice.shared.orientation = .portrait
     for appearance in ["light", "dark"] {
@@ -19,14 +19,10 @@ final class AxoMobileTabletTests: XCTestCase {
       app.launch()
       let sidebar = app.scrollViews["workbench-menu"].firstMatch
       XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
-      assertFooterInsets(in: app, container: sidebar, leading: "New chat")
+      assertFooterInsets(in: app, container: sidebar, leading: "Machines")
       Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-sidebar-\(appearance)-full-bleed")
       assertSidebarSafeAreaBackground(sidebar, in: app, dark: appearance == "dark")
-      sidebar.swipeRight(velocity: .slow)
-      let hosts = app.scrollViews["hosts-panel"].firstMatch
-      wait { hosts.isHittable }
-      assertFooterInsets(in: app, container: hosts, leading: "Pair a Mac")
-      assertSidebarSafeAreaBackground(hosts, in: app, dark: appearance == "dark")
+      XCTAssertTrue(app.buttons["Machines"].isHittable)
       app.terminate()
     }
   }
@@ -72,7 +68,7 @@ final class AxoMobileTabletTests: XCTestCase {
   }
 
   @MainActor
-  func testSidebarPagingAndCollapsePreserveTheConversationAndDraft() {
+  func testMachineSettingsAndSidebarCollapsePreserveTheConversationAndDraft() {
     continueAfterFailure = false
     XCUIDevice.shared.orientation = .landscapeLeft
     defer { XCUIDevice.shared.orientation = .portrait }
@@ -88,23 +84,16 @@ final class AxoMobileTabletTests: XCTestCase {
     editor.tapWhereItIs()
     editor.typeText("Keep this iPad draft")
     let detailX = title.frame.minX
-    sidebar.swipeRight(velocity: .slow)
-    let hosts = app.scrollViews["hosts-panel"].firstMatch
-    wait { hosts.isHittable }
+    app.buttons["Machines"].tapWhereItIs()
+    let machines = app.scrollViews["settings-machines-list"]
+    wait { machines.isHittable }
+    Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-settings-machines")
+    app.buttons["Close settings"].tapWhereItIs()
+    wait { sidebar.isHittable }
     XCTAssertEqual(title.label, "Fix the sidebar spacing")
     XCTAssertEqual(editor.value as? String, "Keep this iPad draft")
     XCTAssertTrue(title.isHittable)
     XCTAssertEqual(title.frame.minX, detailX, accuracy: 1)
-    XCTAssertEqual(app.buttons.matching(identifier: "elicitation-bell").count, 1)
-    Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-hosts-beside-conversation")
-    hosts.swipeLeft(velocity: .slow)
-    wait { sidebar.isHittable }
-    XCTAssertEqual(editor.value as? String, "Keep this iPad draft")
-    sidebar.swipeRight(velocity: .slow)
-    wait { hosts.isHittable }
-    app.buttons["Back to chats"].tapWhereItIs()
-    wait { sidebar.isHittable }
-    XCTAssertEqual(editor.value as? String, "Keep this iPad draft")
     app.buttons["Toggle sidebar"].tapWhereItIs()
     wait { !sidebar.isHittable }
     XCTAssertEqual(editor.value as? String, "Keep this iPad draft")
@@ -168,21 +157,18 @@ final class AxoMobileTabletTests: XCTestCase {
     editor.tapWhereItIs()
     editor.typeText("Keep this Apps draft")
     let sidebar = app.scrollViews["workbench-menu"].firstMatch
-    sidebar.swipeRight(velocity: .slow)
-    let hosts = app.scrollViews["hosts-panel"].firstMatch
-    wait { hosts.isHittable }
-    hosts.swipeUp()
+    wait { sidebar.isHittable }
     app.buttons["Apps"].tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Apps"].waitForExistence(timeout: 10))
     XCTAssertFalse(editor.isHittable)
     XCTAssertEqual(app.sheets.count, 0)
-    XCTAssertTrue(hosts.isHittable)
+    XCTAssertTrue(sidebar.isHittable)
     XCTAssertEqual(app.buttons.matching(identifier: "elicitation-bell").count, 1)
     let gmail = app.buttons["Gmail"]
     XCTAssertTrue(gmail.waitForExistence(timeout: 10))
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-apps-detail")
     XCTAssertTrue(gmail.isHittable)
-    XCTAssertGreaterThanOrEqual(gmail.frame.minX, hosts.frame.maxX)
+    XCTAssertGreaterThanOrEqual(gmail.frame.minX, sidebar.frame.maxX)
     gmail.tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Gmail"].waitForExistence(timeout: 5))
     app.navigationBars.buttons["Apps"].tapWhereItIs()
@@ -193,7 +179,6 @@ final class AxoMobileTabletTests: XCTestCase {
 
     app.buttons["Apps"].tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Apps"].waitForExistence(timeout: 5))
-    app.buttons["Back to chats"].tapWhereItIs()
     let selected = sidebar.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fix the sidebar spacing")).firstMatch
     selected.tapWhereItIs()
     XCTAssertTrue(editor.waitForExistence(timeout: 5))
@@ -261,7 +246,11 @@ final class AxoMobileTabletTests: XCTestCase {
     XCTAssertTrue(app.staticTexts["Accent color"].exists)
     XCTAssertTrue(app.buttons["appearance-picker"].exists)
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-settings-appearance")
-    app.navigationBars.buttons["Settings"].tapWhereItIs()
+    XCTAssertTrue(home.isHittable, "The settings sidebar stays visible alongside a selected page")
+    XCTAssertLessThanOrEqual(home.frame.maxX, app.buttons["appearance-picker"].frame.minX)
+    app.buttons["settings-machines"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["pair-machine"].isHittable)
     app.buttons["Close settings"].tapWhereItIs()
     XCTAssertTrue(app.textViews["composer"].waitForExistence(timeout: 5))
   }

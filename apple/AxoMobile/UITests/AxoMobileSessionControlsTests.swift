@@ -1,20 +1,19 @@
 import UIKit
 import XCTest
 
-/// The chat's Pi, from the phone (RFD0033): the model in the box and picking another, the `/`
-/// list of its commands, holding Send for Follow-up or Steer, and Restart in the chat's info. The
-/// preview's first chat is working, so it takes prompts queued, as a busy Pi does; every chat
-/// lists commands and models and restarts.
+/// The first preview chat is working. Follow-ups stay in Axo's editable queue above
+/// the composer. Interrupt and steer go straight to the agent's transcript.
 final class AxoMobileSessionControlsTests: XCTestCase {
   override func setUp() {
     continueAfterFailure = false
   }
 
   @MainActor
-  private func launch(chat: Int, appearance: String = "light") -> XCUIApplication {
+  private func launch(chat: Int, appearance: String = "light", queueWhenBusy: Bool = false) -> XCUIApplication {
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "\(chat)"]
-    app.launchArguments = ["-appearance", appearance]
+    app.launchArguments = ["-appearance", appearance,
+      "-axo.queueWhenBusy.6b0f0e0e-2c43-4b8e-9d0a-0d8f7b2b9c11", queueWhenBusy ? "YES" : "NO"]
     app.launch()
     let title = app.staticTexts["conversation-title"]
     XCTAssertTrue(title.waitForExistence(timeout: 15))
@@ -200,12 +199,31 @@ final class AxoMobileSessionControlsTests: XCTestCase {
     let followUp = element(app, "send-followUp")
     XCTAssertTrue(followUp.waitForExistence(timeout: 5))
     followUp.tap()
-    let queued = rows(app, "queuedPrompt", saying: "Queued").firstMatch
-    XCTAssertTrue(queued.waitForExistence(timeout: 10))
+    let queue = app.scrollViews["message-queue"]
+    XCTAssertTrue(queue.waitForExistence(timeout: 10))
+    let queued = queue.buttons["queuedPrompt"]
     XCTAssertTrue(queued.label.contains("Then update the docs"), queued.label)
-    XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "queuedPrompt").count, 2, "each once")
-    app.tap()
+    XCTAssertLessThanOrEqual(queue.frame.maxY, composer.frame.minY)
+    XCTAssertTrue(queue.buttons["Steer"].exists)
+    XCTAssertTrue(queue.buttons["Queued message actions"].exists)
+    XCTAssertEqual(rows(app, "queuedPrompt", saying: "Then update the docs").count, 1)
     capture(app, named: "queued-light")
+    queue.buttons["Delete queued message"].tapWhereItIs()
+    XCTAssertTrue(queue.waitForNonExistence(timeout: 5))
+  }
+
+  @MainActor
+  func testQueueWhenBusyKeepsFollowUpsAboveTheComposerUntilSteered() {
+    let app = launch(chat: 1, queueWhenBusy: true)
+    let composer = type("Review the failing test", in: app)
+    app.buttons["send-message"].tapWhereItIs()
+    let queue = app.scrollViews["message-queue"]
+    XCTAssertTrue(queue.waitForExistence(timeout: 10))
+    XCTAssertTrue(queue.buttons["queuedPrompt"].label.contains("Review the failing test"))
+    XCTAssertLessThanOrEqual(queue.frame.maxY, composer.frame.minY)
+    queue.buttons["Steer"].tapWhereItIs()
+    XCTAssertTrue(queue.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(rows(app, "queuedPrompt", saying: "Interrupting").count == 0)
   }
 
   // MARK: - The box's look (compared against apple/AxoMobile/Snapshots/Phone)
@@ -251,12 +269,12 @@ final class AxoMobileSessionControlsTests: XCTestCase {
     } else {
       // Phone layers need an intentional full swipe; a short flick can settle back.
       let readiness = app.descendants(matching: .any).matching(identifier: "layer-readiness").firstMatch
-      for _ in 0..<3 where readiness.value as? String != "3:ready" {
+      for _ in 0..<3 where readiness.value as? String != "2:ready" {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.45)).press(
           forDuration: 0.02, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.45)),
           withVelocity: XCUIGestureVelocity(1200), thenHoldForDuration: 0)
       }
-      XCTAssertTrue(waitUntil(8) { readiness.value as? String == "3:ready" }, "the info layer is actually visible")
+      XCTAssertTrue(waitUntil(8) { readiness.value as? String == "2:ready" }, "the info layer is actually visible")
     }
     XCTAssertTrue(restart.waitForExistence(timeout: 5))
     let panel = app.scrollViews.containing(.button, identifier: "restart-pi").firstMatch

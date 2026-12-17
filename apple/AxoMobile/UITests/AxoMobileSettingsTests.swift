@@ -23,6 +23,21 @@ final class AxoMobileSettingsTests: XCTestCase {
   }
 
   @MainActor
+  func testMachinesShowsCurrentStatusAndNamingForOfflineHosts() {
+    let app = launch("light")
+    app.buttons["settings-machines"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 5))
+    let list = app.scrollViews["settings-machines-list"]
+    XCTAssertTrue(list.buttons["Studio"].waitForExistence(timeout: 5))
+    XCTAssertTrue(list.buttons["Studio"].isEnabled)
+    XCTAssertTrue((list.buttons["Studio"].value as? String)?.contains("Online") == true)
+    XCTAssertFalse(list.buttons["Old iMac"].isEnabled)
+    XCTAssertTrue(list.buttons["Rename Old iMac"].isEnabled)
+    XCTAssertTrue(list.buttons["pair-machine"].isHittable)
+    Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "settings-machines")
+  }
+
+  @MainActor
   func testRichNotificationPreviewsAreAnExplicitPreference() {
     let app = launch("light")
     app.buttons["settings-notifications"].tapWhereItIs()
@@ -55,7 +70,7 @@ final class AxoMobileSettingsTests: XCTestCase {
   @MainActor
   func testDarkSettingsKeepsRealDestinationsAndSignOutNeedsConfirmation() {
     let app = launch("dark")
-    for name in ["account", "apps", "appearance", "chats"] {
+    for name in ["account", "machines", "apps", "appearance", "chats", "notifications"] {
       XCTAssertTrue(app.buttons["settings-\(name)"].exists)
     }
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "settings-home-dark")

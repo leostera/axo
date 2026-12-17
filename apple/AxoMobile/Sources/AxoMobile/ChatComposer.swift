@@ -11,8 +11,7 @@ import UniformTypeIdentifiers
 /// (the camera, photos, files and plugins, in a menu above it) and voice and Send on the right. It
 /// grows with the words. It stays closed, saying why in its placeholder, when there is nobody to
 /// send to. Once a message runs past a few lines it can be opened full screen. Return starts a new
-/// line and Send sends, as the web does on a touch screen: a tap interrupts a working agent, so it
-/// answers now, and holding Send offers Steer or Follow-up instead.
+/// line. Hold Send to steer, queue a follow-up, or change the default while the agent works.
 /// With `voice`, a message can be said instead of typed: while listening the box becomes the
 /// listening bar. With `pi`, the bar names the model the chat's Pi runs, and a `/` starting the
 /// box lists its commands (RFD0033).
@@ -41,6 +40,9 @@ struct ChatComposer: View {
   @State private var editorHeight: CGFloat = 0
   @State private var editorFocused = false
   @State private var focusRequest = 0
+  @State private var requestedCaret: Int?
+  @State private var selection: NSRange?
+  @State private var skillCatalog: [PiCommand]?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var showingExpandedEditor = false
   @State private var pickedPhotos: [PhotosPickerItem] = []
@@ -82,9 +84,44 @@ struct ChatComposer: View {
     VStack(spacing: 10) {
       if let voice { VoiceStatusCard(voice: voice) }
       if !files.isEmpty { AttachmentStrip(files: files, detach: detach, retry: retryAttachment) }
-      if let pi, let query = slashQuery {
+      if let phone, let queue = phone.followUps, skillPicker == nil, slashQuery == nil {
+        QueuedMessages(queue: queue, preferences: phone.composer, enabled: phone.link == .connected && !phone.isSending)
+          .id(ObjectIdentifier(queue))
+      }
+      if let picker = skillPicker {
+        SlashCommandList(commands: skillCatalog, query: picker.token.query, skills: true) { command in
+          guard picker == skillPicker, let phone, let destination = phone.selection else { return }
+          let name = SkillMentions.skillName(command)
+          let result = picker.token.inserting(name, in: draft)
+          draft = result.text
+          phone.composer.choose(name, for: destination, text: result.text)
+          requestedCaret = result.caret
+          selection = nil
+          focusRequest += 1
+        }
+      } else if let pi, let query = slashQuery {
         SlashCommandList(commands: pi.commands, query: query) { command in draft = SlashCommands.inserting(command) }
           .transition(.opacity.combined(with: .move(edge: .bottom)))
+      }
+      if let phone, let destination = phone.selection, let name = phone.composer.skill(for: destination),
+        destination.session == nil ? phone.newChatAgent == .pi : agent == nil || agent == .pi
+      {
+        Button {
+          phone.composer.choose(nil, for: destination, text: draft)
+          requestedCaret = nil
+          focusRequest += 1
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "shippingbox")
+            Text("$" + name).lineLimit(1)
+            Image(systemName: "xmark").font(.caption2)
+          }
+          .font(.footnote.weight(.medium)).padding(.horizontal, 10).padding(.vertical, 7)
+          .background(.regularMaterial, in: Capsule())
+        }
+        .accessibilityLabel("Remove $\(name) and keep the text")
+        .accessibilityIdentifier("selected-skill")
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18)
       }
       if let voice, isListening {
         VoiceListeningBar(voice: voice, canSend: canSend)
@@ -99,6 +136,23 @@ struct ChatComposer: View {
     .task(id: slashQuery != nil) {
       if slashQuery != nil { await pi?.loadCommands() }
     }
+    .task(id: skillPicker?.source) {
+      skillCatalog = nil
+      guard let source = skillPicker?.source, let host = phone?.current else { return }
+      let commands = await host.loadCommands(in: source)
+      if !Task.isCancelled, phone?.current === host { skillCatalog = commands ?? [] }
+    }
+  }
+
+  private struct SkillPicker: Equatable {
+    let token: SkillMentions.Token
+    let source: SessionID
+  }
+
+  private var skillPicker: SkillPicker? {
+    guard canSend, let selection, let token = SkillMentions.query(in: draft, selection: selection),
+      let source = phone?.skillSource else { return nil }
+    return SkillPicker(token: token, source: source)
   }
 
   /// What follows a `/` starting the box, while a command's name is typed.
@@ -109,7 +163,8 @@ struct ChatComposer: View {
       addButton
       // One persistent UIKit editor: changing the layout must not replace focus or marked text.
       ComposerTextView(text: $draft, placeholder: placeholder, enabled: canSend,
-        focusChanged: { editorFocused = $0 }, focusRequest: focusRequest) { items in
+        focusChanged: { editorFocused = $0 }, focusRequest: focusRequest,
+        selectionChanged: { selection = $0 }, requestedCaret: requestedCaret) { items in
           attach(AttachmentImport.pasted(items))
         }
         .padding(.horizontal, 6).padding(.top, 4).padding(.bottom, 2)
@@ -135,7 +190,7 @@ struct ChatComposer: View {
     .composerCard(compact: !isExpanded)
     // Empty card space starts typing; buttons inside the card keep their own taps.
     .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-    .onTapGesture { if canSend { focusRequest += 1 } }
+    .onTapGesture { if canSend { requestedCaret = nil; focusRequest += 1 } }
     .background {
       GeometryReader { proxy in
         Color.clear.preference(key: ComposerBounds.self, value: [proxy.frame(in: .global)])
@@ -253,19 +308,19 @@ struct ChatComposer: View {
   }
 
   /// Our circle in a plain button, not a system menu (which iOS 26 dresses in its own glass, and
-  /// whose hold the card around it may never pass on). A tap sends, interrupting a working agent;
-  /// a hold of 0.4 s sends nothing and offers Steer or Follow-up above it, sent once one is chosen.
+  /// whose hold the card around it may never pass on). Holding for 0.4 s opens delivery options.
   private var sendButton: some View {
     let enabled = canSend && hasDraft && ready
+    let delivery = phone?.defaultDelivery ?? .interrupt
     return Button {
       // The finger lifting after a hold is not a tap.
       if heldSend {
         heldSend = false
         return
       }
-      send(.interrupt)
+      send(delivery)
     } label: {
-      Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold))
+      Image(systemName: delivery == .followUp ? "text.append" : "arrow.up").font(.system(size: 17, weight: .semibold))
         .foregroundStyle(enabled ? ChatColors.background : Color.secondary)
         .frame(width: ComposerMetrics.control, height: ComposerMetrics.control)
         // The label's colour as itself: `Color.primary` over the card's material is drawn vibrant,
@@ -281,12 +336,12 @@ struct ChatComposer: View {
       })
     .disabled(!enabled)
     .accessibilityLabel("Send")
-    .accessibilityHint("Hold to steer or follow up instead")
+    .accessibilityHint(delivery == .followUp ? "Queues after the current reply. Hold for other options." : "Hold to steer or follow up instead")
     .accessibilityAction(named: "Steer") { send(.steer) }
     .accessibilityAction(named: "Follow up") { send(.followUp) }
     .accessibilityIdentifier("send-message")
     .popover(isPresented: $showingDeliveries, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
-      DeliveryMenu { delivery in
+      DeliveryMenu(preferences: phone?.composer, delivery: delivery) { delivery in
         showingDeliveries = false
         send(delivery)
       }
@@ -299,12 +354,31 @@ struct ChatComposer: View {
 
 /// What holding Send offers: a message that doesn't interrupt the agent.
 private struct DeliveryMenu: View {
+  let preferences: MobileComposer?
+  let delivery: PromptDelivery
   let pick: (PromptDelivery) -> Void
+  @Environment(\.dismiss) private var dismiss
 
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
       row(.steer, "Steer", "At the agent's next step", "arrow.turn.down.right")
-      row(.followUp, "Follow up", "After the current reply", "text.append")
+      if delivery == .followUp {
+        row(.interrupt, "Send now", "Interrupt the current reply", "arrow.up")
+      } else {
+        row(.followUp, "Follow up", "After the current reply", "text.append")
+      }
+      if let preferences {
+        Divider()
+        Button {
+          preferences.queueWhenBusy.toggle()
+          dismiss()
+        } label: {
+          Label(preferences.queueWhenBusy ? "Turn off queuing" : "Queue when busy", systemImage: "text.append")
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, 14)
+        }
+        .accessibilityIdentifier("toggle-queuing")
+      }
     }
     .padding(8)
     .frame(width: 260)
@@ -355,22 +429,23 @@ struct ComposerPi {
 private struct SlashCommandList: View {
   let commands: [PiCommand]?
   let query: String
+  var skills = false
   let pick: (PiCommand) -> Void
   @State private var contentHeight: CGFloat = 224
 
   var body: some View {
-    let shown = SlashCommands.matching(commands ?? [], query: query)
+    let shown = skills ? SkillMentions.matching(commands ?? [], query: query) : SlashCommands.matching(commands ?? [], query: query)
     Group {
       if commands == nil {
         HStack(spacing: 8) {
           ProgressView()
-          Text("Reading the commands…").foregroundStyle(.secondary)
+          Text(skills ? "Reading the skills…" : "Reading the commands…").foregroundStyle(.secondary)
         }
         .font(.callout)
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
       } else if shown.isEmpty {
-        Text(query.isEmpty ? "This chat's Pi has no commands" : "No command matches /\(query)")
+        Text(skills ? "No skill matches $\(query)" : query.isEmpty ? "This chat's Pi has no commands" : "No command matches /\(query)")
           .font(.callout).foregroundStyle(.secondary)
           .padding(14)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -380,7 +455,7 @@ private struct SlashCommandList: View {
             ForEach(shown) { command in
               Button { pick(command) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                  Text("/\(command.name)").font(.subheadline.weight(.semibold).monospaced())
+                  Text(skills ? "$" + SkillMentions.skillName(command) : "/\(command.name)").font(.subheadline.weight(.semibold).monospaced())
                     .lineLimit(1).truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                   Text(command.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -392,7 +467,7 @@ private struct SlashCommandList: View {
               }
               .buttonStyle(.plain)
               .accessibilityElement(children: .combine)
-              .accessibilityIdentifier("slash-\(command.name)")
+              .accessibilityIdentifier(skills ? "skill-" + SkillMentions.skillName(command) : "slash-\(command.name)")
             }
           }
           .onGeometryChange(for: CGFloat.self) { min(224, $0.size.height) } action: { contentHeight = $0 }
@@ -404,7 +479,7 @@ private struct SlashCommandList: View {
     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
     .padding(.horizontal, 12)
-    .accessibilityIdentifier("slash-commands")
+    .accessibilityIdentifier(skills ? "skills" : "slash-commands")
   }
 }
 

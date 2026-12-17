@@ -1,6 +1,6 @@
 import XCTest
 
-/// The screens are layers: the conversation on top of the chats on top of the account. A swipe
+/// The screens are layers: the conversation on top of the chats. A swipe
 /// right anywhere pushes the layer showing aside to show the one beneath; a swipe left brings it
 /// back. Only the layer showing can be used; the strip of the one beside it brings that one back.
 final class AxoMobileLayerTests: XCTestCase {
@@ -31,7 +31,7 @@ final class AxoMobileLayerTests: XCTestCase {
     return app
   }
 
-  fileprivate enum Showing { case conversation, chats, account, info }
+  fileprivate enum Showing { case conversation, chats, info }
 
   /// Which layer is showing, told by where the layers lie. (The accessibility tree keeps every
   /// layer for UI tests, hidden or not, so what exists says nothing; where it is does.)
@@ -43,10 +43,9 @@ final class AxoMobileLayerTests: XCTestCase {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
       let index = switch layer {
-      case .account: 0
-      case .chats: 1
-      case .conversation: 2
-      case .info: 3
+      case .chats: 0
+      case .conversation: 1
+      case .info: 2
       }
       // A spring can pass its final geometry before its completion unlocks input.
       let readiness = app.otherElements["layer-readiness"].value as? String
@@ -72,17 +71,13 @@ final class AxoMobileLayerTests: XCTestCase {
   }
 
   @MainActor
-  func testTwoFlicksRightGoAllTheWayDownAndTwoLeftComeBack() {
+  func testSecondFlickEndsAtChatsAndOneFlickReturns() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "2"])
     XCTAssertTrue(waitFor(.conversation, in: app))
     flick(app, right: true)
     XCTAssertTrue(waitFor(.chats, in: app), "one flick, one layer: the chats")
     flick(app, right: true)
-    XCTAssertTrue(waitFor(.account, in: app), "another: the account")
-    flick(app, right: true)
-    XCTAssertTrue(waitFor(.account, in: app), "nothing below the account")
-    flick(app, right: false)
-    XCTAssertTrue(waitFor(.chats, in: app))
+    XCTAssertTrue(waitFor(.chats, in: app), "Machines live in Settings")
     flick(app, right: false)
     XCTAssertTrue(waitFor(.conversation, in: app))
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Fix the sidebar spacing", "the same chat, still open")
@@ -124,10 +119,13 @@ final class AxoMobileLayerTests: XCTestCase {
   }
 
   @MainActor
-  func testPairingAMacFromTheAccountShowsACodeToEnterOnTheMac() {
-    let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1"])
-    XCTAssertTrue(waitFor(.account, in: app))
-    app.buttons["Pair a Mac"].tapWhereItIs()
+  func testPairingAMacFromMachinesShowsACodeToEnterOnTheMac() {
+    let app = launch()
+    app.buttons["Chats menu"].tapWhereItIs()
+    XCTAssertTrue(waitFor(.chats, in: app))
+    app.buttons["Machines"].tapWhereItIs()
+    XCTAssertTrue(app.buttons["pair-machine"].waitForExistence(timeout: 5))
+    app.buttons["pair-machine"].tapWhereItIs()
     let code = app.staticTexts["pairing-code"]
     XCTAssertTrue(code.waitForExistence(timeout: 5))
     XCTAssertEqual(code.label, "7 K Q 2 - M 4 X D", "read out one character at a time")
@@ -156,9 +154,8 @@ final class AxoMobileLayerTests: XCTestCase {
 
   @MainActor
   func testTheStripOfTheLayerAboveBringsItBack() {
-    let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1"])
-    XCTAssertTrue(waitFor(.account, in: app))
-    app.buttons["Back to chats"].tapWhereItIs()
+    let app = launch()
+    app.buttons["Chats menu"].tapWhereItIs()
     XCTAssertTrue(waitFor(.chats, in: app))
     app.buttons["Back to conversation"].tapWhereItIs()
     XCTAssertTrue(waitFor(.conversation, in: app))
@@ -208,8 +205,6 @@ private struct LayerPositions {
       showing = .conversation
     } else if atRest(chats), let conversation, conversation > width * 0.7 {
       showing = .chats
-    } else if let chats, chats > width * 0.7, conversation.map({ $0 >= width }) ?? true {
-      showing = .account
     } else {
       showing = nil
     }

@@ -1,0 +1,79 @@
+import XCTest
+
+final class AxoMobileProjectsTests: XCTestCase {
+  @MainActor
+  func testCreateProjectAndOpenCoordinator() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2", "AXO_PHONE_PREVIEW_PROJECTS": "1"]
+    app.launch()
+    func tap(_ id: String) {
+      let button = app.buttons[id]
+      XCTAssertTrue(button.waitForExistence(timeout: 10), "Missing button \(id)")
+      button.tapWhereItIs()
+    }
+    tap("Chats menu")
+    tap("Projects")
+    tap("new-project")
+    let name = app.textFields["project-name"]
+    XCTAssertTrue(name.waitForExistence(timeout: 5))
+    name.tapWhereItIs()
+    name.typeText("Spock")
+    tap("save-project")
+    XCTAssertTrue(app.navigationBars["Spock"].waitForExistence(timeout: 8))
+    Snapshots.save(app.screenshot().pngRepresentation, named: "project-sessions")
+    tap("Coordinator")
+    XCTAssertTrue(app.buttons["Sessions in Spock"].waitForExistence(timeout: 8))
+    let composer = app.textViews["composer"]
+    XCTAssertTrue(composer.waitForExistence(timeout: 8))
+    composer.tapWhereItIs()
+    composer.typeText("Track the benchmark")
+    tap("send-message")
+    let title = app.staticTexts["conversation-title"]
+    let first = NSPredicate(format: "label == %@", "Project chat 1")
+    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: first, object: title)], timeout: 10), .completed)
+    tap("Sessions in Spock")
+    XCTAssertTrue(app.navigationBars["Spock"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["Add sessions"].exists)
+    tap("Coordinator")
+    XCTAssertTrue(app.buttons["Sessions in Spock"].waitForExistence(timeout: 8))
+    XCTAssertEqual(title.label, "Project chat 1")
+  }
+
+  @MainActor
+  func testMoveSessionsThenFindThemByProject() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2"]
+    app.launch()
+    func tap(_ id: String) {
+      let button = app.buttons[id]
+      XCTAssertTrue(button.waitForExistence(timeout: 10), "Missing button \(id)")
+      button.tapWhereItIs()
+    }
+    tap("Chats menu")
+    tap("Sessions")
+    tap("Select")
+    let rows = app.buttons.matching(identifier: "directory-session-row")
+    let initial = rows.count
+    XCTAssertGreaterThanOrEqual(initial, 2)
+    rows.element(boundBy: 0).tapWhereItIs()
+    rows.element(boundBy: 1).tapWhereItIs()
+    tap("Move to project")
+    tap("New project")
+    let name = app.textFields["project-name"]
+    XCTAssertTrue(name.waitForExistence(timeout: 8))
+    name.tapWhereItIs()
+    name.typeText("Spock")
+    tap("save-project")
+    XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["Select"].waitForExistence(timeout: 8))
+    XCTAssertEqual(rows.count, initial - 2)
+    let search = app.searchFields.firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 8))
+    search.tapWhereItIs()
+    search.typeText("project:spock")
+    XCTAssertEqual(rows.count, 2)
+    Snapshots.save(app.screenshot().pngRepresentation, named: "sessions-project-filter")
+  }
+}

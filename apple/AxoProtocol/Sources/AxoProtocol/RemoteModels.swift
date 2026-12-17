@@ -379,6 +379,9 @@ public struct ClientOlderPage: Decodable, Equatable, Sendable {
 public enum AccountEvent: Equatable, Sendable {
   /// A new connection said hello: every host and Session, as they are now.
   case hello(ClientHello)
+  case projectsChanged(revision: Int)
+  case queueChanged(hostID: UUID, sessionID: SessionID, revision: Int)
+  case branchesChanged(hostID: UUID, sessionID: SessionID)
   /// The whole host list, whenever a host's presence changes.
   case hosts([ClientHost])
   /// Sessions of one host that changed.

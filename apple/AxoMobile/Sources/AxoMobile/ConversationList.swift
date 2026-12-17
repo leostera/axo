@@ -495,7 +495,8 @@ private struct ConversationTop: View {
       OlderHistoryRow(chat: content.chat, load: content.loadOlder)
       if content.feed.items.isEmpty {
         ConversationEmptyState(
-          chat: content.chat, isNew: content.session == nil, canSend: content.canSend, pull: content.pull)
+          chat: content.chat, isNew: content.session == nil, coordinator: content.phone.selection?.coordinator == true,
+          canSend: content.canSend, pull: content.pull)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)

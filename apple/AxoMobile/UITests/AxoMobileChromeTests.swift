@@ -11,6 +11,7 @@ final class AxoMobileChromeTests: XCTestCase {
       .merging(environment) { $1 }
     app.launchArguments = ["-appearance", "light"]
     app.launch()
+    if environment["AXO_PHONE_PREVIEW_HOSTS"] != nil { return app }
     let title = app.staticTexts["conversation-title"]
     XCTAssertTrue(title.waitForExistence(timeout: 15))
     let opened = NSPredicate(format: "label == %@", "Fix the sidebar spacing")
@@ -47,11 +48,10 @@ final class AxoMobileChromeTests: XCTestCase {
     XCTAssertTrue((selected.value as? String ?? "").contains("Selected"))
     XCTAssertEqual(title.label, "Fix the sidebar spacing")
     let search = app.buttons["Search chats"]
-    let bell = app.buttons["elicitation-bell"]
-    XCTAssertEqual(app.buttons.matching(identifier: "elicitation-bell").count, 1)
+    let requests = app.buttons["Requests"]
     XCTAssertTrue(search.isHittable)
-    XCTAssertTrue(bell.isHittable)
-    XCTAssertFalse(search.frame.intersects(bell.frame), "The global bell belongs inside the active layer's header")
+    XCTAssertTrue(requests.isHittable)
+    XCTAssertFalse(search.frame.intersects(requests.frame))
     capture(app, "phone-selected-earlier-folded")
     selected.tapWhereItIs()
     XCTAssertTrue(title.isHittable)
@@ -105,13 +105,12 @@ final class AxoMobileChromeTests: XCTestCase {
   }
 
   @MainActor
-  func testMixedOrUnknownHardwareSaysHostsRatherThanMacs() {
+  func testMixedOrUnknownHardwareOffersHostPairing() {
     let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1", "AXO_MOBILE_PREVIEW_MIXED_HOSTS": "1"])
-    XCTAssertTrue(app.staticTexts["Hosts"].waitForExistence(timeout: 5))
-    XCTAssertFalse(app.staticTexts["Macs"].exists)
-    XCTAssertTrue(app.buttons["Pair a host"].exists)
-    XCTAssertEqual(app.buttons.matching(identifier: "elicitation-bell").count, 1)
-    XCTAssertTrue(app.buttons["elicitation-bell"].isHittable, "Account requests must stay inside its own pane")
+    XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 15))
+    let pair = app.buttons["pair-machine"]
+    XCTAssertTrue(pair.waitForExistence(timeout: 5))
+    XCTAssertEqual(pair.label, "Pair a host")
     capture(app, "phone-mixed-hosts")
   }
 }

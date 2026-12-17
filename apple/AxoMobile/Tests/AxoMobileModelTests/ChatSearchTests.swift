@@ -19,4 +19,33 @@ final class ChatSearchTests: XCTestCase {
                    [.fixture(3), .fixture(2), .fixture(1)])
     XCTAssertTrue(ChatSearch.matches("zzzzzz", hosts: [host], sessionsOf: { _ in sessions }).isEmpty)
   }
+
+  func testProjectQualifiersIncludeExactNamesAndCombineWithFuzzyWordsAcrossMachines() {
+    let studio = RemoteHost(ClientHost(hostId: UUID(), hostGeneration: UUID(), label: "Studio", online: true), sessions: [])
+    let laptop = RemoteHost(ClientHost(hostId: UUID(), hostGeneration: UUID(), label: "Laptop", online: true), sessions: [])
+    let project = AccountProject(name: "Spock DST")
+    let other = AccountProject(name: "none")
+    let hosts = [studio, laptop]
+    let entries = ChatMenu.recent(hosts: hosts) { host in
+      [RemoteSession(hostId: host.hostId, sessionId: .fixture(1), name: "Timer replay"),
+       RemoteSession(hostId: host.hostId, sessionId: .fixture(2), name: "Runtime")]
+    }
+    func search(_ query: String, loaded: Bool = true, standalone: Bool = false) -> [ChatMenuEntry] {
+      SessionQuery(query).matches(in: entries, projectsLoaded: loaded, standalone: standalone) { ref in
+        guard ref.hostId == laptop.hostId else { return nil }
+        return ref.sessionId == .fixture(1) ? project : other
+      }
+    }
+    XCTAssertEqual(search("project:none").map(\.host.hostId), [studio.hostId, studio.hostId])
+    XCTAssertEqual(search("project:\"none\"").map(\.session.sessionId), [.fixture(2)])
+    XCTAssertEqual(search("tmrp PROJECT:\"spock dst\"").map(\.host.hostId), [laptop.hostId])
+    XCTAssertEqual(search("project:“spock dst”").map(\.host.hostId), [laptop.hostId])
+    XCTAssertEqual(search("project:none project:\"Spock DST\"").count, 3)
+    XCTAssertEqual(search("project:spock").count, 0)
+    XCTAssertEqual(search("project:none", loaded: false).count, 0)
+    XCTAssertEqual(search("", loaded: false, standalone: true).count, 0)
+    XCTAssertEqual(search("", standalone: true).count, 2)
+    XCTAssertEqual(search("project:\"spock dst\"", standalone: true).count, 1)
+    XCTAssertEqual(search("").count, 4)
+  }
 }

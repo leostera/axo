@@ -2,27 +2,16 @@ import AxoMobileModel
 import AxoProtocol
 import SwiftUI
 
-/// Finds a Session by its name or its folder, across every Mac. Names only, not conversation text.
 struct SessionSearchView: View {
-  let hosts: [RemoteHost]
-  /// A Mac's Sessions as they are now (the open Mac's are live).
-  let sessionsOf: (RemoteHost) -> [RemoteSession]
+  let workbench: PhoneWorkbench
   let choose: (RemoteHost, RemoteSession) -> Void
   @Environment(\.dismiss) private var dismiss
   @FocusState private var searchFocused: Bool
   @State private var query = ""
 
-  private struct Match: Identifiable {
-    let host: RemoteHost
-    let session: RemoteSession
-    var id: String { "\(host.hostId.uuidString)/\(session.sessionId)" }
-  }
-
-  private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-  private var matches: [Match] {
-    ChatSearch.matches(query, hosts: hosts, sessionsOf: sessionsOf)
-      .map { Match(host: $0.host, session: $0.session) }
+  private var matches: [ChatMenuEntry] {
+    ChatSearch.matches(query, hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:),
+                       projectsLoaded: workbench.projects.revision != nil, project: workbench.projects.project(of:))
   }
 
   var body: some View {
@@ -32,7 +21,7 @@ struct SessionSearchView: View {
         Section {
           HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Chat or folder name", text: $query)
+            TextField("Session, folder or project:spock", text: $query)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
               .focused($searchFocused)
@@ -45,21 +34,28 @@ struct SessionSearchView: View {
             }
           }
         }
-        if results.isEmpty && trimmedQuery.isEmpty {
+        if SessionQuery(query).hasProjectFilter && workbench.projects.revision == nil {
+          if let error = workbench.projects.error {
+            Text(error)
+            Button("Try again") { Task { await workbench.refreshProjects() } }
+          } else {
+            ProgressView("Loading projects…")
+          }
+        } else if results.isEmpty && query.isEmpty {
           ContentUnavailableView(
             "Search chats", systemImage: "magnifyingglass",
-            description: Text("Search by chat or folder name."))
+            description: Text("Search across all your computers."))
         } else if results.isEmpty {
           ContentUnavailableView.search(text: query)
         } else {
-          ForEach(results) { match in
+          ForEach(results, id: \.key) { match in
             Button {
               choose(match.host, match.session)
               dismiss()
             } label: {
               VStack(alignment: .leading, spacing: 3) {
                 Text(match.session.displayName).font(.body)
-                Text([match.session.folderName, match.host.label].compactMap { $0 }.joined(separator: " · "))
+                Text([workbench.projects.project(of: match.projectRef)?.name, match.session.folderName, match.host.label].compactMap { $0 }.joined(separator: " · "))
                   .font(.caption).foregroundStyle(.secondary)
               }
               // The whole row, not only its words, takes the tap.
@@ -70,7 +66,7 @@ struct SessionSearchView: View {
             .accessibilityIdentifier("search-result")
           }
         }
-        Text("Search uses chat and folder names only, not conversation text.")
+        Text("Try project:spock, project:\"Spock DST\" or project:none. Search uses session names, folders, machines and harnesses.")
           .font(.footnote).foregroundStyle(.secondary)
       }
       .navigationTitle("Search")

@@ -20,7 +20,7 @@ struct ConversationView: View {
   let voice: VoicePrompt?
   /// Settings › Apps, from the box's + menu.
   var showApps: (() -> Void)?
-  /// Pull-to-refresh,  /// Pull-to-refresh, played by Axo: the empty chat's Axo, or a small one at the top.
+  /// Pull-to-refresh, played by Axo: the empty chat's Axo, or a small one at the top.
   @State private var pull: ConversationPull
   /// When to follow what is new and when to leave the reader be; the list scrolls by it.
   @State private var scroll: ConversationScroll
@@ -84,6 +84,10 @@ struct ConversationView: View {
         feed.opened()
       }
       .onChange(of: reduceMotion) { feed.animates = !reduceMotion }
+      .task(id: phone.link) {
+        if session != nil { await phone.refreshBranches() }
+      }
+      .sheet(item: $actions.branchSheet) { sheet in BranchSheetView(sheet: sheet, phone: phone) }
   }
 
   /// The rows, in a list that owns where it is scrolled to (`ConversationList`); it runs under the
@@ -116,13 +120,14 @@ struct ConversationView: View {
     }
   }
 
-  /// Reloads  }
-
   /// Reloads the conversation; a new chat has nothing to reload, but Axo still goes round.
   private func refresh() {
     Task {
       let started = ContinuousClock.now
-      if let session { await workbench?.loadHistory(of: session.sessionId) }
+      if let session {
+        await workbench?.loadHistory(of: session.sessionId)
+        await phone.refreshBranches()
+      }
       // Long enough for Axo to be slung off and come back.
       let least: Duration = .milliseconds(800)
       let took = ContinuousClock.now - started
@@ -154,6 +159,7 @@ struct ConversationView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityAddTraits(.isHeader)
           .accessibilityIdentifier("conversation-title")
+        if session != nil { BranchControls(phone: phone, actions: actions) }
         if let showInfo {
           Button(action: showInfo) {
             Image(systemName: "info.circle").frame(width: 44, height: 44)
@@ -163,6 +169,7 @@ struct ConversationView: View {
         }
         if let showRequests { RequestsBell(phone: phone, open: showRequests) }
       }
+      MobileProjectBreadcrumb(workbench: phone)
       if horizontalSizeClass == .compact, session != nil, !phone.isDrafting {
         HStack(spacing: 4) {
           HostPicker(phone: phone, showName: true)
@@ -233,6 +240,16 @@ struct ConversationView: View {
       }
       if let id = session?.sessionId {
         WaitingQuestions(phone: phone, session: id, canAnswer: workbench?.status == .online)
+      }
+      if let destination = phone.selection, let project = phone.projects.draftProject(for: destination),
+         destination.coordinator == true || !project.instructions.isEmpty {
+        DisclosureGroup("Project instructions included with your first message") {
+          ScrollView {
+            Text(destination.coordinator == true ? project.firstMessage("", coordinator: true) : project.instructions)
+              .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+          }.frame(maxHeight: 120)
+        }
+        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 22).id(destination)
       }
       DraftComposer(
         phone: phone, placeholder: composerPlaceholder, canSend: canSend, voice: voice, showApps: showApps,

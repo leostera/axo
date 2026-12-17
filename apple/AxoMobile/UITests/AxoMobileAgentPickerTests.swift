@@ -16,7 +16,7 @@ final class AxoMobileAgentPickerTests: XCTestCase {
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_HOSTS": "1", "AXO_MOBILE_PREVIEW_OS_LOGOS": "1"]
     app.launch()
-    XCTAssertTrue(app.staticTexts["Hosts"].waitForExistence(timeout: 20))
+    XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 20))
     XCTAssertTrue(app.descendants(matching: .any)["host-logo-linux"].exists)
     XCTAssertTrue(app.descendants(matching: .any)["host-logo-windows"].exists)
     XCTAssertTrue(app.descendants(matching: .any)["host-symbol-macstudio"].exists)

@@ -1,37 +1,75 @@
 import AxoMobileModel
+import AxoProtocol
 import SwiftUI
 import UIKit
 
-/// A compact settings directory; each real capability has its own native subpage.
+/// Narrow sheets push a page. Wider sheets keep the same selection beside the directory.
 struct SettingsView: View {
   let account: AccountSession
   let hosts: HostsModel
   let apps: AppsModel
   let chatList: ChatListPreferences
+  let workbench: PhoneWorkbench
+  let pair: () -> Void
+  let startChat: (UUID) -> Void
   var opening: Opening = .settings
   var openAppsInWorkbench: (() -> Void)? = nil
   let signOut: () -> Void
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var typeSize
   @AppStorage("appearance") private var appearance: AppAppearance = .system
   @AppStorage("accentColor") private var accentColor: AppAccentColor = .white
-  @State private var path = NavigationPath()
+  @State private var selection: Page?
   @State private var confirmingSignOut = false
 
   enum Opening: String, Identifiable {
-    case settings, apps
+    case settings, apps, machines
     var id: String { rawValue }
   }
 
-  private enum Page: Hashable { case account, apps, appearance, chats, notifications }
+  private enum Page: String, CaseIterable {
+    case account, machines, apps, appearance, chats, notifications
+
+    var title: String {
+      switch self {
+      case .account: "Profile"
+      case .machines: "Machines"
+      case .apps: "Apps"
+      case .appearance: "Appearance"
+      case .chats: "Chats"
+      case .notifications: "Notifications"
+      }
+    }
+
+    var icon: String {
+      switch self {
+      case .account: "person.crop.circle"
+      case .machines: "desktopcomputer"
+      case .apps: "powerplug"
+      case .appearance: "paintpalette"
+      case .chats: "bubble.left.and.bubble.right"
+      case .notifications: "bell"
+      }
+    }
+  }
 
   private var accountName: String {
     hosts.signedIn?.profile?.name ?? hosts.signedIn?.profile?.email ?? "Signed in"
   }
 
-  private var appStatus: String {
-    guard apps.phase == .loaded else { return "Connect apps" }
-    let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
-    return "\(count) connected"
+  private func value(for page: Page) -> String {
+    switch page {
+    case .account: return accountName
+    case .machines:
+      let online = hosts.hosts.filter { $0.status == .online }.count
+      return hosts.hosts.isEmpty ? "" : "\(online) of \(hosts.hosts.count) online"
+    case .apps:
+      guard apps.phase == .loaded else { return "" }
+      let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
+      return "\(count) connected"
+    case .appearance: return appearance.title
+    case .chats, .notifications: return ""
+    }
   }
 
   private var version: String {
@@ -40,99 +78,118 @@ struct SettingsView: View {
   }
 
   var body: some View {
-    NavigationStack(path: $path) {
-      landing
-        .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: Page.self) { destination in
-          switch destination {
-          case .account: accountPage
-          case .apps: AppsView(model: apps)
-          case .appearance: appearancePage
-          case .chats: chatsPage
-          case .notifications: notificationsPage
+    GeometryReader { bounds in
+      if bounds.size.width >= 680 && !typeSize.isAccessibilitySize {
+        HStack(spacing: 0) {
+          directory(sidebar: true)
+            .frame(width: 232)
+            .background(ChatColors.surface)
+          Divider()
+          NavigationStack {
+            detail(selection ?? .account)
+              .navigationBarTitleDisplayMode(.inline)
+              .toolbar { closeButton }
           }
+          .id(selection ?? .account)
         }
-        .toolbar {
-          ToolbarItem(placement: .topBarLeading) {
-            Button { dismiss() } label: {
-              Image(systemName: "xmark").frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Close settings")
-            .keyboardShortcut(.cancelAction)
-          }
-          ToolbarItem(placement: .topBarTrailing) {
-            Menu {
-              Button { UIPasteboard.general.string = version } label: {
-                Label(version, systemImage: "doc.on.doc")
-              }
-            } label: {
-              Image(systemName: "info.circle").frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("About Axo")
-          }
+      } else {
+        NavigationStack {
+          directory(sidebar: false)
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $selection) { detail($0).toolbar { closeButton } }
+            .toolbar { closeButton }
         }
+      }
     }
-    .onAppear { if opening == .apps, path.isEmpty { path.append(Page.apps) } }
+    .onAppear {
+      switch opening {
+      case .machines: selection = .machines
+      case .apps: selection = .apps
+      case .settings: break
+      }
+    }
     .task { await apps.refresh() }
     .alert("Sign out of Axo on this device?", isPresented: $confirmingSignOut) {
       Button("Sign out", role: .destructive) { dismiss(); signOut() }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Your hosts and conversations stay on your account.")
+      Text("Your machines and conversations stay on your account.")
     }
-    .frame(idealWidth: 640, idealHeight: 740)
-    .presentationSizing(.form)
+    .frame(idealWidth: 880, idealHeight: 720)
+    .presentationSizing(.fitted)
     .presentationDetents([.large])
     .presentationBackground(ChatColors.background)
     .tint(accentColor.color)
   }
 
-  private var landing: some View {
+  private var closeButton: some ToolbarContent {
+    ToolbarItem(placement: .topBarTrailing) {
+      Button { dismiss() } label: { Image(systemName: "xmark") }
+        .accessibilityLabel("Close settings")
+        .keyboardShortcut(.cancelAction)
+    }
+  }
+
+  @ViewBuilder
+  private func detail(_ page: Page) -> some View {
+    switch page {
+    case .account: accountPage
+    case .machines:
+      MachinesSettings(workbench: workbench,
+        pair: pair, startChat: startChat)
+    case .apps: AppsView(model: apps)
+    case .appearance: appearancePage
+    case .chats: chatsPage
+    case .notifications: NotificationPreferencesView()
+    }
+  }
+
+  private func directory(sidebar: Bool) -> some View {
     ScrollView {
-      VStack(spacing: 24) {
-        SettingsCard {
-          destination(.account, "Profile", icon: "person.crop.circle", value: accountName)
+      VStack(alignment: .leading, spacing: 2) {
+        if sidebar {
+          Text("Settings").font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 12).padding(.vertical, 18)
         }
-        SettingsCard {
-          destination(.apps, "Apps", icon: "powerplug", value: appStatus,
-            subtitle: "Accounts and MCP servers")
+        ForEach(Page.allCases, id: \.self) { page in
+          if page == .appearance { Divider().padding(.vertical, 8) }
+          let selected = sidebar && (selection ?? .account) == page
+          Button {
+            if page == .apps, let openAppsInWorkbench {
+              dismiss()
+              openAppsInWorkbench()
+            } else {
+              selection = page
+            }
+          } label: {
+            SettingsNavigationRow(title: page.title, icon: page.icon, value: sidebar ? "" : value(for: page),
+              disclosure: !sidebar)
+              .background(selected ? ChatColors.inset : .clear, in: RoundedRectangle(cornerRadius: 12))
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("settings-" + page.rawValue)
+          .accessibilityAddTraits(selected ? .isSelected : [])
         }
-        SettingsCard {
-          destination(.appearance, "Appearance", icon: "paintpalette", value: appearance.title)
-          divider
-          destination(.chats, "Chats", icon: "bubble.left.and.bubble.right",
-            subtitle: "Pinned, Active and Earlier")
-          divider
-          destination(.notifications, "Notifications", icon: "bell",
-            subtitle: "Previews and request actions")
+        if !sidebar {
+          Divider().padding(.vertical, 8)
+          signOutButton
         }
-        SettingsCard { signOutButton }
-        Text(version).font(.footnote).foregroundStyle(.secondary)
+        Button { UIPasteboard.general.string = version } label: {
+          Label(version, systemImage: "doc.on.doc")
+            .font(.footnote).foregroundStyle(.secondary)
+            .padding(.horizontal, 14).frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("About Axo")
+        .accessibilityValue(version)
+        .accessibilityHint("Copies the version")
       }
-      .padding(20)
+      .padding(sidebar ? 12 : 16)
       .frame(maxWidth: 640)
       .frame(maxWidth: .infinity)
     }
-    .background(ChatColors.background)
     .accessibilityIdentifier("settings-home")
-  }
-
-  private var notificationsPage: some View { NotificationPreferencesView() }
-
-  private var divider: some View { Divider().padding(.leading, 56) }
-
-  private func destination(_ page: Page, _ title: String, icon: String, value: String = "", subtitle: String? = nil) -> some View {
-    let row = SettingsNavigationRow(title: title, icon: icon, value: value, subtitle: subtitle)
-    return Group {
-      if page == .apps, let openAppsInWorkbench {
-        Button { dismiss(); openAppsInWorkbench() } label: { row }
-      } else {
-        NavigationLink(value: page) { row }
-      }
-    }
-    .buttonStyle(.plain)
-    .accessibilityIdentifier("settings-\(String(describing: page))")
   }
 
   private var accountPage: some View {
@@ -198,13 +255,107 @@ struct SettingsView: View {
   }
 }
 
+private struct MachinesSettings: View {
+  let workbench: PhoneWorkbench
+  let pair: () -> Void
+  let startChat: (UUID) -> Void
+  @State private var renaming: RemoteHost?
+  @State private var newName = ""
+  @State private var renameFailure: String?
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 12) {
+        if workbench.hosts.hosts.isEmpty {
+          switch workbench.hosts.phase {
+          case .idle, .loading: ProgressView("Loading machines…")
+          case .failed(let reason): Text(reason).foregroundStyle(.secondary)
+          case .loaded: Text("Pair a machine to start a session.").foregroundStyle(.secondary)
+          }
+        }
+        ForEach(workbench.hosts.hosts, id: \.hostId) { host in
+          machineRow(host)
+        }
+        Divider()
+        Button(action: pair) {
+          Label(HostPresentation.collectionName(workbench.hosts.hosts) == "Macs" ? "Pair a Mac" : "Pair a host",
+            systemImage: "plus")
+            .font(.body.weight(.medium))
+            .frame(minHeight: 44)
+        }
+        .accessibilityIdentifier("pair-machine")
+      }
+      .padding(20).frame(maxWidth: 640, alignment: .leading).frame(maxWidth: .infinity)
+    }
+    .navigationTitle("Machines").navigationBarTitleDisplayMode(.inline)
+    .accessibilityIdentifier("settings-machines-list")
+    .refreshable { await workbench.refresh() }
+    .alert(
+      renaming.map { HostPresentation.isKnownMac($0) ? "Rename Mac" : "Rename host" } ?? "Rename host",
+      isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming
+    ) { host in
+      TextField("Name", text: $newName).accessibilityIdentifier("mac-name")
+      Button("Save") {
+        let name = String(newName.prefix(64))
+        Task { renameFailure = await workbench.renameHost(host.hostId, to: name) }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in
+      Text("This name appears on all your devices. Leave it empty to use the machine’s own name.")
+    }
+    .alert("Could not rename", isPresented: Binding(
+      get: { renameFailure != nil }, set: { if !$0 { renameFailure = nil } }
+    )) {
+      Button("OK", role: .cancel) {}
+    } message: { Text(renameFailure ?? "") }
+  }
+
+  private func machineRow(_ host: RemoteHost) -> some View {
+    let online = host.status == .online
+    let current = workbench.selection?.host == host.hostId
+    let count = workbench.sessions(of: host).filter { $0.hasAgent != false }.count
+    let sessions = count == 1 ? "1 session" : "\(count) sessions"
+    let seen = (try? Date(host.lastSeenAt, strategy: .iso8601)).map {
+      "Last seen " + $0.formatted(.relative(presentation: .named))
+    }
+    let status = online ? "Online" : seen ?? "Offline"
+    return HStack(spacing: 0) {
+      Button { startChat(host.hostId) } label: {
+        HStack(spacing: 12) {
+          HostIcon(host: host).frame(width: 22, height: 22)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(host.label).font(.body.weight(current ? .semibold : .regular)).lineLimit(2)
+            Text("\(sessions) · \(status)").font(.caption).foregroundStyle(.secondary)
+          }
+          Spacer(minLength: 4)
+          Circle().fill(online ? Color.green : Color.secondary.opacity(0.5)).frame(width: 8, height: 8)
+        }
+        .frame(minHeight: 48).contentShape(Rectangle())
+      }
+      .disabled(!online)
+      .accessibilityLabel(host.label)
+      .accessibilityValue("\(status), \(sessions)")
+      .accessibilityHint(online ? "Starts a new chat on this machine" : "")
+      Button {
+        newName = host.label
+        renaming = host
+      } label: {
+        Image(systemName: "pencil").foregroundStyle(.secondary)
+          .frame(width: 44, height: 44).contentShape(Rectangle())
+      }
+      .accessibilityLabel("Rename \(host.label)")
+    }
+    .buttonStyle(.plain)
+  }
+}
+
 struct SettingsCard<Content: View>: View {
   let content: Content
   init(@ViewBuilder content: () -> Content) { self.content = content() }
   var body: some View {
     VStack(spacing: 0) { content }
-      .background(ChatColors.background, in: RoundedRectangle(cornerRadius: 26))
-      .overlay { RoundedRectangle(cornerRadius: 26).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1) }
+      .background(ChatColors.background, in: RoundedRectangle(cornerRadius: 16))
+      .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1) }
   }
 }
 
@@ -226,8 +377,8 @@ private struct SettingsNavigationRow: View {
       if !value.isEmpty { Text(value).font(.callout).foregroundStyle(.secondary).lineLimit(1) }
       if disclosure { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary) }
     }
-    .padding(.horizontal, 18).padding(.vertical, 16)
-    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
     .contentShape(Rectangle())
   }
 }

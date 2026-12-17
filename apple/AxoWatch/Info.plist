@@ -6,6 +6,12 @@
   <string>en</string>
   <key>CFBundleDisplayName</key>
   <string>Axo</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$(MARKETING_VERSION)</string>
+  <key>CFBundleVersion</key>
+  <string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>WKCompanionAppBundleIdentifier</key>
+  <string>dev.leostera.axo</string>
   <key>CFBundleExecutable</key>
   <string>$(EXECUTABLE_NAME)</string>
   <key>CFBundleIdentifier</key>

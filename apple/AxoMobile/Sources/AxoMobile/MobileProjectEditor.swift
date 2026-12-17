@@ -1,0 +1,248 @@
+import AxoMobileModel
+import AxoProtocol
+import SwiftUI
+
+enum ProjectEdit: Identifiable {
+  case create([ProjectSession])
+  case edit(AccountProject)
+  case add(AccountProject)
+
+  var id: String {
+    switch self {
+    case .create: "New project"
+    case .edit: "Edit project"
+    case .add: "Add sessions"
+    }
+  }
+}
+
+struct MobileProjectEditor: View {
+  let workbench: PhoneWorkbench
+  let edit: ProjectEdit
+  let complete: (UUID) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var draft: AccountProject
+  @State private var query = ""
+  @State private var browse = false
+  @State private var review = false
+  @State private var selected: Set<ProjectSession>
+
+  init(workbench: PhoneWorkbench, edit: ProjectEdit, complete: @escaping (UUID) -> Void) {
+    self.workbench = workbench
+    self.edit = edit
+    self.complete = complete
+    switch edit {
+    case .edit(let project), .add(let project):
+      _draft = State(initialValue: project)
+      _selected = State(initialValue: [])
+      _browse = State(initialValue: true)
+    case .create(let refs):
+      _draft = State(initialValue: AccountProject())
+      _selected = State(initialValue: Set(refs))
+      _review = State(initialValue: !refs.isEmpty)
+    }
+  }
+
+  private var name: String { draft.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var instructions: String { draft.instructions.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var validation: String? {
+    if selected.count > 4_096 { return "Select at most 4,096 sessions at once." }
+    switch edit {
+    case .edit(let original):
+      guard let live = workbench.projects.project(original.id), live.name == original.name,
+        live.icon == original.icon, live.pinned == original.pinned, live.instructions == original.instructions,
+        !live.archived else { return "Project settings changed. Reopen the editor to review them." }
+    case .add:
+      return workbench.projects.project(draft.id)?.archived == false ? nil : "Restore this project before adding sessions."
+    case .create: break
+    }
+    if name.utf16.count > 80 { return "Keep the project name under 81 characters." }
+    if workbench.projects.projects.contains(where: { $0.id != draft.id && $0.name.lowercased() == name.lowercased() }) {
+      return "A project already has this name."
+    }
+    if instructions.utf8.count > 15_000 { return "Instructions must fit in 15,000 bytes." }
+    return nil
+  }
+
+  private var canSave: Bool {
+    guard !workbench.projects.saving, workbench.projects.revision != nil, validation == nil else { return false }
+    if case .add = edit { return !selected.isEmpty }
+    return !name.isEmpty
+  }
+
+  private func save() {
+    guard let revision = workbench.projects.revision, canSave else { return }
+    var project = draft
+    project.name = name
+    project.instructions = instructions
+    let request: ProjectRequest
+    switch edit {
+    case .add: request = .move(Array(selected), to: project.id, revision: revision)
+    case .create:
+      project.sessions = Array(selected)
+      request = .create(project, revision: revision)
+    case .edit: request = .update(project, revision: revision)
+    }
+    Task {
+      if await workbench.updateProjects(request) { complete(project.id) }
+    }
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        DirectoryStatus(workbench: workbench)
+        if case .add = edit { Text(draft.name).font(.headline) }
+        else { projectFields }
+        if let validation { Text(validation).font(.callout).foregroundStyle(.red) }
+        if case .edit = edit {} else { sessionPicker }
+      }
+      .scrollDismissesKeyboard(.interactively)
+      .navigationTitle(edit.id)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }.disabled(workbench.projects.saving)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save", action: save).disabled(!canSave).accessibilityIdentifier("save-project")
+        }
+      }
+    }.interactiveDismissDisabled(workbench.projects.saving)
+  }
+
+  @ViewBuilder private var projectFields: some View {
+    Section("Project") {
+      TextField("Project name", text: $draft.name)
+        .autocorrectionDisabled().accessibilityIdentifier("project-name")
+      Picker("Project icon", selection: $draft.icon) {
+        ForEach(AccountProject.Icon.allCases, id: \.self) { icon in
+          Image(systemName: icon.symbol).accessibilityLabel(icon.rawValue.capitalized).tag(icon)
+        }
+      }.pickerStyle(.segmented)
+      Toggle("Pin to sidebar", isOn: $draft.pinned)
+    }
+    Section {
+      TextField("How should agents work on this project?", text: $draft.instructions, axis: .vertical)
+        .lineLimit(3...12).accessibilityIdentifier("project-instructions")
+    } header: {
+      Text("Project instructions")
+    } footer: {
+      Text("Included in the first message of new sessions here. Existing sessions stay unchanged.")
+      if instructions.utf8.count > 12_000 {
+        Text("\(instructions.utf8.count) of 15,000 bytes. Your first message and instructions share a 16,000 byte limit.")
+      }
+    }
+  }
+
+  @ViewBuilder private var sessionPicker: some View {
+    let candidates = workbench.directoryEntries.filter { entry in
+      let owner = workbench.projects.project(of: entry.projectRef)
+      return owner?.id != draft.id && owner?.coordinator != entry.projectRef
+    }
+    let term = browse ? query : name
+    let entries = review ? candidates.filter { selected.contains($0.projectRef) }
+      : SessionQuery(term).matches(in: candidates, projectsLoaded: workbench.projects.revision != nil,
+                                   project: workbench.projects.project(of:))
+    let moved = selected.count { workbench.projects.project(of: $0) != nil }
+    Section {
+      HStack {
+        Button(review ? "Back to results" : "Review selection") { review.toggle() }
+        Spacer()
+        if case .create = edit, !review {
+          Button(browse ? "Suggestions" : "Browse all") { browse.toggle() }
+        }
+      }.buttonStyle(.borderless).font(.subheadline)
+      if !review && browse {
+        TextField("Search sessions or project:spock", text: $query)
+          .textInputAutocapitalization(.never).autocorrectionDisabled()
+      }
+      if moved > 0 {
+        Text("\(moved) \(moved == 1 ? "session will move from its current project." : "sessions will move from their current projects.")")
+          .font(.footnote).foregroundStyle(.secondary)
+      }
+      if !review && !browse && name.isEmpty {
+        Text("Enter a project name to find related sessions.").foregroundStyle(.secondary)
+      } else if entries.isEmpty {
+        Text(review ? "No sessions selected." : "No matching sessions.").foregroundStyle(.secondary)
+      } else {
+        ForEach(entries, id: \.key) { entry in
+          let ref = entry.projectRef
+          Button {
+            if !selected.insert(ref).inserted { selected.remove(ref) }
+          } label: {
+            HStack {
+              Image(systemName: selected.contains(ref) ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(selected.contains(ref) ? Color.blue : .secondary)
+              DirectorySessionTitle(entry: entry, project: workbench.projects.project(of: ref))
+            }.contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityAddTraits(selected.contains(ref) ? .isSelected : [])
+        }
+      }
+    } header: {
+      Text("Existing sessions · \(selected.count) selected")
+    }
+  }
+}
+
+struct ProjectDestination: View {
+  let workbench: PhoneWorkbench
+  let sessions: [ProjectSession]
+  let complete: () -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var query = ""
+  @State private var editor: ProjectEdit?
+
+  private func move(to destination: UUID?) {
+    guard let revision = workbench.projects.revision else { return }
+    Task {
+      if await workbench.updateProjects(.move(sessions, to: destination, revision: revision)) { complete() }
+    }
+  }
+
+  var body: some View {
+    let items = SessionQuery(query).projects(in: workbench.projects.projects.filter { !$0.archived })
+    let assigned = Set(sessions.map { workbench.projects.project(of: $0)?.id })
+    NavigationStack {
+      List {
+        DirectoryStatus(workbench: workbench)
+        Section {
+          Button("New project", systemImage: "folder.badge.plus") { editor = .create(sessions) }
+          if assigned.contains(where: { $0 != nil }) {
+            Button("Remove from project", systemImage: "folder.badge.minus") { move(to: nil) }
+          }
+        } header: {
+          Text("\(sessions.count) \(sessions.count == 1 ? "session" : "sessions") selected")
+        }
+        Section("Projects") {
+          ForEach(items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { project in
+            let current = assigned == [project.id]
+            Button { move(to: project.id) } label: {
+              HStack {
+                Image(systemName: project.icon.symbol).foregroundStyle(project.icon.color)
+                Text(project.name)
+                Spacer()
+                if current { Image(systemName: "checkmark") }
+              }.contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(current)
+          }
+          if items.isEmpty && workbench.projects.revision != nil { Text("No matching projects.").foregroundStyle(.secondary) }
+        }
+      }
+      .disabled(workbench.projects.saving)
+      .navigationTitle("Move to project").navigationBarTitleDisplayMode(.inline)
+      .searchable(text: $query, prompt: "Find a project")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(workbench.projects.saving) }
+      }
+      .sheet(item: $editor) { edit in
+        MobileProjectEditor(workbench: workbench, edit: edit) { _ in
+          editor = nil
+          complete()
+        }
+      }
+    }.interactiveDismissDisabled(workbench.projects.saving)
+  }
+}

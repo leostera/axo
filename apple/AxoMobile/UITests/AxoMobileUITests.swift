@@ -18,6 +18,7 @@ final class AxoMobileUITests: XCTestCase {
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1"].merging(environment) { $1 }
     app.launchArguments = ["-appearance", appearance]
     app.launch()
+    if environment["AXO_PHONE_PREVIEW_HOSTS"] != nil { return app }
     let title = app.staticTexts["conversation-title"]
     XCTAssertTrue(title.waitForExistence(timeout: 15))
     // A preview opens its chat a moment after launch; a tap before that is lost. One asked for
@@ -53,10 +54,9 @@ final class AxoMobileUITests: XCTestCase {
     return waitUntil(timeout) { settled(menu) && menu.frame.minX < 60 }
   }
 
-  /// The account layer, ready to use: the chats pushed aside to the right.
-  private func accountShowing(_ app: XCUIApplication) -> Bool {
-    let chat = app.buttons["New chat"]
-    return waitUntil(5) { settled(chat) && chat.frame.minX > app.windows.firstMatch.frame.width * 0.7 }
+  @MainActor
+  private func machinesShowing(_ app: XCUIApplication) -> Bool {
+    app.navigationBars["Machines"].waitForExistence(timeout: 15) && hittable(app.scrollViews["settings-machines-list"].buttons["Studio"])
   }
 
   /// Waits until `element` is on the screen and has stopped moving, so a tap lands on it.
@@ -106,32 +106,27 @@ final class AxoMobileUITests: XCTestCase {
   }
 
   @MainActor
-  func testAnEdgeSwipeOpensTheChatsAndASecondSwipeTheAccount() {
+  func testAnEdgeSwipeOpensTheChatsAndASecondSwipeStopsThere() {
     let app = launch()
     swipe(app, from: 0.01, to: 0.7)
     XCTAssertTrue(hittable(app.buttons["Ship the remote Workbench"]))
     XCTAssertTrue(hittable(app.buttons["New chat"]))
 
     swipe(app, from: 0.2, to: 0.75)
-    XCTAssertTrue(accountShowing(app))
-    XCTAssertTrue(app.staticTexts["Leandro"].exists, "the account is shown")
-    XCTAssertTrue(app.buttons["Studio"].exists, "and its Macs")
-    XCTAssertTrue(app.buttons["Old iMac"].exists)
-
+    XCTAssertTrue(hittable(app.buttons["Machines"]))
+    XCTAssertTrue(hittable(app.buttons["Ship the remote Workbench"]))
     swipe(app, from: 0.7, to: 0.1)
-    XCTAssertTrue(hittable(app.buttons["Ship the remote Workbench"]), "back to the chats")
-    swipe(app, from: 0.7, to: 0.1)
-    XCTAssertTrue(menuClosed(app), "and closed")
+    XCTAssertTrue(menuClosed(app))
   }
 
   @MainActor
-  func testTheAccountButtonOpensTheAccountAndTheBackButtonReturns() {
+  func testMachinesOpenInSettingsAndClosingReturnsToChats() {
     let app = launch()
     app.buttons["Chats menu"].tapWhereItIs()
-    XCTAssertTrue(hittable(app.buttons["Account and Macs"]))
-    app.buttons["Account and Macs"].tapWhereItIs()
-    XCTAssertTrue(accountShowing(app))
-    app.buttons["Back to chats"].tapWhereItIs()
+    XCTAssertTrue(hittable(app.buttons["Machines"]))
+    app.buttons["Machines"].tapWhereItIs()
+    XCTAssertTrue(machinesShowing(app))
+    app.buttons["Close settings"].tapWhereItIs()
     XCTAssertTrue(hittable(app.buttons["Ship the remote Workbench"]))
   }
 
@@ -147,9 +142,9 @@ final class AxoMobileUITests: XCTestCase {
   @MainActor
   func testAnOfflineMacCannotStartAChatAndAnOnlineOneDoes() {
     let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1"])
-    XCTAssertTrue(accountShowing(app))
-    XCTAssertFalse(app.buttons["Old iMac"].isEnabled)
-    app.buttons["Studio"].tapWhereItIs()
+    XCTAssertTrue(machinesShowing(app))
+    XCTAssertFalse(app.scrollViews["settings-machines-list"].buttons["Old iMac"].isEnabled)
+    app.scrollViews["settings-machines-list"].buttons["Studio"].tapWhereItIs()
     XCTAssertTrue(menuClosed(app))
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "New chat")
   }
@@ -190,19 +185,19 @@ final class AxoMobileUITests: XCTestCase {
   @MainActor
   func testEachMacIsShownAsTheKindOfMacItIs() {
     let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1"])
-    XCTAssertTrue(accountShowing(app))
+    XCTAssertTrue(machinesShowing(app))
     // The Studio says it is a Mac Studio; the old iMac only gives an Intel identifier, which says it.
-    XCTAssertTrue(app.images["host-symbol-macstudio"].waitForExistence(timeout: 5), app.debugDescription)
-    XCTAssertTrue(app.images["host-symbol-desktopcomputer"].exists)
-    XCTAssertFalse(app.images["host-symbol-laptopcomputer"].exists)
+    XCTAssertTrue(app.scrollViews["settings-machines-list"].descendants(matching: .any)["host-symbol-macstudio"].waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertTrue(app.scrollViews["settings-machines-list"].descendants(matching: .any)["host-symbol-desktopcomputer"].exists)
+    XCTAssertFalse(app.scrollViews["settings-machines-list"].descendants(matching: .any)["host-symbol-laptopcomputer"].exists)
     capture(app, named: "hosts-kinds-light")
   }
 
   @MainActor
-  func testAMacIsRenamedFromTheAccountPanel() {
+  func testAMacIsRenamedFromMachines() {
     let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1"])
-    XCTAssertTrue(accountShowing(app))
-    app.buttons["Rename Studio"].tapWhereItIs()
+    XCTAssertTrue(machinesShowing(app))
+    app.scrollViews["settings-machines-list"].buttons["Rename Studio"].tapWhereItIs()
     let alert = app.alerts["Rename Mac"]
     XCTAssertTrue(alert.waitForExistence(timeout: 5))
     let field = alert.textFields.firstMatch
@@ -211,14 +206,15 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertEqual(field.value as? String, "Studio")
     field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 10) + "Leo's Studio")
     alert.buttons["Save"].tap()
-    XCTAssertTrue(app.buttons["Leo's Studio"].waitForExistence(timeout: 5), "the row shows the new name at once")
-    XCTAssertTrue(app.buttons["Rename Leo's Studio"].exists)
+    XCTAssertTrue(app.scrollViews["settings-machines-list"].buttons["Leo's Studio"].waitForExistence(timeout: 5), "the row shows the new name at once")
+    XCTAssertTrue(app.scrollViews["settings-machines-list"].buttons["Rename Leo's Studio"].exists)
   }
 
   @MainActor
-  func testAppsOpenFromTheAccountPanelAndATokenAccountIsAddedAfterARefusal() {
-    let app = launch(["AXO_PHONE_PREVIEW_HOSTS": "1"])
-    XCTAssertTrue(accountShowing(app))
+  func testAppsOpenFromTheSidebarAndATokenAccountIsAddedAfterARefusal() {
+    let app = launch()
+    app.buttons["Chats menu"].tapWhereItIs()
+    XCTAssertTrue(hittable(app.buttons["Apps"]))
     app.buttons["Apps"].tapWhereItIs()
     let gmail = app.buttons["Gmail"]
     XCTAssertTrue(gmail.waitForExistence(timeout: 10))
@@ -503,11 +499,9 @@ final class AxoMobileUITests: XCTestCase {
     let app = launch()
     app.buttons["Chats menu"].tapWhereItIs()
     XCTAssertTrue(hittable(app.buttons["New chat"]))
-    // The menu's button, not the account's under it (which UI tests still find).
-    let settings = app.buttons.matching(NSPredicate(format: "label == 'Settings'")).allElementsBoundByIndex
-      .first { $0.frame.width < 60 && $0.frame.minX >= 0 && $0.frame.maxX < 320 }
-    XCTAssertNotNil(settings)
-    settings?.tapWhereItIs()
+    let settings = app.buttons["Settings"]
+    XCTAssertTrue(hittable(settings))
+    settings.tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
     capture(app, named: "settings-home-light")
     app.buttons["settings-chats"].tapWhereItIs()

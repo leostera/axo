@@ -20,7 +20,8 @@ public struct Attachment: Codable, Equatable, Hashable, Sendable {
   /// The most one prompt carries.
   public static let maxPerPrompt = 8
   /// The most one file may be.
-  public static let maxBytes = 5 * 1024 * 1024 * 1024
+  /// The Watch companion also builds this client with 32-bit Int sizes.
+  public static let maxBytes = Int(clamping: Int64(5) * 1024 * 1024 * 1024)
   public static let singlePutBytes = 100 * 1024 * 1024
   public static let uploadPartBytes = 32 * 1024 * 1024
   public static let sizeLimitMessage = "Files can be at most 5 GiB."

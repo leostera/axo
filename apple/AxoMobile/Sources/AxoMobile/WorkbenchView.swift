@@ -5,16 +5,13 @@ import SwiftUI
 
 private enum WorkbenchDetail { case conversation, apps }
 
-/// The phone's screens, stacked, the bottom first. At rest the conversation covers the rest;
-/// a swipe right shows the chats under it, and another the account and its Macs under those.
-/// A swipe left on the conversation pulls the chat's info in over it from the right.
+/// Swipe right for chats and left for session info.
 private enum Layer: Int, CaseIterable {
-  case account, chats, conversation, info
+  case chats, conversation, info
 
   /// What the strip of this layer, beside the one showing, says it does.
   var edgeName: String {
     switch self {
-    case .account: "Back to account"
     case .chats: "Back to chats"
     case .conversation: "Back to conversation"
     case .info: "Chat info"
@@ -27,30 +24,32 @@ private enum MenuLayout {
   static let contentLeading: CGFloat = 32
   static let contentTrailing: CGFloat = 24
   static let rowInset: CGFloat = 10
-  static let rowTextInset: CGFloat = 22
+  static let rowTextInset: CGFloat = 10
   /// Compact: a long list of chats should fit without scrolling much.
-  static let rowHeight: CGFloat = 34
+  static let rowHeight: CGFloat = 36
   static let selectedRowVerticalInset: CGFloat = 1
   static let sectionTopSpacing: CGFloat = 14
   static let controlSize: CGFloat = 44
 }
 
-/// The phone's whole screen: three layers, the conversation on top of the chats on top of the
-/// account and its Macs (see `Layer` and `LayerStack`).
+/// Phones slide between the session list, conversation and details. Tablets keep the sidebar alongside the chat.
 struct WorkbenchView: View {
   let environment: AppEnvironment
   @State private var workbench: PhoneWorkbench
-  @State private var layer: Layer = PreviewFixture.hostsOpen ? .account : PreviewFixture.menuOpen ? .chats : .conversation
+  @State private var layer: Layer = PreviewFixture.menuOpen ? .chats : .conversation
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @State private var splitVisibility: NavigationSplitViewVisibility = .all
-  @State private var sidebarShowsHosts = PreviewFixture.hostsOpen
+  @State private var directory: DirectoryPage?
+  @State private var pendingPairing = false
+  @State private var pendingAction: MobileRowAction?
+  @State private var action: MobileRowAction?
   @State private var showingInfo = false
   @State private var detail: WorkbenchDetail = .conversation
   @State private var appsPath: [AppsRoute] = []
-  /// Settings, open on its first page or on Apps (the account panel's Apps row).
+  /// Settings may open directly to Machines or Apps.
   @State private var settings: SettingsView.Opening? =
-    PreviewFixture.appsOpen ? nil : PreviewFixture.settingsOpen ? .settings : nil
+    PreviewFixture.hostsOpen ? .machines : PreviewFixture.settingsOpen ? .settings : nil
   /// Settings › Apps: what the account's Sessions can use.
   @State private var apps: AppsModel
   @State private var showingRequests = false
@@ -78,7 +77,6 @@ struct WorkbenchView: View {
   /// Whether Earlier is folded away, and whether it shows past its limit. Not kept: each launch
   /// starts as Settings › Chats says.
   @State private var earlierFolded: Bool?
-  @State private var showingAllEarlier = false
   /// Voice prompting, one dictation at a time for the whole app.
   @State private var voice = Dictation.makeVoicePrompt()
   /// Downloads the pictures tools came back with that are kept in the account's assets.
@@ -113,7 +111,7 @@ struct WorkbenchView: View {
     pairingIssuer = client
     _apps = State(initialValue: AppsModel(service: AppsClient(endpoint: endpoint, tokens: account.tokens)))
     // One socket for the whole account, as this install's client (RFD0018).
-    let feed = AccountConnection(endpoint: endpoint, clientID: .installed(), tokens: account.tokens)
+    let feed = AccountConnection(endpoint: endpoint, clientID: .installed(), tokens: account.tokens, prefetchProjects: true)
     // Photos and files go to the account's assets before the message that carries them (RFD0030).
     let assets = AssetsClient(endpoint: endpoint, tokens: account.tokens)
     assetLoader = AssetLoader { hex in try await assets.download(hex: hex) }
@@ -150,7 +148,7 @@ struct WorkbenchView: View {
     Group {
       if horizontalSizeClass == .regular {
         NavigationSplitView(columnVisibility: $splitVisibility) {
-          WorkbenchSidebarPager(showingHosts: $sidebarShowsHosts, chats: sidebar, hosts: accountLayer)
+          sidebar
           .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 340)
           .toolbar(.hidden, for: .navigationBar)
         } detail: {
@@ -164,7 +162,7 @@ struct WorkbenchView: View {
             home: Layer.conversation.rawValue,
             edgeNames: Layer.allCases.map(\.edgeName),
             layers: [
-              AnyView(accountLayer), AnyView(sidebar), AnyView(conversation),
+              AnyView(sidebar), AnyView(conversation),
               AnyView(SessionInfoPanel(workbench: workbench.current, session: currentSession)
                 .layerBar(edge: .top) {
                   HStack {
@@ -187,6 +185,29 @@ struct WorkbenchView: View {
     }
     .background(ChatColors.background.ignoresSafeArea())
     .environment(\.assetLoader, assetLoader)
+    .environment(\.openProjectDirectory, { directory = .project($0) })
+    .environment(\.sessionAction, { action = $0 })
+    .sheet(item: $directory, onDismiss: {
+      if let pendingAction { action = pendingAction; self.pendingAction = nil }
+    }) { page in
+      MobileDirectory(workbench: workbench, prefs: chatPrefs, page: page) {
+        directory = nil
+        show(.conversation)
+      }
+      .environment(\.sessionAction, { choice in
+        pendingAction = choice
+        directory = nil
+      })
+    }
+    .sheet(item: $action) { choice in
+      SessionActionSheet(workbench: workbench, action: choice) { show(.conversation) }
+    }
+    .onChange(of: workbench.branches.replacement) { _, replacement in
+      if let replacement, chatPrefs.pins.contains(replacement.old) {
+        chatPrefs.togglePin(replacement.old)
+        if !chatPrefs.pins.contains(replacement.new) { chatPrefs.togglePin(replacement.new) }
+      }
+    }
     .sheet(isPresented: $showingRequests) {
       RequestsInbox(phone: workbench) { host, session in
         workbench.select(host: host, session: session)
@@ -268,7 +289,7 @@ struct WorkbenchView: View {
     .preferredColorScheme(appearance.colorScheme)
     .tint(accentColor.color)
     .sheet(isPresented: $showingSearch) {
-      SessionSearchView(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:)) { host, session in
+      SessionSearchView(workbench: workbench) { host, session in
         workbench.select(host: host.hostId, session: session.sessionId)
         show(.conversation)
       }
@@ -278,8 +299,15 @@ struct WorkbenchView: View {
         issuer: pairingIssuer, hosts: workbench.hosts, origin: environment.endpoint.origin,
         refresh: { await workbench.refresh() })
     }
-    .sheet(item: $settings) { opening in
-      SettingsView(account: environment.account, hosts: workbench.hosts, apps: apps, chatList: chatPrefs, opening: opening,
+    .sheet(item: $settings, onDismiss: {
+      if pendingPairing { pendingPairing = false; showingPairing = true }
+    }) { opening in
+      SettingsView(account: environment.account, hosts: workbench.hosts, apps: apps, chatList: chatPrefs,
+        workbench: workbench, pair: { pendingPairing = true; settings = nil }, startChat: { host in
+          settings = nil
+          workbench.select(host: host, session: nil)
+          show(.conversation)
+        }, opening: opening,
         openAppsInWorkbench: usesAppsPane ? { openApps() } : nil) {
         let revision = environment.account.credentialRevision
         Task {
@@ -394,7 +422,7 @@ struct WorkbenchView: View {
 
   private var focusObservation: FocusObservation {
     guard scenePhase == .active, conversationIsVisible, settings == nil,
-      !showingSearch, !showingRequests, !showingPairing,
+      directory == nil, !showingSearch, !showingRequests, !showingPairing,
       let selection = workbench.selection,
       let entry = ChatMenu.recent(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:)).first(where: {
         $0.host.hostId == selection.host && $0.session.sessionId == selection.session
@@ -462,6 +490,9 @@ struct WorkbenchView: View {
     guard await workbench.openNotification(route) else { notificationUnavailable = true; return }
     showingRequests = false
     showingSearch = false
+    pendingAction = nil
+    directory = nil
+    action = nil
     showingPairing = false
     settings = nil
     showingInfo = false
@@ -518,6 +549,8 @@ struct WorkbenchView: View {
     // than a menu of chat names needs.
     return ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
+        navigationRows
+        pinnedProjects
         if case .failed(let message) = workbench.hosts.phase {
           Text(message).font(.caption).foregroundStyle(.orange)
             .padding(.horizontal, MenuLayout.rowInset + MenuLayout.rowTextInset)
@@ -554,9 +587,9 @@ struct WorkbenchView: View {
   /// Earlier (see `ChatGrouping`), each with how long ago it was active.
   private func liveGroups(now: Date) -> [ChatGroupSection] {
     ChatGrouping.sections(
-      ChatMenu.recent(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:)),
+      workbench.projects.sidebar(menuEntries, pins: chatPrefs.pins),
       pins: chatPrefs.pins, seen: chatPrefs.seen, now: Int64(now.timeIntervalSince1970),
-      settings: chatPrefs.settings,
+      settings: chatPrefs.settings, asking: Set(workbench.questions.map { $0.elicitation.sessionId }),
       keepingActive: activityFocus.viewed == focusObservation.key ? activityFocus.keepingActive : nil)
   }
 
@@ -587,16 +620,14 @@ struct WorkbenchView: View {
     var items: [GroupedItem] = []
     for section in groups {
       let folded = section.group == .earlier && (earlierFolded ?? settings.earlierCollapsed)
-      if settings.showsGroupTitles || section.group == .earlier {
+      if (settings.showsGroupTitles || section.group == .earlier) && (section.group != .pinned || pinned.isEmpty) {
         items.append(.header(section, folded: folded, first: section.id == groups.first?.id))
       }
-      let limit = section.group == .earlier && !showingAllEarlier ? settings.earlierLimit : nil
+      let limit = section.group == .earlier ? min(50, settings.earlierLimit ?? 50) : nil
       let visible = ChatGrouping.visible(section.chats, folded: folded, limit: limit, keeping: selectedChatKey)
       items += visible.map { .chat($0, pinned: section.group == .pinned) }
       if !folded, limit != nil, section.chats.count > visible.count {
-        items.append(.more("Show \(section.chats.count - visible.count) more", showAll: true))
-      } else if !folded, section.group == .earlier, showingAllEarlier, let limit = settings.earlierLimit, section.chats.count > limit {
-        items.append(.more("Show fewer", showAll: false))
+        items.append(.more("Show all", showAll: true))
       }
     }
     return items
@@ -607,7 +638,7 @@ struct WorkbenchView: View {
       switch item {
       case .header(let section, let folded, let first): groupHeader(section, folded: folded, first: first)
       case .chat(let entry, let pinned): chatRow(entry, pinned: pinned)
-      case .more(let title, let showAll): showMoreButton(title) { showingAllEarlier = showAll }
+      case .more(let title, _): showMoreButton(title) { directory = .sessions }
       }
     }
     // A sidebar update replaces/moves complete rows, never animates indicators between them.
@@ -709,6 +740,8 @@ struct WorkbenchView: View {
     .buttonStyle(.layerRow)
     .padding(.horizontal, MenuLayout.rowInset)
     .contextMenu {
+      Button("Move to project", systemImage: "folder") { directory = .move([entry.projectRef]) }
+      SessionActions(workbench: workbench, entry: entry)
       Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.slash" : "pin") {
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
           chatPrefs.togglePin(entry.session.sessionId)
@@ -723,27 +756,6 @@ struct WorkbenchView: View {
     ChatMenu.recent(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:))
   }
 
-  /// The account and its Macs, under the chats.
-  private var accountLayer: some View {
-    HostsPanel(
-      hosts: workbench.hosts,
-      openHost: detail == .apps ? nil : workbench.current?.reference.hostId,
-      chatsOf: { workbench.sessions(of: $0).filter { $0.hasAgent != false }.count },
-      newChat: { host in
-        workbench.select(host: host.hostId, session: nil)
-        show(.conversation)
-      },
-      rename: { host, name in await workbench.renameHost(host.hostId, to: name) },
-      pair: { showingPairing = true },
-      showApps: openApps,
-      showSettings: { settings = .settings },
-      refresh: { await workbench.refresh() },
-      requests: detail == .conversation && horizontalSizeClass != .regular && layer == .account
-        ? RequestsBell(phone: workbench, open: { showingRequests = true }) : nil,
-      appsSelected: detail == .apps,
-      backToChats: horizontalSizeClass == .regular ? { sidebarShowsHosts = false } : nil)
-  }
-
   /// Moves the stack to `layer`, as a swipe would.
   private func show(_ layer: Layer) {
     if layer == .conversation {
@@ -751,84 +763,123 @@ struct WorkbenchView: View {
       appsPath = []
       if let currentSession { chatPrefs.markSeen(currentSession) }
     }
-    if horizontalSizeClass == .regular, layer == .account || layer == .chats {
-      withAnimation(reduceMotion ? nil : .snappy) { sidebarShowsHosts = layer == .account }
-      return
-    }
+    if horizontalSizeClass == .regular, layer == .chats { return }
     withAnimation(reduceMotion ? nil : .interpolatingSpring(duration: 0.42, bounce: 0.08)) { self.layer = layer }
   }
 
   private var menuHeader: some View {
-    HStack(spacing: 6) {
-      OwnMascotView(loading: workbench.hosts.phase == .loading)
-        .frame(maxWidth: 34).frame(height: 34)
-      Spacer(minLength: 0)
-      // The account and its Macs are also one more swipe to the right.
-      Button {
-        show(.account)
-      } label: {
-        Image(systemName: "person.crop.circle")
-          .font(.system(size: 20, weight: .medium))
-          .frame(width: 44, height: 44)
+    HStack(spacing: 8) {
+      OwnMascotView(loading: workbench.hosts.phase == .loading).frame(width: 34, height: 32)
+      Text("Axo").font(.headline)
+      Spacer()
+      markAllRead
+    }.padding(.horizontal, 18)
+  }
+
+  private func navRow(_ name: String, _ icon: String, count: Int = 0, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 11) {
+        Image(systemName: icon).foregroundStyle(.secondary).frame(width: 18)
+        Text(name)
+        Spacer()
+        if count > 0 {
+          Text("\(count)").font(.caption.weight(.medium)).padding(.horizontal, 7).padding(.vertical, 2)
+            .background(.secondary.opacity(0.12), in: Capsule())
+        }
+      }.font(.callout).frame(minHeight: 37).padding(.horizontal, 10).contentShape(Rectangle())
+    }.buttonStyle(.layerRow).padding(.horizontal, 10)
+  }
+
+  private var navigationRows: some View {
+    Group {
+      navRow("New chat", "square.and.pencil") { workbench.beginNewChat(); show(.conversation) }
+        .keyboardShortcut("n", modifiers: .command)
+      navRow("Search", "magnifyingglass") { showingSearch = true }
+        .accessibilityLabel("Search chats").keyboardShortcut("k", modifiers: .command)
+      navRow("Projects", "folder") { directory = .projects }
+      navRow("Sessions", "rectangle.stack") { directory = .sessions }
+      navRow("Requests", "tray", count: workbench.questions.count) { showingRequests = true }
+        .accessibilityLabel("Requests")
+      navRow("Apps", "square.grid.2x2", action: openApps)
+    }
+  }
+
+  private var pinned: [AccountProject] {
+    workbench.projects.projects.filter { $0.pinned && !$0.archived }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+  }
+
+  @ViewBuilder private var pinnedProjects: some View {
+    if !pinned.isEmpty {
+      let grouped = Dictionary(grouping: menuEntries) { workbench.projects.project(of: $0.projectRef)?.id }
+      if chatPrefs.settings.showsGroupTitles {
+        Text("Pinned").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+          .padding(.leading, 20).padding(.top, 16).padding(.bottom, 3)
       }
-      .accessibilityLabel("Account and \(HostPresentation.collectionName(workbench.hosts.hosts))")
-      Button {
-        showingSearch = true
-      } label: {
-        Image(systemName: "magnifyingglass")
-          .font(.system(size: 19, weight: .medium))
-          .frame(width: 44, height: 44)
-      }
-      .accessibilityLabel("Search chats")
-      .keyboardShortcut("k", modifiers: .command)
-      if detail == .conversation, horizontalSizeClass != .regular, layer == .chats {
-        RequestsBell(phone: workbench, open: { showingRequests = true })
+      ForEach(pinned) { project in
+        let rows = grouped[project.id] ?? []
+        let needs = rows.filter { $0.session.status == .needsAttention || !workbench.questions(in: $0.session.sessionId).isEmpty }.count
+        let busy = rows.filter { $0.session.status == .working }.count
+        Button {
+          workbench.openCoordinator(project)
+          show(.conversation)
+        } label: {
+          HStack(spacing: 10) {
+            Image(systemName: project.icon.symbol).frame(width: 18).foregroundStyle(project.icon.color)
+            Text(project.name).lineLimit(1)
+            Spacer()
+            SessionMarker(busy: busy > 0, needs: needs > 0, unread: rows.contains { chatPrefs.seen.isUnseen($0.session) })
+            Text("\(needs > 0 ? needs : busy > 0 ? busy : rows.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          }
+          .font(.callout).padding(.horizontal, 10).frame(minHeight: 35).contentShape(Rectangle())
+          .background(workbench.selectedProject?.id == project.id ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 9))
+        }.buttonStyle(.layerRow).padding(.horizontal, 10)
+        .contextMenu {
+          Button("Sessions", systemImage: "rectangle.stack") { directory = .project(project.id) }
+          Button("Unpin", systemImage: "pin.slash") {
+            guard let revision = workbench.projects.revision else { return }
+            var updated = project
+            updated.pinned = false
+            Task { _ = await workbench.updateProjects(.update(updated, revision: revision)) }
+          }
+        }
       }
     }
-    .buttonStyle(.plain)
-    .padding(.leading, 16)
-    .padding(.trailing, 12)
   }
 
   private var menuFooter: some View {
-    HStack(spacing: 16) {
-      Button {
-        workbench.beginNewChat()
-        show(.conversation)
-      } label: {
-        Label("Chat", systemImage: "square.and.pencil")
-          .font(.headline)
-          .frame(minHeight: MenuLayout.controlSize)
-          .padding(.horizontal, 11)
-          .background(Color.primary, in: Capsule())
-          .foregroundStyle(ChatColors.background)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("New chat")
-      .keyboardShortcut("n", modifiers: .command)
-
-      Spacer(minLength: 0)
-
-      markAllRead
-
-      Button {
-        settings = .settings
-      } label: {
-        Image(systemName: "gearshape")
-          .font(.system(size: 19, weight: .medium))
-          .floatingCircle(diameter: MenuLayout.controlSize)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Settings")
-    }
-    .buttonStyle(.plain)
-    .padding(.leading, UIDevice.current.userInterfaceIdiom == .pad ? 12 : MenuLayout.contentLeading)
-    .padding(.trailing, UIDevice.current.userInterfaceIdiom == .pad ? 12 : MenuLayout.contentTrailing)
-    .padding(.top, 10)
+    let profile = workbench.hosts.signedIn?.profile
+    let name = profile?.name ?? profile?.email ?? "Account"
+    return HStack(spacing: 12) {
+      Button { settings = .machines } label: {
+        HStack(spacing: 10) {
+          Text(name.prefix(1).uppercased()).font(.caption.bold()).foregroundStyle(.white)
+            .frame(width: 28, height: 28).background(.teal, in: Circle())
+          Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
+          Spacer()
+          Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
+        }.contentShape(Rectangle())
+      }.frame(minHeight: 44).accessibilityLabel("Machines").accessibilityValue(name)
+      Button { settings = .settings } label: {
+        Image(systemName: "gearshape").frame(width: 40, height: 44)
+      }.accessibilityLabel("Settings")
+    }.buttonStyle(.plain).padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 4)
   }
 }
 
-/// A chat in the menu: its name, with a filled row behind the open one.
+struct SessionMarker: View {
+  let busy: Bool
+  let needs: Bool
+  let unread: Bool
+  var body: some View {
+    if busy {
+      ProgressView().controlSize(.mini).tint(needs ? .red : unread ? .blue : .secondary)
+        .accessibilityLabel(needs ? "Working, needs your attention" : "Working")
+    } else if needs || unread {
+      Circle().fill(needs ? Color.red : .blue).frame(width: 8, height: 8)
+    }
+  }
+}
+
 private struct SessionRow: View {
   let workbench: PhoneWorkbench
   let selection: PhoneWorkbench.Selection
@@ -854,37 +905,19 @@ private struct SessionRow: View {
 
   var body: some View {
     HStack(spacing: 8) {
-      if unseen?.showsDot == true {
-        Circle().fill(Color.accentColor).frame(width: 6, height: 6).accessibilityHidden(true)
-      }
       Text(name)
         .font(.callout.weight(unseen?.showsBold == true ? .semibold : .regular))
         .lineLimit(1)
         .layoutPriority(1)
       Spacer(minLength: 0)
-      if let hostLabel {
-        Text(hostLabel)
-          .font(.caption)
-          .foregroundStyle(.tertiary)
-          .lineLimit(1)
-      }
-      SessionStatusDot(status: shownStatus)
-        .id(selection)
-      if let lastActive {
-        // Ages only need to move once a minute.
+      let working = status == .working || status == .starting ||
+        (isSelected && selection.session.map { workbench.current?.chat($0).transcript?.activity == .working } == true)
+      if working || shownStatus == .needsAttention || unseen?.showsDot == true {
+        SessionMarker(busy: working, needs: shownStatus == .needsAttention, unread: unseen?.showsDot == true)
+      } else if let lastActive {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-          Text(ChatMenu.age(of: lastActive, now: context.date))
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.tertiary)
-            .fixedSize()
+          Text(ChatMenu.age(of: lastActive, now: context.date)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
-      }
-      if pinned {
-        Image(systemName: "pin.fill")
-          .font(.system(size: 10, weight: .semibold))
-          .foregroundStyle(.tertiary)
-          .rotationEffect(.degrees(45))
-          .accessibilityHidden(true)
       }
     }
       .padding(.horizontal, MenuLayout.rowTextInset)
@@ -939,239 +972,6 @@ private struct SessionStatusDot: View {
   }
 }
 
-/// Under the chats: who is signed in, and their Macs.
-private struct HostsPanel: View {
-  let hosts: HostsModel
-  let openHost: UUID?
-  let chatsOf: (RemoteHost) -> Int
-  let newChat: (RemoteHost) -> Void
-  /// Names a Mac for the account; says why it could not, or nil once saved.
-  let rename: (RemoteHost, String) async -> String?
-  let pair: () -> Void
-  let showApps: () -> Void
-  let showSettings: () -> Void
-  let refresh: () async -> Void
-  let requests: RequestsBell?
-  var appsSelected = false
-  var backToChats: (() -> Void)? = nil
-
-  /// The Mac being named, and the name typed so far.
-  @State private var renaming: RemoteHost?
-  @State private var newName = ""
-  @State private var renameFailure: String?
-
-  var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 0) {
-        account
-          .padding(.horizontal, MenuLayout.rowInset + MenuLayout.rowTextInset)
-          .padding(.top, 18).padding(.bottom, 22)
-        Text(HostPresentation.collectionName(hosts.hosts))
-          .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-          .padding(.leading, MenuLayout.rowInset + MenuLayout.rowTextInset)
-          .padding(.bottom, 4)
-          .accessibilityAddTraits(.isHeader)
-        if hosts.hosts.isEmpty {
-          Text(hosts.phase == .loading ? "Loading…" : "No hosts yet. Pair one to chat with it from here.")
-            .font(.callout).foregroundStyle(.secondary)
-            .padding(.horizontal, MenuLayout.rowInset + MenuLayout.rowTextInset)
-        }
-        ForEach(hosts.hosts, id: \.hostId) { host in
-          HStack(spacing: 0) {
-            Button { newChat(host) } label: { HostRow(host: host, chats: chatsOf(host), isOpen: host.hostId == openHost) }
-              .buttonStyle(.layerRow)
-              .disabled(host.status != .online)
-              .accessibilityHint(host.status == .online ? "Starts a new chat on this Mac" : "")
-            // The network's name for a Mac is rarely what anyone calls it. An offline Mac can be
-            // named too: the name is the account's, not the Mac's.
-            Button {
-              newName = host.label
-              renaming = host
-            } label: {
-              Image(systemName: "pencil")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 40, height: 52)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Rename \(host.label)")
-          }
-          .padding(.horizontal, MenuLayout.rowInset)
-        }
-        Text("Apps")
-          .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-          .padding(.leading, MenuLayout.rowInset + MenuLayout.rowTextInset)
-          .padding(.top, 22).padding(.bottom, 4)
-          .accessibilityAddTraits(.isHeader)
-        Button(action: showApps) {
-          HStack(spacing: 12) {
-            Image(systemName: "powerplug").font(.system(size: 17)).frame(width: 26)
-            VStack(alignment: .leading, spacing: 1) {
-              Text("Apps").font(.callout)
-              Text("Gmail, GitHub, MCP servers and more").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-          }
-          .padding(.horizontal, MenuLayout.rowTextInset - 8)
-          .frame(height: 52)
-          .contentShape(Rectangle())
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel("Apps")
-          .accessibilityAddTraits(appsSelected ? .isSelected : [])
-          .background {
-            if appsSelected {
-              RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.06))
-            }
-          }
-        }
-        .buttonStyle(.layerRow)
-        .padding(.horizontal, MenuLayout.rowInset)
-      }
-      .padding(.bottom, 12)
-    }
-    .scrollIndicators(.hidden)
-    .softLayerEdges()
-    .accessibilityIdentifier("hosts-panel")
-    .refreshable { await Task { await refresh() }.value }
-    .alert(
-      renaming.map { HostPresentation.isKnownMac($0) ? "Rename Mac" : "Rename host" } ?? "Rename host",
-      isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
-      presenting: renaming
-    ) { host in
-      TextField("Name", text: $newName)
-        .accessibilityIdentifier("mac-name")
-      Button("Save") {
-        let name = String(newName.prefix(64))
-        Task { renameFailure = await rename(host, name) }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: { _ in
-      Text("Shown on every device of this account. Leave it empty for the machine’s own name.")
-    }
-    .alert(
-      "Could not rename",
-      isPresented: Binding(get: { renameFailure != nil }, set: { if !$0 { renameFailure = nil } })
-    ) {
-      Button("OK", role: .cancel) {}
-    } message: {
-      Text(renameFailure ?? "")
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(ChatColors.background.ignoresSafeArea())
-    .layerBar(edge: .top) {
-      // Conversations are to the right, both in the compact layers and the iPad sidebar.
-      HStack {
-        Text(backToChats == nil ? "Account" : HostPresentation.collectionName(hosts.hosts)).font(.title3.weight(.semibold))
-          .accessibilityAddTraits(.isHeader)
-        Spacer(minLength: 0)
-        if let requests { requests }
-        if let backToChats {
-          Button(action: backToChats) {
-            Image(systemName: "chevron.right").frame(width: 44, height: 44)
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Back to chats")
-        }
-      }
-      .frame(minHeight: 44)
-      .padding(.leading, MenuLayout.contentLeading)
-      .padding(.trailing, 12)
-    }
-    .layerBar(edge: .bottom) {
-      HStack(spacing: 16) {
-        // Where the chats have their Chat button: the way to add what this layer lists.
-        Button(action: pair) {
-          Label(HostPresentation.collectionName(hosts.hosts) == "Macs" ? "Pair a Mac" : "Pair a host", systemImage: "plus")
-            .font(.headline)
-            .frame(minHeight: MenuLayout.controlSize)
-            .padding(.horizontal, 11)
-            .background(Color.primary, in: Capsule())
-            .foregroundStyle(ChatColors.background)
-        }
-        .accessibilityLabel(HostPresentation.collectionName(hosts.hosts) == "Macs" ? "Pair a Mac" : "Pair a host")
-        Spacer(minLength: 0)
-        Button(action: showSettings) {
-          Image(systemName: "gearshape")
-            .font(.system(size: 19, weight: .medium))
-            .floatingCircle(diameter: MenuLayout.controlSize)
-        }
-        .accessibilityLabel("Settings")
-      }
-      .buttonStyle(.plain)
-      .padding(.leading, UIDevice.current.userInterfaceIdiom == .pad ? 12 : MenuLayout.contentLeading)
-      .padding(.trailing, UIDevice.current.userInterfaceIdiom == .pad ? 12 : MenuLayout.contentTrailing)
-      .padding(.top, 10)
-    }
-  }
-
-  @ViewBuilder private var account: some View {
-    let profile = hosts.signedIn?.profile
-    HStack(spacing: 14) {
-      Text(initials(profile))
-        .font(.headline)
-        .frame(width: 46, height: 46)
-        .background(Color.primary.opacity(0.1), in: Circle())
-      VStack(alignment: .leading, spacing: 2) {
-        Text(profile?.name ?? profile?.email ?? "Signed in").font(.headline).lineLimit(1)
-        if let email = profile?.email, profile?.name != nil {
-          Text(email).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-        }
-        Text("Signed in with Cloudflare").font(.caption).foregroundStyle(.secondary)
-      }
-    }
-    .accessibilityElement(children: .combine)
-  }
-
-  private func initials(_ profile: SignedInAccount.Profile?) -> String {
-    let source = profile?.name ?? profile?.email ?? "?"
-    let words = source.split(whereSeparator: { $0 == " " || $0 == "@" || $0 == "." })
-    return String(words.prefix(2).compactMap(\.first)).uppercased()
-  }
-}
-
-private struct HostRow: View {
-  let host: RemoteHost
-  let chats: Int
-  let isOpen: Bool
-
-  var body: some View {
-    HStack(spacing: 12) {
-      HostIcon(host: host)
-        .frame(width: 20, height: 20)
-        .foregroundStyle(host.status == .online ? Color.primary : Color.secondary)
-        .frame(width: 26)
-      VStack(alignment: .leading, spacing: 1) {
-        Text(host.label).font(.callout.weight(isOpen ? .semibold : .regular)).lineLimit(1)
-        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-      }
-      Spacer(minLength: 0)
-      Circle().fill(host.status == .online ? Color.green : Color.secondary.opacity(0.5)).frame(width: 8, height: 8)
-    }
-    .padding(.horizontal, MenuLayout.rowTextInset - 8)
-    .frame(height: 52)
-    .background {
-      if isOpen {
-        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.06))
-      }
-    }
-    .contentShape(Rectangle())
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(host.label)
-    .accessibilityValue("\(host.status == .online ? "Online" : "Offline"), \(detail)")
-  }
-
-  private var detail: String {
-    let count = chats == 1 ? "1 chat" : "\(chats) chats"
-    guard host.status != .online else { return count }
-    let seen = (try? Date(host.lastSeenAt, strategy: .iso8601)).map {
-      "last seen " + $0.formatted(.relative(presentation: .named))
-    }
-    return [count, seen ?? "offline"].joined(separator: " · ")
-  }
-}
-
 extension ClientID {
   /// This install's client id: made once and kept, so a reconnect replaces this phone's socket
   /// instead of adding one.
@@ -1207,11 +1007,13 @@ extension ClientID {
     private let lock = NSLock()
     /// Each chat's last cursor, for the records written here.
     private var cursors: [String: Int] = [:]
+    private var followUps: [String: PreviewQueue] = [:]
 
     init() { (messages, sink) = AsyncStream.makeStream() }
 
     /// A prompt to a working chat, written to its log as queued.
     private func queue(_ params: [String: Any]?) -> Bool {
+      if lock.withLock({ previewProjects.acceptsPrompt(params) }) { return true }
       // The first chat is the one listed as working.
       guard let params, let session = params["sessionId"] as? String, let id = SessionID(rawValue: session),
         PreviewFixture.number(of: id) == 1
@@ -1248,6 +1050,7 @@ extension ClientID {
       }
     }
 
+    private var previewProjects = PreviewProjects()
     private var agentChecks = 0
 
     private func notify(_ method: String, _ params: [String: Any]) {
@@ -1271,8 +1074,19 @@ extension ClientID {
           }
         case "axo.client.session.open":
           (params?["sessionId"] as? String).flatMap(SessionID.init(rawValue:)).map(PreviewFixture.opened(_:))
+        case "axo.client.projects.v2":
+          lock.withLock { previewProjects.respond(params ?? [:]) }
+        case "axo.client.branches":
+          params?["op"] as? String == "list" ? #"{"revision":0,"entries":[]}"# : nil
+        case "axo.client.queue":
+          lock.withLock {
+            guard let params, let id = params["sessionId"] as? String else { return nil }
+            return followUps[id, default: PreviewQueue()].respond(params)
+          }
         case "axo.client.command":
           switch params?["method"] as? String {
+          case "axo.remote.session.create":
+            lock.withLock { previewProjects.createSession(params?["params"] as? [String: Any]) }
           case "axo.remote.session.key": #"{"accepted":true}"#
           case "axo.remote.session.stop": #"{"stopped":true}"#
           case "axo.remote.session.prompt": queue(params?["params"] as? [String: Any]) ? #"{"accepted":true}"# : nil

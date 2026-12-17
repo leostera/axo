@@ -227,6 +227,11 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
   /// A reply's pieces, by when Pi wrote it and their place in it: the same while the reply is
   /// written and once it is recorded, so the conversation carries it from one to the other.
   public var replyKey: String?
+  /// The same durable record can produce several visible pieces. Only its last piece gets a trail.
+  public fileprivate(set) var checkpoint: BranchPoint?
+  public fileprivate(set) var endsRecord = false
+  public fileprivate(set) var canEdit = false
+  public fileprivate(set) var skill: String?
 
   /// Who this message is to the conversation on screen: the reply it is part of, or its record.
   public var key: String { replyKey ?? id }
@@ -502,6 +507,7 @@ public struct ChatTranscript: Equatable, Sendable {
     if role == "assistant", let warning = Self.limitWarning(of: message) {
       recorded.append(Piece(role: .warning, text: warning, tool: nil))
     }
+    let editable = role == "user" && Self.editableContent(message["content"])
     for (index, piece) in recorded.enumerated() {
       var tool = piece.tool
       if let callID = tool?.callID {
@@ -513,7 +519,9 @@ public struct ChatTranscript: Equatable, Sendable {
           blocks: piece.role == .assistant || piece.role == .thinking ? MarkdownBlocks.parse(piece.text) : [],
           timestamp: timestamp, tool: tool, images: piece.images,
           replyKey: role == "assistant"
-            ? ChatMessage.replyKey(timestamp: timestamp, index: index) : index == 0 ? promptKey : promptKey.map { "\($0)#\(index)" }))
+            ? ChatMessage.replyKey(timestamp: timestamp, index: index) : index == 0 ? promptKey : promptKey.map { "\($0)#\(index)" },
+          checkpoint: BranchPoint(cursor: record.cursor, hash: record.hash), endsRecord: index == recorded.count - 1,
+          canEdit: editable, skill: piece.skill))
     }
   }
 
@@ -593,6 +601,14 @@ public struct ChatTranscript: Equatable, Sendable {
     let text: String
     var tool: ToolActivity?
     var images: [ChatImage] = []
+    var skill: String?
+  }
+
+  private static func editableContent(_ content: JSONValue?) -> Bool {
+    guard content?.stringValue != nil || content?.arrayValue?.allSatisfy({
+      $0["type"]?.stringValue == "text" && $0["text"]?.stringValue != nil
+    }) == true else { return false }
+    return !visibleText(content).contains("axo-asset:sha256:")
   }
 
   /// What the person said, with the lines pi-axo adds for a prompt's attachments (RFD0030) made
@@ -619,7 +635,10 @@ public struct ChatTranscript: Equatable, Sendable {
     case "user":
       let text = attachmentsShown(visibleText(content))
       let images = Self.images(in: content)
-      return text.isEmpty && images.isEmpty ? [] : [Piece(role: .user, text: text, tool: nil, images: images)]
+      let expanded = SkillMentions.expanded(text)
+      return text.isEmpty && images.isEmpty ? [] : [
+        Piece(role: .user, text: expanded?.prompt ?? text, tool: nil, images: images, skill: expanded?.name)
+      ]
     case "assistant":
       var pieces = assistantBlocks(content)
       // Some events list the calls apart from the content.

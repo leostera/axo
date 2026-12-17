@@ -24,13 +24,15 @@ public final class AccountConnection: Sendable {
   private let tasks: [Task<Void, Never>]
 
   /// `hosts` opens a socket on a host's HostDO; without it the connection speaks protocol 2 only.
-  public init(transport: any AxoTransport, clientID: ClientID, hosts: (@Sendable (UUID) -> any AxoTransport)? = nil) {
+  public init(transport: any AxoTransport, clientID: ClientID, hosts: (@Sendable (UUID) -> any AxoTransport)? = nil,
+    prefetchProjects: Bool = false
+  ) {
     let (events, sink) = AsyncStream<AccountEvent>.makeStream(bufferingPolicy: .bufferingNewest(4096))
     let (lost, lossSink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     self.events = events
     connectionLost = lost
     let (ends, endSink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    let router = Router(clientID: clientID, hosts: hosts, events: sink, endConnection: endSink)
+    let router = Router(clientID: clientID, hosts: hosts, events: sink, endConnection: endSink, prefetchProjects: prefetchProjects)
     self.router = router
     let rpc = JSONRPCConnection(transport: transport) { connection in
       try await router.hello(on: connection)
@@ -54,7 +56,7 @@ public final class AccountConnection: Sendable {
   }
 
   public convenience init(endpoint: RelayEndpoint = .production, clientID: ClientID, tokens: any SessionTokenProvider,
-    transport: AccountTransportMode = .platformDefault
+    transport: AccountTransportMode = .platformDefault, prefetchProjects: Bool = false
   ) {
     switch transport {
     case .https:
@@ -66,7 +68,7 @@ public final class AccountConnection: Sendable {
         hosts: { host in
           RelayWebSocketTransport(
             endpoint: endpoint, clientID: clientID, tokens: tokens, url: endpoint.hostClientSocketURL(host: host, clientID: clientID))
-        })
+        }, prefetchProjects: prefetchProjects)
     }
   }
 
@@ -161,6 +163,22 @@ public final class AccountConnection: Sendable {
       timeout: .seconds(20))
   }
 
+  public func projects(_ request: ProjectRequest) async throws -> ProjectSnapshot {
+    try await connect()
+    if let snapshot = try await router.prefetchedProjects(for: request) { return snapshot }
+    return try await rpc.call("axo.client.projects.v2", params: request, timeout: .seconds(20))
+  }
+
+  public func queue(_ request: AccountQueueRequest) async throws -> AccountQueueSnapshot {
+    try await connection(for: request.hostId).call("axo.client.queue", params: request, timeout: .seconds(30))
+  }
+
+  public func branches(_ request: BranchRequest) async throws -> BranchSnapshot {
+    let connection = try await connection(for: request.hostId)
+    if case .change = request { await router.invalidateProjects() }
+    return try await connection.call("axo.client.branches", params: request, timeout: .seconds(90))
+  }
+
   // MARK: - Routing
 
   /// Runs `body`, again once if the cloud just refused protocol 3: the next connection speaks 2.
@@ -224,13 +242,16 @@ private actor Router {
   private var links: [UUID: Link] = [:]
   private var opened: [SessionID: UUID] = [:]
   private var lastConnection: UInt64 = 0
+  private let prefetchProjects: Bool
+  private var projectRead: Task<ProjectSnapshot, Error>?
 
   init(
     clientID: ClientID, hosts: (@Sendable (UUID) -> any AxoTransport)?, events: AsyncStream<AccountEvent>.Continuation,
-    endConnection: AsyncStream<Void>.Continuation
+    endConnection: AsyncStream<Void>.Continuation, prefetchProjects: Bool
   ) {
     self.clientID = clientID
     self.hosts = hosts
+    self.prefetchProjects = prefetchProjects
     sink = events
     self.endConnection = endConnection
   }
@@ -270,6 +291,13 @@ private actor Router {
       throw refuseDirect()
     }
     accountHosts = hello.hosts
+    if prefetchProjects {
+      // Use this exact account link. A normal RPC here would wait on its own handshake.
+      projectRead = Task {
+        try Task.checkCancellation()
+        return try await connection.call("axo.client.projects.v2", params: ProjectRequest.list, timeout: .seconds(20))
+      }
+    }
     let number = nextConnection()
     do {
       try await withThrowingTaskGroup(of: Void.self) { group in
@@ -292,6 +320,7 @@ private actor Router {
 
   /// The connection ended, or a new one starts: every host socket goes with it.
   func letGo() {
+    invalidateProjects()
     for link in links.values {
       for task in link.tasks { task.cancel() }
       let rpc = link.rpc
@@ -301,6 +330,27 @@ private actor Router {
     opened = [:]
     listed = false
     held = []
+  }
+
+  func invalidateProjects() {
+    projectRead?.cancel()
+    projectRead = nil
+  }
+
+  /// Only the first list can consume the speculative read. A write or notice can
+  /// invalidate it even while a caller is waiting for the reply.
+  func prefetchedProjects(for request: ProjectRequest) async throws -> ProjectSnapshot? {
+    guard let read = projectRead else { return nil }
+    guard case .list = request else {
+      invalidateProjects()
+      return nil
+    }
+    let result = await read.result
+    try Task.checkCancellation()
+    guard listed else { throw AxoClientError.connectionClosed }
+    guard projectRead == read else { return nil }
+    projectRead = nil
+    return try result.get()
   }
 
   func connection(for host: UUID, opening session: SessionID?) throws -> JSONRPCConnection? {
@@ -335,6 +385,19 @@ private actor Router {
   /// A notice from the account's socket (`host` nil) or a host's.
   func receive(_ notification: JSONRPCNotification, from host: UUID?) async {
     switch notification.method {
+    case "axo.client.projects.changed":
+      struct Revision: Decodable { let revision: Int }
+      guard host == nil, let change = try? notification.params(as: Revision.self) else { return }
+      invalidateProjects()
+      sink.yield(.projectsChanged(revision: change.revision))
+    case "axo.client.queue.changed":
+      guard let change = try? notification.params(as: AccountQueueChange.self),
+        host == nil || host == change.hostId else { return }
+      sink.yield(.queueChanged(hostID: change.hostId, sessionID: change.sessionId, revision: change.revision))
+    case "axo.client.branches.changed":
+      guard let change = try? notification.params(as: ProjectSession.self),
+        host == nil || host == change.hostId else { return }
+      sink.yield(.branchesChanged(hostID: change.hostId, sessionID: change.sessionId))
     case "axo.client.hosts":
       guard let hosts = try? notification.params(as: HostsNotice.self).hosts else { return }
       guard spoken == .direct else {

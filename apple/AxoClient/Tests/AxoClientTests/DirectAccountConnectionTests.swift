@@ -41,7 +41,7 @@ final class DirectAccountConnectionTests: XCTestCase {
   }
 
   private func fixture(
-    account: FakeTransport? = nil, host: FakeTransport? = nil
+    account: FakeTransport? = nil, host: FakeTransport? = nil, prefetchProjects: Bool = false
   ) -> Fixture {
     let accountTransport = account ?? FakeTransport(hello: accountHello)
     let hostTransport = host ?? FakeTransport(hello: hostHello)
@@ -51,7 +51,7 @@ final class DirectAccountConnectionTests: XCTestCase {
       hosts: { id in
         asked.add(id)
         return hostTransport
-      })
+      }, prefetchProjects: prefetchProjects)
     return Fixture(account: connection, accountTransport: accountTransport, hostTransport: hostTransport, asked: asked)
   }
 
@@ -71,6 +71,98 @@ final class DirectAccountConnectionTests: XCTestCase {
   private func request(_ channel: FakeChannel, _ index: Int) async throws -> [String: Any] {
     let raw = try await channel.rawRequests(count: index + 1)[index]
     return try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+  }
+
+  private func projectRequest(_ channel: FakeChannel, _ index: Int, op: String = "list") async throws -> Int {
+    let call = try await request(channel, index)
+    XCTAssertEqual(call["method"] as? String, "axo.client.projects.v2")
+    XCTAssertEqual((call["params"] as? [String: Any])?["op"] as? String, op)
+    return try XCTUnwrap(call["id"] as? Int)
+  }
+
+  func testProjectListOverlapsHostHelloAndIsConsumedOnlyOnce() async throws {
+    let f = fixture(host: FakeTransport(), prefetchProjects: true)
+    async let opening: Void = f.account.connect()
+    let host = try await f.hostTransport.channel(0)
+    let hello = try await request(host, 0)
+    let account = try await f.accountTransport.channel(0)
+    let early = try await projectRequest(account, 0)
+    host.reply(to: try XCTUnwrap(hello["id"] as? Int), result: hostHello)
+    try await opening // A slow project read cannot hold up the session list.
+    account.reply(to: early, result: #"{"revision":1,"projects":[]}"#)
+    let first = try await f.account.projects(.list)
+    XCTAssertEqual(first.revision, 1)
+    XCTAssertEqual(account.sentCount, 1)
+    async let later = f.account.projects(.list)
+    account.reply(to: try await projectRequest(account, 1), result: #"{"revision":2,"projects":[]}"#)
+    let fresh = try await later
+    XCTAssertEqual(fresh.revision, 2)
+  }
+
+  func testProjectNoticeInvalidatesAnUnconsumedProjectList() async throws {
+    let f = fixture(prefetchProjects: true)
+    try await f.account.connect()
+    guard case .hello? = try await next(f.account) else { return XCTFail() }
+    let account = try await f.accountTransport.channel(0)
+    let early = try await projectRequest(account, 0)
+    account.send(raw: #"{"jsonrpc":"2.0","method":"axo.client.projects.changed","params":{"revision":4}}"#)
+    guard case .projectsChanged(4)? = try await next(f.account) else { return XCTFail() }
+    async let reading = f.account.projects(.list)
+    let list = try await projectRequest(account, 1)
+    account.reply(to: early, result: #"{"revision":1,"projects":[]}"#)
+    account.reply(to: list, result: #"{"revision":4,"projects":[]}"#)
+    let fresh = try await reading
+    XCTAssertEqual(fresh.revision, 4)
+  }
+
+  func testProjectMutationDiscardsTheInitialDirectory() async throws {
+    let f = fixture(prefetchProjects: true)
+    try await f.account.connect()
+    let account = try await f.accountTransport.channel(0)
+    account.reply(to: try await projectRequest(account, 0), result: #"{"revision":1,"projects":[]}"#)
+    let member = ProjectSession(hostId: host.hostId, sessionId: 3)
+    async let removing = f.account.projects(.move([member], to: nil, revision: 1))
+    account.reply(to: try await projectRequest(account, 1, op: "move"), result: #"{"revision":2,"projects":[]}"#)
+    _ = try await removing
+    async let reading = f.account.projects(.list)
+    account.reply(to: try await projectRequest(account, 2), result: #"{"revision":2,"projects":[]}"#)
+    let fresh = try await reading
+    XCTAssertEqual(fresh.revision, 2)
+  }
+
+  func testReconnectStartsItsOwnProjectRead() async throws {
+    let f = fixture(prefetchProjects: true)
+    try await f.account.connect()
+    let first = try await f.accountTransport.channel(0)
+    first.reply(to: try await projectRequest(first, 0), result: #"{"revision":1,"projects":[]}"#)
+    var losses = f.account.connectionLost.makeAsyncIterator()
+    first.endFromPeer()
+    _ = await losses.next()
+    try await f.account.connect()
+    let second = try await f.accountTransport.channel(1)
+    second.reply(to: try await projectRequest(second, 0), result: #"{"revision":5,"projects":[]}"#)
+    let fresh = try await f.account.projects(.list)
+    XCTAssertEqual(fresh.revision, 5)
+    XCTAssertEqual(second.sentCount, 1)
+  }
+
+  func testFallbackDiscardsTheDirectSocketsProjectRead() async throws {
+    let f = fixture(host: FakeTransport(), prefetchProjects: true)
+    async let opening: Void = f.account.connect()
+    let host = try await f.hostTransport.channel(0)
+    let hello = try await request(host, 0)
+    let account = try await f.accountTransport.channel(0)
+    account.reply(to: try await projectRequest(account, 0), result: #"{"revision":1,"projects":[]}"#)
+    let id = try XCTUnwrap(hello["id"] as? Int)
+    host.send(raw: #"{"jsonrpc":"2.0","id":\#(id),"error":{"code":-32602,"message":"Refused"}}"#)
+    try await opening
+    let relay = try await f.accountTransport.channel(1)
+    XCTAssertEqual(relay.helloVersion, 2)
+    XCTAssertEqual(relay.sentCount, 0)
+    async let reading = f.account.projects(.list)
+    relay.reply(to: try await projectRequest(relay, 0), result: #"{"revision":6,"projects":[]}"#)
+    let fresh = try await reading
+    XCTAssertEqual(fresh.revision, 6)
   }
 
   func testHelloListsTheHostsFromTheAccountAndEachHostsPresenceAndSessionsFromItsHostDO() async throws {

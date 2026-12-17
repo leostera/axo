@@ -16,6 +16,13 @@ struct DraftComposer: View {
   var session: SessionID?
   var agent: CodingAgent?
   let send: (PromptDelivery) -> Void
+  @Environment(\.scenePhase) private var scenePhase
+
+  private struct QueueWatch: Equatable {
+    let destination: PhoneWorkbench.Selection?
+    let connected: Bool
+    let active: Bool
+  }
 
   var body: some View {
     let destination = phone.selection
@@ -37,6 +44,9 @@ struct DraftComposer: View {
       agent: agent,
       pi: pi,
       send: send)
+    .task(id: QueueWatch(destination: destination, connected: phone.link == .connected, active: scenePhase == .active)) {
+      if scenePhase == .active { await phone.refreshQueue() }
+    }
     .onChange(of: voice?.transcript, initial: true) { _, transcript in
       if let transcript { take(transcript) }
     }
@@ -45,7 +55,7 @@ struct DraftComposer: View {
   private func take(_ transcript: VoiceTranscript) {
     guard let destination = transcript.destination, voice?.consume(transcript) == true else { return }
     phone.keepVoiceTranscript(transcript)
-    if transcript.delivery == .send, phone.selection == destination, canSend, !phone.isSending { send(.interrupt) }
+    if transcript.delivery == .send, phone.selection == destination, canSend, !phone.isSending { send(phone.defaultDelivery) }
   }
 
   /// The open chat's Pi, read here so only the box redraws as it changes.

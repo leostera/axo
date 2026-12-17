@@ -16,7 +16,8 @@ struct ConversationItemView: View {
   static let gap: CGFloat = 30
 
   var body: some View {
-    content.padding(.bottom, item.group.map { !$0.last } == true ? 0 : Self.gap)
+    VStack(spacing: 0) { content }
+      .padding(.bottom, item.group.map { !$0.last } == true ? 0 : Self.gap)
   }
 
   @ViewBuilder private var content: some View {
@@ -27,7 +28,11 @@ struct ConversationItemView: View {
         // Only a tool's row asks whether Pi is working, so only tools redraw when it starts or stops.
         piIsWorking: shown.isLive || (shown.message.role == .tool && feed.working),
         isLive: shown.isLive, entrance: entrance(of: shown), group: item.group,
-        toolOpened: shown.message.tool == nil ? nil : (item.open, { [feed, id = item.id] in feed.toggleOpen(id) }))
+        toolOpened: shown.message.tool == nil ? nil : (item.open, { [feed, id = item.id] in feed.toggleOpen(id) }),
+        actions: actions)
+      if shown.message.endsRecord, let point = shown.message.checkpoint {
+        BranchTrail(cursor: point.cursor, actions: actions)
+      }
     case .pending(let prompt):
       PendingPromptView(
         prompt: prompt, editAgain: { actions.editAgain(prompt) }, dismiss: { actions.dismiss(prompt) })
@@ -44,11 +49,23 @@ struct ConversationItemView: View {
 
 /// What a pending message's buttons do, for the chat on screen. A reference the rows share, so a
 /// row compares equal to itself however often the list redraws.
-@MainActor
+@MainActor @Observable
 final class ConversationRowActions {
   private var session: SessionID?
   private weak var workbench: HostWorkbenchModel?
-  private weak var phone: PhoneWorkbench?
+  private(set) weak var phone: PhoneWorkbench?
+  var branchSheet: BranchSheet?
+
+  func choose(_ intent: BranchSheet.Intent, for message: ChatMessage) {
+    guard let phone, let source = phone.branchSource, source.target.sessionId == session,
+      let at = message.checkpoint, at.cursor <= source.head else { return }
+    branchSheet = BranchSheet(content: .change(intent, message, source))
+  }
+
+  func follow(_ entry: BranchEntry, history: BranchHistory) {
+    if entry.version != nil { branchSheet = BranchSheet(content: .version(entry, history)) }
+    else if entry.id != history.target { phone?.followBranch(entry) }
+  }
 
   func chat(_ session: SessionID?, workbench: HostWorkbenchModel?, phone: PhoneWorkbench) {
     self.session = session
@@ -91,6 +108,7 @@ struct ConversationEmptyState: View {
   let chat: Chat?
   /// A chat that does not exist yet.
   let isNew: Bool
+  let coordinator: Bool
   let canSend: Bool
   let pull: ConversationPull
 
@@ -98,7 +116,9 @@ struct ConversationEmptyState: View {
     switch chat?.history {
     case nil, .loading:
       if isNew {
-        ChatEmptyState(message: canSend ? "Send a message to start a chat." : "Your Mac is offline.", pull: pull)
+        let hint = coordinator ? "Send a message to start this project’s coordinator." : "Send a message to start a chat."
+        ChatEmptyState(title: coordinator ? "What should we coordinate?" : "What are we working on?",
+          message: canSend ? hint : "Your Mac is offline.", pull: pull)
       } else {
         LoadingMascotView(label: "Loading the conversation")
           .frame(height: 120).frame(maxWidth: .infinity).padding(.vertical, 70)
