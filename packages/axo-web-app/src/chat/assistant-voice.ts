@@ -1,6 +1,5 @@
 import { maxMessageBytes, type ChatWorkbench } from "./workbench.ts";
 import { decodeVoiceRecording } from "./voice-recording.ts";
-import { assistantPrompt } from "./assistant.ts";
 import { assistantPath } from "./route.ts";
 
 type Delivery = "waiting" | "busy" | "draft" | "sent" | "failed";
@@ -34,9 +33,8 @@ export function installAssistantVoice(workbench: ChatWorkbench, base: string, bl
       workbench.setDraft(words);
       const retained = (): Delivery => workbench.isAssistant && workbench.draft().trim() === words ? "draft" : "failed";
       if (recording && !await workbench.attachVoice(recording)) return retained();
-      const outgoing = fresh ? assistantPrompt(words) : words;
       if (!here() || blocked() || !workbench.isAssistant || !workbench.canSendToSelection || !workbench.canSendDraft
-        || new TextEncoder().encode(outgoing).length > maxMessageBytes) return retained();
+        || new TextEncoder().encode(words).length > maxMessageBytes) return retained();
       // An uncertain outcome already owns a command ID and the normal chat retry path.
       const outcome = await workbench.send("followUp");
       return outcome.kind === "failed" ? retained() : "sent";

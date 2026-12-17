@@ -29,3 +29,30 @@
   .project-settings .project-icons label { flex-basis: 100%; margin-top: 10px; }
   .project-settings-archive .pill-button { margin-left: auto; }
 }
+
+.project-defaults { min-width: 0; border-top: 1px solid var(--separator); padding-top: 16px; }
+.project-defaults-heading, .project-defaults-heading label {
+  display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+}
+.project-defaults-heading h2 { margin: 0; font-size: 14px; font-weight: 500; }
+.project-defaults-heading label, .project-model-summary { color: var(--secondary); font-size: 12.5px; }
+.project-settings .project-defaults select, .project-model .model-picker-button {
+  color: var(--text); font-size: 13px; border: none; border-radius: 8px; background-color: var(--fill);
+  height: 32px; padding-inline: 8px; min-width: 0; max-width: none;
+}
+.project-settings .project-defaults-heading select { max-width: 170px; height: 28px; }
+.project-defaults > p { margin: 6px 0 12px; }
+.project-model {
+  display: grid; align-items: center; grid-template-columns: 126px 122px minmax(0, 1fr); gap: 8px;
+  margin-top: 8px; font-size: 13px;
+}
+.project-model .model-picker { gap: 8px; }
+.project-model .model-picker-button { justify-content: space-between; }
+.project-model .model-picker-button:disabled { color: var(--tertiary); }
+.project-model .thinking-picker-button { min-width: 96px; }
+.project-model .model-picker-button svg { flex: none; }
+.project-model-summary { overflow-wrap: anywhere; }
+@container sessions (max-width: 600px) {
+  .project-model { grid-template-columns: minmax(0, 1fr) 128px; margin-top: 14px; }
+  .project-model .model-picker, .project-model-summary { grid-column: 1 / -1; }
+}

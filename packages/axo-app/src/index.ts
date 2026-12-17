@@ -1,5 +1,7 @@
 import {
   CLIENT_METHODS,
+  SESSION_CONTEXT_METHOD, sessionContextRequestSchema, sessionContextSnapshotSchema,
+  type SessionContextRequest, type SessionContextSnapshot,
   ASSISTANT_METHOD, ASSISTANT_CHANGED,
   assistantRequestSchema,
   assistantSnapshotSchema,
@@ -583,6 +585,11 @@ export class AccountConnection {
   async branches(params: BranchRequest): Promise<BranchSnapshot> {
     const request = branchRequestSchema.parse(params);
     return branchSnapshotSchema.parse(await this.channelOf(request.hostId).request(BRANCH_METHOD, request));
+  }
+
+  async sessionContext(params: SessionContextRequest): Promise<SessionContextSnapshot> {
+    const request = sessionContextRequestSchema.parse(params);
+    return sessionContextSnapshotSchema.parse(await this.account.request(SESSION_CONTEXT_METHOD, request));
   }
 
   async assistant(params: AssistantRequest): Promise<AssistantSnapshot> {

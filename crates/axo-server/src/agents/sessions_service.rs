@@ -704,6 +704,9 @@ pub(crate) async fn delete(
                 .await
                 .map_err(internal_err)?;
             let _ = fs::remove_file(&path);
+            let assignment = crate::session_context::path(core, session_id);
+            let _ = fs::remove_file(assignment.with_extension("md"));
+            let _ = fs::remove_file(assignment);
             Ok(json!({ "deleted": true }))
         }
     }

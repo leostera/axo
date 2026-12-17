@@ -1,3 +1,5 @@
+import type { SessionContext, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
+import { SessionContexts } from "../session-context";
 import { AssistantStore, type AssistantOutcome } from "../assistant-store";
 import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
 import { BranchStore, sameSession, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
@@ -51,6 +53,7 @@ type AccountHostRow = {
 const MAX_SESSIONS = 20;
 const MAX_PENDING_LOGIN_CODES = 10;
 type HostStub = {
+  flushContexts(generation: string): Promise<void>;
   assistantSessionState(sessionId: string): Promise<"active" | "archived" | "unavailable" | "unknown">;
   hasProjectSessions(ids: string[], promoting: boolean): Promise<boolean>;
   disconnect(): Promise<void>;
@@ -100,7 +103,37 @@ export class AxoAccountManager extends DurableObject<Env> {
   private readonly shares: AccountShares;
   private readonly branches: BranchStore;
   private readonly projects: ProjectStore;
+  private readonly contexts: SessionContexts;
   private readonly assistant: AssistantStore;
+
+  sessionContextRequest(request: SessionContextRequest, signIn: SignIn): SessionContextSnapshot | null {
+    if (signIn.kind !== "session" || this.verifySession([signIn.digest], Date.now())?.scope !== null
+      || !this.activeHost(request.hostId)) return null;
+    return this.contexts.inspect(request);
+  }
+
+  // Internal directory calls. A host asks about its own target, never supplies a role.
+  contextForHost(ref: Reference, generation: string): SessionContext | null {
+    return this.activeHost(ref.hostId)?.host_generation === generation ? this.contexts.current(ref) : null;
+  }
+
+  confirmContext(ref: SessionContextRequest, generation: string, revision: number): boolean {
+    return this.activeHost(ref.hostId)?.host_generation === generation && this.contexts.confirm(ref, revision);
+  }
+
+  contextsReady(hostId: string, generation: string) {
+    if (this.activeHost(hostId)?.host_generation === generation) this.contexts.ready(hostId, generation);
+  }
+
+  pendingContexts(hostId: string, generation: string, after: number) {
+    return this.activeHost(hostId)?.host_generation === generation ? this.contexts.pending(hostId, after) : [];
+  }
+
+  private refreshContexts(refs: Reference[], projectId?: string) {
+    for (const { hostId, generation } of this.contexts.invalidate(refs, projectId)) {
+      this.ctx.waitUntil(this.hostDO(hostId)!.flushContexts(generation).catch(() => undefined));
+    }
+  }
 
   async assistantRequest(request: AssistantRequest, signIn: SignIn): Promise<AssistantOutcome> {
     const invalid = { error: { code: -32602, message: "Choose an active session outside any project." } };
@@ -118,7 +151,10 @@ export class AxoAccountManager extends DurableObject<Env> {
         return { error: { code: ASSISTANT_SESSION_PENDING, message: "Waiting for the assistant session to sync." } };
       if (state !== "active") return invalid;
       const outcome = this.assistant.bind(request);
-      if ("result" in outcome) this.assistantChanged();
+      if ("result" in outcome) {
+        this.assistantChanged();
+        this.refreshContexts([request]);
+      }
       return outcome;
     }
     const current = this.assistant.current();
@@ -127,7 +163,10 @@ export class AxoAccountManager extends DurableObject<Env> {
       // A branch replacement may have changed the reference while this read was in flight.
       const state = await this.hostDO(current.hostId)!.assistantSessionState(current.sessionId);
       if (!person()) return invalid;
-      if (state === "archived" && this.assistant.forget(current)) this.assistantChanged();
+      if (state === "archived" && this.assistant.forget(current)) {
+        this.assistantChanged();
+        this.refreshContexts([current]);
+      }
     }
     return this.assistant.resolve(request);
   }
@@ -156,8 +195,20 @@ export class AxoAccountManager extends DurableObject<Env> {
         return { error: { code: -32602, message: "Choose an available session in this project." } };
       if (!indexed.every(Boolean)) return { error: { code: PROJECT_SESSION_PENDING, message: "Session not found. Wait for it to sync and try again." } };
     }
+    // A promotion changes only two roles, even for a project with thousands of sessions.
+    const former = request.op === "promote" ? this.projects.coordinator(request.id) : undefined;
     const result = this.projects.change(request);
-    if ("result" in result) this.projectsChanged(result.result.revision);
+    if ("result" in result) {
+      this.projectsChanged(result.result.revision);
+      if (request.op === "promote" && former) {
+        this.refreshContexts([...request.sessions, { hostId: former.host_id, sessionId: former.session_id }]);
+      } else if (request.op === "update" &&
+        (request.name !== undefined || request.instructions !== undefined || request.archived !== undefined)) {
+        this.refreshContexts([], request.id);
+      } else if ("sessions" in request) {
+        this.refreshContexts(request.sessions);
+      }
+    }
     return result;
   }
 
@@ -216,6 +267,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   async branchClaim(intent: BranchIntent) { return this.branches.claim(intent); }
   async branchCommit(change: BranchCommit) {
     let revision: number | undefined;
+    const changed: Reference[] = [];
     let assistantReplaced = false;
     const result = this.branches.commit(change, active => {
       if (!this.activeHost(change.child.hostId)) return;
@@ -226,8 +278,10 @@ export class AxoAccountManager extends DurableObject<Env> {
         this.assistant.replace(active, change.child);
         assistantReplaced = true;
       }
+      changed.push(active, change.child);
       revision = this.projects.branch(active, change.child, change.op === "fork");
     });
+    if (assistantReplaced || revision !== undefined) this.refreshContexts(changed);
     if (assistantReplaced) this.assistantChanged();
     if (revision !== undefined) this.projectsChanged(revision);
     return result;
@@ -239,6 +293,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     super(ctx, env);
     this.branches = new BranchStore(ctx.storage);
     this.projects = new ProjectStore(ctx.storage);
+    this.contexts = new SessionContexts(ctx.storage);
     this.assistant = new AssistantStore(ctx.storage.sql);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL UNIQUE
@@ -552,6 +607,7 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   revokeHost(hostId: string, now = Date.now()): void {
     this.ctx.storage.sql.exec("UPDATE account_hosts SET revoked_at = ? WHERE host_id = ? AND revoked_at IS NULL", now, hostId);
+    this.contexts.forgetHost(hostId);
     if (this.assistant.revokeHost(hostId)) this.assistantChanged();
     const revision = this.projects.revokeHost(hostId);
     if (revision !== undefined) this.projectsChanged(revision);

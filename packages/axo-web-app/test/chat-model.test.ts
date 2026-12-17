@@ -1042,26 +1042,30 @@ const projectFixture = (): Project => ({
   archived: false, sessions: [{ hostId, sessionId: sid(1) }],
 });
 
-test("projects: a coordinator brief trims only whole roster lines and never truncates the instructions", async t => {
-  const { workbench } = await workbenchWith();
-  t.after(() => workbench.dispose());
+test("projects: coordinator instructions and the roster do not consume the message budget", async t => {
+  const account = new FakeAccount();
   const project = projectFixture();
-  const lead = project.sessions[0];
-  project.sessions.push(...Array.from({ length: 200 }, (_, i) => ({ hostId, sessionId: sid(i + 2) })));
   project.instructions = "覚".repeat(5000);
-  const brief = workbench.coordinatorBrief(project, lead);
-  assert.ok("text" in brief);
-  assert.ok(brief.text.includes(`Project ID: ${project.id}.`), "coordinator brief should include project ID");
-  assert.ok(brief.text.includes(`agents_create(projectId: "${project.id}"`), "coordinator brief should explain agents_create projectId");
-  assert.ok(brief.text.includes(`projects_move(projectId: "${project.id}"`), "coordinator brief should explain projects_move");
-  assert.ok(brief.text.includes(project.instructions));
-  assert.ok(!brief.text.includes(lead.sessionId));
-  const bytes = new TextEncoder().encode(brief.text).length;
-  assert.ok(bytes <= maxMessageBytes && bytes + 74 > maxMessageBytes);
-  const rows = brief.text.split("Other project sessions (host/session)\n")[1].split("\n");
-  assert.deepEqual(rows, project.sessions.slice(1, rows.length + 1).map(ref => hostId + "/" + ref.sessionId));
-  project.instructions = "覚".repeat(5500);
-  assert.ok("error" in workbench.coordinatorBrief(project, lead));
+  const coordinator = { hostId, sessionId: sid(7) };
+  account.projects = async request => {
+    if (request.op === "list") return { revision: 1, projects: [project] };
+    assert.deepEqual(request, { op: "coordinate", id: project.id, revision: 1, sessions: [coordinator] });
+    return { revision: 2, projects: [{ ...project, coordinator, sessions: [...project.sessions, coordinator] }] };
+  };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id, true);
+  const text = "a".repeat(maxMessageBytes);
+  workbench.setDraft(text);
+  assert.equal((await workbench.send()).kind, "sent");
+  assert.equal(account.commands.at(-1)?.params.text, text);
+});
+
+test("instructions are tied to a receipt, never inferred from a pasted prompt", () => {
+  const prompt = "Request\nCompare seeds.\n\nProject instructions (Spock)\nCheck both hosts.";
+  const id = sid(51);
+  const transcript = transcriptOf([receipt(1, id), said(2, "user", prompt), said(3, "user", prompt)]);
+  assert.deepEqual(transcript.messages.map(m => [m.text, m.commandId]), [[prompt, id], [prompt, undefined]]);
 });
 
 test("projects: cached names are inert, then account hello replaces them before host indexes arrive", async t => {
@@ -1234,7 +1238,7 @@ test("projects: new drafts stay separate across projects and global new chats, r
   restored.dispose();
 });
 
-test("projects: only explicit new sessions receive instructions and selected skills, after the host index catches up", async t => {
+test("projects: new sessions send only the selected skill and user text, after the host index catches up", async t => {
   const account = new FakeAccount();
   const project = projectFixture();
   let attempts = 0;
@@ -1254,7 +1258,7 @@ test("projects: only explicit new sessions receive instructions and selected ski
   assert.equal((await workbench.send()).kind, "sent");
   assert.equal(attempts, 2);
   assert.equal(workbench.newProjectId, null);
-  assert.equal(account.commands.at(-1)?.params.text, "/skill:mcpfs Request\nUse $mcpfs\n\nProject instructions (Spock)\nCompare the replay seed.");
+  assert.equal(account.commands.at(-1)?.params.text, "/skill:mcpfs Use $mcpfs");
   workbench.selectChat(hostId, sid(1));
   await tick();
   workbench.setDraft("Carry on");
@@ -1288,11 +1292,11 @@ test("projects: slow filing cannot cross a navigation, and invalid projects cann
   const project = projectFixture();
   const moved = Promise.withResolvers<ProjectSnapshot>();
   account.projects = async request => request.op === "list"
-    ? { revision: 1, projects: [project, { ...project, id: sid(52), archived: true }, { ...project, id: sid(53), instructions: "Ö".repeat(8000) }] }
+    ? { revision: 1, projects: [project, { ...project, id: sid(52), archived: true }] }
     : moved.promise;
   const { workbench } = await workbenchWith(account);
   t.after(() => workbench.dispose());
-  for (const id of [52, 53, 54]) {
+  for (const id of [52, 54]) {
     workbench.newChat(null, sid(id));
     workbench.setDraft("Start");
     assert.equal((await workbench.send()).kind, "failed");
@@ -1335,7 +1339,7 @@ test("projects: a rejected first prompt returns to its original host even if the
   assert.equal((await send).kind, "failed");
   assert.equal(workbench.draft(), "Another draft");
   workbench.selectChat(hostId, sid(7));
-  assert.equal(workbench.draft(), "Request\nTest seed\n\nProject instructions (Spock)\nCompare the replay seed.");
+  assert.equal(workbench.draft(), "Test seed");
 });
 
 test("projects: cross-host forks inherit their source's project without a new prompt", async t => {
@@ -3629,6 +3633,7 @@ test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordina
     assert.equal((await workbench.send()).kind, "sent");
     assert.equal(workbench.isAssistant, true);
     assert.deepEqual(workbench.assistantSession, ref);
+    assert.equal(server.commands.at(-1)?.params.text, "where is Spock blocked?");
     assert.deepEqual(server.commands.map(c => c.method), ["axo.remote.session.create", "axo.remote.session.prompt"]);
     assert.equal(workbench.recentChats.some(entry => entry.session.sessionId === ref.sessionId), false);
     workbench.newChat();
@@ -3699,4 +3704,113 @@ test("a minute of voice audio round trips in the Mac bridge format, malformed re
   assert.equal(decodeVoiceRecording(bytes.toString("base64")), null);
   assert.equal(decodeVoiceRecording("!!invalid!!"), null);
   assert.equal(decodeVoiceRecording("a".repeat(3_000_000)), null);
+});
+
+test("project defaults select the right harness, provider and thinking before the first prompt only", async t => {
+  for (const coordinator of [false, true]) {
+    const account = new FakeAccount();
+    const project = projectFixture();
+    project.coordinatorModel = { agent: "codex", model: { provider: "primary", id: "model" }, thinkingLevel: "high" };
+    project.sessionModel = { agent: "opencode", model: { provider: "local", id: "model" }, thinkingLevel: "low" };
+    const other = { ...projectFixture(), id: sid(52), name: "Other", sessions: [] };
+    const expected = coordinator ? project.coordinatorModel : project.sessionModel;
+    const ref = { hostId, sessionId: sid(7) };
+    account.projects = async request => {
+      if (request.op === "list") return { revision: 1, projects: [project, other] };
+      assert.equal(request.op, coordinator ? "coordinate" : "move");
+      const filed = { ...project, sessions: [...project.sessions, ref], coordinator: coordinator ? ref : undefined };
+      return { revision: 2, projects: [filed, other] };
+    };
+    account.answers.set("axo.remote.session.models", { models: [
+      { provider: "primary", id: "model", name: "Reasoner", thinkingLevels: ["high"] },
+      { provider: "local", id: "model", name: "Worker", thinkingLevels: ["low"] },
+    ] });
+    const { workbench } = await workbenchWith(account);
+    t.after(() => workbench.dispose());
+    workbench.newChat(null, project.id, coordinator);
+    assert.equal(workbench.newChatAgent, expected.agent);
+    assert.equal(workbench.draftModelChoice?.model.provider, expected.model?.provider);
+    workbench.newChat(null, other.id);
+    assert.equal(workbench.newChatAgent, "pi");
+    assert.equal(workbench.draftModelChoice, undefined);
+    workbench.newChat();
+    assert.equal(workbench.newChatAgent, "pi");
+    assert.equal(workbench.draftModelChoice, undefined);
+    workbench.newChat(null, project.id, coordinator);
+    workbench.setDraft("Start");
+    assert.equal((await workbench.send()).kind, "sent");
+    assert.deepEqual(account.commands.map(call => call.method), [
+      "axo.remote.session.create", "axo.remote.session.models", "axo.remote.session.model.set", "axo.remote.session.prompt",
+    ]);
+    assert.equal(account.commands[0]?.params.agent, expected.agent);
+    assert.deepEqual(account.commands[2]?.params, { target: { hostId, hostGeneration }, sessionId: sid(7),
+      model: expected.model, thinkingLevel: expected.thinkingLevel });
+    workbench.setDraft("Continue");
+    assert.equal((await workbench.send()).kind, "sent");
+    assert.equal(account.commands.filter(call => call.method.endsWith("model.set")).length, 1);
+  }
+});
+
+test("missing project harness or unsupported thinking never falls back or sends a prompt", async t => {
+  const account = new FakeAccount();
+  const project = projectFixture();
+  project.sessionModel = { agent: "codex", model: { provider: "primary", id: "model" }, thinkingLevel: "high" };
+  account.projects = async request => request.op === "list"
+    ? { revision: 1, projects: [project] }
+    : { revision: 2, projects: [{ ...project, sessions: [...project.sessions, { hostId, sessionId: sid(7) }] }] };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id);
+  workbench.setDraft("Keep this");
+  account.answers.set("axo.remote.agents.list", { agents: ["pi"] });
+  await workbench.refreshAvailableCodingAgents();
+  assert.equal(workbench.newChatAgent, "codex");
+  assert.equal(workbench.canSendDraft, false);
+  assert.equal((await workbench.send()).kind, "failed");
+  assert.equal(account.commands.some(call => call.method.endsWith("session.create")), false);
+  account.answers.set("axo.remote.agents.list", { agents: ["pi", "codex"] });
+  await workbench.refreshAvailableCodingAgents();
+  account.answers.set("axo.remote.session.models", { models: [
+    { provider: "primary", id: "model", name: "Worker", thinkingLevels: ["low"] },
+  ] });
+  assert.equal((await workbench.send()).kind, "failed");
+  assert.equal(workbench.draft(), "Keep this");
+  assert.equal(account.commands.some(call => call.method.endsWith("session.prompt")), false);
+  assert.match(workbench.failure ?? "", /thinking level is unavailable/);
+});
+
+test("project roles keep the draft on its chosen machine and never leak into another role", async t => {
+  const account = new FakeAccount();
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop" });
+  const project = projectFixture();
+  project.coordinatorModel = { agent: "codex", model: { provider: "primary", id: "model" } };
+  account.projects = async request => {
+    if (request.op === "list") return { revision: 1, projects: [project] };
+    const coordinator = { hostId: forkTarget.hostId, sessionId: sid(7) };
+    assert.deepEqual(request, { op: "coordinate", revision: 1, id: project.id, sessions: [coordinator] });
+    return { revision: 2, projects: [{ ...project, coordinator, sessions: [...project.sessions, coordinator] }] };
+  };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id, true);
+  workbench.setDraft("Coordinate");
+  workbench.chooseHost(forkTarget.hostId);
+  account.answers.set("axo.remote.agents.list", { agents: ["codex", "opencode"] });
+  await workbench.refreshAvailableCodingAgents();
+  const configuredScope = workbench.draftCatalogScope;
+  workbench.newChat(forkTarget.hostId, project.id);
+  assert.equal(workbench.draft(), "");
+  assert.equal(workbench.newChatAgent, "codex", "unconfigured role falls back to a locally available harness");
+  assert.equal(workbench.draftModelChoice, undefined);
+  assert.notEqual(workbench.draftCatalogScope, configuredScope);
+  workbench.newChat(null, project.id, true);
+  assert.equal(workbench.draft(), "Coordinate");
+  account.answers.set("axo.remote.session.models", { models: [
+    { provider: "primary", id: "model", name: "Reasoner", thinkingLevels: [] },
+  ] });
+  assert.equal((await workbench.send()).kind, "sent");
+  for (const command of account.commands) assert.deepEqual(command.params.target, forkTarget);
+  workbench.newChat(hostId);
+  assert.equal(workbench.newChatAgent, "pi");
+  assert.equal(workbench.draftModelChoice, undefined);
 });

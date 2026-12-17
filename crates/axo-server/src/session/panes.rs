@@ -249,6 +249,10 @@ pub(crate) fn session_agent_environment(
     session_id: SessionId,
 ) -> Vec<(&'static str, PathBuf)> {
     let mut environment = pi_environment(&core.agent_socket);
+    environment.push((
+        "AXO_SESSION_CONTEXT",
+        crate::session_context::path(core, session_id),
+    ));
     if let Some(askpass) = &core.askpass {
         environment.extend(askpass.env_for(session_id, None));
     }

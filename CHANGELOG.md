@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.127 (Mac app build 396, axod 141)
+
+- Axo, project coordinators and project sessions receive their roles separately from your messages. Project guidance stays editable in Project settings and is treated as user context.
+- In Chat info, inspect the next assignment and the last one confirmed by the host. The book action on a sent message shows its recorded assignment when available.
+- Project settings now has independent harness, model and thinking defaults for new coordinators and project sessions. Existing sessions keep their settings. Claude Code manages its own model.
+- Pi loads the assignment directly on each run. Codex, Claude Code and OpenCode receive startup instructions to read the current assignment each turn. Update the host before sending to a project or the account assistant.
+
 ## 0.126 (Mac app build 395, axod 140)
 
 - Ask Axo opens the same assistant from the web sidebar, Mac bubble and Mac menu. Sign in with the same account on both devices. Choose the host and agent when you send the first message.

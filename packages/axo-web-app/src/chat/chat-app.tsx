@@ -15,7 +15,8 @@ import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
 import { runtimeLabel } from "./pi-controls.ts";
-import { relativeTime } from "./message-views.tsx";
+import { InspectInstructions, relativeTime } from "./message-views.tsx";
+import { SessionInstructions, type InstructionTarget } from "./session-instructions.tsx";
 import { ProjectLink, ProjectsProvider, projectRef, useProjects } from "./projects.tsx";
 import { projectSearch } from "./project-search.ts";
 import { ProjectWorkspace } from "./project-workspace.tsx";
@@ -178,6 +179,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const [layer, setLayer] = useState<Layer>("conversation");
   const [directory, setDirectory] = useState(() => parseDirectory(basePath, window.location.pathname));
   const [infoOpen, setInfoOpen] = useState(false);
+  const [inspected, setInspected] = useState<InstructionTarget | null>(null);
   const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<SettingsSection | "pair" | "search" | null>(null);
   // Settings › Apps is a page with its own URL. A sign-in comes back to an app's page (or, from
@@ -291,7 +293,15 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
   // Side by side, the chats and the conversation are both on screen: showing either is home.
   const show = useCallback((next: Layer) => setLayer(wide && next === "chats" ? "conversation" : next), [wide]);
+  const inspectInstructions = useCallback((commandId: string, text: string) => {
+    const session = workbench.selectedSession;
+    if (!session) return;
+    setInspected({ hostId: session.hostId, sessionId: session.sessionId, commandId, text });
+    if (wide) setInfoOpen(true);
+    else setLayer("info");
+  }, [workbench, wide]);
   const toggleInfo = useCallback(() => {
+    setInspected(null);
     if (wide) setInfoOpen(open => !open);
     else setLayer(current => current === "info" ? "conversation" : "info");
   }, [wide]);
@@ -330,10 +340,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
   // No swipes: the panes open and close by the bars' buttons alone, so selecting a message's text
   // (a drag, or a long press on a phone) is never taken for a swipe.
+  const infoAvailable = !directory || (directory.kind === "projects" && directory.id && !window.location.search);
+  const infoVisible = !!infoAvailable && (wide ? infoOpen : layer === "info");
   const stackClass = wide
-    ? `stack wide${sidebar?.collapsed ? " sidebar-collapsed" : ""}${infoOpen && !directory ? " info-open" : ""}`
+    ? `stack wide${sidebar?.collapsed ? " sidebar-collapsed" : ""}${infoVisible ? " info-open" : ""}`
     : `stack narrow at-${layer}`;
-  const infoVisible = !directory && (wide ? infoOpen : layer === "info");
   const questions = workbench.questions();
   const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
   const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
@@ -387,6 +398,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             onSettings={handleOpenSettings}
           />
         </div>
+        <InspectInstructions.Provider value={inspectInstructions}>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
           {directory?.kind === "projects" ? (
             <ProjectsPage {...pageProps} key={directory.id} route={directory}
@@ -400,12 +412,13 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             </ProjectWorkspace>
           )}
         </div>
+        </InspectInstructions.Provider>
         {!wide && layer === "chats" ? (
           // The strip of the next layer is a way back to it, as on the phone.
           <button className="layer-edge" onClick={() => show("conversation")} aria-label="Conversation" />
         ) : null}
         <div className="layer layer-info" inert={!infoVisible}>
-          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} onClose={toggleInfo} /> : null}
+          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} inspected={inspected} onClose={toggleInfo} /> : null}
         </div>
         {!wide && layer === "info" ? (
           <button className="layer-edge info-edge" onClick={() => show("conversation")} aria-label="Conversation" />
@@ -690,7 +703,9 @@ function MachineSettings({ workbench, onOpen, onPair }: {
 
 // MARK: - Info
 
-function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; asking: ReadonlySet<string>; onClose: () => void }) {
+function InfoPanel({ workbench, asking, inspected, onClose }: {
+  workbench: ChatWorkbench; asking: ReadonlySet<string>; inspected: InstructionTarget | null; onClose: () => void;
+}) {
   const host = workbench.openHost;
   const session = workbench.selectedSession;
   const chat = session ? workbench.peekChat(session.sessionId) : null;
@@ -717,6 +732,8 @@ function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; a
         <AxoMascot className="info-mascot" loading={Boolean(activity?.working && !restarting)} />
         <h2 className="info-title">{workbench.isAssistant ? "Axo assistant" : [session?.emoji, chatTitle(session)].filter(Boolean).join(" ")}</h2>
         <p className="info-subtitle">{subtitle}</p>
+        <SessionInstructions key={workbench.selectedDraftKey} workbench={workbench}
+          inspected={inspected && inspected.hostId === target?.hostId && inspected.sessionId === target.sessionId ? inspected : null} />
         {session && host && activity ? (
           <dl className="facts">
             {target && !workbench.isAssistant && <div><dt>Project</dt><dd className="info-project">

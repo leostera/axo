@@ -137,6 +137,26 @@ test("an isolated axod pairs with an account, then the account drives it through
     assert.equal(created.hostId, hostId);
     await waitFor("the new Session in the client's list", 10_000, async () => client!.sessions.get(created.sessionId), daemon);
 
+    // The account updates local turns without sending a prompt. Promotion and removal
+    // must reach the same daemon even when the person never opens the transcript.
+    const ref = { hostId, sessionId: created.sessionId };
+    const id = crypto.randomUUID();
+    const project = await client.connection.projects({ op: "create", revision: 0, id, name: "Relay test",
+      instructions: "Keep this guidance separate", icon: "orbit", pinned: false, sessions: [ref] });
+    const synced = (role: string) => waitFor(`local role ${role}`, 10_000, async () => {
+      const state = await client!.connection.sessionContext(ref);
+      if (state.supplied?.role !== role) return;
+      const file = join(serverDirectory, "session-context", `${ref.sessionId}.json`);
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), state.current);
+      return state.supplied;
+    }, daemon);
+    await synced("member");
+    const lead = await client.connection.projects({ op: "promote", revision: project.revision, id, sessions: [ref] });
+    await synced("coordinator");
+    await client.connection.projects({ op: "update", revision: lead.revision, id, archived: true });
+    const removed = await synced("none");
+    assert.ok(!("instructions" in removed));
+
     // A new Session beside another starts in its folder, which the person sees by name only.
     const beside = (await command("axo.remote.session.create", { target, like: created.sessionId })).session;
     assert.equal(beside.folderName, created.folderName);

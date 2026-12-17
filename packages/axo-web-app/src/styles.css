@@ -222,6 +222,26 @@ button:disabled { cursor: default; }
 .facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; text-align: right; }
 .facts dd.mono { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 
+.session-instructions {
+  margin: 0 10px 14px; padding: 10px 12px 4px; border-radius: 12px; background: var(--surface);
+  font-size: 13px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.session-instructions header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.session-instructions h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.session-instructions span, .session-instructions .instruction-source { color: var(--secondary); font-size: 12px; }
+.session-instructions select { padding: 3px 0; text-align: right; border: 0; background: transparent; color: var(--blue); cursor: pointer; }
+.session-instructions p { white-space: pre-wrap; margin: 5px 0 9px; }
+.session-instructions .instruction-revision { display: block; font-variant-numeric: tabular-nums; }
+.session-instructions strong { font-weight: 500; }
+.session-instructions details { border-top: 0.5px solid var(--separator); }
+.session-instructions summary { cursor: pointer; padding: 8px 0; }
+.session-instructions summary span { float: right; }
+.session-instructions code { font-size: 11px; }
+.session-instructions blockquote {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  margin: 8px 0; padding-left: 8px; border-left: 2px solid var(--separator);
+}
+
 /* The conversation */
 .conversation { position: relative; display: flex; height: 100%; flex-direction: column; background: var(--bg); }
 .conversation-title { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; font-size: 17px; font-weight: 600; }

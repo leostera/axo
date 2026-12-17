@@ -4,7 +4,7 @@ import {
   appendResultSchema,
   ASSISTANT_CHANGED,
   ASSISTANT_CONFLICT,
-  ASSISTANT_METHOD,
+  ASSISTANT_METHOD, SESSION_CONTEXT_METHOD, sessionContextSnapshotSchema,
   ASSISTANT_SESSION_PENDING,
   assistantSnapshotSchema,
   branchSnapshotSchema,
@@ -12,6 +12,7 @@ import {
   hostSyncResultSchema,
   PROJECTS_METHOD,
   PROJECTS_V2_METHOD,
+  PROJECTS_V3_METHOD,
   LEGACY_PROJECTS_METHOD,
   PROJECT_USAGE_METHOD,
   projectUsageResultSchema,
@@ -816,6 +817,75 @@ const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
 
 const assistant = (peer: Peer, request: unknown = { op: "get" }) => call(peer, ASSISTANT_METHOD, request, assistantSnapshotSchema);
 
+async function contextHop(daemon: Peer) {
+  const { method, id, params } = await daemon.next() as { method: string; id: string; params: Record<string, unknown> };
+  assert.equal(method, "axo.remote.session.context");
+  return { id, params, accept: () => daemon.send({ jsonrpc: "2.0", id, result: { applied: true, revision: params.revision } }) };
+}
+
+test("project context follows a queued prompt through promotion, preserves receipts and clears on removal", async t => {
+  const { web, daemon, scope, enqueue, status, accept } = await queueFixture(t);
+  const inspect = (commandId?: string) => call(web, SESSION_CONTEXT_METHOD, { ...scope, commandId }, sessionContextSnapshotSchema);
+  assert.deepEqual(await inspect(), { current: { revision: 0, role: "none" }, supplied: null });
+  assert.ok("error" in await web.call(SESSION_CONTEXT_METHOD, { ...scope, role: "assistant" }));
+  assert.ok("error" in await web.call("axo.client.command", { hostId: scope.hostId, method: "axo.remote.session.context", params: scope }));
+  const project = newProject([scope]);
+  await projects(web, project);
+  const first = await inspect();
+  assert.equal(first.current.role, "member");
+  assert.equal(first.supplied, null);
+  const id = crypto.randomUUID();
+  await enqueue(web, 0, id, "Just my text");
+  await status("ready");
+  const stale = await contextHop(daemon);
+  assert.equal(stale.params.role, "member");
+  await projects(web, { op: "promote", id: project.id, revision: 1, sessions: [scope] });
+  stale.accept();
+  const next = await contextHop(daemon);
+  assert.equal(next.params.role, "coordinator");
+  assert.equal(next.params.instructions, project.instructions);
+  assert.equal(next.params.projectId, project.id);
+  assert.equal(next.params.projectName, project.name);
+  next.accept();
+  await accept(daemon.next(), id, "Just my text");
+  const sent = await inspect(id);
+  assert.deepEqual(sent.current, sent.supplied);
+  assert.equal((await inspect(crypto.randomUUID())).supplied, null);
+  await projects(web, { op: "update", id: project.id, revision: 2, instructions: "Run the browser suite" });
+  assert.deepEqual((await inspect(id)).supplied, sent.current);
+  assert.notDeepEqual((await inspect()).current, sent.current);
+  await projects(web, { op: "move", id: null, revision: 3, sessions: [scope] });
+  const target = next.params.target;
+  const callPrompt = web.call("axo.client.command", { hostId: scope.hostId, method: "axo.remote.session.prompt",
+    params: { target, sessionId: scope.sessionId, text: "Continue" } });
+  const clear = await contextHop(daemon);
+  assert.deepEqual(clear.params, { target, sessionId: scope.sessionId, role: "none", revision: (await inspect()).current.revision });
+  clear.accept();
+  const prompt = await daemon.next() as { id: string; method: string };
+  assert.equal(prompt.method, "axo.remote.session.prompt");
+  daemon.send({ jsonrpc: "2.0", id: prompt.id, result: { accepted: true } });
+  assert.ok("result" in await callPrompt);
+  assert.equal((await inspect()).supplied?.role, "none");
+  assert.deepEqual((await inspect(id)).supplied, sent.current);
+});
+
+test("the account assistant never falls back to sending a prefixed user message", async t => {
+  const { web, daemon, scope, enqueue, status } = await queueFixture(t);
+  const token = crypto.randomUUID();
+  await assistant(web, { op: "claim", token });
+  await assistant(web, { op: "bind", token, ...scope });
+  const id = crypto.randomUUID();
+  await enqueue(web, 0, id, "Hello");
+  await status("ready");
+  const hop = await contextHop(daemon);
+  assert.equal(hop.params.role, "assistant");
+  assert.equal(hop.params.text, undefined);
+  daemon.send({ jsonrpc: "2.0", id: hop.id, error: { code: -32601, message: "Method not found" } });
+  const state = await call(web, SESSION_CONTEXT_METHOD, scope, sessionContextSnapshotSchema);
+  assert.equal(state.supplied, null);
+  assert.equal(state.current.role, "assistant");
+});
+
 test("assistant reserves one session across both protocols and cannot be filed in a project", async t => {
   const { h, session, web, scope } = await queueFixture(t);
   const clientId = "tab-" + crypto.randomUUID();
@@ -913,6 +983,41 @@ test("assistant accepts a host-confirmed create before sync and retains it while
   t.after(() => resumed.close());
   assert.deepEqual(await assistant(resumed, { op: "bind", token, ...ref }), { session: ref, claimed: false });
   assert.deepEqual(await assistant(resumed, { op: "claim", token: crypto.randomUUID() }), { session: ref, claimed: false });
+});
+
+test("project model settings are independent, revisioned, and invisible to v1–3 clients", async t => {
+  const { h, session } = await fixture(t);
+  const clientId = "tab-" + crypto.randomUUID();
+  const web = await Peer.connectClient(h.url, clientId, session.headers);
+  t.after(() => web.close());
+  await call(web, "axo.client.hello", { protocolVersion: 3, clientId });
+  const coordinatorModel = { agent: "codex", model: { provider: "openai", id: "reasoner" }, thinkingLevel: "high" };
+  const sessionModel = { agent: "pi", model: { provider: "local", id: "small" } };
+  const create = { ...newProject([]), coordinatorModel, sessionModel, symbol: "rocket" };
+  const update = { op: "update", id: create.id };
+  const first = await projects(web, create);
+  assert.deepEqual(first.projects[0]?.coordinatorModel, coordinatorModel);
+  assert.deepEqual(first.projects[0]?.sessionModel, sessionModel);
+  for (const method of [LEGACY_PROJECTS_METHOD, PROJECTS_V2_METHOD, PROJECTS_V3_METHOD]) {
+    const old = await call(web, method, { op: "list" }, projectSnapshotSchema);
+    assert.equal(old.projects[0]?.coordinatorModel, undefined);
+    assert.equal(old.projects[0]?.sessionModel, undefined);
+    assert.equal(old.projects[0]?.symbol, method === PROJECTS_V3_METHOD ? "rocket" : undefined);
+    assert.ok("error" in await web.call(method, { ...update, revision: 1, sessionModel: null }));
+  }
+  for (const choice of [{ agent: "pi", thinkingLevel: "low" }, { ...sessionModel, agent: "claude-code" },
+    { agent: "codex", model: { id: "missing-provider" } }]) {
+    assert.ok("error" in await web.call(PROJECTS_METHOD, { ...update, revision: 1, coordinatorModel: choice }));
+  }
+  await call(web, PROJECTS_V3_METHOD, { ...update, revision: 1, name: "Renamed" }, projectSnapshotSchema);
+  const changed = await projects(web, { ...update, revision: 2, coordinatorModel: null });
+  assert.equal(changed.projects[0]?.coordinatorModel, undefined);
+  assert.deepEqual(changed.projects[0]?.sessionModel, sessionModel);
+  const newer = await projects(web, { ...update, revision: 3, coordinatorModel: { agent: "opencode" } });
+  assert.deepEqual(newer.projects[0]?.coordinatorModel, { agent: "opencode" });
+  assert.deepEqual(newer.projects[0]?.sessionModel, sessionModel);
+  const [row] = objectRows<{ metadata: string }>(h, "AxoAccountDirectory", "SELECT metadata FROM projects");
+  assert.ok(!("sessionModel" in JSON.parse(row.metadata)) && !("coordinatorModel" in JSON.parse(row.metadata)));
 });
 
 test("project symbols survive edits and stay out of older replies and project metadata", async t => {
@@ -1253,6 +1358,10 @@ test("edit branches before the first user message, protects the prior session, s
   const { params, sessionId } = await branchReply(daemon, scope.hostId, 0);
   assert.equal(params.before, true);
   assert.equal(params.expectedHead, 3);
+  const assignment = await contextHop(daemon);
+  assert.equal(assignment.params.sessionId, sessionId);
+  assert.equal(assignment.params.role, "coordinator");
+  assignment.accept();
   const prompt = await daemon.next() as { method: string; id: string; params: Record<string, unknown> };
   assert.equal(prompt.method, "axo.remote.session.prompt");
   assert.equal(prompt.params.commandId, edit.requestId);

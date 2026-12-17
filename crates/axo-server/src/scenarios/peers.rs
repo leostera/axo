@@ -246,5 +246,12 @@ async fn commands_go_out_only_while_following_and_only_prompts_stops_and_keys() 
             .code,
         -32602
     );
+    assert_eq!(
+        send(command("axo.remote.session.context"))
+            .await
+            .unwrap_err()
+            .code,
+        -32602
+    );
     assert!(!live.is_connected());
 }

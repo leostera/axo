@@ -6,6 +6,7 @@ import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
 import { ELICITATION_HISTORY_METHOD, elicitationHistoryRequestSchema, elicitationHistorySchema } from "@axo/protocol";
+import { SESSION_CONTEXT_METHOD, sessionContextRequestSchema, sessionContextSnapshotSchema } from "@axo/protocol";
 import { PROJECT_USAGE_METHOD, projectUsageRequestSchema, projectUsageResultSchema } from "@axo/protocol";
 import { PROJECTS_METHOD, PROJECTS_CHANGED, PROJECT_CONFLICT, projectRequestSchema, BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
 import { ASSISTANT_METHOD, ASSISTANT_CHANGED, ASSISTANT_CONFLICT, assistantRequestSchema } from "@axo/protocol";
@@ -50,7 +51,7 @@ export async function freePort() {
  * A cloud with one Mac, whose socket the test drives: `transcripts` holds each chat's records, by
  * Session id, and `sessions` what the sidebar lists (see `listed`).
  */
-export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], projectUsage } = {}) {
+export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], sessionContext, projectUsage } = {}) {
   const projectState = { revision: 0, projects };
   const assistant = { session: null, lease: null };
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
@@ -167,6 +168,11 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         const entries = [...history.values()].filter(entry => entry.action && entry.question.sessionId === request.sessionId && request.hostId === hostId);
         return reply(elicitationHistorySchema.parse({ entries }));
       }
+      if (call.method === SESSION_CONTEXT_METHOD) {
+        const request = sessionContextRequestSchema.parse(call.params);
+        const snapshot = sessionContext?.(request) ?? { current: { role: "none", revision: 0 }, supplied: null };
+        return reply(sessionContextSnapshotSchema.parse(snapshot));
+      }
       if (call.method === PROJECT_USAGE_METHOD) {
         const request = projectUsageRequestSchema.parse(call.params);
         const result = projectUsage?.(request) ?? {
@@ -187,6 +193,8 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
           const current = projects.find(p => p.id === params.id);
           Object.assign(current, params);
           if (params.symbol === null) delete current.symbol;
+          if (params.coordinatorModel === null) delete current.coordinatorModel;
+          if (params.sessionModel === null) delete current.sessionModel;
         }
         else {
           for (const project of projects) project.sessions = project.sessions.filter(s =>

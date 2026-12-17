@@ -432,6 +432,14 @@ async fn connect_and_serve(
 
     // Tasks queue onto this socket only while it lives (RFD0016, Transport).
     let socket = channel.attach();
+    // Ask the account to replay assignments on each connection, including for
+    // sessions prompted locally. Older relays ignore unrecognized notifications.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _ = channel.notify(
+        "axo.host.context.ready",
+        serde_json::json!({}),
+        Priority::Control,
+    );
     // A new socket needs a new handshake: the uploader starts it now.
     waker.wake();
     // What agents are asking the person goes up again on every socket (RFD0029).

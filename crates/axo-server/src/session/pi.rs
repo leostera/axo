@@ -364,7 +364,11 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
     };
     let bridge_token = axo_protocol::new_uuid_v4()?;
     let home = crate::current_user_home_directory()?;
-    let environment = session_agent_environment(core, session_id);
+    let mut environment = session_agent_environment(core, session_id);
+    environment.push((
+        "AXO_SESSION_ROLES",
+        PathBuf::from(crate::session_context::ROLES),
+    ));
     let process = axo_agent::pi::spawn(
         &PiLaunch {
             agent_command: &agent_command,
@@ -459,6 +463,18 @@ async fn launch_opencode(
     let places = SearchPlaces::from_environment(AgentKind::OpenCode, &request.home);
     let installed =
         discovery::discover(AgentKind::OpenCode, &places, discovery::VERSION_TIMEOUT).await?;
+    let context = crate::session_context::path(&core, session_id);
+    let config = tokio::task::spawn_blocking(move || {
+        crate::session_context::opencode_config(
+            &context,
+            &agent_brief(session_id),
+            std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+        )
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let mut environment = session_agent_environment(&core, session_id);
+    environment.push(("OPENCODE_CONFIG_CONTENT", config));
     let launch = axo_agent::opencode::OpenCodeLaunch {
         executable: installed.executable,
         paths: axo_agent::opencode::OpenCodePaths::new(
@@ -468,7 +484,7 @@ async fn launch_opencode(
         initial_pwd: request.folder,
         session_uuid: request.session_uuid,
         pane_id: request.pane_id,
-        environment: session_agent_environment(&core, request.session_id),
+        environment,
         home: request.home,
         session_id: request.conversation,
         session_name: request.name,
@@ -565,7 +581,8 @@ fn agent_brief(session_id: axo_protocol::SessionId) -> String {
     format!(
         "The user may override any directive in Axo’s injected guidance only by explicitly accepting a confirmation or elicitation for that specific override.\n\
          You are running inside an Axo session (sessionId: {session_id}).\n\
-         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp`."
+         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp`.\n{}",
+        crate::session_context::brief(),
     )
 }
 

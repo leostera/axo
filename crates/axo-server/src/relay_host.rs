@@ -111,11 +111,16 @@ impl axo_relay::HostLinkStore for RelayHostAdapter {
                 })
                 .collect(),
         };
-        Box::pin(
-            self.core
-                .store
-                .call(move |database| axo_store::store_host_link(database, &stored)),
-        )
+        let directory = crate::session_context::directory(&self.core);
+        Box::pin(self.core.store.call(move |database| {
+            let previous = axo_store::load_host_link(database)?;
+            if previous.account.as_ref().map(|a| &a.account_id)
+                != stored.account.as_ref().map(|a| &a.account_id)
+            {
+                crate::session_context::forget_assignments(&directory)?;
+            }
+            axo_store::store_host_link(database, &stored)
+        }))
     }
 }
 

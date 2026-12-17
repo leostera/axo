@@ -17,6 +17,7 @@ import { promptContent, showAttachmentLines, type PromptContent } from "./attach
 import type { ThinkingLevel } from "./pi-state.js";
 import { ResumeTurnControl } from "./resume-turn.js";
 import { PiElicitations } from "./elicitations.js";
+import { installSessionContext } from "./session-context.js";
 
 export interface AxoPiExtensionConfig {
   bridgeSocketPath: string;
@@ -77,6 +78,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   let context: ExtensionContext | undefined;
   let identity: PiSessionIdentity | undefined;
   registerNativeCommands(pi);
+  installSessionContext(pi, config.axoSessionId);
   pi.on("before_agent_start", event => {
     event.systemPromptOptions.sections.axo = [
       `You are running inside an Axo session (sessionId: ${config.axoSessionId}).`,

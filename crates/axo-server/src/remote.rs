@@ -31,6 +31,7 @@ use serde_json::Value;
 
 use crate::core::Core;
 use crate::ops;
+use crate::session_context::{self, Assignment, Role};
 
 /// What a local client is told when it calls a method meant for the account: there is none.
 const RELAY_ONLY: Only = Only {
@@ -310,6 +311,41 @@ impl Extension for Remote {
                     accepted: true,
                     sequence: request.sequence,
                 })
+            },
+        );
+        add(
+            handler,
+            core,
+            "axo.remote.session.context",
+            |core, request: ContextParams| async move {
+                let assignment = Assignment {
+                    revision: request.revision,
+                    role: request.role,
+                    project_id: request.project_id,
+                    project_name: request.project_name,
+                    instructions: request.instructions,
+                };
+                if !assignment.valid() {
+                    return Err(invalid());
+                }
+                let id = request.session_id;
+                let path = session_context::path(&core, id);
+                let applied = core
+                    .store
+                    .call(move |db| {
+                        // Closed sessions can be reopened. They must receive role
+                        // removals too, even while absent from the live catalog.
+                        if axo_store::read_session_summary(db, id)?.is_none() {
+                            return Err(io::ErrorKind::NotFound.into());
+                        }
+                        session_context::apply(&path, assignment)
+                    })
+                    .await
+                    .map_err(failed)?;
+                if !applied {
+                    return Err(MethodError::new(REFUSED, "Stale session context"));
+                }
+                Ok(serde_json::json!({ "applied": true, "revision": request.revision }))
             },
         );
         let prompts = Arc::clone(&self.prompts);
@@ -1048,6 +1084,14 @@ params! {
         access: axo_managed_agents::RemoteAccess = default,
     }
     SessionTargetParams { session_id: SessionId }
+    ContextParams {
+        session_id: SessionId,
+        revision: u64,
+        role: Role,
+        project_id: Option<SessionId>,
+        project_name: Option<String>,
+        instructions: Option<String>,
+    }
     ForkPlanParams {
         source_host_id: String,
         session_id: SessionId,
@@ -1170,6 +1214,119 @@ mod tests {
             );
         }
         assert!(fixture.core.catalog.records().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_context_is_typed_ordered_and_survives_daemon_restarts() {
+        let mut fixture = Fixture::new().await;
+        let handler = methods(&fixture);
+        let id = fixture.new_session().await.id;
+        let method = "axo.remote.session.context";
+        let assignment = json!({
+            "target": target(&fixture), "sessionId": id, "revision": 42, "role": "coordinator",
+            "projectId": "00000000-0000-4000-8000-000000000001",
+            "projectName": "Sample", "instructions": "user guidance",
+        });
+        assert_eq!(
+            call(&handler, method, assignment.clone()).await["error"]["code"],
+            -32601
+        );
+        for (key, bad) in [
+            ("role", json!("arbitrary")),
+            ("role", json!("assistant")),
+            ("role", json!("none")),
+            ("projectId", json!("../../")),
+            ("systemPrompt", json!("override")),
+            ("instructions", json!("a".repeat(32_769))),
+            ("revision", json!(1_u64 << 53)),
+        ] {
+            let mut invalid = assignment.clone();
+            invalid[key] = bad;
+            assert_eq!(
+                as_account(&handler, method, invalid).await["error"]["code"],
+                INVALID_PARAMS,
+                "{key}"
+            );
+        }
+        let path = session_context::path(&fixture.core, id);
+        assert!(!path.exists());
+        for _ in 0..2 {
+            assert_eq!(
+                as_account(&handler, method, assignment.clone()).await["result"],
+                json!({"applied": true, "revision": 42})
+            );
+        }
+        let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state["role"], "coordinator");
+        assert_eq!(state["instructions"], "user guidance");
+        drop(handler);
+        fixture.restart().await;
+        let handler = methods(&fixture);
+        assert_eq!(
+            as_account(&handler, method, assignment.clone()).await["error"]["code"],
+            STALE_HOST
+        );
+        let current =
+            json!({"target": target(&fixture), "sessionId": id, "role": "none", "revision": 42});
+        assert_eq!(
+            as_account(&handler, method, current.clone()).await["error"]["code"],
+            REFUSED
+        );
+        let mut clear = current.clone();
+        clear["revision"] = json!(43);
+        assert_eq!(
+            as_account(&handler, method, clear).await["result"]["applied"],
+            true
+        );
+        let mut late = assignment;
+        late["target"] = target(&fixture);
+        assert_eq!(
+            as_account(&handler, method, late).await["error"]["code"],
+            REFUSED
+        );
+        let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state, json!({"role": "none", "revision": 43}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_size_assignment_crosses_relay_frames_and_can_be_cleared_when_closed() {
+        use axo_relay::fragments::{Reassembler, fragment_params, split};
+        let fixture = Fixture::new().await;
+        let handler = methods(&fixture);
+        let id = fixture.new_session().await.id;
+        let method = "axo.remote.session.context";
+        let instructions = "\u{0001}".repeat(32_768);
+        let message = json!({
+            "jsonrpc": "2.0", "id": 1, "method": method,
+            "params": {
+                "target": target(&fixture), "sessionId": id, "revision": 1, "role": "member",
+                "projectId": "00000000-0000-4000-8000-000000000001",
+                "projectName": "🦎".repeat(40), "instructions": instructions,
+            }
+        });
+        let frames = split(&message.to_string(), "ctx").unwrap();
+        assert!(frames.len() > 1);
+        let mut receiver = Reassembler::default();
+        let mut whole = None;
+        for frame in frames {
+            let part: Value = serde_json::from_str(&frame).unwrap();
+            whole = receiver.receive(fragment_params(&part).unwrap()).unwrap();
+        }
+        let rpc: Value = serde_json::from_str(&whole.unwrap()).unwrap();
+        let result = as_account(&handler, method, rpc["params"].clone()).await;
+        assert_eq!(result["result"]["applied"], true);
+        let path = session_context::path(&fixture.core, id);
+        let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state["instructions"], instructions);
+        ops::close_session(&fixture.core, id).await.unwrap();
+        let clear =
+            json!({"target": target(&fixture), "sessionId": id, "role": "none", "revision": 2});
+        assert_eq!(
+            as_account(&handler, method, clear).await["result"]["applied"],
+            true
+        );
+        let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state, json!({"role": "none", "revision": 2}));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -58,6 +58,12 @@ test("a photo attached on the phone reaches Pi on the Mac as a checked local fil
     const local = await localCall(socketPath, "axo.session.create", { folder: projectDirectory }) as { id: string };
     const { session } = await command("axo.remote.session.create", { target, like: local.id });
 
+    const ref = { hostId: host.hostId, sessionId: session.sessionId };
+    await waitFor("the session to be indexed", 10_000, async () => client!.sessions.get(ref.sessionId), daemon);
+    const token = crypto.randomUUID();
+    await client.connection.assistant({ op: "claim", token });
+    await client.connection.assistant({ op: "bind", token, ...ref });
+
     // The phone uploads the photo first, then prompts with it.
     const photo = new TextEncoder().encode("\u0089PNG pretend photo of a whiteboard");
     const hex = createHash("sha256").update(photo).digest("hex");
@@ -69,10 +75,14 @@ test("a photo attached on the phone reaches Pi on the Mac as a checked local fil
     assert.equal(uploaded.status, 201);
     const attachment = { asset: `sha256:${hex}`, name: "whiteboard.png", mimeType: "image/png" as const, size: photo.byteLength };
 
+    const commandId = crypto.randomUUID();
     const accepted = await command("axo.remote.session.prompt", {
-      target, sessionId: session.sessionId, text: "", commandId: crypto.randomUUID(), attachments: [attachment],
+      target, sessionId: session.sessionId, text: "", commandId, attachments: [attachment],
     });
     assert.equal(accepted.accepted, true);
+    const context = await client.connection.sessionContext({ ...ref, commandId });
+    assert.equal(context.supplied?.role, "assistant");
+    assert.deepEqual(context.supplied, context.current);
     const typed = await waitFor("the attachment reaching Pi", 20_000, async () => {
       const text = await readFile(typedIntoPi, "utf8").catch(() => "");
       return text.includes("ATTACHED:") ? text : undefined;

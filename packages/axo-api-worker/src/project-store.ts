@@ -3,7 +3,7 @@ import {
 } from "@axo/protocol";
 
 export type ProjectOutcome = { result: ProjectSnapshot } | { error: { code: number; message: string } };
-type Metadata = Omit<Project, "sessions" | "coordinator" | "symbol">;
+type Metadata = Omit<Project, "sessions" | "coordinator" | "symbol" | "coordinatorModel" | "sessionModel">;
 type Change = Exclude<ProjectRequest, { op: "list" }>;
 
 // Keep the complete directory well under the 16 MiB fragmented reply limit, including
@@ -27,6 +27,9 @@ export class ProjectStore {
     // Older workers return metadata verbatim. Keep it readable by strict clients after a rollback.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_symbols (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, symbol TEXT NOT NULL)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS project_models (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, role TEXT NOT NULL, config TEXT NOT NULL,
+      PRIMARY KEY(project_id, role))`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_sessions (
       host_id TEXT NOT NULL, session_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
       PRIMARY KEY(host_id, session_id))`);
@@ -35,7 +38,7 @@ export class ProjectStore {
       FOREIGN KEY(host_id, session_id) REFERENCES project_sessions(host_id, session_id) ON DELETE CASCADE)`);
   }
 
-  private coordinator(id: string) {
+  coordinator(id: string) {
     return this.sql.exec<{ host_id: string; session_id: string }>(
       "SELECT host_id, session_id FROM project_coordinators WHERE project_id=?", id).toArray()[0];
   }
@@ -75,6 +78,10 @@ export class ProjectStore {
       const record = JSON.parse(metadata) as Metadata;
       projects.set(record.id, { ...record, ...(symbol === null ? {} : { symbol }), sessions: [] });
     }
+    for (const row of this.sql.exec<{ project_id: string; role: "coordinatorModel" | "sessionModel"; config: string }>(
+      "SELECT project_id, role, config FROM project_models")) {
+      projects.get(row.project_id)![row.role] = JSON.parse(row.config);
+    }
     for (const ref of this.sql.exec<{ host_id: string; session_id: string; project_id: string }>(
       "SELECT host_id, session_id, project_id FROM project_sessions ORDER BY rowid")) {
       projects.get(ref.project_id)!.sessions.push({ hostId: ref.host_id, sessionId: ref.session_id });
@@ -111,7 +118,7 @@ export class ProjectStore {
         }
         case "update": {
           if (!current) return rejected("Project not found.");
-          const { op, revision, symbol: replacement, ...patch } = change;
+          const { op, revision, symbol: replacement, coordinatorModel, sessionModel, ...patch } = change;
           metadata = { ...current, ...patch };
           // Older clients can change the icon or send the same fallback with a rename.
           symbol = replacement === undefined && metadata.icon !== current.icon ? null : replacement;
@@ -138,6 +145,13 @@ export class ProjectStore {
       if (metadata) {
         const message = this.save(metadata);
         if (message) return rejected(message);
+        if (change.op === "create" || change.op === "update") {
+          for (const role of ["coordinatorModel", "sessionModel"] as const) {
+            const choice = change[role];
+            if (choice === null) this.sql.exec("DELETE FROM project_models WHERE project_id=? AND role=?", metadata.id, role);
+            else if (choice) this.sql.exec("INSERT OR REPLACE INTO project_models VALUES(?, ?, ?)", metadata.id, role, JSON.stringify(choice));
+          }
+        }
         if (symbol === null) this.sql.exec("DELETE FROM project_symbols WHERE project_id=?", metadata.id);
         else if (symbol !== undefined) this.sql.exec("INSERT OR REPLACE INTO project_symbols VALUES(?, ?)", metadata.id, symbol);
       }

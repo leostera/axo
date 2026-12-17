@@ -279,6 +279,36 @@ fn a_host_restart_keeps_pairing_and_sessions_but_retires_the_old_generation() {
     assert_eq!(restored["manualName"], "After restart");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn each_connection_requests_context_for_locally_prompted_sessions() {
+    let hub = FakeHub::start();
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let session = hub.ok("axo.remote.session.create", json!({ "target": target }));
+    for revision in 1..=2 {
+        if revision == 2 {
+            hub.drop_socket();
+            hub.wait_until_connected();
+        }
+        let ready = hub.wait_for("session context readiness", |message| {
+            message["method"] == "axo.host.context.ready"
+        });
+        assert!(ready.get("id").is_none());
+        assert_eq!(ready["params"], json!({}));
+        let answer = hub.ok(
+            "axo.remote.session.context",
+            json!({ "target": target, "sessionId": session["session"]["sessionId"],
+                "role": "assistant", "revision": revision }),
+        );
+        assert_eq!(answer, json!({ "applied": true, "revision": revision }));
+    }
+    let id = session["session"]["sessionId"].as_str().unwrap();
+    let path = axod.server_directory().join("session-context").join(format!("{id}.json"));
+    assert!(path.is_file());
+    assert_eq!(axod.ok("axo.relay.unlink", json!({}))["unlinked"], true);
+    assert!(!path.exists());
+}
+
 #[test]
 fn a_dropped_socket_comes_back_and_registers_again() {
     let hub = FakeHub::start();

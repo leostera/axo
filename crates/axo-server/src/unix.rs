@@ -34,6 +34,7 @@ mod remote;
 #[cfg(test)]
 mod scenarios;
 mod session;
+mod session_context;
 mod sessions;
 mod settings;
 mod webviews;

@@ -9,6 +9,7 @@ import { notificationTextInput, textInputDigest } from "./push/text-input";
 import type { ShareAccount } from "./axo-host-relay";
 import { signInLeaseMs, type SignIn } from "./auth/sign-in-lease";
 import {
+  type SessionContext, type SessionContextRequest,
   APPS_LIMITS,
   ELICITATION_ERRORS,
   ELICITATION_LIMITS,
@@ -154,6 +155,10 @@ type IndexRow = {
 
 type ClientStub = { notify(hostId: string, notices: HostNotice[]): Promise<boolean> };
 type AccountStub = ShareAccount & BranchDirectory & {
+  contextsReady(hostId: string, generation: string): Promise<void>;
+  pendingContexts(hostId: string, generation: string, after: number): Promise<{ cursor: number; sessionId: string }[]>;
+  contextForHost(ref: SessionContextRequest, generation: string): Promise<SessionContext | null>;
+  confirmContext(ref: SessionContextRequest, generation: string, revision: number): Promise<boolean>;
   authorizeHost(hostId: string, credentialId: string, credential: string): Promise<boolean>;
   registerHost(registration: unknown, now: number): Promise<HostSnapshot>;
   touchHost(hostId: string, hostGeneration: string, now: number): Promise<{ acknowledged: true; lastSeenAt: string }>;
@@ -487,7 +492,7 @@ export class AxoHostDO extends AxoHostRelay {
   // ─── Upload: Axod → HostDO ─────────────────────────────────────────────────
 
   protected override hostMethodNames(): string[] {
-    return [...Object.values(HOST_SYNC_METHODS), ELICITATION_METHODS.requested, ELICITATION_METHODS.resolved];
+    return [...Object.values(HOST_SYNC_METHODS), "axo.host.context.ready", ELICITATION_METHODS.requested, ELICITATION_METHODS.resolved];
   }
 
   protected override addHostMethods(server: JSONRPCServer<CallerContext>): void {
@@ -499,6 +504,12 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   protected override async receiveHostNotification(_socket: WebSocket, peer: Peer, call: Call): Promise<boolean> {
+    if (call.method === "axo.host.context.ready") {
+      const generation = this.ready(peer) && this.admittedDaemon(peer).generation;
+      if (generation) this.ctx.waitUntil(this.account().contextsReady(peer.machineId, generation)
+        .then(() => this.flushContexts(generation)));
+      return true;
+    }
     if (call.method === HOST_SYNC_METHODS.progress) {
       const parsed = progressParamsSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
@@ -856,6 +867,49 @@ export class AxoHostDO extends AxoHostRelay {
     this.ctx.storage.sql.exec("DELETE FROM watchers WHERE client_do = ? AND session_id = ?", clientDO, sessionId);
   }
 
+  /** Background updates also cover local turns. Drain bounded batches without blocking
+   * a project edit, and keep failures pending for the next reconnect or prompt. */
+  async flushContexts(generation: string): Promise<void> {
+    const hostId = this.identity()?.host_id;
+    if (!hostId) return;
+    let cursor = 0;
+    while (this.active(hostId)?.route.generation === generation) {
+      const batch = await this.account().pendingContexts(hostId, generation, cursor);
+      if (!batch.length) return;
+      await Promise.all(batch.map(({ sessionId }) => this.prepareContext(hostId, generation, sessionId)));
+      cursor = batch[batch.length - 1]!.cursor;
+    }
+  }
+
+  /** A separate relay-only RPC keeps client text, receipts, and transcript hashes intact.
+   * All deliveries (including queue drain, edited branches and managed prompts) come here.
+   * Never downgrade to putting system instructions into a user's message on older hosts. */
+  private async prepareContext(hostId: string, hostGeneration: string, sessionId: string, commandId?: string) {
+    const ref = { hostId, sessionId, commandId };
+    const failed = { error: { code: -32011, message: "Could not confirm session instructions. Nothing sent. Check the host and retry." } };
+    try {
+      const directory = this.account();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const context = await directory.contextForHost(ref, hostGeneration);
+        if (!context) return failed;
+        if (!context.revision) return;
+        const reply = await this.callHost({
+          method: "axo.remote.session.context", deadlineMs: 5000,
+          params: { target: { hostId, hostGeneration }, sessionId, ...context },
+        });
+        if ("error" in reply) return reply.error.code === -32601
+          ? { error: { code: -32011, message: "Update Axo on this computer to use session instructions. Nothing sent." } }
+          : failed;
+        if (!isPlainObject(reply.result) || reply.result.applied !== true || reply.result.revision !== context.revision)
+          return failed;
+        if (await directory.confirmContext(ref, hostGeneration, context.revision)) return;
+      }
+    } catch {
+      return failed;
+    }
+    return failed;
+  }
+
   /**
    * Forwards a command to the host and returns its reply. An offline host fails at once and
    * nothing is queued; a socket that drops first leaves the outcome unknown.
@@ -884,6 +938,13 @@ export class AxoHostDO extends AxoHostRelay {
     if (!active) return { error: { code: -32005, message: "Host offline; nothing queued" } };
     if (parsed.data.target.hostId !== identity.host_id || parsed.data.target.hostGeneration !== active.route.generation)
       return { error: { code: -32002, message: "Stale host" } };
+    if (remote === "axo.remote.session.prompt") {
+      const { sessionId, commandId, target } = parsed.data as z.infer<typeof hostRemoteMethods["axo.remote.session.prompt"]>;
+      const failure = await this.prepareContext(identity.host_id, target.hostGeneration, sessionId, commandId);
+      if (failure) return failure;
+      if (this.active(identity.host_id)?.route.connection_id !== active.route.connection_id || this.branches.blocked(sessionId))
+        return { error: { code: -32002, message: "Session or host changed. Nothing sent." } };
+    }
     if (this.commands.size >= LIMITS.pendingPerMachine) return { error: { code: -32006, message: "Pending capacity" } };
     const id = crypto.randomUUID();
     return new Promise<HostCommandOutcome>((resolve) => {
@@ -997,6 +1058,17 @@ export class AxoHostDO extends AxoHostRelay {
     if (!identity || !active || !active.route.ready || !active.route.generation) {
       recordApiEvent({ event: "host_call", outcome: "offline" });
       return { error: { code: -32005, message: "Host offline; nothing sent" } };
+    }
+    const frame = input.frame;
+    if (isPlainObject(frame) && frame.method === "tools/call" && isPlainObject(frame.params)
+      && frame.params.name === "agents_prompt" && isPlainObject(frame.params.arguments)) {
+      const id = sessionIdSchema.safeParse(frame.params.arguments.agentId);
+      if (id.success) {
+        const failure = await this.prepareContext(identity.host_id, active.route.generation, id.data);
+        if (failure) return failure;
+        if (this.active(identity.host_id)?.route.connection_id !== active.route.connection_id)
+          return { error: { code: -32002, message: "Host changed. Nothing sent." } };
+      }
     }
     const outcome = await this.callHost({
       method: "axo.remote.mcp",

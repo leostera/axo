@@ -8,7 +8,7 @@ import { chatKey, chatTitle, type ChatMenuEntry, type ChatWorkbench } from "./wo
 import "./projects.css";
 
 type Mutation = Exclude<ProjectRequest, { op: "list" }>;
-type ProjectDetails = Pick<Project, "name" | "icon" | "symbol" | "instructions" | "pinned">;
+type ProjectDetails = Pick<Project, "name" | "icon" | "symbol" | "instructions" | "pinned" | "coordinatorModel" | "sessionModel">;
 type FormState =
   | { kind: "create"; sessions: ProjectRef[] }
   | { kind: "add"; project: Project };
@@ -19,6 +19,7 @@ type Dialog = FormState
   | { kind: "move"; sessions: ProjectRef[] };
 
 interface Projects {
+  workbench: ChatWorkbench;
   projects: Project[];
   loaded: boolean;
   filed?: ReadonlySet<string>;
@@ -87,14 +88,15 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
   }, [items]);
 
   const value = useMemo<Projects>(() => ({
-    projects: items, loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
+    workbench, projects: items, loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
     href: id => projectPath(basePath, id), open, start,
     refresh: () => void workbench.refreshProjects(),
     create: () => setDialog({ kind: "create", sessions: [] }),
     save: async (project, details) => {
       if (!snapshot || pending) return false;
       return workbench.updateProjects({ op: "update", id: project.id, revision: snapshot.revision,
-        ...details, symbol: details.symbol ?? null });
+        ...details, symbol: details.symbol ?? null,
+        coordinatorModel: details.coordinatorModel ?? null, sessionModel: details.sessionModel ?? null });
     },
     add: project => setDialog({ kind: "add", project }),
     move: sessions => setDialog({ kind: "move", sessions }),
@@ -135,7 +137,7 @@ function ProjectDialog({ state, workbench, close, create }: {
     return () => element.close();
   }, []);
 
-  async function submit(change: Mutation, draftBrief = false) {
+  async function submit(change: Mutation) {
     if (pending || saving) return;
     setSaving(true);
     const saved = await workbench.updateProjects(change);
@@ -144,10 +146,6 @@ function ProjectDialog({ state, workbench, close, create }: {
     if (!saved) return setFailed(true);
     close();
     if (change.op === "create") open(change.id);
-    if (change.op === "promote" && draftBrief) {
-      workbench.draftCoordinatorBrief(change.id, change.sessions[0]);
-      open(change.id);
-    }
   }
 
   const snapshot = workbench.projectSnapshot;
@@ -174,22 +172,21 @@ function ProjectDialog({ state, workbench, close, create }: {
 
 type Submit = (change: Mutation) => Promise<void>;
 
-function Footer({ label, close, disabled, action, children }: {
-  label: string; close(): void; disabled?: boolean; action?: () => void; children?: ReactNode;
+function Footer({ label, close, disabled, action }: {
+  label: string; close(): void; disabled?: boolean; action?: () => void;
 }) {
   const { pending } = useProjects();
   return <footer>
     <button type="button" disabled={pending} onClick={close}>Cancel</button>
-    {children}
     <button type={action ? "button" : "submit"} disabled={disabled || pending} onClick={action}>{pending ? "Saving…" : label}</button>
   </footer>;
 }
 
 function ChangeCoordinator({ project, session, workbench, revision, close, submit }: {
   project: Project; session: ProjectRef; workbench: ChatWorkbench; revision: number; close(): void;
-  submit(change: Mutation, draftBrief: boolean): Promise<void>;
+  submit: Submit;
 }) {
-  const { of, pending } = useProjects();
+  const { of } = useProjects();
   const current = of(session);
   const entries = workbench.recentChats;
   const next = entries.find(entry => chatKey(entry) === key(session));
@@ -198,18 +195,15 @@ function ChangeCoordinator({ project, session, workbench, revision, close, submi
   // A live directory update can arrive while this dialog is open. Only replace the coordinator the person saw.
   const stale = !next || current?.id !== project.id || current.archived
     || current.coordinator?.hostId !== prior?.hostId || current.coordinator?.sessionId !== prior?.sessionId;
-  const brief = workbench.coordinatorBrief(current ?? project, session);
-  const promote = (draft: boolean) => submit({ op: "promote", revision, id: project.id, sessions: [session] }, draft);
   return <>
     {stale ? <div role="alert">This project changed. Close this dialog and review its sessions.</div> : <>
       <p>Make <strong>{chatTitle(next.session)}</strong> on {next.host.label} the coordinator for <strong>{current.name}</strong>?</p>
       {prior && <p>{previous ? <strong>{chatTitle(previous.session)}</strong> : "The current coordinator"} stays in the project as a regular session.
         Each session keeps its own history and machine.</p>}
-      <p>{"error" in brief ? brief.error : "The optional brief includes the role, project instructions and other sessions. You can edit it before sending."}</p>
+      <p>The new roles apply on the next message. Drafts stay unchanged.</p>
     </>}
-    <Footer label="Make coordinator" close={close} disabled={stale} action={() => promote(false)}>
-      <button type="button" disabled={pending || stale || "error" in brief} onClick={() => promote(true)}>Promote and draft brief</button>
-    </Footer>
+    <Footer label="Make coordinator" close={close} disabled={stale}
+      action={() => submit({ op: "promote", revision, id: project.id, sessions: [session] })} />
   </>;
 }
 
@@ -242,7 +236,9 @@ function MovePicker({ sessions, create, submit, snapshot }: {
 
 function sameDetails(a: ProjectDetails, b: ProjectDetails) {
   return a.name === b.name && a.icon === b.icon && a.symbol === b.symbol &&
-    a.instructions === b.instructions && a.pinned === b.pinned;
+    a.instructions === b.instructions && a.pinned === b.pinned &&
+    JSON.stringify(a.coordinatorModel) === JSON.stringify(b.coordinatorModel) &&
+    JSON.stringify(a.sessionModel) === JSON.stringify(b.sessionModel);
 }
 
 // Keep following account updates until editing begins. A remote rename must never
@@ -251,17 +247,17 @@ export function useProjectFields(project?: Project, onNameChange?: () => void) {
   const { projects } = useProjects();
   const guidance = useId();
   const [draft, setDraft] = useState<{ original?: Project; value: ProjectDetails } | null>(null);
-  const { name, icon, symbol, instructions, pinned }: ProjectDetails = draft?.value ?? project
+  const { name, icon, symbol, instructions, pinned, coordinatorModel, sessionModel }: ProjectDetails = draft?.value ?? project
     ?? { name: "", icon: "folder", instructions: "", pinned: true };
-  const details = { name: name.trim(), icon, symbol, instructions: instructions.trim(), pinned };
+  const details = { name: name.trim(), icon, symbol, instructions: instructions.trim(), pinned, coordinatorModel, sessionModel };
   const duplicate = projects.some(item => item.id !== project?.id && item.name.toLocaleLowerCase() === details.name.toLocaleLowerCase());
-  const bytes = new TextEncoder().encode(details.instructions).length;
+  const instructionLimit = 32_768;
   const dirty = !!project && !!draft && !sameDetails(project, details);
   const conflict = dirty && !!draft?.original && !sameDetails(project, draft.original);
-  const valid = !!details.name && !duplicate && !conflict && bytes <= 15000;
+  const valid = !!details.name && !duplicate && !conflict && instructions.length <= instructionLimit;
 
   function change(patch: Partial<ProjectDetails>) {
-    const value = { name, icon, symbol, instructions, pinned, ...patch };
+    const value = { name, icon, symbol, instructions, pinned, coordinatorModel, sessionModel, ...patch };
     setDraft(project && sameDetails(project, value) ? null : { original: draft?.original ?? project, value });
   }
 
@@ -275,14 +271,14 @@ export function useProjectFields(project?: Project, onNameChange?: () => void) {
       <label><input type="checkbox" checked={pinned} onChange={event => change({ pinned: event.target.checked })} />Pin to sidebar</label>
     </ProjectIconPicker>
     <label>Project instructions
-      <textarea rows={3} value={instructions} aria-describedby={guidance} maxLength={32768}
+      <textarea rows={3} value={instructions} aria-describedby={guidance} maxLength={instructionLimit}
         placeholder="How should agents work on this project?" onChange={event => change({ instructions: event.target.value })} />
     </label>
-    <p id={guidance} className="project-guidance">Included in the first message of new sessions started here. Existing chats stay unchanged.</p>
-    {bytes > 12000 && <div role={bytes > 15000 ? "alert" : "status"}>{bytes.toLocaleString()} of 15,000 bytes. Instructions and your first message share a 16,000 byte limit.</div>}
+    <p id={guidance} className="project-guidance">Sent as user context on the next turn in each project session, including the coordinator.</p>
+    {instructions.length > 28_000 && <div role="status">{instructions.length.toLocaleString()} of {instructionLimit.toLocaleString()} characters.</div>}
     {conflict && <div role="alert">Project settings changed elsewhere. Discard your changes to review the latest settings.</div>}
   </>;
-  return { fields, details, dirty, valid, reset: () => setDraft(null) };
+  return { fields, details, change, dirty, valid, reset: () => setDraft(null) };
 }
 
 function ProjectForm({ state, entries, snapshot, submit, close }: {

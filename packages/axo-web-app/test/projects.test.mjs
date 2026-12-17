@@ -14,7 +14,7 @@ async function capture(page, name) {
   });
 }
 
-async function fixture({ extraProject, projectUsage, extraSessions = [] } = {}) {
+async function fixture({ extraProject, sessionContext, projectUsage, extraSessions = [], models } = {}) {
   const hosts = [
     { hostId, hostGeneration: sid(51), label: "Mac Studio", hostKind: "macos", online: true, lastSeenAt: now },
     { hostId: sid(52), hostGeneration: sid(53), label: "Starbase 2", hostKind: "linux", online: true, lastSeenAt: now },
@@ -30,7 +30,7 @@ async function fixture({ extraProject, projectUsage, extraSessions = [] } = {}) 
   const transcripts = new Map(sessions.map(s => [s.sessionId, [record(1, { role: "user", content: s.metadata.name })]]));
   const projects = [{ id: sid(72), name: "AlloyKit", instructions: "", icon: "bolt", sessions: [], pinned: false, archived: false }];
   if (extraProject) projects.push(extraProject);
-  const cloud = await startCloud(transcripts, sessions, { hosts, projects, projectUsage });
+  const cloud = await startCloud(transcripts, sessions, { hosts, projects, sessionContext, projectUsage, models });
   const app = await startApp(cloud);
   const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
   page.setDefaultTimeout(6000);
@@ -229,13 +229,13 @@ test("move a session, find it by project, and start a scoped chat without changi
     await button(page, "Sessions 1").click();
     await button(page, "New session").click();
     await page.reload();
-    await page.locator(".draft-instructions").waitFor();
+    await page.locator(".conversation-project").filter({ hasText: "AlloyKit" }).waitFor();
     assert.equal(await composer.inputValue(), "");
     await composer.fill("Run the corpus");
     await button(nav, "New chat").click();
     assert.equal(await composer.inputValue(), "My separate draft");
     await page.goBack();
-    await page.locator(".draft-instructions").waitFor();
+    await page.locator(".conversation-project").filter({ hasText: "AlloyKit" }).waitFor();
     assert.equal(await composer.inputValue(), "Run the corpus");
     await composer.press("Enter");
     await page.waitForURL(base + "/" + hostId + "/*");
@@ -243,7 +243,7 @@ test("move a session, find it by project, and start a scoped chat without changi
     assert.equal(project.sessions.length, 2);
     assert.equal(cloud.prompts.length, 1);
     assert.equal(cloud.prompts[0].sessionId, project.sessions[1].sessionId);
-    assert.match(cloud.prompts[0].text, /Run the corpus[\s\S]+Check the baseline first/);
+    assert.equal(cloud.prompts[0].text, "Run the corpus");
     await page.setViewportSize({ width: 390, height: 750 });
     await button(page, "Open workspace").click();
     await button(page, "Sessions 2").waitFor();
@@ -292,13 +292,11 @@ test("opening a project is passive and its first coordinator message binds exact
     assert.equal(await composer.inputValue(), "Plan the benchmark runs");
     await composer.press("Enter");
     await button(page, "Sessions 2").waitFor();
-    await page.locator(".draft-instructions").waitFor({ state: "detached" });
     await page.waitForFunction(() => !document.querySelector(".empty-chat h2")?.textContent?.includes("coordinate"));
     assert.deepEqual(project.coordinator, project.sessions[1]);
     assert.equal(cloud.prompts.length, 1);
     assert.equal(cloud.prompts[0].sessionId, project.coordinator.sessionId);
-    assert.match(cloud.prompts[0].text, /Plan the benchmark runs[\s\S]+coordinate the project AlloyKit[\s\S]+Measure before optimizing/);
-    assert.ok(cloud.prompts[0].text.includes(hostId + "/" + sid(3)));
+    assert.equal(cloud.prompts[0].text, "Plan the benchmark runs");
     assert.equal(page.url(), url);
     await page.reload();
     await page.locator(".project-workspace .conversation-header").waitFor();
@@ -426,7 +424,70 @@ test("the workspace bounds long lists and keeps the open session reachable", opt
   } finally { await app.close(); }
 });
 
-test("promote across machines without moving chats, preserving drafts and offering a brief for review", options, async () => {
+test("inspect assigned roles and user context for a coordinator, a past turn and a pending draft", options, async () => {
+  const project = { ...spock, instructions: "Keep the same seed." };
+  const assignment = { projectId: project.id, projectName: project.name };
+  const current = { role: "coordinator", ...assignment, instructions: project.instructions, revision: 1797436380000 };
+  const before = { role: "member", ...assignment, instructions: "Compare all seeds.", revision: 1797087300000 };
+  const commandId = sid(83);
+  const { app, cloud, page, base } = await fixture({
+    extraProject: project,
+    sessionContext(request) {
+      assert.equal(request.hostId, coordinator.hostId);
+      assert.equal(request.sessionId, coordinator.sessionId);
+      if (request.commandId) assert.equal(request.commandId, commandId);
+      return { current, supplied: request.commandId ? before : null };
+    },
+  });
+  try {
+    await page.setViewportSize({ width: 1440, height: 1080 });
+    await page.goto(base + "/projects/" + project.id + "/");
+    await heading(page, "Spock DST manager");
+    cloud.write(coordinator.sessionId, { role: "assistant", content: "The timer test passes locally. I can check it again on Starbase 2." });
+    cloud.custom(coordinator.sessionId, "axo.command", { commandId });
+    cloud.write(coordinator.sessionId, { role: "user", content: "Run the replay" });
+    cloud.write(coordinator.sessionId, { role: "assistant", content: "The event order matched on both hosts with seed 42." });
+    await page.getByText("Run the replay", { exact: true }).waitFor();
+    await button(page, "Chat info").click();
+    const inspect = page.getByRole("region", { name: "Instructions" });
+    const picker = inspect.getByLabel("Inspect instructions");
+    await inspect.getByText("Project coordinator", { exact: true }).waitFor();
+    await inspect.getByText("Revision " + current.revision).waitFor();
+    await inspect.locator("summary").filter({ hasText: "Axo role" }).click();
+    await inspect.getByText(/agents_create/).waitFor();
+    await inspect.locator("summary").filter({ hasText: "Project instructions" }).click();
+    await inspect.getByText(project.instructions, { exact: true }).waitFor();
+    await inspect.getByText("User context", { exact: true }).waitFor();
+    await capture(page, "coordinator-instructions");
+    await picker.selectOption("last");
+    await inspect.getByText("No confirmed delivery yet.").waitFor();
+    await button(page, "Close chat info").click();
+    await page.locator(".user-message").filter({ hasText: "Run the replay" }).hover();
+    await button(page, "Instructions").click();
+    await inspect.getByText("Project member", { exact: true }).waitFor();
+    await inspect.getByText("Revision " + before.revision).waitFor();
+    await inspect.locator("summary").filter({ hasText: "Project instructions" }).click();
+    await inspect.getByText(before.instructions, { exact: true }).waitFor();
+    assert.equal(await picker.inputValue(), "message");
+    await inspect.locator("summary").filter({ hasText: "Axo role" }).click();
+    await capture(page, "turn-instructions");
+    await picker.selectOption("next");
+    await inspect.getByText("Project coordinator", { exact: true }).waitFor();
+    await button(page, "Close chat info").click();
+    await button(page, "Sessions 3").click();
+    await button(page, "New session").click();
+    await page.setViewportSize({ width: 390, height: 750 });
+    await button(page, "Chat info").click();
+    await inspect.getByText("Project member", { exact: true }).waitFor();
+    await inspect.locator("summary").filter({ hasText: "Project instructions" }).click();
+    await inspect.getByText(project.instructions, { exact: true }).waitFor();
+    assert.ok(await inspect.evaluate(node => node.scrollWidth <= node.clientWidth));
+    await capture(page, "new-session-instructions");
+    assert.deepEqual(cloud.prompts, []);
+  } finally { await app.close(); }
+});
+
+test("promote across machines without moving chats, sending prompts or changing drafts", options, async () => {
   const project = { ...spock, instructions: "Compare the same seed." };
   const { app, cloud, page, base } = await fixture({ extraProject: project });
   try {
@@ -459,21 +520,19 @@ test("promote across machines without moving chats, preserving drafts and offeri
     await button(page, "Actions for Spock replay").click();
     await page.getByRole("menuitem", { name: "Make coordinator" }).click();
     await capture(page, "change-coordinator-mobile");
-    await button(dialog, "Promote and draft brief").click();
+    assert.equal(await button(dialog, "Promote and draft brief").count(), 0);
+    await button(dialog, "Make coordinator").click();
+    await dialog.waitFor({ state: "hidden" });
+    await button(page, "Back to project").click();
     await heading(page, "Spock replay");
     assert.equal(page.url(), url);
     assert.deepEqual(project.coordinator, replay);
     assert.deepEqual(project.sessions, [coordinator, replay, timer]);
-    const brief = await composer.inputValue();
-    assert.match(brief, /You coordinate the project Spock[\s\S]+Compare the same seed/);
-    assert.ok(brief.includes(hostId + "/" + coordinator.sessionId));
-    assert.ok(!brief.includes(replay.sessionId));
-    await capture(page, "brief-mobile");
+    assert.equal(await composer.inputValue(), "");
     await button(page, "Open workspace").click();
     await button(page, "Sessions 3").click();
     await button(page, "Actions for Spock DST manager").click();
     await page.getByRole("menuitem", { name: "Make coordinator" }).click();
-    assert.ok(await button(dialog, "Promote and draft brief").isDisabled());
     await button(dialog, "Make coordinator").click();
     await dialog.waitFor({ state: "hidden" });
     await button(page, "Back to project").click();
@@ -503,7 +562,6 @@ test("a coordinator change on another device invalidates the open confirmation",
     await button(other.getByRole("dialog"), "Make coordinator").click();
     await dialog.getByRole("alert").waitFor();
     assert.ok(await button(dialog, "Make coordinator").isDisabled());
-    assert.ok(await button(dialog, "Promote and draft brief").isDisabled());
     await button(dialog, "Cancel").click();
     await heading(page, "Check timer ordering");
     assert.deepEqual(project.coordinator, timer);
@@ -668,7 +726,7 @@ test("project settings preserve a draft across an external rename and save instr
     await page.goto(url);
     const settings = page.getByRole("form", { name: "Project settings" });
     const instructions = settings.getByLabel("Project instructions");
-    const draft = "Run the benchmark on both machines.";
+    const draft = "Run the benchmark on both machines.\n" + "覚".repeat(6000);
     await instructions.fill(draft);
 
     const other = await app.browser.newPage();
@@ -734,10 +792,7 @@ test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble
     const { sessionId } = cloud.assistant.session;
     assert.equal(cloud.prompts.length, 1);
     assert.equal(cloud.prompts[0].sessionId, sessionId);
-    assert.match(cloud.prompts[0].text, /projects_get/);
-    assert.match(cloud.prompts[0].text, /agents_prompt/);
-    assert.match(cloud.prompts[0].text, /agents_submission/);
-    assert.ok(cloud.prompts[0].text.endsWith(first));
+    assert.equal(cloud.prompts[0].text, first);
     cloud.write(sessionId, { role: "user", content: cloud.prompts[0].text });
     cloud.write(sessionId, { role: "assistant", content: "Spock has two checks left." });
     await bubble.getByText("Spock has two checks left.").waitFor();
@@ -776,4 +831,53 @@ test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble
   } finally {
     await app.close();
   }
+});
+
+test("project model defaults use separate searchable catalogs, survive reload, and reset independently", options, async () => {
+  const models = [
+    { provider: "primary", id: "fast", name: "Fast", thinkingLevels: ["low", "medium"] },
+    { provider: "other", id: "deep", name: "Deep", thinkingLevels: ["low", "high"] },
+  ];
+  const { app, cloud, page, base } = await fixture({ models });
+  try {
+    const project = cloud.projectState.projects[0];
+    await page.goto(base + "/projects/" + project.id + "/?view=settings");
+    const settings = page.getByRole("form", { name: "Project settings" });
+    const coordinator = settings.getByRole("group", { name: "Coordinator", exact: true });
+    const sessions = settings.getByRole("group", { name: "Project sessions", exact: true });
+    await settings.getByLabel("Coordinator harness").selectOption("codex");
+    await button(coordinator, "Model: Host default").click();
+    await coordinator.getByRole("combobox", { name: "Search models" }).fill("other");
+    await coordinator.getByRole("option", { name: /Deep/ }).click();
+    await button(coordinator, "Thinking: Default").click();
+    await coordinator.getByText("High", { exact: true }).click();
+    await settings.getByLabel("Project sessions harness").selectOption("pi");
+    await button(sessions, "Model: Host default").click();
+    await sessions.getByRole("option", { name: /Fast/ }).click();
+    await button(settings, "Save changes").click();
+    await settings.getByText("Saved", { exact: true }).waitFor();
+    assert.deepEqual(project.coordinatorModel, { agent: "codex", model: { provider: "other", id: "deep" }, thinkingLevel: "high" });
+    assert.deepEqual(project.sessionModel, { agent: "pi", model: { provider: "primary", id: "fast" } });
+    const checkControls = async () => {
+      for (const label of ["Coordinator harness", "Project sessions harness", "Model catalog machine"]) {
+        const width = await settings.getByLabel(label).evaluate(control => control.clientWidth);
+        assert.ok(width > 88, label + " should show its selected option");
+      }
+    };
+    await checkControls();
+    await capture(page, "defaults");
+    await page.reload();
+    await button(coordinator, "Thinking: High").waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await button(sessions, "Model: primary/fast").scrollIntoViewIfNeeded();
+    await checkControls();
+    await capture(page, "defaults-phone");
+    await settings.getByLabel("Project sessions harness").selectOption("");
+    await button(settings, "Save changes").click();
+    await settings.getByText("Saved", { exact: true }).waitFor();
+    assert.equal(project.sessionModel, undefined);
+    assert.equal(project.coordinatorModel.model.id, "deep");
+    assert.deepEqual(cloud.prompts, []);
+    assert.deepEqual(cloud.modelSets, []);
+  } finally { await app.close(); }
 });

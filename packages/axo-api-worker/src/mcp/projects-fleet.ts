@@ -589,7 +589,7 @@ function summarizeUsage(rows: ReadonlyArray<{ usage: SessionUsage | null }>) {
 export async function validateProjectForCreate(
   ctx: FleetProjectsContext,
   rawProjectId: unknown,
-): Promise<{ ok: true; projectId: string } | { ok: false; code: string; message: string; retry: "never" | "safe" }> {
+): Promise<{ ok: true; projectId: string; sessionModel?: Project["sessionModel"] } | { ok: false; code: string; message: string; retry: "never" | "safe" }> {
   if (ctx.access !== "all") {
     return {
       ok: false,
@@ -618,7 +618,7 @@ export async function validateProjectForCreate(
       retry: "never",
     };
   }
-  return { ok: true, projectId: parsed.data };
+  return { ok: true, projectId: parsed.data, sessionModel: project.sessionModel };
 }
 
 export async function fileCreatedSessionInProject(

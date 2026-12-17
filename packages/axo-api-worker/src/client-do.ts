@@ -8,8 +8,9 @@ import { json } from "./auth/account-access";
 import { leaseFrom, signInLeaseMs, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
 import {
   CLIENT_METHODS,
+  SESSION_CONTEXT_METHOD, sessionContextRequestSchema, type SessionContextRequest, type SessionContextSnapshot,
   ASSISTANT_METHOD, ASSISTANT_CHANGED, assistantRequestSchema, type AssistantRequest,
-  PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD,
+  PROJECTS_METHOD, PROJECTS_V3_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD,
   PROJECTS_CHANGED,
   PROJECT_USAGE_METHOD,
   projectUsageRequestSchema,
@@ -97,7 +98,7 @@ function peerHostOf(clientId: string): string | null {
 /** What a protocol 3 client asks of its account socket (RFD0032). */
 const PROTOCOL_3_METHODS = new Set<string>([
   CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost,
-  ASSISTANT_METHOD, PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD,
+  SESSION_CONTEXT_METHOD, ASSISTANT_METHOD, PROJECTS_METHOD, PROJECTS_V3_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD,
 ]);
 
 /** Frames a client may send per second; acknowledgements count. */
@@ -138,6 +139,7 @@ type OpenRow = { session_id: string; host_id: string; epoch: number | null; sent
 type AccountStub = {
   clientHosts(clientDO?: string): Promise<Array<Omit<ClientHost, "online">>>;
   unfollow(clientDO: string): Promise<void>;
+  sessionContextRequest(request: SessionContextRequest, signIn: SignIn): Promise<SessionContextSnapshot | null>;
   assistantRequest(request: AssistantRequest, signIn: SignIn): Promise<AssistantOutcome>;
   projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
   projectUsage(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
@@ -513,6 +515,14 @@ export class AxoClientDO extends DurableObject<Env> {
           if (this.host(open.host_id)) await this.hostStub(open.host_id).unwatch(this.name(), open.session_id).catch(() => undefined);
           return null;
         }
+        case SESSION_CONTEXT_METHOD: {
+          if (!this.isPerson() || peer.signIn?.kind !== "session")
+            return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can inspect session instructions.");
+          const params = sessionContextRequestSchema.safeParse(call.params);
+          if (!params.success || call.id === undefined) return failure(id, -32602, "Invalid session reference.");
+          const snapshot = await this.account().sessionContextRequest(params.data, peer.signIn).catch(() => null);
+          return snapshot ? success(id, snapshot) : failure(id, -32004, "Could not confirm session instructions.");
+        }
         case ASSISTANT_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session")
             return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can open the account assistant.");
@@ -536,12 +546,15 @@ export class AxoClientDO extends DurableObject<Env> {
         }
         case LEGACY_PROJECTS_METHOD:
         case PROJECTS_V2_METHOD:
+        case PROJECTS_V3_METHOD:
         case PROJECTS_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage projects");
           const params = projectRequestSchema.safeParse(call.params);
           const legacy = call.method === LEGACY_PROJECTS_METHOD;
-          const supportsSymbols = call.method === PROJECTS_METHOD;
+          const supportsModels = call.method === PROJECTS_METHOD;
+          const supportsSymbols = supportsModels || call.method === PROJECTS_V3_METHOD;
           if (!params.success || call.id === undefined || (!supportsSymbols && "symbol" in params.data)
+            || (!supportsModels && ("coordinatorModel" in params.data || "sessionModel" in params.data))
             || (legacy && (params.data.op === "coordinate" || params.data.op === "promote")))
             return failure(id, -32602, "Invalid project request");
           peer.projects = true;
@@ -550,8 +563,10 @@ export class AxoClientDO extends DurableObject<Env> {
             .catch((): ProjectOutcome => ({ error: { code: -32004, message: "Could not confirm the project state. Refresh projects." } }));
           if ("error" in outcome) return failure(id, outcome.error.code, outcome.error.message);
           // Older tabs strictly validate the project shape for their method.
-          if (!supportsSymbols) for (const project of outcome.result.projects) {
-            delete project.symbol;
+          if (!supportsModels) for (const project of outcome.result.projects) {
+            delete project.coordinatorModel;
+            delete project.sessionModel;
+            if (!supportsSymbols) delete project.symbol;
             if (legacy) delete project.coordinator;
           }
           return success(id, outcome.result);

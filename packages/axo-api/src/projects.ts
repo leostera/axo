@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { uuid } from "./identity.ts";
-import { sessionIdSchema } from "./v1.ts";
+import { piModelRefSchema, thinkingLevelSchema } from "./pi.ts";
+import { agentKindSchema, sessionIdSchema } from "./v1.ts";
 
 /** Account-level routing. A project may contain sessions from several computers. */
-export const PROJECTS_METHOD = "axo.client.projects.v3";
+export const PROJECTS_METHOD = "axo.client.projects.v4";
+export const PROJECTS_V3_METHOD = "axo.client.projects.v3";
 export const PROJECTS_V2_METHOD = "axo.client.projects.v2";
 export const LEGACY_PROJECTS_METHOD = "axo.client.projects";
 export const PROJECTS_CHANGED = "axo.client.projects.changed";
@@ -31,7 +33,18 @@ const projectRefSchema = z.object({ hostId: uuid, sessionId: sessionIdSchema }).
 // A bulk request, including maximum-length instructions, still fits the client frame budget.
 const selection = z.array(projectRefSchema).max(4096).refine(refs =>
   new Set(refs.map(ref => ref.hostId + "/" + ref.sessionId)).size === refs.length);
-const metadata = { id: uuid, name, icon, symbol: symbol.optional(), instructions, pinned: z.boolean() };
+// Store identities only. Each machine advertises its own model names and supported levels.
+const projectModelSchema = z.object({
+  agent: agentKindSchema,
+  model: piModelRefSchema.pick({ provider: true, id: true }).optional(),
+  thinkingLevel: thinkingLevelSchema.optional(),
+}).strict().refine(choice => choice.model ? choice.agent !== "claude-code" : !choice.thinkingLevel);
+export type ProjectModel = z.infer<typeof projectModelSchema>;
+
+const metadata = {
+  id: uuid, name, icon, symbol: symbol.optional(), instructions, pinned: z.boolean(),
+  coordinatorModel: projectModelSchema.optional(), sessionModel: projectModelSchema.optional(),
+};
 const projectSchema = z.object({ ...metadata, archived: z.boolean(), coordinator: projectRefSchema.optional(), sessions: z.array(projectRefSchema) }).strict();
 
 export const projectChangedSchema = z.object({ revision }).strict();
@@ -41,6 +54,7 @@ export const projectRequestSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("create"), revision, ...metadata, sessions: selection }).strict(),
   z.object({
     op: z.literal("update"), revision, id: uuid, name: name.optional(), icon: icon.optional(),
+    coordinatorModel: projectModelSchema.nullish(), sessionModel: projectModelSchema.nullish(),
     symbol: symbol.nullish(), instructions: instructions.optional(), pinned: z.boolean().optional(), archived: z.boolean().optional(),
   }).strict(),
   z.object({ op: z.literal("coordinate"), revision, id: uuid, sessions: z.tuple([projectRefSchema]) }).strict(),

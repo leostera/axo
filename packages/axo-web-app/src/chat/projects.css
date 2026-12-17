@@ -39,9 +39,6 @@
 .info-project a:hover { color: var(--text); }
 .info-project { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 70%; }
 .info-project .plain-icon-button { color: var(--blue); font-size: 13px; width: auto; height: auto; }
-.draft-instructions { padding: 3px 12px 7px; font-size: 12px; line-height: 1.5; color: var(--secondary); }
-.draft-instructions summary { cursor: pointer; }
-.draft-instructions p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18dvh; overflow: auto; margin: 4px 0; color: var(--text); }
 
 dialog.project-dialog {
   width: min(484px, 100vw - 24px); max-width: none; max-height: calc(100dvh - 32px);

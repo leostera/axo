@@ -412,6 +412,10 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
         reply({ session: null, claimed: false });
         return;
       }
+      if (call.method === "axo.client.session.context") {
+        reply({ current: { role: "none", revision: 0 }, supplied: null });
+        return;
+      }
       if (call.method === "axo.client.session.open") {
         methods.push(call.method);
         const lines = transcripts.get(call.params.sessionId) ?? [];
@@ -1442,7 +1446,9 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.goto(bubbleUrl);
     await page.getByRole("link", { name: "Continue with Cloudflare" }).click();
     await expect(page.getByRole("heading", { name: "Axo assistant" }));
-    await expect(page.getByText("Assistant instructions included with your first message"));
+    await page.getByRole("button", { name: "Chat info", exact: true }).click();
+    await expect(page.getByText("Account assistant", { exact: true }));
+    await page.getByRole("button", { name: "Close chat info" }).click();
     assert.equal(page.url(), bubbleUrl);
     await shot("assistant-bubble");
     await page.getByRole("button", { name: "Chats menu" }).click();

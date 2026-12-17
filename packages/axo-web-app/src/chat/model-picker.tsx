@@ -1,13 +1,22 @@
 import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { PiModel, ThinkingLevel } from "@axo/protocol";
+import type { PiModel, ProjectModel, ThinkingLevel } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { levelName, levelsOf, matchingModels, modelsByProvider } from "./pi-controls.ts";
-import type { ChatWorkbench, Session } from "./workbench.ts";
+import type { ChatWorkbench, Host, Loadable, Session } from "./workbench.ts";
 
 type Choice = { kind: "model"; model: PiModel } | { kind: "thinking"; level: ThinkingLevel };
 
+type ProjectPicker = {
+  host: Host;
+  value: ProjectModel;
+  onChange: (value: ProjectModel) => void;
+};
+
 /** Two independent selections. The catalog is a searchable drill-down, never above Thinking. */
-export function ModelPicker({ workbench, session, disabled }: { workbench: ChatWorkbench; session: Session | null; disabled: boolean }) {
+export function ModelPicker({ workbench, session, disabled, project }: {
+  workbench: ChatWorkbench; session: Session | null; disabled: boolean; project?: ProjectPicker;
+}) {
+  const [catalog, setCatalog] = useState<Loadable<PiModel> | null>(null);
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<"settings" | "models">("settings");
   const [query, setQuery] = useState("");
@@ -18,22 +27,27 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const search = useRef<HTMLInputElement>(null);
-  const scope = session?.sessionId ?? workbench.draftCatalogScope;
+  const scope = project ? project.host.hostId + "/" + project.value.agent : session?.sessionId ?? workbench.draftCatalogScope;
   const activeScope = useRef(scope);
   activeScope.current = scope;
   const listId = useId();
-  const draft = session ? undefined : workbench.draftModelChoice;
-  const catalogOnly = !session && workbench.newChatAgent === "claude-code";
-  const current = session?.pi?.model ?? draft?.model;
-  const label = current?.name ?? (session ? "Model" : "Host default");
-  const state = session ? workbench.peekChat(session.sessionId)?.models ?? null : workbench.draftModels;
-  const loadModels = () => session ? workbench.loadModels(session.sessionId) : workbench.loadDraftModels();
+  const state = project ? catalog : session ? workbench.peekChat(session.sessionId)?.models ?? null : workbench.draftModels;
+  const loadModels = async () => {
+    if (!project) return session ? workbench.loadModels(session.sessionId) : workbench.loadDraftModels();
+    setCatalog({ kind: "loading" });
+    setCatalog(await workbench.modelCatalog(project.host, project.value.agent));
+  };
   const models = state?.kind === "loaded" ? state.items : [];
+  const draft = session || project ? undefined : workbench.draftModelChoice;
+  const catalogOnly = !session && !project && workbench.newChatAgent === "claude-code";
+  const current = session?.pi?.model ?? draft?.model ?? project?.value.model;
+  const label = project && current ? current.provider + "/" + current.id : draft?.model.name ?? session?.pi?.model?.name ?? (session ? "Model" : "Host default");
   const groups = useMemo(() => modelsByProvider(matchingModels(models, query)), [models, query]);
   const choices = groups.flatMap(group => group.models);
   const active = Math.min(highlighted, Math.max(0, choices.length - 1));
-  const levels = session ? levelsOf(models, session.pi) : draft?.model.thinkingLevels ?? [];
-  const thinking = pending?.kind === "thinking" ? pending.level : session?.pi?.thinkingLevel ?? draft?.thinkingLevel;
+  const levels = project ? models.find(m => m.provider === current?.provider && m.id === current.id)?.thinkingLevels ?? []
+    : session ? levelsOf(models, session.pi) : draft?.model.thinkingLevels ?? [];
+  const thinking = pending?.kind === "thinking" ? pending.level : session?.pi?.thinkingLevel ?? draft?.thinkingLevel ?? project?.value.thinkingLevel;
   const optionId = (index: number) => `${listId}-model-${index}`;
 
   useLayoutEffect(() => {
@@ -92,6 +106,14 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
 
   const choose = async (choice: Choice) => {
     if (disabled || pending || catalogOnly) return;
+    if (project) {
+      const { agent, model, thinkingLevel } = project.value;
+      if (choice.kind === "thinking") project.onChange({ agent, model, thinkingLevel: choice.level });
+      else project.onChange({ agent, model: { provider: choice.model.provider, id: choice.model.id },
+        thinkingLevel: thinkingLevel && choice.model.thinkingLevels.includes(thinkingLevel) ? thinkingLevel : undefined });
+      setOpen(false);
+      return;
+    }
     if (!session) {
       const model = choice.kind === "model" ? choice.model : draft?.model;
       const level = choice.kind === "thinking" ? choice.level
@@ -130,7 +152,7 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
   return (
     <div className="model-picker" ref={root}>
       <button type="button" className="model-picker-button" disabled={disabled}
-        aria-haspopup="dialog" aria-expanded={open && page === "models"} aria-label={`Model: ${label}`} title="Choose model"
+        aria-haspopup="dialog" aria-expanded={open && page === "models"} aria-label={`Model: ${label}`} title={project ? label : "Choose model"}
         onClick={event => {
           trigger.current = event.currentTarget;
           setPage("models"); setQuery(""); setError(null); void loadModels();
@@ -138,7 +160,7 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
         }}>
         <span className="model-picker-label">{label}</span><Icon name="chevronDown" size={11} />
       </button>
-      <button type="button" className="model-picker-button thinking-picker-button" disabled={disabled}
+      <button type="button" className="model-picker-button thinking-picker-button" disabled={disabled || (!!project && !current)}
         aria-haspopup="dialog" aria-expanded={open && page === "settings"}
         aria-label={`Thinking: ${thinking ? levelName(thinking) : "Default"}`} title="Choose thinking level"
         onClick={event => {
@@ -155,7 +177,7 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
             <>
               <div className="thinking-setting">
                 <p className="model-setting-heading">Thinking</p>
-                {state?.kind === "loaded" ? levels.length > 1 ? (
+                {state?.kind === "loaded" ? levels.length > (project ? 0 : 1) ? (
                   <div className="thinking-options" role="radiogroup" aria-label="Thinking level" aria-busy={Boolean(pending)}>
                     {levels.map(level => (
                       <label key={level} className="thinking-option" title={levelName(level)}>
@@ -168,6 +190,10 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
                   </div>
                 ) : <p className="menu-note">{levels[0] ? levelName(levels[0]) : "Not available for this model"}</p>
                   : <CatalogStatus state={state} retry={() => void loadModels()} />}
+                {project && thinking && <button type="button" className="model-setting-row" onClick={() => {
+                  project.onChange({ agent: project.value.agent, model: project.value.model });
+                  setOpen(false);
+                }}>Use default thinking</button>}
               </div>
             </>
           ) : (
@@ -180,7 +206,8 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
               </div>
               {catalogOnly ? <p className="menu-note">Claude Code’s advertised models. Choose the model in Claude Code.</p> : null}
               {!session && !catalogOnly ? <button type="button" className="model-setting-row" onClick={() => {
-                if (workbench.chooseDraftModel(scope)) setOpen(false);
+                if (project) project.onChange({ agent: project.value.agent });
+                if (project || workbench.chooseDraftModel(scope)) setOpen(false);
               }}>Use host default</button> : null}
               <div className="model-results" role="listbox" aria-label="Models" id={listId}>
                 {state?.kind === "loaded" ? groups.length ? groups.map(group => (
@@ -201,6 +228,10 @@ export function ModelPicker({ workbench, session, disabled }: { workbench: ChatW
                   </div>
                 )) : <p className="menu-note">No models match “{query}”.</p>
                   : <CatalogStatus state={state} retry={() => void loadModels()} />}
+                {project && thinking && <button type="button" className="model-setting-row" onClick={() => {
+                  project.onChange({ agent: project.value.agent, model: project.value.model });
+                  setOpen(false);
+                }}>Use default thinking</button>}
               </div>
               {state?.kind === "loaded" ? <p className="model-result-count" role="status">{choices.length} {choices.length === 1 ? "model" : "models"}</p> : null}
             </>

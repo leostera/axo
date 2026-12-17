@@ -1,3 +1,4 @@
+import type { ProjectModel } from "@axo/protocol";
 import { hostIdSchema } from "@axo/protocol/v1";
 import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
@@ -107,6 +108,7 @@ const DEFAULT_MANAGED_AGENTS_CAPABILITIES = {
 
 type McpHostStub = {
   presence?(): Promise<{ online: boolean; hostGeneration: string | null }>;
+  command(method: string, params: unknown): Promise<HostCommandOutcome>;
   mcpCall(input: {
     accountId: string;
     clientId: string;
@@ -674,6 +676,7 @@ async function handleFleetAgentsCreate(
   // Validate optional projectId BEFORE creating compute on the host so archived or unknown
   // projects never leave an orphaned session behind.
   let targetProjectId: string | undefined;
+  let defaults: ProjectModel | undefined;
   if (args.projectId !== undefined) {
     const validated = await validateProjectForCreate(projectsCtx, args.projectId);
     if (!validated.ok) {
@@ -683,6 +686,11 @@ async function handleFleetAgentsCreate(
       );
     }
     targetProjectId = validated.projectId;
+    if (args.sessionId === undefined) defaults = validated.sessionModel;
+    if (args.harness === undefined && !defaults) {
+      return jsonRpcResult(rpcId, managedAgentsErrorResult("invalidArgument",
+        "Specify a harness when attaching a session or when the project has no session default.", "never"));
+    }
   }
 
   const rawWorkspace = typeof args.workspace === "string" ? args.workspace : undefined;
@@ -750,6 +758,9 @@ async function handleFleetAgentsCreate(
 
   const forwardedArgs: Record<string, unknown> = { ...args };
   delete forwardedArgs.projectId;
+  if (defaults && args.harness === undefined) forwardedArgs.harness = defaults.agent;
+  // An explicit harness or model takes precedence. Never send an identity from one harness to another.
+  const applyModel = defaults?.agent === forwardedArgs.harness && args.model === undefined ? defaults : undefined;
   if (forwardedSessionId !== undefined) {
     forwardedArgs.sessionId = forwardedSessionId;
   }
@@ -788,12 +799,30 @@ async function handleFleetAgentsCreate(
         : null;
     const decoded = fleetId ? decodeFleetId(fleetId) : null;
     const rawSessionId = decoded ? decoded.rawId : fleetId;
-    if (!rawSessionId) return response;
+    if (!rawSessionId) {
+      if (applyModel?.model) throw new Error("Missing session id");
+      return response;
+    }
+
+    // A replay has already been configured and may now have a different model.
+    // Wait for the same acknowledgement as the web client before returning the new agent.
+    let modelError = false;
+    if (applyModel?.model && typeof sc.created !== "boolean") throw new Error("Missing creation status");
+    if (sc.created === true && applyModel?.model) {
+      const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
+      const saved = await stub.command("axo.remote.session.model.set", {
+        target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
+        model: applyModel.model, ...(applyModel.thinkingLevel && { thinkingLevel: applyModel.thinkingLevel }),
+      }).catch(() => null);
+      modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
+    }
 
     const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
       hostId: target.hostId,
       sessionId: rawSessionId,
     });
+    if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+      `Created ${fleetId} but could not set the project model. Check this session before sending a prompt.`, "never"));
     const enriched: Record<string, unknown> = filed.filed
       ? { ...sc, projectId: targetProjectId, projectFiled: true, projectRevision: filed.revision }
       : { ...sc, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
@@ -803,6 +832,8 @@ async function handleFleetAgentsCreate(
       structuredContent: enriched,
     });
   } catch {
+    if (applyModel?.model) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+      "Could not confirm the new session’s project model. Check the session before sending a prompt.", "unknown"));
     return response;
   }
 }
@@ -1720,7 +1751,7 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
         type: "object",
         properties: {
           idempotencyKey: keySchema,
-          harness: idSchema,
+          harness: { ...idSchema, description: "Omit for new project agents to use a configured project harness. Otherwise required." },
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },
           sessionId: idSchema,
@@ -1733,7 +1764,8 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
             description: "Optional project UUID. Automatically files the newly created session into that project.",
           },
         },
-        required: ["idempotencyKey", "harness"],
+        required: ["idempotencyKey"],
+        anyOf: [{ required: ["harness"] }, { required: ["projectId"] }],
         additionalProperties: false,
       },
     },

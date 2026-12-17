@@ -16,8 +16,7 @@ import { HoldRow } from "./tool-views.tsx";
 import { ProjectLink, useProjects } from "./projects.tsx";
 import { WorkspaceControls } from "./project-workspace.tsx";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
-import { assistantInstructions, assistantPrompt } from "./assistant.ts";
-import { agentLabel, chatTitle, firstMessage, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
+import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
 import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, useBranchScope } from "./branches.tsx";
 import { rowAt, type Split } from "./branch-history.ts";
 import { QueuedMessages } from "./queued-messages.tsx";
@@ -382,7 +381,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
         <h1 className="conversation-title" title={title}>{title}</h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
         <BranchPicker key={sessionKey} />
-        {!coordinator && <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>}
+        <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>
         <WorkspaceControls />
       </header>
       {!readOnly && focus?.cursor === "end" && focus.notice && <BranchNotice key={"notice-" + sessionKey} notice={focus.notice} />}
@@ -527,10 +526,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const skill = workbench.draftSkill;
   const projects = useProjects();
   const project = workbench.newProjectId ? projects.projects.find(p => p.id === workbench.newProjectId) : undefined;
-  const coordinating = workbench.selection?.kind === "new" && workbench.selection.coordinator;
-  const startingAssistant = workbench.selection?.kind === "new" && workbench.selection.assistant;
-  const outgoing = startingAssistant ? assistantPrompt(draft) : firstMessage(draft, project, coordinating);
-  const bytes = encoder.encode(skill ? skillPrompt(skill, outgoing) : outgoing).length;
+  const bytes = encoder.encode(skill ? skillPrompt(skill, draft) : draft).length;
   const tooLong = bytes > maxMessageBytes;
   const agentReady = workbench.selection?.kind !== "new" || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
   const ready = canSend && agentReady && workbench.canSendDraft && !tooLong && !workbench.isSending;
@@ -685,17 +681,10 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
 
   return (
     <div className="composer-stack">
-      {startingAssistant && workbench.assistantReady && <details className="draft-instructions" key="assistant">
-        <summary>Assistant instructions included with your first message</summary>
-        <p>{assistantInstructions}</p>
-      </details>}
-      {workbench.newProjectId && (projects.loaded && project && !project.archived
-        ? (coordinating || project.instructions) && <details className="draft-instructions" key={project.id}>
-          <summary>Project instructions included with your first message</summary>
-          <p>{coordinating ? firstMessage("", project, true) : project.instructions}</p>
-        </details>
-        : <p role="status" className="composer-note">{projects.error || (projects.loaded
-          ? "This project is archived or unavailable. Your draft is saved." : "Loading project…")}</p>)}
+      {workbench.newProjectId && (!projects.loaded || !project || project.archived) && (
+        <p role="status" className="composer-note">{projects.error || (projects.loaded
+          ? "This project is archived or unavailable. Your draft is saved." : "Loading project…")}</p>
+      )}
       {voice ? <VoiceStatusCard voice={voice} /> : null}
       {tooLong ? <p className="composer-note" role="status">Too long to send: {bytes.toLocaleString()} of {maxMessageBytes.toLocaleString()} bytes.</p> : null}
       {files.length ? (
@@ -770,7 +759,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
             }} plugins={Boolean(onApps)} />
             <HostPicker workbench={workbench} />
             <AgentPicker workbench={workbench} />
-            <ModelPicker workbench={workbench} session={session} disabled={!canSend || workbench.isSending} />
+            <ModelPicker workbench={workbench} session={session} disabled={!canSend || workbench.isSending || !!workbench.projectModel} />
             <button type="button" className="round-button composer-mic"
               disabled={!canCompose || (dictation !== null && !voice) || Boolean(voice?.isBusy) || voiceState === "needsDownload"} aria-disabled={!dictation || undefined}
               onClick={() => void voice?.start()} aria-label={dictation ? "Talk" : dictationUnavailable}
@@ -1036,6 +1025,15 @@ function AgentPicker({ workbench }: { workbench: ChatWorkbench }) {
   }
   const agents = workbench.availableCodingAgents;
   if (workbench.agentCatalogFailure) return <button type="button" onClick={() => void workbench.refreshAvailableCodingAgents()}>{workbench.agentCatalogFailure}</button>;
+  if (agents && workbench.projectModel) {
+    const agent = workbench.projectModel.agent;
+    if (!agents.includes(agent)) return <span className="agent-picker-status" role="alert">
+      {agentLabel(agent)} unavailable. Change machine or project settings.
+    </span>;
+    return <span className="agent-picker agent-badge" title="From project settings">
+      <BrandIcon name={agent} /><span className="agent-picker-label">{agentLabel(agent)}</span>
+    </span>;
+  }
   if (agents === null || agents.length === 0) return <span className="agent-picker-status">{agents === null ? "Checking agents…" : "No coding agents available"}</span>;
   return <details className="agent-picker" ref={menu} onKeyDown={event => {
     if (event.key === "Escape" && menu.current) { menu.current.open = false; menu.current.querySelector("summary")?.focus(); }

@@ -1,8 +1,8 @@
 import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
 import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
-import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
-import type { AssistantRequest, AssistantSnapshot } from "@axo/protocol";
-import { assistantFailure, assistantPrompt, prepareAssistant, type AssistantRef } from "./assistant.ts";
+import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectModel, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
+import type { AssistantRequest, AssistantSnapshot, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
+import { assistantFailure, prepareAssistant, type AssistantRef } from "./assistant.ts";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -152,6 +152,7 @@ export interface AccountLink {
   queue?(request: QueueRequest): Promise<QueueSnapshot>;
   elicitationHistory?(request: ElicitationHistoryRequest): Promise<ElicitationHistory>;
   branches?(request: BranchRequest): Promise<BranchSnapshot>;
+  sessionContext?(request: SessionContextRequest): Promise<SessionContextSnapshot>;
   assistant?(request: AssistantRequest): Promise<AssistantSnapshot>;
   projects?(request: ProjectRequest): Promise<ProjectSnapshot>;
   projectUsage?(request: ProjectUsageRequest): Promise<ProjectUsageResult>;
@@ -211,7 +212,6 @@ export interface PendingPrompt {
   /** Its commandId: the Mac takes it at most once, and its receipt in the log retires it. */
   readonly id: string;
   readonly text: string;
-  readonly introduceAssistant?: boolean;
   /** Frozen at submission so retries use the same command even after navigating. */
   readonly skill?: string;
   /** Files already in the account's assets, fetched by the Mac before Pi gets the prompt (RFD0030). */
@@ -273,7 +273,6 @@ export class Chat {
   /** Its conversation's rows, kept while it is on screen (RFD0040). */
   readonly feed = new ConversationFeed();
   pending: PendingPrompt[] = [];
-  introduceAssistant = false;
   history: HistoryState = { kind: "none" };
   stopping = false;
   /** A restart was asked for and the agent is not ready again yet. */
@@ -408,34 +407,6 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Keep the request and any explicit $skill together. Instructions are visible in the first turn. */
-export function firstMessage(draft: string, project?: Project, coordinator = false): string {
-  if (!project) return draft;
-  const instructions = project.instructions.trim();
-  if (coordinator) {
-    const lead = project.coordinator;
-    const role = `You coordinate the project ${project.name}. Project ID: ${project.id}. Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.\n\nTo spin up a session in this project via Axo MCP: call hosts_list for online machines, create it with agents_create(projectId: "${project.id}", workspace: "file://<host>/<path>", ...), and delegate/collect results with agents_prompt, agents_submission, and agents_history. Use projects_move(projectId: "${project.id}", sessions: ["<host>:<sessionId>"]) to file existing sessions into this project, and projects_get(projectId: "${project.id}") to refresh the roster.`;
-    const brief = [draft.trim(), role,
-      instructions && "Project instructions\n" + instructions].filter(Boolean).join("\n\n");
-    // Keep instructions intact. Only the list of other sessions can be shortened to fit.
-    const heading = lead ? "\n\nOther project sessions (host/session)" : "\n\nExisting sessions at project start (host/session)";
-    const encoder = new TextEncoder();
-    let remaining = maxMessageBytes - encoder.encode(brief + heading).length;
-    const roster: string[] = [];
-    for (const ref of project.sessions) {
-      if (ref.hostId === lead?.hostId && ref.sessionId === lead.sessionId) continue;
-      const line = "\n" + ref.hostId + "/" + ref.sessionId;
-      const bytes = encoder.encode(line).length;
-      if (bytes > remaining || roster.length === 100) break;
-      remaining -= bytes;
-      roster.push(line);
-    }
-    return roster.length ? brief + heading + roster.join("") : brief;
-  }
-  if (!instructions) return draft;
-  return `Request\n${draft.trim()}\n\nProject instructions (${project.name})\n${instructions}`;
-}
-
 function sessionOf(session: ClientSession): Session {
   return {
     hostId: session.hostId,
@@ -497,7 +468,22 @@ export class ChatWorkbench {
   link: Link = "idle";
   selection: Selection | null = null;
   /** The coding agent a new chat starts with (RFD0072); a Mac without it refuses the chat. */
-  newChatAgent: CodingAgent = "pi";
+  private preferredAgent: CodingAgent = "pi";
+  get projectModel(): ProjectModel | undefined {
+    const draft = this.selection;
+    if (draft?.kind !== "new" || !draft.projectId) return;
+    const project = this.projectSnapshot?.projects.find(item => item.id === draft.projectId);
+    return draft.coordinator ? project?.coordinatorModel : project?.sessionModel;
+  }
+  get newChatAgent(): CodingAgent {
+    const settings = this.projectModel;
+    if (settings) return settings.agent;
+    // Switching roles on the same machine reuses its catalog. Its default may differ
+    // from the last harness chosen on another machine.
+    const available = this.availableCodingAgents;
+    return available?.length && !available.includes(this.preferredAgent) ? available[0]! : this.preferredAgent;
+  }
+
   private agentCatalog: CodingAgent[] | null = null;
   private agentCatalogHost: string | null = null;
   private agentCatalogRequest = 0;
@@ -518,9 +504,8 @@ export class ChatWorkbench {
       const result = await connection.command("axo.remote.agents.list", { target: this.reference(host) });
       if (request !== this.agentCatalogRequest || this.agentHostKey !== key || this.connection !== connection) return;
       this.agentCatalog = CODING_AGENTS.filter(choice => result.agents.includes(choice.agent)).map(choice => choice.agent);
-      if (!this.agentCatalog.includes(this.newChatAgent) && this.agentCatalog[0]) {
-        if (this.selection?.kind === "new") this.draftSkills.delete(this.draftKey(this.selection));
-        this.newChatAgent = this.agentCatalog[0];
+      if (!this.projectModel && this.selection?.kind === "new" && this.newChatAgent !== this.preferredAgent) {
+        this.draftSkills.delete(this.draftKey(this.selection));
       }
     } catch {
       if (request !== this.agentCatalogRequest || this.agentHostKey !== key || this.connection !== connection) return;
@@ -1229,6 +1214,12 @@ export class ChatWorkbench {
     }
   }
 
+  async sessionContext(request: SessionContextRequest): Promise<SessionContextSnapshot> {
+    const connection = this.connection;
+    if (!connection?.active || !connection.sessionContext) throw new Error("Connect to Axo to inspect instructions.");
+    return connection.sessionContext(request);
+  }
+
   /** Never replay a stale edit against a newer revision. Only a lagging host index is retryable. */
   async projectUsage(request: ProjectUsageRequest): Promise<ProjectUsageResult> {
     const connection = this.connection;
@@ -1281,26 +1272,6 @@ export class ChatWorkbench {
 
   private projectOf({ hostId, sessionId }: ProjectRef): Project | undefined {
     return this.projectSnapshot?.projects.find(p => p.sessions.some(ref => ref.hostId === hostId && ref.sessionId === sessionId));
-  }
-
-  coordinatorBrief(project: Project, ref: ProjectRef): { text: string } | { error: string } {
-    const key = ref.hostId + "/chat/" + ref.sessionId;
-    if (this.isSending) return { error: "Wait for sending to finish before drafting a brief." };
-    if (this.hasDraft(key))
-      return { error: "This session already has a draft. Clear it first to draft a coordinator brief." };
-    const text = firstMessage("", { ...project, coordinator: ref }, true);
-    if (new TextEncoder().encode(text).length > maxMessageBytes)
-      return { error: "Shorten the project instructions to fit a coordinator brief." };
-    return { text };
-  }
-
-  /** The selected chat may be on another machine. Never put a brief into the currently focused box by accident. */
-  draftCoordinatorBrief(id: string, ref: ProjectRef): void {
-    const project = this.projectOf(ref);
-    if (!project || project.id !== id || project.archived || project.coordinator?.hostId !== ref.hostId
-      || project.coordinator.sessionId !== ref.sessionId) return;
-    const brief = this.coordinatorBrief(project, ref);
-    if ("text" in brief) this.writeDraft(ref.hostId + "/chat/" + ref.sessionId, brief.text);
   }
 
   /** A retry can find the session already filed. Never move it back from someone else's choice. */
@@ -2011,10 +1982,10 @@ export class ChatWorkbench {
 
   /** The coding agent the new chat starts with. */
   chooseAgent(agent: CodingAgent): void {
-    if (this.isSending || this.selection?.kind !== "new" || agent === this.newChatAgent || !CODING_AGENTS.some(choice => choice.agent === agent)
+    if (this.isSending || this.projectModel || this.selection?.kind !== "new" || agent === this.newChatAgent || !CODING_AGENTS.some(choice => choice.agent === agent)
       || (this.availableCodingAgents !== null && !this.availableCodingAgents.includes(agent))) return;
     this.draftSkills.delete(this.draftKey(this.selection));
-    this.newChatAgent = agent;
+    this.preferredAgent = agent;
     this.changed();
   }
 
@@ -2226,12 +2197,9 @@ export class ChatWorkbench {
       const text = this.draft(draft);
       const skill = this.draftSkill;
       if (draft.coordinator && project?.coordinator) return this.report("This project already has a coordinator. Open it from Projects.");
-      const first = firstMessage(text, project, draft.coordinator);
       if (draft.projectId) {
         if (!project || project.archived) return this.report("This project is unavailable or archived. Your draft is saved.");
         if (this.projectPending) return this.report("Wait for the project change to finish, then send again.");
-        if (new TextEncoder().encode(skill ? skillPrompt(skill, first) : first).length > maxMessageBytes)
-          return this.report("The message and project instructions are too long together. Shorten one and try again.");
       }
       const current = () => this.navigationRevision === revision && this.selection === draft
         && this.connection === connection && this.draftCatalogScope === scope && this.ready();
@@ -2247,9 +2215,6 @@ export class ChatWorkbench {
       let created: CreatedSession;
       if (draft.assistant) {
         if (!connection.assistant) return this.report("This server does not support Ask Axo.");
-        const intro = assistantPrompt(text.trim());
-        if (new TextEncoder().encode(skill ? skillPrompt(skill, intro) : intro).length > maxMessageBytes)
-          return this.report("Shorten the first message to fit Axo’s assistant instructions.");
         this.creatingAssistant = true;
         this.assistantRead++;
         try {
@@ -2272,7 +2237,6 @@ export class ChatWorkbench {
             return this.report("Another device started Axo. Review your draft and send it here.");
           }
           created = { sessionId: session.sessionId };
-          this.chat(created.sessionId).introduceAssistant = true;
         } catch (error) {
           if (!current()) return { kind: "failed" };
           return this.report(assistantFailure(error));
@@ -2320,7 +2284,7 @@ export class ChatWorkbench {
       this.preparedChats.delete(scope);
       if (choice) this.initialModelChoices.set(`${this.agentHostKey}/${created.sessionId}`, choice);
       const selectedSkill = this.draftSkill;
-      this.setDraft(project ? first : this.draft(draft), chat);
+      this.setDraft(this.draft(draft), chat);
       if (selectedSkill && agent === "pi") this.draftSkills.set(this.draftKey(chat), selectedSkill);
       this.setDraft("", draft);
       this.setAttachments(this.attachments(draft), chat);
@@ -2493,15 +2457,7 @@ export class ChatWorkbench {
       return { kind: "sent" };
     }
     const chat = this.chat(selection.sessionId);
-    const introduceAssistant = this.isAssistant && (chat.introduceAssistant
-      || (this.selectedSession?.lastMessageAt == null && chat.transcript?.messages.length === 0 && !chat.pending.length));
-    if (introduceAssistant) {
-      const intro = assistantPrompt(text);
-      if (new TextEncoder().encode(skill ? skillPrompt(skill, intro) : intro).length > maxMessageBytes)
-        return this.report("Shorten the first message to fit Axo’s assistant instructions.");
-      chat.introduceAssistant = false;
-    }
-    const pending: PendingPrompt = { id: this.newId(), text, ...(introduceAssistant ? { introduceAssistant } : {}),
+    const pending: PendingPrompt = { id: this.newId(), text,
       ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
     const key = this.draftKey(selection);
     chat.pending = [...chat.pending, pending];
@@ -2509,10 +2465,9 @@ export class ChatWorkbench {
     this.setAttachments([], selection);
     const outcome = await this.deliver(host, selection.sessionId, pending);
     if (outcome.kind === "failed") {
-      if (introduceAssistant) chat.introduceAssistant = true;
       // Refused on its first try: nothing ran, so the words and files come back to the box.
       chat.pending = chat.pending.filter(candidate => candidate.id !== pending.id);
-      // A host switch during delivery must not redirect the failed draft or its instructions.
+      // A host switch during delivery must not redirect the failed draft.
       if (!this.drafts.has(key)) {
         this.writeDraft(key, text);
         if (skill) this.draftSkills.set(key, skill);
@@ -2622,7 +2577,7 @@ export class ChatWorkbench {
   private async deliver(host: Host, sessionId: string, pending: PendingPrompt, attempt = 0): Promise<SendOutcome> {
     let outcome: SendOutcome;
     try {
-      const text = pending.introduceAssistant ? assistantPrompt(pending.text) : pending.text;
+      const { text } = pending;
       const params = {
         target: this.reference(host), sessionId, commandId: pending.id,
         text: pending.skill ? skillPrompt(pending.skill, text) : text,
@@ -2820,13 +2775,21 @@ export class ChatWorkbench {
   }
 
   get draftCatalogScope(): string {
-    const scope = `${this.agentHostKey}/${this.newChatAgent}`;
+    // A change of project settings invalidates a prepared chat and any stale catalog.
+    const settings = this.projectModel;
+    const scope = `${this.agentHostKey}/${this.newChatAgent}` + (settings ? "/" + JSON.stringify(settings) : "");
     if (this.selection?.kind === "new" && this.selection.assistant) return `${scope}/assistant`;
     if (this.selection?.kind === "new" && this.selection.coordinator) return `${scope}/coordinator/${this.newProjectId}`;
     return this.newProjectId ? `${scope}/${this.newProjectId}` : scope;
   }
 
-  get draftModelChoice() { return this.draftModelChoices.get(this.draftCatalogScope); }
+  get draftModelChoice(): { model: PiModel; thinkingLevel?: ThinkingLevel } | undefined {
+    const settings = this.projectModel;
+    if (!settings) return this.draftModelChoices.get(this.draftCatalogScope);
+    if (!settings.model) return;
+    // The session's own catalog is authoritative before its first prompt.
+    return { model: { ...settings.model, name: settings.model.id, thinkingLevels: [] }, thinkingLevel: settings.thinkingLevel };
+  }
 
   get draftModels(): Loadable<PiModel> | null {
     return this.draftCatalog?.scope === this.draftCatalogScope ? this.draftCatalog.state : null;
@@ -2838,21 +2801,29 @@ export class ChatWorkbench {
     const request = { scope, state: { kind: "loading" } as Loadable<PiModel> };
     this.draftCatalog = request;
     this.changed();
-    try {
-      const { models } = await connection.command("axo.remote.agents.models", { target: this.reference(host), agent: this.newChatAgent });
-      request.state = { kind: "loaded", items: models };
-    } catch (error) {
-      request.state = { kind: "failed", message: (error as { code?: number }).code === -32601
-        ? "Update Axo on this host to list models before starting a chat." : describe(error) };
-    }
+    request.state = await this.modelCatalog(host, this.newChatAgent);
     if (this.draftCatalog === request) {
       if (this.connection !== connection) this.draftCatalog = null;
       this.changed();
     }
   }
 
+  async modelCatalog(host: Host, agent: CodingAgent): Promise<Loadable<PiModel>> {
+    const offline = { kind: "failed", message: "Connect to this machine and try again." } as const;
+    const connection = this.connection;
+    if (!connection?.active || host.status !== "online") return offline;
+    try {
+      const { models } = await connection.command("axo.remote.agents.models", { target: this.reference(host), agent });
+      if (this.connection !== connection) return offline;
+      return { kind: "loaded", items: models };
+    } catch (error) {
+      return { kind: "failed", message: (error as { code?: number }).code === -32601
+        ? "Update Axo on this host to list models before starting a chat." : describe(error) };
+    }
+  }
+
   chooseDraftModel(scope: string, model?: PiModel, thinkingLevel?: ThinkingLevel): boolean {
-    if (this.isSending || this.selection?.kind !== "new" || scope !== this.draftCatalogScope) return false;
+    if (this.isSending || this.projectModel || this.selection?.kind !== "new" || scope !== this.draftCatalogScope) return false;
     if (model && this.newChatAgent === "claude-code") return false;
     if (!model) this.draftModelChoices.delete(scope);
     else {
