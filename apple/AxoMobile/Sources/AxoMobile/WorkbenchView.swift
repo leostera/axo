@@ -785,7 +785,10 @@ struct WorkbenchView: View {
       Text("Axo").font(.headline)
       Spacer()
       markAllRead
-    }.padding(.horizontal, 18)
+    }
+    // Retiring the final unread marker must not shift the list under the pointer.
+    .frame(minHeight: MenuLayout.controlSize)
+    .padding(.horizontal, 18)
   }
 
   private func navRow(_ name: String, _ icon: String, count: Int = 0, action: @escaping () -> Void) -> some View {

@@ -20,6 +20,8 @@ struct SettingsView: View {
   @AppStorage("appearance") private var appearance: AppAppearance = .system
   @AppStorage("accentColor") private var accentColor: AppAccentColor = .white
   @State private var selection: Page?
+  // Settings pages and their nested Apps routes share a value-based stack on phones.
+  @State private var compactPath = NavigationPath()
   @State private var confirmingSignOut = false
 
   enum Opening: String, Identifiable {
@@ -93,21 +95,24 @@ struct SettingsView: View {
           .id(selection ?? .account)
         }
       } else {
-        NavigationStack {
+        NavigationStack(path: $compactPath) {
           directory(sidebar: false)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(item: $selection) { detail($0).toolbar { closeButton } }
+            .navigationDestination(for: Page.self) { detail($0).toolbar { closeButton } }
             .toolbar { closeButton }
         }
       }
     }
     .onAppear {
       switch opening {
-      case .machines: selection = .machines
-      case .apps: selection = .apps
+      case .machines: select(.machines)
+      case .apps: select(.apps)
       case .settings: break
       }
+    }
+    .onChange(of: compactPath.count) { _, depth in
+      if depth == 0 { selection = nil }
     }
     .task { await apps.refresh() }
     .alert("Sign out of Axo on this device?", isPresented: $confirmingSignOut) {
@@ -121,6 +126,11 @@ struct SettingsView: View {
     .presentationDetents([.large])
     .presentationBackground(ChatColors.background)
     .tint(accentColor.color)
+  }
+
+  private func select(_ page: Page) {
+    selection = page
+    compactPath = NavigationPath([page])
   }
 
   private var closeButton: some ToolbarContent {
@@ -160,7 +170,7 @@ struct SettingsView: View {
               dismiss()
               openAppsInWorkbench()
             } else {
-              selection = page
+              select(page)
             }
           } label: {
             SettingsNavigationRow(title: page.title, icon: page.icon, value: sidebar ? "" : value(for: page),
