@@ -876,6 +876,47 @@ test("coordinator reservation is exclusive across clients, scoped and compatible
   assert.deepEqual(moved.projects[0]?.sessions, []);
 });
 
+test("promotion changes just the coordinator across machines, atomically and only for current members", async t => {
+  const { h, session, transcript, web, phone, scope } = await queueFixture(t);
+  // Session IDs alone are ambiguous, even within one account.
+  const other = await pairHost(h, session, "Laptop");
+  const laptop = await connectHost(h, session, other);
+  t.after(() => laptop.close());
+  const sync = (round: number, archived: boolean) => call(laptop, "axo.host.sync", {
+    hostId: other.hostId, hostGeneration: other.hostGeneration, round, sessions: [transcript.manifestRow(round, { archived })],
+  }, hostSyncResultSchema);
+  await sync(1, false);
+  const target = { ...scope, hostId: other.hostId };
+  const create = newProject([scope]);
+  const { id } = create;
+  const promote = { op: "promote", id, revision: 1, sessions: [target] };
+  await projects(web, create);
+  assert.ok("error" in await web.call(PROJECTS_METHOD, promote), "cannot add an unfiled session by promoting it");
+  const first = await projects(phone, { ...promote, sessions: [scope] });
+  assert.deepEqual(first.projects[0]?.coordinator, scope, "a member can fill an empty role");
+  const second = newProject([target], 2, "Another");
+  await projects(web, second);
+  assert.ok("error" in await web.call(PROJECTS_METHOD, { ...promote, revision: 3 }), "cannot take another project's member");
+  const moved = await projects(web, { op: "move", id, revision: 3, sessions: [target] });
+  const change = { ...promote, revision: 4 };
+  assert.ok("error" in await web.call("axo.client.projects", change));
+  for (const sessions of [[], [scope, target]]) assert.ok("error" in await web.call(PROJECTS_METHOD, { ...change, sessions }));
+  await sync(2, true);
+  assert.ok("error" in await web.call(PROJECTS_METHOD, change), "cannot promote an archived session");
+  await sync(3, false);
+  laptop.close();
+  await laptop.closed;
+  assert.deepEqual(await projects(phone), moved);
+  const race = await Promise.all([web.call(PROJECTS_METHOD, change), phone.call(PROJECTS_METHOD, change)]);
+  assert.equal(race.filter(r => "result" in r).length, 1);
+  assert.ok(race.some(r => "error" in r && r.error.code === PROJECT_CONFLICT));
+  const now = await projects(phone);
+  assert.deepEqual(now, { revision: 5, projects: moved.projects.map(p => p.id === id ? { ...p, coordinator: target } : p) });
+  const archived = await projects(web, { op: "update", id, archived: true, revision: 5 });
+  assert.ok("error" in await phone.call(PROJECTS_METHOD, { ...change, revision: 6, sessions: [scope] }));
+  assert.deepEqual(await projects(web), archived);
+});
+
 test("projects are shared across a person's tabs, distinguish hosts offline and reject stale bulk moves", async t => {
   const { h, host, transcript, session } = await fixture(t);
   const other = await pairHost(h, session, "Laptop");

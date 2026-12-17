@@ -508,7 +508,7 @@ export class AxoClientDO extends DurableObject<Env> {
           if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage projects");
           const params = projectRequestSchema.safeParse(call.params);
           const legacy = call.method === LEGACY_PROJECTS_METHOD;
-          if (!params.success || call.id === undefined || (legacy && params.data.op === "coordinate"))
+          if (!params.success || call.id === undefined || (legacy && (params.data.op === "coordinate" || params.data.op === "promote")))
             return failure(id, -32602, "Invalid project request");
           peer.projects = true;
           socket.serializeAttachment(peer);

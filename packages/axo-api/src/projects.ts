@@ -30,6 +30,7 @@ export const projectRequestSchema = z.discriminatedUnion("op", [
     instructions: instructions.optional(), pinned: z.boolean().optional(), archived: z.boolean().optional(),
   }).strict(),
   z.object({ op: z.literal("coordinate"), revision, id: uuid, sessions: z.tuple([projectRefSchema]) }).strict(),
+  z.object({ op: z.literal("promote"), revision, id: uuid, sessions: z.tuple([projectRefSchema]) }).strict(),
   z.object({ op: z.literal("move"), revision, id: uuid.nullable(), sessions: selection.nonempty() }).strict(),
 ]).refine(request => request.op !== "update" || Object.keys(request).length > 3);
 

@@ -736,7 +736,12 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   /** A single index lookup per host, independent of its online presence. */
-  hasProjectSessions(ids: string[]): boolean {
+  hasProjectSessions(ids: string[], promoting = false): boolean {
+    // Only a visible, indexed session can take the role. A host can be offline.
+    if (promoting) {
+      const row = ids.length === 1 && this.indexRow(ids[0]!);
+      return !!row && !this.clientSession(row).metadata.archived;
+    }
     const missing = this.ctx.storage.sql.exec<{ value: string }>(
       "SELECT value FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM session_index WHERE session_id=value)",
       JSON.stringify(ids)).toArray();

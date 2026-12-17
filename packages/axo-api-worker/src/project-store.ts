@@ -104,12 +104,16 @@ export class ProjectStore {
           metadata = { ...current, ...patch };
           break;
         }
-        case "coordinate": {
+        case "coordinate":
+        case "promote": {
           if (!current || current.archived) return rejected("Project unavailable.");
-          if (this.coordinator(current.id)) return rejected("This project already has a coordinator.", PROJECT_CONFLICT);
+          if (change.op === "coordinate" && this.coordinator(current.id))
+            return rejected("This project already has a coordinator.", PROJECT_CONFLICT);
           const [ref] = change.sessions;
           const owner = this.sql.exec<{ project_id: string }>(
             "SELECT project_id FROM project_sessions WHERE host_id=? AND session_id=?", ref.hostId, ref.sessionId).toArray()[0];
+          if (change.op === "promote" && owner?.project_id !== current.id)
+            return rejected("Only a member of this project can become its coordinator.");
           if (owner && owner.project_id !== current.id) return rejected("The session belongs to another project.");
           break;
         }
@@ -122,10 +126,13 @@ export class ProjectStore {
         const message = this.save(metadata);
         if (message) return rejected(message);
       }
-      if ("sessions" in change && change.sessions.length) this.move(id, change.sessions);
-      if (change.op === "coordinate") {
+      // Promotion changes only the role. Keep both sessions and their original membership order.
+      if ("sessions" in change && change.op !== "promote" && change.sessions.length) this.move(id, change.sessions);
+      if (change.op === "coordinate" || change.op === "promote") {
         const [ref] = change.sessions;
-        this.sql.exec("INSERT INTO project_coordinators VALUES(?, ?, ?)", id, ref.hostId, ref.sessionId);
+        this.sql.exec(`INSERT INTO project_coordinators VALUES(?, ?, ?)
+          ON CONFLICT(project_id) DO UPDATE SET host_id=excluded.host_id, session_id=excluded.session_id`,
+          id, ref.hostId, ref.sessionId);
       }
       this.advance();
       return { result: this.list() };

@@ -49,7 +49,7 @@ type AccountHostRow = {
 const MAX_SESSIONS = 20;
 const MAX_PENDING_LOGIN_CODES = 10;
 type HostStub = {
-  hasProjectSessions(ids: string[]): Promise<boolean>;
+  hasProjectSessions(ids: string[], promoting: boolean): Promise<boolean>;
   disconnect(): Promise<void>;
   renamed(label: string): Promise<void>;
   presenceOf(): Promise<{ online: boolean; hostGeneration: string | null }>;
@@ -109,8 +109,10 @@ export class AxoAccountManager extends DurableObject<Env> {
         }
         groups.get(hostId)!.push(sessionId);
       }
-      const indexed = await Promise.all(Array.from(groups, ([id, ids]) => this.hostDO(id)!.hasProjectSessions(ids)));
+      const indexed = await Promise.all(Array.from(groups, ([id, ids]) => this.hostDO(id)!.hasProjectSessions(ids, request.op === "promote")));
       if (![...groups.keys()].every(id => this.activeHost(id)) || !this.confirmSignIn(signIn, Date.now())) return invalid;
+      if (request.op === "promote" && !indexed.every(Boolean))
+        return { error: { code: -32602, message: "Choose an available session in this project." } };
       if (!indexed.every(Boolean)) return { error: { code: PROJECT_SESSION_PENDING, message: "Session not found. Wait for it to sync and try again." } };
     }
     const result = this.projects.change(request);
