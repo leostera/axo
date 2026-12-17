@@ -1,4 +1,5 @@
-import { FollowUpQueue, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
+import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
+import { QUEUE_CONFLICT, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -144,6 +145,7 @@ export interface AccountLink {
   refresh(): Promise<ClientHello>;
   renameHost(hostId: string, name: string): Promise<string>;
   open(request: OpenRequest): Promise<ClientOpenResult>;
+  queue?(request: QueueRequest): Promise<QueueSnapshot>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
   closeSession(sessionId: string): void;
   resolveElicitation(hostId: string, elicitationId: string, action: ElicitationAnswer, device: DeviceProof | undefined, sealed?: Sealed, content?: ElicitationContent): Promise<void>;
@@ -430,6 +432,14 @@ export function tabClientIdentity(storage: Storage | null = globalThis.sessionSt
   return { current: () => memory ?? renew(), renew };
 }
 
+interface OpenChat {
+  hostId: string;
+  sessionId: string;
+  queue?: { revision: number; items: readonly FollowUp[] };
+  /** Includes revisions already announced while a snapshot is still on the wire. */
+  queueRevision: number;
+}
+
 export class ChatWorkbench {
   hosts: Host[] = [];
   /** Every chat across every Mac, most recently active first; recomputed only when hosts/sessions change. */
@@ -523,7 +533,7 @@ export class ChatWorkbench {
   private sessions = new Map<string, Map<string, Session>>();
   private listedHosts: ClientHost[] = [];
   /** The chat open on the socket: its new records arrive as they are written. */
-  private opened: { hostId: string; sessionId: string } | null = null;
+  private opened: OpenChat | null = null;
 
   private readonly backend: ChatBackend;
   private readonly identity: ClientIdentity;
@@ -533,9 +543,8 @@ export class ChatWorkbench {
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly uploadAsset: UploadAsset;
-  private readonly outbox: FollowUpQueue;
-  private stopWatchingQueue: (() => void) | null = null;
-  private readonly draining = new Set<string>();
+  private readonly queuePreference: QueuePreference;
+  private stopWatchingPreference: (() => void) | null = null;
   private cache: ChatCache | null;
   private cacheTimer: ReturnType<typeof setTimeout> | null = null;
   private lastCacheWriteAt = 0;
@@ -559,7 +568,7 @@ export class ChatWorkbench {
     this.newId = newId;
     this.retryDelay = retryDelay;
     this.cache = cache;
-    this.outbox = new FollowUpQueue(cache?.accountId);
+    this.queuePreference = new QueuePreference(cache?.accountId);
     this.maxHydratedEarlierChats = Math.max(1, maxHydratedEarlierChats);
     const saved = cache?.read();
     if (saved) this.restoreCache(saved);
@@ -577,7 +586,6 @@ export class ChatWorkbench {
   private changed(persist = true): void {
     if (persist && this.cache) this.scheduleCache();
     this.keepFeed();
-    if (this.outbox.rows.length && this.link === "connected") this.drainFollowUps();
     this.version += 1;
     for (const listener of this.listeners) listener();
   }
@@ -656,8 +664,8 @@ export class ChatWorkbench {
   }
 
   forgetCache(): void {
-    this.stopWatchingQueue?.();
-    this.outbox.clear();
+    this.stopWatchingPreference?.();
+    this.opened = null;
     this.stopWatchingCache?.();
     this.stopWatchingCache = null;
     if (this.cacheTimer) clearTimeout(this.cacheTimer);
@@ -865,7 +873,7 @@ export class ChatWorkbench {
   /** Connects, and stays connected until `dispose`. */
   start(): void {
     if (this.link !== "idle") return;
-    this.stopWatchingQueue = this.outbox.watch(() => this.changed(false), this.queueError);
+    this.stopWatchingPreference = this.queuePreference.watch(() => this.changed(false));
     this.stopWatchingCache = this.cache?.watchClear(() => this.forgetCache()) ?? null;
     this.connect();
     this.changed();
@@ -880,6 +888,12 @@ export class ChatWorkbench {
     void this.backend.connect(this.identity.current(), {
       hosts: mine(hosts => this.listHosts(hosts)),
       sessions: mine((hostId, sessions) => this.updateSessions(hostId, sessions)),
+      queueChanged: mine((hostId, sessionId, revision) => {
+        const opened = this.opened;
+        if (opened?.hostId !== hostId || opened.sessionId !== sessionId || revision <= opened.queueRevision) return;
+        opened.queueRevision = revision;
+        void this.refreshQueue(opened);
+      }),
       records: mine((sessionId, epoch, records) => this.receiveRecords(sessionId, epoch, records)),
       progress: mine((sessionId, slot, snapshot) => this.receiveProgress(sessionId, slot, snapshot)),
       reset: mine((sessionId, epoch, keep) => this.receiveReset(sessionId, epoch, keep)),
@@ -958,7 +972,7 @@ export class ChatWorkbench {
   }
 
   dispose(): void {
-    this.stopWatchingQueue?.();
+    this.stopWatchingPreference?.();
     for (const files of this.draftFiles.values()) for (const file of files) file.transfer.cancel();
     this.stopWatchingCache?.();
     this.stopWatchingCache = null;
@@ -1192,13 +1206,6 @@ export class ChatWorkbench {
     change(chat.transcript);
     if (!chat.transcript.working) chat.stopping = false;
     const delivered = chat.transcript.delivered;
-    // A receipt (including a cancellation) can arrive before the RPC resolves or after a reload.
-    for (const item of this.outbox.rows) {
-      if (item.sessionId === sessionId && item.state === "sending"
-        && (delivered.has(item.id) || chat.transcript.queued.some(q => q.commandId === item.id))) {
-        void this.retireFollowUp(item.id);
-      }
-    }
     if (!chat.pending.length) return;
     const landed = chat.pending.filter(prompt => delivered.has(prompt.id));
     if (!landed.length) return;
@@ -1234,7 +1241,9 @@ export class ChatWorkbench {
       }
       connection.closeSession(this.opened.sessionId);
     }
-    this.opened = { hostId, sessionId };
+    const opened = this.opened?.hostId === hostId && this.opened.sessionId === sessionId
+      ? this.opened : { hostId, sessionId, queueRevision: 0 };
+    this.opened = opened;
     this.chats.delete(sessionId);
     this.chats.set(sessionId, chat);
     const knownEpoch = session?.epoch ?? null;
@@ -1250,7 +1259,9 @@ export class ChatWorkbench {
     this.changed(false);
     try {
       const result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: initialPageSize } });
-      if (this.opened?.sessionId !== sessionId || this.chats.get(sessionId) !== chat || chat.openRequest !== request) return;
+      if (this.opened !== opened || this.chats.get(sessionId) !== chat || chat.openRequest !== request) return;
+      // The account now watches this Session. Changes during the read trigger another snapshot.
+      void this.refreshQueue(opened);
       chat.openRequest = null;
       if (chat.epoch !== epochBefore && chat.epoch !== null && result.epoch !== null && result.epoch < chat.epoch) {
         void this.openChat(sessionId);
@@ -1705,9 +1716,11 @@ export class ChatWorkbench {
       const chat = this.chat(selection.sessionId);
       // An unseen run should not be interrupted just because its history is still loading.
       const protectedTurn = chat.cached || chat.transcript === null || this.protectedSessions.has(selection.sessionId) || this.questions(selection.sessionId).length > 0;
-      const queue = delivery === "followUp" && (this.selectedSession?.status === "working"
-        || this.selectedSession?.status === "needsAttention" || this.followUps.length > 0);
-      return this.prompt(selection, delivery === "interrupt" && protectedTurn ? "followUp" : delivery, queue);
+      const effective = delivery === "interrupt" && protectedTurn ? "followUp" : delivery;
+      // A stale ready status must never bypass Axo's queue. Older links can still protect
+      // unseen turns using the host's default delivery when no queue API exists.
+      const queue = effective === "followUp" && (!!this.connection?.queue || (delivery === "followUp" && this.queueBusy));
+      return this.prompt(selection, effective, queue);
     });
     return this.startChat(selection);
   }
@@ -1855,7 +1868,8 @@ export class ChatWorkbench {
    */
   private async prompt(selection: Selection & { kind: "chat" }, delivery: Delivery = "interrupt", queue = false): Promise<SendOutcome> {
     const host = this.openHost;
-    const text = this.draft(selection).trim();
+    const draft = this.draft(selection);
+    const text = draft.trim();
     const files = this.attachments(selection);
     if (!host || !this.canSendDraft || !this.ready()) return { kind: "failed" };
     const initialKey = `${this.agentHostKey}/${selection.sessionId}`;
@@ -1892,21 +1906,30 @@ export class ChatWorkbench {
         || currentFiles.length !== files.length || files.some((file, index) => currentFiles[index] !== file))
         return { kind: "failed" };
     }
-    const chat = this.chat(selection.sessionId);
     const attachments = files.flatMap(file => file.uploaded ? [file.uploaded] : []);
-    const pending: PendingPrompt = { id: this.newId(), text, ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
     if (queue) {
-      const item: FollowUp = { ...this.reference(host), sessionId: selection.sessionId, id: pending.id,
-        text, skill: skill ?? undefined, attachments, state: "queued" };
-      try {
-        if (!await this.outbox.update(rows => [...rows, item])) return { kind: "failed" };
-      } catch { return this.queueError(); }
-      // A storage lock may have waited while the person continued typing.
-      if (this.draft(selection).trim() === text) this.setDraft("", selection);
-      if (files.length) this.setAttachments(this.attachments(selection).filter(f => !files.includes(f)), selection);
-      this.changed();
+      const opened = this.opened;
+      if (!opened || opened.hostId !== host.hostId || opened.sessionId !== selection.sessionId || !this.connection?.queue)
+        return this.report("The message queue is unavailable. Your message stays in its draft.");
+      const key = this.draftKey(selection);
+      if (!opened.queue || opened.queue.revision < opened.queueRevision) await this.refreshQueue(opened);
+      if (opened !== this.opened) return { kind: "failed" };
+      if (!opened.queue || opened.queue.revision < opened.queueRevision)
+        return this.report("Could not confirm the latest queue. Your message stays in its draft.");
+      const accepted = await this.updateQueue({
+        hostId: opened.hostId, sessionId: opened.sessionId, revision: opened.queue.revision,
+        op: "enqueue", id: this.newId(), text, ...(skill ? { skill } : {}), attachments,
+      });
+      if (!accepted) return { kind: "failed" };
+      // While Axo was accepting the message the user may have switched hosts or kept typing.
+      const remaining = this.draftFiles.get(key)?.filter(file => !files.includes(file));
+      if (remaining?.length) this.draftFiles.set(key, remaining);
+      else this.draftFiles.delete(key);
+      if (this.drafts.get(key) === draft && (this.draftSkills.get(key) ?? null) === skill) this.writeDraft(key, "");
       return { kind: "sent" };
     }
+    const chat = this.chat(selection.sessionId);
+    const pending: PendingPrompt = { id: this.newId(), text, ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
     chat.pending = [...chat.pending, pending];
     this.setDraft("", selection);
     this.setAttachments([], selection);
@@ -1924,127 +1947,99 @@ export class ChatWorkbench {
     return outcome;
   }
 
-  /** Only the live account listing can authorize dispatch, including for background sessions. */
-  private followUpHost(item: FollowUp, steer: boolean): Host | null {
-    const session = this.sessions.get(item.hostId)?.get(item.sessionId);
-    if (!session || !(session.status === "ready" || (steer && session.status === "working"))) return null;
-    // A daemon restart changes the target generation, not the paired host or the session UUID.
-    const host = this.hosts.find(h => h.hostId === item.hostId);
-    if (!host || this.chatActionError(host, item.sessionId)) return null;
-    if (!steer && (this.questions(item.sessionId).length ||
-      [...this.answersInFlight.values()].some(a => a.sessionId === item.sessionId))) return null;
-    return host;
+  /** The account watches a single open session. Never let a late reply replace a newer queue. */
+  private receiveQueue(opened: OpenChat, snapshot: QueueSnapshot): void {
+    if (this.opened !== opened || snapshot.revision < opened.queueRevision) return;
+    const { hostId, sessionId } = opened;
+    const { revision, items } = snapshot;
+    opened.queueRevision = revision;
+    opened.queue = { revision, items: items.map(item => ({ ...item, hostId, sessionId, revision })) };
+    this.changed(false);
+  }
+
+  private async refreshQueue(opened: OpenChat): Promise<void> {
+    const connection = this.connection;
+    if (!connection?.queue || opened !== this.opened) return;
+    const { hostId, sessionId } = opened;
+    try {
+      const snapshot = await connection.queue({ hostId, sessionId, op: "list" });
+      if (connection === this.connection) this.receiveQueue(opened, snapshot);
+    } catch (error) {
+      if (opened !== this.opened || connection !== this.connection) return;
+      // Older servers have no queue. Let regular conversations open without an error banner.
+      if (error instanceof AxoRpcError && error.code === -32601) return;
+      this.report(`Could not load the message queue. ${describe(error)}`);
+    }
+  }
+
+  private async updateQueue(request: Exclude<QueueRequest, { op: "list" }>): Promise<boolean> {
+    const connection = this.connection, opened = this.opened;
+    if (!opened || opened.hostId !== request.hostId || opened.sessionId !== request.sessionId) return false;
+    if (!connection?.active || !connection.queue) {
+      this.report("The message queue is unavailable. Reconnect and try again.");
+      return false;
+    }
+    try {
+      const snapshot = await connection.queue(request);
+      if (this.connection === connection) this.receiveQueue(opened, snapshot);
+      return true;
+    } catch (error) {
+      if (this.opened !== opened || this.connection !== connection) return false;
+      // Reconcile an uncertain outcome or stale revision without replaying the mutation.
+      await this.refreshQueue(opened);
+      if (request.op === "enqueue" && opened.queue?.items.some(item => item.id === request.id)) return true;
+      if (this.opened !== opened || this.connection !== connection) return false;
+      this.report(error instanceof AxoRpcError && error.code === QUEUE_CONFLICT
+        ? "The queue changed. Review the latest messages and try again."
+        : `Could not update the message queue. ${describe(error)}`);
+      return false;
+    }
   }
 
   get followUps(): readonly FollowUp[] {
-    const host = this.openHost, session = this.selectedSession;
-    if (!host || !session) return [];
-    return this.outbox.rows.filter(row => row.hostId === host.hostId && row.sessionId === session.sessionId);
+    const opened = this.opened;
+    if (!opened?.queue || opened.hostId !== this.openHostId || this.selection?.kind !== "chat"
+      || opened.sessionId !== this.selection.sessionId) return [];
+    return opened.queue.items;
   }
 
-  get persistentQueue() { return this.outbox.persistent; }
-  get queueWhenBusy() { return this.outbox.queueWhenBusy; }
-  get defaultDelivery(): Delivery {
+  private get queueBusy(): boolean {
     const status = this.selectedSession?.status;
-    return this.queueWhenBusy && (status === "working" || status === "needsAttention") ? "followUp" : "interrupt";
+    return status === "working" || status === "needsAttention" || this.followUps.length > 0;
+  }
+
+  get queueWhenBusy() { return this.queuePreference.enabled; }
+  get defaultDelivery(): Delivery {
+    return this.queueWhenBusy && this.queueBusy ? "followUp" : "interrupt";
   }
 
   toggleQueuing(): void {
-    this.outbox.toggleQueuing();
+    this.queuePreference.toggle();
     this.changed(false);
   }
-
-  private queueError = () => this.report("Couldn’t save the message queue. Check browser storage and try again.");
 
   /** Editing holds this place in line even if the agent finishes while the editor is open. */
   async changeFollowUp(item: FollowUp, action: "edit" | "save" | "delete" | "cancel" | "retry", text = item.text): Promise<void> {
-    const next = revisedFollowUp(item, text);
-    if (!next || item.state === "sending") return;
-    try {
-      await this.outbox.update(rows => {
-        const current = rows.find(row => row.id === item.id);
-        if (!current || current.text !== item.text || current.state !== item.state || current.editing !== item.editing) return null;
-        if (action === "delete") return rows.filter(row => row !== current);
-        const replacement = action === "edit" || action === "cancel" ? { ...item, editing: action === "edit" } : next;
-        return rows.map(row => row === current ? replacement : row);
-      });
-      this.changed(false);
-    } catch { this.queueError(); }
-  }
-
-  private async retireFollowUp(id: string): Promise<void> {
-    if (!this.outbox.rows.some(row => row.id === id && row.state === "sending")) return;
-    try {
-      const removed = await this.outbox.update(rows => rows.some(r => r.id === id && r.state === "sending")
-        ? rows.filter(r => r.id !== id) : null);
-      if (removed) this.changed(false);
-    } catch { this.queueError(); }
-  }
-
-  /** Check only the head of each queue, never a later row behind an edit or a refusal. */
-  private drainFollowUps(): void {
-    const seen = new Set<string>();
-    for (const row of this.outbox.rows) {
-      if (seen.has(row.sessionId)) continue;
-      seen.add(row.sessionId);
-      if (row.state === "queued" && !row.editing && !this.draining.has(row.sessionId) && this.followUpHost(row, false)) {
-        this.draining.add(row.sessionId);
-        void this.outbox.drain(row.sessionId, async () => {
-          // Recheck live status between acknowledgements. A new run holds the remaining rows.
-          while (true) {
-            const first = this.outbox.rows.find(r => r.sessionId === row.sessionId);
-            if (!first || first.editing || first.state !== "queued" || !this.followUpHost(first, false)) break;
-            if (!await this.dispatchFollowUp(first, false)) break;
-          }
-        }).catch(this.queueError).finally(() => this.draining.delete(row.sessionId));
-      }
+    if (item.state === "sending") return;
+    const { hostId, sessionId, revision, id } = item;
+    if (action === "save") {
+      const revised = revisedFollowUp(item, text);
+      if (revised) await this.updateQueue({ hostId, sessionId, revision, id, op: "save", text: revised.text });
+    } else {
+      await this.updateQueue({ hostId, sessionId, revision, id, op: action });
     }
   }
 
-  /** Recover an interrupted acknowledgement with the original ID and delivery, never as a new send. */
+  async moveFollowUp({ hostId, sessionId, revision, id }: FollowUp, beforeId: string | null): Promise<void> {
+    if (beforeId !== id) await this.updateQueue({ hostId, sessionId, revision, id, op: "move", beforeId });
+  }
+
   async retryFollowUp(item: FollowUp): Promise<void> {
-    if (item.state !== "sending" || this.chats.get(item.sessionId)?.pending.some(p => p.id === item.id)) return;
-    if (!this.followUpHost(item, true)) { this.report("Wait for the agent to reconnect before retrying."); return; }
-    try { await this.outbox.drain(item.sessionId, async () => { await this.dispatchFollowUp(item, item.delivery === "steer"); }); }
-    catch { this.queueError(); }
+    await this.changeFollowUp(item, "retry");
   }
 
-  async steerFollowUp(item: FollowUp): Promise<void> {
-    if (item.state === "sending" || item.editing) return;
-    if (!this.followUpHost(item, true)) {
-      this.report("The agent isn’t available to steer. Your message is still queued.");
-      return;
-    }
-    try { await this.outbox.drain(item.sessionId, async () => { await this.dispatchFollowUp(item, true); }); }
-    catch { this.queueError(); }
-  }
-
-  private async dispatchFollowUp(item: FollowUp, steer: boolean): Promise<boolean> {
-    const recovering = item.state === "sending";
-    const host = this.followUpHost(item, steer || recovering);
-    if (!host || this.chats.get(item.sessionId)?.pending.some(p => p.id === item.id)) return false;
-    const taken = await this.outbox.update(rows => {
-      const current = rows.find(r => r.id === item.id);
-      if (!current || current.editing || current.state !== item.state || current.text !== item.text
-        || this.followUpHost(item, steer || recovering)?.hostGeneration !== host.hostGeneration) return null;
-      if (!steer && !recovering && rows.find(r => r.sessionId === item.sessionId) !== current) return null;
-      return rows.map(r => r === current ? { ...r, state: "sending", delivery: steer ? "steer" : "followUp" } : r);
-    });
-    if (!taken) return false;
-    const chat = this.chat(item.sessionId);
-    const pending: PendingPrompt = { id: item.id, text: item.text, skill: item.skill, attachments: item.attachments,
-      delivery: steer ? "steer" : "followUp", state: "sending" };
-    chat.pending = [...chat.pending, pending];
-    this.changed(false);
-    // From here on a lost acknowledgement is retried by deliver with this same command ID.
-    const result = await this.deliver(host, item.sessionId, pending);
-    if (result.kind === "failed") {
-      chat.pending = chat.pending.filter(p => p !== pending);
-      // A refusal on retry cannot prove the original command did not arrive.
-      if (!recovering) await this.outbox.update(rows => rows.map(r => r.id === item.id ? { ...item, state: "failed" } : r));
-    }
-    this.changed(false);
-    return result.kind === "sent" && pending.state !== "waking";
+  async steerFollowUp({ hostId, sessionId, revision, id }: FollowUp): Promise<void> {
+    await this.updateQueue({ hostId, sessionId, revision, id, op: "steer" });
   }
 
   /** One try at sending a pending message; an unknown outcome schedules the next. */
@@ -2088,7 +2083,6 @@ export class ChatWorkbench {
     if (!current) return outcome;
     if (outcome.kind === "sent") {
       current.state = this.chats.get(sessionId)?.transcript?.working ? "queued" : "sent";
-      await this.retireFollowUp(current.id);
     }
     else if (outcome.kind === "uncertain") {
       current.state = "uncertain";
@@ -2121,7 +2115,6 @@ export class ChatWorkbench {
     const chat = this.chats.get(sessionId);
     if (!chat) return;
     this.cancelRetry(pendingId);
-    void this.retireFollowUp(pendingId);
     chat.pending = chat.pending.filter(prompt => prompt.id !== pendingId);
     this.changed();
   }

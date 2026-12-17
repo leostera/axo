@@ -1,3 +1,4 @@
+import { SessionQueues } from "./session-queue";
 import { deliverHostNoticeBatch } from "./host-notice-delivery";
 import type { PushRoute } from "./push/registry";
 import { questionDigest } from "./push/content";
@@ -25,6 +26,8 @@ import {
   hostSyncParamsSchema,
   metaParamsSchema,
   progressParamsSchema,
+  queueRequestSchema,
+  type QueueRequest,
   sessionMetadataSchema,
   sessionStatusSchema,
   statusParamsSchema,
@@ -81,6 +84,7 @@ export type HostNotice =
   | { kind: "session"; session: ClientSession }
   | { kind: "progress"; sessionId: string; slot: string; snapshot: unknown }
   | { kind: "epoch"; sessionId: string; epoch: number; head: number }
+  | { kind: "queue"; sessionId: string; revision: number }
   | { kind: "presence"; online: boolean; hostGeneration: string | null }
   /** The Mac was named (RFD0022). */
   | { kind: "label"; label: string }
@@ -219,6 +223,11 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
     // Durable retry deadline for KeystoneDB inbox drain, composed with transport and push alarms.
     sql.exec("CREATE TABLE IF NOT EXISTS inbox_drain (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), next_at INTEGER NOT NULL)");
   },
+  (sql) => {
+    sql.exec(`CREATE TABLE IF NOT EXISTS session_queues (
+      session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, items TEXT NOT NULL, gate TEXT, next_at INTEGER)`);
+    sql.exec("CREATE INDEX IF NOT EXISTS queue_deadlines ON session_queues(next_at) WHERE next_at IS NOT NULL");
+  },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -275,11 +284,31 @@ export class AxoHostDO extends AxoHostRelay {
   private appsCalls = 0;
   /** Protocol 3's client sockets (RFD0032). */
   private readonly clients: HostClients;
+  private readonly queues: SessionQueues;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     migrate(ctx.storage, HOST_SCHEMA);
     this.loadActivity();
+    this.queues = new SessionQueues(ctx, {
+      status: (sessionId) => {
+        const id = this.identity()?.host_id;
+        if (!id || !this.active(id) || !this.queueEligible(sessionId)) return;
+        if (this.pendingElicitations().some(request => request.sessionId === sessionId)) return;
+        return this.statuses.get(sessionId);
+      },
+      changed: (sessionId, revision) => this.queue({ kind: "queue", sessionId, revision }, true),
+      schedule: () => this.schedule(),
+      dispatch: (sessionId, commandId, text, attachments, steer) => {
+        const hostId = this.identity()!.host_id;
+        const hostGeneration = this.active(hostId)?.route.generation;
+        if (!hostGeneration) return Promise.resolve({ error: { code: -32005, message: "Host offline" } });
+        return this.command("axo.remote.session.prompt", {
+          target: { hostId, hostGeneration }, sessionId, commandId, text,
+          ...(attachments.length ? { attachments } : {}), ...(steer ? { delivery: "steer" } : {}),
+        });
+      },
+    });
     this.clients = new HostClients(ctx, {
       hostId: () => this.identity()?.host_id,
       presence: () => this.presence(),
@@ -292,6 +321,7 @@ export class AxoHostDO extends AxoHostRelay {
       progress: (sessionId) => [...(this.progress.get(sessionId) ?? [])].map(([slot, snapshot]) => ({ slot, snapshot })),
       elicitations: () => this.pendingElicitations(),
       command: (method, params) => this.command(method, params),
+      queueRequest: (params) => this.queueRequest(params),
       resolveElicitation: (params) => this.resolveElicitation(params),
       confirmSignIn: (signIn) => this.account().confirmSignIn(signIn, Date.now(), this.identity()!.host_id),
       leaseMs: () => signInLeaseMs(this.env),
@@ -449,6 +479,7 @@ export class AxoHostDO extends AxoHostRelay {
       await this.schedule();
       recordApiEvent({ event: "elicitation_resolved", outcome: parsed.data.action });
       this.queue({ kind: "elicitationResolved", resolved: parsed.data }, true);
+      if (this.statuses.get(parsed.data.sessionId) === "ready") this.queues.status(parsed.data.sessionId, "ready");
       return true;
     }
     if (call.method === HOST_SYNC_METHODS.status) {
@@ -459,6 +490,7 @@ export class AxoHostDO extends AxoHostRelay {
         ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, parsed.data.sessionId, parsed.data.status);
       const row = this.indexRow(parsed.data.sessionId);
       if (row) this.queue({ kind: "session", session: this.clientSession(row) });
+      this.queues.status(parsed.data.sessionId, parsed.data.status);
       return true;
     }
     return false;
@@ -580,7 +612,9 @@ export class AxoHostDO extends AxoHostRelay {
     }
     // The records it just committed go to protocol 3's sockets from here, with no read
     // (pushFromAppend). Those sends happen before the first await; axod's answer waits for no read.
-    void this.clients.committed(sessionId, result.epoch, committedRecords(input.data, result.count, result.added)).catch(() => undefined);
+    const committed = committedRecords(input.data, result.count, result.added);
+    this.queues.committed(sessionId, committed);
+    void this.clients.committed(sessionId, result.epoch, committed).catch(() => undefined);
     return { outcome: "committed", epoch: result.epoch, count: result.count, chain: result.chain, ...(result.stored === undefined ? {} : { stored: result.stored }) };
   }
 
@@ -1169,12 +1203,30 @@ export class AxoHostDO extends AxoHostRelay {
       elicitationId: parsed.data.requestId, action: "accept", sealed: parsed.data.sealed });
   }
 
+  private queueEligible(sessionId: string): boolean {
+    const row = this.indexRow(sessionId);
+    if (!row || row.missing) return false;
+    const { metadata } = this.clientSession(row);
+    return metadata.hasAgent && !metadata.archived;
+  }
+
+  async queueRequest(params: QueueRequest): Promise<HostCommandOutcome> {
+    const parsed = queueRequestSchema.safeParse(params);
+    if (!parsed.success || parsed.data.hostId !== this.identity()?.host_id || !this.indexRow(parsed.data.sessionId))
+      return { error: { code: -32602, message: "Unknown session or invalid queue request" } };
+    const request = parsed.data;
+    if (request.op !== "list" && request.op !== "delete" && !this.queueEligible(request.sessionId))
+      return { error: { code: -32602, message: "This session is unavailable" } };
+    return this.queues.request(request);
+  }
+
   protected override nextWorkDeadline(): number | null {
     return this.ctx.storage.sql.exec<{ deadline: number | null }>(
-      "SELECT MIN(next_at) AS deadline FROM (SELECT next_at FROM request_push UNION ALL SELECT next_at FROM resolution_push UNION ALL SELECT next_at FROM inbox_drain)").one().deadline;
+      "SELECT MIN(next_at) AS deadline FROM (SELECT next_at FROM request_push UNION ALL SELECT next_at FROM resolution_push UNION ALL SELECT next_at FROM inbox_drain UNION ALL SELECT next_at FROM session_queues WHERE next_at IS NOT NULL)").one().deadline;
   }
 
   protected override async runScheduledWork(): Promise<void> {
+    this.queues.expire();
     const sql = this.ctx.storage.sql;
     const resolutions = sql.exec<{ id: string; route_json: string; attempts: number }>(
       "SELECT id, route_json, attempts FROM resolution_push WHERE next_at<=? LIMIT 4", Date.now()).toArray();
@@ -1223,6 +1275,7 @@ export class AxoHostDO extends AxoHostRelay {
       : notice.kind === "elicitationRequested" ? `elicitation:${notice.elicitation.id}`
       : notice.kind === "elicitationResolved" ? `elicitation:${notice.resolved.id}`
       : notice.kind === "session" ? `session:${notice.session.sessionId}`
+      : notice.kind === "queue" ? `queue:${notice.sessionId}`
       : notice.kind === "epoch" ? `epoch:${notice.sessionId}`
       : `progress:${notice.sessionId}:${notice.slot}`;
     this.notices.delete(key);
@@ -1262,7 +1315,7 @@ export class AxoHostDO extends AxoHostRelay {
       const watches = watching.get(client_do) ?? new Set<string>();
       // Progress and epochs are for the ClientDOs with that Session open (RFD0031).
       const batch = behind ? this.everything(watches) : notices.filter((notice) =>
-        notice.kind !== "progress" && notice.kind !== "epoch" ? true : watches.has(notice.sessionId));
+        notice.kind !== "progress" && notice.kind !== "epoch" && notice.kind !== "queue" ? true : watches.has(notice.sessionId));
       if (behind) batch.push(...notices.filter((notice) => notice.kind === "elicitationResolved"
         || (notice.kind === "epoch" && watches.has(notice.sessionId))));
       if (batch.length === 0) return;
@@ -1286,6 +1339,10 @@ export class AxoHostDO extends AxoHostRelay {
       { kind: "presence", online: presence.online, hostGeneration: presence.hostGeneration },
       ...this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray()
         .map((row): HostNotice => ({ kind: "session", session: this.clientSession(row) })),
+      ...[...watches].flatMap((sessionId): HostNotice[] => {
+        const revision = this.queues.revision(sessionId);
+        return revision === undefined ? [] : [{ kind: "queue", sessionId, revision }];
+      }),
       ...[...watches].flatMap((sessionId) => [...(this.progress.get(sessionId) ?? [])]
         .map(([slot, snapshot]): HostNotice => ({ kind: "progress", sessionId, slot, snapshot }))),
       ...this.pendingElicitations().map((elicitation): HostNotice => ({ kind: "elicitationRequested", elicitation })),

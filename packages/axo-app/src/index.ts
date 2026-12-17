@@ -1,5 +1,7 @@
 import {
   CLIENT_METHODS,
+  QUEUE_CHANGED,
+  QUEUE_METHOD,
   ELICITATION_METHODS,
   FRAGMENT_METHOD,
   clientElicitationRequestedParamsSchema,
@@ -19,6 +21,9 @@ import {
   clientRecordsParamsSchema,
   clientResetParamsSchema,
   clientSessionsParamsSchema,
+  queueChangedSchema,
+  queueRequestSchema,
+  queueSnapshotSchema,
   receiveFragment,
   splitMessage,
   type ClientHello,
@@ -33,6 +38,8 @@ import {
   type Sealed,
   type ElicitationResolved,
   type ProgressSnapshot,
+  type QueueRequest,
+  type QueueSnapshot,
   type SessionMetadata,
   type SessionStatus,
 } from "@axo/protocol";
@@ -66,6 +73,7 @@ import type { DeviceProof } from "@axo/protocol";
 
 export type HostRef = z.infer<typeof hostRefSchema>;
 export type { Elicitation, ElicitationAnswer, ElicitationResolved };
+export type { QueueRequest, QueueSnapshot };
 export { answerMessage, devicePublicKey, keyFingerprint, newDeviceKey, sealInput, signAnswer } from "./seal.ts";
 export type { DeviceProof } from "@axo/protocol";
 export type { ClientHello, ClientHost, ClientOpenResult, ClientRecord, ClientSession, ProgressSnapshot, SessionMetadata, SessionStatus };
@@ -112,6 +120,8 @@ export interface AccountEvents {
   hosts?(hosts: ClientHost[]): void;
   /** Sessions of one host that changed: listed, renamed, moved on, archived. */
   sessions?(hostId: string, sessions: ClientSession[]): void;
+  /** An open session's queue changed. Fetch the new snapshot if this revision is newer. */
+  queueChanged?(hostId: string, sessionId: string, revision: number): void;
   /** The next records of an open Session, after `cursor - records.length`. */
   records?(sessionId: string, epoch: number, records: ClientRecord[]): void;
   /** A progress slot's newest snapshot, or null when it is cleared. */
@@ -530,6 +540,12 @@ export class AccountConnection {
     channel?.notify(CLIENT_METHODS.close, { sessionId });
   }
 
+  /** Reads or changes Axo's queue for a session and returns the resulting snapshot. */
+  async queue(params: QueueRequest): Promise<QueueSnapshot> {
+    const request = queueRequestSchema.parse(params);
+    return queueSnapshotSchema.parse(await this.channelOf(request.hostId).request(QUEUE_METHOD, request));
+  }
+
   /** Runs a command on a host; it fails at once when the host is offline, and nothing is queued. */
   async command<Method extends AppRemoteMethod>(method: Method, params: HostMethodParams<Method>): Promise<AppRemoteResult<Method>> {
     const target = hostRefSchema.parse((params as { target: unknown }).target);
@@ -673,6 +689,12 @@ export class AccountConnection {
         if (!parsed.success) return;
         for (const session of parsed.data.sessions) link?.sessions.set(session.sessionId, session);
         this.events.sessions?.(parsed.data.hostId, parsed.data.sessions);
+        return;
+      }
+      case QUEUE_CHANGED: {
+        const parsed = queueChangedSchema.safeParse(params);
+        if (!parsed.success || (this.direct && (!link || hostId !== parsed.data.hostId))) return;
+        this.events.queueChanged?.(parsed.data.hostId, parsed.data.sessionId, parsed.data.revision);
         return;
       }
       case CLIENT_METHODS.records: {

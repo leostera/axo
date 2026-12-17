@@ -1,6 +1,8 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Attachment } from "@axo/protocol";
 import { revisedFollowUp, type FollowUp } from "./follow-ups.ts";
+import { Alert } from "./alert.tsx";
 import { Icon } from "./icons.tsx";
 import { pendingLabel } from "./pi-controls.ts";
 import type { ChatWorkbench } from "./workbench.ts";
@@ -16,7 +18,7 @@ function MessageText({ text, files, preview }: { text: string; files: readonly s
     <button type="button" className="queue-text" title={[names, text].filter(Boolean).join("\n")}
       aria-expanded={expanded} onClick={() => expand(!expanded)}>
       {files.length > 0 && (thumbnail
-        ? <img alt={names} loading="lazy" onError={() => setMissing(true)}
+        ? <img alt={names} draggable={false} loading="lazy" onError={() => setMissing(true)}
             src={new URL("/api/v1/account/assets/" + preview.asset.slice(7), import.meta.env.VITE_AXO_API_BASE_URL || location.origin).href} />
         : <Icon name="paperclip" size={15} />)}
       <span>{text || names}{expanded && text && files.length ? <small>{names}</small> : null}</span>
@@ -24,8 +26,72 @@ function MessageText({ text, files, preview }: { text: string; files: readonly s
   );
 }
 
-function FollowUpRow({ item, workbench, preference }: { item: FollowUp; workbench: ChatWorkbench; preference: QueuePreference }) {
+function movable(row?: FollowUp): boolean {
+  return !!row && !row.editing && (row.state === "queued" || row.state === "failed");
+}
+
+function useQueueDrag(rows: readonly FollowUp[], workbench: ChatWorkbench) {
+  const source = useRef<FollowUp | null>(null);
+  const [target, setTarget] = useState<{ id: string; edge: string }>();
+  // Drop onto a row to take its position. An edit or an in-flight send keeps its place.
+  const destination = (id?: string) => {
+    const start = source.current;
+    if (!start || !id) return;
+    const from = rows.findIndex(row => row.hostId === start.hostId && row.sessionId === start.sessionId
+      && row.id === start.id && row.revision === start.revision);
+    const to = rows.findIndex(row => row.id === id);
+    if (from < 0 || to < 0 || from === to) return;
+    if (!rows.slice(Math.min(from, to), Math.max(from, to) + 1).every(movable)) return;
+    return { item: rows[from], edge: from < to ? "bottom" : "top", beforeId: rows[from < to ? to + 1 : to]?.id ?? null };
+  };
+  const over = (id?: string) => {
+    const move = destination(id);
+    if (!id || !move) {
+      setTarget(undefined);
+      return false;
+    }
+    if (target?.id !== id || target.edge !== move.edge) setTarget({ id, edge: move.edge });
+    return true;
+  };
+  const end = () => {
+    source.current = null;
+    setTarget(undefined);
+  };
+  const drop = (id?: string) => {
+    const move = destination(id);
+    end();
+    if (move) void workbench.moveFollowUp(move.item, move.beforeId);
+  };
+  return { source, target, over, end, drop };
+}
+
+// Pointer capture keeps the drag on the handle. The row under the finger is the destination.
+function touchTarget(event: React.PointerEvent<HTMLElement>) {
+  const list = event.currentTarget.closest(".queue-list");
+  if (!list) return;
+  const bounds = list.getBoundingClientRect();
+  if (event.clientX < bounds.left || event.clientX > bounds.right) return;
+  if (event.type === "pointermove") {
+    if (event.clientY < bounds.top + 20) list.scrollTop -= 12;
+    if (event.clientY > bounds.bottom - 20) list.scrollTop += 12;
+  }
+  const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-queue-id]");
+  return row && list.contains(row) ? row.dataset.queueId : undefined;
+}
+
+function FollowUpRow({ rows, index, drag, workbench, preference }: {
+  rows: readonly FollowUp[];
+  index: number;
+  drag: ReturnType<typeof useQueueDrag>;
+  workbench: ChatWorkbench;
+  preference: QueuePreference;
+}) {
+  const item = rows[index];
+  const draggable = movable(item) && (movable(rows[index - 1]) || movable(rows[index + 1]));
+  const [dismissing, setDismissing] = useState(false);
   const [value, setValue] = useState(item.text);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const requestedEdit = useRef(false);
   const menu = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menuId = useId();
@@ -33,7 +99,12 @@ function FollowUpRow({ item, workbench, preference }: { item: FollowUp; workbenc
   const files = item.attachments.map(f => f.name);
   const save = () => void workbench.changeFollowUp(item, "save", value);
   const cancel = () => void workbench.changeFollowUp(item, "cancel");
-  useLayoutEffect(() => { setValue(item.text); }, [item.text, editing]);
+  useLayoutEffect(() => {
+    setValue(item.text);
+    // An edit started on another device must not steal the focus from this draft.
+    if (editing && requestedEdit.current) editor.current?.focus();
+    requestedEdit.current = false;
+  }, [item.text, editing]);
 
   const positionMenu = () => {
     const anchor = trigger.current!.getBoundingClientRect();
@@ -43,17 +114,53 @@ function FollowUpRow({ item, workbench, preference }: { item: FollowUp; workbenc
     box.querySelector("button")?.focus({ preventScroll: true });
   };
   return (
-    <li className="queue-row" data-testid="pending-prompt">
+    <li className="queue-row" data-testid="pending-prompt" draggable={draggable} data-queue-id={item.id}
+      data-drop={drag.target?.id === item.id ? drag.target.edge : undefined}
+      onDragStart={event => {
+        if (!draggable) return;
+        drag.source.current = item;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-axo-queue", item.id);
+      }}
+      onDragOver={event => {
+        if (!drag.over(item.id)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+      }}
+      onDragLeave={event => {
+        if (drag.target?.id === item.id && !event.currentTarget.contains(event.relatedTarget as Node | null)) drag.over();
+      }}
+      onDragEnd={drag.end}
+      onDrop={event => {
+        if (event.dataTransfer.getData("application/x-axo-queue") !== drag.source.current?.id) return;
+        event.preventDefault();
+        drag.drop(item.id);
+      }}>
       {item.state === "sending" ? (
         <>
           <MessageText text={item.text} files={files} preview={item.attachments[0]} />
-          <span className="queue-status">Unconfirmed</span>
+          <span className="queue-status" role="status">Sending…</span>
+        </>
+      ) : item.state === "uncertain" ? (
+        <>
+          <MessageText text={item.text} files={files} preview={item.attachments[0]} />
+          <span className="queue-status" role="status">Unconfirmed</span>
           <button type="button" className="queue-action" title="Retry with the same message ID"
             onClick={() => void workbench.retryFollowUp(item)}>Retry</button>
+          <button type="button" className="queue-action" onClick={() => setDismissing(true)}>Dismiss</button>
+          {dismissing && createPortal(
+            <Alert title="Dismiss this message?" confirm="Dismiss" cancel="Cancel"
+              message="Check the session first. The agent may have already received this message. Dismissing only removes it from the queue."
+              onCancel={() => setDismissing(false)} onConfirm={() => {
+                setDismissing(false);
+                void workbench.changeFollowUp(item, "delete");
+              }} />,
+            document.body,
+          )}
         </>
       ) : editing ? (
         <div className="queue-edit">
-          <textarea autoFocus aria-label="Edit queued message" rows={Math.min(5, Math.max(2, value.split("\n").length))}
+          <textarea ref={editor} aria-label="Edit queued message" rows={Math.min(5, Math.max(2, value.split("\n").length))}
             value={value} onChange={e => setValue(e.target.value)} onKeyDown={e => {
               if (e.nativeEvent.isComposing) return;
               if (e.key === "Escape") { e.preventDefault(); cancel(); }
@@ -67,10 +174,21 @@ function FollowUpRow({ item, workbench, preference }: { item: FollowUp; workbenc
         </div>
       ) : (
         <>
-          <span className="queue-symbol" title={workbench.persistentQueue
-            ? "Queued in this browser. Keep Axo open to send after the reply."
-            : "Queued in memory. Keep this tab open to send after the reply."}>
-            <Icon name="queued" size={16} />
+          <span className="queue-symbol" title={draggable ? "Drag to reorder" : "Queued for the next reply"}
+            onPointerDown={event => {
+              if (!draggable || !event.isPrimary || event.pointerType === "mouse") return;
+              event.preventDefault();
+              event.currentTarget.setPointerCapture(event.pointerId);
+              drag.source.current = item;
+            }}
+            onPointerMove={event => {
+              if (drag.source.current?.id === item.id && event.currentTarget.hasPointerCapture(event.pointerId)) drag.over(touchTarget(event));
+            }}
+            onPointerUp={event => {
+              if (drag.source.current?.id === item.id && event.currentTarget.hasPointerCapture(event.pointerId)) drag.drop(touchTarget(event));
+            }}
+            onLostPointerCapture={drag.end}>
+            <Icon name={draggable ? "grip" : "queued"} size={16} />
           </span>
           <MessageText text={item.text} files={files} preview={item.attachments[0]} />
           {item.state === "failed" ? (
@@ -97,6 +215,7 @@ function FollowUpRow({ item, workbench, preference }: { item: FollowUp; workbenc
             }}>
             <button type="button" role="menuitem" onClick={() => {
               menu.current?.hidePopover();
+              requestedEdit.current = true;
               void workbench.changeFollowUp(item, "edit");
             }}><Icon name="pencil" size={16} />Edit message</button>
             <button type="button" role="menuitem" onClick={() => {
@@ -112,12 +231,14 @@ function FollowUpRow({ item, workbench, preference }: { item: FollowUp; workbenc
 
 /** Accepted commands are status rows only. The host may already be using their contents. */
 export function QueuedMessages({ workbench, preference }: { workbench: ChatWorkbench; preference: QueuePreference }) {
+  const held = workbench.followUps;
+  const drag = useQueueDrag(held, workbench);
   const session = workbench.selectedSession;
   if (!session) return null;
   const waiting = workbench.peekChat(session.sessionId)?.waiting ?? [];
   const accepted = waiting.filter(p => p.state === "queued");
-  const held = workbench.followUps.filter(item => !waiting.some(p => p.id === item.id));
-  if (!accepted.length && !held.length) return null;
+  const waitingIds = new Set(waiting.map(p => p.id));
+  if (!accepted.length && held.every(item => waitingIds.has(item.id))) return null;
   return (
     <div className="queue-shelf">
       <ol className="queue-list" aria-label="Queued messages">
@@ -131,7 +252,9 @@ export function QueuedMessages({ workbench, preference }: { workbench: ChatWorkb
             </span>
           </li>
         ))}
-        {held.map(item => <FollowUpRow key={item.id} item={item} workbench={workbench} preference={preference} />)}
+        {held.map((item, index) => waitingIds.has(item.id) ? null : (
+          <FollowUpRow key={item.id} rows={held} index={index} drag={drag} workbench={workbench} preference={preference} />
+        ))}
       </ol>
     </div>
   );

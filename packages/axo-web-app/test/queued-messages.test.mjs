@@ -109,7 +109,7 @@ for (const [name, viewport] of [
     }
   });
 
-  test(`local follow-ups can be edited, deleted and steered before delivery (${name})`, {
+  test(`Axo follow-ups can be edited, deleted and steered before delivery (${name})`, {
     skip: !existsSync(chromePath) && "Chrome/Chromium is required",
     timeout: 60_000,
   }, async t => {
@@ -264,7 +264,7 @@ test("two tabs share edits and deliver a default follow-up exactly once", {
     await enable.click();
     assert.equal(await input.inputValue(), original);
     await input.press("Enter");
-    await queuedRows(reviewer).filter({ hasText: original }).waitFor();
+    for (const tab of tabs) await queuedRows(tab).filter({ hasText: original }).waitFor();
     await assertQueue(sender, [original]);
     assert.equal(cloud.prompts.length, 0, "Enter queues by default while working");
 
@@ -280,7 +280,7 @@ test("two tabs share edits and deliver a default follow-up exactly once", {
     }
     assert.equal(cloud.prompts.length, 0);
 
-    // Both tabs receive the same ready event and attempt to drain the shared queue.
+    // Both tabs observe delivery. Neither tab should send a duplicate prompt.
     cloud.status(chat, "ready");
     await t.waitFor(() => assert.equal(cloud.prompts.length, 1));
     const sent = cloud.prompts[0];
@@ -304,7 +304,7 @@ test("two tabs share edits and deliver a default follow-up exactly once", {
   }
 });
 
-test("reloading before a steer is acknowledged retains the command ID and never blindly resends", {
+test("Axo remembers a steer across a lost acknowledgement and delivers a follow-up after the tab closes", {
   skip: !existsSync(chromePath) && "Chrome/Chromium is required",
   timeout: 60_000,
 }, async t => {
@@ -321,19 +321,83 @@ test("reloading before a steer is acknowledged retains the command ID and never 
     cloud.skipNextPromptReply();
     await queuedRows(page).getByRole("button", { name: "Steer" }).click();
     await t.waitFor(() => assert.equal(cloud.prompts.length, 1));
+    const steer = cloud.prompts[0];
+    assert.deepEqual([steer.sessionId, steer.text, steer.delivery], [chat, text, "steer"]);
+    // Axo accepted the steer but never replied to this tab. The host has no transcript receipt yet.
     await page.reload({ waitUntil: "networkidle" });
-    const recovery = queuedRows(page).filter({ hasText: text });
-    await recovery.getByText("Unconfirmed").waitFor();
-    assert.equal(cloud.prompts.length, 1);
-    await recovery.getByRole("button", { name: "Retry" }).click();
-    await t.waitFor(() => assert.equal(cloud.prompts.length, 2));
-    assert.deepEqual(cloud.prompts[0], cloud.prompts[1]);
-    cloud.custom(chat, "axo.command", { commandId: cloud.prompts[0].commandId });
-    cloud.write(chat, { role: "user", content: [{ type: "text", text }] });
-    await page.getByTestId("pending-prompt").waitFor({ state: "detached" });
-    await page.reload({ waitUntil: "networkidle" });
+    await page.getByTestId("agent-activity").waitFor();
     await assertQueue(page, []);
-    assert.equal(cloud.prompts.length, 2);
+    assert.equal(cloud.prompts.length, 1, "Reload must not replay an accepted steer");
+    cloud.custom(chat, "axo.command", { commandId: steer.commandId });
+    cloud.write(chat, { role: "user", content: [{ type: "text", text }] });
+    await page.getByTestId("transcript").getByText(text, { exact: true }).waitFor();
+
+    const next = "Save the traces.";
+    await input.fill(next);
+    await input.press("Alt+Enter");
+    await queuedRows(page).filter({ hasText: next }).waitFor();
+    await page.close();
+    assert.equal(cloud.prompts.length, 1);
+    cloud.status(chat, "ready");
+    assert.deepEqual(cloud.prompts.map(prompt => prompt.text), [text, next]);
+    assert.notEqual(cloud.prompts[1].commandId, steer.commandId);
+  } finally {
+    if (app) await app.close();
+    else { cloud.wss.close(); cloud.http.close(); }
+  }
+});
+
+test("reorder queued messages by mouse and touch drag without disturbing a draft", {
+  skip: !existsSync(chromePath) && "Chrome/Chromium is required",
+  timeout: 60_000,
+}, async t => {
+  const cloud = await startCloud(new Map([[chat, []]]), [{ ...listed(chat, "Queue", 0), status: "working" }]);
+  let app;
+  try {
+    app = await startApp(cloud);
+    const page = await app.browser.newPage();
+    await page.goto(app.appUrl + "/__tests__/chat/" + hostId + "/" + chat, { waitUntil: "networkidle" });
+    await page.getByTestId("agent-activity").waitFor();
+    const input = page.getByRole("textbox", { name: "Message", exact: true });
+    const rows = queuedRows(page);
+    const row = text => rows.filter({ hasText: text });
+    const menu = text => row(text).getByRole("button", { name: "More actions" }).click();
+    const order = values => t.waitFor(async () => assert.deepEqual(await rows.locator(".queue-text").allTextContents(), values));
+    const first = "Run the replay.", second = "Compare the traces.", third = "Record the seed.";
+    for (const text of [first, second, third]) {
+      await input.fill(text);
+      await input.press("Alt+Enter");
+      await row(text).waitFor();
+    }
+    await input.fill("Keep this draft.");
+    await row(first).locator(".queue-symbol").dragTo(row(third).locator(".queue-symbol"));
+    await order([second, third, first]);
+    await row(third).locator(".queue-symbol").dragTo(row(second).locator(".queue-symbol"));
+    await order([third, second, first]);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await menu(second);
+    await page.getByRole("menuitem", { name: "Edit message" }).waitFor();
+    assert.equal(await page.getByRole("menuitem", { name: /^Move (up|down)$/ }).count(), 0);
+    await page.keyboard.press("Escape");
+
+    const touch = await page.context().newCDPSession(page);
+    await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    const handle = async text => {
+      const box = await row(text).locator(".queue-symbol").boundingBox();
+      assert.ok(box);
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    };
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [await handle(third)] });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [await handle(first)] });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await touch.detach();
+    await order([second, first, third]);
+    assert.equal(await input.inputValue(), "Keep this draft.");
+    assert.equal(cloud.prompts.length, 0);
+    await page.reload({ waitUntil: "networkidle" });
+    await order([second, first, third]);
+    assert.equal(cloud.prompts.length, 0);
   } finally {
     if (app) await app.close();
     else { cloud.wss.close(); cloud.http.close(); }

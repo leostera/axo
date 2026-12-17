@@ -1,5 +1,7 @@
 import {
   CLIENT_METHODS,
+  QUEUE_CHANGED,
+  QUEUE_METHOD,
   ELICITATION_ERRORS,
   ELICITATION_METHODS,
   CLIENT_REASSEMBLY,
@@ -19,6 +21,7 @@ import {
   decode,
   discardParamsSchema,
   failure,
+  queueRequestSchema,
   receiveFragment,
   splitMessage,
   success,
@@ -30,6 +33,7 @@ import {
   type ClientRecord,
   type ClientSession,
   type Elicitation,
+  type QueueRequest,
   type Reply,
 } from "@axo/protocol";
 import { z } from "zod";
@@ -112,6 +116,7 @@ export interface HostClientsHost {
   progress(sessionId: string): Array<{ slot: string; snapshot: unknown }>;
   elicitations(): Elicitation[];
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
+  queueRequest?(params: QueueRequest): Promise<HostCommandOutcome>;
   resolveElicitation(params: unknown): Promise<HostCommandOutcome>;
   /** Whether a sign-in still stands, and this host is still the account's (RFD0071). */
   confirmSignIn(signIn: SignIn): Promise<boolean>;
@@ -383,6 +388,10 @@ export class HostClients {
           if (open.has(notice.sessionId))
             this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.progress, params: { sessionId: notice.sessionId, slot: notice.slot, snapshot: notice.snapshot } });
           break;
+        case "queue":
+          if (peer.person && peer.signIn?.kind === "session" && open.has(notice.sessionId))
+            this.send(socket, { jsonrpc: "2.0", method: QUEUE_CHANGED, params: { hostId, sessionId: notice.sessionId, revision: notice.revision } });
+          break;
         case "epoch":
           // A row already in that epoch (`cut` told it) has nothing to learn.
           if (open.has(notice.sessionId)) touched.set(notice.sessionId, this.row(peer.socketId, notice.sessionId)?.epoch !== notice.epoch);
@@ -432,6 +441,16 @@ export class HostClients {
           const params = clientCloseParamsSchema.safeParse(call.params);
           if (params.success) this.forgetOpen(peer.socketId, params.data.sessionId);
           return { reply: null };
+        }
+        case QUEUE_METHOD: {
+          if (!peer.person || peer.signIn?.kind !== "session")
+            return { reply: failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage the queue") };
+          const params = queueRequestSchema.safeParse(call.params);
+          if (!params.success || params.data.hostId !== hostId) return { reply: failure(id, -32602, "Invalid params") };
+          if (!this.host.queueRequest) return { reply: failure(id, -32601, "Method not found") };
+          const outcome = await this.host.queueRequest(params.data)
+            .catch((): HostCommandOutcome => ({ error: { code: -32004, message: "Queue outcome unknown. Refresh the queue." } }));
+          return { reply: "error" in outcome ? failure(id, outcome.error.code, outcome.error.message, outcome.error.data) : success(id, outcome.result) };
         }
         case CLIENT_METHODS.command:
           return { reply: await this.command(hostId, id, call.params) };

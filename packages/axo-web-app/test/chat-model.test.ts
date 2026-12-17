@@ -13,7 +13,7 @@ import { conversationRows, levelsOf, matchingCommands, matchingModels, modelsByP
 import type { UploadAsset } from "../src/chat/assets.ts";
 import { safeFileName } from "../src/chat/assets.ts";
 import { appendTranscript, VoicePrompt, voiceMessages, waveformHeight, type DictationEngine } from "../src/chat/voice.ts";
-import { appsResults, clampWebviewHeight, webviewDocument, webviewOpenUrl, type PiModel } from "@axo/protocol";
+import { appsResults, changeQueue, clampWebviewHeight, QUEUE_CONFLICT, webviewDocument, webviewOpenUrl, type PiModel, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
 import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
@@ -748,6 +748,23 @@ class FakeAccount implements AccountLink {
 
   async refresh() { return this.hello; }
 
+  queueRequests: QueueRequest[] = [];
+  queueFailure: Error | null = null;
+  private queues = new Map<string, QueueSnapshot>();
+  /** Changes from another client share the server state without a call from this workbench. */
+  applyQueue(request: QueueRequest): QueueSnapshot {
+    const key = `${request.hostId}/${request.sessionId}`;
+    const next = changeQueue(this.queues.get(key) ?? { revision: 0, items: [] }, request);
+    if (!next) throw new AxoRpcError("Queue changed", QUEUE_CONFLICT);
+    this.queues.set(key, next);
+    return structuredClone(next);
+  }
+  async queue(request: QueueRequest): Promise<QueueSnapshot> {
+    this.queueRequests.push(request);
+    if (request.op !== "list" && this.queueFailure) throw this.queueFailure;
+    return this.applyQueue(request);
+  }
+
   renames: Array<{ hostId: string; name: string }> = [];
   async renameHost(hostId: string, name: string) {
     this.renames.push({ hostId, name });
@@ -1077,9 +1094,8 @@ test("fresh authenticated metadata permits a safe Send while cached history is s
   await restored.stop(sid(1));
   assert.equal(fresh.commands.length, 0, "stale cached entries cannot target Stop");
   assert.equal((await restored.send()).kind, "sent");
-  assert.equal(fresh.commands.length, 1);
-  assert.equal(fresh.commands[0]!.params.sessionId, sid(1));
-  assert.notEqual(fresh.commands[0]!.params.delivery, "interrupt");
+  assert.equal(fresh.commands.length, 0, "the cached view cannot interrupt a live turn");
+  assert.deepEqual(restored.followUps.map(item => [item.sessionId, item.text]), [[sid(1), "Typed during connection"]]);
   release();
   await tick();
   assert.equal(restored.chat(sid(1)).cached, false);
@@ -1747,8 +1763,9 @@ test("the chat shows each waiting message once: sent from here, or queued in the
   workbench.dispose();
 });
 
-test("a follow-up goes without a delivery, as before; a prompt to a waking agent is sent again with its commandId, quietly", async () => {
+test("a legacy connection retries a waking agent with one command ID, but cannot enqueue a busy follow-up", async () => {
   const { workbench, account } = await workbenchWith(new FakeAccount(), 0);
+  Object.defineProperty(account, "queue", { value: undefined });
   workbench.selectChat(hostId, sid(1));
   await tick();
   workbench.setDraft("hello");
@@ -1761,6 +1778,11 @@ test("a follow-up goes without a delivery, as before; a prompt to a waking agent
   const prompts = account.commands.filter(call => call.method === "axo.remote.session.prompt");
   assert.deepEqual(prompts.map(call => [call.params.commandId, "delivery" in call.params]), [["pending-1", false], ["pending-1", false]]);
   assert.equal(workbench.chat(sid(1)).pending[0]?.state, "sent");
+  account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
+  workbench.setDraft("later");
+  assert.equal((await workbench.send("followUp")).kind, "failed");
+  assert.equal(workbench.draft(), "later");
+  assert.equal(account.commands.length, 2, "no direct fallback for an explicit queue request");
   workbench.dispose();
 });
 
@@ -1932,13 +1954,12 @@ test("sent while idle: one copy, shown last until the log has it, then in its pl
   workbench.dispose();
 });
 
-test("follow-ups stay editable while busy, drain in order for the original chat and never send on delete", async () => {
+test("follow-ups belong to the open Session and only Axo drains them when it becomes ready", async () => {
   const { workbench: wb, account } = await workbenchWith();
-  const status = (status: ClientSession["status"]) => account.events.sessions?.(hostId, [clientSession(1, { status })]);
-  account.events.sessions?.(hostId, [clientSession(2)]);
+  const scope = { hostId, sessionId: sid(1) };
+  account.events.sessions?.(hostId, [clientSession(1, { status: "working" }), clientSession(2)]);
   wb.selectChat(hostId, sid(1));
   await tick();
-  status("working");
   for (const message of ["one", "two", "three"]) {
     wb.setDraft(message);
     assert.equal((await wb.send("followUp")).kind, "sent");
@@ -1946,23 +1967,27 @@ test("follow-ups stay editable while busy, drain in order for the original chat 
   assert.equal(wb.chat(sid(1)).pending.length, 0);
   assert.equal(wb.chat(sid(1)).feed.items.length, 0);
   await wb.changeFollowUp(wb.followUps[1]!, "delete");
-  await wb.changeFollowUp(wb.followUps[0]!, "edit");
-  await wb.changeFollowUp(wb.followUps[0]!, "save", "one revised");
+  await wb.moveFollowUp(wb.followUps[1]!, wb.followUps[0]!.id);
+  assert.deepEqual(wb.followUps.map(item => item.text), ["three", "one"]);
+  assert.deepEqual(account.queueRequests.filter(r => r.op !== "list").map(r => r.op),
+    ["enqueue", "enqueue", "enqueue", "delete", "move"]);
+  account.events.sessions?.(hostId, [clientSession(1, { status: "ready" })]);
+  await tick();
+  assert.deepEqual(wb.followUps.map(item => item.text), ["three", "one"]);
+
+  // Another device changes the first queue while the browser is looking at another chat.
   wb.selectChat(hostId, sid(2));
+  await tick();
   wb.setDraft("keep this");
+  const current = account.applyQueue({ ...scope, op: "list" });
+  account.applyQueue({ ...scope, revision: current.revision, op: "delete", id: current.items[0]!.id });
   assert.equal(wb.followUps.length, 0);
-  status("unavailable");
-  status("starting");
-  status("needsAttention");
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  assert.deepEqual(wb.followUps.map(item => item.text), ["one"], "reopening fetches the current server snapshot");
+  wb.selectChat(hostId, sid(2));
   await tick();
   assert.deepEqual(account.commands, []);
-  status("ready");
-  status("ready");
-  await tick();
-  assert.deepEqual(account.commands.map(c => [c.method, c.params.sessionId, c.params.text, c.params.commandId]), [
-    ["axo.remote.session.prompt", sid(1), "one revised", "pending-1"],
-    ["axo.remote.session.prompt", sid(1), "three", "pending-3"],
-  ]);
   assert.equal(wb.draft(), "keep this");
   wb.dispose();
 });
@@ -1985,56 +2010,112 @@ test("editing and steering a queued skill preserves uploads, one command ID and 
   assert.equal(wb.followUps[0]?.editing, true);
   await wb.changeFollowUp(wb.followUps[0]!, "save", "$mcpfs check trace");
   const queued = wb.followUps[0]!;
-  await Promise.all([wb.steerFollowUp(queued), wb.steerFollowUp(queued)]);
+  assert.equal(queued.skill, "mcpfs");
+  assert.equal(queued.text, "$mcpfs check trace");
+  assert.deepEqual(queued.attachments, [file]);
+  await wb.steerFollowUp(queued);
   assert.equal(wb.draft(), "in progress");
-  assert.equal(wb.followUps.length, 0);
-  const sends = account.commands.filter(c => c.method.endsWith("session.prompt"));
-  assert.equal(sends.length, 1);
-  assert.deepEqual(sends[0]!.params, {
-    target: { hostId, hostGeneration }, sessionId: sid(1), commandId: queued.id, attachments: [file],
-    text: "/skill:mcpfs $mcpfs check trace", delivery: "steer",
-  });
+  const changes = account.queueRequests.filter(r => r.op !== "list");
+  assert.equal(changes[0]!.op, "enqueue");
+  assert.equal(changes.at(-1)!.op, "steer");
+  assert.ok(changes.every(r => r.id === queued.id), "steering refers to the original queue item");
+  assert.deepEqual(wb.followUps.map(r => [r.state, r.delivery]), [["sending", "steer"]]);
+  assert.equal(account.commands.some(c => c.method === "axo.remote.session.prompt"), false);
   wb.dispose();
 });
 
-test("a refused follow-up stays in place until an explicit retry, including across Edit and Cancel", async () => {
+test("a stale queue action refreshes without replay, and a later notification pulls the next revision", async () => {
   const { workbench: wb, account } = await workbenchWith();
+  const scope = { hostId, sessionId: sid(1) };
   wb.selectChat(hostId, sid(1));
   await tick();
   account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
   wb.setDraft("check first");
   await wb.send("followUp");
-  wb.setDraft("then report");
-  await wb.send("followUp");
-  account.failNext = new AxoRpcError("Host offline", -32005);
-  account.events.sessions?.(hostId, [clientSession(1, { status: "ready" })]);
+  const stale = wb.followUps[0]!;
+  wb.setDraft("unrelated draft");
+  // The phone saved an edit before this tab received the notification.
+  const { revision } = account.applyQueue({ ...scope, op: "list" });
+  const editing = account.applyQueue({ ...scope, revision, id: stale.id, op: "edit" });
+  const saved = account.applyQueue({ ...scope, revision: editing.revision, id: stale.id, op: "save", text: "from phone" });
+  await wb.changeFollowUp(stale, "delete");
   await tick();
-  assert.deepEqual(wb.followUps.map(r => r.state), ["failed", "queued"]);
-  await wb.changeFollowUp(wb.followUps[0]!, "edit");
-  await wb.changeFollowUp(wb.followUps[0]!, "cancel");
+  assert.deepEqual(account.queueRequests.filter(r => r.op === "delete"), [{ ...scope, revision, op: "delete", id: stale.id }]);
+  assert.deepEqual(wb.followUps.map(item => item.text), ["from phone"]);
+  assert.ok(wb.failure);
+  const removed = account.applyQueue({ ...scope, revision: saved.revision, id: stale.id, op: "delete" });
+  account.events.queueChanged?.(hostId, sid(1), removed.revision);
   await tick();
-  assert.equal(account.commands.length, 1);
-  await wb.changeFollowUp(wb.followUps[0]!, "retry");
-  await tick();
-  assert.deepEqual(account.commands.map(c => c.params.commandId), ["pending-1", "pending-1", "pending-2"]);
+  assert.equal(wb.followUps.length, 0);
+  assert.equal(wb.draft(), "unrelated draft");
+  assert.deepEqual(account.commands, []);
   wb.dispose();
 });
 
-test("after a daemon restart, a follow-up uses the live generation of the same host and session", async () => {
+test("an enqueue failure keeps the draft and never falls back to a direct prompt or automatic retry", async () => {
   const { workbench: wb, account } = await workbenchWith();
   wb.selectChat(hostId, sid(1));
   await tick();
   account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
-  wb.setDraft("use this host");
-  await wb.send("followUp");
-  const replacement = { ...account.hello.hosts[0]!, hostGeneration: "aaaaaaaa-3b2d-42a8-bb19-9a8c0b8cf231" };
-  account.events.hosts?.([{ ...replacement, online: false }]);
+  account.queueFailure = new AxoRpcError("Host offline", -32005);
+  wb.setDraft("hold this message");
+  assert.equal((await wb.send("followUp")).kind, "failed");
+  assert.ok(wb.failure);
+  account.queueFailure = null;
   account.events.sessions?.(hostId, [clientSession(1, { status: "ready" })]);
   await tick();
+  assert.equal(wb.draft(), "hold this message");
+  assert.equal(wb.followUps.length, 0);
+  assert.equal(account.queueRequests.filter(r => r.op === "enqueue").length, 1);
   assert.deepEqual(account.commands, []);
-  account.events.hosts?.([replacement]);
+  wb.dispose();
+});
+
+test("a lost enqueue reply is reconciled by id without duplicating the draft", async () => {
+  const { workbench: wb, account } = await workbenchWith();
+  wb.selectChat(hostId, sid(1));
   await tick();
-  assert.deepEqual(account.commands.map(c => c.params.target), [{ hostId, hostGeneration: replacement.hostGeneration }]);
+  const queue = account.queue.bind(account);
+  account.queue = async request => {
+    const snapshot = await queue(request);
+    if (request.op === "enqueue") throw new AxoRpcError("Unknown outcome", -32004);
+    return snapshot;
+  };
+  wb.setDraft("one");
+  assert.equal((await wb.send("followUp")).kind, "sent");
+  assert.equal(wb.draft(), "");
+  assert.deepEqual(wb.followUps.map(item => item.text), ["one"]);
+  assert.equal(account.queueRequests.filter(r => r.op === "enqueue").length, 1);
+  assert.deepEqual(account.commands, []);
+  wb.dispose();
+});
+
+test("a late enqueue reply cannot resurrect a removed message or clear the next draft", async () => {
+  const { workbench: wb, account } = await workbenchWith();
+  const scope = { hostId, sessionId: sid(1) };
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  const queue = account.queue.bind(account);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  account.queue = async request => {
+    const snapshot = await queue(request);
+    if (request.op === "enqueue") await gate;
+    return snapshot;
+  };
+  wb.setDraft("one");
+  const sent = wb.send("followUp");
+  await tick();
+  wb.setDraft("two");
+  const accepted = account.applyQueue({ ...scope, op: "list" });
+  const removed = account.applyQueue({ ...scope, op: "delete", id: accepted.items[0]!.id, revision: accepted.revision });
+  account.events.queueChanged?.(hostId, sid(1), removed.revision);
+  await tick();
+  release();
+  assert.equal((await sent).kind, "sent");
+  assert.deepEqual(wb.followUps, []);
+  assert.equal(wb.draft(), "two");
+  assert.deepEqual(account.commands, []);
   wb.dispose();
 });
 
@@ -2109,7 +2190,7 @@ test("a command sent from here, which writes no user message, is not left waitin
   workbench.dispose();
 });
 
-test("Send interrupts a working agent by default; Steer and Follow up are asked for", async () => {
+test("Send interrupts by default, Steer reaches the host and Follow up uses Axo even when the last status is ready", async () => {
   const { workbench, account } = await workbenchWith();
   workbench.selectChat(hostId, sid(1));
   await tick();
@@ -2119,8 +2200,12 @@ test("Send interrupts a working agent by default; Steer and Follow up are asked 
   }
   const prompts = account.commands.filter(call => call.method === "axo.remote.session.prompt");
   assert.deepEqual(prompts.map(call => [call.params.text, call.params.delivery]), [
-    ["now", "interrupt"], ["at its next step", "steer"], ["after", undefined],
+    ["now", "interrupt"], ["at its next step", "steer"],
   ]);
+  assert.deepEqual(workbench.followUps.map(item => item.text), ["after"]);
+  workbench.toggleQueuing();
+  await workbench.changeFollowUp(workbench.followUps[0]!, "edit");
+  assert.equal(workbench.defaultDelivery, "followUp", "a held queue takes precedence over ready");
   // In the log while the reply stops: it says so.
   account.push(sid(1), [queued(1, "pending-1", "now", "interrupt")]);
   assert.equal(pendingLabel(workbench.chat(sid(1)).waiting[0]!), "Interrupting · answered next");
@@ -2436,17 +2521,17 @@ test("Yes followed by Send waits for the answer and queues behind the approved r
   const send = workbench.send();
   await tick();
   assert.equal(account.commands.filter(call => call.method.endsWith("session.prompt")).length, 0);
+  assert.equal(account.queueRequests.some(request => request.op === "enqueue"), false);
   account.events.elicitationResolved?.(hostId, { id: question.id, sessionId: sid(1), action: "accept" });
   release();
   await answer;
   assert.equal((await send).kind, "sent");
-  const prompt = account.commands.find(call => call.method.endsWith("session.prompt"))!;
-  assert.equal(prompt.params.text, "The recorded words");
-  assert.notEqual(prompt.params.delivery, "interrupt");
+  assert.deepEqual(workbench.followUps.map(item => item.text), ["The recorded words"]);
   // Another Send while the approved run still works remains a follow-up.
   workbench.setDraft("And the next detail");
   await workbench.send();
-  assert.ok(account.commands.filter(call => call.method.endsWith("session.prompt")).every(call => call.params.delivery !== "interrupt"));
+  assert.deepEqual(workbench.followUps.map(item => item.text), ["The recorded words", "And the next detail"]);
+  assert.equal(account.commands.some(call => call.method.endsWith("session.prompt")), false);
   workbench.dispose();
 });
 

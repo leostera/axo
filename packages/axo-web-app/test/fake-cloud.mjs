@@ -5,6 +5,7 @@ import { createServer as createNetServer } from "node:net";
 import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
+import { QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
 import { chromium } from "playwright-core";
@@ -77,6 +78,28 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const answers = [];
   let holdAnswers = false;
   const answerReplies = [];
+  const send = (method, params) => { for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params })); };
+  // The queue belongs to the host, even when the last browser disconnects.
+  const queues = new Map();
+  const queueOf = sessionId => queues.get(sessionId) ?? { revision: 0, items: [] };
+  function saveQueue(session, snapshot) {
+    queues.set(session.sessionId, snapshot);
+    send(QUEUE_CHANGED, { hostId: session.hostId, sessionId: session.sessionId, revision: snapshot.revision });
+  }
+  function dispatchOne(session) {
+    const { sessionId, hostId } = session;
+    const { revision, items } = queueOf(sessionId);
+    const steer = items.find(item => item.state === "sending" && item.delivery === "steer");
+    const item = steer ?? items[0];
+    if (!item || item.editing || (!steer && (session.status !== "ready" || item.state !== "queued"))) return;
+    prompts.push({
+      target: { hostId, hostGeneration: listedHosts.find(host => host.hostId === hostId).hostGeneration },
+      sessionId, commandId: item.id, text: queuePromptText(item),
+      ...(item.attachments.length ? { attachments: item.attachments } : {}),
+      ...(steer ? { delivery: "steer" } : {}),
+    });
+    saveQueue(session, { revision: revision + 1, items: items.filter(row => row.id !== item.id) });
+  }
   const wss = new WebSocketServer({ noServer: true });
   http.on("upgrade", (request, socket, head) => wss.handleUpgrade(request, socket, head, (ws) => wss.emit("connection", ws)));
   wss.on("connection", (socket) => {
@@ -98,6 +121,19 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         reply({ hosts: listedHosts, sessions });
         for (const elicitation of requests.values()) socket.send(JSON.stringify({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation } }));
         return;
+      }
+      if (call.method === QUEUE_METHOD) {
+        const request = queueRequestSchema.parse(call.params);
+        const session = sessions.find(s => s.hostId === request.hostId && s.sessionId === request.sessionId);
+        if (!session) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: -32602, message: "Invalid session" } }));
+        const current = queueOf(session.sessionId);
+        if (request.op === "list") return reply(current);
+        const next = changeQueue(current, request);
+        if (!next) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: QUEUE_CONFLICT, message: "Queue changed" } }));
+        saveQueue(session, next);
+        dispatchOne(session);
+        if (request.op === "steer" && skipPromptReply) { skipPromptReply = false; return; }
+        return reply(queueOf(session.sessionId));
       }
       if (call.method === "axo.client.command") {
         const { method, params } = call.params;
@@ -148,7 +184,6 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: -32601, message: "unknown method" } }));
     });
   });
-  const send = (method, params) => { for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params })); };
   return {
     http, wss, modelSets, prompts, answers, uploads,
     skipNextPromptReply() { skipPromptReply = true; },
@@ -194,6 +229,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       const index = sessions.findIndex((session) => session.sessionId === sessionId);
       sessions[index] = { ...sessions[index], status };
       send("axo.client.sessions", { hostId, sessions: [sessions[index]] });
+      if (status === "ready") dispatchOne(sessions[index]);
     },
   };
 }

@@ -4,6 +4,7 @@ import {
   appendResultSchema,
   chainAtResultSchema,
   hostSyncResultSchema,
+  queueSnapshotSchema,
   truncateResultSchema,
   type ClientRecord,
 } from "@axo/protocol";
@@ -253,6 +254,147 @@ test("a prompt's delivery and Pi's controls reach the host as sent, and malforme
     const refused = await client.call("axo.client.command", { hostId: host.hostId, method, params });
     assert.ok("error" in refused, `${method} ${JSON.stringify(params)} reached the host`);
   }
+});
+
+async function queueFixture(t: { after(fn: () => unknown): void }) {
+  const { h, session, daemon, transcript, host } = await fixture(t);
+  const scope = { hostId: host.hostId, sessionId: transcript.sessionId };
+  const { client: web } = await connectClient(h, session);
+  const { client: phone } = await connectClient(h, session);
+  t.after(() => web.close());
+  t.after(() => phone.close());
+  const queue = (client: Peer, action: Record<string, unknown> = { op: "list" }) =>
+    call(client, "axo.client.queue", { ...scope, ...action }, queueSnapshotSchema);
+  const enqueue = (client: Peer, revision: number, id: string, text: string) =>
+    queue(client, { revision, op: "enqueue", id, text, attachments: [] });
+  const status = async (status: "working" | "ready", observer?: Peer) => {
+    daemon.send({ jsonrpc: "2.0", method: "axo.host.session.status",
+      params: { sessionId: scope.sessionId, status, at: Math.floor(Date.now() / 1000) } });
+    // Wait for the status to cross both objects before issuing a client action.
+    while (observer) {
+      const { sessions } = await until(observer, "axo.client.sessions");
+      if ((sessions as Array<{ sessionId: string; status: string }>).some(s => s.sessionId === scope.sessionId && s.status === status)) return;
+    }
+  };
+  const accept = async (request: Promise<unknown>, commandId: string, text: string, delivery?: "steer") => {
+    const { method, id, params } = await request as { method: string; id: string; params: Record<string, unknown> };
+    assert.equal(method, "axo.remote.session.prompt");
+    assert.deepEqual(params.target, { hostId: host.hostId, hostGeneration: host.hostGeneration });
+    assert.deepEqual([params.sessionId, params.commandId, params.text, params.delivery], [scope.sessionId, commandId, text, delivery]);
+    daemon.send({ jsonrpc: "2.0", id, result: { accepted: true } });
+  };
+  await status("working", web);
+  return { h, session, daemon, transcript, scope, web, phone, queue, enqueue, status, accept };
+}
+
+test("two clients share the Session queue, reject stale edits and steer the saved message", async (t) => {
+  const { daemon, scope, web, phone, queue, enqueue, status, accept } = await queueFixture(t);
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  await call(phone, "axo.client.session.open", scope);
+  const empty = await queue(web);
+  assert.deepEqual(empty.items, []);
+  for (const invalid of [{ id: "bad-id" }, { sessionId: crypto.randomUUID() }]) {
+    const refused = await web.call("axo.client.queue", { ...scope, op: "enqueue", id: first, revision: empty.revision,
+      text: "invalid", attachments: [], ...invalid });
+    assert.ok("error" in refused, JSON.stringify(refused));
+  }
+  const one = await enqueue(web, empty.revision, first, "First");
+  assert.deepEqual(await until(phone, "axo.client.queue.changed"), { ...scope, revision: one.revision });
+  assert.deepEqual(await queue(phone), one);
+  let current = await enqueue(phone, one.revision, second, "Second");
+  const stale = await web.call("axo.client.queue", { ...scope, revision: one.revision, op: "delete", id: first });
+  assert.ok("error" in stale);
+  assert.equal(stale.error.code, -32009);
+  current = await queue(web, { revision: current.revision, op: "move", id: second, beforeId: first });
+  assert.deepEqual(current.items.map(item => item.id), [second, first]);
+  current = await queue(phone, { revision: current.revision, op: "edit", id: second });
+  assert.equal(current.items[0]!.editing, true);
+  await status("ready", web);
+  const next = daemon.next();
+  assert.equal(await settles(next), false, "The head under edit holds the entire queue");
+  await status("working", web);
+  current = await queue(phone, { revision: current.revision, op: "cancel", id: second });
+  assert.equal(current.items[0]!.editing, false);
+  current = await queue(phone, { revision: current.revision, op: "edit", id: second });
+  current = await queue(phone, { revision: current.revision, op: "save", id: second, text: "Revised" });
+  current = await queue(web, { revision: current.revision, op: "delete", id: first });
+  assert.deepEqual(current.items.map(({ id, text, editing, state }) => [id, text, editing, state]), [[second, "Revised", false, "queued"]]);
+  const steer = queue(phone, { revision: current.revision, op: "steer", id: second });
+  await accept(next, second, "Revised", "steer");
+  await steer;
+  await t.waitFor(async () => assert.deepEqual((await queue(web)).items, []));
+});
+
+test("the queue survives HostDO eviction and sends one follow-up per turn without a client driving delivery", async (t) => {
+  const { h, session, daemon, web, phone, queue, enqueue, status, accept } = await queueFixture(t);
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const one = await enqueue(web, (await queue(web)).revision, first, "First");
+  const two = await enqueue(phone, one.revision, second, "Second");
+  await queue(phone, { op: "move", id: second, revision: two.revision, beforeId: first });
+  web.close();
+  phone.close();
+  await Promise.all([web.closedWith(), phone.closedWith()]);
+  for (const id of await h.mf.listDurableObjectIds("TEST_HOST_DO"))
+    await h.mf.unsafeEvictDurableObject("api-test", "AxoHostDO", { id, webSockets: "hibernate" });
+
+  await status("ready");
+  await accept(daemon.next(), second, "Second");
+  const { client } = await connectClient(h, session);
+  t.after(() => client.close());
+  await t.waitFor(async () => assert.deepEqual((await queue(client)).items.map(item => item.id), [first]));
+  await status("ready");
+  const next = daemon.next();
+  assert.equal(await settles(next), false, "A duplicate ready notification must not start another turn");
+  await status("working", client);
+  await status("ready", client);
+  await accept(next, first, "First");
+  await t.waitFor(async () => assert.deepEqual((await queue(client)).items, []));
+});
+
+test("a direct client sees an unconfirmed send reconcile with a late receipt, preserving edits to the tail", async (t) => {
+  const { h, session, daemon, transcript, scope, web, queue, enqueue, status, accept } = await queueFixture(t);
+  const clientId = "tab-" + crypto.randomUUID();
+  const direct = await Peer.connectHostClient(h.url, scope.hostId, clientId, session.headers);
+  t.after(() => direct.close());
+  await call(direct, "axo.client.hello", { protocolVersion: 3, clientId, connection: 1 });
+  await call(direct, "axo.client.session.open", scope);
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const one = await enqueue(web, 0, first, "Start");
+  assert.deepEqual(await until(direct, "axo.client.queue.changed"), { ...scope, revision: one.revision });
+  await enqueue(direct, one.revision, second, "Original");
+  await status("ready");
+  const sent = await daemon.next() as { id: string; params: { commandId: string } };
+  assert.equal(sent.params.commandId, first);
+  const sending = await queue(direct);
+  assert.equal(sending.items[0]?.state, "sending");
+  const edit = await queue(web, { op: "edit", revision: sending.revision, id: second });
+  await queue(web, { op: "save", revision: edit.revision, id: second, text: "Revised" });
+  daemon.send({ jsonrpc: "2.0", id: sent.id, error: { code: -32004, message: "Outcome unknown" } });
+  await t.waitFor(async () => assert.equal((await queue(direct)).items[0]?.state, "uncertain"));
+  await status("working", web);
+  await status("ready", web);
+  const next = daemon.next();
+  assert.equal(await settles(next), false, "Lost acknowledgements must not trigger a replay or skip a prompt");
+  await transcript.write({ type: "custom", customType: "axo.command", data: { commandId: first } });
+  await append(daemon, transcript, 4);
+  await accept(next, second, "Revised");
+  await t.waitFor(async () => assert.deepEqual((await queue(direct)).items, []));
+});
+
+test("a complete turn before acknowledgement releases one successor only after the reply", async t => {
+  const { daemon, web, queue, enqueue, status, accept } = await queueFixture(t);
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const one = await enqueue(web, 0, first, "One");
+  await enqueue(web, one.revision, second, "Two");
+  await status("ready", web);
+  const request = await daemon.next();
+  await status("working", web);
+  await status("ready", web);
+  const next = daemon.next();
+  assert.equal(await settles(next), false);
+  await accept(Promise.resolve(request), first, "One");
+  await accept(next, second, "Two");
+  await t.waitFor(async () => assert.deepEqual((await queue(web)).items, []));
 });
 
 test("a Session the host stops listing is archived, never deleted, and metadata only moves forward", async (t) => {
