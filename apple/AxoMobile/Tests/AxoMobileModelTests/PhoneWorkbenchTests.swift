@@ -117,7 +117,18 @@ final class PhoneWorld {
   }
 
   /// Starts and waits for the first listing.
-  func start() async throws {
+  func start(answerProjectLists: Bool = true) async throws {
+    // Startup reads the account directory in parallel with opening the chat. Unless a test
+    // drives that RPC itself, keep it out of the ordered stream of commands under test.
+    if answerProjectLists {
+      let responder = transport.responder
+      transport.responder = { request in
+        if request.method == "axo.client.projects.v2", request.params["op"] as? String == "list" {
+          return .result(#"{"revision":0,"projects":[]}"#)
+        }
+        return responder?(request)
+      }
+    }
     await workbench.start()
     try await eventually { self.workbench.link == .connected && self.workbench.hosts.phase == .loaded }
   }

@@ -69,12 +69,26 @@ final class ApprovalOrderingTests: XCTestCase {
     f.resolved()
     f.channel.reply(to: answer.id, result: #"{"resolved":true}"#)
     await answering.value
-    let prompt = try await f.channel.nextRequest("axo.remote.session.prompt")
+    let list = try await f.channel.nextRequest()
+    XCTAssertEqual(list.method, "axo.client.queue")
+    XCTAssertEqual(list.params["op"] as? String, "list")
+    f.channel.reply(to: list.id, result: #"{"revision":4,"items":[]}"#)
+    let prompt = try await f.channel.nextRequest()
+    XCTAssertEqual(prompt.method, "axo.client.queue")
+    XCTAssertEqual(prompt.params["op"] as? String, "enqueue")
+    XCTAssertEqual(prompt.params["revision"] as? Int, 4)
+    XCTAssertEqual(prompt.hostID, f.mac.id.uuidString.lowercased())
+    XCTAssertEqual(prompt.params["sessionId"] as? String, f.destination.session?.rawValue)
     XCTAssertEqual(prompt.params["text"] as? String, transcript.text)
-    XCTAssertNotEqual(prompt.params["delivery"] as? String, "interrupt")
-    f.channel.reply(to: prompt.id, result: #"{"accepted":true}"#)
+    let id = try XCTUnwrap(prompt.params["id"] as? String)
+    f.channel.reply(to: prompt.id, result: #"""
+      {"revision":5,"items":[{"id":"\#(id)","text":"These are the recorded words.","attachments":[],
+        "editing":false,"state":"queued","delivery":"followUp"}]}
+      """#)
     let outcome = await sending.value
     XCTAssertEqual(outcome, .sent)
+    XCTAssertEqual(f.phone.followUps?.snapshot?.items.first?.delivery, .followUp)
+    XCTAssertEqual(f.channel.requestsSent(for: "axo.remote.session.prompt"), 0)
   }
 
   func testAnswerFailureKeepsTheMessageAsAnUnsentDraft() async throws {

@@ -22,7 +22,7 @@ final class MobileProjectTests: XCTestCase {
   }
 
   private func start(_ world: PhoneWorld, with project: AccountProject) async throws -> (PhoneWorkbench, ScriptedChannel) {
-    try await world.start()
+    try await world.start(answerProjectLists: false)
     let phone = try XCTUnwrap(world.workbench)
     let channel = try await world.transport.channel()
     let list = try await channel.nextRequest(method)
