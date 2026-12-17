@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { SYNC, appendResultSchema } from "@axo/protocol";
 import type { Peer } from "../testing/client";
 import { harness, signIn } from "./harness";
-import { agentsDirectory, listHosts, localCall, terminate, waitFor } from "./axod-support";
+import { agentsDirectory, listHosts, localCall, terminate, TestAccountClient, waitFor } from "./axod-support";
 import { FakeTranscript, assistantMessage, connectClient, connectHost, pairHost, userMessage } from "./account-support";
 
 async function append(daemon: Peer, transcript: FakeTranscript, from: number, header = false) {
@@ -28,10 +28,10 @@ function piFile(transcript: FakeTranscript): string {
 }
 
 /** A real axod on a scratch home, against the Worker; stopped when the test ends. */
-async function startAxod(t: TestContext, configuration: { entry?: string; fakePi?: boolean } = {}) {
+async function startAxod(t: TestContext, configuration: { entry?: string; piExecutable?: string } = {}) {
   const agents = await agentsDirectory();
   const binary = process.env.AXOD_BINARY;
-  assert.ok(binary, "set AXOD_BINARY to the Bazel-built axod binary");
+  assert.ok(binary, "set AXOD_BINARY to the compiled axod binary");
   const api = await harness(configuration);
   // Resolved, as macOS names it: paths axod compares are canonical.
   const root = await realpath(await mkdtemp(join(tmpdir(), "axo-axod-peers-")));
@@ -55,11 +55,9 @@ async function startAxod(t: TestContext, configuration: { entry?: string; fakePi
     env: {
       ...process.env,
       HOME: root,
+      RUST_LOG: "info", // The follower's readiness events are part of the fixture.
       AXO_PI_EXTENSION_PATH: fileURLToPath(new URL("../../../crates/axo-server/testdata/pi-extension.js", import.meta.url)),
-      // The fake Pi takes a test's calls as its pane's Session (RFD0073).
-      AXO_PI_EXECUTABLE: configuration.fakePi
-        ? fileURLToPath(new URL("./fake-pi.mjs", import.meta.url))
-        : fileURLToPath(new URL("../../../crates/axod/testdata/pi-fixture.sh", import.meta.url)),
+      AXO_PI_EXECUTABLE: configuration.piExecutable ?? fileURLToPath(new URL("../../../crates/axod/testdata/pi-fixture.sh", import.meta.url)),
       AXO_FAKE_PI_AGENTS: agents.path,
     },
   });
@@ -73,6 +71,75 @@ async function link(api: Awaited<ReturnType<typeof harness>>, account: Awaited<R
   const { code } = (await pairing.json()) as { code: string };
   assert.equal(((await localCall(socketPath, "axo.relay.link", { code })) as { linked: boolean }).linked, true);
 }
+
+test("a client forks, backtracks, edits and restores a Pi conversation on the same Mac", async (t) => {
+  const binary = process.env.AXO_TEST_FAKE_PI;
+  assert.ok(binary, "set AXO_TEST_FAKE_PI to the compiled fake_pi fixture");
+  const { api, socketPath, daemon, log } = await startAxod(t, { piExecutable: resolve(binary) });
+  const account = await signIn(api);
+  await link(api, account, socketPath);
+  const host = await waitFor("the paired Mac", 20_000, async () =>
+    (await listHosts(api.url, account)).find(row => row.status === "online"), daemon);
+  await waitFor("the paired account follower", 20_000, async () =>
+    (await log()).includes("event=peers.direct_ready") ? true : undefined, daemon);
+  const target = { hostId: host.hostId, hostGeneration: host.hostGeneration };
+  const client = await TestAccountClient.connect(api.url, account);
+  t.after(() => client.close());
+  const { connection } = client;
+
+  // Read each copy through the same cloud path as a second client. Pi writes command receipts
+  // and the importer adds provenance, so a message's ordinal is not its transcript cursor.
+  const read = async (sessionId: string, expected: string[]) => {
+    await waitFor("the new session", 15_000, async () => client.sessions.get(sessionId), daemon);
+    await client.open(target.hostId, sessionId);
+    const messages = await waitFor("the conversation and an idle Pi", 20_000, async () => {
+      const records = client.records.get(sessionId)!.filter(record => JSON.parse(record.line).type === "message");
+      return records.length >= expected.length && client.sessions.get(sessionId)?.status === "ready" ? records : undefined;
+    }, daemon);
+    assert.deepEqual(messages.map(record => JSON.parse(record.line).message.content[0].text), expected);
+    const { epoch, cursor } = await client.open(target.hostId, sessionId);
+    assert.ok(epoch);
+    const { hash, cursor: first } = messages[0]!;
+    return { sessionId, hostId: target.hostId, epoch, head: cursor, at: { cursor: first, hash } };
+  };
+
+  const { session } = await connection.command("axo.remote.session.create", { target, agent: "pi", name: "Baseline" });
+  const prompt = "Compare the timer order";
+  await connection.command("axo.remote.session.prompt", { target, sessionId: session.sessionId, commandId: crypto.randomUUID(), text: prompt });
+  const original = await read(session.sessionId, [prompt, `Done: ${prompt}`]);
+  const fork = await connection.branches({ ...original, op: "fork", requestId: crypto.randomUUID(), revision: 0, name: "Alternative" });
+  assert.ok(fork.opened);
+  assert.deepEqual(fork.entries[1]?.parent, { hostId: target.hostId, sessionId: session.sessionId, cursor: original.at.cursor });
+  await read(fork.opened.sessionId, [prompt]);
+
+  const backtrack = await connection.branches({ ...original, op: "backtrack", requestId: crypto.randomUUID(), revision: fork.revision });
+  assert.ok(backtrack.opened);
+  assert.equal(backtrack.entries[0]?.version, "backtrack");
+  const shortened = await read(backtrack.opened.sessionId, [prompt]);
+
+  const replacement = "Compare with seed 42";
+  const edit = { ...shortened, op: "edit" as const, requestId: crypto.randomUUID(), revision: backtrack.revision, text: replacement };
+  const edited = await connection.branches(edit);
+  assert.ok(edited.opened);
+  assert.equal(edited.warning, undefined);
+  assert.deepEqual(await connection.branches(edit), edited, "retrying the edit returns the same child");
+  const active = edited.opened;
+  await read(active.sessionId, [replacement, `Done: ${replacement}`]);
+  await waitFor("the edit queue to drain", 10_000, async () =>
+    (await connection.queue({ ...active, op: "list" })).items.length === 0 ? true : undefined, daemon);
+
+  const restored = await connection.branches({ op: "restore", requestId: crypto.randomUUID(), revision: edited.revision,
+    hostId: original.hostId, sessionId: original.sessionId, epoch: original.epoch, head: original.head });
+  assert.ok(restored.opened);
+  await read(restored.opened.sessionId, [prompt, `Done: ${prompt}`]);
+  const later = await TestAccountClient.connect(api.url, account);
+  t.after(() => later.close());
+  assert.equal(later.sessions.get(original.sessionId)?.metadata.archived, true);
+  assert.equal(later.sessions.get(fork.opened.sessionId)?.metadata.archived, false);
+  const family = await later.connection.branches({ ...fork.opened, op: "list" });
+  assert.deepEqual(family.entries, restored.entries);
+  assert.equal(family.revision, 4);
+});
 
 test("a paired Mac keeps a copy of another Mac's Session, as Pi wrote it, while it is written (RFD0022)", async (t) => {
   const { api, root, serverDirectory, socketPath, daemon, log, setStudio } = await startAxod(t);
@@ -205,7 +272,8 @@ test("a Mac follows over protocol 2 while the cloud can't serve it a Mac's HostD
 });
 
 test("a Mac's command reaches the Mac it names through that Mac's HostDO, and the answer comes back (RFD0024, RFD0032)", async (t) => {
-  const { api, socketPath, daemon, agents, log, setStudio } = await startAxod(t, { fakePi: true });
+  const piExecutable = fileURLToPath(new URL("./fake-pi.mjs", import.meta.url));
+  const { api, socketPath, daemon, agents, log, setStudio } = await startAxod(t, { piExecutable });
   const account = await signIn(api);
   const studioHost = await pairHost(api, account, "Mac Studio");
   const studio = await connectHost(api, account, studioHost);

@@ -1,5 +1,9 @@
 import {
   CLIENT_METHODS,
+  BRANCH_CHANGED,
+  BRANCH_METHOD,
+  branchRequestSchema,
+  type BranchRequest,
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_ERRORS,
@@ -116,6 +120,7 @@ export interface HostClientsHost {
   progress(sessionId: string): Array<{ slot: string; snapshot: unknown }>;
   elicitations(): Elicitation[];
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
+  branchRequest?(params: BranchRequest): Promise<HostCommandOutcome>;
   queueRequest?(params: QueueRequest): Promise<HostCommandOutcome>;
   resolveElicitation(params: unknown): Promise<HostCommandOutcome>;
   /** Whether a sign-in still stands, and this host is still the account's (RFD0071). */
@@ -388,6 +393,10 @@ export class HostClients {
           if (open.has(notice.sessionId))
             this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.progress, params: { sessionId: notice.sessionId, slot: notice.slot, snapshot: notice.snapshot } });
           break;
+        case "branches":
+          if (peer.person && peer.signIn?.kind === "session" && open.has(notice.sessionId))
+            this.send(socket, { jsonrpc: "2.0", method: BRANCH_CHANGED, params: { hostId, sessionId: notice.sessionId } });
+          break;
         case "queue":
           if (peer.person && peer.signIn?.kind === "session" && open.has(notice.sessionId))
             this.send(socket, { jsonrpc: "2.0", method: QUEUE_CHANGED, params: { hostId, sessionId: notice.sessionId, revision: notice.revision } });
@@ -441,6 +450,16 @@ export class HostClients {
           const params = clientCloseParamsSchema.safeParse(call.params);
           if (params.success) this.forgetOpen(peer.socketId, params.data.sessionId);
           return { reply: null };
+        }
+        case BRANCH_METHOD: {
+          if (!peer.person || peer.signIn?.kind !== "session")
+            return { reply: failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage branches") };
+          const params = branchRequestSchema.safeParse(call.params);
+          if (!params.success || params.data.hostId !== hostId) return { reply: failure(id, -32602, "Invalid params") };
+          if (!this.host.branchRequest) return { reply: failure(id, -32601, "Method not found") };
+          const outcome = await this.host.branchRequest(params.data)
+            .catch((): HostCommandOutcome => ({ error: { code: -32004, message: "Branch outcome unknown. Refresh the session." } }));
+          return { reply: "error" in outcome ? failure(id, outcome.error.code, outcome.error.message, outcome.error.data) : success(id, outcome.result) };
         }
         case QUEUE_METHOD: {
           if (!peer.person || peer.signIn?.kind !== "session")

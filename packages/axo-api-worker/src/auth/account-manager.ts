@@ -1,3 +1,4 @@
+import { BranchStore, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
 import { DurableObject } from "cloudflare:workers";
 import { accountAssets } from "../assets/store";
 import { signInSchema, type SignIn } from "./sign-in-lease";
@@ -85,8 +86,17 @@ export type PairingRedemptionInput = {
  */
 export class AxoAccountManager extends DurableObject<Env> {
   private readonly shares: AccountShares;
+  private readonly branches: BranchStore;
+
+  async branchList(target: Reference) { return this.branches.list(target); }
+  async branchClaim(intent: BranchIntent) { return this.branches.claim(intent); }
+  async branchCommit(change: BranchCommit) { return this.branches.commit(change); }
+  async branchRelease(requestId: string, digest: string) { this.branches.release(requestId, digest); }
+  async branchDelivered(requestId: string) { this.branches.delivered(requestId); }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.branches = new BranchStore(ctx.storage);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL UNIQUE
     )`);

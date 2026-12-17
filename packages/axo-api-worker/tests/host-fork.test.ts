@@ -60,6 +60,14 @@ test("fork planning and creation are scoped to the account and destination on pe
     const command = (name: string, params: unknown, hostId = target.hostId) =>
       peer.call("axo.client.command", { hostId, method: name, params });
 
+    // Message branching is available only through the person-scoped route.
+    const raw = await command("axo.remote.session.branch", { ...params, cursor: 3, before: false, hash: "sha256:" + "a".repeat(64) });
+    assert.ok("error" in raw, "generic commands must never bypass the branch ledger");
+    if (!person) {
+      const refused = await peer.call("axo.client.branches", { op: "list", hostId: target.hostId, sessionId: snapshot.sessionId });
+      assert.ok("error" in refused && refused.error.message.includes("person"), JSON.stringify(refused));
+    }
+
     for (const [name, input, extras] of [
       [method, params, [{ folder: "relative/path" }, { agent: "unknown" }]],
       [planMethod, snapshot, [{ sourceAgent: "pi" }, { historyFormat: "pi/3" }, { agent: "pi" }, { requestId: params.requestId }]],

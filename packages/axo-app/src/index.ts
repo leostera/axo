@@ -1,5 +1,12 @@
 import {
   CLIENT_METHODS,
+  BRANCH_CHANGED,
+  BRANCH_METHOD,
+  branchRequestSchema,
+  type BranchRequest,
+  branchChangedSchema,
+  branchSnapshotSchema,
+  type BranchSnapshot,
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_METHODS,
@@ -73,6 +80,7 @@ import type { DeviceProof } from "@axo/protocol";
 
 export type HostRef = z.infer<typeof hostRefSchema>;
 export type { Elicitation, ElicitationAnswer, ElicitationResolved };
+export type { BranchRequest, BranchSnapshot };
 export type { QueueRequest, QueueSnapshot };
 export { answerMessage, devicePublicKey, keyFingerprint, newDeviceKey, sealInput, signAnswer } from "./seal.ts";
 export type { DeviceProof } from "@axo/protocol";
@@ -120,6 +128,7 @@ export interface AccountEvents {
   hosts?(hosts: ClientHost[]): void;
   /** Sessions of one host that changed: listed, renamed, moved on, archived. */
   sessions?(hostId: string, sessions: ClientSession[]): void;
+  branchesChanged?(hostId: string, sessionId: string): void;
   /** An open session's queue changed. Fetch the new snapshot if this revision is newer. */
   queueChanged?(hostId: string, sessionId: string, revision: number): void;
   /** The next records of an open Session, after `cursor - records.length`. */
@@ -179,8 +188,8 @@ const appRemoteResults = {
   "axo.remote.session.models": remoteModelsResultSchema,
   "axo.remote.session.model.set": remoteLayoutSetResultSchema,
   "axo.remote.terminal.resize": remoteTerminalResizeResultSchema,
-  // Every remote method the protocol has must be here: `command` parses its result by method.
-} as const satisfies Record<Extract<keyof typeof hostV1Results, `axo.remote.${string}`>, z.ZodType>;
+  // Branch creation is internal. Only the authenticated branches route can authorize it.
+} as const satisfies Record<Exclude<Extract<keyof typeof hostV1Results, `axo.remote.${string}`>, "axo.remote.session.branch">, z.ZodType>;
 export type AppRemoteMethod = keyof typeof appRemoteResults;
 export type AppRemoteResult<Method extends AppRemoteMethod> = z.infer<(typeof appRemoteResults)[Method]>;
 
@@ -326,7 +335,7 @@ class Channel {
       const timeout = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Axo API request timed out: ${method}`));
-      }, DEFAULT_TIMEOUT_MS);
+      }, method === BRANCH_METHOD ? 90_000 : DEFAULT_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timeout });
       try {
         this.write({ jsonrpc: "2.0", id, method, params });
@@ -540,6 +549,11 @@ export class AccountConnection {
     channel?.notify(CLIENT_METHODS.close, { sessionId });
   }
 
+  async branches(params: BranchRequest): Promise<BranchSnapshot> {
+    const request = branchRequestSchema.parse(params);
+    return branchSnapshotSchema.parse(await this.channelOf(request.hostId).request(BRANCH_METHOD, request));
+  }
+
   /** Reads or changes Axo's queue for a session and returns the resulting snapshot. */
   async queue(params: QueueRequest): Promise<QueueSnapshot> {
     const request = queueRequestSchema.parse(params);
@@ -689,6 +703,12 @@ export class AccountConnection {
         if (!parsed.success) return;
         for (const session of parsed.data.sessions) link?.sessions.set(session.sessionId, session);
         this.events.sessions?.(parsed.data.hostId, parsed.data.sessions);
+        return;
+      }
+      case BRANCH_CHANGED: {
+        const parsed = branchChangedSchema.safeParse(params);
+        if (!parsed.success || (this.direct && (!link || hostId !== parsed.data.hostId))) return;
+        this.events.branchesChanged?.(parsed.data.hostId, parsed.data.sessionId);
         return;
       }
       case QUEUE_CHANGED: {

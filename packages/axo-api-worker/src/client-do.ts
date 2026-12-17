@@ -5,6 +5,10 @@ import { json } from "./auth/account-access";
 import { leaseFrom, signInLeaseMs, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
 import {
   CLIENT_METHODS,
+  BRANCH_CHANGED,
+  BRANCH_METHOD,
+  branchRequestSchema,
+  type BranchRequest,
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_ERRORS,
@@ -124,6 +128,7 @@ type HostStub = {
   watch(clientDO: string, sessionId: string): Promise<Array<{ slot: string; snapshot: unknown }>>;
   unwatch(clientDO: string, sessionId: string): Promise<void>;
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
+  branchRequest(params: BranchRequest): Promise<HostCommandOutcome>;
   queueRequest(params: QueueRequest): Promise<HostCommandOutcome>;
   resolveElicitation(params: unknown): Promise<HostCommandOutcome>;
 };
@@ -362,6 +367,12 @@ export class AxoClientDO extends DurableObject<Env> {
           if (this.open(notice.sessionId)?.host_id === hostId)
             this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.progress, params: { sessionId: notice.sessionId, slot: notice.slot, snapshot: notice.snapshot } });
           break;
+        case "branches": {
+          const peer = this.peer(socket);
+          if (peer?.protocol === 2 && peer.signIn?.kind === "session" && this.isPerson() && this.open(notice.sessionId)?.host_id === hostId)
+            this.send(socket, { jsonrpc: "2.0", method: BRANCH_CHANGED, params: { hostId, sessionId: notice.sessionId } });
+          break;
+        }
         case "queue": {
           const peer = this.peer(socket);
           if (peer?.protocol === 2 && peer.signIn?.kind === "session" && this.isPerson() && this.open(notice.sessionId)?.host_id === hostId)
@@ -461,6 +472,14 @@ export class AxoClientDO extends DurableObject<Env> {
           this.heads.delete(open.session_id);
           if (this.host(open.host_id)) await this.hostStub(open.host_id).unwatch(this.name(), open.session_id).catch(() => undefined);
           return null;
+        }
+        case BRANCH_METHOD: {
+          if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage branches");
+          const params = branchRequestSchema.safeParse(call.params);
+          if (!params.success || !this.host(params.data.hostId)) return failure(id, -32602, "Invalid params");
+          const outcome = await this.hostStub(params.data.hostId).branchRequest(params.data)
+            .catch((): HostCommandOutcome => ({ error: { code: -32004, message: "Branch outcome unknown. Refresh the session." } }));
+          return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message, outcome.error.data) : success(id, outcome.result);
         }
         case QUEUE_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage the queue");

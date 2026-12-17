@@ -37,6 +37,24 @@ export class SessionQueues {
       this.pending.add(row.session_id);
   }
 
+  /** A dispatch gate can outlive a fast turn if its two status events coalesced.
+   * Only the stored items are follow-ups that could be stranded by replacing a session. */
+  hasPending(sessionId: string) {
+    return this.pending.has(sessionId) && this.read(sessionId).items.length > 0;
+  }
+
+  /** A newly created session may confirm readiness before its first manifest arrives. */
+  enqueueEdit(hostId: string, sessionId: string, id: string, edit: { text: string; skill?: string }, ready: boolean): boolean {
+    const state = this.read(sessionId);
+    if (state.revision !== 0) return false;
+    const next = changeQueue(state, { op: "enqueue", hostId, sessionId, id, ...edit, attachments: [], revision: 0 });
+    if (!next) return false;
+    const queued = { ...state, ...next };
+    if (ready) this.claim(sessionId, queued, queued.items[0]!, "ready");
+    else this.advance(sessionId, queued, true);
+    return true;
+  }
+
   revision(sessionId: string): number | undefined {
     return this.sql.exec<{ revision: number }>("SELECT revision FROM session_queues WHERE session_id = ?", sessionId).toArray()[0]?.revision;
   }

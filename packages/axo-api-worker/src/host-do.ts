@@ -1,3 +1,5 @@
+import { SessionBranches, type BranchCall } from "./session-branches";
+import type { BranchDirectory } from "./branch-store";
 import { SessionQueues } from "./session-queue";
 import { deliverHostNoticeBatch } from "./host-notice-delivery";
 import type { PushRoute } from "./push/registry";
@@ -28,6 +30,8 @@ import {
   progressParamsSchema,
   queueRequestSchema,
   type QueueRequest,
+  type BranchRequest,
+  type BranchEntry,
   sessionMetadataSchema,
   sessionStatusSchema,
   statusParamsSchema,
@@ -84,6 +88,7 @@ export type HostNotice =
   | { kind: "session"; session: ClientSession }
   | { kind: "progress"; sessionId: string; slot: string; snapshot: unknown }
   | { kind: "epoch"; sessionId: string; epoch: number; head: number }
+  | { kind: "branches"; sessionId: string }
   | { kind: "queue"; sessionId: string; revision: number }
   | { kind: "presence"; online: boolean; hostGeneration: string | null }
   /** The Mac was named (RFD0022). */
@@ -130,12 +135,12 @@ type IndexRow = {
 };
 
 type ClientStub = { notify(hostId: string, notices: HostNotice[]): Promise<boolean> };
-type AccountStub = ShareAccount & {
+type AccountStub = ShareAccount & BranchDirectory & {
   authorizeHost(hostId: string, credentialId: string, credential: string): Promise<boolean>;
   registerHost(registration: unknown, now: number): Promise<HostSnapshot>;
   touchHost(hostId: string, hostGeneration: string, now: number): Promise<{ acknowledged: true; lastSeenAt: string }>;
   appsCall(call: AppsCall): Promise<HostCommandOutcome>;
-  clientHosts(): Promise<Array<{ hostId: string }>>;
+  clientHosts(): Promise<Array<{ hostId: string; hostGeneration: string }>>;
   confirmSignIn(signIn: SignIn, now: number, onHost?: string): Promise<boolean>;
 };
 
@@ -228,6 +233,9 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
       session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, items TEXT NOT NULL, gate TEXT, next_at INTEGER)`);
     sql.exec("CREATE INDEX IF NOT EXISTS queue_deadlines ON session_queues(next_at) WHERE next_at IS NOT NULL");
   },
+  (sql) => {
+    sql.exec("CREATE TABLE IF NOT EXISTS branch_versions (session_id TEXT PRIMARY KEY)");
+  },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -285,11 +293,31 @@ export class AxoHostDO extends AxoHostRelay {
   /** Protocol 3's client sockets (RFD0032). */
   private readonly clients: HostClients;
   private readonly queues: SessionQueues;
+  private readonly branches: SessionBranches;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     migrate(ctx.storage, HOST_SCHEMA);
     this.loadActivity();
+    this.branches = new SessionBranches(ctx.storage.sql, {
+      directory: () => this.account(),
+      session: id => {
+        const row = this.indexRow(id);
+        return row && this.clientSession(row);
+      },
+      read: async (id, epoch, cursor) => {
+        const page = await this.session(id).read(this.binding(id), { epoch, after: cursor - 1, limit: 1 });
+        if (page.kind === "records" && page.epoch === epoch && page.records[0]?.cursor === cursor) return page.records[0];
+      },
+      idle: id => this.queueEligible(id) && this.statuses.get(id) === "ready" && !this.queues.hasPending(id)
+        && !this.pendingElicitations().some(request => request.sessionId === id),
+      copy: params => this.branchHost(params.target.hostId).copyBranch(params),
+      changed: entries => this.notifyBranches(entries),
+      save: (id, requestId, child, edit) => {
+        this.queueSession(id);
+        return !edit || this.queues.enqueueEdit(child.hostId, child.sessionId, requestId, edit, child.status === "ready");
+      },
+    });
     this.queues = new SessionQueues(ctx, {
       status: (sessionId) => {
         const id = this.identity()?.host_id;
@@ -321,6 +349,7 @@ export class AxoHostDO extends AxoHostRelay {
       progress: (sessionId) => [...(this.progress.get(sessionId) ?? [])].map(([slot, snapshot]) => ({ slot, snapshot })),
       elicitations: () => this.pendingElicitations(),
       command: (method, params) => this.command(method, params),
+      branchRequest: params => this.branchRequest(params),
       queueRequest: (params) => this.queueRequest(params),
       resolveElicitation: (params) => this.resolveElicitation(params),
       confirmSignIn: (signIn) => this.account().confirmSignIn(signIn, Date.now(), this.identity()!.host_id),
@@ -758,6 +787,8 @@ export class AxoHostDO extends AxoHostRelay {
     if (!parsed.success) return { error: { code: -32602, message: "Invalid params" } };
     const identity = this.identity();
     if (!identity) return { error: { code: -32005, message: "Host offline; nothing queued" } };
+    if ("sessionId" in parsed.data && typeof parsed.data.sessionId === "string" && !("sourceHostId" in parsed.data) && this.branches.blocked(parsed.data.sessionId))
+      return { error: { code: -32009, message: "This version is read-only. Open the current session." } };
     if ("sourceHostId" in parsed.data) {
       const { sourceHostId, target } = parsed.data;
       if (target.hostId !== identity.host_id) return { error: { code: -32002, message: "Stale host" } };
@@ -1203,6 +1234,39 @@ export class AxoHostDO extends AxoHostRelay {
       elicitationId: parsed.data.requestId, action: "accept", sealed: parsed.data.sealed });
   }
 
+  async branchRequest(request: BranchRequest) {
+    return this.branches.request(request);
+  }
+
+  private branchHost(hostId: string): Pick<AxoHostDO, "copyBranch" | "branchesChanged"> {
+    const self = this.identity()!;
+    if (hostId === self.host_id) return this;
+    return this.ctx.exports.AxoHostDO.getByName(hostDOName(self.account_id, hostId)) as unknown as Pick<AxoHostDO, "copyBranch" | "branchesChanged">;
+  }
+
+  /** Only called from the source HostDO, after checking both computers against the account. */
+  async copyBranch(params: BranchCall): Promise<HostCommandOutcome> {
+    const { hostId, hostGeneration } = params.target;
+    if (hostId !== this.identity()?.host_id || this.active(hostId)?.route.generation !== hostGeneration)
+      return { error: { code: -32005, message: "Destination computer is offline or has reconnected." } };
+    return this.callHost({ method: "axo.remote.session.branch", params, deadlineMs: 60_000 });
+  }
+
+  private notifyBranches(entries: BranchEntry[]) {
+    const groups = new Map<string, string[]>();
+    for (const { hostId, sessionId } of entries) {
+      const ids = groups.get(hostId) ?? [];
+      ids.push(sessionId);
+      groups.set(hostId, ids);
+    }
+    for (const [hostId, ids] of groups)
+      this.ctx.waitUntil(this.branchHost(hostId).branchesChanged(ids).catch(() => {}));
+  }
+
+  async branchesChanged(ids: string[]) {
+    for (const sessionId of ids) this.queue({ kind: "branches", sessionId });
+  }
+
   private queueEligible(sessionId: string): boolean {
     const row = this.indexRow(sessionId);
     if (!row || row.missing) return false;
@@ -1215,7 +1279,7 @@ export class AxoHostDO extends AxoHostRelay {
     if (!parsed.success || parsed.data.hostId !== this.identity()?.host_id || !this.indexRow(parsed.data.sessionId))
       return { error: { code: -32602, message: "Unknown session or invalid queue request" } };
     const request = parsed.data;
-    if (request.op !== "list" && request.op !== "delete" && !this.queueEligible(request.sessionId))
+    if (request.op !== "list" && request.op !== "delete" && (this.branches.blocked(request.sessionId) || !this.queueEligible(request.sessionId)))
       return { error: { code: -32602, message: "This session is unavailable" } };
     return this.queues.request(request);
   }
@@ -1275,6 +1339,7 @@ export class AxoHostDO extends AxoHostRelay {
       : notice.kind === "elicitationRequested" ? `elicitation:${notice.elicitation.id}`
       : notice.kind === "elicitationResolved" ? `elicitation:${notice.resolved.id}`
       : notice.kind === "session" ? `session:${notice.session.sessionId}`
+      : notice.kind === "branches" ? "branches:" + notice.sessionId
       : notice.kind === "queue" ? `queue:${notice.sessionId}`
       : notice.kind === "epoch" ? `epoch:${notice.sessionId}`
       : `progress:${notice.sessionId}:${notice.slot}`;
@@ -1315,7 +1380,7 @@ export class AxoHostDO extends AxoHostRelay {
       const watches = watching.get(client_do) ?? new Set<string>();
       // Progress and epochs are for the ClientDOs with that Session open (RFD0031).
       const batch = behind ? this.everything(watches) : notices.filter((notice) =>
-        notice.kind !== "progress" && notice.kind !== "epoch" && notice.kind !== "queue" ? true : watches.has(notice.sessionId));
+        notice.kind !== "progress" && notice.kind !== "epoch" && notice.kind !== "queue" && notice.kind !== "branches" ? true : watches.has(notice.sessionId));
       if (behind) batch.push(...notices.filter((notice) => notice.kind === "elicitationResolved"
         || (notice.kind === "epoch" && watches.has(notice.sessionId))));
       if (batch.length === 0) return;
@@ -1362,7 +1427,7 @@ export class AxoHostDO extends AxoHostRelay {
     return {
       hostId: this.identity()!.host_id,
       sessionId: row.session_id,
-      metadata: row.missing ? { ...metadata, archived: true } : metadata,
+      metadata: this.branches.archived(row.session_id) ? { ...metadata, archived: true, hasAgent: false } : row.missing ? { ...metadata, archived: true } : metadata,
       epoch: row.epoch,
       head: row.head,
       status: this.statuses.get(row.session_id) ?? null,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   appendResultSchema,
+  branchSnapshotSchema,
   chainAtResultSchema,
   hostSyncResultSchema,
   queueSnapshotSchema,
@@ -783,4 +784,136 @@ test("a cut past the limit of kept records fails the call, deletes nothing, and 
   assert.equal((known.sessions[0] as { count: number }).count, 5);
   await f.transcript.write(userMessage("six"));
   assert.equal((await append(f.daemon, f.transcript, 6)).outcome, "committed");
+});
+
+const branches = "axo.client.branches";
+async function branchReply(daemon: Peer, hostId: string, keep: number, sessionId = crypto.randomUUID()) {
+  const { method, id, params } = await daemon.next() as { method: string; id: string; params: Record<string, unknown> };
+  assert.equal(method, "axo.remote.session.branch");
+  daemon.send({ jsonrpc: "2.0", id, result: { session: { hostId, sessionId, status: "ready", name: params.name ?? "Copy",
+    shells: [], layout: null, updatedAt: new Date().toISOString() }, keep } });
+  return { params, sessionId };
+}
+
+test("branch at a verified record, retry after a lost acknowledgement and follow the fork across hosts", async t => {
+  const { h, session, web, scope, transcript, phone } = await queueFixture(t);
+  const second = await pairHost(h, session);
+  const remote = await connectHost(h, session, second);
+  t.after(() => remote.close());
+  const list = { op: "list", ...scope };
+  assert.deepEqual(await call(web, branches, list), { revision: 0, entries: [] });
+  await call(phone, "axo.client.session.open", scope);
+  const at = { cursor: 2, hash: transcript.records(2)[0]!.hash };
+  const input = { ...scope, op: "fork", name: "Alternate", destinationHostId: second.hostId,
+    epoch: 1, head: 3, at, requestId: crypto.randomUUID(), revision: 0 };
+  for (const invalid of [{ destinationHostId: crypto.randomUUID() }, { epoch: 2 }, { at: { ...at, cursor: 1 } }, { head: 1 }])
+    assert.ok("error" in await web.call(branches, { ...input, ...invalid }));
+  const pending = call(web, branches, input, branchSnapshotSchema);
+  const { sessionId, params } = await branchReply(remote, second.hostId, 2);
+  assert.deepEqual(params, { target: { hostId: second.hostId, hostGeneration: second.hostGeneration },
+    sessionId: scope.sessionId, sourceHostId: scope.hostId, epoch: 1, head: 3, before: false, ...at, name: input.name, requestId: input.requestId });
+  const fork = await pending;
+  assert.deepEqual(fork.opened, { hostId: second.hostId, sessionId });
+  assert.deepEqual(fork.entries[1]!.parent, { ...scope, cursor: 2 });
+  assert.equal(fork.revision, 1);
+  assert.deepEqual(await until(phone, branches + ".changed"), scope);
+  assert.deepEqual(await call(phone, branches, input), fork);
+  assert.ok("error" in await phone.call(branches, { ...input, name: "Conflicting reuse" }));
+  assert.ok("error" in await phone.call(branches, { ...input, requestId: crypto.randomUUID() }));
+  const copy = await FakeTranscript.create(sessionId);
+  await call(remote, "axo.host.sync", { hostId: second.hostId, hostGeneration: second.hostGeneration, round: 1, sessions: [copy.manifestRow()] });
+  const fromCopy = await call(phone, branches, { ...fork.opened, op: "list" }, branchSnapshotSchema);
+  assert.deepEqual(fromCopy.entries, fork.entries);
+});
+
+test("edit branches before the first user message, protects the prior session, sends once and restores its verified tip", async t => {
+  const { h, session, web, phone, daemon, transcript, scope, status } = await queueFixture(t);
+  const edit = { ...scope, op: "edit", text: "replacement", revision: 0, epoch: 1, head: 3,
+    requestId: crypto.randomUUID(), at: { cursor: 1, hash: transcript.records(1)[0]!.hash } };
+  assert.ok("error" in await web.call(branches, edit), "editing during work is refused");
+  await status("ready", web);
+  const pending = call(web, branches, edit, branchSnapshotSchema);
+  const { params, sessionId } = await branchReply(daemon, scope.hostId, 0);
+  assert.equal(params.before, true);
+  assert.equal(params.expectedHead, 3);
+  const prompt = await daemon.next() as { method: string; id: string; params: Record<string, unknown> };
+  assert.equal(prompt.method, "axo.remote.session.prompt");
+  assert.equal(prompt.params.commandId, edit.requestId);
+  assert.equal(prompt.params.sessionId, sessionId);
+  assert.equal(prompt.params.text, edit.text);
+  daemon.send({ jsonrpc: "2.0", id: prompt.id, result: { accepted: true } });
+  const snapshot = await pending;
+  assert.equal(snapshot.entries[0]?.version, "edit");
+  assert.equal(snapshot.entries[0]?.keep, 0);
+  assert.equal(snapshot.entries[1]?.branchId, scope.sessionId);
+  assert.deepEqual(await call(phone, branches, edit), snapshot);
+  assert.ok("error" in await web.call("axo.client.queue", { ...scope, op: "enqueue", id: crypto.randomUUID(), text: "late", attachments: [], revision: 0 }));
+  assert.ok("error" in await web.call("axo.client.command", { hostId: scope.hostId, method: prompt.method,
+    params: { ...prompt.params, sessionId: scope.sessionId } }));
+  const { client, hello } = await connectClient(h, session);
+  t.after(() => client.close());
+  assert.equal(hello.sessions.find(s => s.sessionId === scope.sessionId)?.metadata.archived, true);
+  const child = await FakeTranscript.create(sessionId);
+  await child.write(userMessage(edit.text));
+  const target = params.target as { hostId: string; hostGeneration: string };
+  await call(daemon, "axo.host.sync", { ...target, round: 2, sessions: [transcript.manifestRow(), child.manifestRow()] });
+  await append(daemon, child, 1, 1, true);
+  daemon.send({ jsonrpc: "2.0", method: "axo.host.session.status", params: { sessionId, status: "working", at: Math.floor(Date.now() / 1000) } });
+  daemon.send({ jsonrpc: "2.0", method: "axo.host.session.status", params: { sessionId, status: "ready", at: Math.floor(Date.now() / 1000) } });
+  for (;;) {
+    const { sessions } = await until(client, "axo.client.sessions");
+    if ((sessions as Array<{sessionId: string; status: string}>).some(s => s.sessionId === sessionId && s.status === "ready")) break;
+  }
+  const restore = call(client, branches, { ...scope, op: "restore", revision: 1, requestId: crypto.randomUUID(), epoch: 1, head: 3 }, branchSnapshotSchema);
+  const restored = await branchReply(daemon, scope.hostId, 3);
+  assert.equal(restored.params.whole, true);
+  assert.equal(restored.params.hash, transcript.records(3)[0]?.hash);
+  const history = await restore;
+  assert.equal(history.entries[1]?.version, "restore");
+  assert.equal(history.entries[2]?.branchId, scope.sessionId);
+  assert.equal(history.opened?.sessionId, restored.sessionId);
+});
+
+test("backtrack refuses pending follow-ups and stale heads and preserves the selected user message", async t => {
+  const { web, phone, daemon, transcript, scope, status, enqueue, queue } = await queueFixture(t);
+  const input = { ...scope, op: "backtrack", revision: 0, epoch: 1, head: 3,
+    requestId: crypto.randomUUID(), at: { cursor: 2, hash: transcript.records(2)[0]!.hash } };
+  const id = crypto.randomUUID();
+  await enqueue(web, 0, id, "Pending");
+  await queue(web, { op: "edit", revision: 1, id });
+  await status("ready", web);
+  assert.ok("error" in await web.call(branches, input));
+  await queue(web, { op: "delete", revision: 2, id });
+  assert.ok("error" in await web.call(branches, { ...input, head: 2 }));
+  const pending = call(phone, branches, input, branchSnapshotSchema);
+  const { params } = await branchReply(daemon, scope.hostId, 2);
+  assert.equal(params.before, false);
+  assert.equal(params.cursor, 2);
+  const next = await pending;
+  assert.equal(next.entries[0]?.version, "backtrack");
+  assert.equal(next.entries[0]?.saved?.cursor, 3);
+  assert.equal(next.entries[1]?.branchId, scope.sessionId);
+});
+
+test("branching locks the old session during a copy, and only a verified skill can run again", async t => {
+  const { web, phone, daemon, transcript, scope, status } = await queueFixture(t);
+  const expansion = '<skill name="mcpfs" location="/skills/mcpfs/SKILL.md">\nReferences are relative to /skills/mcpfs.\n\nRead help.\n</skill>\n\ncheck $mcpfs';
+  await transcript.write(userMessage(expansion));
+  await append(daemon, transcript, 4);
+  await status("ready", web);
+  const edit = { ...scope, op: "edit", text: "run $mcpfs again", skill: "mcpfs", revision: 0, epoch: 1, head: 4,
+    requestId: crypto.randomUUID(), at: { cursor: 4, hash: transcript.records(4)[0]!.hash } };
+  assert.ok("error" in await web.call(branches, { ...edit, text: "run $another", skill: "another" }));
+  const editing = call(web, branches, edit, branchSnapshotSchema);
+  const sent = await daemon.next() as { id: string; method: string };
+  assert.equal(sent.method, "axo.remote.session.branch");
+  assert.ok("error" in await phone.call(branches, { ...edit, requestId: crypto.randomUUID() }));
+  assert.ok("error" in await phone.call("axo.client.queue", { ...scope, op: "enqueue", revision: 0, text: "later", id: crypto.randomUUID(), attachments: [] }));
+  const sessionId = crypto.randomUUID();
+  daemon.send({ jsonrpc: "2.0", id: sent.id, result: { session: { hostId: scope.hostId, sessionId, status: "ready", shells: [],
+    layout: null, updatedAt: new Date().toISOString() }, keep: 3 } });
+  const prompt = await daemon.next() as { id: string; params: { text: string } };
+  assert.equal(prompt.params.text, "/skill:mcpfs run $mcpfs again");
+  daemon.send({ jsonrpc: "2.0", id: prompt.id, result: { accepted: true } });
+  assert.equal((await editing).opened?.sessionId, sessionId);
 });
