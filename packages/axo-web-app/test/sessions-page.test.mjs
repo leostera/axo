@@ -32,6 +32,7 @@ test("Earlier fits the sidebar and both links open the complete filterable list"
     const base = `${app.appUrl}/__tests__/chat`;
     await page.goto(`${base}/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
     const earlier = page.getByRole("region", { name: "Earlier" }).locator(".chat-row-name");
+    await earlier.first().waitFor();
     const initial = await earlier.count();
     assert.ok(initial > 0 && initial < 50);
     const navigation = page.getByRole("navigation", { name: "Chats" });
@@ -128,6 +129,23 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
       return x + width / 2;
     };
     const timeX = await centerX(age);
+    const pin = nav.locator(".chat-row-pin");
+    const archive = nav.locator(".chat-row-archive");
+    const slot = nav.locator(".chat-row-marker");
+    const opacity = locator => locator.evaluate(el => getComputedStyle(el).opacity);
+    const checkActions = async () => {
+      await title.hover();
+      assert.equal(await opacity(slot), "0");
+      assert.equal(await opacity(pin), "1");
+      assert.equal(await opacity(archive), "1");
+      assert.ok(Math.abs(await centerX(archive) - timeX) < 1);
+      assert.ok(await centerX(pin) < timeX);
+      await page.mouse.move(0, 0);
+      assert.equal(await opacity(slot), "1");
+      assert.equal(await opacity(pin), "0");
+      assert.equal(await opacity(archive), "0");
+    };
+    await checkActions();
     assert.ok(timeX > await centerX(title));
     cloud.status(id, "working");
     await spinner.waitFor();
@@ -135,7 +153,8 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     assert.ok(Math.abs(await centerX(spinner) - timeX) < 1);
     await page.getByLabel("Running", { exact: true }).waitFor();
     await page.clock.fastForward(2 * 60 * 60_000);
-    await nav.locator('.chat-row-marker [title*="2h ago"]').waitFor();
+    await nav.locator('.chat-row-archive[title*="2h ago"]').waitFor();
+    await checkActions();
     assert.equal(await nav.locator(".chat-row-age").count(), 0);
     await nav.getByRole("region", { name: "Active" }).getByRole("img", { name: "Working" }).waitFor();
     assert.equal(await spinner.evaluate(el => getComputedStyle(el).animationIterationCount), "infinite");
@@ -171,6 +190,7 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
       message: "Run release checks?", createdAt: time, expiresAt: time + 300_000 });
     ask(10);
     await checkMarker("spinner", "attention");
+    await checkActions();
     await filter.selectOption("needsAttention");
     await checkMarker("spinner", "attention");
     cloud.settle(sid(10));
@@ -185,6 +205,7 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     await checkMarker("status-dot", "attention");
     cloud.settle(sid(11));
     await checkMarker("status-dot", "unread");
+    await checkActions();
     await row.getByText("Ready").waitFor();
     await nav.getByRole("button", { name: "Mark all read" }).click();
     await nav.locator(".status-dot").waitFor({ state: "detached" });

@@ -69,6 +69,12 @@ test("sidebar actions target the clicked chat on its own computer", {
     assert.deepEqual(await restart, ["axo.remote.session.restart", { target: server, sessionId: sid(3) }]);
 
     await action("Old work", /^Archive/);
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+    await row("Old work").hover();
+    await page.getByRole("button", { name: "Archive Old work" }).click();
+    await page.getByRole("dialog", { name: /Archive .*Old work/ }).waitFor();
+    assert.equal(await page.locator('.chat-row[aria-current="page"] .chat-row-name').textContent(), "Current");
+    assert.equal(sessions.length, 4);
     const archive = once(commands, "request");
     await page.getByRole("button", { name: "Archive", exact: true }).click();
     assert.deepEqual(await archive, ["axo.remote.session.close", { target: server, sessionId: sid(4) }]);

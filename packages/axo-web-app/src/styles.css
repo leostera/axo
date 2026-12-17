@@ -490,11 +490,12 @@ button:disabled { cursor: default; }
 .chat-group-count { margin-left: 2px; font-variant-numeric: tabular-nums; }
 .chat-group-rule { height: 0.5px; margin: 6px 22px; border: 0; background: var(--separator); }
 .chat-section + .chat-section { margin-top: 16px; }
-.chat-row-wrap { --pin-size: 28px; display: grid; grid-template-columns: minmax(0, 1fr) 34px; align-items: center; border-radius: 10px; -webkit-touch-callout: none; user-select: none; }
+.chat-row-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 34px; align-items: center; border-radius: 10px; -webkit-touch-callout: none; user-select: none; }
 .chat-row-wrap:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .chat-row-wrap.selected { background: color-mix(in srgb, var(--text) 8%, transparent); }
-/* One fixed slot for the age or live state. Hover actions only borrow space from the title. */
-.chat-row-marker { display: grid; place-items: center; padding-right: 10px; }
+/* Archive replaces the time or status. Pin sits immediately to its left. */
+.chat-row-marker, .chat-row-archive { grid-area: 1 / 2; justify-self: center; margin-right: 10px; }
+.chat-row-marker { display: grid; place-items: center; pointer-events: none; }
 .search-marker { display: grid; place-items: center; flex: none; width: 16px; color: var(--tertiary); }
 .info-status, .info-agent { display: inline-flex; align-items: center; gap: 6px; }
 .status-unavailable { color: var(--secondary); }
@@ -502,16 +503,22 @@ button:disabled { cursor: default; }
 [data-tone="attention"] { color: var(--red); }
 [data-tone="unread"] { color: var(--blue); }
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.chat-row-pin { grid-area: 1 / 1; justify-self: end; margin-right: 4px; width: var(--pin-size); height: var(--pin-size); color: var(--secondary); opacity: 0; }
+.chat-row-pin { grid-area: 1 / 1; justify-self: end; margin-right: 2px; }
+.chat-row-pin .icon { transform: rotate(40deg); }
+.chat-row-wrap > .plain-icon-button { width: 24px; height: 24px; opacity: 0; }
 @media (hover: none) {
-  .chat-row-pin { pointer-events: none; }
+  .chat-row-wrap > .plain-icon-button { pointer-events: none; }
 }
 @media (hover: hover) {
-  .chat-row-wrap:hover .chat-row-pin { opacity: 1; }
-  .chat-row-wrap:hover .chat-row-name { padding-right: calc(var(--pin-size) + 6px); }
+  .chat-row-wrap:hover > .plain-icon-button { opacity: 1; }
+  .chat-row-wrap:hover .chat-row-marker { opacity: 0; }
+  .chat-row-wrap:hover .chat-row-name { padding-right: 30px; }
 }
-.chat-row-pin:focus-visible { opacity: 1; pointer-events: auto; }
-.chat-row-wrap:has(.chat-row-pin:focus-visible) .chat-row-name { padding-right: calc(var(--pin-size) + 6px); }
+.chat-row-wrap:has(> .plain-icon-button:focus-visible) {
+  > .plain-icon-button { opacity: 1; pointer-events: auto; }
+  .chat-row-marker { opacity: 0; }
+  .chat-row-name { padding-right: 30px; }
+}
 .chat-row-name.unseen { font-weight: 600; }
 .chat-show-more { display: flex; flex: none; align-items: center; gap: 4px; text-decoration: none; width: 100%; height: var(--chat-row-height); padding: 0 10px; border: 0; border-radius: 10px; background: none; color: var(--secondary); font-size: 13px; text-align: left; }
 .chat-show-more:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
@@ -888,7 +895,7 @@ button.grouped-row:hover { background: var(--fill); }
   .chat-row { border-radius: 7px; font-size: 13px; }
   .chat-group-title { padding: 0 12px 6px; font-size: 12px; }
   .chat-group-rule { margin: 5px 10px; }
-  .chat-row-wrap { --pin-size: 22px; border-radius: 7px; }
+  .chat-row-wrap { border-radius: 7px; }
   .chat-show-more { padding: 0 12px; border-radius: 7px; font-size: 12px; }
   .context-menu button { min-height: 32px; font-size: 13px; }
   .host-trouble { padding: 4px 10px; font-size: 11px; }

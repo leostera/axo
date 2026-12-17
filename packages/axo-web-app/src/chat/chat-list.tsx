@@ -216,6 +216,7 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
                   selected={isSelected(entry.host.hostId, entry.session.sessionId)}
                   onSelect={onSelect}
                   onTogglePin={handleTogglePin}
+                  onAction={onAction}
                   onMenu={handleMenu} />
               ))}
             </section>
@@ -269,30 +270,28 @@ export function useClock(interval: number): number {
 }
 
 /** Color conveys attention or unread state. Motion conveys work, including work during a request. */
-export function SessionMarker({ activity, unread = false, fallback, age }: {
+export function SessionMarker({ activity, unread = false, fallback }: {
   activity: SessionActivity;
   unread?: boolean;
   fallback?: ReactNode;
-  age?: string;
 }) {
   const { status, working } = activity;
-  const title = (state: string) => age ? `${state} · Last activity ${age === "now" ? age : age + " ago"}` : state;
   const attention = status === "needsAttention";
   const tone = attention ? "attention" : unread ? "unread" : "seen";
   const label = attention ? "Needs your attention" : unread ? "New activity" : "";
   if (working) {
     const description = label ? `Working · ${label}` : "Working";
-    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={title(description)} />;
+    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={description} />;
   }
-  if (status === "unavailable") return <span className="status-unavailable" role="img" aria-label="Stopped" title={title("Stopped")}><Icon name="warning" size={13} /></span>;
-  if (label) return <span className="status-dot" data-tone={tone} role="img" aria-label={label} title={title(label)} />;
+  if (status === "unavailable") return <span className="status-unavailable" role="img" aria-label="Stopped" title="Stopped"><Icon name="warning" size={13} /></span>;
+  if (label) return <span className="status-dot" data-tone={tone} role="img" aria-label={label} title={label} />;
   return fallback ?? null;
 }
 
 /**
- * Hover or focus to pin or unpin. Right-click or long press for the full menu.
+ * Hover or focus to pin, unpin or archive. Right-click or long press for the full menu.
  */
-const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, selected, onSelect, onTogglePin, onMenu }: {
+const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, selected, onSelect, onTogglePin, onAction, onMenu }: {
   entry: ChatMenuEntry;
   now: number;
   pinned: boolean;
@@ -301,6 +300,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, sele
   selected: boolean;
   onSelect: (hostId: string, sessionId: string) => void;
   onTogglePin: (sessionId: string) => void;
+  onAction: (action: ChatRowAction) => void;
   onMenu: (entry: ChatMenuEntry, x: number, y: number) => void;
 }) {
   const { host, session } = entry;
@@ -316,6 +316,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, sele
   };
   const active = lastActivity(session);
   const age = active > 0 ? shortAge(active, now) : "";
+  const lastActivityLabel = age ? ` · Last activity ${age === "now" ? age : age + " ago"}` : "";
   const bold = unseen === "dotAndBold" || unseen === "bold";
   const dot = unseen === "dotAndBold" || unseen === "dot";
   return (
@@ -332,14 +333,18 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, sele
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
         <span className="chat-row-marker">
-          <SessionMarker activity={sessionActivity(entry, asking)} unread={dot} age={age}
+          <SessionMarker activity={sessionActivity(entry, asking)} unread={dot}
             fallback={<span className="chat-row-age">{age}</span>} />
         </span>
       </button>
       <button className="chat-row-pin plain-icon-button" onClick={() => onTogglePin(session.sessionId)}
         aria-label={pinned ? `Unpin ${chatTitle(session)}` : `Pin ${chatTitle(session)}`} aria-pressed={pinned}
         title={pinned ? "Unpin" : "Pin to the top"}>
-        <Icon name={pinned ? "pinFill" : "pin"} size={13} />
+        <Icon name={pinned ? "pinFill" : "pin"} size={16} />
+      </button>
+      <button className="chat-row-archive plain-icon-button" onClick={() => onAction({ kind: "archive", entry })}
+        aria-label={`Archive ${chatTitle(session)}`} aria-haspopup="dialog" title={`Archive…${lastActivityLabel}`}>
+        <Icon name="archive" size={15} />
       </button>
     </div>
   );
