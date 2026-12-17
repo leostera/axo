@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chromePath, hostId, listed, sid, startApp, startCloud } from "./fake-cloud.mjs";
+import { encodeVoiceRecording, voiceRecordingLimit } from "../src/chat/voice-recording.ts";
+import { chromePath, hostId, listed, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
 // Sparse files exercise the real wire thresholds without allocating fixture-sized JS buffers.
 async function sparse(dir, name, size) {
@@ -79,5 +81,65 @@ test("composer: single PUT through 100 MiB; larger videos resume only missing pa
   } finally {
     await app?.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("voice messages preview the local WAV and fetch an account recording only on play", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH", timeout: 45_000,
+}, async () => {
+  const id = sid(1);
+  const wav = Buffer.from(await encodeVoiceRecording(new Float32Array(16_000)).arrayBuffer());
+  const hex = createHash("sha256").update(wav).digest("hex");
+  const line = name => `[Attached file: ${name} (application/octet-stream, 31 KB) at /tmp/${name} axo-asset:sha256:${hex}]`;
+  const text = ["Check the release", line("voice-message.wav"), line("example.wav")].join("\n\n");
+  const records = [record(1, { role: "user", content: [{ type: "text", text }] })];
+  const cloud = await startCloud(new Map([[id, records]]), [listed(id, "Voice test", 1)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    page.setDefaultTimeout(8000);
+    await page.addInitScript(() => {
+      window.revoked = [];
+      const revoke = URL.revokeObjectURL;
+      URL.revokeObjectURL = url => { window.revoked.push(url); revoke(url); };
+    });
+    let reads = 0;
+    await page.route("**/api/v1/account/assets/" + hex, route => {
+      if (route.request().method() !== "GET") return route.continue();
+      reads++;
+      const body = reads === 1 ? Buffer.from("invalid") : reads === 2 ? Buffer.alloc(voiceRecordingLimit + 1) : wav;
+      return route.fulfill({ contentType: "application/octet-stream", body });
+    });
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${id}`, { waitUntil: "networkidle" });
+    await page.getByText("Check the release", { exact: true }).waitFor();
+    await page.getByRole("link", { name: "example.wav" }).waitFor();
+    const play = page.getByRole("button", { name: "Play voice message" });
+    await play.waitFor();
+    await page.locator("input[type=file]").first().setInputFiles({ name: "voice-message.wav", mimeType: "audio/wav", buffer: wav });
+    await page.locator(".composer-file.ready audio").waitFor();
+    await page.waitForFunction(() => document.querySelector(".composer-file audio")?.duration === 1);
+    const preview = page.getByLabel("Voice message preview");
+    assert.equal(await preview.evaluate(audio => audio.paused), true);
+    const src = await preview.evaluate(audio => audio.src);
+    await page.getByRole("button", { name: "Remove voice-message.wav" }).click();
+    await page.waitForFunction(url => window.revoked.includes(url), src);
+    assert.equal(reads, 0);
+
+    await play.click();
+    const retry = page.getByRole("button", { name: "Retry voice message" });
+    await retry.click();
+    await retry.waitFor();
+    assert.equal(reads, 2, "invalid and oversized WAVs are refused");
+    assert.equal(await page.locator(".voice-message audio").count(), 0);
+    await retry.click();
+    await page.waitForFunction(() => document.querySelector(".voice-message audio")?.currentTime > 0);
+    assert.equal(reads, 3);
+    const remote = await page.locator(".voice-message audio").evaluate(audio => audio.src);
+    assert.ok(remote.startsWith("blob:"));
+    assert.equal(await page.getByLabel("Download voice message").getAttribute("download"), "voice-message.wav");
+    await page.getByRole("button", { name: "New chat", exact: true }).first().click();
+    await page.waitForFunction(url => window.revoked.includes(url), remote);
+  } finally {
+    await app.close();
   }
 });

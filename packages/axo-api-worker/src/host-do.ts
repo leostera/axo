@@ -767,6 +767,17 @@ export class AxoHostDO extends AxoHostRelay {
     this.recentCreations.set(sessionId, now + 60_000);
   }
 
+  /** A confirmed create can precede the manifest. Absence alone never proves an archive. */
+  assistantSessionState(sessionId: string): "active" | "archived" | "unavailable" | "unknown" {
+    if (this.branches.archived(sessionId)) return "archived";
+    if (this.branches.blocked(sessionId)) return "unavailable";
+    const row = this.indexRow(sessionId);
+    if (!row) return (this.recentCreations.get(sessionId) ?? 0) > Date.now() ? "active" : "unknown";
+    const { metadata } = this.clientSession(row);
+    if (metadata.archived) return "archived";
+    return metadata.hasAgent ? "active" : "unavailable";
+  }
+
   /** A single index lookup per host, independent of its online presence. */
   hasProjectSessions(ids: string[], promoting = false): boolean {
     // Only a visible, indexed session can take the role. A host can be offline.

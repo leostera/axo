@@ -1,6 +1,8 @@
 import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
 import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
+import type { AssistantRequest, AssistantSnapshot } from "@axo/protocol";
+import { assistantFailure, assistantPrompt, prepareAssistant, type AssistantRef } from "./assistant.ts";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -150,6 +152,7 @@ export interface AccountLink {
   queue?(request: QueueRequest): Promise<QueueSnapshot>;
   elicitationHistory?(request: ElicitationHistoryRequest): Promise<ElicitationHistory>;
   branches?(request: BranchRequest): Promise<BranchSnapshot>;
+  assistant?(request: AssistantRequest): Promise<AssistantSnapshot>;
   projects?(request: ProjectRequest): Promise<ProjectSnapshot>;
   projectUsage?(request: ProjectUsageRequest): Promise<ProjectUsageResult>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
@@ -208,6 +211,7 @@ export interface PendingPrompt {
   /** Its commandId: the Mac takes it at most once, and its receipt in the log retires it. */
   readonly id: string;
   readonly text: string;
+  readonly introduceAssistant?: boolean;
   /** Frozen at submission so retries use the same command even after navigating. */
   readonly skill?: string;
   /** Files already in the account's assets, fetched by the Mac before Pi gets the prompt (RFD0030). */
@@ -269,6 +273,7 @@ export class Chat {
   /** Its conversation's rows, kept while it is on screen (RFD0040). */
   readonly feed = new ConversationFeed();
   pending: PendingPrompt[] = [];
+  introduceAssistant = false;
   history: HistoryState = { kind: "none" };
   stopping = false;
   /** A restart was asked for and the agent is not ready again yet. */
@@ -313,7 +318,7 @@ export class Chat {
 /**
  * The open chat, or a new one waiting for its first message on the open Mac, in its home folder.
  */
-export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string; coordinator?: boolean };
+export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string; coordinator?: boolean; assistant?: true };
 
 export type SendOutcome =
   | { kind: "sent" }
@@ -725,6 +730,7 @@ export class ChatWorkbench {
     if (visible === this.visible) return;
     this.visible = visible;
     if (visible && this.connection?.projects) void this.refreshProjects();
+    if (visible && this.isAssistant) void this.refreshAssistant();
     this.changed(false);
   }
 
@@ -934,6 +940,7 @@ export class ChatWorkbench {
     void this.backend.connect(this.identity.current(), {
       hosts: mine(hosts => this.listHosts(hosts)),
       sessions: mine((hostId, sessions) => this.updateSessions(hostId, sessions)),
+      assistantChanged: mine(() => { void this.refreshAssistant(); }),
       projectsReady: mine(list => this.useProjectList(list)),
       projectsChanged: mine(revision => {
         if (revision <= (this.projectSnapshot?.revision ?? -1)) return;
@@ -988,6 +995,7 @@ export class ChatWorkbench {
         const next = this.hosts.find(host => host.status === "online") ?? this.hosts[0];
         if (next) this.openMac(next.hostId);
       }
+      if (connection.assistant) void this.refreshAssistant();
       // What was open before the gap opens again from what is held.
       const opened = this.opened;
       this.opened = null;
@@ -1009,6 +1017,7 @@ export class ChatWorkbench {
   }
 
   private connectionLost(error: Error): void {
+    this.assistantReady = false;
     this.connection = null;
     this.useProjectList(null);
     if (this.projectPending) this.projectError = "Connection lost. Check the project's state before trying again.";
@@ -1063,6 +1072,92 @@ export class ChatWorkbench {
 
   private reference(host: Host): HostRef {
     return { hostId: host.hostId, hostGeneration: host.hostGeneration };
+  }
+
+  // MARK: - Account assistant
+
+  assistantSession: AssistantRef | null = null;
+  assistantReady = false;
+  assistantError: string | null = null;
+  private assistantRead = 0;
+
+  get isAssistant(): boolean {
+    const selection = this.selection;
+    return selection?.kind === "new" ? !!selection.assistant : selection?.kind === "chat"
+      && this.assistantSession?.hostId === this.openHostId && this.assistantSession.sessionId === selection.sessionId;
+  }
+
+  /** Even a first visit has a separate draft. Opening the assistant never starts an agent. */
+  openAssistant(): void {
+    this.branchFocus = undefined;
+    this.navigationRevision++;
+    this.closeOpened();
+    this.selection = { kind: "new", assistant: true };
+    this.failure = null;
+    this.assistantReady = false;
+    this.assistantError = null;
+    this.changed();
+    void this.refreshAssistant();
+  }
+
+  private async refreshAssistant(): Promise<void> {
+    const connection = this.connection;
+    if (!connection?.active || this.creatingAssistant) return;
+    const read = ++this.assistantRead;
+    const current = () => this.connection === connection && read === this.assistantRead;
+    try {
+      if (!connection.assistant) throw new Error("This server does not support Ask Axo.");
+      const { session } = await connection.assistant({ op: "get" });
+      if (!current()) return;
+      if (session && !this.sessions.get(session.hostId)?.has(session.sessionId)) {
+        // A bind notification can beat the first session listing on a different client.
+        await this.refreshHosts();
+        if (!current()) return;
+      }
+      const follow = this.isAssistant;
+      this.assistantSession = session;
+      this.refreshRecentChats();
+      this.assistantError = null;
+      this.assistantReady = true;
+      if (follow && !this.isAssistant) this.openAssistant();
+      else if (this.selection?.kind === "new" && this.selection.assistant && session) {
+        if (!this.showAssistant(session)) throw new Error("Waiting for the assistant’s machine to sync.");
+      }
+    } catch (error) {
+      if (!current()) return;
+      this.assistantReady = false;
+      this.assistantError = assistantFailure(error);
+    }
+    this.changed(false);
+  }
+
+  private showAssistant(ref: AssistantRef): boolean {
+    const session = this.sessions.get(ref.hostId)?.get(ref.sessionId);
+    if (!session || !isChat(session)) return false;
+    const draft = this.selection;
+    if (draft?.kind === "new" && draft.assistant && this.hasDraft(this.draftKey(draft))) {
+      const source = this.draftKey(draft);
+      const dest = this.draftKey({ kind: "chat", sessionId: ref.sessionId }, ref.hostId);
+      if (this.hasDraft(dest)) throw new Error("The existing assistant already has a draft.");
+      const skill = this.draftSkills.get(source);
+      if (skill && session.agent && session.agent !== "pi") throw new Error("Remove the skill to resume on another harness.");
+      if (skill) this.draftSkills.set(dest, skill);
+      const files = this.draftFiles.get(source);
+      if (files) this.draftFiles.set(dest, files);
+      this.draftFiles.delete(source);
+      this.writeDraft(dest, this.draft(draft));
+      this.writeDraft(source, "");
+    }
+    this.selectChat(ref.hostId, ref.sessionId);
+    return true;
+  }
+
+  private creatingAssistant = false;
+
+  private refreshRecentChats(): void {
+    const ref = this.assistantSession;
+    this.recentChats = recentChatList(this.hosts).filter(({ host, session }) =>
+      !ref || host.hostId !== ref.hostId || session.sessionId !== ref.sessionId);
   }
 
   // MARK: - Projects
@@ -1333,7 +1428,7 @@ export class ChatWorkbench {
       lastSeenAt: host.lastSeenAt,
       sessions: [...(this.sessions.get(host.hostId)?.values() ?? [])].sort(bySessionOrder),
     }));
-    this.recentChats = recentChatList(this.hosts);
+    this.refreshRecentChats();
     if (this.openHostId && !this.hosts.some(host => host.hostId === this.openHostId)) {
       this.openHostId = null;
       this.selection = null;
@@ -1351,7 +1446,7 @@ export class ChatWorkbench {
     if (hostId === this.openHostId) return;
     this.openHostId = hostId;
     this.branchFocus = undefined;
-    if (!this.newProjectId) this.selection = { kind: "new" };
+    if (!this.newProjectId && !(this.selection?.kind === "new" && this.selection.assistant)) this.selection = { kind: "new" };
     this.closeOpened();
     this.failure = null;
     this.changed();
@@ -1936,6 +2031,7 @@ export class ChatWorkbench {
 
   private draftKey(selection: Selection, hostId = this.openHostId): string {
     if (selection.kind === "chat") return `${hostId}/chat/${selection.sessionId}`;
+    if (selection.assistant) return "assistant";
     const scope = selection.coordinator ? "coordinator" : "new";
     return selection.projectId ? `${hostId}/${scope}/${selection.projectId}` : `${hostId}/new`;
   }
@@ -2013,7 +2109,7 @@ export class ChatWorkbench {
   }
 
   /** Adds files to the message box and uploads each to the account at once. */
-  attach(files: readonly { file: Blob; name: string }[]): void {
+  async attach(files: readonly { file: Blob; name: string }[]): Promise<void> {
     const selection = this.selection;
     if (!selection) return;
     const room = ASSET_LIMITS.attachmentsPerPrompt - this.attachments(selection).length;
@@ -2035,7 +2131,20 @@ export class ChatWorkbench {
     });
     if (!added.length) return;
     this.setAttachments([...this.attachments(selection), ...added], selection);
-    for (const attachment of added) if (attachment.state === "uploading") void this.upload(attachment);
+    await Promise.all(added.filter(attachment => attachment.state === "uploading").map(attachment => this.upload(attachment)));
+  }
+
+  /** Upload first. If the user left, edited or removed the recording, keep it a draft. */
+  async attachVoice(recording: Blob): Promise<boolean> {
+    const selection = this.selection;
+    const revision = this.navigationRevision;
+    const draft = this.draft();
+    const files = this.attachments();
+    await this.attach([{ file: recording, name: "voice-message.wav" }]);
+    const after = this.attachments();
+    return this.selection === selection && this.navigationRevision === revision && this.draft() === draft
+      && after.length === files.length + 1 && files.every((file, i) => after[i] === file)
+      && after[files.length]?.file === recording && after[files.length].state === "ready";
   }
 
   private async upload(attachment: DraftAttachment): Promise<void> {
@@ -2070,6 +2179,7 @@ export class ChatWorkbench {
 
   /** Whether what is in the box can go: words or files, and no file still on its way. */
   get canSendDraft(): boolean {
+    if (this.selection?.kind === "new" && this.selection.assistant && !this.assistantReady) return false;
     if (this.selection?.kind === "new" && this.availableCodingAgents !== null && !this.availableCodingAgents.includes(this.newChatAgent)) return false;
     const files = this.attachments();
     if (files.some(file => file.state !== "ready")) return false;
@@ -2123,21 +2233,66 @@ export class ChatWorkbench {
         if (new TextEncoder().encode(skill ? skillPrompt(skill, first) : first).length > maxMessageBytes)
           return this.report("The message and project instructions are too long together. Shorten one and try again.");
       }
-      let created: CreatedSession;
-      const prepared = this.preparedChats.get(scope);
-      try {
-        if (prepared) created = { sessionId: prepared };
-        else {
-        // Pi is left unsaid, so that a Mac older than the picker still takes the chat.
-          ({ session: created } = await connection.command("axo.remote.session.create",
-            agent === "pi" ? { target } : { target, agent }));
-          this.preparedChats.set(scope, created.sessionId);
-        }
-      } catch (error) {
-        return this.report(`Could not start the chat: ${describe(error)}`);
-      }
       const current = () => this.navigationRevision === revision && this.selection === draft
         && this.connection === connection && this.draftCatalogScope === scope && this.ready();
+      const create = async (): Promise<CreatedSession> => {
+        const prepared = this.preparedChats.get(scope);
+        if (prepared) return { sessionId: prepared };
+        // Pi is left unsaid, so that a Mac older than the picker still takes the chat.
+        const { session } = await connection.command("axo.remote.session.create",
+          agent === "pi" ? { target } : { target, agent });
+        this.preparedChats.set(scope, session.sessionId);
+        return session;
+      };
+      let created: CreatedSession;
+      if (draft.assistant) {
+        if (!connection.assistant) return this.report("This server does not support Ask Axo.");
+        const intro = assistantPrompt(text.trim());
+        if (new TextEncoder().encode(skill ? skillPrompt(skill, intro) : intro).length > maxMessageBytes)
+          return this.report("Shorten the first message to fit Axo’s assistant instructions.");
+        this.creatingAssistant = true;
+        this.assistantRead++;
+        try {
+          const { session, created: ours } = await prepareAssistant(
+            request => connection.assistant!(request), this.newId(), async () => {
+              if (!current()) throw new Error("The destination changed.");
+              return { hostId: host.hostId, sessionId: (await create()).sessionId };
+            });
+          this.preparedChats.delete(scope);
+          if (this.connection !== connection) return { kind: "failed" };
+          this.assistantSession = session;
+          this.refreshRecentChats();
+          if (!ours) {
+            if (!this.sessions.get(session.hostId)?.has(session.sessionId)) await this.refreshHosts();
+            if (!current()) return { kind: "failed" };
+            if (!this.showAssistant(session)) {
+              this.assistantReady = false;
+              return this.report("The assistant is still syncing. Your draft is saved.");
+            }
+            return this.report("Another device started Axo. Review your draft and send it here.");
+          }
+          created = { sessionId: session.sessionId };
+          this.chat(created.sessionId).introduceAssistant = true;
+        } catch (error) {
+          if (!current()) return { kind: "failed" };
+          return this.report(assistantFailure(error));
+        } finally {
+          this.creatingAssistant = false;
+          if (!this.assistantSession || !this.assistantReady ||
+              (this.selection?.kind === "new" && this.selection.assistant && !current())) void this.refreshAssistant();
+        }
+        if (current() && (text !== this.draft(draft) || skill !== this.draftSkill)) {
+          this.addCreatedSession(host, created, agent);
+          this.showAssistant(this.assistantSession);
+          return this.report("Your draft changed. Review it and send again.");
+        }
+      } else {
+        try {
+          created = await create();
+        } catch (error) {
+          return this.report(`Could not start the chat: ${describe(error)}`);
+        }
+      }
       if (!current()) return { kind: "failed" };
       if (project && snapshot) {
         const ref = { hostId: host.hostId, sessionId: created.sessionId };
@@ -2338,13 +2493,23 @@ export class ChatWorkbench {
       return { kind: "sent" };
     }
     const chat = this.chat(selection.sessionId);
-    const pending: PendingPrompt = { id: this.newId(), text, ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
+    const introduceAssistant = this.isAssistant && (chat.introduceAssistant
+      || (this.selectedSession?.lastMessageAt == null && chat.transcript?.messages.length === 0 && !chat.pending.length));
+    if (introduceAssistant) {
+      const intro = assistantPrompt(text);
+      if (new TextEncoder().encode(skill ? skillPrompt(skill, intro) : intro).length > maxMessageBytes)
+        return this.report("Shorten the first message to fit Axo’s assistant instructions.");
+      chat.introduceAssistant = false;
+    }
+    const pending: PendingPrompt = { id: this.newId(), text, ...(introduceAssistant ? { introduceAssistant } : {}),
+      ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
     const key = this.draftKey(selection);
     chat.pending = [...chat.pending, pending];
     this.setDraft("", selection);
     this.setAttachments([], selection);
     const outcome = await this.deliver(host, selection.sessionId, pending);
     if (outcome.kind === "failed") {
+      if (introduceAssistant) chat.introduceAssistant = true;
       // Refused on its first try: nothing ran, so the words and files come back to the box.
       chat.pending = chat.pending.filter(candidate => candidate.id !== pending.id);
       // A host switch during delivery must not redirect the failed draft or its instructions.
@@ -2457,9 +2622,10 @@ export class ChatWorkbench {
   private async deliver(host: Host, sessionId: string, pending: PendingPrompt, attempt = 0): Promise<SendOutcome> {
     let outcome: SendOutcome;
     try {
+      const text = pending.introduceAssistant ? assistantPrompt(pending.text) : pending.text;
       const params = {
         target: this.reference(host), sessionId, commandId: pending.id,
-        text: pending.skill ? skillPrompt(pending.skill, pending.text) : pending.text,
+        text: pending.skill ? skillPrompt(pending.skill, text) : text,
         ...(pending.attachments.length ? { attachments: [...pending.attachments] } : {}),
       };
       // A follow-up goes without a delivery, as Macs before RFD0033 take it.
@@ -2655,6 +2821,7 @@ export class ChatWorkbench {
 
   get draftCatalogScope(): string {
     const scope = `${this.agentHostKey}/${this.newChatAgent}`;
+    if (this.selection?.kind === "new" && this.selection.assistant) return `${scope}/assistant`;
     if (this.selection?.kind === "new" && this.selection.coordinator) return `${scope}/coordinator/${this.newProjectId}`;
     return this.newProjectId ? `${scope}/${this.newProjectId}` : scope;
   }

@@ -10,6 +10,9 @@ final class AxoCompanion {
   private let catalogSync: TerminalCatalogSync?
   private var observations: [ObservationLoop] = []
 
+  func installAssistantShortcut() { AssistantShortcut.shared.install(bubbles) }
+  func askAxo() { bubbles.askAxo() }
+
   init(
     sessions: SessionsModel,
     daemonIsRunning: @escaping @MainActor () -> Bool,

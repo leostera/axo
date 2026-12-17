@@ -4,6 +4,7 @@ import { hostPairingCreateResultSchema } from "@axo/protocol/v1";
 import { AxoMascot } from "../axo-mascot.tsx";
 import { Conversation } from "./conversation.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
+import { installAssistantVoice } from "./assistant-voice.ts";
 import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
 import { chatList, ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
@@ -20,7 +21,7 @@ import { projectSearch } from "./project-search.ts";
 import { ProjectWorkspace } from "./project-workspace.tsx";
 import { ProjectsPage } from "./projects-page.tsx";
 import { SessionsPage } from "./sessions-page.tsx";
-import { followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type ProjectView, type SettingsRoute } from "./route.ts";
+import { assistantPath, followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type ProjectView, type SettingsRoute } from "./route.ts";
 import {
   agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
@@ -87,6 +88,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
   const initialNavigation = useRef(workbench.navigationRevision);
 
   const follow = useCallback((route: ChatRoute) => {
+    if (route.kind === "assistant") return workbench.openAssistant();
     const host = route.kind === "chat" ? workbench.hosts.find(candidate => candidate.hostId === route.hostId) : undefined;
     if (route.kind === "chat" && host) {
       const split = /^#at-(\d{1,10})$/.exec(window.location.hash);
@@ -98,7 +100,8 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
   // What is on screen, in the URL. The first listing of the Macs opens the chat the URL names, if
   // it is still there; until then the URL waits to be read.
   const cursor = workbench.selection?.kind === "chat" ? workbench.branchFocus?.cursor : undefined;
-  const path = workbench.newProjectId ? projectPath(basePath, workbench.newProjectId) + "new"
+  const path = workbench.isAssistant ? assistantPath(basePath)
+    : workbench.newProjectId ? projectPath(basePath, workbench.newProjectId) + "new"
     : routePath(basePath, workbench.openHostId, workbench.selection) + (typeof cursor === "number" ? "#at-" + cursor : "");
   // Resolve the destination before paint, so live readiness cannot expose Send on an old route.
   useLayoutEffect(() => {
@@ -107,7 +110,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
     if (pageOpen || workbench.navigationRevision !== initialNavigation.current) initial.current = null;
     if (!["loaded", "cached"].includes(workbench.hostsPhase) || pageOpen) return;
     const route = initial.current;
-    if (route?.kind === "new" && route.projectId) {
+    if (route?.kind === "assistant" || (route?.kind === "new" && route.projectId)) {
       initial.current = null;
       follow(route);
       return;
@@ -190,6 +193,15 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     else if (parseSettingsRoute(basePath, window.location.pathname)) window.history.replaceState(null, "", basePath);
   }, []);
   const followChat = useChatRoute(workbench, basePath, settings !== null || directory !== null);
+  const voiceBlocked = useRef(true);
+  useLayoutEffect(() => {
+    voiceBlocked.current = !!(directory || sheet || settings || action || (!wide && layer !== "conversation"));
+  });
+  const assistantOpen = workbench.isAssistant;
+  useEffect(() => {
+    if (assistantOpen) return installAssistantVoice(workbench, basePath,
+      () => voiceBlocked.current || !!dictation?.voice.isBusy);
+  }, [workbench, basePath, assistantOpen, dictation]);
   useEffect(() => {
     const onPopState = () => {
       const { pathname } = window.location;
@@ -300,6 +312,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     workbench.newChat();
     show("conversation");
   }, [workbench, show]);
+  const handleAssistant = useCallback(() => {
+    setDirectory(null);
+    workbench.openAssistant();
+    show("conversation");
+  }, [workbench, show]);
   const openMac = (hostId: string) => {
     setSheet(null);
     setDirectory(null);
@@ -321,6 +338,13 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
   const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
   const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
+  const assistant = useMemo(() => {
+    const ref = workbench.assistantSession;
+    if (!ref) return null;
+    const host = workbench.hosts.find(h => h.hostId === ref.hostId);
+    const session = host?.sessions.find(s => s.sessionId === ref.sessionId);
+    return host && session && isChat(session) ? { host, session } : null;
+  }, [workbench.hosts, workbench.assistantSession]);
 
   const pageProps = {
     workbench, basePath, asking, wide, onSelect: handleSelectChat, onAction: handleAction,
@@ -339,6 +363,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
       <div className={stackClass} inert={settings !== null}>
         <div id="chat-sidebar" className="layer layer-chats" inert={sidebar?.collapsed ?? (layer !== "chats")}>
           <ChatsPanel
+            assistant={assistant} assistantOpen={!directory && workbench.isAssistant}
+            assistantHref={assistantPath(basePath)} onAssistant={handleAssistant}
             sessionsOpen={directory?.kind === "sessions"} projectsOpen={directory?.kind === "projects"}
             sessionsHref={sessionsPath(basePath)}
             onShowAll={openSessions}
@@ -413,9 +439,14 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 // MARK: - Chats
 
 const ChatsPanel = memo(function ChatsPanel({
+  assistant, assistantOpen, assistantHref, onAssistant,
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, navigationEnabled,
   onSelect, onAction, onNewChat, profile, onMachines, onApps, onSearch, onSettings, sessionsOpen, projectsOpen, sessionsHref, onShowAll,
 }: {
+  assistant: ChatMenuEntry | null;
+  assistantOpen: boolean;
+  assistantHref: string;
+  onAssistant: () => void;
   navigationEnabled: boolean;
   sessionsOpen: boolean;
   projectsOpen: boolean;
@@ -448,6 +479,11 @@ const ChatsPanel = memo(function ChatsPanel({
     [openHostId, selectedSessionId],
   );
   const pageVisible = usePageVisible();
+  const store = useChatListStore();
+  const withAssistant = useMemo(() => assistant ? [assistant, ...entries] : entries, [assistant, entries]);
+  useEffect(() => {
+    if (assistant && assistantOpen && pageVisible) store.markSeen(assistant, Date.now());
+  }, [assistant, assistantOpen, pageVisible, store]);
   const email = profile?.email?.trim();
   const accountName = profile?.name?.trim() || email;
   return (
@@ -456,10 +492,21 @@ const ChatsPanel = memo(function ChatsPanel({
         <AxoMascot className="header-mascot" loading={hostsPhase === "loading"} />
         <span className="wordmark" aria-hidden="true">Axo</span>
         <span className="spacer" />
-        <MarkAllRead entries={entries} />
+        <MarkAllRead entries={withAssistant} />
         <HideSidebar />
       </header>
       <div className="chat-actions">
+        <a href={assistantHref} aria-current={assistantOpen ? "page" : undefined}
+          onClick={event => {
+            if (!followInApp(event.nativeEvent)) return;
+            event.preventDefault();
+            onAssistant();
+          }}>
+          <Icon name="axo" /> Ask Axo
+          {assistant && <span className="assistant-marker">
+            <SessionMarker activity={sessionActivity(assistant, asking)} unread={store.seen.isUnseen(assistant)} />
+          </span>}
+        </a>
         <button onClick={onNewChat} aria-label="New chat" aria-keyshortcuts="Meta+k Control+k">
           <Icon name="compose" /> New chat
           <kbd className="wide-only" aria-hidden="true">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"}</kbd>
@@ -668,11 +715,11 @@ function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; a
       </header>
       <div className="panel-scroll">
         <AxoMascot className="info-mascot" loading={Boolean(activity?.working && !restarting)} />
-        <h2 className="info-title">{[session?.emoji, chatTitle(session)].filter(Boolean).join(" ")}</h2>
+        <h2 className="info-title">{workbench.isAssistant ? "Axo assistant" : [session?.emoji, chatTitle(session)].filter(Boolean).join(" ")}</h2>
         <p className="info-subtitle">{subtitle}</p>
         {session && host && activity ? (
           <dl className="facts">
-            {target && <div><dt>Project</dt><dd className="info-project">
+            {target && !workbench.isAssistant && <div><dt>Project</dt><dd className="info-project">
               {project && <ProjectLink project={project} />}
               <button className="plain-icon-button" onClick={() => projects.move([target])} aria-label="Move to project" title="Move to project">
                 {project ? <Icon name="pencil" size={14} /> : "Add to project"}

@@ -408,6 +408,10 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
         reply({ hosts: [clientHost, studioHost], sessions });
         return;
       }
+      if (call.method === "axo.client.assistant" && call.params.op === "get") {
+        reply({ session: null, claimed: false });
+        return;
+      }
       if (call.method === "axo.client.session.open") {
         methods.push(call.method);
         const lines = transcripts.get(call.params.sessionId) ?? [];
@@ -1426,6 +1430,25 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: "Settings" }).click();
     await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Sign out" }).click();
     await expect(page.getByRole("link", { name: "Continue with Cloudflare" }));
+
+    // A first visit from the Mac bubble signs in and returns to the assistant. The ordinary
+    // account settings, including sign-out, must remain reachable in its narrow web view.
+    await page.route("**/api/auth/cloudflare/start", route => {
+      authenticated = true;
+      return route.fulfill({ status: 302, headers: { location: appUrl + "/app" } });
+    });
+    await page.setViewportSize({ width: 428, height: 620 });
+    const bubbleUrl = appUrl + "/app/assistant?surface=bubble";
+    await page.goto(bubbleUrl);
+    await page.getByRole("link", { name: "Continue with Cloudflare" }).click();
+    await expect(page.getByRole("heading", { name: "Axo assistant" }));
+    await expect(page.getByText("Assistant instructions included with your first message"));
+    assert.equal(page.url(), bubbleUrl);
+    await shot("assistant-bubble");
+    await page.getByRole("button", { name: "Chats menu" }).click();
+    await settingsButton.click();
+    await expect(preferences.getByRole("button", { name: "Sign out" }));
+
     assert.deepEqual(context.pageErrors, []);
     assert.ok(!methods.some((method) => method.startsWith("axo.remote.terminal")), "the browser follows chats, not terminals");
   } finally {

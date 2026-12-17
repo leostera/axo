@@ -1,4 +1,5 @@
 import type { ProjectUsageOutcome } from "./project-usage";
+import type { AssistantOutcome } from "./assistant-store";
 import type { ProjectOutcome } from "./project-store";
 import { DurableObject } from "cloudflare:workers";
 import { ElicitationReplay } from "./elicitation-replay";
@@ -7,6 +8,7 @@ import { json } from "./auth/account-access";
 import { leaseFrom, signInLeaseMs, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
 import {
   CLIENT_METHODS,
+  ASSISTANT_METHOD, ASSISTANT_CHANGED, assistantRequestSchema, type AssistantRequest,
   PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD,
   PROJECTS_CHANGED,
   PROJECT_USAGE_METHOD,
@@ -95,7 +97,7 @@ function peerHostOf(clientId: string): string | null {
 /** What a protocol 3 client asks of its account socket (RFD0032). */
 const PROTOCOL_3_METHODS = new Set<string>([
   CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost,
-  PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD,
+  ASSISTANT_METHOD, PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD,
 ]);
 
 /** Frames a client may send per second; acknowledgements count. */
@@ -118,6 +120,7 @@ const attachmentSchema = z.object({
    * projects. The client opens a socket on each HostDO for its sessions.
    */
   protocol: z.union([z.literal(2), z.literal(3)]).default(2),
+  assistant: z.boolean().optional(),
   projects: z.boolean().optional(),
 }).strict();
 type Attachment = z.infer<typeof attachmentSchema>;
@@ -135,6 +138,7 @@ type OpenRow = { session_id: string; host_id: string; epoch: number | null; sent
 type AccountStub = {
   clientHosts(clientDO?: string): Promise<Array<Omit<ClientHost, "online">>>;
   unfollow(clientDO: string): Promise<void>;
+  assistantRequest(request: AssistantRequest, signIn: SignIn): Promise<AssistantOutcome>;
   projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
   projectUsage(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
   renameHost(hostId: string, name: string): Promise<string | null>;
@@ -331,6 +335,14 @@ export class AxoClientDO extends DurableObject<Env> {
     return true;
   }
 
+  async assistantChanged(): Promise<void> {
+    const socket = await this.signedInSocket();
+    if (!socket) return;
+    const peer = this.peer(socket);
+    if (peer?.assistant && peer.signIn?.kind === "session" && this.isPerson())
+      this.send(socket, { jsonrpc: "2.0", method: ASSISTANT_CHANGED, params: {} });
+  }
+
   /** Only a person who opened the directory on this connection opts in to notices. */
   async projectsChanged(revision: number): Promise<void> {
     const socket = await this.signedInSocket();
@@ -500,6 +512,18 @@ export class AxoClientDO extends DurableObject<Env> {
           this.heads.delete(open.session_id);
           if (this.host(open.host_id)) await this.hostStub(open.host_id).unwatch(this.name(), open.session_id).catch(() => undefined);
           return null;
+        }
+        case ASSISTANT_METHOD: {
+          if (!this.isPerson() || peer.signIn?.kind !== "session")
+            return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can open the account assistant.");
+          const params = assistantRequestSchema.safeParse(call.params);
+          if (!params.success || call.id === undefined) return failure(id, -32602, "Invalid assistant request.");
+          const outcome = await this.account().assistantRequest(params.data, peer.signIn)
+            .catch(() => ({ error: { code: -32004, message: "Could not confirm the assistant session. Try again." } }));
+          if ("error" in outcome) return failure(id, outcome.error.code, outcome.error.message);
+          const current = this.peer(socket);
+          if (current && !current.assistant) socket.serializeAttachment({ ...current, assistant: true });
+          return success(id, outcome.result);
         }
         case PROJECT_USAGE_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session")

@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { ELICITATION_HISTORY_METHOD, elicitationHistoryRequestSchema, elicitationHistorySchema } from "@axo/protocol";
 import { PROJECT_USAGE_METHOD, projectUsageRequestSchema, projectUsageResultSchema } from "@axo/protocol";
 import { PROJECTS_METHOD, PROJECTS_CHANGED, PROJECT_CONFLICT, projectRequestSchema, BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
+import { ASSISTANT_METHOD, ASSISTANT_CHANGED, ASSISTANT_CONFLICT, assistantRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
 import { chromium } from "playwright-core";
@@ -51,6 +52,7 @@ export async function freePort() {
  */
 export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], projectUsage } = {}) {
   const projectState = { revision: 0, projects };
+  const assistant = { session: null, lease: null };
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
   const uploads = fakeAssetUploads();
   const modelSets = [];
@@ -142,6 +144,23 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         reply({ hosts: listedHosts, sessions });
         for (const elicitation of requests.values()) socket.send(JSON.stringify({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation } }));
         return;
+      }
+      if (call.method === ASSISTANT_METHOD) {
+        const request = assistantRequestSchema.parse(call.params);
+        const conflict = () => socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id,
+          error: { code: ASSISTANT_CONFLICT, message: "Already claimed" } }));
+        if (request.op === "claim" && !assistant.session) {
+          if (assistant.lease && request.token !== assistant.lease) return conflict();
+          assistant.lease = request.token;
+        }
+        if (request.op === "release" && assistant.lease === request.token) assistant.lease = null;
+        if (request.op === "bind") {
+          if (request.token !== assistant.lease) return conflict();
+          assistant.session = { hostId: request.hostId, sessionId: request.sessionId };
+          assistant.lease = null;
+          send(ASSISTANT_CHANGED, {});
+        }
+        return reply({ session: assistant.session, claimed: request.op === "claim" && assistant.lease === request.token });
       }
       if (call.method === ELICITATION_HISTORY_METHOD) {
         const request = elicitationHistoryRequestSchema.parse(call.params);
@@ -270,7 +289,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     });
   });
   return {
-    http, wss, modelSets, prompts, answers, uploads, projectState,
+    http, wss, modelSets, prompts, answers, uploads, projectState, assistant,
     skipNextPromptReply() { skipPromptReply = true; },
     holdAnswers() { holdAnswers = true; },
     releaseAnswers() { holdAnswers = false; for (const reply of answerReplies.splice(0)) reply(); },

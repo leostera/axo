@@ -3,7 +3,7 @@ import type { ToolActivity, ToolKind } from "./transcript.ts";
 
 /** The few symbols the chat uses, drawn after their SF Symbols counterparts on the phone. */
 export type IconName =
-  | "chart" | "orbit" | "cube" | "bolt" | "layers" | "sidebar"
+  | "axo" | "chart" | "orbit" | "cube" | "bolt" | "layers" | "sidebar"
   | "database" | "cpu" | "network" | "globe" | "flask" | "shield" | "book" | "rocket" | "star" | "smile"
   | "branch" | "origin" | "northEast" | "history" | "backtrack"
   | "queued" | "grip" | "steer" | "trash"
@@ -14,6 +14,7 @@ export type IconName =
   | "bell" | "macStudio" | "macMini" | "desktop" | "tower" | "linux" | "windows";
 
 const paths: Record<IconName, string> = {
+  axo: "M4.5 14C4.5 9.5 7.8 6.5 12 6.5S19.5 9.5 19.5 14Q19.5 18 12 18T4.5 14ZM8.5 13v.2m7-.2v.2m-4.5.8q1 .5 2 0M6.7 8.5 3 5M5 11l-4-1M4.5 14l-3 1m15.8-6.5L21 5m-2 6 4-1m-3.5 4 3 1",
   database: "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0Zm0 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
   cpu: "M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM9 9h6v6H9ZM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
   network: "M9 3h6v5H9zM2 16h6v5H2zm14 0h6v5h-6zM12 8v4m-7 4v-4h14v4",

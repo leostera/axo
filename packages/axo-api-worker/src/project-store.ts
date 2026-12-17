@@ -40,6 +40,11 @@ export class ProjectStore {
       "SELECT host_id, session_id FROM project_coordinators WHERE project_id=?", id).toArray()[0];
   }
 
+  hasSession(ref: ProjectRef): boolean {
+    return this.sql.exec("SELECT 1 FROM project_sessions WHERE host_id=? AND session_id=?",
+      ref.hostId, ref.sessionId).toArray().length > 0;
+  }
+
   /** One membership lookup per batch or fork family, including versions on other hosts. */
   membersWithin(projectId: string, refs: ProjectRef[]): Set<string> {
     const members = new Set<string>();

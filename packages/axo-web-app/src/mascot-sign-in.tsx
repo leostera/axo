@@ -5,13 +5,14 @@ import { AxoMascot, type AxoMascotHandle } from "./axo-mascot";
 const COVER_BEFORE_LEAVING_MS = 450;
 
 /** Axo, and the way in. */
-export function MascotSignIn({ signInUrl, status, error }: { signInUrl: string; status?: string; error?: string | null }) {
+export function MascotSignIn({ signInUrl, status, error, onSignIn }: { signInUrl: string; status?: string; error?: string | null; onSignIn?: () => void }) {
   const mascot = useRef<AxoMascotHandle>(null);
 
   // No peeking while you sign in.
   const signIn = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
+    onSignIn?.();
     mascot.current?.cover(true);
     window.setTimeout(() => window.location.assign(signInUrl), COVER_BEFORE_LEAVING_MS);
   };

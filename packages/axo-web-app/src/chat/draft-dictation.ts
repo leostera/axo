@@ -65,6 +65,14 @@ export class DraftDictation {
     const draft = workbench.appendToDraft(origin.key, text => appendTranscript(text, transcript.text));
     const agentReady = workbench.selection?.kind !== "new"
       || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
+    if (transcript.recording) {
+      if (origin.left || workbench.selectedDraftKey !== origin.key) return;
+      void workbench.attachVoice(transcript.recording).then(ready => {
+        if (ready && agentReady && transcript.delivery === "send" && workbench.canSendToSelection
+          && encoder.encode(draft).length <= maxMessageBytes) void workbench.send();
+      });
+      return;
+    }
     if (transcript.delivery === "send" && !origin.left && workbench.selectedDraftKey === origin.key
       && workbench.canSendToSelection && agentReady && encoder.encode(draft).length <= maxMessageBytes) {
       void workbench.send();

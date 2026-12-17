@@ -15,6 +15,7 @@ export type VoiceSetupProgress = Extract<VoiceState, { kind: "downloading" | "lo
 export interface VoiceTranscript {
   readonly text: string;
   readonly delivery: VoiceDelivery;
+  readonly recording?: Blob;
 }
 
 export function appendTranscript(draft: string, text: string): string {
@@ -26,7 +27,7 @@ export interface DictationEngine {
   readonly audioLevel: number;
   prepare(download: boolean, progress: (state: VoiceSetupProgress) => void): Promise<"ready" | "needsDownload">;
   start(interrupted: (message: string) => void, timeLimit: () => void, preview: (text: string) => void): Promise<void>;
-  finish(): Promise<string>;
+  finish(includeAudio?: boolean): Promise<string | { text: string; recording: Blob }>;
   cancel(): void;
 }
 
@@ -39,6 +40,7 @@ export const voiceMessages = {
 export class VoicePrompt {
   state: VoiceState = { kind: "idle" };
   transcript: VoiceTranscript | null = null;
+  includeAudio = false;
   preview = "";
   version = 0;
   private readonly listeners = new Set<() => void>();
@@ -76,6 +78,7 @@ export class VoicePrompt {
   async start(download = false): Promise<void> {
     if (this.isBusy || (download && this.state.kind !== "needsDownload")) return;
     this.transcript = null;
+    this.includeAudio = false;
     const current = ++this.generation;
     this.set(download ? { kind: "downloading", percent: 0 } : { kind: "checking" });
     try {
@@ -106,10 +109,11 @@ export class VoicePrompt {
     this.preview = "";
     this.set({ kind: "finishing" });
     try {
-      const text = (await this.engine.finish()).trim();
+      const result = await this.engine.finish(this.includeAudio);
+      const text = (typeof result === "string" ? result : result.text).trim();
       if (current !== this.generation) return;
       if (!text) return this.set({ kind: "failed", message: voiceMessages.noSpeech });
-      this.transcript = { text, delivery };
+      this.transcript = { text, delivery, ...(typeof result === "string" ? {} : { recording: result.recording }) };
       this.set({ kind: "idle" });
     } catch (error) {
       this.fail(error, current);

@@ -32,6 +32,7 @@ struct AxoApp<Launch: AxoLaunchMode>: App {
       daemonUnreachable: environment.daemonUnreachable)
     let startsDaemon = environment.startsDaemon
     if startsDaemon {
+      companion.installAssistantShortcut()
       let questions = environment.sessions.elicitations
       questions.pendingChanged = { ElicitationNotifications.shared.update($0) }
       ElicitationNotifications.shared.expired = { [weak questions] ids in questions?.expire(ids) }
@@ -54,6 +55,7 @@ struct AxoApp<Launch: AxoLaunchMode>: App {
     MenuBarExtra {
       AxoMenu(
         daemon: daemon, sessions: sessions, elicitations: sessions.elicitations,
+        askAxo: companion.askAxo,
         settingsSection: $settingsSection)
     } label: {
       AxoMenuBarLabel(
@@ -141,6 +143,7 @@ private struct AxoMenu: View {
   var daemon: DaemonController
   var sessions: SessionsModel
   var elicitations: ElicitationsModel
+  let askAxo: () -> Void
   @Binding var settingsSection: SettingsSection
 
   var body: some View {
@@ -178,6 +181,7 @@ private struct AxoMenu: View {
 
     Divider()
 
+    Button("Ask Axo") { DispatchQueue.main.async { askAxo() } }
     Button("Sessions…  ⌥Space") { showPanel() }
     Button("New Session") { sessions.startSession(named: nil) }
     Button("Show Axo Bubble") { FloatingAxos.shared.floatBubble() }

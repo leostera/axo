@@ -504,7 +504,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "axo-agent"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "atxf",
  "axo-protocol",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "axo-apps"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-ipc",
  "axo-protocol",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "axo-assets"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-ipc",
  "axo-protocol",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "axo-cli"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-client",
  "axo-ipc",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "axo-client"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-protocol",
  "serde",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "axo-computer"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-protocol",
  "core-foundation",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "axo-computer-use"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-computer",
  "axo-ipc",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "axo-ipc"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-protocol",
  "core-foundation",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "axo-managed-agents"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "loom",
  "serde",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "axo-protocol"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "axo-pty"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-vt",
  "libc",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "axo-questions"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-ipc",
  "axo-protocol",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "axo-relay"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-agent",
  "axo-ipc",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "axo-seal"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-protocol",
  "hpke",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "axo-server"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-agent",
  "axo-apps",
@@ -755,14 +755,14 @@ dependencies = [
 
 [[package]]
 name = "axo-signin"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "axo-store"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-agent",
  "axo-managed-agents",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "axo-sudo"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "libc",
  "serde",
@@ -788,11 +788,11 @@ dependencies = [
 
 [[package]]
 name = "axo-vt"
-version = "0.125.0"
+version = "0.126.0"
 
 [[package]]
 name = "axod"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "axo-protocol",
  "axo-server",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "axod-loadtest"
-version = "0.125.0"
+version = "0.126.0"
 dependencies = [
  "clap",
  "libc",

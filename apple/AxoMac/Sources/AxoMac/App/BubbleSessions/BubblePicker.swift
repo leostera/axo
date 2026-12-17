@@ -4,6 +4,7 @@ import SwiftUI
 
 struct BubblePicker: View {
   let sessions: SessionsModel
+  let askAxo: () -> Void
   let select: (SessionID, String) -> Void
   let create: (String, @escaping (String) -> Void) -> Void
   let dismiss: () -> Void
@@ -22,7 +23,16 @@ struct BubblePicker: View {
   var body: some View {
     let route = BubbleRoute(query, sessions: sessions.sessions)
     VStack(alignment: .leading, spacing: 10) {
-      Text("Where to?").font(.system(size: 23, weight: .bold, design: .rounded))
+      HStack {
+        Text("Where to?").font(.system(size: 23, weight: .bold, design: .rounded))
+        Spacer()
+        Button(action: askAxo) {
+          Label("Ask Axo", systemImage: "bubble.left.and.text.bubble.right")
+        }
+        .buttonStyle(.bordered)
+        .disabled(recording || creating)
+        .help("Open your assistant across projects")
+      }
       HStack(spacing: 10) {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
         TextField("Find a session or start a new task", text: $query)

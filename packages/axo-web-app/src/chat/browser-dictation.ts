@@ -1,4 +1,5 @@
 import captureUrl from "./dictation-capture.js?url&no-inline";
+import { encodeVoiceRecording } from "./voice-recording.ts";
 import { dictationSampleRate, maxDictationSamples, modelAssets, parakeetCacheName, type ModelReply, type ModelRequest } from "./parakeet-assets.ts";
 import { voiceMessages, type DictationEngine, type VoiceSetupProgress } from "./voice.ts";
 
@@ -108,7 +109,7 @@ export class BrowserDictation implements DictationEngine {
     this.preview = preview;
   }
 
-  async finish(): Promise<string> {
+  async finish(includeAudio = false): Promise<string | { text: string; recording: Blob }> {
     const capture = this.capture;
     if (!capture) return "";
     // finish() closes preview admission synchronously, before flushing the last
@@ -121,8 +122,11 @@ export class BrowserDictation implements DictationEngine {
     }
     if (this.capture !== capture) return "";
     this.capture = null;
+    // postMessage transfers the PCM buffer to the worker. Encode only by explicit request.
+    const recording = includeAudio && pcm.length ? encodeVoiceRecording(pcm) : null;
     const reply = await this.request({ kind: "transcribe", pcm });
-    return reply.kind === "transcript" ? reply.text : "";
+    const text = reply.kind === "transcript" ? reply.text : "";
+    return recording ? { text, recording } : text;
   }
 
   cancel(): void {

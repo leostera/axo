@@ -16,6 +16,8 @@ struct GeneralSettingsView: View {
       AppUpdateSettingsSection(automatic: upgrades.automatic, canCheck: upgrades.phase == .idle,
         setEnabled: upgrades.setAutomaticUpdates, check: { upgrades.checkForUpdates() })
 
+      AssistantShortcutSettings()
+
       Section("Power") {
         Toggle(
           "Prevent sleep while Axo is running",
@@ -73,5 +75,38 @@ struct GeneralSettingsView: View {
     .formStyle(.grouped)
     .scrollIndicators(.visible)
     .scrollIndicatorsFlash(onAppear: true)
+  }
+}
+
+private struct AssistantShortcutSettings: View {
+  private let shortcut = AssistantShortcut.shared
+  @AppStorage(AxoPreferenceKey.assistantAttachVoice) private var attachVoice = true
+
+  var body: some View {
+    Section("Ask Axo") {
+      Picker("Hold to talk", selection: Binding(get: { shortcut.key }, set: shortcut.setKey)) {
+        ForEach(AssistantTalkKey.allCases, id: \.self) { key in
+          Text(key.title).tag(key)
+        }
+      }
+      if shortcut.key != .off {
+        Text("Hold the key by itself to talk. Release to send to your assistant, or press Escape to cancel.")
+          .font(.caption).foregroundStyle(.secondary)
+        Toggle("Include voice recording", isOn: $attachVoice)
+        Text(attachVoice
+          ? "The assistant session saves your recording as an attachment alongside the transcript. Audio support depends on the model."
+          : "Only the transcript is sent to your assistant.")
+          .font(.caption).foregroundStyle(.secondary)
+        if !shortcut.global {
+          LabeledContent {
+            Button("Enable Input Monitoring…") { shortcut.requestAccess() }
+          } label: {
+            Text("Only active in Axo")
+            Text("Allow Axo in Input Monitoring to use the shortcut in other apps.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
+        }
+      }
+    }
   }
 }

@@ -4,6 +4,11 @@ import Foundation
 /// Daemon registration keys live in `DaemonPreferenceKey` and must not overlap these.
 enum AxoPreferenceKey {
   static let sidebarIsCollapsed = "terminalSidebarIsCollapsed.v2"
+  static let assistantTalkKey = "assistant.talkKey.v1"
+  static let assistantAttachVoice = "assistantAttachVoice"
+  static var includesVoiceRecording: Bool {
+    UserDefaults.standard.object(forKey: assistantAttachVoice) as? Bool ?? true
+  }
   static let zenMode = "terminalZenMode.v1"
   static let selectedSession = "terminalSelectedSession.v1"
   static let automaticPiRestart = "agent.autoRestartUnavailablePi.v1"
@@ -28,7 +33,8 @@ enum AxoPreferenceKey {
   static let setupAcknowledgedIssues = "setup.acknowledgedIssues.v1"
 
   static let all = [
-    sidebarIsCollapsed, zenMode, selectedSession, automaticPiRestart, appearanceTheme, scrollSensitivity,
+    sidebarIsCollapsed, assistantTalkKey, assistantAttachVoice, zenMode, selectedSession,
+    automaticPiRestart, appearanceTheme, scrollSensitivity,
     preventSystemSleep, sidebarMacs, pinnedSessions, seenSessions, seenSessionsBaseline,
     sidebarGrouping, developerToolsPromptDeclined, cliCommandSetupOffered,
     setupPresented, setupCompleted, setupAcknowledgedIssues,

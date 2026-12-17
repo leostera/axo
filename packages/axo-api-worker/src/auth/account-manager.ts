@@ -1,4 +1,6 @@
-import { BranchStore, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
+import { AssistantStore, type AssistantOutcome } from "../assistant-store";
+import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
+import { BranchStore, sameSession, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
 import { ProjectStore, type ProjectOutcome } from "../project-store";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type ProjectRequest, type ProjectUsageRequest, type SessionUsage } from "@axo/protocol";
 import { sessionDOName, type SessionBinding } from "../session-store";
@@ -49,13 +51,18 @@ type AccountHostRow = {
 const MAX_SESSIONS = 20;
 const MAX_PENDING_LOGIN_CODES = 10;
 type HostStub = {
+  assistantSessionState(sessionId: string): Promise<"active" | "archived" | "unavailable" | "unknown">;
   hasProjectSessions(ids: string[], promoting: boolean): Promise<boolean>;
   disconnect(): Promise<void>;
   renamed(label: string): Promise<void>;
   presenceOf(): Promise<{ online: boolean; hostGeneration: string | null }>;
   callHost(request: { method: string; params: unknown; deadlineMs: number }): Promise<CallOutcome>;
 };
-type ClientStub = { hostsChanged(): Promise<boolean>; projectsChanged(revision: number): Promise<void> };
+type ClientStub = {
+  hostsChanged(): Promise<boolean>;
+  projectsChanged(revision: number): Promise<void>;
+  assistantChanged(): Promise<void>;
+};
 
 /** What kind of Mac it said it is, if it has said and it still reads as one. */
 function modelOf(row: AccountHostRow): { model?: HostModel } {
@@ -93,6 +100,37 @@ export class AxoAccountManager extends DurableObject<Env> {
   private readonly shares: AccountShares;
   private readonly branches: BranchStore;
   private readonly projects: ProjectStore;
+  private readonly assistant: AssistantStore;
+
+  async assistantRequest(request: AssistantRequest, signIn: SignIn): Promise<AssistantOutcome> {
+    const invalid = { error: { code: -32602, message: "Choose an active session outside any project." } };
+    const person = () => signIn.kind === "session" && this.verifySession([signIn.digest], Date.now())?.scope === null;
+    if (!person()) return invalid;
+    if (request.op === "bind") {
+      if (!this.activeHost(request.hostId)) return invalid;
+      const state = await this.hostDO(request.hostId)!.assistantSessionState(request.sessionId);
+      if (!person() || !this.activeHost(request.hostId) || this.projects.hasSession(request)) return invalid;
+      // A lost bind reply may be retried after the host evicted its recent-create cache.
+      // An already confirmed binding survives until an explicit archive or revocation.
+      const prior = this.assistant.current();
+      if (state !== "archived" && prior && sameSession(prior, request)) return { result: { session: prior, claimed: false } };
+      if (state === "unknown")
+        return { error: { code: ASSISTANT_SESSION_PENDING, message: "Waiting for the assistant session to sync." } };
+      if (state !== "active") return invalid;
+      const outcome = this.assistant.bind(request);
+      if ("result" in outcome) this.assistantChanged();
+      return outcome;
+    }
+    const current = this.assistant.current();
+    if (current && request.op !== "release") {
+      // A missing index row or a dropped connection does not retire the assistant.
+      // A branch replacement may have changed the reference while this read was in flight.
+      const state = await this.hostDO(current.hostId)!.assistantSessionState(current.sessionId);
+      if (!person()) return invalid;
+      if (state === "archived" && this.assistant.forget(current)) this.assistantChanged();
+    }
+    return this.assistant.resolve(request);
+  }
 
   async projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome> {
     const invalid = { error: { code: -32602, message: "Invalid project request." } };
@@ -111,6 +149,9 @@ export class AxoAccountManager extends DurableObject<Env> {
       }
       const indexed = await Promise.all(Array.from(groups, ([id, ids]) => this.hostDO(id)!.hasProjectSessions(ids, request.op === "promote")));
       if (![...groups.keys()].every(id => this.activeHost(id)) || !this.confirmSignIn(signIn, Date.now())) return invalid;
+      const assistant = this.assistant.current();
+      if (assistant && request.sessions.some(ref => sameSession(ref, assistant)))
+        return { error: { code: -32602, message: "The account assistant cannot join a project." } };
       if (request.op === "promote" && !indexed.every(Boolean))
         return { error: { code: -32602, message: "Choose an available session in this project." } };
       if (!indexed.every(Boolean)) return { error: { code: PROJECT_SESSION_PENDING, message: "Session not found. Wait for it to sync and try again." } };
@@ -155,11 +196,19 @@ export class AxoAccountManager extends DurableObject<Env> {
     return { result: { revision, rows } };
   }
 
+  private assistantChanged(): void {
+    this.notifyClients(client => client.assistantChanged());
+  }
+
   private projectsChanged(revision: number): void {
+    this.notifyClients(client => client.projectsChanged(revision));
+  }
+
+  private notifyClients(notify: (client: ClientStub) => Promise<void>): void {
     const followers = this.ctx.storage.sql.exec<{ client_do: string }>("SELECT client_do FROM client_followers").toArray();
     this.ctx.waitUntil(Promise.all(followers.map(async ({ client_do }) => {
       const client = this.ctx.exports.AxoClientDO.getByName(client_do) as unknown as ClientStub;
-      await client.projectsChanged(revision).catch(() => client.projectsChanged(revision)).catch(() => undefined);
+      await notify(client).catch(() => notify(client)).catch(() => undefined);
     })));
   }
 
@@ -167,9 +216,19 @@ export class AxoAccountManager extends DurableObject<Env> {
   async branchClaim(intent: BranchIntent) { return this.branches.claim(intent); }
   async branchCommit(change: BranchCommit) {
     let revision: number | undefined;
+    let assistantReplaced = false;
     const result = this.branches.commit(change, active => {
-      if (this.activeHost(change.child.hostId)) revision = this.projects.branch(active, change.child, change.op === "fork");
+      if (!this.activeHost(change.child.hostId)) return;
+      const assistant = this.assistant.current();
+      if (assistant && sameSession(assistant, change.child)) throw new Error("Branch destination is the account assistant.");
+      if (assistant && sameSession(assistant, active) && change.op !== "fork") {
+        if (this.projects.hasSession(change.child)) throw new Error("The account assistant cannot join a project.");
+        this.assistant.replace(active, change.child);
+        assistantReplaced = true;
+      }
+      revision = this.projects.branch(active, change.child, change.op === "fork");
     });
+    if (assistantReplaced) this.assistantChanged();
     if (revision !== undefined) this.projectsChanged(revision);
     return result;
   }
@@ -180,6 +239,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     super(ctx, env);
     this.branches = new BranchStore(ctx.storage);
     this.projects = new ProjectStore(ctx.storage);
+    this.assistant = new AssistantStore(ctx.storage.sql);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL UNIQUE
     )`);
@@ -492,6 +552,7 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   revokeHost(hostId: string, now = Date.now()): void {
     this.ctx.storage.sql.exec("UPDATE account_hosts SET revoked_at = ? WHERE host_id = ? AND revoked_at IS NULL", now, hostId);
+    if (this.assistant.revokeHost(hostId)) this.assistantChanged();
     const revision = this.projects.revokeHost(hostId);
     if (revision !== undefined) this.projectsChanged(revision);
     // Its clients see it go offline, its Sessions still listed; they stop listing it when they

@@ -1,5 +1,6 @@
 import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
 import { expandedSkill } from "./skills.ts";
+import { assistantInstructions } from "./assistant.ts";
 import { parseShareStatus, type ShareStatus } from "./share-status.ts";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 
@@ -75,6 +76,7 @@ export interface ChatMessage {
   readonly role: ChatRole;
   readonly share?: ShareStatus;
   readonly skill?: { name: string; instructions: string };
+  readonly assistantInstructions?: string;
   readonly text: string;
   readonly blocks: MarkdownBlock[];
   /** Milliseconds since 1970, as Pi recorded it. */
@@ -398,6 +400,7 @@ export class ChatTranscript {
         id: pieceId, key: (role === "assistant" ? replyKey(timestamp, index) : null) ?? pieceId,
         ...(record.hash ? { at: { cursor: record.cursor, hash: record.hash } } : {}),
         role: piece.role, text: piece.text, ...(piece.skill ? { skill: piece.skill } : {}),
+        ...(piece.assistantInstructions ? { assistantInstructions: piece.assistantInstructions } : {}),
         timestamp, tool, images: piece.images,
         ...(piece.files?.length ? { files: piece.files } : {}),
         ...(piece.hasAttachments ? { hasAttachments: true } : {}),
@@ -473,6 +476,7 @@ export function assetImagesIn(output: string): ChatImage[] {
 interface Piece {
   role: ChatRole;
   skill?: ChatMessage["skill"];
+  assistantInstructions?: string;
   text: string;
   tool: ToolActivity | null;
   images: ChatImage[];
@@ -513,11 +517,14 @@ function pieces(message: Record<string, unknown>, role: string): Piece[] {
     const { text, files } = attachmentsIn(source);
     const images = imagesIn(content);
     const skill = expandedSkill(text);
+    const prompt = skill?.prompt ?? text;
+    const intro = prompt.startsWith(assistantInstructions + "\n\n") || prompt === assistantInstructions;
     if (!text && !images.length && !files.length) return [];
     // Includes attachment markers stripped from the visible text and image data omitted in transit.
     const hasAttachments = source !== text || (Array.isArray(content) && content.some(block => asObject(block)?.type === "image"));
     return [{
-      role: "user", text: skill?.prompt ?? text, tool: null, images,
+      role: "user", text: intro ? prompt.slice(assistantInstructions.length + 2) : prompt, tool: null, images,
+      ...(intro ? { assistantInstructions } : {}),
       ...(skill ? { skill: { name: skill.name, instructions: skill.instructions } } : {}),
       ...(files.length ? { files } : {}), ...(hasAttachments ? { hasAttachments } : {}),
     }];

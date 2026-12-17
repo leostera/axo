@@ -81,7 +81,7 @@ function draftKeys(listing: ClientHello) {
   ]);
   // Scoped drafts are inert until the URL selects that exact project and the account confirms it.
   return (key: string) => {
-    if (keys.has(key)) return true;
+    if (key === "assistant" || keys.has(key)) return true;
     const split = key.lastIndexOf("/");
     const base = key.slice(0, split);
     const draft = base.replace(/\/coordinator$/, "/new");

@@ -14,7 +14,7 @@ import type { UploadAsset } from "../src/chat/assets.ts";
 import { safeFileName } from "../src/chat/assets.ts";
 import { appendTranscript, VoicePrompt, voiceMessages, waveformHeight, type DictationEngine } from "../src/chat/voice.ts";
 import { appsResults, changeQueue, clampWebviewHeight, QUEUE_CONFLICT, webviewDocument, webviewOpenUrl, type PiModel, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
-import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
+import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
@@ -597,7 +597,18 @@ test("ages are short, as on the Mac", () => {
 
 // MARK: - Routes and voice
 
-test("the URL names the open chat on its Mac, and anything else is a new chat", () => {
+test("the assistant has a stable URL independent of its host and session", () => {
+  assert.equal(assistantPath("/app"), "/app/assistant");
+  for (const base of ["/app", "/__tests__/chat"]) {
+    assert.deepEqual(parseRoute(base, assistantPath(base)), { kind: "assistant" });
+    assert.equal(routePath(base, hostId, { kind: "new", assistant: true }), assistantPath(base));
+    assert.deepEqual(parseRoute(base, assistantPath(base) + "/"), { kind: "assistant" });
+    assert.deepEqual(parseRoute(base, assistantPath(base) + "/" + sid(1)), { kind: "chat", hostId: "assistant", sessionId: sid(1) });
+    assert.deepEqual(parseRoute(base, assistantPath(base) + "-other"), { kind: "new" });
+  }
+});
+
+test("chat URLs name the open chat on its Mac, and unknown URLs start a new chat", () => {
   assert.deepEqual(parseRoute("/app", `/app/${hostId}/${sid(12)}`), { kind: "chat", hostId, sessionId: sid(12) });
   assert.deepEqual(parseRoute("/app", `/app/${hostId}/${sid(12)}/`), { kind: "chat", hostId, sessionId: sid(12) });
   for (const path of ["/app", "/app/", `/app/${hostId}`, `/app/${hostId}/12`, `/app/${hostId}/${sid(12).toUpperCase()}`, `/app/${hostId}/x`, `/app/${hostId}/${sid(1)}/more`, `/elsewhere/${hostId}/${sid(1)}`]) {
@@ -3589,4 +3600,103 @@ test("stale openChat response from an older epoch completing after receiveReset 
   for (let i = 1; i < recs.length; i++) {
     assert.equal(recs[i]!.cursor, recs[i - 1]!.cursor + 1, "transcript must stay contiguous");
   }
+});
+
+test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordinary drafts separate", async () => {
+  const account = new FakeAccount();
+  const calls: string[] = [];
+  let indexed = false;
+  const ref = { hostId, sessionId: sid(7) };
+  const server = Object.assign(account, {
+    assistant: async (request: Parameters<NonNullable<AccountLink["assistant"]>>[0]) => {
+      calls.push(request.op);
+      if (request.op === "bind" && !indexed) throw new Error("host lost");
+      return { session: request.op === "bind" ? ref : null, claimed: request.op === "claim" };
+    },
+  });
+  const { workbench } = await workbenchWith(server);
+  try {
+    workbench.setDraft("my regular draft");
+    workbench.openAssistant();
+    await tick();
+    assert.equal(workbench.draft(), "");
+    workbench.setDraft("where is Spock blocked?");
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.deepEqual(calls.slice(0, 5), ["get", "get", "claim", "bind", "release"]);
+    assert.equal(workbench.draft(), "where is Spock blocked?");
+    assert.deepEqual(server.commands.map(c => c.method), ["axo.remote.session.create"]);
+    indexed = true;
+    assert.equal((await workbench.send()).kind, "sent");
+    assert.equal(workbench.isAssistant, true);
+    assert.deepEqual(workbench.assistantSession, ref);
+    assert.deepEqual(server.commands.map(c => c.method), ["axo.remote.session.create", "axo.remote.session.prompt"]);
+    assert.equal(workbench.recentChats.some(entry => entry.session.sessionId === ref.sessionId), false);
+    workbench.newChat();
+    assert.equal(workbench.draft(), "my regular draft");
+  } finally {
+    workbench.dispose();
+  }
+});
+
+test("an assistant claim that resolves to an existing chat never auto-sends the losing draft", async () => {
+  const account = Object.assign(new FakeAccount(), {
+    assistant: async ({ op }: { op: string }) => ({
+      session: op === "claim" ? { hostId, sessionId: sid(1) } : null, claimed: false,
+    }),
+  });
+  const { workbench } = await workbenchWith(account);
+  try {
+    workbench.openAssistant();
+    await tick();
+    workbench.setDraft("my unsent question");
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.deepEqual(workbench.selection, { kind: "chat", sessionId: sid(1) });
+    assert.equal(workbench.draft(), "my unsent question");
+    assert.deepEqual(account.commands, []);
+  } finally {
+    workbench.dispose();
+  }
+});
+
+test("an assistant lookup that finishes after navigation never hijacks another chat", async () => {
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const account = Object.assign(new FakeAccount(), {
+    assistant: async () => {
+      await paused;
+      return { session: { hostId, sessionId: sid(1) }, claimed: false };
+    },
+  });
+  const { workbench } = await workbenchWith(account);
+  try {
+    workbench.openAssistant();
+    workbench.newChat();
+    workbench.setDraft("unrelated draft");
+    release();
+    await tick();
+    assert.deepEqual(workbench.selection, { kind: "new" });
+    assert.equal(workbench.isAssistant, false);
+    assert.equal(workbench.draft(), "unrelated draft");
+    assert.deepEqual(account.commands, []);
+  } finally {
+    workbench.dispose();
+  }
+});
+
+test("a minute of voice audio round trips in the Mac bridge format, malformed recordings fail closed", async () => {
+  const { encodeVoiceRecording, decodeVoiceRecording, voiceRecordingLimit } = await import("../src/chat/voice-recording.ts");
+  const pcm = new Float32Array(60 * 16_000);
+  pcm.set([-2, -0.5, 0, 0.5, 2]);
+  const wav = encodeVoiceRecording(pcm);
+  assert.equal(wav.size, voiceRecordingLimit);
+  const bytes = Buffer.from(await wav.arrayBuffer());
+  const decoded = decodeVoiceRecording(bytes.toString("base64"));
+  assert.equal(decoded?.type, "audio/wav");
+  assert.deepEqual(Buffer.from(await decoded!.arrayBuffer()), bytes);
+  assert.equal(bytes.readInt16LE(44), -32768);
+  assert.equal(bytes.readInt16LE(52), 32767);
+  bytes.writeUInt32LE(48000, 24);
+  assert.equal(decodeVoiceRecording(bytes.toString("base64")), null);
+  assert.equal(decodeVoiceRecording("!!invalid!!"), null);
+  assert.equal(decodeVoiceRecording("a".repeat(3_000_000)), null);
 });

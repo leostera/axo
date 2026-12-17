@@ -1,3 +1,4 @@
+import AxoCompanion
 import Foundation
 import XCTest
 import os
@@ -206,6 +207,140 @@ final class BubbleVoiceTests: XCTestCase {
     for _ in 0..<turns {
       await Task.yield()
     }
+  }
+
+  private func waitForDictation(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !condition() {
+      guard ContinuousClock.now < deadline else { return XCTFail("Timed out waiting for dictation") }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+  }
+
+  func testHoldingSendsOnceOnReleaseAndRetriesOnlyWhenWaiting() async throws {
+    let recorder = FakeRecorder()
+    let transcriber = FakeTranscriber(immediateResult: .success("  Ask Spock\nabout DST. "))
+    let voice = makeVoice(recorder: recorder, transcriber: transcriber)
+    var ids = [UUID]()
+    let dictation = AssistantDictation(voice: voice, bridge: AssistantVoiceBridge(), includeAudio: { true }) { id, text, wav in
+      XCTAssertEqual(text, "Ask Spock about DST.")
+      XCTAssertEqual(Data(base64Encoded: wav)?.count, 44 + 4 * 2)
+      ids.append(id)
+      return ids.count == 1 ? .waiting : .sent
+    }
+    dictation.begin()
+    dictation.begin()
+    XCTAssertTrue(voice.isListening)
+    XCTAssertEqual(recorder.sessions.count, 1)
+    XCTAssertTrue(ids.isEmpty)
+    dictation.end()
+    dictation.end()
+    XCTAssertFalse(voice.isListening)
+    try await waitForDictation { dictation.state == .idle }
+    XCTAssertEqual(ids.count, 2)
+    XCTAssertEqual(Set(ids).count, 1)
+    XCTAssertEqual(transcriber.calls.count, 1)
+  }
+
+  func testSilenceCancellationAndInterruptionNeverDispatch() async {
+    let recorder = FakeRecorder()
+    let transcriber = FakeTranscriber(immediateResult: .success("Partial text"))
+    let voice = makeVoice(recorder: recorder, transcriber: transcriber)
+    let dictation = AssistantDictation(voice: voice, bridge: AssistantVoiceBridge()) { _, _, _ in
+      XCTFail("No complete prompt"); return .failed
+    }
+    dictation.begin()
+    dictation.cancelCapture()
+    dictation.end()
+    XCTAssertEqual(recorder.sessions.first?.teardownCount, 1)
+    dictation.begin()
+    recorder.sessions.last?.setCapture(.init(samples: [0, 0, 0], hasDetectedSpeech: false))
+    dictation.end()
+    XCTAssertTrue(transcriber.calls.isEmpty)
+    dictation.begin()
+    recorder.sessions.last?.emit(.audioInterrupted)
+    await drainMainActor()
+    dictation.end()
+    await drainMainActor()
+    XCTAssertFalse(voice.isListening)
+  }
+
+  func testUnconfirmedPromptsRemainAvailableWithoutOverwritingDrafts() async throws {
+    for result in [AssistantVoiceBridge.Receipt.busy, .failed, .waiting] {
+      let voice = makeVoice(recorder: FakeRecorder(), transcriber: FakeTranscriber(immediateResult: .success("Keep me")))
+      var attempts = 0
+      let dictation = AssistantDictation(voice: voice, bridge: AssistantVoiceBridge(), deliveryTimeout: .milliseconds(60)) { _, _, _ in
+        attempts += 1
+        return result
+      }
+      dictation.begin()
+      dictation.end()
+      try await waitForDictation { if case .review = dictation.state { return true }; return false }
+      dictation.begin()
+      guard case .review(let text, _) = dictation.state else { return XCTFail("Lost transcript") }
+      XCTAssertEqual(text, "Keep me")
+      XCTAssertEqual(attempts, 1)
+    }
+  }
+
+  func testMissingModelPromptsForDownloadWithoutSending() async throws {
+    let transcriber = FakeTranscriber(immediateResult: .failure(ParakeetError.modelNotReady))
+    let voice = makeVoice(recorder: FakeRecorder(), transcriber: transcriber)
+    let dictation = AssistantDictation(voice: voice, bridge: AssistantVoiceBridge()) { _, _, _ in
+      XCTFail("Cannot send without transcription"); return .failed
+    }
+    dictation.begin()
+    dictation.end()
+    try await waitForDictation { dictation.state == .setup }
+  }
+
+  func testRecordingIsIncludedOnlyWhenEnabledForThisHold() async throws {
+    var includeAudio = true
+    let voice = makeVoice(recorder: FakeRecorder(), transcriber: FakeTranscriber(immediateResult: .success("test")))
+    var recordings = [String]()
+    let dictation = AssistantDictation(voice: voice, bridge: AssistantVoiceBridge(), includeAudio: { includeAudio }) { _, _, wav in
+      recordings.append(wav)
+      return .sent
+    }
+    for enabled in [true, false] {
+      includeAudio = enabled
+      dictation.begin()
+      XCTAssertEqual(dictation.attachingAudio, enabled)
+      dictation.end()
+      try await waitForDictation { dictation.state == .idle }
+    }
+    XCTAssertEqual(recordings.map(\.isEmpty), [false, true])
+  }
+
+  func testVoiceAttachmentIsBoundedMonoLittleEndianPCM16() async throws {
+    let base64 = await AssistantRecording.wavBase64([0, 1, -1, .nan])
+    let bytes = try XCTUnwrap(Data(base64Encoded: base64))
+    XCTAssertEqual(bytes.count, 52)
+    XCTAssertEqual(String(decoding: bytes.prefix(4), as: UTF8.self), "RIFF")
+    XCTAssertEqual(String(decoding: bytes[8..<16], as: UTF8.self), "WAVEfmt ")
+    XCTAssertEqual(Array(bytes[20..<28]), [1, 0, 1, 0, 0x80, 0x3e, 0, 0])
+    XCTAssertEqual(Array(bytes[32..<36]), [2, 0, 16, 0])
+    XCTAssertEqual(Array(bytes[40...]), [8, 0, 0, 0, 0, 0, 255, 127, 0, 128, 0, 0])
+    let longest = await AssistantRecording.wavBase64(Array(repeating: 1, count: 960_004))
+    XCTAssertEqual(Data(base64Encoded: longest)?.count, 1_920_044)
+  }
+
+  func testCancellingAssistantTranscriptionDoesNotSubmitALateResult() async throws {
+    let transcriber = FakeTranscriber()
+    let voice = makeVoice(recorder: FakeRecorder(), transcriber: transcriber)
+    let dictation = AssistantDictation(voice: voice, bridge: AssistantVoiceBridge()) { _, _, _ in
+      XCTFail("Cancelled speech must not send")
+      return .failed
+    }
+    dictation.begin()
+    dictation.end()
+    try await waitForDictation { transcriber.pendingCount == 1 }
+    dictation.cancelCapture()
+    transcriber.resolveNext(.success("Late transcript"))
+    await drainMainActor()
+    XCTAssertEqual(dictation.state, .idle)
+    XCTAssertFalse(dictation.attachingAudio)
+    XCTAssertEqual(voice.transcript, "")
   }
 
   // MARK: - Init & permissions

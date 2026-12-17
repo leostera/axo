@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { MascotSignIn } from "./mascot-sign-in";
 import { parseAuthenticatedSession, type AuthenticatedSession } from "./auth-session.ts";
+import { assistantPath } from "./chat/route.ts";
 
 const ChatApp = lazy(async () => {
   const module = await import("./chat/chat-app.tsx");
@@ -8,6 +9,33 @@ const ChatApp = lazy(async () => {
 });
 
 const authBaseUrl = import.meta.env.VITE_AXO_AUTH_API_BASE_URL || window.location.origin;
+
+// Cloudflare returns signed-in browsers to /app. Remember only this tab's assistant
+// entry point for one trip, without accepting a redirect URL from storage.
+const ASSISTANT_RETURN = "axo.assistantReturn";
+function rememberAssistant() {
+  try {
+    if (window.location.pathname.replace(/\/$/, "") !== assistantPath("/app")) {
+      sessionStorage.removeItem(ASSISTANT_RETURN);
+      return;
+    }
+    const bubble = new URLSearchParams(window.location.search).get("surface") === "bubble";
+    sessionStorage.setItem(ASSISTANT_RETURN, `${Date.now()}:${bubble ? "bubble" : "web"}`);
+  } catch { /* Sign-in still works when tab storage is unavailable. */ }
+}
+
+function restoreAssistant() {
+  try {
+    const saved = sessionStorage.getItem(ASSISTANT_RETURN);
+    if (!saved) return;
+    sessionStorage.removeItem(ASSISTANT_RETURN);
+    const [time, surface] = saved.split(":");
+    const age = Date.now() - Number(time);
+    if (window.location.pathname === "/app" && !window.location.search && age >= 0 && age < 10 * 60_000) {
+      window.history.replaceState(null, "", assistantPath("/app") + (surface === "bubble" ? "?surface=bubble" : ""));
+    }
+  } catch { /* The sidebar remains available. */ }
+}
 
 export function CloudflareSignInApp() {
   const [session, setSession] = useState<AuthenticatedSession | null>(null);
@@ -37,7 +65,10 @@ export function CloudflareSignInApp() {
         setError(null);
         return;
       }
-      setSession(parseAuthenticatedSession(await response.json()));
+      const authenticated = parseAuthenticatedSession(await response.json());
+      if (signal?.aborted) return;
+      restoreAssistant();
+      setSession(authenticated);
       setError(null);
     } catch (cause) {
       if (signal?.aborted) return;
@@ -74,6 +105,7 @@ export function CloudflareSignInApp() {
   return (
     <MascotSignIn
       signInUrl={signInUrl}
+      onSignIn={rememberAssistant}
       status={loading ? "Checking sign-in status…" : undefined}
       error={error}
     />

@@ -195,6 +195,7 @@ class FakeCloud {
         return queueMicrotask(() => socket.emit({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation: { id: sid(9), sessionId: sid(1), kind: "confirm", askedBy: "computerUse", message: "Go?", createdAt: 1, expiresAt: 2 } } }));
       }
       if (request.method === "axo.client.session.open") return reply({ epoch: 1, records: [], cursor: 2, older: null, progress: [] });
+      if (request.method === "axo.client.assistant" && !host) return reply({ session: null, claimed: request.params.op === "claim" });
       if (request.method === "axo.client.projects.usage" && !host) {
         return reply({ revision: 1, rows: [{ hostId, sessionId: sid(1), inherited: 0, usage: null }] });
       }
@@ -238,6 +239,27 @@ test("the account directory is available while a direct host hello is still wait
   releaseHost();
   await opening;
   assert.equal(cloud.account().sent.length, 2);
+});
+
+test("assistant uses only the account socket and validates requests on both protocols", async t => {
+  for (const protocol of [2, 3]) {
+    const cloud = new FakeCloud();
+    let changed = 0;
+    const connection = await new RemoteAxoApi("https://api.example.test/", cloud.make, { protocol })
+      .connect(clientId, { assistantChanged: () => changed++ });
+    t.after(() => connection.close());
+    const claim = { op: "claim", token: sid(1) };
+    assert.deepEqual(await connection.assistant(claim), { session: null, claimed: true });
+    assert.deepEqual(cloud.account().sent.at(-1).params, claim);
+    const sent = cloud.account().sent.length;
+    await assert.rejects(connection.assistant({ op: "claim", token: "bad" }));
+    await assert.rejects(connection.assistant({ ...claim, op: "bind" }));
+    assert.equal(cloud.account().sent.length, sent);
+    const notice = { jsonrpc: "2.0", method: "axo.client.assistant.changed", params: {} };
+    cloud.hostSockets()[0]?.emit(notice);
+    cloud.account().emit(notice);
+    assert.equal(changed, 1);
+  }
 });
 
 test("project requests and notices use only the account socket on both protocols", async t => {

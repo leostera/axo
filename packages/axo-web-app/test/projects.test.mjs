@@ -691,3 +691,75 @@ test("project settings preserve a draft across an external rename and save instr
     assert.deepEqual(cloud.prompts, []);
   } finally { await app.close(); }
 });
+
+test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble", options, async () => {
+  const { app, cloud, page, base } = await fixture();
+  try {
+    await page.goto(base);
+    const input = page.getByPlaceholder("Message Axo");
+    await input.fill("Ordinary draft");
+    await link(page, "Ask Axo").click();
+    await page.getByText(/Check on your projects/).waitFor();
+    assert.equal(await input.inputValue(), "");
+    assert.equal(cloud.assistant.session, null);
+    const bubble = await app.browser.newPage({ viewport: { width: 540, height: 660 } });
+    bubble.setDefaultTimeout(6000);
+    await bubble.goto(base + "/assistant?surface=bubble");
+    await bubble.getByText(/Check on your projects/).waitFor();
+    const reply = bubble.getByPlaceholder("Message Axo");
+    await reply.fill("Check AlloyKit too");
+    async function waitForPrompt(count) {
+      for (let i = 0; i < 100 && cloud.prompts.length < count; i++) await new Promise(resolve => setTimeout(resolve, 40));
+      assert.equal(cloud.prompts.length, count, await page.locator("body").innerText());
+    }
+    const speak = (words, id = sid(95)) =>
+      bubble.evaluate(([id, words]) => window.axoAssistantVoice(id, words), [id, words]);
+    assert.equal(await page.evaluate(() => typeof window.axoAssistantVoice), "undefined");
+    assert.equal(await speak("Do not replace the typed draft"), "busy");
+    const first = "How is Spock doing?";
+    await input.fill(first);
+    await input.press("Enter");
+    await waitForPrompt(1);
+    const { sessionId } = cloud.assistant.session;
+    assert.equal(cloud.prompts.length, 1);
+    assert.equal(cloud.prompts[0].sessionId, sessionId);
+    assert.match(cloud.prompts[0].text, /projects_get/);
+    assert.match(cloud.prompts[0].text, /agents_prompt/);
+    assert.match(cloud.prompts[0].text, /agents_submission/);
+    assert.ok(cloud.prompts[0].text.endsWith(first));
+    cloud.write(sessionId, { role: "user", content: cloud.prompts[0].text });
+    cloud.write(sessionId, { role: "assistant", content: "Spock has two checks left." });
+    await bubble.getByText("Spock has two checks left.").waitFor();
+    assert.equal(await reply.inputValue(), "Check AlloyKit too");
+    assert.equal(await bubble.locator(".user-bubble").first().innerText(), first);
+    await reply.press("Enter");
+    await waitForPrompt(2);
+    assert.equal(cloud.prompts[1].text, "Check AlloyKit too");
+    assert.equal(cloud.prompts[1].sessionId, sessionId);
+    await reply.clear();
+    assert.equal(await speak("Send that to the Spock coordinator"), "sent");
+    assert.equal(await speak("Send that to the Spock coordinator"), "sent");
+    await waitForPrompt(3);
+    assert.equal(cloud.prompts[2].text, "Send that to the Spock coordinator");
+    assert.equal(cloud.prompts[2].sessionId, sessionId);
+    const { encodeVoiceRecording } = await import("../src/chat/voice-recording.ts");
+    const wav = Buffer.from(await encodeVoiceRecording(new Float32Array(16000)).arrayBuffer()).toString("base64");
+    assert.equal(await bubble.evaluate(wav => window.axoAssistantVoice(crypto.randomUUID(), "Audio check", wav), wav), "sent");
+    await waitForPrompt(4);
+    assert.equal(cloud.prompts[3].attachments[0].name, "voice-message.wav");
+    assert.equal(cloud.prompts[3].attachments[0].size, 32044);
+    assert.equal(cloud.prompts[3].text, "Audio check");
+    await button(page, "New chat").click();
+    assert.equal(await input.inputValue(), "Ordinary draft");
+    await page.goBack();
+    await page.getByText("Spock has two checks left.").waitFor();
+    assert.equal(page.url(), base + "/assistant");
+    await page.reload();
+    await page.getByText("Spock has two checks left.").waitFor();
+    assert.equal(await page.locator("#chat-sidebar").getByText("New session", { exact: true }).count(), 0);
+    assert.equal(cloud.assistant.session.sessionId, sessionId);
+    assert.equal(cloud.prompts.length, 4);
+  } finally {
+    await app.close();
+  }
+});

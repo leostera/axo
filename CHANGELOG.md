@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.126 (Mac app build 395, axod 140)
+
+- Ask Axo opens the same assistant from the web sidebar, Mac bubble and Mac menu. Sign in with the same account on both devices. Choose the host and agent when you send the first message.
+- The assistant uses Axo MCP on its host to check project status, send work to a project's current coordinator and follow up on results.
+- Hold Right Option on Mac and release to send a voice message. Change the shortcut, disable it or choose transcript-only delivery in Settings → General → Ask Axo. Global shortcuts require Input Monitoring.
+- Web dictation can attach a recording when you select **Upload recording with transcript**. Both clients play voice messages in the conversation. The current agent adapters receive text and a WAV file attachment.
+
 ## 0.125 (Mac app build 394, axod 139)
 
 - Agents can pass `timeoutMs: 0` to `elicitation_create` to wait for an answer or cancellation. Omitting the timeout keeps the five-minute default.

@@ -7,6 +7,7 @@ import { BranchMessage } from "./branches.tsx";
 import { Icon } from "./icons.tsx";
 import { highlight } from "./highlight.ts";
 import { ToolCard } from "./tool-views.tsx";
+import { isVoiceMessage, VoiceMessage } from "./voice-playback.tsx";
 import { WidgetFrame } from "./widget-frame.tsx";
 import { webviewRoute } from "@axo/protocol";
 import type { ToolGroupPlace } from "./tool-groups.ts";
@@ -223,14 +224,21 @@ export const MessageView = memo(function MessageView({ message, working, live = 
           {message.images.length ? <div className="message-images">{message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}</div> : null}
           {message.files?.length ? (
             <div className="pending-files">
-              {message.files.map(file => (
-                <a key={file.hex} className="pending-file" href={`/api/v1/account/assets/${file.hex}`} download={file.name} title={`${file.mimeType} · ${file.size}`}>
+              {message.files.map((file, index) => isVoiceMessage(file) ?
+                <VoiceMessage key={file.hex + index} hex={file.hex} size={file.size} /> : (
+                <a key={file.hex + index} className="pending-file" href={`/api/v1/account/assets/${file.hex}`} download={file.name} title={`${file.mimeType} · ${file.size}`}>
                   <Icon name="paperclip" size={13} />{file.name}
                 </a>
               ))}
             </div>
           ) : null}
           {message.text ? <div className="user-bubble"><Markdown blocks={message.blocks} /></div> : null}
+          {message.assistantInstructions && (
+            <details className="user-skill">
+              <summary>Assistant instructions</summary>
+              <pre>{message.assistantInstructions}</pre>
+            </details>
+          )}
           {message.skill ? (
             <details className="user-skill">
               <summary>${message.skill.name}</summary>

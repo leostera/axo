@@ -1,5 +1,10 @@
 import {
   CLIENT_METHODS,
+  ASSISTANT_METHOD, ASSISTANT_CHANGED,
+  assistantRequestSchema,
+  assistantSnapshotSchema,
+  type AssistantRequest,
+  type AssistantSnapshot,
   BRANCH_CHANGED,
   BRANCH_METHOD,
   branchRequestSchema,
@@ -99,6 +104,7 @@ export type HostRef = z.infer<typeof hostRefSchema>;
 export type { Elicitation, ElicitationAnswer, ElicitationResolved };
 export type { BranchRequest, BranchSnapshot };
 export type { ProjectRequest, ProjectSnapshot };
+export type { AssistantRequest, AssistantSnapshot };
 export type { QueueRequest, QueueSnapshot };
 export { answerMessage, devicePublicKey, keyFingerprint, newDeviceKey, sealInput, signAnswer } from "./seal.ts";
 export type { DeviceProof } from "@axo/protocol";
@@ -149,6 +155,8 @@ export interface AccountEvents {
   branchesChanged?(hostId: string, sessionId: string): void;
   /** The directory is readable at account hello, without waiting for every host's index. */
   projectsReady?(list: () => Promise<ProjectSnapshot>): void;
+  /** The account assistant changed. Read its current session from the account. */
+  assistantChanged?(): void;
   projectsChanged?(revision: number): void;
   /** An open session's queue changed. Fetch the new snapshot if this revision is newer. */
   queueChanged?(hostId: string, sessionId: string, revision: number): void;
@@ -577,6 +585,11 @@ export class AccountConnection {
     return branchSnapshotSchema.parse(await this.channelOf(request.hostId).request(BRANCH_METHOD, request));
   }
 
+  async assistant(params: AssistantRequest): Promise<AssistantSnapshot> {
+    const request = assistantRequestSchema.parse(params);
+    return assistantSnapshotSchema.parse(await this.account.request(ASSISTANT_METHOD, request));
+  }
+
   /** Projects can span hosts, including offline ones. Both protocols use the account socket. */
   async projects(params: ProjectRequest): Promise<ProjectSnapshot> {
     const request = projectRequestSchema.parse(params);
@@ -750,6 +763,9 @@ export class AccountConnection {
         this.events.sessions?.(parsed.data.hostId, parsed.data.sessions);
         return;
       }
+      case ASSISTANT_CHANGED:
+        if (hostId === null) this.events.assistantChanged?.();
+        return;
       case PROJECTS_CHANGED: {
         if (hostId !== null) return;
         const parsed = projectChangedSchema.safeParse(params);

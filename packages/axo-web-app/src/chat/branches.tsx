@@ -13,7 +13,7 @@ type Scope = { history: BranchHistory; workbench: ChatWorkbench; basePath: strin
 export const BranchContext = createContext<Scope | null>(null);
 
 export function useBranchScope(workbench: ChatWorkbench, basePath: string) {
-  const snapshot = workbench.branches, session = workbench.selectedSession;
+  const snapshot = workbench.isAssistant ? undefined : workbench.branches, session = workbench.selectedSession;
   const readOnly = workbench.readOnly;
   const blocked = session?.agent && session.agent !== "pi" ? "Branching requires a Pi session." : undefined;
   return useMemo(() => session && snapshot

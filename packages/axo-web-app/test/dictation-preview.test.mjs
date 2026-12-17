@@ -52,6 +52,18 @@ test("web dictation previews stay provisional, even with an inference in flight 
     await draftIs("Draft A final words");
     assert.equal(await page.getByText("unreliable excerpt", { exact: true }).count(), 0);
     assert.equal(cloud.prompts.length, 0, "leaving the origin disarms Send");
+    assert.deepEqual(cloud.uploads.calls, [], "ordinary dictation never uploads the microphone audio");
+    await box.clear();
+    await talk.click();
+    await waitForPreview(3);
+    await listening.getByRole("checkbox", { name: "Upload recording with transcript" }).check();
+    await releasePreview();
+    await listening.getByRole("button", { name: "Send", exact: true }).click();
+    for (let n = 0; n < 80 && !cloud.prompts.length; n++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(cloud.uploads.calls, ["PUT asset"]);
+    assert.equal(cloud.prompts[0]?.text, "final words");
+    assert.equal(cloud.prompts[0]?.attachments[0].name, "voice-message.wav");
+    assert.ok(cloud.prompts[0].attachments[0].size > 64000);
   } finally {
     await app.close();
   }

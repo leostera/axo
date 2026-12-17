@@ -4,7 +4,12 @@ import type { Selection } from "./workbench.ts";
  * Where the app is, in its URL, so a reload or a link opens the same chat: `<base>` is a new chat,
  * `<base>/<hostId>/<sessionId>` a chat on a Mac. The host says which Mac to route to.
  */
-export type ChatRoute = { kind: "new"; projectId?: string } | { kind: "chat"; hostId: string; sessionId: string };
+export type ChatRoute = { kind: "new"; projectId?: string } | { kind: "chat"; hostId: string; sessionId: string } | { kind: "assistant" };
+
+/** A stable entry point shared by the Mac bubble and the web, even before the first message. */
+export function assistantPath(base: string): string {
+  return `${base}/assistant`;
+}
 
 /** The public directory lives at /sessions/, test apps stay within their own base. */
 export function sessionsPath(base: string): string {
@@ -41,6 +46,7 @@ const chatPath = /^\/([A-Za-z0-9-]{1,64})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 /** The route `pathname` names under `base`; anything else is a new chat. */
 export function parseRoute(base: string, pathname: string): ChatRoute {
+  if (pathname.replace(/\/$/, "") === assistantPath(base)) return { kind: "assistant" };
   const root = projectPath(base);
   const scoped = pathname.startsWith(root) && projectRoute.exec(pathname.slice(root.length));
   if (scoped && scoped[2]) return { kind: "new", projectId: scoped[1]! };
@@ -52,6 +58,7 @@ export function parseRoute(base: string, pathname: string): ChatRoute {
 
 /** The path for what is on screen: the open chat, or `base` for a new one. */
 export function routePath(base: string, hostId: string | null, selection: Selection | null): string {
+  if (selection?.kind === "new" && selection.assistant) return assistantPath(base);
   return hostId && selection?.kind === "chat" ? `${base}/${encodeURIComponent(hostId)}/${selection.sessionId}` : base;
 }
 

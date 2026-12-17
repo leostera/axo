@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   appendResultSchema,
+  ASSISTANT_CHANGED,
+  ASSISTANT_CONFLICT,
+  ASSISTANT_METHOD,
+  ASSISTANT_SESSION_PENDING,
+  assistantSnapshotSchema,
   branchSnapshotSchema,
   chainAtResultSchema,
   hostSyncResultSchema,
@@ -563,6 +568,8 @@ test("a paired Mac follows the account's other Macs with its pairing credential,
   const clientId = `host-${laptop.hostId}`;
   const hello = await call<{ hosts: Array<{ hostId: string }>; sessions: Array<{ hostId: string; sessionId: string; head: number }> }>(
     peers, "axo.client.hello", { protocolVersion: 2, clientId });
+  assert.ok("error" in await peers.call(ASSISTANT_METHOD, { op: "get" }), "a pairing cannot read the account assistant");
+  assert.ok("error" in await peers.call(ASSISTANT_METHOD, { op: "claim", token: crypto.randomUUID() }));
   assert.ok("error" in await peers.call(PROJECTS_METHOD, { op: "list" }), "pairing cannot read personal projects");
   assert.ok("error" in await peers.call(PROJECT_USAGE_METHOD, {
     id: crypto.randomUUID(), revision: 0, sessions: [{ hostId: studio.hostId, sessionId: transcript.sessionId }],
@@ -805,6 +812,107 @@ test("a cut past the limit of kept records fails the call, deletes nothing, and 
 const projects = (peer: Peer, request: unknown = { op: "list" }) => call(peer, PROJECTS_METHOD, request, projectSnapshotSchema);
 const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
   op: "create", id: crypto.randomUUID(), name, icon: "orbit", instructions: "Run tests locally", pinned: true, sessions, revision,
+});
+
+const assistant = (peer: Peer, request: unknown = { op: "get" }) => call(peer, ASSISTANT_METHOD, request, assistantSnapshotSchema);
+
+test("assistant reserves one session across both protocols and cannot be filed in a project", async t => {
+  const { h, session, web, scope } = await queueFixture(t);
+  const clientId = "tab-" + crypto.randomUUID();
+  const other = await Peer.connectClient(h.url, clientId, session.headers);
+  t.after(() => other.close());
+  await call(other, "axo.client.hello", { protocolVersion: 3, clientId });
+  const empty = { session: null, claimed: false };
+  assert.deepEqual(await assistant(other), empty);
+  assert.deepEqual(await assistant(web), empty);
+  assert.ok("error" in await web.call(ASSISTANT_METHOD, { op: "get", token: "invalid" }));
+  const attempts = [web, other].map(peer => ({ peer, token: crypto.randomUUID() }));
+  const replies = await Promise.all(attempts.map(({ peer, token }) => peer.call(ASSISTANT_METHOD, { op: "claim", token })));
+  const winner = replies.findIndex(reply => "result" in reply);
+  assert.ok(winner >= 0);
+  const { peer, token } = attempts[winner]!;
+  const loser = attempts[1 - winner]!;
+  const denied = replies[1 - winner]!;
+  assert.ok("error" in denied && denied.error.code === ASSISTANT_CONFLICT);
+  const bind = { op: "bind", token, ...scope };
+  assert.deepEqual(await assistant(loser.peer, { op: "release", token: loser.token }), empty);
+  assert.deepEqual(await assistant(peer, { op: "claim", token }), { ...empty, claimed: true });
+  assert.ok("error" in await loser.peer.call(ASSISTANT_METHOD, { ...bind, token: loser.token }));
+  assert.ok("error" in await peer.call(ASSISTANT_METHOD, { ...bind, hostId: crypto.randomUUID() }));
+  const pending = await peer.call(ASSISTANT_METHOD, { ...bind, sessionId: crypto.randomUUID() });
+  assert.ok("error" in pending && pending.error.code === ASSISTANT_SESSION_PENDING);
+  const bound = { session: scope, claimed: false };
+  assert.deepEqual(await assistant(peer, bind), bound);
+  assert.deepEqual(await until(loser.peer, ASSISTANT_CHANGED), {});
+  assert.deepEqual(await assistant(peer, bind), bound);
+  assert.deepEqual(await assistant(peer, { op: "release", token }), bound);
+  assert.deepEqual(await assistant(loser.peer, { op: "claim", token: loser.token }), bound);
+  assert.ok("error" in await peer.call(PROJECTS_METHOD, newProject([scope])));
+  const create = newProject([]);
+  await projects(web, create);
+  for (const op of ["move", "promote", "coordinate"])
+    assert.ok("error" in await peer.call(PROJECTS_METHOD, { op, revision: 1, id: create.id, sessions: [scope] }));
+  assert.equal((await projects(web)).revision, 1);
+});
+
+test("assistant binding requires an unexpired reservation and survives offline restart until host revocation", async t => {
+  const { h, session, web, scope } = await queueFixture(t);
+  const token = crypto.randomUUID();
+  const bind = { op: "bind", token, ...scope };
+  await assistant(web, { op: "claim", token });
+  await h.restart(() => { objectRows(h, "AxoAccountDirectory", "UPDATE account_assistant SET expires=0", true); });
+  const { client } = await connectClient(h, session);
+  assert.ok("error" in await client.call(ASSISTANT_METHOD, bind));
+  const fresh = crypto.randomUUID();
+  assert.equal((await assistant(client, { op: "claim", token: fresh })).claimed, true);
+  assert.deepEqual((await assistant(client, { ...bind, token: fresh })).session, scope);
+  client.close();
+  await h.restart();
+  const { client: resumed } = await connectClient(h, session);
+  t.after(() => resumed.close());
+  assert.deepEqual((await assistant(resumed, { op: "claim", token })).session, scope);
+  const revoke = await fetch(new URL(`api/v1/account/hosts/${scope.hostId}/revoke`, h.url), { method: "POST", headers: session.headers });
+  assert.equal(revoke.status, 204);
+  assert.deepEqual(await until(resumed, ASSISTANT_CHANGED), {});
+  assert.equal((await assistant(resumed)).session, null);
+  assert.equal((await assistant(resumed, { op: "claim", token })).claimed, true);
+  assert.ok("error" in await resumed.call(ASSISTANT_METHOD, bind));
+});
+
+test("assistant rejects a project member and lets another tab recover after release or archive", async t => {
+  const { web, phone, scope, daemon, transcript } = await queueFixture(t);
+  const token = crypto.randomUUID();
+  await assistant(web, { op: "claim", token });
+  await projects(web, newProject([scope]));
+  assert.ok("error" in await web.call(ASSISTANT_METHOD, { op: "bind", token, ...scope }));
+  await assistant(web, { op: "release", token });
+  const other = crypto.randomUUID();
+  assert.equal((await assistant(phone, { op: "claim", token: other })).claimed, true);
+  await projects(web, { op: "move", id: null, revision: 1, sessions: [scope] });
+  await assistant(phone, { op: "bind", token: other, ...scope });
+  await call(daemon, "axo.host.session.meta", { sessionId: scope.sessionId, metadataVersion: 2,
+    metadata: transcript.manifestRow(2, { archived: true }).metadata });
+  assert.equal((await assistant(web)).session, null);
+  assert.equal((await assistant(web, { op: "claim", token })).claimed, true);
+  assert.ok("error" in await web.call(ASSISTANT_METHOD, { op: "bind", token, ...scope }));
+});
+
+test("assistant accepts a host-confirmed create before sync and retains it while the host is offline", async t => {
+  const { h, session, host, daemon } = await fixture(t);
+  const { client } = await connectClient(h, session);
+  const { hostId, hostGeneration } = host;
+  const ref = { hostId, sessionId: crypto.randomUUID() };
+  const token = crypto.randomUUID();
+  await assistant(client, { op: "claim", token });
+  daemon.answer("axo.remote.session.create", () => ({ session: { ...ref, shells: [], layout: null, updatedAt: new Date().toISOString() } }));
+  await call(client, "axo.client.command", { hostId, method: "axo.remote.session.create", params: { target: { hostId, hostGeneration } } });
+  assert.deepEqual((await assistant(client, { op: "bind", token, ...ref })).session, ref);
+  client.close();
+  await h.restart();
+  const { client: resumed } = await connectClient(h, session);
+  t.after(() => resumed.close());
+  assert.deepEqual(await assistant(resumed, { op: "bind", token, ...ref }), { session: ref, claimed: false });
+  assert.deepEqual(await assistant(resumed, { op: "claim", token: crypto.randomUUID() }), { session: ref, claimed: false });
 });
 
 test("project symbols survive edits and stay out of older replies and project metadata", async t => {
@@ -1069,6 +1177,26 @@ async function branchReply(daemon: Peer, hostId: string, keep: number, sessionId
     shells: [], layout: null, updatedAt: new Date().toISOString() }, keep } });
   return { params, sessionId };
 }
+
+test("assistant keeps its session on fork and follows a verified backtrack", async t => {
+  const { web, phone, scope, transcript, status, daemon } = await queueFixture(t);
+  const token = crypto.randomUUID();
+  await assistant(phone);
+  await assistant(web, { op: "claim", token });
+  await assistant(web, { op: "bind", token, ...scope });
+  await until(phone, ASSISTANT_CHANGED);
+  await status("ready", web);
+  const at = { cursor: 2, hash: transcript.records(2)[0]!.hash };
+  const point = { ...scope, at, epoch: 1, head: 3 };
+  const fork = call(web, branches, { ...point, op: "fork", revision: 0, requestId: crypto.randomUUID() }, branchSnapshotSchema);
+  await branchReply(daemon, scope.hostId, 2);
+  await fork;
+  assert.deepEqual((await assistant(phone)).session, scope);
+  const backtrack = call(web, branches, { ...point, op: "backtrack", revision: 1, requestId: crypto.randomUUID() }, branchSnapshotSchema);
+  await branchReply(daemon, scope.hostId, 2);
+  assert.deepEqual(await until(phone, ASSISTANT_CHANGED), {});
+  assert.deepEqual((await assistant(phone)).session, (await backtrack).opened);
+});
 
 test("branch at a verified record, retry after a lost acknowledgement and follow the fork across hosts", async t => {
   const { h, session, web, scope, transcript, phone } = await queueFixture(t);

@@ -26,6 +26,7 @@ final class BubbleVoice {
   private(set) var isTranscribing = false
   /// Actionable user-facing error from the last capture or transcription attempt, if any.
   private(set) var errorMessage: String?
+  private(set) var needsModel = false
 
   @ObservationIgnored private let recorder: any BubbleVoiceRecorder
   @ObservationIgnored private let transcribe: @Sendable ([Float]) async throws -> String
@@ -66,6 +67,7 @@ final class BubbleVoice {
   func start() {
     guard phase == .idle else { return }
 
+    needsModel = false
     generation &+= 1
     let current = generation
     setTranscript("")
@@ -86,7 +88,7 @@ final class BubbleVoice {
   }
 
   /// Stops active microphone capture and transcribes any captured audio on device.
-  func stop() {
+  func stop(requireSpeech: Bool = false, keepAudio: (([Float]) -> Void)? = nil) {
     switch phase {
     case .idle, .transcribing:
       return
@@ -98,7 +100,8 @@ final class BubbleVoice {
       setTranscribing(false)
       setError(nil)
     case .listening:
-      finishRecordingAndTranscribe(generation: generation, treatEmptyAsNoSpeech: false)
+      finishRecordingAndTranscribe(generation: generation, treatEmptyAsNoSpeech: false,
+                                   requireSpeech: requireSpeech, keepAudio: keepAudio)
     }
   }
 
@@ -218,13 +221,19 @@ final class BubbleVoice {
 
   private func finishRecordingAndTranscribe(
     generation current: UInt64,
-    treatEmptyAsNoSpeech: Bool
+    treatEmptyAsNoSpeech: Bool,
+    requireSpeech: Bool = false,
+    keepAudio: (([Float]) -> Void)? = nil
   ) {
     guard generation == current, phase == .listening else { return }
     teardownBox.cancelSafetyTimerTask()
     let capture = teardownBox.stopAndTakeCapture()
     setListening(false)
 
+    if requireSpeech && !capture.hasDetectedSpeech {
+      fail(with: .noSpeechDetected, generation: current)
+      return
+    }
     guard !capture.samples.isEmpty else {
       if treatEmptyAsNoSpeech {
         fail(with: .noSpeechDetected, generation: current)
@@ -237,6 +246,7 @@ final class BubbleVoice {
       return
     }
 
+    keepAudio?(capture.samples)
     startTranscription(samples: capture.samples, generation: current)
   }
 
@@ -260,6 +270,10 @@ final class BubbleVoice {
         self.completeTranscription(rawText: rawText)
       } catch is CancellationError {
         return
+      } catch ParakeetError.modelNotReady {
+        guard let self, self.generation == current, self.phase == .transcribing else { return }
+        self.needsModel = true
+        self.fail(with: .transcriptionFailed("Set up English dictation on this Mac."), generation: current)
       } catch let voiceError as BubbleVoiceError {
         guard let self, self.generation == current, self.phase == .transcribing else { return }
         self.fail(with: voiceError, generation: current)

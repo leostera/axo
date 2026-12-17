@@ -6,6 +6,7 @@ import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { ElicitationCard, ElicitationHistoryRow, MessageView, PendingView, QuestionCard } from "./message-views.tsx";
+import { isVoiceMessage, RecordingPlayer } from "./voice-playback.tsx";
 import { dictationUnavailable } from "./browser-dictation.ts";
 import type { DraftDictation } from "./draft-dictation.ts";
 import { dictationDownloadMB } from "./parakeet-assets.ts";
@@ -15,6 +16,7 @@ import { HoldRow } from "./tool-views.tsx";
 import { ProjectLink, useProjects } from "./projects.tsx";
 import { WorkspaceControls } from "./project-workspace.tsx";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
+import { assistantInstructions, assistantPrompt } from "./assistant.ts";
 import { agentLabel, chatTitle, firstMessage, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
 import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, useBranchScope } from "./branches.tsx";
 import { rowAt, type Split } from "./branch-history.ts";
@@ -55,12 +57,16 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     ? projects.projects.find(p => p.id === workbench.newProjectId)
     : host && session ? projects.of({ hostId: host.hostId, sessionId: session.sessionId }) : undefined;
   const selection = workbench.selection;
+  const assistant = workbench.isAssistant;
+  const resolvingAssistant = assistant && selection?.kind === "new" && !workbench.assistantReady;
+  const title = assistant ? "Axo assistant" : coordinator && !session ? "Coordinator" : chatTitle(session);
   const chat = session ? workbench.chat(session.sessionId) : null;
   const transcript = chat?.transcript ?? null;
   const scope = useBranchScope(workbench, basePath);
   const readOnly = workbench.readOnly;
-  const online = workbench.canSendToSelection;
-  const canCompose = !readOnly && Boolean(host && selection) && !workbench.isSending;
+  const online = !resolvingAssistant && workbench.canSendToSelection;
+  // A draft conflict may require removing a skill or clearing the draft before retrying.
+  const canCompose = !readOnly && (!resolvingAssistant || !!workbench.assistantError) && Boolean(host && selection) && !workbench.isSending;
   const draftKey = workbench.selectedDraftKey;
   useLayoutEffect(() => {
     if (!visible) dictation?.composerHidden();
@@ -373,7 +379,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
         {project && <ProjectLink className="conversation-project" project={project} />}
-        <h1 className="conversation-title" title={coordinator && !session ? "Coordinator" : chatTitle(session)}>{coordinator && !session ? "Coordinator" : chatTitle(session)}</h1>
+        <h1 className="conversation-title" title={title}>{title}</h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
         <BranchPicker key={sessionKey} />
         {!coordinator && <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>}
@@ -398,7 +404,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           {history.kind === "loading" && empty ? <p className="history-note">Loading the chat…</p> : null}
 
           {!readOnly && empty && !preview && history.kind !== "loading" ? (
-            <div className="empty-chat">
+            assistant ? <AssistantWelcome workbench={workbench} resolving={resolvingAssistant} /> : <div className="empty-chat">
               <AxoMascot className="empty-chat-mascot" />
               <h2>{coordinator ? "What should we coordinate?" : "What are we working on?"}</h2>
               <p>{session ? "Nothing here yet." : !host ? "Pair a Mac to start chatting." : host.status === "online" ? (coordinator ? "Send a message to start this project’s coordinator." : "Send a message to start a chat.") : "Your Mac is offline."}</p>
@@ -472,6 +478,24 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   );
 }
 
+function AssistantWelcome({ workbench, resolving }: { workbench: ChatWorkbench; resolving: boolean }) {
+  const host = workbench.openHost;
+  return (
+    <div className="empty-chat assistant-welcome">
+      <AxoMascot className="empty-chat-mascot" loading={resolving && !workbench.assistantError} />
+      <h2>Ask Axo</h2>
+      {resolving ? workbench.assistantError
+        ? <p role="alert">{workbench.assistantError} <button className="link" onClick={() => workbench.openAssistant()}>Try again</button></p>
+        : <p role="status">Opening your assistant…</p>
+        : !host ? <p>Pair a Mac to start your assistant.</p>
+        : <>
+          <p>Check on your projects or send work to a coordinator.</p>
+          <p>Axo runs on <strong>{host.label}</strong> and uses Axo MCP to reach your projects.</p>
+        </>}
+    </div>
+  );
+}
+
 /** The most a message can be: the Mac takes up to 16,000 bytes of text. */
 const encoder = new TextEncoder();
 
@@ -504,7 +528,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const projects = useProjects();
   const project = workbench.newProjectId ? projects.projects.find(p => p.id === workbench.newProjectId) : undefined;
   const coordinating = workbench.selection?.kind === "new" && workbench.selection.coordinator;
-  const outgoing = firstMessage(draft, project, coordinating);
+  const startingAssistant = workbench.selection?.kind === "new" && workbench.selection.assistant;
+  const outgoing = startingAssistant ? assistantPrompt(draft) : firstMessage(draft, project, coordinating);
   const bytes = encoder.encode(skill ? skillPrompt(skill, outgoing) : outgoing).length;
   const tooLong = bytes > maxMessageBytes;
   const agentReady = workbench.selection?.kind !== "new" || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
@@ -660,6 +685,10 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
 
   return (
     <div className="composer-stack">
+      {startingAssistant && workbench.assistantReady && <details className="draft-instructions" key="assistant">
+        <summary>Assistant instructions included with your first message</summary>
+        <p>{assistantInstructions}</p>
+      </details>}
       {workbench.newProjectId && (projects.loaded && project && !project.archived
         ? (coordinating || project.instructions) && <details className="draft-instructions" key={project.id}>
           <summary>Project instructions included with your first message</summary>
@@ -824,13 +853,15 @@ function AddMenu({ disabled, plugins, onPick }: { disabled: boolean; plugins: bo
 /** A file in the message box: a thumbnail for an image, its name otherwise, and how it is going. */
 function AttachmentChip({ file, onRemove, onRetry }: { file: DraftAttachment; onRemove: () => void; onRetry: () => void }) {
   const preview = useObjectUrl(file.mimeType.startsWith("image/") && file.mimeType !== "image/heic" ? file.file : null);
+  const recording = isVoiceMessage(file);
   const status = file.state === "uploading" ? file.progress : file.state === "failed" ? file.error ?? "Upload failed" : formatBytes(file.size);
   return (
-    <li className={`composer-file ${file.state}`} title={`${file.name} · ${status}`}>
-      {preview ? <img src={preview} alt="" /> : <span className="composer-file-icon"><Icon name="doc" size={18} /></span>}
+    <li className={`composer-file ${file.state}${recording ? " composer-recording" : ""}`} title={`${file.name} · ${status}`}>
+      {recording ? null : preview ? <img src={preview} alt="" /> : <span className="composer-file-icon"><Icon name="doc" size={18} /></span>}
       <span className="composer-file-text">
-        <span className="composer-file-name">{file.name}</span>
-        <small>{file.state === "uploading" ? <span className="spinner" aria-hidden="true" /> : null}{status}</small>
+        {recording ? <RecordingPlayer recording={file.file} preview /> : <span className="composer-file-name">{file.name}</span>}
+        {recording && file.state === "ready" ? null :
+          <small>{file.state === "uploading" ? <span className="spinner" aria-hidden="true" /> : null}{status}</small>}
       </span>
       {file.state === "failed" && file.size <= ASSET_LIMITS.assetBytes
         ? <button type="button" onClick={onRetry} aria-label={`Retry ${file.name}`}>Retry</button> : null}
@@ -883,7 +914,7 @@ function HostPicker({ workbench }: { workbench: ChatWorkbench }) {
       <span className={`mac-dot ${host.status}`} aria-hidden="true" />
     </>
   );
-  if (!drafting && !workbench.hosts.some(candidate => candidate.hostId !== host.hostId && candidate.status === "online")) return <div className="host-picker">
+  if (!drafting && (workbench.isAssistant || !workbench.hosts.some(candidate => candidate.hostId !== host.hostId && candidate.status === "online"))) return <div className="host-picker">
     <span className="host-picker-button static" role="img" aria-label={`Host: ${host.label}`} title={host.label}>{face}</span>
   </div>;
   return (
@@ -1160,6 +1191,11 @@ function VoiceListeningBar({ voice, canSend }: { voice: VoicePrompt; canSend: bo
           <bdi>{voice.preview}</bdi>
         </p>
       )}
+      <label className="voice-attachment">
+        <input type="checkbox" disabled={finishing} defaultChecked={voice.includeAudio}
+          onChange={event => { voice.includeAudio = event.currentTarget.checked; }} />
+        Upload recording with transcript
+      </label>
       <div className="voice-controls">
         <button type="button" className="round-button inset" onClick={() => voice.cancel()} aria-label="Cancel"><Icon name="close" size={17} /></button>
         {finishing ? <span className="voice-finishing"><span className="spinner" aria-hidden="true" /></span> : <VoiceWaveform voice={voice} />}
@@ -1196,7 +1232,7 @@ function VoiceStatusCard({ voice }: { voice: VoicePrompt }) {
   switch (state.kind) {
     case "checking":
     case "loading": message = "Warming up dictation…"; break;
-    case "needsDownload": message = `Download on-device dictation (${dictationDownloadMB} MB). Your audio stays in this browser.`; break;
+    case "needsDownload": message = `Download on-device dictation (${dictationDownloadMB} MB). Your audio stays in this browser unless you attach it.`; break;
     case "downloading": message = `Downloading dictation… ${state.percent}%`; break;
     case "requestingPermission": message = "Opening the microphone…"; break;
     case "failed": message = state.message; break;

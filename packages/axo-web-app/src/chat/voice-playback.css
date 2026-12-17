@@ -1,0 +1,27 @@
+.voice-message {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 6px 3px 3px;
+  border-radius: 20px;
+  background: var(--fill);
+}
+.load-recording {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.load-recording:hover:not(:disabled) { background: var(--fill); }
+.voice-message .plain-icon-button { flex: none; width: 32px; height: 32px; }
+.recording-player { display: block; width: 254px; max-width: 100%; min-width: 0; height: 34px; }
+.composer-file.composer-recording { max-width: 100%; }
+.composer-recording .composer-file-text { gap: 3px; }
+.composer-recording small { padding: 0 8px; }
