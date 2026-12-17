@@ -41,7 +41,9 @@ export class ChatCache {
   private cachedChats: CachedChat[] | null = null;
   /** Canonical serialized payload (excluding savedAt) last written, to skip no-op setItem() calls. */
   private lastWrittenBody: string | null = null;
+  readonly accountId: string;
   constructor(accountId: string, storage?: CacheStorage | null) {
+    this.accountId = accountId;
     this.key = `axo.chats.v1.${accountId}`;
     try { this.storage = storage === undefined ? globalThis.localStorage ?? null : storage; }
     catch { this.storage = null; }

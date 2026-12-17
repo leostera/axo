@@ -13,6 +13,7 @@ import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
 import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
+import { QueuedMessages } from "./queued-messages.tsx";
 import { SendButton, CompletionMenu } from "./composer-controls.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from "./skills.ts";
@@ -181,9 +182,14 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
       if (element && following.current) followEnd(element);
     };
     fit();
-    const observer = new ResizeObserver(fit);
+    // The transcript is observed too. Change its padding outside this observer's delivery cycle.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    });
     observer.observe(bar);
-    return () => observer.disconnect();
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, []);
 
   // Where the transcript is scrolled to is decided here alone (RFD0040): whatever changes it (a row
@@ -477,6 +483,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
 
   // Both menus use the agent's command list. A skill can appear anywhere the caret is typing.
   const session = workbench.selectedSession;
+  const queueByDefault = workbench.defaultDelivery === "followUp";
+  const preference = { enabled: workbench.queueWhenBusy, toggle: () => workbench.toggleQueuing() };
   const [position, setPosition] = useState<number | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [highlighted, setHighlighted] = useState(0);
@@ -561,8 +569,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !touchTyping()) {
       event.preventDefault();
-      // ↵ interrupts a working agent; ⌘↵ steers it, ⌥↵ waits for its reply.
-      if (ready) onSend(event.metaKey || event.ctrlKey ? "steer" : event.altKey ? "followUp" : "interrupt");
+      // ⌘↵ steers and ⌥↵ follows up regardless of the default.
+      if (ready) onSend(event.metaKey || event.ctrlKey ? "steer" : event.altKey ? "followUp" : workbench.defaultDelivery);
     } else if (event.key === "Escape" && !hasDraft) {
       event.preventDefault();
       onEscape();
@@ -598,10 +606,11 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
         <CompletionMenu kind={kind} recent={!session} replacing={skill} state={commands} matches={matches}
           highlighted={active} onHighlight={setHighlighted} onPick={pickCommand} />
       ) : null}
+      <QueuedMessages workbench={workbench} preference={preference} />
       {voice && listening ? <VoiceListeningBar voice={voice} canSend={canSend} /> : (
         <form className={dragging ? "composer dragging" : "composer"} onSubmit={event => {
           event.preventDefault();
-          if (ready) onSend("interrupt");
+          if (ready) onSend(workbench.defaultDelivery);
         }}
         onDragOver={event => {
           if (!canCompose || !event.dataTransfer.types.includes("Files")) return;
@@ -667,7 +676,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
               title={!dictation ? dictationUnavailable : voice ? "Dictate on this device" : "Finishing dictation in another chat"}>
               <Icon name={voice ? "mic" : "micSlash"} size={20} />
             </button>
-            <SendButton ready={ready} onSend={onSend} />
+            <SendButton ready={ready} onSend={onSend} preference={preference} queueByDefault={queueByDefault} />
           </div>
         </form>
       )}

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PiCommand } from "@axo/protocol";
+import type { QueuePreference } from "./queued-messages.tsx";
 import { skillName } from "./skills.ts";
 import { Icon } from "./icons.tsx";
 import type { Delivery } from "./transcript.ts";
@@ -94,14 +95,15 @@ export function CompletionMenu({ kind, recent, replacing, state, matches, highli
 const HOLD_MS = 400;
 
 /**
- * Send. A tap sends now: a working agent stops its reply and answers this. Holding it (or a
- * right-click) offers the gentler ways: Steer, read at the agent's next step, and Follow up, after
- * its reply. ⌘↵ and ⌥↵ do the same from the keyboard.
+ * A tap uses the current default. Hold or right-click to choose a delivery or toggle queuing.
+ * ⌘↵ steers and ⌥↵ follows up regardless of the default.
  *
  * The press keeps the focus in the box, so a phone's keyboard stays up and the button does not move
  * from under the finger while it is held; the pointer is captured for the same reason.
  */
-export function SendButton({ ready, onSend }: { ready: boolean; onSend: (delivery: Delivery) => void }) {
+export function SendButton({ ready, onSend, preference, queueByDefault }: {
+  ready: boolean; onSend: (delivery: Delivery) => void; preference: QueuePreference; queueByDefault: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -125,7 +127,7 @@ export function SendButton({ ready, onSend }: { ready: boolean; onSend: (deliver
   return (
     <div className="send-anchor" ref={root}>
       <button type="button" className={ready ? "round-button send-button ready" : "round-button send-button"} disabled={!ready}
-        aria-label="Send" aria-haspopup="menu" aria-expanded={open} title="Send now · hold to steer or follow up"
+        aria-label="Send" aria-haspopup="menu" aria-expanded={open} title={queueByDefault ? "Queue after the current reply · hold for other options" : "Send now · hold to steer or follow up"}
         onPointerDown={event => {
           if (event.button !== 0) return;
           // The box keeps the focus: no keyboard closing, nothing moving under the finger.
@@ -145,9 +147,9 @@ export function SendButton({ ready, onSend }: { ready: boolean; onSend: (deliver
             held.current = false;
             return;
           }
-          onSend("interrupt");
+          onSend(queueByDefault ? "followUp" : "interrupt");
         }}>
-        <Icon name="arrowUp" size={20} />
+        <Icon name={queueByDefault ? "queued" : "arrowUp"} size={20} />
       </button>
       {open ? (
         <div className="add-menu send-menu" role="menu" aria-label="Send as">
@@ -160,6 +162,17 @@ export function SendButton({ ready, onSend }: { ready: boolean; onSend: (deliver
             <span className="add-menu-well"><Icon name="arrowDown" size={18} /></span>
             <span className="send-menu-text">Follow up<small>After the current reply</small></span>
             <kbd>⌥↵</kbd>
+          </button>
+          {queueByDefault ? (
+            <button type="button" role="menuitem" className="add-menu-item" onClick={() => choose("interrupt")}>
+              <span className="add-menu-well"><Icon name="arrowUp" size={18} /></span>
+              <span className="send-menu-text">Interrupt<small>Stop the reply and send now</small></span>
+            </button>
+          ) : null}
+          <button type="button" role="menuitemcheckbox" aria-checked={preference.enabled} className="add-menu-item"
+            onClick={() => { setOpen(false); preference.toggle(); }}>
+            <span className="add-menu-well"><Icon name="queued" size={18} /></span>
+            <span className="send-menu-text">Turn {preference.enabled ? "off" : "on"} queuing<small>Queue by default when busy</small></span>
           </button>
         </div>
       ) : null}

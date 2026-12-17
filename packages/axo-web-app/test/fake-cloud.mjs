@@ -51,6 +51,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const uploads = fakeAssetUploads();
   const modelSets = [];
   const prompts = [];
+  let skipPromptReply = false;
   let rejectNextModel = false;
   const sockets = new Set();
   let paused = false;
@@ -135,6 +136,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       }
       if (call.method === "axo.remote.session.prompt") {
         prompts.push(call.params);
+        if (skipPromptReply) { skipPromptReply = false; return; }
         return reply({ accepted: true });
       }
       if (call.method === "axo.client.session.open") {
@@ -149,6 +151,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const send = (method, params) => { for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params })); };
   return {
     http, wss, modelSets, prompts, answers, uploads,
+    skipNextPromptReply() { skipPromptReply = true; },
     holdAnswers() { holdAnswers = true; },
     releaseAnswers() { holdAnswers = false; for (const reply of answerReplies.splice(0)) reply(); },
     ask(elicitation) { requests.set(elicitation.id, elicitation); send("axo.elicitation.requested", { hostId, elicitation }); },

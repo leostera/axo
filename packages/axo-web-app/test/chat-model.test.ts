@@ -94,6 +94,9 @@ function said(cursor: number, role: string, content: unknown, extra: Record<stri
 function receipt(cursor: number, commandId: string): ClientRecord {
   return { cursor, id: `e${cursor}`, format: "pi/3", hash, line: JSON.stringify({ type: "custom", id: `e${cursor}`, parentId: null, timestamp: "2026-10-16T12:00:00.000Z", customType: "axo.command", data: { commandId } }) };
 }
+function cancelled(cursor: number, commandId: string): ClientRecord {
+  return { ...other(cursor), line: JSON.stringify({ type: "custom", id: `e${cursor}`, customType: "axo.command.cancelled", data: { commandId } }) };
+}
 /** What the Session's Pi writes when it accepts a client's prompt it cannot take at once (RFD0033). */
 function queued(cursor: number, commandId: string, text: string, delivery: "followUp" | "steer" | "interrupt" = "followUp", attachments: unknown[] = []): ClientRecord {
   return { cursor, id: `e${cursor}`, format: "pi/3", hash, line: JSON.stringify({ type: "custom", id: `e${cursor}`, parentId: null, timestamp: "2026-10-16T12:00:00.000Z", customType: "axo.command.queued", data: { commandId, delivery, text, attachments } }) };
@@ -1699,6 +1702,34 @@ test("a prompt queued in the log waits, as a follow-up or a steer, until its rec
   assert.equal(pendingLabel({ state: "queued", delivery: "followUp" }), "Queued · answered after the current reply");
 });
 
+test("cancelling a queued prompt retires only that pending command, including after reload", async () => {
+  const { workbench, account } = await workbenchWith();
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  workbench.setDraft("mine");
+  await workbench.send("steer");
+  const chat = workbench.chat(sid(1));
+  account.push(sid(1), [said(1, "user", "go"), queued(2, "pending-1", "mine", "steer"), queued(3, "phone-1", "keep this")]);
+  assert.deepEqual(chat.waiting.map(prompt => prompt.id), ["pending-1", "phone-1"]);
+  account.push(sid(1), [cancelled(4, "pending-1")]);
+  assert.equal(chat.pending.length, 0);
+  assert.deepEqual(chat.waiting.map(prompt => prompt.id), ["phone-1"]);
+  const reloaded = transcriptOf(account.records.get(sid(1))!);
+  reloaded.append([queued(5, "pending-1", "mine", "steer")]);
+  for (const transcript of [chat.transcript!, reloaded]) {
+    assert.equal(transcript.delivered.get("pending-1"), null);
+    assert.deepEqual(transcript.queued.map(prompt => prompt.commandId), ["phone-1"]);
+    assert.deepEqual(transcript.messages.map(message => message.text), ["go"]);
+  }
+  workbench.dispose();
+});
+
+test("a steer cancelled after its receipt cannot claim the next user message", () => {
+  const transcript = transcriptOf([queued(1, "c-1", "mine", "steer"), receipt(2, "c-1"), cancelled(3, "c-1"), said(4, "user", "another prompt")]);
+  assert.equal(transcript.delivered.get("c-1"), null);
+  assert.equal(transcript.lastUserEntry, "e4");
+});
+
 test("the chat shows each waiting message once: sent from here, or queued in the log from anywhere", async () => {
   const { workbench, account } = await workbenchWith();
   workbench.selectChat(hostId, sid(1));
@@ -1901,7 +1932,113 @@ test("sent while idle: one copy, shown last until the log has it, then in its pl
   workbench.dispose();
 });
 
-test("sent while a run streams: queued prompts remain below all ongoing output", async () => {
+test("follow-ups stay editable while busy, drain in order for the original chat and never send on delete", async () => {
+  const { workbench: wb, account } = await workbenchWith();
+  const status = (status: ClientSession["status"]) => account.events.sessions?.(hostId, [clientSession(1, { status })]);
+  account.events.sessions?.(hostId, [clientSession(2)]);
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  status("working");
+  for (const message of ["one", "two", "three"]) {
+    wb.setDraft(message);
+    assert.equal((await wb.send("followUp")).kind, "sent");
+  }
+  assert.equal(wb.chat(sid(1)).pending.length, 0);
+  assert.equal(wb.chat(sid(1)).feed.items.length, 0);
+  await wb.changeFollowUp(wb.followUps[1]!, "delete");
+  await wb.changeFollowUp(wb.followUps[0]!, "edit");
+  await wb.changeFollowUp(wb.followUps[0]!, "save", "one revised");
+  wb.selectChat(hostId, sid(2));
+  wb.setDraft("keep this");
+  assert.equal(wb.followUps.length, 0);
+  status("unavailable");
+  status("starting");
+  status("needsAttention");
+  await tick();
+  assert.deepEqual(account.commands, []);
+  status("ready");
+  status("ready");
+  await tick();
+  assert.deepEqual(account.commands.map(c => [c.method, c.params.sessionId, c.params.text, c.params.commandId]), [
+    ["axo.remote.session.prompt", sid(1), "one revised", "pending-1"],
+    ["axo.remote.session.prompt", sid(1), "three", "pending-3"],
+  ]);
+  assert.equal(wb.draft(), "keep this");
+  wb.dispose();
+});
+
+test("editing and steering a queued skill preserves uploads, one command ID and an unrelated draft", async () => {
+  const file = { asset: hash, name: "trace.png", mimeType: "image/png" as const, size: 3 };
+  const { workbench: wb, account } = await workbenchWith(new FakeAccount(), 60_000, async () => file);
+  account.answers.set("axo.remote.session.commands", { commands: [{ name: "mcpfs", description: "", source: "skill" }] });
+  wb.selectChat(hostId, sid(1));
+  account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
+  wb.attach([{ file: new Blob(["png"], { type: "image/png" }), name: file.name }]);
+  await tick();
+  wb.setDraft("check $mcpfs");
+  wb.chooseSkill("mcpfs");
+  await wb.send("followUp");
+  assert.deepEqual(wb.attachments(), []);
+  wb.setDraft("in progress");
+  await wb.changeFollowUp(wb.followUps[0]!, "edit");
+  await wb.changeFollowUp(wb.followUps[0]!, "save", "🙂".repeat(4_001));
+  assert.equal(wb.followUps[0]?.editing, true);
+  await wb.changeFollowUp(wb.followUps[0]!, "save", "$mcpfs check trace");
+  const queued = wb.followUps[0]!;
+  await Promise.all([wb.steerFollowUp(queued), wb.steerFollowUp(queued)]);
+  assert.equal(wb.draft(), "in progress");
+  assert.equal(wb.followUps.length, 0);
+  const sends = account.commands.filter(c => c.method.endsWith("session.prompt"));
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0]!.params, {
+    target: { hostId, hostGeneration }, sessionId: sid(1), commandId: queued.id, attachments: [file],
+    text: "/skill:mcpfs $mcpfs check trace", delivery: "steer",
+  });
+  wb.dispose();
+});
+
+test("a refused follow-up stays in place until an explicit retry, including across Edit and Cancel", async () => {
+  const { workbench: wb, account } = await workbenchWith();
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
+  wb.setDraft("check first");
+  await wb.send("followUp");
+  wb.setDraft("then report");
+  await wb.send("followUp");
+  account.failNext = new AxoRpcError("Host offline", -32005);
+  account.events.sessions?.(hostId, [clientSession(1, { status: "ready" })]);
+  await tick();
+  assert.deepEqual(wb.followUps.map(r => r.state), ["failed", "queued"]);
+  await wb.changeFollowUp(wb.followUps[0]!, "edit");
+  await wb.changeFollowUp(wb.followUps[0]!, "cancel");
+  await tick();
+  assert.equal(account.commands.length, 1);
+  await wb.changeFollowUp(wb.followUps[0]!, "retry");
+  await tick();
+  assert.deepEqual(account.commands.map(c => c.params.commandId), ["pending-1", "pending-1", "pending-2"]);
+  wb.dispose();
+});
+
+test("after a daemon restart, a follow-up uses the live generation of the same host and session", async () => {
+  const { workbench: wb, account } = await workbenchWith();
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
+  wb.setDraft("use this host");
+  await wb.send("followUp");
+  const replacement = { ...account.hello.hosts[0]!, hostGeneration: "aaaaaaaa-3b2d-42a8-bb19-9a8c0b8cf231" };
+  account.events.hosts?.([{ ...replacement, online: false }]);
+  account.events.sessions?.(hostId, [clientSession(1, { status: "ready" })]);
+  await tick();
+  assert.deepEqual(account.commands, []);
+  account.events.hosts?.([replacement]);
+  await tick();
+  assert.deepEqual(account.commands.map(c => c.params.target), [{ hostId, hostGeneration: replacement.hostGeneration }]);
+  wb.dispose();
+});
+
+test("while a run streams, the host queue preserves receipt order outside the transcript", async () => {
   const account = new FakeAccount();
   account.records.set(sid(1), [said(1, "user", "go")]);
   const { workbench } = await workbenchWith(account);
@@ -1909,23 +2046,22 @@ test("sent while a run streams: queued prompts remain below all ongoing output",
   await tick();
   account.events.sessions?.(hostId, [clientSession(1, { status: "working" })]);
   account.events.progress?.(sid(1), "message", { message: { role: "assistant", timestamp: 10, content: [{ type: "text", text: "step one" }] } });
-  workbench.setDraft("and the tests");
-  await workbench.send("followUp");
   workbench.setDraft("use bun");
   await workbench.send("steer");
-  // pi-axo writes them to the log before it accepts them, while the reply is still being written.
-  account.push(sid(1), [queued(2, "pending-1", "and the tests"), queued(3, "pending-2", "use bun", "steer")]);
+  // A follow-up from the phone precedes the local steer in the host log.
+  account.push(sid(1), [queued(2, "phone-1", "and the tests"), queued(3, "pending-1", "use bun", "steer")]);
   assert.deepEqual(rowsOf(workbench, sid(1)), ["user: go", "waiting(queued): and the tests", "waiting(queued): use bun"]);
   // The reply they were sent under is recorded, and the run goes on: many more replies.
   account.push(sid(1), [said(4, "assistant", "step one", { timestamp: 10 }), said(5, "assistant", "step two"), said(6, "assistant", "step three")]);
   assert.deepEqual(rowsOf(workbench, sid(1)), [
     "user: go", "assistant: step one", "assistant: step two", "assistant: step three", "waiting(queued): and the tests", "waiting(queued): use bun",
   ], "unconsumed prompts stay at the end until their receipts");
+  assert.equal(workbench.chat(sid(1)).feed.items.some(row => row.id.startsWith("pending:")), false);
   const labels = workbench.chat(sid(1)).waiting.map(prompt => pendingLabel(prompt));
   assert.deepEqual(labels, ["Queued · answered after the current reply", "Steering · read at the agent's next step"]);
   // The steer joins the run at a turn's end; the follow-up starts the next run. Each shows once, before its replies.
-  account.push(sid(1), [receipt(7, "pending-2"), said(8, "user", "use bun"), said(9, "assistant", "using bun")]);
-  account.push(sid(1), [receipt(10, "pending-1"), said(11, "user", "and the tests"), said(12, "assistant", "tests pass")]);
+  account.push(sid(1), [receipt(7, "pending-1"), said(8, "user", "use bun"), said(9, "assistant", "using bun")]);
+  account.push(sid(1), [receipt(10, "phone-1"), said(11, "user", "and the tests"), said(12, "assistant", "tests pass")]);
   assert.deepEqual(rowsOf(workbench, sid(1)), [
     "user: go", "assistant: step one", "assistant: step two", "assistant: step three",
     "user: use bun", "assistant: using bun", "user: and the tests", "assistant: tests pass",

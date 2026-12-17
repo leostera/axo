@@ -559,6 +559,45 @@ button:disabled { cursor: default; }
 .jump-button .icon { width: 44px; }
 .jump-button.with-label { padding-right: 14px; }
 
+/* The queue shares the input's footprint. Only the rows scroll, so the field stays reachable. */
+.queue-shelf {
+  margin: 0 14px -25px; padding: 0 6px 15px; border: 1px solid color-mix(in srgb, var(--text) 11%, transparent);
+  border-bottom: 0; border-radius: 16px 16px 0 0; background: var(--raised); container-type: inline-size;
+}
+.queue-list { margin: 0; padding: 0; list-style: none; max-height: clamp(84px, 23dvh, 220px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.queue-row { display: flex; align-items: center; gap: 3px; min-height: 40px; font-size: 14px; padding: 3px 0; }
+.queue-row + .queue-row { border-top: 1px solid color-mix(in srgb, var(--text) 8%, transparent); }
+.queue-row :is(.queue-text, .queue-action), .queue-edit button {
+  display: flex; align-items: center; border: 0; background: none; border-radius: 7px; min-height: 30px; padding: 0 7px;
+}
+.queue-row button:focus-visible { outline-offset: -2px; }
+.queue-text { flex: 1; min-width: 0; gap: 7px; text-align: left; }
+.queue-text span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 20px; }
+.queue-text[aria-expanded="true"] span { white-space: pre-wrap; overflow-wrap: anywhere; padding-block: 5px; }
+.queue-text img { width: 25px; height: 25px; object-fit: cover; border-radius: 5px; border: 1px solid var(--separator); }
+.queue-text small { display: block; color: var(--secondary); }
+.queue-symbol { padding-left: 6px; color: var(--tertiary); }
+.queue-action, .queue-status { gap: 5px; color: var(--secondary); flex: none; font-size: 13px; }
+.queue-status { padding-inline: 7px; }
+.queue-action:hover, .queue-edit button:hover { background: var(--fill); color: var(--text); }
+.queue-delete:hover { color: var(--red); }
+.queue-edit { flex: 1; min-width: 0; padding: 6px; }
+.queue-edit textarea { display: block; width: 100%; resize: vertical; max-height: 14dvh; line-height: 20px; background: transparent; border: 0; padding: 3px; outline: 0; }
+.queue-edit div { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.queue-edit span { flex: 1; min-width: 0; color: var(--secondary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.queue-edit .queue-save { padding-inline: 12px; background: var(--text); color: var(--bg); }
+.queue-edit .queue-save:disabled { opacity: .4; }
+@media (max-width: 600px), (pointer: coarse) {
+  .queue-shelf { margin-inline: 6px; }
+  .queue-row { min-height: 44px; gap: 0; }
+  .queue-row .queue-action, .queue-edit button { min-height: 38px; min-width: 36px; justify-content: center; }
+  .queue-edit textarea { font-size: 16px; }
+}
+@container (max-width: 335px) {
+  .queue-symbol, .queue-action:has(.icon) .icon:first-child:not(:only-child) { display: none; }
+  .queue-row { font-size: 13px; }
+}
+
 /* The message box: one rounded card, the words on top with room around them, a bar of controls
    under them; it grows with the words. */
 .composer-stack { display: flex; flex-direction: column; gap: 10px; }

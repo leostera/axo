@@ -134,6 +134,9 @@ export const RECEIPT_ENTRY = "axo.command";
  */
 export const QUEUED_ENTRY = "axo.command.queued";
 
+/** Pi removed a queued prompt without writing a user message. */
+export const CANCELLED_ENTRY = "axo.command.cancelled";
+
 /**
  * When a working agent takes a message: `interrupt` (Send's tap) stops the reply and answers this
  * now; `steer` joins the reply at its next step; `followUp` waits for it to finish.
@@ -154,6 +157,7 @@ type Entry =
   | { kind: "message"; id: string; message: Record<string, unknown> }
   | { kind: "share"; status: ShareStatus }
   | { kind: "receipt"; commandId: string }
+  | { kind: "cancelled"; commandId: string }
   | { kind: "queued"; prompt: QueuedPrompt }
   | { kind: "compaction"; id: string }
   | { kind: "other" };
@@ -173,9 +177,10 @@ export function entryOf(record: TranscriptRecord): Entry {
     return status ? { kind: "share", status } : { kind: "other" };
   }
   if (entry?.type === "compaction") return { kind: "compaction", id: typeof entry.id === "string" ? entry.id : `#${record.cursor}` };
-  if (entry?.type === "custom" && entry.customType === RECEIPT_ENTRY) {
+  if (entry?.type === "custom" && (entry.customType === RECEIPT_ENTRY || entry.customType === CANCELLED_ENTRY)) {
     const commandId = asObject(entry.data)?.commandId;
-    return typeof commandId === "string" ? { kind: "receipt", commandId } : { kind: "other" };
+    if (typeof commandId !== "string") return { kind: "other" };
+    return { kind: entry.customType === RECEIPT_ENTRY ? "receipt" : "cancelled", commandId };
   }
   if (entry?.type === "custom" && entry.customType === QUEUED_ENTRY) {
     const data = asObject(entry.data);
@@ -206,7 +211,7 @@ export class ChatTranscript {
   question: ChatQuestion | null = null;
   /** The records held, oldest first, without gaps. */
   records: TranscriptRecord[] = [];
-  /** Delivered commandId → user entry id; null means a command with no user message (RFD0024). */
+  /** Retired commandId → user entry id, or null for cancellations and commands with no user message. */
   delivered = new Map<string, string | null>();
   /** The clients' prompts the log holds that Pi has not taken yet, oldest first (RFD0033). */
   queued: QueuedPrompt[] = [];
@@ -318,6 +323,13 @@ export class ChatTranscript {
 
   private applyRecord(record: TranscriptRecord): void {
     const entry = entryOf(record);
+    if (entry.kind === "cancelled") {
+      this.queued = this.queued.filter(prompt => prompt.commandId !== entry.commandId);
+      // A steer can be cancelled between its receipt and Pi writing the user message.
+      if (this.receipt === entry.commandId) this.receipt = null;
+      this.delivered.set(entry.commandId, null);
+      return;
+    }
     // A receipt followed by anything but its user message ran as a command (`/axo-share`):
     // nothing more of it will come.
     if (this.receipt !== null && !isUserOrSystem(entry)) {
@@ -332,7 +344,7 @@ export class ChatTranscript {
       return;
     }
     if (entry.kind === "queued") {
-      if (!this.queued.some(prompt => prompt.commandId === entry.prompt.commandId)) {
+      if (!this.delivered.has(entry.prompt.commandId) && !this.queued.some(prompt => prompt.commandId === entry.prompt.commandId)) {
         this.queued = [...this.queued, entry.prompt];
       }
       return;
