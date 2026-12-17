@@ -859,6 +859,7 @@ struct WorkbenchView: View {
             updated.pinned = false
             Task { _ = await workbench.updateProjects(.update(updated, revision: revision)) }
           }
+          ProjectArchiveButton(workbench: workbench, project: project)
         }
       }
     }

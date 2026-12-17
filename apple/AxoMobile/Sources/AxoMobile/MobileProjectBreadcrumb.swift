@@ -63,6 +63,7 @@ struct MobileProjectBreadcrumb: View {
           }
           ProjectSwitches(workbench: workbench, project: project)
           Button("All project sessions", systemImage: "list.bullet") { open(project.id) }
+          ProjectArchiveButton(workbench: workbench, project: project)
         } label: {
           Image(systemName: "rectangle.stack").frame(width: 40, height: 36).contentShape(Rectangle())
         }

@@ -88,6 +88,78 @@ final class MobileProjectTests: XCTestCase {
     XCTAssertTrue(phone.projects.movable(selected, in: entries.filter { $0.projectRef == lead }).isEmpty)
   }
 
+  func testPromotingAcrossHostsPreservesTheFormerCoordinatorWithoutStartingOrPromptingASession() async throws {
+    let first = Mac("Studio", online: false, sessions: [1])
+    let second = Mac("Laptop", online: true, sessions: [1])
+    let old = ProjectSession(hostId: first.id, sessionId: 1)
+    let next = ProjectSession(hostId: second.id, sessionId: 1)
+    var project = AccountProject(name: "Spock", sessions: [old, next])
+    project.coordinator = old
+    let world = PhoneWorld([first, second])
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    let original = project
+    let promotion = Task { await phone.updateProjects(.promote(next, in: original.id, revision: 1)) }
+    let request = try await channel.nextRequest(method)
+    XCTAssertEqual(request.params["op"] as? String, "promote")
+    XCTAssertEqual(request.params["revision"] as? Int, 1)
+    XCTAssertEqual(request.params["id"] as? String, project.id.uuidString.lowercased())
+    XCTAssertEqual(request.params["sessions"] as? [[String: String]],
+      [["hostId": second.id.uuidString.lowercased(), "sessionId": next.sessionId.rawValue]])
+    XCTAssertEqual(phone.projects.project(project.id)?.coordinator, old)
+    project.coordinator = next
+    channel.reply(to: request.id, result: try directory(project, revision: 2))
+    let saved = await promotion.value
+    XCTAssertTrue(saved)
+    XCTAssertEqual(phone.projects.project(of: old), project)
+    phone.openCoordinator(original)
+    XCTAssertEqual(phone.selection, .init(host: second.id, session: 1))
+    XCTAssertTrue(world.creations.places.isEmpty)
+    XCTAssertTrue(world.creations.prompts.isEmpty)
+  }
+
+  func testCoordinatorBriefProtectsDraftsAndOnlyAddressesPeersWithinThePromptLimit() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let world = PhoneWorld([mac])
+    let refs = (1...101).map { ProjectSession(hostId: mac.id, sessionId: .fixture(UInt32($0))) }
+    let lead = refs[0]
+    let target = PhoneWorkbench.Selection(host: lead.hostId, session: lead.sessionId)
+    let instructions = String(repeating: "界", count: 5_000)
+    var project = AccountProject(name: "Spock", instructions: instructions, sessions: refs)
+    project.coordinator = lead
+    let (phone, _) = try await start(world, with: project)
+    defer { phone.stop() }
+    phone.select(host: mac.id, session: 2)
+    XCTAssertFalse(phone.draftCoordinatorBrief(for: refs[1], in: project.id))
+    phone.setDraft("My draft", for: target)
+    XCTAssertFalse(phone.draftCoordinatorBrief(for: lead, in: project.id))
+    XCTAssertEqual(phone.draft(for: target), "My draft")
+    XCTAssertEqual(phone.selection?.session, 2)
+    phone.setDraft("", for: target)
+    XCTAssertTrue(phone.draftCoordinatorBrief(for: lead, in: project.id))
+    XCTAssertEqual(phone.selection, target)
+    let brief = phone.draft(for: target)
+    XCTAssertTrue(brief.contains("You coordinate the project Spock."))
+    XCTAssertTrue(brief.contains(instructions))
+    XCTAssertFalse(brief.contains(lead.sessionId.rawValue))
+    XCTAssertTrue(brief.contains(refs[1].sessionId.rawValue))
+    XCTAssertLessThanOrEqual(brief.utf8.count, 16_000)
+    XCTAssertTrue(refs.contains { brief.hasSuffix($0.sessionId.rawValue) })
+    XCTAssertTrue(world.creations.prompts.isEmpty)
+    project.instructions += String(repeating: "界", count: 400)
+    phone.projects.receive(.init(revision: 2, projects: [project]))
+    phone.setDraft("", for: target)
+    XCTAssertTrue(phone.coordinatorBriefError(for: lead)?.contains("16,000 bytes") == true)
+    XCTAssertFalse(phone.draftCoordinatorBrief(for: lead, in: project.id))
+    XCTAssertEqual(phone.draft(for: target), "")
+    project.instructions = instructions
+    project.coordinator = refs[1]
+    phone.projects.receive(.init(revision: 3, projects: [project]))
+    XCTAssertNil(phone.coordinatorBriefError(for: lead))
+    XCTAssertFalse(phone.draftCoordinatorBrief(for: lead, in: project.id))
+    XCTAssertEqual(phone.draft(for: target), "")
+  }
+
   func testCoordinatorStartsOnlyOnSendAndReopensOnTheChosenMachine() async throws {
     let first = Mac("Studio", online: true, sessions: [1])
     let second = Mac("Laptop", online: true)

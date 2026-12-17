@@ -8,17 +8,11 @@ struct DirectorySessionTitle: View {
   var unread = false
 
   var body: some View {
-    HStack(spacing: 10) {
-      if let agent = entry.session.agent {
-        Image(agent.logoName).resizable().scaledToFit().frame(width: 18, height: 18)
-          .accessibilityLabel(agent.displayName)
-      }
-      VStack(alignment: .leading, spacing: 4) {
-        Text(entry.session.displayName).font(.callout.weight(unread ? .semibold : .regular)).lineLimit(2)
-        let role = project?.coordinator == entry.projectRef ? "Coordinator" : nil
-        Text([role, project?.name, entry.session.folderName, entry.host.label].compactMap { $0 }.joined(separator: " · "))
-          .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-      }
+    VStack(alignment: .leading, spacing: 4) {
+      Text(entry.session.displayName).font(.callout.weight(unread ? .semibold : .regular)).lineLimit(2)
+      let role = project?.coordinator == entry.projectRef ? "Coordinator" : nil
+      Text([role, project?.name, entry.session.folderName, entry.host.label].compactMap { $0 }.joined(separator: " · "))
+        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
 }
@@ -61,7 +55,10 @@ struct MobileSessionDirectory: View {
   @Environment(\.openProjectUsage) private var usage
   @State private var filters = SessionFilters()
   @State private var query = ""
-  @State private var selecting = false
+  private enum Mode { case browse, move, chooseCoordinator }
+  @State private var mode = Mode.browse
+  private var selecting: Bool { mode == .move }
+  @State private var promotion: Promotion?
   @State private var selection = Set<ProjectSession>()
   @State private var editor: ProjectEdit?
   @State private var move: DirectoryPage?
@@ -158,6 +155,16 @@ struct MobileSessionDirectory: View {
       }
     }
     .safeAreaInset(edge: .bottom) { if selecting { selectionBar(rows) } }
+    .alert("Make coordinator?", isPresented: Binding(
+      get: { promotion != nil }, set: { if !$0 { promotion = nil } }), presenting: promotion
+    ) { change in
+      Button("Make coordinator") { promote(change, draft: false) }
+      Button("Promote and draft brief") { promote(change, draft: true) }
+        .disabled(workbench.coordinatorBriefError(for: change.ref) != nil)
+      Button("Cancel", role: .cancel) {}
+    } message: { change in
+      Text(change.message)
+    }
     .sheet(item: $editor) { edit in
       MobileProjectEditor(workbench: workbench, edit: edit) { _ in editor = nil }
     }
@@ -165,7 +172,7 @@ struct MobileSessionDirectory: View {
       if case .move(let sessions) = destination {
         ProjectDestination(workbench: workbench, sessions: sessions) {
           move = nil
-          selecting = false
+          mode = .browse
           selection.removeAll()
         }
       }
@@ -206,10 +213,8 @@ struct MobileSessionDirectory: View {
 
   @ViewBuilder private func projectControls(_ project: AccountProject) -> some View {
     if project.archived {
-      Button("Restore project", systemImage: "arrow.uturn.backward") {
-        workbench.updateProject(project) { $0.archived = false }
-      }
-    } else {
+      ProjectArchiveButton(workbench: workbench, project: project)
+    } else if mode != .chooseCoordinator {
       HStack {
         Button {
           workbench.openCoordinator(project)
@@ -228,9 +233,22 @@ struct MobileSessionDirectory: View {
           ProjectMenu(workbench: workbench, project: project) { editor = $0 }
         } label: { Label("Project actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
       }.buttonStyle(.borderless)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+      if !selecting {
+        HStack {
+          if project.sessions.contains(where: { $0 != project.coordinator }) {
+            Button(project.coordinator == nil ? "Choose coordinator" : "Change coordinator") {
+              mode = .chooseCoordinator
+            }.disabled(workbench.projects.saving)
+            Spacer()
+          }
+          ProjectArchiveButton(workbench: workbench, project: project)
+        }.font(.subheadline).buttonStyle(.borderless)
+          .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+      }
       if !workbench.canOpenCoordinator(project) {
         Text(project.coordinator == nil ? "Pair a computer in Settings to start the coordinator."
-          : "The coordinator is missing from its computer’s session list. Pull to refresh or check Machines in Settings.")
+          : "The coordinator is unavailable. Choose another session or check Machines in Settings.")
           .font(.subheadline).foregroundStyle(.secondary)
       }
     }
@@ -241,7 +259,19 @@ struct MobileSessionDirectory: View {
     }
   }
 
-  private func listHeader(_ rows: [ChatMenuEntry]) -> some View {
+  @ViewBuilder private func listHeader(_ rows: [ChatMenuEntry]) -> some View {
+    if mode == .chooseCoordinator {
+      HStack {
+        Text("Choose a coordinator")
+        Spacer()
+        Button("Cancel") { mode = .browse }
+      }.font(.subheadline).textCase(nil)
+    } else {
+      selectionHeader(rows)
+    }
+  }
+
+  private func selectionHeader(_ rows: [ChatMenuEntry]) -> some View {
     HStack {
       let title = filters.projectID.flatMap { workbench.projects.project($0)?.name }
         ?? (showStandalone && !SessionQuery(query).hasProjectFilter ? "Standalone" : "Sessions")
@@ -255,7 +285,7 @@ struct MobileSessionDirectory: View {
         }.disabled(eligible.isEmpty)
       }
       Button(selecting ? "Cancel" : "Select") {
-        selecting.toggle()
+        mode = selecting ? .browse : .move
         selection.removeAll()
       }
     }.font(.subheadline).textCase(nil)
@@ -279,17 +309,21 @@ struct MobileSessionDirectory: View {
     let unread = unseen(entry)
     let state = workbench.activity(of: entry)
     return Button {
-      if selecting {
+      switch mode {
+      case .move:
         if !selection.insert(ref).inserted { selection.remove(ref) }
-      } else {
+      case .chooseCoordinator:
+        if let owner { confirmPromotion(entry, in: owner) }
+      case .browse:
         workbench.select(host: ref.hostId, session: ref.sessionId)
         open()
       }
     } label: {
       HStack(spacing: 10) {
-        if selecting {
-          Image(systemName: selection.contains(ref) ? "checkmark.circle.fill" : "circle")
-            .foregroundStyle(selection.contains(ref) ? Color.blue : .secondary)
+        if mode != .browse {
+          let checked = selecting ? selection.contains(ref) : coordinator
+          Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(checked ? Color.blue : .secondary)
         }
         DirectorySessionTitle(entry: entry, project: owner, unread: unread)
         if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
@@ -300,24 +334,53 @@ struct MobileSessionDirectory: View {
         }
       }.frame(minHeight: 44).contentShape(Rectangle())
     }
-    .buttonStyle(.plain).disabled(selecting && coordinator)
+    .buttonStyle(.plain).disabled(mode != .browse && coordinator)
     .accessibilityIdentifier("directory-session-row")
     .accessibilityAddTraits(selection.contains(ref) ? .isSelected : [])
     .contextMenu {
-      if !selecting {
+      if mode == .browse {
         Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.slash" : "pin") {
           prefs.togglePin(ref.sessionId)
         }
         if !coordinator {
           Button("Move to project", systemImage: "folder") { move = .move([ref]) }
         }
-        if let owner, owner.coordinator == nil, !owner.archived, let revision = workbench.projects.revision {
-          Button("Make coordinator", systemImage: "person.badge.key") {
-            Task { _ = await workbench.updateProjects(.coordinate(ref, in: owner.id, revision: revision)) }
-          }
+        if let owner, !coordinator, !owner.archived {
+          Button("Make coordinator", systemImage: "person.badge.key") { confirmPromotion(entry, in: owner) }
+            .disabled(workbench.projects.saving)
         }
         SessionActions(workbench: workbench, entry: entry)
       }
+    }
+  }
+
+  private struct Promotion {
+    let id: UUID
+    let ref: ProjectSession
+    let revision: Int
+    let message: String
+  }
+
+  private func confirmPromotion(_ entry: ChatMenuEntry, in owner: AccountProject) {
+    guard let revision = workbench.projects.revision, !owner.archived,
+      owner.coordinator != entry.projectRef, !workbench.projects.saving else { return }
+    var message = "Use “\(entry.session.displayName)” on \(entry.host.label) to coordinate \(owner.name)?"
+    if let current = owner.coordinator {
+      let name = workbench.directoryEntries.first { $0.projectRef == current }?.session.displayName
+      let previous = name.map { "“\($0)”" } ?? "The previous coordinator"
+      message += " \(previous) stays in the project. Both sessions keep their history."
+    }
+    let hint = workbench.coordinatorBriefError(for: entry.projectRef)
+      ?? "You can review a draft with the project instructions before sending."
+    message += "\n\n" + hint
+    promotion = Promotion(id: owner.id, ref: entry.projectRef, revision: revision, message: message)
+  }
+
+  private func promote(_ change: Promotion, draft: Bool) {
+    mode = .browse
+    Task {
+      guard await workbench.updateProjects(.promote(change.ref, in: change.id, revision: change.revision)) else { return }
+      if draft, workbench.draftCoordinatorBrief(for: change.ref, in: change.id) { open() }
     }
   }
 }

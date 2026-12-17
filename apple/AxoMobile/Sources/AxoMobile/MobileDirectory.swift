@@ -107,6 +107,19 @@ extension PhoneWorkbench {
   }
 }
 
+struct ProjectArchiveButton: View {
+  let workbench: PhoneWorkbench
+  let project: AccountProject
+
+  var body: some View {
+    Button(project.archived ? "Restore project" : "Archive project",
+           systemImage: project.archived ? "arrow.uturn.backward" : "archivebox") {
+      workbench.updateProject(project) { $0.archived = !project.archived }
+    }
+    .disabled(workbench.projects.saving)
+  }
+}
+
 struct ProjectMenu: View {
   let workbench: PhoneWorkbench
   let project: AccountProject
@@ -116,20 +129,14 @@ struct ProjectMenu: View {
   var body: some View {
     Button("Usage", systemImage: "chart.bar") { usage(project.id) }
     Group {
-      if project.archived {
-        Button("Restore project", systemImage: "arrow.uturn.backward") {
-          workbench.updateProject(project) { $0.archived = false }
-        }
-      } else {
+      if !project.archived {
         Button(project.pinned ? "Unpin project" : "Pin project", systemImage: project.pinned ? "pin.slash" : "pin") {
           workbench.updateProject(project) { $0.pinned.toggle() }
         }
         Button("Edit project", systemImage: "pencil") { editor(.edit(project)) }
         Button("Add sessions", systemImage: "plus") { editor(.add(project)) }
-        Button("Archive project", systemImage: "archivebox") {
-          workbench.updateProject(project) { $0.archived = true }
-        }
       }
+      ProjectArchiveButton(workbench: workbench, project: project)
     }.disabled(workbench.projects.saving)
   }
 }

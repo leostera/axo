@@ -693,7 +693,7 @@ public final class PhoneWorkbench {
     target.link = link
     if archive {
       guard projects.project(of: entry.projectRef)?.coordinator != entry.projectRef else {
-        return "Move the coordinator out of its project before archiving."
+        return "Choose another coordinator in Projects before archiving this session."
       }
       await target.closeSession(entry.session.sessionId)
       if target.failure == nil {

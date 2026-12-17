@@ -5,6 +5,15 @@ import Foundation
 struct PreviewProjects {
   private var created = Set<String>()
 
+  init() {
+    guard ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_COORDINATOR"] == "1" else { return }
+    let members = [2, 3].map { number in
+      ["hostId": PreviewFixture.studio.uuidString.lowercased(), "sessionId": PreviewFixture.sessionID(number).rawValue]
+    }
+    projects = [["id": UUID().uuidString.lowercased(), "name": "Axo", "pinned": true, "archived": false,
+                 "icon": "orbit", "instructions": "Review the sidebar on iPad.", "sessions": members, "coordinator": members[0]]]
+  }
+
   mutating func createSession(_ params: [String: Any]?) -> String? {
     guard ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_PROJECTS"] == "1",
       let target = params?["target"] as? [String: Any], let host = target["hostId"] as? String else { return nil }
@@ -49,6 +58,11 @@ struct PreviewProjects {
         var project = params
         project["archived"] = false
         projects.append(project)
+      } else if op == "promote" {
+        guard let index = projects.firstIndex(where: { $0["id"] as? String == id }),
+          projects[index]["archived"] as? Bool == false, refs.count == 1, let lead = refs.first,
+          let members = projects[index]["sessions"] as? [[String: String]], members.contains(lead) else { return nil }
+        projects[index]["coordinator"] = lead
       } else if op == "update", let index = projects.firstIndex(where: { $0["id"] as? String == id }) {
         projects[index].merge(params) { _, next in next }
       } else {

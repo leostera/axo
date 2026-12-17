@@ -54,6 +54,7 @@ public struct ProjectSnapshot: Decodable, Sendable {
 public enum ProjectRequest: Encodable, Sendable {
   case list
   case coordinate(ProjectSession, in: UUID, revision: Int)
+  case promote(ProjectSession, in: UUID, revision: Int)
   case create(AccountProject, revision: Int)
   case update(AccountProject, revision: Int)
   case move([ProjectSession], to: UUID?, revision: Int)
@@ -79,8 +80,12 @@ public enum ProjectRequest: Encodable, Sendable {
       try c.encode(project.icon, forKey: .icon)
       try c.encode(project.instructions, forKey: .instructions)
       try c.encode(project.pinned, forKey: .pinned)
-    case .coordinate(let session, let id, let revision):
-      try c.encode("coordinate", forKey: .op)
+    case .coordinate(let session, let id, let revision), .promote(let session, let id, let revision):
+      if case .promote = self {
+        try c.encode("promote", forKey: .op)
+      } else {
+        try c.encode("coordinate", forKey: .op)
+      }
       try c.encode(revision, forKey: .revision)
       try c.encode(id.uuidString.lowercased(), forKey: .id)
       try c.encode([session], forKey: .sessions)

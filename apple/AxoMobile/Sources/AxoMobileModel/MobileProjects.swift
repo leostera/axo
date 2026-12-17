@@ -17,11 +17,18 @@ extension AccountProject {
   public func firstMessage(_ text: String, coordinator: Bool = false) -> String {
     let guidance = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
     if coordinator {
-      let roster = sessions.prefix(100).map { "\($0.hostId.uuidString.lowercased())/\($0.sessionId.rawValue)" }.joined(separator: "\n")
       let role = "You coordinate the project \(name). Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request."
-      return [text, role, guidance.isEmpty ? "" : "Project instructions\n" + guidance,
-              roster.isEmpty ? "" : "Existing sessions at project start (host/session)\n" + roster]
+      var brief = [text, role, guidance.isEmpty ? "" : "Project instructions\n" + guidance]
         .filter { !$0.isEmpty }.joined(separator: "\n\n")
+      // Preserve the full instructions and never split a session address to fit the prompt.
+      var heading = self.coordinator == nil ? "\n\nExisting sessions at project start (host/session)" : "\n\nOther project sessions (host/session)"
+      for peer in sessions.lazy.filter({ $0 != self.coordinator }).prefix(100) {
+        let line = "\(heading)\n\(peer.hostId.uuidString.lowercased())/\(peer.sessionId.rawValue)"
+        guard brief.utf8.count + line.utf8.count <= 16_000 else { break }
+        brief += line
+        heading = ""
+      }
+      return brief
     }
     guard !guidance.isEmpty else { return text }
     return "Request\n\(text.trimmingCharacters(in: .whitespacesAndNewlines))\n\nProject instructions (\(name))\n\(guidance)"
@@ -163,6 +170,29 @@ extension PhoneWorkbench {
     } else if let host = newChatHost ?? hosts.hosts.first {
       select(host: host.hostId, session: nil, projectID: actual.id, coordinator: true)
     }
+  }
+
+  public func coordinatorBriefError(for ref: ProjectSession) -> String? {
+    guard let project = projects.project(of: ref), !project.archived else { return "This project is unavailable." }
+    if isSending { return "Wait for sending to finish before drafting a brief." }
+    let target = Selection(host: ref.hostId, session: ref.sessionId)
+    if !draft(for: target).isEmpty || !attachments(for: target).isEmpty || composer.skill(for: target) != nil {
+      return "This session already has a draft. Clear it first to draft a coordinator brief."
+    }
+    if project.firstMessage("", coordinator: true).utf8.count > 16_000 {
+      return "Shorten the project instructions to fit a coordinator brief within 16,000 bytes."
+    }
+    return nil
+  }
+
+  /// The role may have changed again, or a draft arrived while the update was in flight.
+  /// Never send a message or replace somebody's work as part of a promotion.
+  public func draftCoordinatorBrief(for ref: ProjectSession, in id: UUID) -> Bool {
+    guard let project = projects.project(id), project.coordinator == ref, canOpenCoordinator(project),
+      coordinatorBriefError(for: ref) == nil else { return false }
+    setDraft(project.firstMessage("", coordinator: true), for: Selection(host: ref.hostId, session: ref.sessionId))
+    openCoordinator(project)
+    return true
   }
 
   public var selectedProject: AccountProject? {

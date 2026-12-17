@@ -59,6 +59,46 @@ final class AxoMobileProjectsTests: XCTestCase {
   }
 
   @MainActor
+  func testReplaceCoordinatorAndArchiveThenRestore() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2", "AXO_PHONE_PREVIEW_COORDINATOR": "1"]
+    app.launch()
+    func tap(_ id: String) {
+      let button = app.buttons[id]
+      XCTAssertTrue(button.waitForExistence(timeout: 8), "Missing button \(id)")
+      button.tapWhereItIs()
+    }
+    tap("Sessions in Axo")
+    let rows = app.buttons.matching(identifier: "directory-session-row")
+    let next = rows.element(boundBy: 1)
+    XCTAssertTrue(next.waitForExistence(timeout: 8))
+    XCTAssertTrue(next.label.contains("Explain the relay"))
+    Snapshots.save(app.screenshot().pngRepresentation, named: "project-actions")
+    tap("Change coordinator")
+    XCTAssertFalse(rows.element(boundBy: 0).isEnabled)
+    next.tapWhereItIs()
+    XCTAssertTrue(app.buttons["Make coordinator"].waitForExistence(timeout: 8))
+    Snapshots.save(app.screenshot().pngRepresentation, named: "change-coordinator")
+    tap("Promote and draft brief")
+    let title = app.staticTexts["conversation-title"]
+    let promoted = NSPredicate(format: "label CONTAINS %@", "Explain the relay")
+    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: promoted, object: title)], timeout: 10), .completed)
+    let composer = app.textViews["composer"]
+    XCTAssertTrue(composer.waitForExistence(timeout: 8))
+    XCTAssertTrue((composer.value as? String)?.contains("Review the sidebar on iPad.") == true)
+    tap("Sessions in Axo")
+    XCTAssertTrue(next.waitForExistence(timeout: 8))
+    XCTAssertTrue(next.label.contains("Coordinator"))
+    XCTAssertEqual(rows.count, 2)
+    tap("Archive project")
+    tap("Restore project")
+    tap("Coordinator")
+    XCTAssertTrue(title.waitForExistence(timeout: 8))
+    XCTAssertTrue(title.label.contains("Explain the relay"))
+  }
+
+  @MainActor
   func testMoveSessionsThenFindThemByProject() {
     continueAfterFailure = false
     let app = XCUIApplication()
