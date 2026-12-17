@@ -869,6 +869,47 @@ test("project context follows a queued prompt through promotion, preserves recei
   assert.deepEqual((await inspect(id)).supplied, sent.current);
 });
 
+test("re-pairing the same computer replays its assignments without losing past receipts", async t => {
+  const { h, session, web, daemon, scope, enqueue, status, accept } = await queueFixture(t);
+  await projects(web, newProject([scope]));
+  const commandId = crypto.randomUUID();
+  await enqueue(web, 0, commandId, "Check");
+  await status("ready");
+  const initial = await contextHop(daemon);
+  initial.accept();
+  await accept(daemon.next(), commandId, "Check");
+  const host = await pairHost(h, session, "Re-paired Mac", scope.hostId);
+  const next = await connectHost(h, session, host);
+  t.after(() => next.close());
+  const read = (commandId?: string) => call(web, SESSION_CONTEXT_METHOD, { ...scope, commandId }, sessionContextSnapshotSchema);
+  assert.equal((await read()).supplied, null);
+  assert.equal((await read(commandId)).supplied?.revision, initial.params.revision);
+  next.send({ jsonrpc: "2.0", method: "axo.host.context.ready", params: {} });
+  const replay = await contextHop(next);
+  assert.deepEqual(replay.params, { ...initial.params, target: { hostId: host.hostId, hostGeneration: host.hostGeneration } });
+  replay.accept();
+});
+
+test("retrying a command across two assignments does not attribute the wrong instructions", async t => {
+  const { web, daemon, scope, enqueue, status, accept } = await queueFixture(t);
+  const project = newProject([scope]);
+  await projects(web, project);
+  const commandId = crypto.randomUUID();
+  await enqueue(web, 0, commandId, "Check");
+  await status("ready");
+  const initial = await contextHop(daemon);
+  initial.accept();
+  await accept(daemon.next(), commandId, "Check");
+  await projects(web, { op: "update", id: project.id, revision: 1, instructions: "Changed" });
+  const retry = web.call("axo.client.command", { hostId: scope.hostId, method: "axo.remote.session.prompt",
+    params: { target: initial.params.target, sessionId: scope.sessionId, text: "Check", commandId } });
+  (await contextHop(daemon)).accept();
+  await accept(daemon.next(), commandId, "Check");
+  assert.ok("result" in await retry);
+  const state = await call(web, SESSION_CONTEXT_METHOD, { ...scope, commandId }, sessionContextSnapshotSchema);
+  assert.equal(state.supplied, null);
+});
+
 test("the account assistant never falls back to sending a prefixed user message", async t => {
   const { web, daemon, scope, enqueue, status } = await queueFixture(t);
   const token = crypto.randomUUID();

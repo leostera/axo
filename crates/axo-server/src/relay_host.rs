@@ -114,9 +114,9 @@ impl axo_relay::HostLinkStore for RelayHostAdapter {
         let directory = crate::session_context::directory(&self.core);
         Box::pin(self.core.store.call(move |database| {
             let previous = axo_store::load_host_link(database)?;
-            if previous.account.as_ref().map(|a| &a.account_id)
-                != stored.account.as_ref().map(|a| &a.account_id)
-            {
+            // Re-pairing after a remote revocation can keep the same account ID.
+            // Only assignments for this exact pairing may survive a reconnect.
+            if previous.account != stored.account {
                 crate::session_context::forget_assignments(&directory)?;
             }
             axo_store::store_host_link(database, &stored)

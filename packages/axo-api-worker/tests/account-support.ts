@@ -14,12 +14,12 @@ export type PairedHost = {
 };
 
 /** Pairs a new host with the account, as a Mac redeeming a code from the web app does. */
-export async function pairHost(h: Harness, session: AccountSession, label = "Test Mac"): Promise<PairedHost> {
+export async function pairHost(h: Harness, session: AccountSession, label = "Test Mac", hostId: string = crypto.randomUUID()): Promise<PairedHost> {
   const created = await fetch(new URL("api/v1/account/host-pairings", h.url), { method: "POST", headers: session.headers });
   assert.equal(created.status, 200);
   const { code } = hostPairingCreateResultSchema.parse(await created.json());
   const host = {
-    hostId: crypto.randomUUID(),
+    hostId,
     hostGeneration: crypto.randomUUID(),
     credentialId: crypto.randomUUID(),
     credential: randomToken(),

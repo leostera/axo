@@ -539,6 +539,7 @@ export class AxoAccountManager extends DurableObject<Env> {
         sqlHost.host_generation !== input.hostGeneration ||
         sqlHost.revoked_at !== null
       ));
+      if (credentialRotated) this.contexts.rePair(input.hostId);
       const linkedAt = sqlHost?.linked_at ?? input.now;
       sql.exec(`INSERT INTO account_hosts (host_id, host_generation, credential_id, credential_verifier,
         label, host_kind, linked_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)

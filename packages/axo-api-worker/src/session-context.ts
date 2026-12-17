@@ -54,6 +54,13 @@ export class SessionContexts {
       WHERE host_id=? AND rowid>? ORDER BY rowid LIMIT 16`, hostId, after).toArray();
   }
 
+  // The daemon cleared its files when the pairing changed. Redeliver current roles
+  // on its next authenticated connection, retaining historical message receipts.
+  rePair(hostId: string) {
+    this.sql.exec("DELETE FROM context_hosts WHERE host_id=?", hostId);
+    this.sql.exec("UPDATE session_context SET confirmed=NULL WHERE host_id=?", hostId);
+  }
+
   forgetHost(hostId: string) {
     for (const table of ["context_hosts", "context_pending", "context_receipts", "context_history", "session_context"])
       this.sql.exec(`DELETE FROM ${table} WHERE host_id=?`, hostId);
@@ -121,7 +128,11 @@ export class SessionContexts {
       this.sql.exec("UPDATE session_context SET confirmed=? WHERE host_id=? AND session_id=? AND confirmed IS NOT ?",
         revision, hostId, sessionId, revision);
       if (commandId) {
-        this.sql.exec("INSERT OR IGNORE INTO context_receipts VALUES(?,?,?,?)", hostId, sessionId, commandId, revision);
+        // An idempotent retry may have reached a different assignment after a lost
+        // reply. In that case neither revision is reliable evidence for this message.
+        this.sql.exec(`INSERT INTO context_receipts VALUES(?,?,?,?)
+          ON CONFLICT(host_id,session_id,command_id) DO UPDATE SET revision=0
+          WHERE context_receipts.revision<>excluded.revision`, hostId, sessionId, commandId, revision);
         this.sql.exec(`DELETE FROM context_receipts WHERE rowid IN
           (SELECT rowid FROM context_receipts WHERE host_id=? AND session_id=? ORDER BY rowid DESC LIMIT -1 OFFSET 128)`,
           hostId, sessionId);

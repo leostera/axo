@@ -151,8 +151,17 @@ fn unlink_closes_the_live_socket_forgets_credentials_and_does_not_reconnect() {
 #[test]
 fn linking_again_revokes_the_credential_it_replaces() {
     let hub = FakeHub::start();
-    let (axod, _) = linked(&hub, Pi::Fake);
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let session = hub.ok("axo.remote.session.create", json!({ "target": target }));
+    let id = session["session"]["sessionId"].as_str().unwrap();
+    let path = axod.server_directory().join("session-context").join(format!("{id}.json"));
+    hub.ok(
+        "axo.remote.session.context",
+        json!({ "target": target, "sessionId": id, "role": "assistant", "revision": 1 }),
+    );
+    assert!(path.is_file());
     let link = axod.ok("axo.relay.link", json!({ "code": CODE }));
+    assert!(!path.exists(), "re-pairing clears the previous credential's roles");
     assert_eq!(link["linked"], true, "{link}");
     let redeemed = hub.redeemed();
     assert_eq!(redeemed.len(), 2);
