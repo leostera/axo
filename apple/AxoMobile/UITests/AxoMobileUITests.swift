@@ -596,7 +596,7 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts["Using tools…"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Still waiting on the")).firstMatch.exists)
     // A running tool's row says what it runs, and shows the newest line it printed, folded.
-    let row = app.buttons.matching(NSPredicate(format: "label == %@", "bash swift test, running")).firstMatch
+    let row = app.buttons.matching(NSPredicate(format: "label == %@", "Run command swift test, running")).firstMatch
     XCTAssertTrue(row.waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["toolLastLine"].waitForExistence(timeout: 5))
     XCTAssertEqual(app.staticTexts["toolLastLine"].label, "Test Case PhoneWorkbenchTests running")
@@ -626,7 +626,7 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertTrue(title.waitForExistence(timeout: 10))
     XCTAssertEqual(title.label, "Ran 2 commands, read a file")
     // A finished tool's output stays folded until its row is tapped.
-    let status = app.buttons.matching(NSPredicate(format: "label == %@", "bash git status --short --branch")).firstMatch
+    let status = app.buttons.matching(NSPredicate(format: "label == %@", "Run command git status --short --branch")).firstMatch
     XCTAssertTrue(status.exists)
     XCTAssertFalse(app.staticTexts["toolOutput"].exists)
     // At the end of the chat, an opened row stays where it was and opens downwards, what was
