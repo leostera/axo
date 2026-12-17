@@ -198,7 +198,6 @@ export const AxoMascot = forwardRef<AxoMascotHandle, { className?: string; loadi
   const dragged = useRef(false);
   const downAt = useRef({ x: 0, y: 0 });
   const poke = () => {
-    if (dragged.current) return;
     const reaction = pokes.current.poke(performance.now());
     if (reaction) inputs(reaction === "giggle" ? Contract.poke : Contract.annoyed)?.fire();
   };
@@ -225,7 +224,11 @@ export const AxoMascot = forwardRef<AxoMascotHandle, { className?: string; loadi
       style={{ aspectRatio: String(ASPECT_RATIO), touchAction: "none" }}
       role="img"
       aria-label="Axo"
-      onClick={poke}
+      onClick={event => {
+        // A rub must not activate a surrounding link.
+        if (dragged.current) event.preventDefault();
+        else poke();
+      }}
       onPointerDown={startRub}
       onPointerMove={rub}
       onPointerUp={() => rubs.current.end()}

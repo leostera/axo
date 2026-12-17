@@ -489,24 +489,24 @@ const ChatsPanel = memo(function ChatsPanel({
   return (
     <nav className="panel chats-panel" aria-label="Chats">
       <header className="layer-bar top panel-header">
-        <AxoMascot className="header-mascot" loading={hostsPhase === "loading"} />
-        <span className="wordmark" aria-hidden="true">Axo</span>
+        <a className="assistant-link" href={assistantHref} aria-label="Ask Axo" title="Ask Axo"
+          aria-current={assistantOpen ? "page" : undefined}
+          onClick={event => {
+            if (event.defaultPrevented || !followInApp(event.nativeEvent)) return;
+            event.preventDefault();
+            onAssistant();
+          }}>
+          <AxoMascot className="header-mascot" loading={hostsPhase === "loading"} />
+          <span className="wordmark" aria-hidden="true">Axo</span>
+        </a>
+        {assistant && <span className="assistant-marker">
+          <SessionMarker activity={sessionActivity(assistant, asking)} unread={store.seen.isUnseen(assistant)} />
+        </span>}
         <span className="spacer" />
         <MarkAllRead entries={withAssistant} />
         <HideSidebar />
       </header>
       <div className="chat-actions">
-        <a href={assistantHref} aria-current={assistantOpen ? "page" : undefined}
-          onClick={event => {
-            if (!followInApp(event.nativeEvent)) return;
-            event.preventDefault();
-            onAssistant();
-          }}>
-          <Icon name="axo" /> Ask Axo
-          {assistant && <span className="assistant-marker">
-            <SessionMarker activity={sessionActivity(assistant, asking)} unread={store.seen.isUnseen(assistant)} />
-          </span>}
-        </a>
         <button onClick={onNewChat} aria-label="New chat" aria-keyshortcuts="Meta+k Control+k">
           <Icon name="compose" /> New chat
           <kbd className="wide-only" aria-hidden="true">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"}</kbd>

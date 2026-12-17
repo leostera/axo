@@ -144,6 +144,12 @@ button:disabled { cursor: default; }
 .panel-footer { border-top: 1px solid var(--separator); }
 .chats-panel { background: var(--sidebar); }
 .chats-panel .panel-header { gap: 7px; border-color: transparent; }
+.assistant-link {
+  display: inline-flex; align-items: center; gap: 7px; min-height: 34px;
+  margin-inline: -7px; padding-inline: 7px; border-radius: 8px;
+  color: inherit; text-decoration: none; user-select: none;
+}
+.assistant-link:hover, .assistant-link[aria-current] { background: color-mix(in srgb, var(--text) 5%, transparent); }
 .header-mascot { display: block; height: 21px; cursor: pointer; }
 .wordmark { font-size: 18px; font-weight: 650; letter-spacing: -.55px; }
 .chat-actions { display: grid; flex: none; gap: 1px; padding: 4px 10px; }
@@ -155,7 +161,8 @@ button:disabled { cursor: default; }
 .chat-actions a[aria-current], .chat-actions :is(button, a):hover:not(:disabled), .account-button:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
 .chat-actions button:disabled { color: var(--secondary); }
 .chat-actions :is(button, a) > .icon { color: var(--secondary); }
-.assistant-marker { margin-left: auto; width: 16px; display: grid; place-items: center; }
+.assistant-marker { width: 16px; display: grid; place-items: center; }
+.assistant-marker:empty { display: none; }
 .chat-actions kbd {
   margin-left: auto; padding: 2px 5px; font: inherit; font-size: 11px; color: var(--secondary);
   border: 1px solid var(--separator); border-radius: 5px;
