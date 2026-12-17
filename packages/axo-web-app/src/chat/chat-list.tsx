@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "./icons.tsx";
+import { followInApp } from "./route.ts";
 import {
   activeWindowChoices, adjacentChat, chatSections, groupOf, updateActivityFocus, shownChatSections, earlierLimitChoices, groupOrders, groupTitles, holdingSections, pinnedOrders,
   regroupIntervalChoices, rowOrderTitles, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
@@ -82,7 +83,7 @@ export type ChatRowAction = { kind: "fork" | "restart" | "archive"; entry: ChatM
  * or recently active), then Earlier. Groups are worked out on a slow tick, so chats leave
  * Active a few at a time rather than one by one; rows hold still while the pointer is over the list.
  */
-export function ChatList({ entries, showHost, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction }: {
+export function ChatList({ entries, showHost, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
   entries: readonly ChatMenuEntry[];
   onAction: (action: ChatRowAction) => void;
   /** The chats whose agent waits for the person's answer (RFD0029). */
@@ -92,6 +93,8 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
   openChat: ChatMenuEntry | null;
   pageVisible: boolean;
   navigationEnabled: boolean;
+  sessionsHref: string;
+  onShowAll: () => void;
   isSelected: (hostId: string, sessionId: string) => boolean;
   onSelect: (hostId: string, sessionId: string) => void;
 }) {
@@ -104,8 +107,8 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
   const closeMenu = useCallback(() => setMenu(null), []);
   const handleTogglePin = useCallback((sessionId: string) => store.togglePin(sessionId), [store]);
   const handleMenu = useCallback((entry: ChatMenuEntry, x: number, y: number) => setMenu({ entry, x, y }), []);
-  const [showAllEarlier, setShowAllEarlier] = useState(false);
-  const [earlierFolded, setEarlierFolded] = useState(settings.earlierCollapsed);
+  const [foldedByUser, setEarlierFolded] = useState(settings.earlierCollapsed);
+  const earlierFolded = settings.showsGroupTitles && foldedByUser;
   useEffect(() => setEarlierFolded(settings.earlierCollapsed), [settings.earlierCollapsed]);
 
   // The chat on screen is seen, and so is what lands in it while it shows.
@@ -127,9 +130,31 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
   // not just a private keyboard cursor, until another user action ends keyboard navigation.
   const [keyboardHeld, setKeyboardHeld] = useState<ChatSection[] | null>(null);
   const ordered = holdingSections(keyboardHeld ?? held, live);
-  const sections = shownChatSections(ordered, earlierFolded, showAllEarlier, settings.earlierLimit);
-  const rows = sections.flatMap(section => section.shown);
+  const area = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const earlierStart = useRef<HTMLDivElement>(null);
+  const [slots, setSlots] = useState(settings.earlierLimit);
+  const earlierCount = ordered.find(section => section.group === "earlier")?.entries.length ?? 0;
+  // Measure the space after the other groups, independent of how many Earlier rows we render.
+  // One slot belongs to Show all when the rest of the list won't fit.
+  const layout = ordered.map(section => section.group + section.entries.length).join("/");
+  useLayoutEffect(() => {
+    const container = area.current;
+    const start = earlierStart.current;
+    if (!container || !start) return;
+    const measure = () => {
+      const row = parseFloat(getComputedStyle(container).getPropertyValue("--chat-row-height"));
+      if (container.clientHeight && row > 0) setSlots(Math.max(0, Math.floor((container.clientHeight - start.offsetTop) / row)));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [layout, settings.showsGroupTitles, earlierFolded]);
+  const overflow = earlierCount > Math.min(settings.earlierLimit, slots);
+  const limit = Math.min(settings.earlierLimit, Math.max(0, slots - (overflow ? 1 : 0)));
+  const sections = shownChatSections(ordered, earlierFolded, limit);
+  const rows = sections.flatMap(section => section.shown);
   useEffect(() => {
     const release = () => setKeyboardHeld(null);
     const pointerMoved = (event: PointerEvent) => {
@@ -167,40 +192,46 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
   }, [openChat?.host.hostId, openChat?.session.sessionId]);
 
   return (
-    <div className="chat-list" ref={list} onPointerEnter={event => { if (event.pointerType === "mouse") setHeld(ordered); }} onPointerLeave={() => setHeld(null)}>
-      {sections.map((section, index) => {
-        const earlier = section.group === "earlier";
-        const { folded, shown, hidden } = section;
-        return (
-          <section key={section.group} className={index === 0 ? "chat-section first" : "chat-section"} aria-label={groupTitles[section.group]}>
-            {settings.showsGroupTitles ? (
-              earlier ? (
-                <button className="chat-group-title foldable" aria-expanded={!folded} onClick={() => setEarlierFolded(!folded)}>
-                  {groupTitles.earlier}
-                  <span className={folded ? "chat-group-chevron folded" : "chat-group-chevron"}><Icon name="chevronDown" size={11} /></span>
-                  {folded ? <span className="chat-group-count">{section.entries.length}</span> : null}
-                </button>
-              ) : <h2 className="chat-group-title">{groupTitles[section.group]}</h2>
-            ) : index > 0 ? <hr className="chat-group-rule" /> : null}
-            {shown.map(entry => (
-              <ChatRow key={chatKey(entry)} entry={entry} showHost={showHost} now={now}
-                pinned={pins.has(entry.session.sessionId)}
-                unseen={seen.isUnseen(entry) ? settings.unseenMarker : null}
-                status={asking.has(entry.session.sessionId) ? "needsAttention" : entry.session.status}
-                selected={isSelected(entry.host.hostId, entry.session.sessionId)}
-                onSelect={onSelect}
-                onTogglePin={handleTogglePin}
-                onMenu={handleMenu} />
-            ))}
-            {hidden > 0 && !folded ? (
-              <button className="chat-show-more" onClick={() => setShowAllEarlier(true)}>Show {hidden} more</button>
-            ) : null}
-            {earlier && showAllEarlier && settings.earlierLimit !== null && section.entries.length > settings.earlierLimit && !folded ? (
-              <button className="chat-show-more" onClick={() => setShowAllEarlier(false)}>Show fewer</button>
-            ) : null}
-          </section>
-        );
-      })}
+    <div className="chat-list-area" ref={area}>
+      <div className="chat-list" ref={list} onPointerEnter={event => { if (event.pointerType === "mouse") setHeld(ordered); }} onPointerLeave={() => setHeld(null)}>
+        {sections.map((section, index) => {
+          const earlier = section.group === "earlier";
+          const { folded, shown } = section;
+          return (
+            <section key={section.group} className={index === 0 ? "chat-section first" : "chat-section"} aria-label={groupTitles[section.group]}>
+              {settings.showsGroupTitles ? (
+                earlier ? (
+                  <button className="chat-group-title foldable" aria-expanded={!folded} onClick={() => setEarlierFolded(!folded)}>
+                    {groupTitles.earlier}
+                    <span className={folded ? "chat-group-chevron folded" : "chat-group-chevron"}><Icon name="chevronDown" size={11} /></span>
+                    {folded ? <span className="chat-group-count">{section.entries.length}</span> : null}
+                  </button>
+                ) : <h2 className="chat-group-title">{groupTitles[section.group]}</h2>
+              ) : index > 0 ? <hr className="chat-group-rule" /> : null}
+              {earlier ? <div ref={earlierStart} /> : null}
+              {shown.map(entry => (
+                <ChatRow key={chatKey(entry)} entry={entry} showHost={showHost} now={now}
+                  pinned={pins.has(entry.session.sessionId)}
+                  unseen={seen.isUnseen(entry) ? settings.unseenMarker : null}
+                  status={asking.has(entry.session.sessionId) ? "needsAttention" : entry.session.status}
+                  selected={isSelected(entry.host.hostId, entry.session.sessionId)}
+                  onSelect={onSelect}
+                  onTogglePin={handleTogglePin}
+                  onMenu={handleMenu} />
+              ))}
+            </section>
+          );
+        })}
+      </div>
+      {overflow && !earlierFolded ? (
+        <a className="chat-show-more" href={sessionsHref} onClick={event => {
+          if (!followInApp(event.nativeEvent)) return;
+          event.preventDefault();
+          onShowAll();
+        }}>
+          Show all <Icon name="chevronRight" size={12} />
+        </a>
+      ) : null}
       {menu ? (
         <ChatRowMenu x={menu.x} y={menu.y} pinned={pins.has(menu.entry.session.sessionId)}
           onTogglePin={() => { store.togglePin(menu.entry.session.sessionId); setMenu(null); }}
@@ -228,7 +259,7 @@ export function MarkAllRead({ entries }: { entries: readonly ChatMenuEntry[] }) 
 }
 
 /** The time groups are worked out at, moved every `interval` milliseconds. */
-function useClock(interval: number): number {
+export function useClock(interval: number): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     setNow(Date.now());
@@ -322,7 +353,7 @@ function useMinute(): number {
 }
 
 /** A chat's menu, where the pointer was; Escape or a click elsewhere closes it. */
-function ChatRowMenu({ x, y, pinned, onTogglePin, onAction, onClose }: {
+export function ChatRowMenu({ x, y, pinned, onTogglePin, onAction, onClose }: {
   x: number;
   y: number;
   pinned: boolean;
@@ -414,8 +445,8 @@ export function ChatListSettings() {
         <OrderRow label="Earlier" value={settings.earlierOrder} choices={groupOrders} onChange={value => set("earlierOrder", value)} />
         <label className="grouped-row">
           <span className="grouped-label">Earlier shows</span>
-          <select aria-label="Earlier shows" value={settings.earlierLimit ?? "all"} onChange={event => set("earlierLimit", event.target.value === "all" ? null : Number(event.target.value))}>
-            {earlierLimitChoices.map(value => <option key={value ?? "all"} value={value ?? "all"}>{value === null ? "Every chat" : `${value} chats`}</option>)}
+          <select aria-label="Earlier shows" value={settings.earlierLimit} onChange={event => set("earlierLimit", Number(event.target.value))}>
+            {earlierLimitChoices.map(value => <option key={value} value={value}>Up to {value} chats</option>)}
           </select>
         </label>
         <label className="grouped-row">

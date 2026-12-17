@@ -1,8 +1,7 @@
 /**
  * The chat list's groups, as the Mac's sidebar has them (SessionNavigation.swift): Pinned, then
  * Active, then Earlier. Pins, what was seen and how to group live in this browser alone: they never
- * reach the Mac, the cloud or another device. The defaults are the Mac's, so every client lists
- * chats the same way until someone changes their own.
+ * reach the Mac, the cloud or another device. The web sidebar also limits Earlier to the rows that fit.
  */
 import { chatKey, chatTitle, lastActivity, type ChatMenuEntry } from "./workbench.ts";
 
@@ -123,8 +122,8 @@ export const pinnedOrders: readonly RowOrder[] = ["pinned", "name", "activity"];
 export const groupOrders: readonly RowOrder[] = ["name", "created", "activity"];
 export const activeWindowChoices = [1, 3, 5, 10, 15, 30, 60] as const;
 export const regroupIntervalChoices = [10, 30, 60, 300] as const;
-/** How many Earlier chats show before "Show all"; null is every one. */
-export const earlierLimitChoices = [null, 5, 10, 20, 50] as const;
+export const maxEarlier = 50;
+export const earlierLimitChoices = [5, 10, 20, maxEarlier] as const;
 
 /** How the list groups chats, from Settings › Chats, saved in this browser. */
 export interface GroupingSettings {
@@ -139,11 +138,11 @@ export interface GroupingSettings {
   readonly showsGroupTitles: boolean;
   /** Whether Earlier starts folded away under its title. */
   readonly earlierCollapsed: boolean;
-  /** How many Earlier chats show before "Show all"; null shows every one. */
-  readonly earlierLimit: number | null;
+  /** Only the sidebar is capped. The sessions page lists all chats. */
+  readonly earlierLimit: number;
 }
 
-/** The Mac's defaults; Earlier starts open with every chat, as the Mac lists it. */
+/** Follow the Mac's defaults with a bounded Earlier section on the web. */
 export const defaultGrouping: GroupingSettings = {
   activeWindowMinutes: 3,
   regroupIntervalSeconds: 30,
@@ -153,7 +152,7 @@ export const defaultGrouping: GroupingSettings = {
   earlierOrder: "activity",
   showsGroupTitles: true,
   earlierCollapsed: false,
-  earlierLimit: null,
+  earlierLimit: maxEarlier,
 };
 
 /** Settings as stored: anything missing, unknown or out of range takes its default, so a newer or older Axo's settings always load. */
@@ -176,7 +175,7 @@ export function parseGrouping(stored: unknown): GroupingSettings {
     earlierOrder: pick("earlierOrder", groupOrders),
     showsGroupTitles: flag("showsGroupTitles"),
     earlierCollapsed: flag("earlierCollapsed"),
-    earlierLimit: limit === null ? null : typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1_000) : defaultGrouping.earlierLimit,
+    earlierLimit: typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? Math.min(limit, maxEarlier) : maxEarlier,
   };
 }
 
@@ -232,7 +231,9 @@ export function chatSections(entries: readonly ChatMenuEntry[], state: GroupingS
   const byGroup = new Map<ChatGroup, ChatMenuEntry[]>();
   for (const entry of entries) {
     const group = groupOf(entry, state);
-    byGroup.set(group, [...(byGroup.get(group) ?? []), entry]);
+    const bucket = byGroup.get(group);
+    if (bucket) bucket.push(entry);
+    else byGroup.set(group, [entry]);
   }
   const orderOf: Record<ChatGroup, RowOrder> = {
     pinned: state.settings.pinnedOrder, active: state.settings.activeOrder, earlier: state.settings.earlierOrder,
@@ -243,7 +244,7 @@ export function chatSections(entries: readonly ChatMenuEntry[], state: GroupingS
   });
 }
 
-function ordered(entries: readonly ChatMenuEntry[], order: RowOrder, pins: SessionPins): ChatMenuEntry[] {
+export function ordered(entries: readonly ChatMenuEntry[], order: RowOrder, pins: SessionPins): ChatMenuEntry[] {
   const byId = (a: ChatMenuEntry, b: ChatMenuEntry) => a.session.sessionId.localeCompare(b.session.sessionId);
   switch (order) {
     case "pinned": {
@@ -295,13 +296,12 @@ export function holdingSections(held: readonly ChatSection[] | null, live: reado
 }
 
 /** One projection for rendering and keyboard navigation, including collapsed/limited Earlier. */
-export function shownChatSections(sections: readonly ChatSection[], earlierFolded: boolean, showAllEarlier: boolean, earlierLimit: number | null) {
+export function shownChatSections(sections: readonly ChatSection[], earlierFolded: boolean, earlierLimit: number) {
   return sections.map(section => {
     const earlier = section.group === "earlier";
     const folded = earlier && earlierFolded;
-    const limit = earlier && !showAllEarlier ? earlierLimit : null;
-    const shown = folded ? [] : limit === null ? section.entries : section.entries.slice(0, limit);
-    return { ...section, folded, shown, hidden: section.entries.length - shown.length };
+    const shown = folded ? [] : earlier ? section.entries.slice(0, Math.min(earlierLimit, maxEarlier)) : section.entries;
+    return { ...section, folded, shown };
   });
 }
 

@@ -3,7 +3,7 @@ import type { ToolActivity, ToolKind } from "./transcript.ts";
 
 /** The few symbols the chat uses, drawn after their SF Symbols counterparts on the phone. */
 export type IconName =
-  | "chat" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
+  | "chat" | "sessions" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
   | "close" | "terminal" | "code" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown"
   | "micSlash" | "waveform" | "stopFill" | "sparkles" | "closeCircle" | "share" | "question" | "moon" | "signOut" | "plug" | "mail" | "chevronLeft" | "chevronRight" | "calendar" | "folder" | "table" | "contacts" | "presentation" | "checklist" | "video" | "cloud" | "paperclip"
   | "fork" | "archive" | "pin" | "pinFill" | "plus" | "mic" | "camera" | "photo" | "chevronDown" | "restart"
@@ -13,6 +13,8 @@ const paths: Record<IconName, string> = {
   chat: "M4 20.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8Z",
   apps: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
   bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4",
+  sessions: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM7 10h.1m3.9 0h6M7 14h.1m3.9 0h6",
+  more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
   menu: "M5 9h14M5 15h14",
   info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-10v6m0-9.5v.5",
   person: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-8a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm-6 5.5c1.2-2 3.4-3 6-3s4.8 1 6 3",
@@ -93,7 +95,7 @@ export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   const solid = filled.has(name);
   return (
     <svg className="icon" data-icon={name} width={size} height={size} viewBox="0 0 24 24" fill={solid ? "currentColor" : "none"} stroke="currentColor"
-      strokeWidth={solid ? 1 : 1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      strokeWidth={solid ? 1 : name === "more" ? 3.5 : 1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d={paths[name]} />
     </svg>
   );

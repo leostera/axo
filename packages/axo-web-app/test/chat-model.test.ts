@@ -458,19 +458,21 @@ test("pins toggle, drop duplicates and anything that is not an id, and keep only
   assert.equal(many.ids[0], "s44", "the oldest pins go first");
 });
 
-test("settings load with the Mac's defaults, and anything missing or out of range takes its default", () => {
+test("sidebar defaults and saved preferences keep Earlier bounded", () => {
   assert.deepEqual(parseGrouping(undefined), defaultGrouping);
   assert.deepEqual(defaultGrouping, {
     activeWindowMinutes: 3, regroupIntervalSeconds: 30, unseenMarker: "dotAndBold",
     pinnedOrder: "pinned", activeOrder: "name", earlierOrder: "activity", showsGroupTitles: true,
-    earlierCollapsed: false, earlierLimit: null,
+    earlierCollapsed: false, earlierLimit: 50,
   });
   const odd = parseGrouping({ activeWindowMinutes: 0, regroupIntervalSeconds: 99_999, activeOrder: "pinned", unseenMarker: "glow", earlierLimit: -3, earlierCollapsed: "yes" });
   assert.equal(odd.activeWindowMinutes, 1);
   assert.equal(odd.regroupIntervalSeconds, 3_600);
   assert.equal(odd.activeOrder, "name", "Active cannot be in pinned order");
   assert.equal(odd.unseenMarker, "dotAndBold");
-  assert.equal(odd.earlierLimit, null);
+  assert.equal(odd.earlierLimit, 50);
+  assert.equal(parseGrouping({ earlierLimit: null }).earlierLimit, 50);
+  assert.equal(parseGrouping({ earlierLimit: 1000 }).earlierLimit, 50);
   assert.equal(odd.earlierCollapsed, false);
   assert.equal(parseGrouping({ earlierLimit: 10 }).earlierLimit, 10);
   assert.deepEqual(parseGrouping({ unseenStayActive: true }), defaultGrouping, "obsolete stored preference cannot restore unread-as-active");
@@ -531,7 +533,7 @@ test("keyboard neighbors use rendered sections, not recency, and skip folded or 
   const row = (n: number) => entries.find(entry => entry.session.sessionId === sid(n))!;
   const sections = [{ group: "pinned" as const, entries: [row(3)] }, { group: "active" as const, entries: [row(1)] },
     { group: "earlier" as const, entries: [row(4), row(2)] }];
-  const shown = shownChatSections(sections, false, false, 1).flatMap(section => section.shown);
+  const shown = shownChatSections(sections, false, 1).flatMap(section => section.shown);
   assert.deepEqual(shown.map(entry => entry.session.sessionId), [3, 1, 4].map(sid));
   assert.equal(adjacentChat(shown, row(3), "next"), row(1));
   assert.equal(adjacentChat(shown, row(3), "previous"), row(3));
@@ -539,8 +541,8 @@ test("keyboard neighbors use rendered sections, not recency, and skip folded or 
   assert.equal(adjacentChat(shown, null, "next"), row(3));
   assert.equal(adjacentChat(shown, null, "previous"), row(4));
   assert.equal(adjacentChat([], null, "next"), null);
-  assert.deepEqual(shownChatSections(sections, true, false, 1).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1].map(sid));
-  assert.deepEqual(shownChatSections(sections, false, true, 1).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1, 4, 2].map(sid));
+  assert.deepEqual(shownChatSections(sections, true, 1).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1].map(sid));
+  assert.deepEqual(shownChatSections(sections, false, 50).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1, 4, 2].map(sid));
 });
 
 test("model search scales to a large catalog and preserves source order across name, ID and provider queries", () => {

@@ -12,7 +12,8 @@ import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
 import { runtimeLabel } from "./pi-controls.ts";
 import { relativeTime } from "./message-views.tsx";
-import { parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
+import { SessionsPage } from "./sessions-page.tsx";
+import { followInApp, isSessionsPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
 import {
   chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
@@ -71,10 +72,10 @@ function useAppearance(): [Appearance, (value: Appearance) => void] {
 
 /**
  * Keeps the open chat in the URL: a reload or a link opens it again once the Macs are listed, and
- * Back and Forward move between the chats opened.
+ * Back and Forward move between the chats opened. The sessions directory and settings pages
+ * own the URL while open.
  */
-/** While a settings page is open, the URL is its own: the chats leave it alone. */
-function useChatRoute(workbench: ChatWorkbench, basePath: string, settingsOpen: boolean, onRoute: () => void): void {
+function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: boolean): void {
   const initial = useRef<ChatRoute | null>(parseRoute(basePath, window.location.pathname));
   const initialNavigation = useRef(workbench.navigationRevision);
 
@@ -91,7 +92,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, settingsOpen: 
   const path = routePath(basePath, workbench.openHostId, workbench.selection);
   // Resolve the destination before paint, so live readiness cannot expose Send on an old route.
   useLayoutEffect(() => {
-    if (!["loaded", "cached"].includes(workbench.hostsPhase) || settingsOpen) return;
+    if (!["loaded", "cached"].includes(workbench.hostsPhase) || pageOpen) return;
     if (workbench.navigationRevision !== initialNavigation.current) initial.current = null;
     const route = initial.current;
     if (workbench.hostsPhase === "cached") {
@@ -123,13 +124,12 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, settingsOpen: 
     if (window.location.pathname === path) return;
     if (route) window.history.replaceState(null, "", path);
     else window.history.pushState(null, "", path);
-  }, [path, workbench.hostsPhase, workbench.navigationRevision, settingsOpen]);
+  }, [path, workbench.hostsPhase, workbench.navigationRevision, pageOpen]);
 
   useEffect(() => {
     const onPopState = () => {
-      if (parseSettingsRoute(basePath, window.location.pathname)) return;
+      if (isSessionsPath(basePath, window.location.pathname) || parseSettingsRoute(basePath, window.location.pathname)) return;
       follow(parseRoute(basePath, window.location.pathname));
-      onRoute();
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -158,6 +158,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const wide = useWide();
   const [appearance, setAppearance] = useAppearance();
   const [layer, setLayer] = useState<Layer>("conversation");
+  const [sessionsOpen, setSessionsOpen] = useState(() => isSessionsPath(basePath, window.location.pathname));
   const [infoOpen, setInfoOpen] = useState(false);
   const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<"settings" | "pair" | "search" | null>(null);
@@ -174,18 +175,35 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     else if (parseSettingsRoute(basePath, window.location.pathname)) window.history.replaceState(null, "", basePath);
   }, []);
   useEffect(() => {
-    const onPopState = () => setSettings(appsUrl ? parseSettingsRoute(basePath, window.location.pathname) : null);
+    const onPopState = () => {
+      setSettings(appsUrl ? parseSettingsRoute(basePath, window.location.pathname) : null);
+      setSessionsOpen(isSessionsPath(basePath, window.location.pathname));
+      setLayer("conversation");
+      setSheet(null);
+      setAction(null);
+    };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, [basePath, appsUrl]);
   const openSettings = useCallback((route: SettingsRoute) => {
     window.history.pushState(null, "", settingsPath(basePath, route));
+    setSessionsOpen(false);
     setSettings(route);
   }, [basePath]);
   const openApps = useCallback(() => openSettings({ kind: "apps" }), [openSettings]);
   // Closing settings goes back to the chat that was open: the chats put it in the URL.
   const closeSettings = () => setSettings(null);
-  useChatRoute(workbench, basePath, settings !== null, () => setLayer("conversation"));
+  useChatRoute(workbench, basePath, settings !== null || sessionsOpen);
+  const openSessions = useCallback(() => {
+    if (!isSessionsPath(basePath, window.location.pathname)) window.history.pushState({ fromChat: true }, "", sessionsPath(basePath));
+    setSessionsOpen(true);
+    setLayer("conversation");
+  }, [basePath]);
+  const closeSessions = () => {
+    if (window.history.state?.fromChat) window.history.back();
+    else setSessionsOpen(false);
+  };
+  useEffect(() => { if (sessionsOpen) dictation?.composerHidden(); }, [sessionsOpen, dictation]);
 
   useEffect(() => {
     workbench.start();
@@ -214,6 +232,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.repeat || !["k", "n"].includes(event.key.toLowerCase())) return;
       event.preventDefault();
+      setSessionsOpen(false);
       workbench.newChat();
       setLayer("conversation");
     };
@@ -228,6 +247,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     else setLayer(current => current === "info" ? "conversation" : "info");
   }, [wide]);
   const handleSelectChat = useCallback((hostId: string, sessionId: string) => {
+    setSessionsOpen(false);
     workbench.selectChat(hostId, sessionId);
     show("conversation");
   }, [workbench, show]);
@@ -239,11 +259,13 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     setAction(next);
   }, [workbench, handleSelectChat]);
   const handleNewChat = useCallback(() => {
+    setSessionsOpen(false);
     workbench.newChat();
     show("conversation");
   }, [workbench, show]);
   const openMac = (hostId: string) => {
     setSheet(null);
+    setSessionsOpen(false);
     workbench.newChat(hostId);
     show("conversation");
   };
@@ -256,9 +278,9 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   // (a drag, or a long press on a phone) is never taken for a swipe.
   const sidebar: Layer = wide ? (layer === "account" ? "account" : "chats") : layer;
   const stackClass = wide
-    ? `stack wide sidebar-${sidebar}${infoOpen ? " info-open" : ""}`
+    ? `stack wide sidebar-${sidebar}${infoOpen && !sessionsOpen ? " info-open" : ""}`
     : `stack narrow at-${layer}`;
-  const infoVisible = wide ? infoOpen : layer === "info";
+  const infoVisible = !sessionsOpen && (wide ? infoOpen : layer === "info");
   const questions = workbench.questions();
   const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
   const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
@@ -279,14 +301,17 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         </div>
         <div className="layer layer-chats" inert={wide ? sidebar !== "chats" : layer !== "chats"}>
           <ChatsPanel
-            navigationEnabled={!settings && !sheet && !action}
+            sessionsOpen={sessionsOpen}
+            sessionsHref={sessionsPath(basePath)}
+            onShowAll={openSessions}
+            navigationEnabled={!sessionsOpen && !settings && !sheet && !action}
             workbench={workbench}
             entries={workbench.recentChats}
             hostsCount={workbench.hosts.length}
             hostsPhase={workbench.hostsPhase}
             failure={workbench.hostsPhase === "failed" ? workbench.failure : null}
             openHostId={workbench.openHostId}
-            selectedSessionId={selectedSessionId}
+            selectedSessionId={sessionsOpen ? null : selectedSessionId}
             askingKey={askingKey}
             onSelect={handleSelectChat}
             onAction={handleAction}
@@ -299,9 +324,14 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           />
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
-          <Conversation workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
-            onShowChats={() => show("chats")} onToggleInfo={toggleInfo}
-            onApps={appsUrl ? openApps : undefined} />
+          {sessionsOpen ? (
+            <SessionsPage workbench={workbench} basePath={basePath} askingKey={askingKey} wide={wide}
+              onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
+          ) : (
+            <Conversation workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
+              onShowChats={() => show("chats")} onToggleInfo={toggleInfo}
+              onApps={appsUrl ? openApps : undefined} />
+          )}
         </div>
         {!wide && (layer === "chats" || layer === "account") ? (
           // The strip of the next layer is a way back to it, as on the phone.
@@ -319,8 +349,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
       {sheet === "search" ? (
         <SearchSheet workbench={workbench} onClose={() => setSheet(null)} onChoose={(hostId, sessionId) => {
           setSheet(null);
-          workbench.selectChat(hostId, sessionId);
-          show("conversation");
+          handleSelectChat(hostId, sessionId);
         }} />
       ) : null}
       {sheet === "settings" ? (
@@ -343,9 +372,12 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 const ChatsPanel = memo(function ChatsPanel({
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, askingKey, navigationEnabled,
-  onSelect, onAction, onNewChat, profile, onAccount, onApps, onSearch, onSettings,
+  onSelect, onAction, onNewChat, profile, onAccount, onApps, onSearch, onSettings, sessionsOpen, sessionsHref, onShowAll,
 }: {
   navigationEnabled: boolean;
+  sessionsOpen: boolean;
+  sessionsHref: string;
+  onShowAll: () => void;
   workbench: ChatWorkbench;
   entries: readonly ChatMenuEntry[];
   hostsCount: number;
@@ -390,13 +422,21 @@ const ChatsPanel = memo(function ChatsPanel({
           <kbd className="wide-only" aria-hidden="true">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"}</kbd>
         </button>
         <button onClick={onSearch} aria-label="Search chats"><Icon name="search" /> Search</button>
+        <a href={sessionsHref} aria-current={sessionsOpen ? "page" : undefined}
+          onClick={event => {
+            if (!followInApp(event.nativeEvent)) return;
+            event.preventDefault();
+            onShowAll();
+          }}>
+          <Icon name="sessions" /> Sessions
+        </a>
         <ElicitationInbox workbench={workbench} />
         {onApps ? <button onClick={onApps}><Icon name="apps" /> Apps</button> : null}
       </div>
       <div className="panel-scroll">
         {failure ? <p className="panel-warning">{failure}</p> : null}
         {entries.length > 0 ? (
-          <ChatList showHost={manyHosts} navigationEnabled={navigationEnabled}
+          <ChatList showHost={manyHosts} navigationEnabled={navigationEnabled} sessionsHref={sessionsHref} onShowAll={onShowAll}
             entries={entries}
             asking={asking}
             openChat={openChat}

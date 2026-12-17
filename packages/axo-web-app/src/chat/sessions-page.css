@@ -1,0 +1,93 @@
+.sessions-page {
+  --gutter: clamp(18px, 2.5vw, 40px);
+  container: sessions / inline-size; position: relative;
+  display: flex; flex-direction: column; height: 100%; font-size: 13px;
+}
+.sessions-heading, .sessions-controls, .sessions-options, .sessions-pagination {
+  display: flex; align-items: center; flex: none; gap: 10px; padding-inline: var(--gutter);
+}
+.sessions-heading { min-height: 43px; padding-inline: 18px 12px; border-bottom: 1px solid var(--separator); }
+.sessions-heading h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.02em; }
+.sessions-heading [role="status"] { color: var(--secondary); font-size: 12px; }
+.sessions-controls { padding-block: 20px 10px; }
+.sessions-page select, .sessions-search {
+  height: 34px; min-width: 0; padding: 0 10px; border: 1px solid var(--separator); border-radius: 8px;
+  background: var(--bg); text-overflow: ellipsis; color: var(--text);
+}
+.sessions-page select { cursor: pointer; max-width: 22%; }
+.sessions-search { display: flex; align-items: center; gap: 8px; flex: 1; background: var(--sidebar); color: var(--secondary); }
+.sessions-search input { flex: 1; min-width: 0; padding: 0; color: var(--text); border: none; outline: none; background: transparent; }
+.sessions-search:focus-within { border-color: var(--blue); box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 12%, transparent); }
+.sessions-options { justify-content: space-between; border-bottom: 1px solid var(--separator); }
+.sessions-groups { display: flex; gap: clamp(12px, 2cqw, 26px); overflow-x: auto; scrollbar-width: none; }
+.sessions-groups button {
+  display: flex; gap: 6px; align-items: center; flex: none; padding: 0; height: 39px; color: var(--secondary);
+  border: none; border-bottom: 2px solid transparent; background: none; outline-offset: -2px; font-size: 13px;
+}
+.sessions-groups button:hover, .sessions-groups [aria-pressed="true"] { color: var(--text); }
+.sessions-groups [aria-pressed="true"] { border-bottom-color: currentColor; font-weight: 550; }
+.sessions-groups span { font-size: 11px; color: var(--tertiary); font-variant-numeric: tabular-nums; }
+.sessions-options select { flex: none; padding-inline: 0; border: none; color: var(--secondary); font-size: 12px; }
+.sessions-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding-top: 34px; }
+.sessions-columns {
+  display: grid; flex: 1; align-items: center; min-width: 0;
+  grid-template-columns: minmax(0, 1fr) 21% 11% 12% 7%; gap: 14px;
+}
+.sessions-head, .sessions-row { padding-inline: var(--gutter); border-bottom: 1px solid var(--separator); }
+.sessions-head {
+  position: sticky; top: 0; z-index: 1; background: var(--sidebar); height: 32px; padding-right: calc(var(--gutter) + 36px);
+  font-size: 12px; color: var(--secondary);
+}
+.sessions-head span:last-child, .sessions-time { text-align: right; }
+.sessions-row { display: flex; align-items: center; gap: 10px; border-bottom-color: color-mix(in srgb, var(--separator) 65%, transparent); }
+.sessions-row:hover, .sessions-row:focus-within { background: var(--sidebar); }
+.sessions-row a { min-height: 48px; padding-block: 6px; text-decoration: none; color: inherit; outline-offset: -2px; }
+.sessions-row .plain-icon-button { width: 26px; height: 26px; }
+.sessions-columns > span, .sessions-name > *, .sessions-host > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sessions-name { display: grid; gap: 2px; position: relative; font-size: 13.5px; line-height: 18px; }
+.sessions-columns .sessions-name { overflow: visible; min-width: 0; }
+.sessions-name .icon { display: inline-block; vertical-align: -2px; margin-right: 5px; color: var(--secondary); }
+.sessions-name .unseen { font-weight: 600; }
+.sessions-name i { position: absolute; left: -12px; top: 6px; width: 6px; height: 6px; background: var(--blue); border-radius: 50%; }
+.sessions-name small, .sessions-agent, .sessions-host, .sessions-state, .sessions-time { font-size: 12px; line-height: 15px; color: var(--secondary); }
+.sessions-host { display: flex; gap: 6px; align-items: center; }
+.sessions-host .icon { color: var(--tertiary); width: 14px; }
+.sessions-state::before {
+  content: ""; display: inline-block; vertical-align: 1px; width: 6px; height: 6px; margin-right: 6px;
+  border-radius: 50%; background: var(--fill-strong);
+}
+.sessions-state:is([data-state="working"], [data-state="starting"])::before { background: var(--green); }
+.sessions-state[data-state="needsAttention"]::before { background: var(--orange); }
+.sessions-time, .sessions-pagination { font-variant-numeric: tabular-nums; }
+.sessions-empty { padding: 50px var(--gutter); text-align: center; color: var(--secondary); }
+.sessions-pagination {
+  min-height: 44px; border-top: 1px solid var(--separator); color: var(--secondary); font-size: 12px; padding-bottom: env(safe-area-inset-bottom);
+}
+.sessions-page .plain-icon-button:disabled { opacity: .35; background: none; }
+
+@container sessions (max-width: 840px) {
+  .sessions-columns { grid-template-columns: minmax(0, 1fr) 24% 92px 50px; gap: 10px; }
+  .sessions-agent { display: none; }
+  .sessions-controls { gap: 6px; }
+  .sessions-controls select { padding-inline: 6px; }
+}
+@container sessions (max-width: 680px) {
+  .sessions-heading { min-height: 50px; padding: env(safe-area-inset-top) 12px 0; }
+  .sessions-controls { display: grid; grid-template-columns: 1.2fr 1fr 1fr; padding-block: 12px 4px; gap: 8px; }
+  .sessions-search { grid-column: 1 / -1; height: 38px; font-size: 16px; }
+  .sessions-controls select { max-width: none; width: 100%; font-size: 12px; padding: 0 3px; }
+  .sessions-options { display: block; }
+  .sessions-options select { position: absolute; top: max(8px, env(safe-area-inset-top)); right: 52px; max-width: 39%; }
+  .sessions-heading [role="status"] { display: none; }
+  .sessions-groups { justify-content: space-between; }
+  .sessions-groups button { font-size: 12px; gap: 4px; }
+  .sessions-head, .sessions-host .icon, .sessions-name small { display: none; }
+  .sessions-scroll { scroll-padding-top: 0; }
+  .sessions-row { gap: 6px; padding-right: 10px; }
+  .sessions-row a { min-height: 56px; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .sessions-name { font-size: 14px; }
+  .sessions-time { grid-row: 1; grid-column: 2; }
+  .sessions-host { grid-column: 1; }
+  .sessions-state { text-align: right; }
+  .sessions-pagination { gap: 6px; }
+}

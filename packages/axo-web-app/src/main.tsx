@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { parseWebviewRoute } from "@axo/protocol";
 import { CloudflareSignInApp } from "./cloudflare-sign-in-app";
 import { LandingPage } from "./landing-page";
+import { isSessionsPath } from "./chat/route";
 import { SharedSession } from "./chat/shared-session";
 import { WidgetRoute } from "./chat/widget-frame";
 import "./styles.css";
@@ -13,7 +14,7 @@ const ChatApp = React.lazy(() =>
 
 const path = window.location.pathname;
 // The app's chats are under /app: /app/<hostId>/<sessionId> is one of them.
-const isAppPath = path === "/app" || path.startsWith("/app/");
+const isAppPath = path === "/app" || path.startsWith("/app/") || isSessionsPath("/app", path);
 // The signed-in app without signing in, for the browser tests against a fake API.
 const chatTestPath = "/__tests__/chat";
 const isChatTestPath = import.meta.env.DEV && (path === chatTestPath || path.startsWith(`${chatTestPath}/`));

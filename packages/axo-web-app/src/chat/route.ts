@@ -6,6 +6,20 @@ import type { Selection } from "./workbench.ts";
  */
 export type ChatRoute = { kind: "new" } | { kind: "chat"; hostId: string; sessionId: string };
 
+/** The public directory lives at /sessions/, test apps stay within their own base. */
+export function sessionsPath(base: string): string {
+  return base === "/app" ? "/sessions/" : `${base}/sessions/`;
+}
+
+export function isSessionsPath(base: string, pathname: string): boolean {
+  return pathname.replace(/\/$/, "") === sessionsPath(base).slice(0, -1);
+}
+
+/** Preserve the browser's open-in-new-tab and modified-click behavior for real links. */
+export function followInApp(event: MouseEvent): boolean {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
+
 const chatPath = /^\/([A-Za-z0-9-]{1,64})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/;
 
 /** The route `pathname` names under `base`; anything else is a new chat. */
