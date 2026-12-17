@@ -9,6 +9,7 @@ export function projectSearch(query: string) {
       return " ";
     });
   return {
+    scoped: names.size > 0,
     terms: text.split(/\s+/).filter(Boolean),
     matches(project: Project | undefined) {
       return !names.size || names.has(project ? project.name.toLowerCase().normalize("NFC") : null);

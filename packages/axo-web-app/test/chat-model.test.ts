@@ -3135,6 +3135,21 @@ test("instant switch: returning to a warm session far behind server head jumps s
   workbench.dispose();
 });
 
+test("projects: the saved listing keeps membership after sorting, without project instructions", () => {
+  const storage = cacheStorage();
+  const cache = new ChatCache("one", storage);
+  const account = new FakeAccount();
+  const filed = new Set([`${hostId}/${sid(1)}`, `${hostId}/${sid(3)}`]);
+  cache.write({
+    listing: { ...account.hello, sessions: [clientSession(1), clientSession(2)] },
+    selected: { hostId, sessionId: sid(2) }, chats: [], drafts: [], filed,
+  });
+  const saved = new ChatCache("one", storage).read()!;
+  assert.equal(saved.listing.sessions[0].sessionId, sid(2));
+  assert.deepEqual(saved.filed, new Set([`${hostId}/${sid(1)}`]));
+  assert.equal(new ChatCache("another", storage).read(), null);
+});
+
 test("storage: ChatCache strips volatile workspaceState, skips identical writes, and bounds payload size", () => {
   let setCalls = 0;
   const items = new Map<string, string>();

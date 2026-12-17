@@ -25,6 +25,7 @@ async function fixture() {
     listed(sid(3), "AlloyKit benchmarks", 1),
     listed(sid(4), "Check timer ordering", 1),
   ];
+  sessions[0].metadata.lastMessageAt -= 86_400; // Earlier, alongside the active replay on the other host.
   const transcripts = new Map(sessions.map(s => [s.sessionId, [record(1, { role: "user", content: s.metadata.name })]]));
   const projects = [{ id: sid(72), name: "AlloyKit", instructions: "", icon: "bolt", sessions: [], pinned: false, archived: false }];
   const cloud = await startCloud(transcripts, sessions, { hosts, projects });
@@ -61,18 +62,35 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     assert.equal(page.url(), path);
     const detail = page.getByRole("region", { name: "Project sessions" });
     assert.equal(await detail.locator(".sessions-row a").count(), 2);
+    assert.equal(await nav.locator(".chat-row").filter({ hasText: "Spock" }).count(), 0);
+    await nav.locator(".pinned-project-link").getByRole("img", { name: "Working" }).waitFor();
     await capture(page, "detail");
+    await button(detail, "Actions for Spock replay").click();
+    await detail.getByRole("menuitem", { name: "Pin to the top" }).click();
+    const shortcut = nav.getByRole("region", { name: "Pinned" }).getByText("Spock replay", { exact: true });
+    await shortcut.waitFor();
+    await button(detail, "Actions for Spock replay").click();
+    await detail.getByRole("menuitem", { name: "Unpin", exact: true }).click();
+    assert.equal(await nav.locator(".chat-row").filter({ hasText: "Spock" }).count(), 0);
     await page.reload();
     await heading(page, "Spock");
     const other = await app.browser.newPage();
-    await other.goto(base + "/projects/");
+    other.setDefaultTimeout(6000);
+    await other.goto(base + "/sessions/");
     await other.locator(".pinned-project-link").filter({ hasText: "Spock" }).waitFor();
+    const list = other.getByRole("region", { name: "All sessions" });
+    await list.getByText("1–2 of 2").waitFor();
+    await button(list, "All 2").waitFor();
+    assert.equal(await list.getByRole("link", { name: /Spock/ }).count(), 0);
+    await list.getByRole("combobox", { name: "Project" }).selectOption(project.id);
+    await list.getByRole("link", { name: /Spock replay/ }).waitFor();
+    await button(list, "Clear filters").click();
+    await list.getByRole("link", { name: /Check timer ordering/ }).waitFor();
     await button(detail, "Edit project").click();
     await dialog.getByLabel("Project name").fill("Spock DST");
     await button(dialog, "Save changes").click();
     await heading(page, "Spock DST");
     await other.locator(".pinned-project-link").filter({ hasText: "Spock DST" }).waitFor({ timeout: 5000 });
-    await other.close();
     await button(detail, "Unpin project").click();
     await button(detail, "Pin project").waitFor();
     assert.equal(await nav.locator(".pinned-project-link").count(), 0);
@@ -80,9 +98,14 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     await dialog.getByRole("button", { name: /Check timer ordering/ }).click();
     await button(dialog, "Add sessions").click();
     await detail.getByText("Check timer ordering", { exact: true }).waitFor();
+    await list.getByText("1–1 of 1").waitFor();
+    assert.equal(await list.getByRole("link", { name: /Check timer ordering/ }).count(), 0);
+    assert.deepEqual(await other.locator(".chat-row-name").allTextContents(), ["AlloyKit benchmarks"]);
+    await other.close();
     await button(detail, "Archive project").click();
     await button(dialog, "Archive project").click();
     await button(detail, "Restore project").waitFor();
+    assert.deepEqual(await nav.locator(".chat-row-name").allTextContents(), ["AlloyKit benchmarks"]);
     await link(detail, "All projects").click();
     const directory = page.getByRole("region", { name: "Projects" });
     await directory.getByRole("button", { name: /^Archived/ }).click();
@@ -114,7 +137,10 @@ test("move a session, find it by project, and start a scoped chat without changi
     await page.getByRole("menuitem", { name: /Move to project/ }).click();
     await button(dialog, "AlloyKit").click();
     await dialog.waitFor({ state: "hidden" });
+    assert.equal(await nav.locator(".chat-row").filter({ hasText: "AlloyKit benchmarks" }).count(), 0);
     await button(nav, "Search chats").click();
+    await dialog.getByLabel("Search chats").fill("benchmarks");
+    await dialog.locator(".search-result").filter({ hasText: "AlloyKit benchmarks" }).waitFor();
     await dialog.getByLabel("Search chats").fill("project:alloykit");
     assert.equal(await dialog.locator(".search-result").count(), 1);
     await dialog.locator(".search-result").click();
@@ -144,13 +170,19 @@ test("move a session, find it by project, and start a scoped chat without changi
     await button(page, "Chats menu").click();
     await link(nav, "Sessions").click();
     const list = page.getByRole("region", { name: "All sessions" });
+    await list.getByText("1–3 of 3").waitFor();
     await list.getByLabel("Search sessions").fill("project:AlloyKit");
+    await list.getByText("1–2 of 2").waitFor();
     await button(list, "Select sessions").click();
     await list.getByLabel("Select page").check();
     await button(list, "Move to project").click();
     await button(dialog, "Remove from project").click();
     await dialog.waitFor({ state: "hidden" });
     assert.equal(project.sessions.length, 0);
+    await button(list, "Clear filters").click();
+    await list.getByText("1–5 of 5").waitFor();
+    await button(page, "Chats menu").click();
+    await nav.locator(".chat-row").filter({ hasText: "AlloyKit benchmarks" }).waitFor();
     assert.equal(cloud.prompts.length, 1);
   } catch (error) {
     await capture(page, "flow-failure");

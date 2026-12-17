@@ -150,7 +150,11 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
     setActivityFocus(previous => updateActivityFocus(previous, viewed, baseGroup === "active"));
   }, [viewed, baseGroup]);
   const keepingActive = activityFocus.viewed === viewed ? activityFocus.keepingActive : null;
-  const live = useMemo(() => chatSections(entries, { pins, seen, now: clock, settings, asking, keepingActive }), [entries, pins, seen, clock, settings, asking, keepingActive]);
+  // Project totals use all entries. Only deliberate shortcuts also belong in this list.
+  const visible = useMemo(() => entries.filter(entry => pins.has(entry.session.sessionId)
+    || (projects.filed ? !projects.filed.has(chatKey(entry)) : !!projects.error)), [entries, pins, projects.filed, projects.error]);
+  const live = useMemo(() => chatSections(visible, { pins, seen, now: clock, settings, asking, keepingActive }),
+    [visible, pins, seen, clock, settings, asking, keepingActive]);
   const [held, setHeld] = useState<ChatSection[] | null>(null);
   // Activity and focus can change groups. Keep the *displayed* order fixed while navigating,
   // not just a private keyboard cursor, until another user action ends keyboard navigation.

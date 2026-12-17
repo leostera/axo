@@ -616,6 +616,7 @@ export class ChatWorkbench {
   private restoreCache(saved: ChatSnapshot): void {
     this.applyListing(saved.listing);
     this.hostsPhase = "cached";
+    this.filedSessions = saved.filed ?? new Set();
     this.cachedPreviewKeys.clear();
     for (const savedChat of saved.chats) {
       this.cachedPreviewKeys.add(`${savedChat.hostId}/${savedChat.sessionId}`);
@@ -674,7 +675,7 @@ export class ChatWorkbench {
       this.cachedPreviewKeys.add(`${hostId}/${sessionId}`);
       return [{ hostId, sessionId, records: chat.transcript.records }];
     });
-    this.cache.writeMerged({ listing: { hosts: this.listedHosts, sessions }, chats,
+    this.cache.writeMerged({ listing: { hosts: this.listedHosts, sessions }, chats, filed: this.filedSessions,
       selected: this.openHostId ? { hostId: this.openHostId, sessionId: this.selection?.kind === "chat" ? this.selection.sessionId : null } : null,
       drafts: [...this.drafts] });
   }
@@ -1026,6 +1027,7 @@ export class ChatWorkbench {
   // MARK: - Projects
 
   projectSnapshot: ProjectSnapshot | null = null;
+  filedSessions?: ReadonlySet<string>;
   projectError: string | null = null;
   projectPending = false;
   private projectRead = 0;
@@ -1036,7 +1038,10 @@ export class ChatWorkbench {
 
   /** Only the account socket can confirm membership. The display cache never supplies instructions. */
   private receiveProjects(snapshot: ProjectSnapshot): void {
-    if (!this.projectSnapshot || snapshot.revision > this.projectSnapshot.revision) this.projectSnapshot = snapshot;
+    if (this.projectSnapshot && snapshot.revision <= this.projectSnapshot.revision) return;
+    this.projectSnapshot = snapshot;
+    this.filedSessions = new Set(snapshot.projects.flatMap(p => p.sessions.map(s => `${s.hostId}/${s.sessionId}`)));
+    this.scheduleCache();
   }
 
   async refreshProjects(): Promise<void> {

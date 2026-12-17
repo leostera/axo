@@ -9,6 +9,8 @@ export interface CachedChat {
 }
 export interface ChatSnapshot {
   listing: ClientHello;
+  /** Membership only. Never use cached data for instructions or project changes. */
+  filed?: ReadonlySet<string>;
   selected: { hostId: string; sessionId: string | null } | null;
   chats: CachedChat[];
   drafts: [string, string][];
@@ -99,7 +101,14 @@ export class ChatCache {
       }
       this.cachedChats = chats;
       // Cached presence/status must never imply a live or actionable Mac.
-      return { listing: { hosts: listing.hosts.map(host => ({ ...host, online: false })), sessions: listing.sessions.map(session => ({ ...session, status: null })) }, selected, chats, drafts };
+      const filed = new Set<string>();
+      if (Array.isArray(value.filed)) {
+        for (const index of value.filed) {
+          const session = Number.isInteger(index) && listing.sessions[index];
+          if (session) filed.add(`${session.hostId}/${session.sessionId}`);
+        }
+      }
+      return { filed, listing: { hosts: listing.hosts.map(host => ({ ...host, online: false })), sessions: listing.sessions.map(session => ({ ...session, status: null })) }, selected, chats, drafts };
     } catch { return null; }
   }
   /** Reads one chat's cached preview records on demand without hydrating every cached chat into memory. */
@@ -175,8 +184,10 @@ export class ChatCache {
         && (snapshot.selected.sessionId === null || owns(snapshot.selected.hostId, snapshot.selected.sessionId)) ? snapshot.selected : null;
       const acceptsDraft = draftKeys(listing);
       const drafts = snapshot.drafts.filter(([key, text]) => acceptsDraft(key) && text.length > 0 && bytes(text) <= 16000).slice(-32);
+      // Store offsets into this exact listing, after sorting and pruning it.
+      const filed = listing.sessions.flatMap((s, i) => snapshot.filed?.has(`${s.hostId}/${s.sessionId}`) ? [i] : []);
       while (true) {
-        const body = JSON.stringify({ listing, selected, chats, drafts });
+        const body = JSON.stringify({ listing, selected, chats, drafts, filed });
         if (body === this.lastWrittenBody) {
           this.cachedChats = chats;
           return;

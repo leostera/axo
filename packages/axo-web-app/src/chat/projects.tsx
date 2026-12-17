@@ -18,6 +18,7 @@ type Dialog = FormState
 interface Projects {
   projects: Project[];
   loaded: boolean;
+  filed?: ReadonlySet<string>;
   error: string | null;
   pending: boolean;
   activeId: string | null;
@@ -85,7 +86,7 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
   }, [snapshot]);
 
   const value = useMemo<Projects>(() => ({
-    projects: snapshot?.projects ?? [], loaded: !!snapshot, error, pending, activeId, of,
+    projects: snapshot?.projects ?? [], loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
     href: id => projectPath(basePath, id), open, start,
     refresh: () => void workbench.refreshProjects(),
     create: () => setDialog({ kind: "create", sessions: [] }),
@@ -150,7 +151,7 @@ function ProjectDialog({ state, workbench, close, create }: {
         : state.kind === "move" ? <MovePicker sessions={state.sessions} create={create} snapshot={snapshot} submit={submit} />
         : state.kind === "archive" ? <>
           <p>{state.project.archived ? "Restore " : "Archive "}<strong>{state.project.name}</strong>? {state.project.archived
-            ? "You can start sessions in this project again." : "Its sessions will keep running and stay in Sessions. Restore the project any time from Archived."}</p>
+            ? "You can start sessions in this project again." : "Its sessions will keep running. You can find them in this project under Archived."}</p>
           <Footer close={close} label={archive} action={() => submit({ op: "update", revision: snapshot.revision,
             id: state.project.id, archived: !state.project.archived })} />
         </> : <ProjectForm state={state} entries={workbench.recentChats} snapshot={snapshot} close={close} submit={submit} />}

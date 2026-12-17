@@ -91,8 +91,9 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
   const [menu, setMenu] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const query = params.get("q") ?? "";
-  const projectId = project?.id ?? params.get("project") ?? "";
-  const waitingForProjects = !projects.loaded && (!!projectId || /(?:^|\s)project:/i.test(query));
+  const search = useMemo(() => projectSearch(query), [query]);
+  const projectId = project?.id || params.get("project") || (search.scoped ? "all" : "none");
+  const waitingForProjects = !projects.loaded && (search.scoped || (projectId !== "all" && (projectId !== "none" || !projects.filed)));
   const projectOptions = useMemo(() => [...projects.projects].sort((a, b) => a.name.localeCompare(b.name)), [projects.projects]);
   const hostId = params.get("host") ?? "";
   const agentParam = params.get("agent") ?? "";
@@ -107,14 +108,13 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
 
   const { matches, counts } = useMemo(() => {
     const state = { pins, settings, seen, now, asking };
-    const search = projectSearch(query);
     const counts = { all: 0, pinned: 0, active: 0, earlier: 0, unread: 0 };
     // An unknown membership doesn't mean the session has no project.
     if (waitingForProjects) return { matches: [], counts };
     const filtered = entries.filter(entry => {
       const { session, host } = entry;
       const assigned = projects.of(projectRef(entry));
-      if (projectId && (assigned?.id ?? "none") !== projectId) return false;
+      if (projectId === "none" ? projects.filed?.has(chatKey(entry)) : projectId !== "all" && assigned?.id !== projectId) return false;
       if (!search.matches(assigned)) return false;
       if (hostId && host.hostId !== hostId) return false;
       if (agent && (session.agent ?? "unknown") !== agent) return false;
@@ -135,13 +135,12 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
     });
     // The workbench already orders the live list by latest activity.
     return { matches: sort === "activity" ? filtered : ordered(filtered, sort, pins), counts };
-  }, [entries, query, projects.of, projectId, waitingForProjects, hostId, agent, status, group, sort, pins, settings, seen, now, asking]);
+  }, [entries, search, projects.of, projects.filed, projectId, waitingForProjects, hostId, agent, status, group, sort, pins, settings, seen, now, asking]);
 
-  const filtered = Boolean(query || (!project && projectId) || hostId || agent || status || group !== "all");
+  const filtered = Boolean(query || (!project && projectId !== "none") || hostId || agent || status || group !== "all");
   const { rows, pagination } = paginate(matches, filtered, "sessions");
   // Only real, still-listed sessions can move. Selection follows their identities across pages and live reordering.
-  const selected = selection ? entries.filter(entry => selection.has(chatKey(entry)) &&
-    (!project || projects.of(projectRef(entry))?.id === project.id)) : [];
+  const selected = selection ? matches.filter(entry => selection.has(chatKey(entry))) : [];
   const selectedHere = rows.filter(entry => selection?.has(chatKey(entry))).length;
   function select(items: ChatMenuEntry[], checked: boolean) {
     const next = new Set(selection);
@@ -177,12 +176,13 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
             </button>
           )}
         </div>
-        {!project && (projects.loaded || projectId) && (
-          <select className="sessions-project-filter" aria-label="Project" value={projectId} onChange={event => update("project", event.target.value)}>
-            <option value="">All projects</option>
+        {!project && (
+          <select className="sessions-project-filter" aria-label="Project" value={projectId} onChange={event =>
+            update("project", event.target.value === "none" && !search.scoped ? "" : event.target.value)}>
             <option value="none">No project</option>
+            <option value="all">All sessions</option>
             {projectOptions.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? " (archived)" : ""}</option>)}
-            {projectId && projectId !== "none" && !projectOptions.some(item => item.id === projectId)
+            {projectId !== "all" && projectId !== "none" && !projectOptions.some(item => item.id === projectId)
               ? <option value={projectId}>Unavailable project</option> : null}
           </select>
         )}
