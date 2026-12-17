@@ -12,7 +12,9 @@ final class AxoMobileProjectsTests: XCTestCase {
       XCTAssertTrue(button.waitForExistence(timeout: 10), "Missing button \(id)")
       button.tapWhereItIs()
     }
-    tap("Chats menu")
+    // The tablet already displays the sidebar next to the conversation.
+    let projects = app.buttons["Projects"]
+    if !projects.waitForExistence(timeout: 2) || !projects.isHittable { tap("Chats menu") }
     tap("Projects")
     tap("new-project")
     let name = app.textFields["project-name"]
@@ -38,6 +40,15 @@ final class AxoMobileProjectsTests: XCTestCase {
     tap("Coordinator")
     XCTAssertTrue(app.buttons["Sessions in Spock"].waitForExistence(timeout: 8))
     XCTAssertEqual(title.label, "Project chat 1")
+    tap("Sessions in Spock")
+    tap("project-usage")
+    XCTAssertTrue(app.navigationBars["Usage"].waitForExistence(timeout: 8))
+    let coverage = app.staticTexts["usage-coverage"].firstMatch
+    XCTAssertTrue(coverage.waitForExistence(timeout: 8))
+    XCTAssertEqual(coverage.label, "Per-reply reporting · 2 of 2 metered · 2 priced")
+    tap("refresh-usage")
+    XCTAssertTrue(coverage.waitForExistence(timeout: 8))
+    Snapshots.save(app.screenshot().pngRepresentation, named: "project-usage")
   }
 
   @MainActor

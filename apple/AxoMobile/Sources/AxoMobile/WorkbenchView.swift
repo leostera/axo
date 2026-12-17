@@ -835,6 +835,7 @@ struct WorkbenchView: View {
         }.buttonStyle(.layerRow).padding(.horizontal, 10)
         .contextMenu {
           Button("Sessions", systemImage: "rectangle.stack") { directory = .project(project.id) }
+          Button("Usage", systemImage: "chart.bar") { directory = .usage(project.id) }
           Button("Unpin", systemImage: "pin.slash") {
             guard let revision = workbench.projects.revision else { return }
             var updated = project
@@ -1076,6 +1077,8 @@ extension ClientID {
           (params?["sessionId"] as? String).flatMap(SessionID.init(rawValue:)).map(PreviewFixture.opened(_:))
         case "axo.client.projects.v2":
           lock.withLock { previewProjects.respond(params ?? [:]) }
+        case "axo.client.projects.usage":
+          lock.withLock { previewProjects.usage(params ?? [:]) }
         case "axo.client.branches":
           params?["op"] as? String == "list" ? #"{"revision":0,"entries":[]}"# : nil
         case "axo.client.queue":

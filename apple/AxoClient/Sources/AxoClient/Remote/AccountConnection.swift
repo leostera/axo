@@ -169,6 +169,11 @@ public final class AccountConnection: Sendable {
     return try await rpc.call("axo.client.projects.v2", params: request, timeout: .seconds(20))
   }
 
+  public func projectUsage(_ request: ProjectUsageRequest) async throws -> ProjectUsageResult {
+    try await connect()
+    return try await rpc.call("axo.client.projects.usage", params: request, timeout: .seconds(30))
+  }
+
   public func queue(_ request: AccountQueueRequest) async throws -> AccountQueueSnapshot {
     try await connection(for: request.hostId).call("axo.client.queue", params: request, timeout: .seconds(30))
   }

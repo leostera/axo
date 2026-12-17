@@ -52,6 +52,7 @@ struct MobileSessionDirectory: View {
   let prefs: ChatListPreferences
   let project: AccountProject?
   let open: () -> Void
+  @Environment(\.openProjectUsage) private var usage
   @State private var filters = SessionFilters()
   @State private var query = ""
   @State private var selecting = false
@@ -115,6 +116,12 @@ struct MobileSessionDirectory: View {
     .autocorrectionDisabled().textInputAutocapitalization(.never)
     .refreshable { await workbench.refreshProjects() }
     .toolbar {
+      if let project {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Usage", systemImage: "chart.bar") { usage(project.id) }
+            .accessibilityIdentifier("project-usage")
+        }
+      }
       ToolbarItem(placement: .primaryAction) {
         Menu { filterControls } label: {
           Label("Filter and sort", systemImage: filters == SessionFilters() ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")

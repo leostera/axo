@@ -269,3 +269,194 @@ final class MobileProjectTests: XCTestCase {
     XCTAssertEqual(channel.requestsSent(for: method), 2)
   }
 }
+
+extension MobileProjectTests {
+  func testProjectUsageReadsOnlyWhenRequestedAcrossHostsAndReplacesPartialTotals() async throws {
+    let first = Mac("Studio", online: true, sessions: [1])
+    let second = Mac("Laptop", online: false, sessions: [1])
+    let world = PhoneWorld([first, second])
+    let a = ProjectSession(hostId: first.id, sessionId: 1)
+    let b = ProjectSession(hostId: second.id, sessionId: 1)
+    var project = AccountProject(name: "Checks", sessions: [a, b])
+    project.coordinator = a
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    let original = phone.selection
+    let model = MobileProjectUsage()
+    XCTAssertTrue(model.rows.isEmpty)
+    let lookup = Task { await model.refresh(projectID: project.id, on: phone) }
+    let method = "axo.client.projects.usage"
+    let request = try await channel.nextRequest(method)
+    XCTAssertTrue(model.loading)
+    XCTAssertEqual(request.params["id"] as? String, project.id.uuidString.lowercased())
+    XCTAssertEqual(request.params["revision"] as? Int, 1)
+    let addresses = try XCTUnwrap(request.params["sessions"] as? [[String: String]])
+    XCTAssertEqual(addresses.map { $0["hostId"] }, [first.id, second.id].map { $0.uuidString.lowercased() })
+    let partial = usageRow(a, through: 3, head: 7, messages: 2)
+    let missing = usageRow(b, unavailable: true)
+    channel.reply(to: request.id, result: #"{"revision":1,"rows":[\#(missing),\#(partial)]}"#)
+    let next = try await channel.nextRequest(method)
+    XCTAssertEqual(next.params["sessions"] as? [[String: String]], [addresses[0]])
+    let complete = usageRow(a, through: 7, head: 7, messages: 4)
+    channel.reply(to: next.id, result: #"{"revision":1,"rows":[\#(complete)]}"#)
+    await lookup.value
+    XCTAssertFalse(model.loading)
+    XCTAssertNil(model.error)
+    XCTAssertEqual(model.rows.count, 2)
+    XCTAssertNil(model.rows[b]?.usage)
+    let totals = UsageSummary(rows: model.rows.values, expected: 2)
+    XCTAssertEqual(totals.available, 1)
+    XCTAssertEqual(totals.messages, 4)
+    XCTAssertEqual(totals.totalTokens, 100)
+    XCTAssertEqual(totals.inherited, 2)
+    XCTAssertEqual(totals.costUSD, 0.01)
+    XCTAssertEqual(totals.cost, .partial)
+    XCTAssertEqual(totals.tokens, .partial)
+    XCTAssertEqual(phone.selection, original)
+  }
+
+  private func usageRow(_ ref: ProjectSession, through: Int = 5, head: Int = 5, messages: Int = 4,
+    unavailable: Bool = false, priced: Int = 2, cost: Double? = nil, metered: Int = 2, tokens: Int = 100
+  ) -> String {
+    let usage = unavailable ? "null" : #"""
+    {"head":\#(head),"through":\#(through),"messages":\#(messages),"toolCalls":3,"assistantMessages":2,
+     "meteredMessages":\#(metered),"pricedMessages":\#(priced),"input":60,"output":20,"cacheRead":15,"cacheWrite":5,
+     "totalTokens":\#(tokens),"costUSD":\#(cost ?? (priced == 0 ? 0.0 : 0.01))}
+    """#
+    return #"{"hostId":"\#(ref.hostId.uuidString)","sessionId":"\#(ref.sessionId)","inherited":2,"usage":\#(usage)}"#
+  }
+
+  private func page(_ rows: [String], revision: Int = 3) throws -> ProjectUsageResult {
+    let json = #"{"revision":\#(revision),"rows":[\#(rows.joined(separator: ","))]}"#
+    return try JSONDecoder().decode(ProjectUsageResult.self, from: Data(json.utf8))
+  }
+
+  func testProjectUsageRefreshUsesLiveMembersAndDropsResultsFromAnOlderRevision() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let old = ProjectSession(hostId: mac.id, sessionId: 1)
+    let new = ProjectSession(hostId: mac.id, sessionId: 2)
+    let original = AccountProject(name: "Checks", sessions: [old])
+    let world = PhoneWorld([mac])
+    let (phone, channel) = try await start(world, with: original)
+    defer { phone.stop() }
+    let model = MobileProjectUsage()
+    let method = "axo.client.projects.usage"
+    let first = Task { await model.refresh(projectID: original.id, on: phone) }
+    let initial = try await channel.nextRequest(method)
+    channel.reply(to: initial.id, result: #"{"revision":1,"rows":[\#(usageRow(old, through: 3))]}"#)
+    let retry = try await channel.nextRequest(method)
+    XCTAssertNotNil(model.rows(at: 1)[old])
+
+    var moved = original
+    moved.sessions = [new]
+    phone.projects.receive(ProjectSnapshot(revision: 2, projects: [moved]))
+    XCTAssertTrue(model.rows(at: phone.projects.revision).isEmpty, "Drop removed members before the next render")
+    channel.reply(to: retry.id, result: #"{"revision":1,"rows":[\#(usageRow(old))]}"#)
+    await first.value
+    XCTAssertTrue(model.rows.isEmpty)
+
+    let refresh = Task { await model.refresh(projectID: original.id, on: phone) }
+    let updated = try await channel.nextRequest(method)
+    XCTAssertEqual(updated.params["revision"] as? Int, 2)
+    XCTAssertEqual(updated.params["sessions"] as? [[String: String]],
+      [["hostId": mac.id.uuidString.lowercased(), "sessionId": new.sessionId.rawValue]])
+    channel.reply(to: updated.id, result: #"{"revision":2,"rows":[\#(usageRow(new))]}"#)
+    await refresh.value
+    XCTAssertEqual(Array(model.rows(at: 2).keys), [new])
+    let stale = Task { @MainActor in await model.refresh(projectID: original.id, on: phone) }
+    stale.cancel()
+    await stale.value
+    XCTAssertEqual(Array(model.rows(at: 2).keys), [new], "An already cancelled refresh keeps the new rows")
+
+    phone.projects.receive(ProjectSnapshot(revision: 3, projects: []))
+    await model.refresh(projectID: original.id, on: phone)
+    XCTAssertTrue(model.rows.isEmpty)
+    XCTAssertFalse(model.loading)
+    XCTAssertNotNil(model.error)
+  }
+
+  func testProjectUsageBatchesAllSessionsBeforeRetryingAndStopsOnStall() async throws {
+    let refs = (0..<17).map { _ in ProjectSession(hostId: UUID(), sessionId: .random()) }
+    let project = AccountProject(sessions: refs)
+    let model = MobileProjectUsage()
+    var batches = [[ProjectSession]]()
+    await model.load(project: project, revision: 3) { request in
+      batches.append(request.sessions)
+      return try page(request.sessions.map { usageRow($0, through: $0 == refs.first ? 3 : 5) })
+    }
+    XCTAssertEqual(batches.map(\.count), [8, 8, 1, 1])
+    XCTAssertEqual(batches.last, [refs[0]])
+    XCTAssertNil(model.error)
+    let summary = UsageSummary(rows: model.rows.values, expected: 17)
+    XCTAssertEqual(summary.unfinished, 1)
+    XCTAssertEqual(summary.totalTokens, 1700)
+    XCTAssertEqual(summary.cacheRead, 255)
+    XCTAssertEqual(summary.cacheWrite, 85)
+    XCTAssertEqual(summary.tokens, .partial)
+  }
+
+  func testProjectUsageRejectsStaleResultsAndDistinguishesFreeFromUnknown() async throws {
+    let ref = ProjectSession(hostId: UUID(), sessionId: .random())
+    let project = AccountProject(sessions: [ref])
+    let model = MobileProjectUsage()
+    await model.load(project: project, revision: 3) { _ in try page([usageRow(ref)], revision: 4) }
+    XCTAssertNotNil(model.error)
+    XCTAssertTrue(model.rows.isEmpty)
+    await model.load(project: project, revision: 3) { _ in try page([usageRow(ref, priced: 0)]) }
+    let summary = UsageSummary(rows: model.rows.values, expected: 1)
+    XCTAssertEqual(summary.cost, .unknown)
+    XCTAssertEqual(summary.tokens, .complete)
+    XCTAssertEqual(summary.input, 60)
+    XCTAssertEqual(summary.output, 20)
+    XCTAssertEqual(summary.messages, 4)
+    XCTAssertEqual(summary.toolCalls, 3)
+    XCTAssertNil(model.error)
+    XCTAssertEqual(UsageSummary(rows: [], expected: 1).tokens, .unknown)
+    XCTAssertNil(ProjectUsageRequest(id: project.id, revision: 1, sessions: []))
+    XCTAssertNil(ProjectUsageRequest(id: project.id, revision: 1, sessions: [ref, ref]))
+    let free = try page([usageRow(ref, cost: 0)])
+    let reported = UsageSummary(rows: free.rows, expected: 1)
+    XCTAssertEqual(reported.cost, .complete)
+    XCTAssertEqual(reported.costUSD, 0)
+  }
+
+  func testProjectUsageKeepsCumulativeTotalsIndependentOfReplyCoverageAndTokenCategories() throws {
+    let ref = ProjectSession(hostId: UUID(), sessionId: .random())
+    let values = try page([usageRow(ref, priced: 0, cost: 0.125, metered: 0, tokens: 80)])
+    let summary = UsageSummary(rows: values.rows, expected: 1)
+    XCTAssertEqual(summary.cost, .complete)
+    XCTAssertEqual(summary.tokens, .complete)
+    XCTAssertEqual(summary.costUSD, 0.125)
+    XCTAssertEqual(summary.totalTokens, 80)
+    XCTAssertEqual(summary.input + summary.output + summary.cacheRead + summary.cacheWrite, 100)
+    XCTAssertEqual(summary.meteredMessages, 0)
+    XCTAssertEqual(summary.pricedMessages, 0)
+    let absent = try page([usageRow(ref, priced: 0, metered: 0, tokens: 0)])
+    let missing = UsageSummary(rows: absent.rows, expected: 1)
+    XCTAssertEqual(missing.cost, .unknown)
+    XCTAssertEqual(missing.tokens, .unknown)
+  }
+
+  func testProjectUsageLimitsLongScansAndKeepsTheLatestRefresh() async throws {
+    let ref = ProjectSession(hostId: UUID(), sessionId: .random())
+    let project = AccountProject(sessions: [ref])
+    let model = MobileProjectUsage()
+    var pages = 0
+    await model.load(project: project, revision: 3) { _ in
+      pages += 1
+      return try page([usageRow(ref, through: pages, head: 40)])
+    }
+    XCTAssertEqual(pages, 32)
+    XCTAssertEqual(model.rows[ref]?.usage?.through, 32)
+    XCTAssertEqual(model.rows[ref]?.usage?.complete, false)
+    await model.load(project: project, revision: 3) { _ in
+      await model.load(project: project, revision: 4) { _ in
+        try page([usageRow(ref, messages: 12)], revision: 4)
+      }
+      return try page([usageRow(ref, messages: 8)])
+    }
+    XCTAssertEqual(model.rows[ref]?.usage?.messages, 12)
+    XCTAssertFalse(model.loading)
+    XCTAssertNil(model.error)
+  }
+}

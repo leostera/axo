@@ -21,6 +21,24 @@ struct PreviewProjects {
   var revision = 0
   var projects = [[String: Any]]()
 
+  func usage(_ params: [String: Any]) -> String? {
+    guard params["revision"] as? Int == revision,
+      let refs = params["sessions"] as? [[String: String]] else { return nil }
+    let rows = refs.map { ref -> [String: Any] in
+      let totals: [String: Any] = [
+        "head": 8, "through": 8, "messages": 4, "assistantMessages": 2, "toolCalls": 2,
+        "meteredMessages": 2, "pricedMessages": 2, "costUSD": 0.012,
+        "input": 420, "output": 160, "cacheRead": 600, "cacheWrite": 20, "totalTokens": 1200,
+      ]
+      var row: [String: Any] = ref
+      row["inherited"] = 0
+      row["usage"] = totals
+      return row
+    }
+    let result: [String: Any] = ["revision": revision, "rows": rows]
+    return try? String(decoding: JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+  }
+
   mutating func respond(_ params: [String: Any]) -> String? {
     guard let op = params["op"] as? String else { return nil }
     if op != "list" {

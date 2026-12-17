@@ -5,6 +5,7 @@ import SwiftUI
 enum DirectoryPage: Hashable, Identifiable {
   case projects
   case project(UUID)
+  case usage(UUID)
   case sessions
   case move([ProjectSession])
   var id: Self { self }
@@ -16,7 +17,8 @@ struct MobileDirectory: View {
   let page: DirectoryPage
   let showChat: () -> Void
   @Environment(\.dismiss) private var dismiss
-  @State private var path: [UUID]
+  private enum Route: Hashable { case sessions(UUID), usage(UUID) }
+  @State private var path: [Route]
 
   init(workbench: PhoneWorkbench, prefs: ChatListPreferences, page: DirectoryPage, showChat: @escaping () -> Void) {
     self.workbench = workbench
@@ -24,8 +26,11 @@ struct MobileDirectory: View {
     self.page = page
     self.showChat = showChat
     // A link from a breadcrumb can still lead back to the full directory.
-    if case .project(let id) = page { _path = State(initialValue: [id]) }
-    else { _path = State(initialValue: []) }
+    switch page {
+    case .project(let id): _path = State(initialValue: [.sessions(id)])
+    case .usage(let id): _path = State(initialValue: [.sessions(id), .usage(id)])
+    default: _path = State(initialValue: [])
+    }
   }
 
   var body: some View {
@@ -33,18 +38,24 @@ struct MobileDirectory: View {
       switch page {
       case .move(let refs):
         ProjectDestination(workbench: workbench, sessions: refs) { dismiss() }
-      case .projects, .project, .sessions:
+      case .projects, .project, .usage, .sessions:
         NavigationStack(path: $path) {
           Group {
             if page == .sessions {
               MobileSessionDirectory(workbench: workbench, prefs: prefs, project: nil, open: open)
             } else {
-              ProjectListView(workbench: workbench, inspect: { path = [$0] }, open: open)
+              ProjectListView(workbench: workbench, inspect: { path = [.sessions($0)] }, open: open)
             }
           }
-          .navigationDestination(for: UUID.self) { id in
+          .navigationDestination(for: Route.self) { route in
+            let id = switch route { case .sessions(let id), .usage(let id): id }
             if let project = workbench.projects.project(id) {
-              MobileSessionDirectory(workbench: workbench, prefs: prefs, project: project, open: open)
+              switch route {
+              case .sessions:
+                MobileSessionDirectory(workbench: workbench, prefs: prefs, project: project, open: open)
+              case .usage:
+                ProjectUsageView(workbench: workbench, project: project, open: open)
+              }
             } else if workbench.projects.revision == nil {
               DirectoryStatus(workbench: workbench)
             } else {
@@ -55,6 +66,7 @@ struct MobileDirectory: View {
             ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
           }
         }
+        .environment(\.openProjectUsage, { path.append(.usage($0)) })
       }
     }
     .task { if workbench.projects.revision == nil { await workbench.refreshProjects() } }
@@ -105,8 +117,10 @@ struct ProjectMenu: View {
   let workbench: PhoneWorkbench
   let project: AccountProject
   let editor: (ProjectEdit) -> Void
+  @Environment(\.openProjectUsage) private var usage
 
   var body: some View {
+    Button("Usage", systemImage: "chart.bar") { usage(project.id) }
     Group {
       if project.archived {
         Button("Restore project", systemImage: "arrow.uturn.backward") {

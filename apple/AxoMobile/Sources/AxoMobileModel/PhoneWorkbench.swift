@@ -14,6 +14,7 @@ public protocol AccountFeed: ChatFeed {
   func disconnect() async
   func refresh() async throws -> ClientHello
   func projects(_ request: ProjectRequest) async throws -> ProjectSnapshot
+  func projectUsage(_ request: ProjectUsageRequest) async throws -> ProjectUsageResult
   func queue(_ request: AccountQueueRequest) async throws -> AccountQueueSnapshot
   func branches(_ request: BranchRequest) async throws -> BranchSnapshot
   func renameHost(_ host: UUID, to name: String) async throws -> String
