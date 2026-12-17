@@ -8,6 +8,12 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.124 (Mac app build 393, axod 138)
+
+- In Axo Web, fork a Pi conversation at a committed message, backtrack, or edit and resend a text prompt. Follow forks inline and restore earlier versions without changing files on disk.
+- The daemon verifies the requested transcript prefix, checks tool boundaries and leaves pending prompts behind. Cross-computer forks require a compatible destination.
+- Manage computers, including pairing and renaming, in Settings → Machines. The sidebar identity opens that page directly.
+
 ## 0.123 (Mac app build 392, axod 137)
 
 - Fixed Pi sessions wedging permanently in `starting` on daemon restart: `axo-agent` now preserves and logs `Record::ProtocolError.message`, retries transient `awaiting_authentication` timeouts up to 5 times with backoff, and emits `AgentEvent::LinkFailed` so `axod` terminates and cleanly restarts wedged unbound Pis instead of leaving zombie processes.
