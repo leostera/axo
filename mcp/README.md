@@ -13,6 +13,7 @@ Every directory below implements the [MCP Extensions framework](https://github.c
 | [`timers`](timers/) | `dev.leostera.mcp/timers` | `timersExtension` | One-shot (`after`) and recurring (`interval`) delayed message timers with owner isolation and no catch-up bursts. |
 | [`terminals`](terminals/) | `dev.leostera.mcp/terminals` | `terminalsExtension` | Interactive PTY management (7 tools + optional `terminal://{terminalId}/screen` resource template). |
 | [`computer-use`](computer-use/) | `dev.leostera.mcp/computer-use` | `computerUseExtension` | Accessibility-first, human-gated desktop automation with an out-of-band zero-secret input side channel. |
+| [`projects`](projects/) | `dev.leostera.mcp/projects` | `projectsExtension` | Cross-host project organization, shared instructions, atomic session membership, coordinator handoff, and deduplicated usage. |
 
 ## Usage with the MCP TypeScript SDK (v2.5+)
 

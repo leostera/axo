@@ -57,3 +57,14 @@ export {
   type ComputerUseBackend,
   type ComputerUseExtensionOptions,
 } from "./computer-use/extension.ts";
+
+export {
+  EXTENSION_ID as PROJECTS_EXTENSION_ID,
+  PROJECTS_TOOL_SPECS,
+  ProjectsError,
+  createProjectsClient,
+  projectsClientExtension,
+  projectsExtension,
+  type ProjectsBackend,
+  type ProjectsExtensionOptions,
+} from "./projects/extension.ts";
