@@ -21,7 +21,10 @@ import {
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_ERRORS,
+  ELICITATION_HISTORY_METHOD,
   ELICITATION_METHODS,
+  elicitationHistoryRequestSchema,
+  type ElicitationHistoryRequest,
   clientElicitationResolveParamsSchema,
   DISCARD_METHOD,
   CLIENT_REASSEMBLY,
@@ -145,6 +148,7 @@ type HostStub = {
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
   branchRequest(params: BranchRequest): Promise<HostCommandOutcome>;
   queueRequest(params: QueueRequest): Promise<HostCommandOutcome>;
+  elicitationHistory(params: ElicitationHistoryRequest): Promise<HostCommandOutcome>;
   resolveElicitation(params: unknown): Promise<HostCommandOutcome>;
 };
 /** The head a Session's notices or reads last reported, in its epoch. */
@@ -553,6 +557,14 @@ export class AxoClientDO extends DurableObject<Env> {
             .command(params.data.method, params.data.params)
             .catch((): HostCommandOutcome => ({ error: { code: -32004, message: "Outcome unknown; reconcile commandId" } }));
           return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message, outcome.error.data) : success(id, outcome.result);
+        }
+        case ELICITATION_HISTORY_METHOD: {
+          if (!this.isPerson() || peer.signIn?.kind !== "session")
+            return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can read question history");
+          const params = elicitationHistoryRequestSchema.safeParse(call.params);
+          if (!params.success || !this.host(params.data.hostId)) return failure(id, -32602, "Invalid params");
+          const outcome = await this.hostStub(params.data.hostId).elicitationHistory(params.data);
+          return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message) : success(id, outcome.result);
         }
         case ELICITATION_METHODS.resolve: {
           // Only a person answers: a Mac's own credential cannot, for any Mac (RFD0029).

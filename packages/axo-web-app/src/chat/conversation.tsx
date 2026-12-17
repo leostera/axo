@@ -1,11 +1,11 @@
 import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
-import { ASSET_LIMITS } from "@axo/protocol";
+import { ASSET_LIMITS, type ElicitationHistoryEntry } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
-import { ElicitationCard, MessageView, PendingView, QuestionCard } from "./message-views.tsx";
+import { ElicitationCard, ElicitationHistoryRow, MessageView, PendingView, QuestionCard } from "./message-views.tsx";
 import { dictationUnavailable } from "./browser-dictation.ts";
 import type { DraftDictation } from "./draft-dictation.ts";
 import { dictationDownloadMB } from "./parakeet-assets.ts";
@@ -353,7 +353,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   }, [scope, session, focus, feed, chat?.cached, transcript, history, hiddenTop, workbench]);
 
   const requests = useInlineRequests(workbench, host?.hostId, readOnly ? undefined : session?.sessionId);
-  const empty = !session || (requests.length === 0 && messageCount === 0 && !transcript?.live.length && !chat?.waiting.length);
+  const answers = session && !chat?.cached ? workbench.answers : undefined;
+  const empty = !session || (requests.length === 0 && !answers?.entries.length && messageCount === 0 && !transcript?.live.length && !chat?.waiting.length);
   const trouble = !host ? null
     : workbench.hostsPhase === "cached" ? `Connecting to ${host.label}…`
     : host.status !== "online" ? `${host.label} is offline`
@@ -404,7 +405,11 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
             </div>
           ) : null}
 
-          <HoldRow.Provider value={holdRow}><ConversationRows key={sessionKey} feed={feed} hiddenTop={hiddenTop} dismiss={dismiss} /></HoldRow.Provider>
+          {answers?.before && hiddenTop === 0 && <button className="history-note link"
+            onClick={() => workbench.loadEarlierAnswers()}>Load earlier answers</button>}
+          <HoldRow.Provider value={holdRow}><ConversationRows key={sessionKey} feed={feed} hiddenTop={hiddenTop}
+            answers={answers?.entries} epoch={chat?.epoch} hasOlder={!!chat?.older} through={readOnly ? transcript?.lastCursor : undefined}
+            dismiss={dismiss} /></HoldRow.Provider>
           {requests.map(question => <ElicitationCard inline key={question.elicitation.id} question={question}
             canAnswer={online && !chat?.cached && workbench.link === "connected"}
             onAnswer={(action, values, content) => void workbench.answerQuestion(question.elicitation.id, action, values, content)} />)}
@@ -1070,14 +1075,20 @@ function useInlineRequests(workbench: ChatWorkbench, hostId?: string, sessionId?
     .sort((a, b) => a.elicitation.createdAt - b.elicitation.createdAt) : [];
   const deadline = Math.min(...requests.map(q => q.elicitation.expiresAt));
   useEffect(() => {
-    if (!Number.isFinite(deadline)) return;
-    const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, deadline - Date.now()));
+    // An open-ended request uses a far-future date for older clients. A browser
+    // timer would overflow and immediately fire for such a deadline.
+    const delay = deadline - Date.now();
+    if (delay > 2_147_483_647) return;
+    const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, delay));
     return () => clearTimeout(timer);
   }, [deadline]);
   return requests;
 }
 
-const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismiss }: { feed: ConversationFeed; hiddenTop: number; dismiss: (id: string) => void }) {
+const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismiss, answers, epoch, hasOlder, through }: {
+  feed: ConversationFeed; hiddenTop: number; dismiss: (id: string) => void;
+  answers?: ElicitationHistoryEntry[]; epoch?: number | null; hasOlder: boolean; through?: number;
+}) {
   useSyncExternalStore(feed.subscribe, feed.getVersion);
   const start = Math.min(hiddenTop, Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS));
   const visible = start > 0 ? feed.items.slice(start) : feed.items;
@@ -1089,7 +1100,19 @@ const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismi
     if (!trails.has(index)) trails.set(index, []);
     trails.get(index)!.push(split);
   }
-  const at = (index: number) => trails.get(index)?.map(split => <BranchTrails key={split.cursor} split={split} />);
+  // Tie the decision to the work that prompted it, even when the tool result is hidden.
+  const decisions = new Map<number, ElicitationHistoryEntry[]>();
+  for (const entry of answers ?? []) {
+    if (entry.epoch !== (epoch ?? 1) || (through !== undefined && entry.cursor > through)) continue;
+    const index = rowAt(feed.items, entry.cursor);
+    if (index < start && !(index === -1 && start === 0 && !hasOlder)) continue;
+    if (!decisions.has(index)) decisions.set(index, []);
+    decisions.get(index)!.push(entry);
+  }
+  const at = (index: number) => <>
+    {decisions.get(index)?.map(entry => <ElicitationHistoryRow key={entry.question.id} entry={entry} />)}
+    {trails.get(index)?.map(split => <BranchTrails key={split.cursor} split={split} />)}
+  </>;
   return <>{at(-1)}{visible.map((item, index) => <Fragment key={item.id}>
     <RowView item={item} dismiss={dismiss} />
     {at(index + start)}

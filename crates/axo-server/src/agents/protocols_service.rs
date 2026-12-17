@@ -1409,7 +1409,6 @@ async fn dispatch_elicitation_create(
     args: Value,
 ) -> ProtocolResult {
     use axo_protocol::elicitation::{Asker, RequestElicitation};
-    use std::time::Duration;
 
     let req: ElicitationCreateArgs = serde_json::from_value(args)
         .map_err(|e| ProtocolError::never("invalid_argument", e.to_string()))?;
@@ -1464,9 +1463,9 @@ async fn dispatch_elicitation_create(
         None => pick_computer_session(core, principal)?,
     };
 
-    let timeout_ms = req.timeout_ms.unwrap_or(300_000).clamp(1_000, 300_000);
     let request = RequestElicitation {
         session_id,
+        timeout_ms: req.timeout_ms,
         title: req.title,
         message: req.message,
         asked_by: Asker::Agent,
@@ -1476,7 +1475,7 @@ async fn dispatch_elicitation_create(
 
     let outcome = core
         .questions
-        .request(core.as_ref(), request, Duration::from_millis(timeout_ms))
+        .request(core.as_ref(), request)
         .await
         .map_err(|err| ProtocolError::never("invalid_argument", err.message))?;
 

@@ -476,6 +476,7 @@ impl Session {
         self.closed.store(true, Ordering::Release);
         self.core.catalog.remove(self.id);
         self.core.registry.remove(self.id);
+        self.core.questions.close_session(self.core.as_ref(), self.id);
         self.core.timers.close_session(self.id);
         if let Some(askpass) = &self.core.askpass {
             askpass.revoke(self.id);
@@ -491,6 +492,7 @@ impl Session {
     pub(crate) async fn shut_down(&mut self) {
         self.ended = true;
         self.closed.store(true, Ordering::Release);
+        self.core.questions.close_session(self.core.as_ref(), self.id);
         if let Some(pi) = &mut self.pi {
             pi.let_go();
         }

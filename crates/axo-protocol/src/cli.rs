@@ -735,6 +735,13 @@ pub static OPERATIONS: &[Operation] = &[
                 ValueKind::Text,
                 true,
                 "Question for the person"
+            ),
+            p(
+                "wait-ms",
+                "timeoutMs",
+                ValueKind::Integer,
+                false,
+                "Wait 1000–300000 ms (default 300000), or 0 until answered or cancelled"
             )
         ]
     ),

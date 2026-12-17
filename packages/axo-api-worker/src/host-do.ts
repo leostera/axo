@@ -1,6 +1,7 @@
 import { SessionBranches, type BranchCall } from "./session-branches";
 import type { BranchDirectory } from "./branch-store";
 import { SessionQueues } from "./session-queue";
+import { ElicitationHistoryStore } from "./elicitation-history";
 import { deliverHostNoticeBatch } from "./host-notice-delivery";
 import type { PushRoute } from "./push/registry";
 import { questionDigest } from "./push/content";
@@ -12,6 +13,9 @@ import {
   ELICITATION_ERRORS,
   ELICITATION_LIMITS,
   ELICITATION_METHODS,
+  elicitationContentSchema,
+  elicitationHistoryRequestSchema,
+  elicitationOutcomeSchema,
   elicitationResolveResultSchema,
   elicitationResolvedSchema,
   elicitationSchema,
@@ -42,6 +46,7 @@ import {
   type ClientSession,
   type CloudSessionState,
   type Elicitation,
+  type ElicitationHistoryRequest,
   type ElicitationResolved,
   type HostSyncResult,
   type JSONRPCServer,
@@ -119,6 +124,19 @@ const outcomeSchema = z.union([
   z.object({ result: z.unknown() }).refine((value) => "result" in value),
   z.object({ error: z.object({ code: z.number().int(), message: z.string() }) }),
 ]);
+
+// A local answer to a cloud MCP form can arrive only in the tool's successful reply.
+const elicitationToolResultSchema = z.object({
+  response: z.object({
+    error: z.never().optional(),
+    result: z.object({
+      isError: z.literal(false).optional(),
+      structuredContent: z.object({
+        id: uuid, action: elicitationOutcomeSchema, content: elicitationContentSchema.optional(),
+      }).strict(),
+    }),
+  }),
+});
 
 type IndexRow = {
   session_id: string;
@@ -236,6 +254,7 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
   (sql) => {
     sql.exec("CREATE TABLE IF NOT EXISTS branch_versions (session_id TEXT PRIMARY KEY)");
   },
+  ElicitationHistoryStore.migrate,
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -297,11 +316,14 @@ export class AxoHostDO extends AxoHostRelay {
   /** Protocol 3's client sockets (RFD0032). */
   private readonly clients: HostClients;
   private readonly queues: SessionQueues;
+  private readonly history: ElicitationHistoryStore;
   private readonly branches: SessionBranches;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     migrate(ctx.storage, HOST_SCHEMA);
+    this.history = new ElicitationHistoryStore(ctx.storage.sql, resolved =>
+      this.queue({ kind: "elicitationResolved", resolved }, true));
     this.loadActivity();
     this.branches = new SessionBranches(ctx.storage.sql, {
       directory: () => this.account(),
@@ -352,6 +374,7 @@ export class AxoHostDO extends AxoHostRelay {
       read: (sessionId, request) => this.session(sessionId).read(this.binding(sessionId), request),
       progress: (sessionId) => [...(this.progress.get(sessionId) ?? [])].map(([slot, snapshot]) => ({ slot, snapshot })),
       elicitations: () => this.pendingElicitations(),
+      elicitationHistory: params => this.elicitationHistory(params),
       command: (method, params) => this.command(method, params),
       branchRequest: params => this.branchRequest(params),
       queueRequest: (params) => this.queueRequest(params),
@@ -493,6 +516,14 @@ export class AxoHostDO extends AxoHostRelay {
       this.queue({ kind: "elicitationRequested", elicitation: parsed.data }, true);
       return true;
     }
+    if (call.method === "axo.elicitation.formAnswer") {
+      // A local Mac answer can bypass both the web submitter and hosted MCP.
+      // The daemon sends values after resolution, never on the client event.
+      const parsed = z.strictObject({ id: uuid, sessionId: sessionIdSchema, content: elicitationContentSchema }).safeParse(call.params);
+      if (parsed.success && this.ready(peer))
+        this.history.settled({ ...parsed.data, action: "accept" }, { alreadyResolved: true });
+      return true;
+    }
     if (call.method === ELICITATION_METHODS.resolved) {
       const parsed = elicitationResolvedSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
@@ -500,6 +531,7 @@ export class AxoHostDO extends AxoHostRelay {
       const identity = this.identity();
       if (pending && pending.sessionId !== parsed.data.sessionId) return true;
       this.ctx.storage.transactionSync(() => {
+        this.history.settled(parsed.data);
         if (pending && identity) {
           this.ctx.storage.sql.exec("INSERT OR REPLACE INTO settled_requests (id, expires_at) VALUES (?, ?)", pending.id, Date.now() + 24 * 60 * 60_000);
           const route: PushRoute = { accountId: identity.account_id, hostId: identity.host_id,
@@ -774,13 +806,24 @@ export class AxoHostDO extends AxoHostRelay {
     const presence = this.presence();
     if (!presence.online) return { error: { code: -32005, message: "Host offline; nothing sent" } };
     if (parsed.data.target.hostGeneration !== presence.hostGeneration) return { error: { code: -32002, message: "Stale host" } };
-    if (!this.pendingElicitations().some((elicitation) => elicitation.id === parsed.data.elicitationId))
+    const question = this.pendingElicitations().find(elicitation => elicitation.id === parsed.data.elicitationId);
+    if (!question)
       return { error: { code: ELICITATION_ERRORS.notPending, message: "Already answered, or no longer asked" } };
     const outcome = await this.callHost({ method: ELICITATION_METHODS.resolve, params: parsed.data, deadlineMs: 15_000 });
     if ("error" in outcome) return outcome;
-    return elicitationResolveResultSchema.safeParse(outcome.result).success
-      ? outcome
-      : { error: { code: -32004, message: "Invalid host outcome" } };
+    if (!elicitationResolveResultSchema.safeParse(outcome.result).success)
+      return { error: { code: -32004, message: "Invalid host outcome" } };
+    const { elicitationId, action, content, sealed } = parsed.data;
+    if (!sealed && !question.input && !question.url)
+      this.history.settled({ id: elicitationId, sessionId: question.sessionId, action, content });
+    return outcome;
+  }
+
+  async elicitationHistory(params: ElicitationHistoryRequest): Promise<HostCommandOutcome> {
+    const parsed = elicitationHistoryRequestSchema.safeParse(params);
+    if (!parsed.success || parsed.data.hostId !== this.identity()?.host_id)
+      return { error: { code: -32602, message: "Invalid history request" } };
+    return { result: this.history.page(parsed.data) };
   }
 
   async unsubscribe(clientDO: string): Promise<void> {
@@ -899,8 +942,13 @@ export class AxoHostDO extends AxoHostRelay {
       return { error: { code: -32005, message: "Host offline; nothing sent" } };
     }
     const id = crypto.randomUUID();
+    const frame = method === "axo.remote.mcp" && isPlainObject(params) ? params.frame : undefined;
+    const waitsForAnswer = deadlineMs === 0 && isPlainObject(frame) && frame.method === "tools/call"
+      && isPlainObject(frame.params) && frame.params.name === "elicitation_create"
+      && isPlainObject(frame.params.arguments) && frame.params.arguments.timeoutMs === 0;
     const outcome = await new Promise<HostCommandOutcome>((resolve) => {
-      const timer = setTimeout(() => {
+      // An indefinite question is still tied to this daemon socket. Losing it clears the hop.
+      const timer = waitsForAnswer ? undefined : setTimeout(() => {
         if (this.hops.delete(id)) resolve({ error: { code: -32004, message: "No answer in time; the call may have run" } });
       }, Math.min(Math.max(Math.floor(deadlineMs), 1), CALL_HOST_MAX_MS));
       this.hops.set(id, {
@@ -956,6 +1004,11 @@ export class AxoHostDO extends AxoHostRelay {
     if ("result" in outcome) {
       const createdId = extractMcpCreatedSessionId(input.frame, outcome.result);
       if (createdId) this.rememberCreation(createdId);
+      if (isPlainObject(input.frame) && input.frame.method === "tools/call"
+        && isPlainObject(input.frame.params) && input.frame.params.name === "elicitation_create") {
+        const parsed = elicitationToolResultSchema.safeParse(outcome.result);
+        if (parsed.success) this.history.settled(parsed.data.response.result.structuredContent);
+      }
     }
     return outcome;
   }
@@ -1214,6 +1267,7 @@ export class AxoHostDO extends AxoHostRelay {
       sql.exec(`INSERT INTO pending_elicitations (id, elicitation_json, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET elicitation_json = excluded.elicitation_json, expires_at = excluded.expires_at`,
         elicitation.id, JSON.stringify(elicitation), elicitation.expiresAt);
+      this.history.asked(elicitation);
       // A replay updates pending state but never re-arms an already attempted request.
       sql.exec("INSERT OR IGNORE INTO request_push (id, next_at) VALUES (?, ?)", elicitation.id, Date.now() + 1);
     });

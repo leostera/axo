@@ -13,6 +13,8 @@ use crate::host::RemoteAnswer;
 /// the cloud brings a person's answer, which it takes only from a signed-in person's client.
 pub(super) const ELICITATION_REQUESTED: &str = "axo.elicitation.requested";
 pub(super) const ELICITATION_RESOLVED: &str = "axo.elicitation.resolved";
+#[cfg(unix)]
+pub(super) const ELICITATION_FORM_ANSWER: &str = "axo.elicitation.formAnswer";
 pub(super) const ELICITATION_RESOLVE: &str = "axo.elicitation.resolve";
 
 #[derive(Deserialize)]

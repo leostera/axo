@@ -331,7 +331,8 @@ fn take_message(
                 let message = value.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Some(reply) = forward::answer(&message, sessions.as_ref()).await {
+                    let answer = forward::answer(&message, sessions.as_ref());
+                    if let Some(reply) = replies.with_cancellation(answer).await {
                         match serde_json::to_string(&reply) {
                             Ok(text) => replies.send(text),
                             Err(error) => {
@@ -422,12 +423,23 @@ fn forward_event(event: Event, context: &RelaySessionContext) {
             id,
             session_id,
             action,
+            #[cfg(unix)]
+            form_content,
         } => {
             let _ = context.channel.notify(
                 ELICITATION_RESOLVED,
                 serde_json::json!({ "id": id, "sessionId": session_id, "action": action }),
                 Priority::Control,
             );
+            // Keep the existing resolution compatible with clients that validate it strictly.
+            #[cfg(unix)]
+            if let Some(content) = form_content {
+                let _ = context.channel.notify(
+                    super::elicitation::ELICITATION_FORM_ANSWER,
+                    serde_json::json!({ "id": id, "sessionId": session_id, "content": content.0 }),
+                    Priority::Control,
+                );
+            }
         }
         Event::SessionSnapshot { .. }
         | Event::SessionRemoved { .. }

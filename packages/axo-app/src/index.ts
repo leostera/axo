@@ -22,6 +22,11 @@ import {
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_METHODS,
+  ELICITATION_HISTORY_METHOD,
+  elicitationHistoryRequestSchema,
+  elicitationHistorySchema,
+  type ElicitationHistoryRequest,
+  type ElicitationHistory,
   FRAGMENT_METHOD,
   clientElicitationRequestedParamsSchema,
   clientElicitationResolvedParamsSchema,
@@ -586,6 +591,12 @@ export class AccountConnection {
       throw new Error("Usage does not match the requested project sessions.");
     }
     return result;
+  }
+
+  async elicitationHistory(params: ElicitationHistoryRequest): Promise<ElicitationHistory> {
+    const request = elicitationHistoryRequestSchema.parse(params);
+    const result = await this.channelOf(request.hostId).request(ELICITATION_HISTORY_METHOD, request);
+    return elicitationHistorySchema.parse(result);
   }
 
   /** Reads or changes Axo's queue for a session and returns the resulting snapshot. */

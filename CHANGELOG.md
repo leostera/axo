@@ -8,6 +8,11 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.125 (Mac app build 394, axod 139)
+
+- Agents can pass `timeoutMs: 0` to `elicitation_create` to wait for an answer or cancellation. Omitting the timeout keeps the five-minute default.
+- Axo Web shows answered questions and selected choices alongside the work that prompted them. Sealed inputs and URL prompts stay out of history.
+
 ## 0.124 (Mac app build 393, axod 138)
 
 - In Axo Web, fork a Pi conversation at a committed message, backtrack, or edit and resend a text prompt. Follow forks inline and restore earlier versions without changing files on disk.

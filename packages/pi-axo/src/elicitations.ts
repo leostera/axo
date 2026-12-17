@@ -60,7 +60,7 @@ export async function selectElicitation(context: ExtensionContext, request: PiEl
 
 /** One owned UI prompt at a time. Dismissal, expiry and identity loss never become consent. */
 export class PiElicitations {
-  private active?: { request: PiElicitation; abort: AbortController; timer: ReturnType<typeof setTimeout> };
+  private active?: { request: PiElicitation; abort: AbortController; timer?: ReturnType<typeof setTimeout> };
   private readonly settled = new Set<string>();
   private readonly queued: Array<{ request: PiElicitation; context: ExtensionContext; isCurrent: () => boolean }> = [];
   private closed = false;
@@ -78,8 +78,11 @@ export class PiElicitations {
       return "shown";
     }
     const abort = new AbortController();
-    const timer = setTimeout(() => this.dismiss(request.id), Math.min(300_000, request.expiresAt - this.now()));
-    timer.unref();
+    // An open-ended question has no local deadline. A daemon dismissal,
+    // disconnect or identity change still closes the prompt.
+    const delay = request.expiresAt - this.now();
+    const timer = delay > 2_147_483_647 ? undefined : setTimeout(() => this.dismiss(request.id), delay);
+    timer?.unref();
     const active = { request, abort, timer };
     this.active = active;
     void (async () => this.show(context, request, abort.signal))().then(async action => {

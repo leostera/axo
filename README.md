@@ -41,6 +41,14 @@ Inside an Axo Session, the MCP tools provide:
 
 The default target is self and delivery is `followUp`; `steer` and `turn` are also supported. Timers belong to the current daemon runtime: restarting axod loses them, closing sender/target cancels them, and waking after a delay does not replay missed interval ticks. Cancelling cannot retract a claimed or queued message. Scheduling returns admission, not a delivery guarantee. Existing agent prompt limits apply; an uncertain send stops recurrence rather than retrying it. Requires axod 84.
 
+## Waiting for a decision
+
+In Axo 0.125, pass `timeoutMs: 0` to the MCP tool `elicitation_create` to wait for a person without a deadline. The CLI equivalent inside an Axo session is `axo question ask --sid self --message "Run the full suite?" --wait-ms 0`. Omitting the option keeps the five-minute default. Computer-use approvals keep their own time limits.
+
+You can close the web tab and answer later. Keep the calling process and daemon running. Closing the session, withdrawing the call or losing its connection can cancel the question. An external MCP client can also set its own deadline.
+
+Axo Web records new confirmations and form answers alongside the session messages, including selected choice labels. The signed-in account can reopen them after a reload. Sealed inputs and URL prompts are excluded. Use sealed input for secrets.
+
 ## Command line
 
 Axo.app ships the `axo` CLI. The installer sets up `/usr/local/bin/axo`; a downloaded app offers setup once on first launch. macOS asks for administrator approval only if needed. You can also use **Axo → Install “axo” Command…** or **Settings → General → Command Line**. Existing commands and shell profiles are never replaced. Once installed, app upgrades update the command too.

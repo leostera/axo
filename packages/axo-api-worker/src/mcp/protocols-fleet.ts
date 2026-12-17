@@ -134,7 +134,11 @@ export interface FleetProtocolContext {
 
 const DEFAULT_DEADLINE_MS = 30_000;
 const COMPUTER_INTERACTIVE_DEADLINE_MS = 130_000;
-const ELICITATION_DEADLINE_MS = 315_000;
+/** Only elicitation_create may opt out of the relay deadline. Ordinary questions
+ * get the daemon's five-minute limit plus time to deliver the result. */
+export function elicitationDeadlineMs(args: Record<string, unknown>): number {
+  return args.timeoutMs === 0 ? 0 : 315_000;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -633,7 +637,7 @@ async function handleElicitationTool(
       method: "tools/call",
       params: { name: "elicitation_create", arguments: forwardedArgs },
     },
-    ELICITATION_DEADLINE_MS,
+    elicitationDeadlineMs(forwardedArgs),
   );
   const extracted = extractHostToolPayload(outcome);
   if (!extracted) {
@@ -1167,7 +1171,10 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
             description: "Strict https:// URL for out-of-band human action (mode=\"url\").",
           },
           title: { type: "string", minLength: 1, maxLength: 120 },
-          timeoutMs: { type: "integer", minimum: 1_000, maximum: 300_000 },
+          timeoutMs: {
+            type: "integer", anyOf: [{ const: 0 }, { minimum: 1_000, maximum: 300_000 }],
+            description: "Set to 0 to wait until the person answers or the request is cancelled. Defaults to 300000 ms.",
+          },
         },
         additionalProperties: false,
       },

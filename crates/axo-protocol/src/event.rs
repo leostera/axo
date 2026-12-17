@@ -69,6 +69,10 @@ pub enum Event {
         id: String,
         session_id: SessionId,
         action: ElicitationAction,
+        /// In-process only. Local IPC subscribers always receive just the disposition.
+        #[cfg(unix)]
+        #[serde(skip)]
+        form_content: Option<crate::elicitation::RelayFormAnswer>,
     },
     /// Axod has finished starting: the Pis it started have come up (or failed, or took too
     /// long). Sent once per Axod; `axo.daemon.health`'s `ready` says the same to a late client.

@@ -1,0 +1,19 @@
+.elicitation-history {
+  display: grid; gap: 4px; padding-inline-start: 13px; border-inline-start: 2px solid var(--separator);
+  font-size: 15px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.elicitation-history strong { font-weight: 600; }
+.elicitation-history p { margin: 0; white-space: pre-wrap; }
+.elicitation-history dl {
+  display: grid; grid-template-columns: fit-content(36%) minmax(0, 1fr); align-items: baseline;
+  gap: 4px 12px; margin: 2px 0 0; font-size: 14px;
+}
+.elicitation-history :is(small, dt, details) { font-size: 13px; color: var(--secondary); }
+.elicitation-history dd {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin: 0; font-weight: 510;
+}
+.elicitation-history dd > span { white-space: pre-wrap; }
+.elicitation-history details { font-weight: 400; }
+.elicitation-history summary { width: fit-content; cursor: pointer; }
+.elicitation-history summary:hover { color: var(--text); }
+.elicitation-history ul { margin: 2px 0 0; padding-inline-start: 1.25em; }

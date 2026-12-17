@@ -597,16 +597,7 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         }
         (op.method, prepared.params, Some(op), prepared.target)
     };
-    let timeout = matches
-        .get_one::<u64>("timeout-ms")
-        .copied()
-        .map(Duration::from_millis)
-        .or_else(|| rpc::forwarded::client_timeout(name))
-        .or_else(|| {
-            (name == method::ELICITATION_REQUEST)
-                .then(|| Duration::from_millis(axo_protocol::elicitation::TIMEOUT_MS + 5_000))
-        })
-        .unwrap_or(Duration::from_secs(60));
+    let timeout = call_timeout(name, &params, matches.get_one::<u64>("timeout-ms").copied());
     let value = runtime.block_on(bounded(timeout, async {
         let mut client = transport::Client::connect(&socket).await?;
         client.negotiate().await?;
@@ -626,12 +617,33 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         output(&value, matches.get_flag("json"))
     }
 }
+/// An explicit CLI deadline still bounds the whole call, even when the person has no deadline.
+fn call_timeout(name: &str, params: &Value, limit_ms: Option<u64>) -> Option<Duration> {
+    if let Some(ms) = limit_ms {
+        return Some(Duration::from_millis(ms));
+    }
+    let question = match name {
+        method::ELICITATION_REQUEST => params,
+        method::MCP_PROTOCOL_CALL if params["tool"] == "elicitation_create" => &params["arguments"],
+        _ => return Some(rpc::forwarded::client_timeout(name).unwrap_or(Duration::from_secs(60))),
+    };
+    (question["timeoutMs"].as_u64() != Some(0))
+        .then(|| Duration::from_millis(axo_protocol::elicitation::TIMEOUT_MS + 5_000))
+}
+
 async fn bounded<T>(
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
     work: impl std::future::Future<Output = Result<T, Failure>>,
 ) -> Result<T, Failure> {
+    let deadline = async {
+        match timeout.into() {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
-        result = tokio::time::timeout(timeout, work) => result.map_err(|_| Failure::transport("deadline exceeded; dispatched actions may have run. Do not blindly retry"))?,
+        result = work => result,
+        () = deadline => Err(Failure::transport("deadline exceeded; dispatched actions may have run. Do not blindly retry")),
         _ = tokio::signal::ctrl_c() => Err(Failure { code:130, message:"interrupted; dispatched actions may have run".into() }),
     }
 }
@@ -699,6 +711,47 @@ async fn restart(matches: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untimed_questions_keep_explicit_cli_deadlines_and_leave_other_calls_unchanged() {
+        let matches = command()
+            .try_get_matches_from([
+                "axo",
+                "question",
+                "ask",
+                "--sid",
+                "11111111-2222-4333-8444-555555555555",
+                "--message",
+                "Continue?",
+                "--wait-ms",
+                "0",
+            ])
+            .unwrap();
+        let (path, leaf) = selection(&matches);
+        let op = OPERATIONS.iter().find(|op| op.path == path).unwrap();
+        let params = prepare(op, leaf).unwrap().params;
+        assert_eq!(params["timeoutMs"], 0);
+        assert_eq!(call_timeout(op.method, &params, None), None);
+        assert_eq!(
+            call_timeout(op.method, &params, Some(42)),
+            Some(Duration::from_millis(42))
+        );
+        let mcp = json!({"tool":"elicitation_create","arguments":params});
+        assert_eq!(call_timeout(method::MCP_PROTOCOL_CALL, &mcp, None), None);
+        assert_eq!(
+            call_timeout(op.method, &json!({}), None),
+            Some(Duration::from_secs(305))
+        );
+        assert_eq!(
+            call_timeout(
+                method::MCP_PROTOCOL_CALL,
+                &json!({"tool":"other","arguments":params}),
+                None
+            ),
+            Some(Duration::from_secs(60))
+        );
+    }
+
     #[test]
     fn command_tree_is_valid_and_all_projections_have_help() {
         command().debug_assert();

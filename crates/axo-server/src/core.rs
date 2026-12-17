@@ -199,7 +199,7 @@ impl Core {
 
 impl QuestionsHost for Core {
     fn has_session(&self, session: SessionId) -> bool {
-        self.catalog.contains(session)
+        !self.is_stopping() && self.catalog.contains(session)
     }
 
     fn publish(&self, event: Event) {

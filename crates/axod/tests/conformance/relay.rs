@@ -722,6 +722,87 @@ fn a_question_is_told_to_the_account_and_withdrawn_there_when_its_asker_leaves()
     assert_eq!(resolved["params"]["action"], "cancel", "{resolved}");
 }
 
+#[test]
+fn accepted_form_content_goes_to_the_asker_and_account_but_not_ipc_subscribers() {
+    let hub = FakeHub::start();
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let session = axod.new_session()["id"].clone();
+    let mut events = axod.subscribe(json!({ "includeTerminalOutput": false }));
+    let socket = axod.agent_socket(session.as_str().unwrap());
+    let params = json!({
+        "sessionId": session, "message": "Which build?", "timeoutMs": 0,
+        "requestedSchema": { "type": "object", "properties": { "build": { "type": "string" } },
+            "required": ["build"] }
+    });
+    let asker =
+        std::thread::spawn(move || support::call(&socket, "axo.elicitation.request", params));
+    let requested = hub.wait_for("the form", |m| m["method"] == "axo.elicitation.requested");
+    let id = &requested["params"]["id"];
+    let answer = json!({ "build": "target-only-in-form-answer" });
+    hub.ok(
+        "axo.elicitation.resolve",
+        json!({
+            "target": target, "elicitationId": id, "action": "accept", "content": answer
+        }),
+    );
+    assert_eq!(asker.join().unwrap().unwrap().unwrap()["content"], answer);
+    assert_eq!(
+        events.wait_for_type("elicitation.resolved"),
+        json!({
+            "type": "elicitation.resolved", "id": id, "sessionId": session, "action": "accept"
+        })
+    );
+    let resolved = hub.wait_for("the disposition before the content", |m| {
+        m["method"] == "axo.elicitation.resolved" || m["method"] == "axo.elicitation.formAnswer"
+    });
+    assert_eq!(resolved["method"], "axo.elicitation.resolved");
+    assert_eq!(
+        resolved["params"],
+        json!({ "id": id, "sessionId": session, "action": "accept" })
+    );
+    let form = hub.wait_for("the form answer", |m| {
+        m["method"] == "axo.elicitation.formAnswer"
+    });
+    assert_eq!(
+        form["params"],
+        json!({ "id": id, "sessionId": session, "content": answer })
+    );
+    assert!(!axod.log().contains("target-only-in-form-answer"));
+}
+
+#[test]
+fn an_untimed_mcp_wait_ends_with_its_relay_socket() {
+    let hub = FakeHub::start();
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let session = axod.new_session()["id"].clone();
+    let mut events = axod.subscribe(json!({ "includeTerminalOutput": false }));
+    let call = hub.begin_call(
+        "axo.remote.mcp",
+        json!({
+            "target": target, "accountId": ACCOUNT_ID, "clientId": "fixture", "access": "all",
+            "frame": { "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "elicitation_create",
+                "arguments": { "sessionId": session, "message": "Deploy?", "timeoutMs": 0 }
+            }}
+        }),
+    );
+    let requested = hub.wait_for("the question", |message| {
+        message["method"] == "axo.elicitation.requested" || message["id"] == call
+    });
+    assert_eq!(
+        requested["params"]["expiresAt"], 253_402_300_799_999_u64,
+        "{requested}"
+    );
+    hub.drop_socket();
+    let resolved = events.wait_for_type("elicitation.resolved");
+    assert_eq!(resolved["id"], requested["params"]["id"]);
+    assert_eq!(resolved["action"], "cancel");
+    assert_eq!(
+        axod.ok("axo.elicitation.list", json!({}))["elicitations"],
+        json!([])
+    );
+}
+
 const FORK_METHOD: &str = "axo.remote.session.fork";
 const BRANCH_METHOD: &str = "axo.remote.session.branch";
 const HISTORY: &str =

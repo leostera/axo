@@ -382,6 +382,21 @@ pub struct ReplySender {
 }
 
 impl ReplySender {
+    /// Requests on this socket cannot be answered on a later one. Let waiting handlers
+    /// withdraw their questions on disconnect while other handlers finish normally.
+    pub(crate) async fn with_cancellation<F: std::future::Future>(&self, request: F) -> F::Output {
+        let cancellation = axo_ipc::cancel::Cancellation::default();
+        let request = axo_ipc::cancel::scope(cancellation.clone(), request);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => result,
+            () = self.tx.closed() => {
+                cancellation.cancel();
+                request.await
+            }
+        }
+    }
+
     pub fn reply(&self, id: &Value, outcome: Result<Value, MethodError>) {
         let text = match outcome {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),

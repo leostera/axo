@@ -165,6 +165,25 @@ fn an_agent_can_wait_on_several_questions_at_once() {
 }
 
 #[test]
+fn untimed_mcp_question_is_withdrawn_when_the_session_closes() {
+    let axod = Axod::start();
+    let session = axod.new_session()["id"].clone();
+    let socket = axod.socket();
+    let params = json!({
+        "tool": "elicitation_create",
+        "arguments": { "sessionId": session, "message": "Go?", "timeoutMs": 0 }
+    });
+    let asking = thread::spawn(move || support::call(&socket, "axo.mcp.protocol.call", params));
+    let question = axod.wait_for("open-ended request", || pending(&axod).pop());
+    assert_eq!(question["expiresAt"], 253_402_300_799_999_u64);
+    axod.ok("axo.session.close", json!({ "sessionId": session }));
+    let reply = asking.join().unwrap().unwrap().unwrap();
+    assert_eq!(reply["structuredContent"]["id"], question["id"]);
+    assert_eq!(reply["structuredContent"]["action"], "cancel");
+    assert!(pending(&axod).is_empty());
+}
+
+#[test]
 fn an_asker_that_goes_away_withdraws_its_question() {
     let axod = Axod::start();
     let session = axod.new_session()["id"].clone();
@@ -177,10 +196,14 @@ fn an_asker_that_goes_away_withdraws_its_question() {
         writeln!(
             stream,
             "{}",
-            json!({ "jsonrpc": "2.0", "id": 1, "method": "axo.elicitation.request", "params": { "sessionId": session, "message": "Go?" } })
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "axo.elicitation.request", "params": { "sessionId": session, "message": "Go?", "timeoutMs": 0 } })
         )
         .unwrap();
-        events.wait_for_type("elicitation.requested");
+        let requested = events.wait_for_type("elicitation.requested");
+        assert_eq!(
+            requested["elicitation"]["expiresAt"],
+            253_402_300_799_999_u64
+        );
         // The asker hangs up.
     }
     let resolved = events.wait_for_type("elicitation.resolved");

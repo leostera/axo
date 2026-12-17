@@ -240,11 +240,15 @@ pub fn managed_agent_tool_declarations() -> Vec<Value> {
         tool_decl("elicitation_create", "Ask the human a confirmation, structured form, or HTTPS URL prompt.", json!({
             "message": { "type": "string", "minLength": 1, "maxLength": 4000 },
             "mode": { "type": "string", "enum": ["form", "url"] },
-            "requestedSchema": { "type": "object" },
+            "requestedSchema": { "type": "object", "description": "Flat form schema. Use a string enum for one choice or an array of string enum items for multiple choices." },
             "url": { "type": "string" },
             "title": { "type": "string" },
             "sessionId": { "type": "string" },
-            "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 300000 }
+            "timeoutMs": {
+                "type": "integer",
+                "description": "Wait up to 300000 ms by default. Set 0 to wait until answered or cancelled.",
+                "anyOf": [{ "const": 0 }, { "minimum": 1000, "maximum": axo_protocol::elicitation::TIMEOUT_MS }]
+            }
         }), &["message"], false, false),
     ]
 }

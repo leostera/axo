@@ -52,6 +52,7 @@ import {
   TERMINAL_RESOURCE_TEMPLATE,
   TERMINALS_PROTOCOL_ID,
   TIMERS_PROTOCOL_ID,
+  elicitationDeadlineMs,
   fleetProtocolToolDefinitions,
   handleFleetProtocolToolCall,
   handleTerminalResourceRead,
@@ -1843,6 +1844,8 @@ function unauthorizedWithMetadata(response: Response, metadataUrl: string): Resp
 }
 
 function computeDeadlineMs(body: JsonRpcRequest): number {
+  if (body.method === "tools/call" && isRecord(body.params) && body.params.name === "elicitation_create"
+    && isRecord(body.params.arguments)) return elicitationDeadlineMs(body.params.arguments);
   if (
     body.method === "tools/call" &&
     isRecord(body.params) &&

@@ -25,9 +25,9 @@ use axo_ipc::{Only, TypedMethods};
 use axo_protocol::elicitation::{
     Asker, BAD_INPUT, Elicitation, ElicitationAction, ElicitationAnswer, ElicitationContent,
     ElicitationKind, ElicitationOutcome, FormRequest, InputRequest, MAX_INPUT_CHARS,
-    MAX_MESSAGE_CHARS, MAX_PENDING, NOT_A_PERSON, NOT_A_TOOL, NOT_PENDING, Pending as Listed,
-    Reply, RequestElicitation, ResolveElicitation, Resolved, TIMEOUT_MS, UrlRequest,
-    validate_elicitation_url, validate_form_content, validate_requested_schema,
+    MAX_MESSAGE_CHARS, MAX_PENDING, NO_EXPIRY, NOT_A_PERSON, NOT_A_TOOL, NOT_PENDING,
+    Pending as Listed, Reply, RequestElicitation, ResolveElicitation, Resolved, TIMEOUT_MS,
+    UrlRequest, validate_elicitation_url, validate_form_content, validate_requested_schema,
 };
 use axo_protocol::rpc::MethodError;
 #[cfg(unix)]
@@ -177,17 +177,24 @@ pub struct Questions {
 }
 
 impl Questions {
-    /// Asks the person and waits for their answer, at most `timeout`. Ends as `Cancel` when nobody
-    /// answers in time.
+    /// Only agent questions may opt out of the deadline. Computer-use gates stay time bounded.
     pub async fn request(
         &self,
         host: &dyn QuestionsHost,
         request: RequestElicitation,
-        timeout: Duration,
     ) -> Result<ElicitationOutcome, RpcError> {
         if !host.has_session(request.session_id) {
             return Err(invalid(format!("no open Session {}", request.session_id)));
         }
+        let timeout = match request.timeout_ms {
+            Some(_) if request.asked_by != Asker::Agent => {
+                return Err(invalid("only agent questions can set timeoutMs".into()));
+            }
+            Some(0) => None,
+            ms => Some(Duration::from_millis(
+                ms.unwrap_or(TIMEOUT_MS).clamp(1_000, TIMEOUT_MS),
+            )),
+        };
         if request.requested_schema.is_some() && request.url.is_some() {
             return Err(invalid(
                 "elicitation cannot specify both requestedSchema and url".into(),
@@ -250,7 +257,15 @@ impl Questions {
         timeout: Duration,
     ) -> Result<Answer, RpcError> {
         self.ask_payload(
-            host, session_id, None, message, asked_by, input, None, None, timeout,
+            host,
+            session_id,
+            None,
+            message,
+            asked_by,
+            input,
+            None,
+            None,
+            Some(timeout),
         )
         .await
     }
@@ -266,7 +281,7 @@ impl Questions {
         input: Option<InputRequest>,
         form: Option<FormRequest>,
         url: Option<UrlRequest>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<Answer, RpcError> {
         let title = title.map(str::trim);
         if title.is_some_and(|title| {
@@ -305,7 +320,7 @@ impl Questions {
             form,
             url,
             created_at: now,
-            expires_at: expiry(now, timeout),
+            expires_at: timeout.map_or(NO_EXPIRY, |duration| expiry(now, duration)),
         };
         let id = elicitation.id.clone();
         // The asker gave up before its question was asked: nobody sees it (RFD0034).
@@ -342,19 +357,30 @@ impl Questions {
             id: id.clone(),
         };
         host.publish(Event::ElicitationRequested { elicitation });
+        // Closing a Session also cancels its open-ended requests. Cover a close that raced
+        // between the initial session check and inserting this request.
+        if timeout.is_none() && !host.has_session(session_id) {
+            self.cancel(host, &id);
+        }
+        let deadline = async {
+            match timeout {
+                Some(duration) => tokio::time::sleep(duration).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         // Nobody answered in time, or the asker gave up (its connection closed): withdrawn.
         let withdrawn = tokio::select! {
             settled = &mut answer => match settled {
                 Ok(settled) => return Ok(Answer::to(id, settled)),
                 Err(_) => "expired",
             },
-            () = tokio::time::sleep(timeout) => "expired",
+            () = deadline => "expired",
             () = cancellation.cancelled() => "asker_gone",
         };
         let settled = match self.pending.settle(&id, ElicitationAction::Cancel) {
             Some(elicitation) => {
                 log::info!("event=elicitation.withdrawn id={id} reason={withdrawn}");
-                publish_resolved(host, &elicitation, ElicitationAction::Cancel);
+                publish_resolved(host, &elicitation, ElicitationAction::Cancel, None);
                 Settled::cancelled()
             }
             // An answer won the race: it is already sent.
@@ -422,6 +448,11 @@ impl Questions {
             // A Decline needs nothing, and any bare answer settles cleanly.
             _ => (None, None),
         };
+        // Only a validated, accepted Form yields content. Sealed inputs stay on this host.
+        let form_content = content
+            .as_ref()
+            .filter(|_| asked.asked_by == Asker::Agent)
+            .cloned();
         let elicitation = self
             .pending
             .settle_with(
@@ -433,7 +464,7 @@ impl Questions {
                 },
             )
             .ok_or_else(not_pending)?;
-        publish_resolved(host, &elicitation, action);
+        publish_resolved(host, &elicitation, action, form_content);
         Ok(())
     }
 
@@ -463,7 +494,7 @@ impl Questions {
             return Err(refused());
         }
         let settled = self.pending.settle(id, action).ok_or_else(refused)?;
-        publish_resolved(host, &settled, action);
+        publish_resolved(host, &settled, action, None);
         Ok(())
     }
 
@@ -473,8 +504,25 @@ impl Questions {
         let Some(elicitation) = self.pending.settle(id, ElicitationAction::Cancel) else {
             return false;
         };
-        publish_resolved(host, &elicitation, ElicitationAction::Cancel);
+        publish_resolved(host, &elicitation, ElicitationAction::Cancel, None);
         true
+    }
+
+    /// An agent's unlimited wait ends with the Session it belongs to, even if a remote
+    /// caller is still connected. Collect ids first so publishing never holds the lock.
+    pub fn close_session(&self, host: &dyn QuestionsHost, session_id: SessionId) {
+        let ids: Vec<_> = self
+            .pending
+            .lock()
+            .values()
+            .filter(|p| {
+                p.elicitation.session_id == session_id && p.elicitation.expires_at == NO_EXPIRY
+            })
+            .map(|p| p.elicitation.id.clone())
+            .collect();
+        for id in ids {
+            self.cancel(host, &id);
+        }
     }
 
     /// The questions waiting, oldest first.
@@ -551,7 +599,7 @@ struct PendingQuestion<'a> {
 impl Drop for PendingQuestion<'_> {
     fn drop(&mut self) {
         if let Some(elicitation) = self.pending.settle(&self.id, ElicitationAction::Cancel) {
-            publish_resolved(self.host, &elicitation, ElicitationAction::Cancel);
+            publish_resolved(self.host, &elicitation, ElicitationAction::Cancel, None);
         }
     }
 }
@@ -560,7 +608,12 @@ fn publish_resolved(
     host: &dyn QuestionsHost,
     elicitation: &Elicitation,
     action: ElicitationAction,
+    form_content: Option<ElicitationContent>,
 ) {
+    debug_assert!(
+        form_content.is_none()
+            || (elicitation.kind == ElicitationKind::Form && action == ElicitationAction::Accept)
+    );
     log::info!(
         "event=elicitation.resolved id={} outcome={}",
         elicitation.id,
@@ -574,6 +627,8 @@ fn publish_resolved(
         id: elicitation.id.clone(),
         session_id: elicitation.session_id,
         action,
+        #[cfg(unix)]
+        form_content: form_content.map(axo_protocol::elicitation::RelayFormAnswer),
     });
 }
 
@@ -616,9 +671,7 @@ impl Extension for QuestionsExtension {
                         }
                         .admit(method::ELICITATION_REQUEST)?;
                     }
-                    questions
-                        .request(host.as_ref(), request, Duration::from_millis(TIMEOUT_MS))
-                        .await
+                    questions.request(host.as_ref(), request).await
                 }
             },
         );
@@ -758,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn a_question_that_waits_for_ever_expires_at_the_end_of_time_not_before_it_was_asked() {
+    fn a_large_finite_timeout_cannot_wrap_backwards() {
         assert_eq!(expiry(1_000, Duration::from_millis(500)), 1_500);
         assert_eq!(expiry(1_000, Duration::MAX), u64::MAX);
         assert_eq!(expiry(1_000, Duration::from_millis(u64::MAX)), u64::MAX);
@@ -950,6 +1003,8 @@ mod tests {
                 events.last(),
                 Some(Event::ElicitationResolved {
                     action: ElicitationAction::Accept,
+                    #[cfg(unix)]
+                    form_content: None,
                     ..
                 })
             ),
@@ -974,17 +1029,18 @@ mod tests {
                     RequestElicitation {
                         session_id: SessionId::from_u128(1),
                         title: Some("Release approval".into()),
+                        timeout_ms: Some(10_000),
                         message: "Deploy the relay only? No mail or billing changes.".into(),
                         asked_by: Asker::Agent,
                         requested_schema: None,
                         url: None,
                     },
-                    Duration::from_secs(10),
                 )
                 .await
         });
         let id = first_pending(&shared.0).await;
         let question = shared.0.pending().pop().unwrap();
+        assert_eq!(question.expires_at - question.created_at, 10_000);
         assert_eq!(question.title.as_deref(), Some("Release approval"));
         assert_eq!(
             question.message,
@@ -1021,12 +1077,12 @@ mod tests {
                     RequestElicitation {
                         session_id: SessionId::from_u128(1),
                         title: Some(title),
+                        timeout_ms: None,
                         message: "Proceed?".into(),
                         asked_by: Asker::Agent,
                         requested_schema: None,
                         url: None,
                     },
-                    Duration::from_secs(1),
                 )
                 .await;
             assert!(outcome.is_err());
@@ -1281,12 +1337,12 @@ mod tests {
                     RequestElicitation {
                         session_id: SessionId::from_u128(1),
                         title: Some("Deploy options".into()),
+                        timeout_ms: Some(10_000),
                         message: "Choose deployment target".into(),
                         asked_by: Asker::Agent,
                         requested_schema: Some(schema),
                         url: None,
                     },
-                    Duration::from_secs(10),
                 )
                 .await
         });
@@ -1325,6 +1381,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, BAD_INPUT);
         assert_eq!(shared.0.pending().len(), 1);
+        assert_eq!(
+            shared.1.events.lock().unwrap().len(),
+            1,
+            "no invalid answer was published"
+        );
 
         // Valid content settles and is returned to the caller.
         let good = serde_json::from_value::<ElicitationContent>(serde_json::json!({
@@ -1344,6 +1405,66 @@ mod tests {
         let outcome = task.await.unwrap().unwrap();
         assert_eq!(outcome.action, ElicitationAction::Accept);
         assert_eq!(outcome.content, Some(good));
+        let events = shared.1.events.lock().unwrap();
+        let resolved = events.last().unwrap();
+        assert!(!format!("{resolved:?}").contains("staging"));
+        assert_eq!(
+            serde_json::to_value(resolved).unwrap(),
+            serde_json::json!({
+                "type": "elicitation.resolved", "id": id, "sessionId": SessionId::from_u128(1),
+                "action": "accept"
+            })
+        );
+    }
+
+    #[test]
+    fn an_unlimited_multi_select_works_without_a_timer_driver() {
+        // A sleep, even one scheduled for the distant future, would panic on this runtime.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let questions = Questions::default();
+            let host = Host::default();
+            let request = RequestElicitation {
+                session_id: SessionId::from_u128(1),
+                title: None,
+                message: "Which regions?".into(),
+                asked_by: Asker::Agent,
+                requested_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "regions": { "type": "array", "minItems": 1, "items": { "enum": ["eu", "us"] } }
+                    },
+                    "required": ["regions"]
+                })),
+                url: None,
+                timeout_ms: Some(0),
+            };
+            let answer = questions.request(&host, request);
+            tokio::pin!(answer);
+            tokio::select! {
+                biased;
+                result = &mut answer => panic!("settled before an answer: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            let pending = questions.pending().pop().unwrap();
+            assert_eq!(pending.expires_at, NO_EXPIRY);
+            questions.close_session(&host, SessionId::from_u128(2));
+            let accept = |content| {
+                questions.resolve(&host, &pending.id, ElicitationAnswer::Accept, Reply::Content(content))
+            };
+            let regions = |choices| {
+                serde_json::from_value::<ElicitationContent>(serde_json::json!({ "regions": choices })).unwrap()
+            };
+            assert_eq!(accept(regions(["eu", "eu"])).unwrap_err().code, BAD_INPUT);
+            let content = regions(["eu", "us"]);
+            accept(content.clone()).unwrap();
+            let outcome = answer.await.unwrap();
+            assert_eq!(outcome.action, ElicitationAction::Accept);
+            assert_eq!(outcome.content, Some(content));
+            assert!(questions.pending().is_empty());
+        });
     }
 
     #[tokio::test]
@@ -1357,12 +1478,12 @@ mod tests {
                 RequestElicitation {
                     session_id: SessionId::from_u128(1),
                     title: None,
+                    timeout_ms: None,
                     message: "Sign in".into(),
                     asked_by: Asker::Agent,
                     requested_schema: None,
                     url: Some("javascript:alert(1)".into()),
                 },
-                Duration::from_secs(1),
             )
             .await;
         assert!(rejected.is_err());
@@ -1376,12 +1497,12 @@ mod tests {
                     RequestElicitation {
                         session_id: SessionId::from_u128(1),
                         title: Some("Connect GitHub".into()),
+                        timeout_ms: Some(10_000),
                         message: "Open GitHub OAuth to connect your account.".into(),
                         asked_by: Asker::Agent,
                         requested_schema: None,
                         url: Some("https://github.com/login/oauth/authorize".into()),
                     },
-                    Duration::from_secs(10),
                 )
                 .await
         });
@@ -1411,5 +1532,13 @@ mod tests {
         let outcome = task.await.unwrap().unwrap();
         assert_eq!(outcome.action, ElicitationAction::Accept);
         assert_eq!(outcome.content, None);
+        #[cfg(unix)]
+        assert!(matches!(
+            shared.1.events.lock().unwrap().last(),
+            Some(Event::ElicitationResolved {
+                form_content: None,
+                ..
+            })
+        ));
     }
 }

@@ -4,6 +4,7 @@ import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRe
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
+import type { ElicitationHistory, ElicitationHistoryRequest } from "@axo/protocol";
 import { ChatCache, type ChatSnapshot } from "./cache.ts";
 import type {
   AccountEvents,
@@ -147,6 +148,7 @@ export interface AccountLink {
   renameHost(hostId: string, name: string): Promise<string>;
   open(request: OpenRequest): Promise<ClientOpenResult>;
   queue?(request: QueueRequest): Promise<QueueSnapshot>;
+  elicitationHistory?(request: ElicitationHistoryRequest): Promise<ElicitationHistory>;
   branches?(request: BranchRequest): Promise<BranchSnapshot>;
   projects?(request: ProjectRequest): Promise<ProjectSnapshot>;
   projectUsage?(request: ProjectUsageRequest): Promise<ProjectUsageResult>;
@@ -470,6 +472,8 @@ export type BranchFocus = { cursor: number; offset?: number } | { cursor: "end";
 interface OpenChat {
   hostId: string;
   sessionId: string;
+  answers?: ElicitationHistory;
+  readingAnswers?: object;
   queue?: { revision: number; items: readonly FollowUp[] };
   /** Includes revisions already announced while a snapshot is still on the wire. */
   queueRevision: number;
@@ -956,10 +960,16 @@ export class ChatWorkbench {
         if (!this.asked.has(elicitation.id)) this.asked.set(elicitation.id, { hostId, elicitation, answering: null });
         this.changed();
       }),
-      elicitationResolved: mine((_hostId, resolved) => {
+      elicitationResolved: mine((hostId, resolved) => {
         const known = this.asked.get(resolved.id);
-        if (known) this.settledQuestions.set(resolved.id, known.elicitation.expiresAt);
+        // The relay also dismisses prompts as cancelled on disconnect. A waiting
+        // daemon can replay those on reconnect. Only fence real answers.
+        if (known && resolved.action !== "cancel")
+          this.settledQuestions.set(resolved.id, Math.min(known.elicitation.expiresAt, Date.now() + 86_400_000));
         if (this.asked.delete(resolved.id)) this.changed();
+        // The host can confirm the selected form values after the initial settlement.
+        const opened = this.opened;
+        if (opened?.hostId === hostId && opened.sessionId === resolved.sessionId) void this.readAnswers(opened);
       }),
       closed: mine(error => this.connectionLost(error)),
     }).then(connection => {
@@ -1520,6 +1530,7 @@ export class ChatWorkbench {
       });
       chat.feed.restoreHistory(chat.transcript, chat.feedPending);
       chat.history = { kind: "loaded", records: chat.transcript!.records.length, hasOlder: chat.older !== null };
+      void this.readAnswers(opened);
       this.evictInactiveChats();
     } catch (error) {
       if (chat.openRequest !== request && chat.openRequest !== null) return;
@@ -2733,6 +2744,47 @@ export class ChatWorkbench {
         : code === -32602 ? "Pi does not have that model." : `Could not switch the model: ${describe(error)}`;
       this.changed();
       return false;
+    }
+  }
+
+  /** Personal answers stay with the open session, outside the shared and cached transcript. */
+  get answers(): ElicitationHistory | undefined {
+    const opened = this.opened;
+    if (this.selection?.kind === "chat" && opened?.sessionId === this.selection.sessionId
+      && opened.hostId === this.openHostId) return opened.answers;
+  }
+
+  loadEarlierAnswers(): void {
+    const opened = this.opened;
+    if (opened && !opened.readingAnswers && opened.answers?.before) void this.readAnswers(opened, opened.answers.before);
+  }
+
+  private async readAnswers(opened: OpenChat, before?: number): Promise<void> {
+    const connection = this.connection;
+    if (!connection?.elicitationHistory || this.opened !== opened) return;
+    const { hostId, sessionId } = opened;
+    const read = opened.readingAnswers = {};
+    try {
+      const page = await connection.elicitationHistory({ hostId, sessionId, before });
+      if (this.opened !== opened || opened.readingAnswers !== read || this.connection !== connection) return;
+      const existing = opened.answers;
+      if (!existing && !page.entries.length) return;
+      const incoming = page.entries.filter(entry => entry.question.sessionId === sessionId);
+      const ids = new Set(incoming.map(entry => entry.question.id));
+      const retained = existing?.entries.filter(entry => !ids.has(entry.question.id)) ?? [];
+      // A newer page replaces repeated answers (including late form content). Keep any
+      // older pages the reader already requested when the two ranges overlap.
+      const overlap = existing && retained.length < existing.entries.length;
+      opened.answers = before ? { entries: [...incoming, ...retained], before: page.before }
+        : overlap ? { entries: [...retained, ...incoming], before: existing.before }
+        : { entries: incoming, before: page.before };
+      this.changed(false);
+    } catch (error) {
+      if (this.opened !== opened || opened.readingAnswers !== read || this.connection !== connection) return;
+      if (error instanceof AxoRpcError && error.code === -32601) return;
+      this.report(`Could not load earlier answers. ${describe(error)}`);
+    } finally {
+      if (opened.readingAnswers === read) opened.readingAnswers = undefined;
     }
   }
 

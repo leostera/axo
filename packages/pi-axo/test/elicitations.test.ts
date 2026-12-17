@@ -33,6 +33,18 @@ test("yes and no settle exactly the displayed request, once", async () => {
   }
 });
 
+test("an open-ended prompt stays answerable after the normal timeout", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const f = fixture(), q = { ...request(), expiresAt: 253_402_300_799_999 };
+  assert.equal(f.controller.present(q, context, () => true), "shown");
+  t.mock.timers.tick(3_600_000);
+  assert.equal(f.shown[0].signal.aborted, false);
+  f.shown[0].choose("accept");
+  await tick();
+  assert.deepEqual(f.answers, [{ id: q.id, action: "accept" }]);
+  f.controller.close();
+});
+
 test("remote resolution, expiry, identity changes, disconnect and shutdown cannot become Yes", async () => {
   for (const end of ["dismiss", "expire", "identity", "disconnect", "shutdown"]) {
     const f = fixture(), q = request();

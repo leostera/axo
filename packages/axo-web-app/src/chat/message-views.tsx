@@ -1,4 +1,4 @@
-import { createContext, lazy, memo, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, Fragment, lazy, memo, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { inlineSpans, parseMarkdown, type InlineSpan, type MarkdownBlock } from "./markdown.ts";
 import { canAnswerQuestionHere, type ChatMessage, type ChatQuestion } from "./transcript.ts";
 import { type AskedQuestion, type WaitingPrompt } from "./workbench.ts";
@@ -11,7 +11,8 @@ import { WidgetFrame } from "./widget-frame.tsx";
 import { webviewRoute } from "@axo/protocol";
 import type { ToolGroupPlace } from "./tool-groups.ts";
 import { noteRender } from "./render-count.ts";
-import type { ElicitationContent, InputFieldKind, McpFormProperty } from "@axo/protocol";
+import type { ElicitationContent, ElicitationHistoryEntry, InputFieldKind, McpFormProperty } from "@axo/protocol";
+import "./elicitation-history.css";
 
 // Most chats contain no equations. Load the typesetter and its local fonts on first use.
 const Typeset = lazy(() => import("./typeset.tsx").catch(() => ({ default: ({ source }: { source: string }) => <>{source}</> })));
@@ -421,6 +422,57 @@ function enumOptionsOf(prop: McpFormProperty): Array<{ value: string; label: str
     }
   }
   return null;
+}
+
+function answerSummary({ question, action }: ElicitationHistoryEntry): string {
+  if (action === "cancel") return "Cancelled";
+  if (question.kind === "confirm") return action === "accept" ? "Yes" : "No";
+  if (action === "decline") return "Declined";
+  if (question.kind === "input") return "Sent privately";
+  if (question.kind === "url") return "Done";
+  return "Submitted";
+}
+
+function FormAnswer({ property, value }: { property: McpFormProperty; value: ElicitationContent[string] }) {
+  if (typeof value === "boolean") return <>{value ? "Yes" : "No"}</>;
+  const options = enumOptionsOf(property) ?? [];
+  const selected = Array.isArray(value) ? value : [String(value)];
+  const others = options.filter(option => !selected.includes(option.value));
+  return <>
+    <span>{selected.length === 0 ? "None" : selected.map((item, index) => (
+      <Fragment key={item}>{index > 0 && ", "}<bdi>{options.find(option => option.value === item)?.label || item}</bdi></Fragment>
+    ))}</span>
+    {others.length > 0 && <details aria-label={property.title}>
+      <summary>Other choices</summary>
+      <ul>{others.map(option => <li key={option.value}>{option.label || option.value}</li>)}</ul>
+    </details>}
+  </>;
+}
+
+/** Completed requests are plain transcript text. Only accepted form fields can carry answers. */
+export function ElicitationHistoryRow({ entry }: { entry: ElicitationHistoryEntry }) {
+  const { question, action, content } = entry;
+  const fields = question.kind === "form" && question.form && action === "accept" && content
+    ? Object.entries(question.form.requestedSchema.properties).filter(([key]) => Object.hasOwn(content, key))
+    : [];
+  return (
+    <div className="elicitation-history" role="group" aria-label={action === "cancel" ? "Cancelled question" : "Answered question"}>
+      {question.askedBy === "computerUse" && <small>Mac action</small>}
+      {question.title && question.title !== question.message && <strong>{question.title}</strong>}
+      <p>{question.message}</p>
+      <dl aria-label={fields.length > 0 ? "Your answer" : undefined}>
+        {fields.length > 0 && content ? fields.map(([key, property]) => (
+          <Fragment key={key}>
+            <dt>{property.title || key}</dt>
+            <dd><FormAnswer property={property} value={content[key]} /></dd>
+          </Fragment>
+        )) : <>
+          <dt>{action === "cancel" ? "Status" : "Your answer"}</dt>
+          <dd>{answerSummary(entry)}</dd>
+        </>}
+      </dl>
+    </div>
+  );
 }
 
 /** Standard MCP form-mode elicitation card (`requestedSchema` flat primitive fields). */

@@ -80,7 +80,7 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 15;
+const HOST_STEPS = 16;
 const SESSION_STEPS = 7;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
@@ -106,6 +106,14 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.ok(hasTable(h, "AxoHostDO", "settled_requests"));
   assert.ok(hasTable(h, "AxoHostDO", "inbox_drain"));
   assert.ok(hasTable(h, "AxoHostDO", "session_queues"));
+  assert.ok(hasTable(h, "AxoHostDO", "elicitation_history"));
+
+  await h.restart(() => {
+    objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=15; DROP TABLE elicitation_history", true);
+  });
+  daemon = await connectHost(h, session, host);
+  assert.ok(hasTable(h, "AxoHostDO", "elicitation_history"));
+  daemon.close();
 
   // A step 14 host has live queues and history but no saved versions.
   await h.restart(() => {

@@ -7,7 +7,9 @@ import {
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_ERRORS,
+  ELICITATION_HISTORY_METHOD,
   ELICITATION_METHODS,
+  elicitationHistoryRequestSchema,
   CLIENT_REASSEMBLY,
   FRAGMENT_METHOD,
   DISCARD_METHOD,
@@ -37,6 +39,7 @@ import {
   type ClientRecord,
   type ClientSession,
   type Elicitation,
+  type ElicitationHistoryRequest,
   type QueueRequest,
   type Reply,
 } from "@axo/protocol";
@@ -119,6 +122,7 @@ export interface HostClientsHost {
   read(sessionId: string, request: ReadRequest): Promise<ReadResult>;
   progress(sessionId: string): Array<{ slot: string; snapshot: unknown }>;
   elicitations(): Elicitation[];
+  elicitationHistory?(params: ElicitationHistoryRequest): Promise<HostCommandOutcome>;
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
   branchRequest?(params: BranchRequest): Promise<HostCommandOutcome>;
   queueRequest?(params: QueueRequest): Promise<HostCommandOutcome>;
@@ -473,6 +477,15 @@ export class HostClients {
         }
         case CLIENT_METHODS.command:
           return { reply: await this.command(hostId, id, call.params) };
+        case ELICITATION_HISTORY_METHOD: {
+          if (!peer.person || peer.signIn?.kind !== "session")
+            return { reply: failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can read question history") };
+          const params = elicitationHistoryRequestSchema.safeParse(call.params);
+          if (!params.success || params.data.hostId !== hostId) return { reply: failure(id, -32602, "Invalid params") };
+          if (!this.host.elicitationHistory) return { reply: failure(id, -32601, "Method not found") };
+          const outcome = await this.host.elicitationHistory(params.data);
+          return { reply: "error" in outcome ? failure(id, outcome.error.code, outcome.error.message) : success(id, outcome.result) };
+        }
         case ELICITATION_METHODS.resolve:
           return { reply: await this.resolve(peer, hostId, id, call.params) };
         default:

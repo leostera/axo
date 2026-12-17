@@ -109,6 +109,7 @@ test("an agent's question reaches the person's phone, their answer returns to th
     assert.equal(shown[0]!.hostId, host.hostId);
     assert.equal(elicitation.sessionId, sessionId);
     assert.equal(elicitation.message, "Delete the branch feat/old-ui?");
+    assert.equal(elicitation.expiresAt - elicitation.createdAt, 300_000);
     assert.equal(elicitation.askedBy, "agent");
     assert.deepEqual(((await localCall(socketPath, "axo.elicitation.list")) as { elicitations: Elicitation[] }).elicitations.map((e) => e.id), [elicitation.id]);
 
@@ -145,6 +146,7 @@ test("an agent's question reaches the person's phone, their answer returns to th
       name: "elicitation_create",
       arguments: {
         sessionId: fleetSessionId,
+        timeoutMs: 0,
         mode: "form",
         title: "Deploy details",
         message: "Confirm release metadata",
@@ -153,6 +155,9 @@ test("an agent's question reaches the person's phone, their answer returns to th
           properties: {
             device: { type: "string", title: "Device" },
             ready: { type: "boolean", title: "Ready?" },
+            targets: { type: "array", title: "Targets", items: { anyOf: [
+              { const: "test", title: "Test" }, { const: "prod", title: "Production" },
+            ] } },
           },
           required: ["device"],
         },
@@ -161,17 +166,22 @@ test("an agent's question reaches the person's phone, their answer returns to th
     const formShown = await waitFor("the form elicitation", 15_000, async () =>
       asked.find((entry) => entry.elicitation.kind === "form"), daemon);
     assert.equal(formShown.elicitation.title, "Deploy details");
-    await browser.resolveElicitation(host.hostId, formShown.elicitation.id, "accept", undefined, undefined, {
-      device: "web",
-      ready: true,
-    });
+    assert.equal(formShown.elicitation.expiresAt, 253_402_300_799_999);
+    const content = { device: "web", ready: true, targets: ["test", "prod"] };
+    await browser.resolveElicitation(host.hostId, formShown.elicitation.id, "accept", undefined, undefined, content);
     const formOutcome = await formCall;
     assert.equal(formOutcome.result?.isError, undefined);
     assert.deepEqual(formOutcome.result?.structuredContent, {
       id: formShown.elicitation.id,
       action: "accept",
-      content: { device: "web", ready: true },
+      content,
     });
+    const history = await phone.elicitationHistory({ hostId: host.hostId, sessionId });
+    assert.deepEqual(history.entries.map(entry => [entry.question.id, entry.action, entry.content]), [
+      [elicitation.id, "accept", undefined],
+      [next.elicitation.id, "decline", undefined],
+      [formShown.elicitation.id, "accept", content],
+    ]);
 
     // Tools ask; agents cannot approve. The answer to the agent's own question approves nothing:
     // `computer_act` rejects any bypass/approval field before anything runs.

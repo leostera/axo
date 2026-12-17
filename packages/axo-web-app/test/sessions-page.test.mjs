@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { test } from "node:test";
 import { chromePath, hostId, listed, now, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
@@ -212,6 +213,89 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     await nav.locator(".status-dot").waitFor({ state: "detached" });
     await nav.locator(".chat-row-marker .chat-row-age").waitFor();
     assert.equal(await row.locator(".spinner, .status-dot").count(), 0);
+  } finally { await app.close(); }
+});
+
+test("a session keeps the question and selected choices in place after an indefinite wait and reload", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const sessionId = sid(1);
+  const before = "The latest build passed all release checks.";
+  const after = "The build is signed and ready to distribute.";
+  const message = "Who should receive this build, and on which devices?";
+  const cloud = await startCloud(new Map([
+    [sessionId, [record(1, { role: "user", content: "Help me plan the next beta release." }), record(2, { role: "assistant", content: before })]],
+    [sid(2), [record(1, { role: "user", content: "Review the onboarding guide." })]],
+  ]), [listed(sessionId, "Beta release", 2), listed(sid(2), "Documentation", 1)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1180, height: 780 }, reducedMotion: "reduce" });
+    await page.clock.install();
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sessionId}`, { waitUntil: "networkidle" });
+    const transcript = page.getByTestId("transcript");
+    const form = transcript.getByRole("form", { name: "Beta rollout" });
+    const answer = transcript.getByRole("group", { name: "Answered question" });
+    await transcript.getByText(before, { exact: true }).waitFor();
+    await page.evaluate(() => {
+      const schedule = window.setTimeout;
+      window.oversizedTimers = [];
+      window.setTimeout = (fn, delay, ...args) => {
+        if (delay > 2 ** 31 - 1) window.oversizedTimers.push(delay);
+        return schedule(fn, delay, ...args);
+      };
+    });
+    cloud.ask({
+      id: sid(10), sessionId, askedBy: "agent", kind: "form", title: "Beta rollout", message,
+      // The host represents timeoutMs: 0 as a far-future expiry on the wire.
+      createdAt: Date.now(), expiresAt: 253_402_300_799_999,
+      form: { requestedSchema: { type: "object", required: ["audience", "devices"], properties: {
+        audience: { type: "string", title: "Audience", enum: ["staff", "all"], enumNames: ["Internal testers", "Public beta"] },
+        devices: { type: "array", title: "Devices", items: { anyOf: [
+          { const: "desktop", title: "Mac" }, { const: "phone", title: "iPhone" }, { const: "tablet", title: "iPad" },
+        ] } },
+      } } },
+    });
+    await form.waitFor();
+    await page.clock.fastForward(60 * 60_000);
+    await form.getByRole("combobox", { name: "Audience" }).selectOption({ label: "Internal testers" });
+    await form.getByRole("checkbox", { name: "Mac" }).check();
+    await form.getByRole("checkbox", { name: "iPhone" }).check();
+    // This record arrives after the question but before its resolution.
+    cloud.write(sessionId, { role: "assistant", content: after });
+    await transcript.getByText(after, { exact: true }).waitFor();
+    cloud.holdAnswers();
+    await form.getByRole("button", { name: "Submit" }).click();
+    await answer.getByText("Submitted", { exact: true }).waitFor();
+    assert.deepEqual(cloud.answers, [{ hostId, elicitationId: sid(10), action: "accept", content: { audience: "staff", devices: ["desktop", "phone"] } }]);
+    cloud.releaseAnswers();
+    const checkAnswer = async () => {
+      await answer.getByText("Internal testers", { exact: true }).waitFor();
+      assert.equal(await answer.count(), 1);
+      assert.equal(await form.count(), 0);
+      assert.equal(await answer.locator("button, input, select").count(), 0);
+      assert.deepEqual(await answer.locator("dt").allTextContents(), ["Audience", "Devices"]);
+      assert.deepEqual(await answer.locator("dd > span").allTextContents(), ["Internal testers", "Mac, iPhone"]);
+      const text = await transcript.innerText();
+      assert.ok(text.includes(before) && text.indexOf(before) < text.indexOf(message) && text.indexOf(message) < text.indexOf(after));
+    };
+    await checkAnswer();
+    assert.deepEqual(await page.evaluate(() => window.oversizedTimers), []);
+    const other = answer.getByText("iPad", { exact: true });
+    assert.equal(await other.isVisible(), false);
+    await answer.locator("details").filter({ hasText: "iPad" }).getByText("Other choices").click();
+    await other.waitFor();
+    await page.reload({ waitUntil: "networkidle" });
+    await checkAnswer();
+    const output = process.env.TEST_UNDECLARED_OUTPUTS_DIR;
+    if (output) await page.screenshot({ path: resolve(output, "answered.png") });
+
+    const nav = page.getByRole("navigation", { name: "Chats" });
+    await nav.getByText("Documentation", { exact: true }).click();
+    await transcript.getByText("Review the onboarding guide.", { exact: true }).waitFor();
+    assert.equal(await answer.count(), 0);
+    assert.equal(await transcript.getByText(message, { exact: true }).count(), 0);
+    await nav.getByText("Beta release", { exact: true }).click();
+    await checkAnswer();
   } finally { await app.close(); }
 });
 

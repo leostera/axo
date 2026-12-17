@@ -2821,6 +2821,22 @@ test("a consumed queue bubble disappears when its user row shows, even with more
   feed.dispose();
 });
 
+test("a waiting question can return after the relay dismisses it during a disconnect", async () => {
+  const account = new FakeAccount();
+  const { workbench } = await workbenchWith(account);
+  const question = { id: "6c4e2f0a-1b2c-4d3e-8f9a-0b1c2d3e4f71", sessionId: sid(1),
+    kind: "confirm" as const, message: "Continue?", createdAt: Date.now(), expiresAt: 253_402_300_799_999 };
+  account.events.elicitationRequested?.(hostId, question);
+  account.events.elicitationResolved?.(hostId, { id: question.id, sessionId: sid(1), action: "cancel" });
+  assert.equal(workbench.questions().length, 0);
+  account.events.elicitationRequested?.(hostId, question);
+  assert.equal(workbench.questions().length, 1);
+  account.events.elicitationResolved?.(hostId, { id: question.id, sessionId: sid(1), action: "accept" });
+  account.events.elicitationRequested?.(hostId, question);
+  assert.equal(workbench.questions().length, 0);
+  workbench.dispose();
+});
+
 test("Yes followed by Send waits for the answer and queues behind the approved run", async () => {
   const account = new FakeAccount();
   let release!: () => void;

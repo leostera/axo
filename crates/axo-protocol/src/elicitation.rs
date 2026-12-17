@@ -13,8 +13,10 @@ use crate::SessionId;
 pub const MAX_MESSAGE_CHARS: usize = 1_000;
 /// Pending at once on this Mac; more are refused until one settles.
 pub const MAX_PENDING: usize = 32;
-/// How long one waits for an answer before it is cancelled, in milliseconds.
+/// The default and longest finite wait for an agent's question, in milliseconds.
 pub const TIMEOUT_MS: u64 = 5 * 60_000;
+/// 9999-12-31T23:59:59.999Z. Older clients require a numeric expiry on every question.
+pub const NO_EXPIRY: u64 = 253_402_300_799_999;
 
 /// What the person is asked: yes or no, a structured MCP form, an out-of-band MCP URL, or sealed
 /// values for a window form on this Mac.
@@ -46,6 +48,18 @@ pub const MAX_URL_CHARS: usize = 2_048;
 
 /// A flat JSON object returned by an accepted MCP form-mode elicitation.
 pub type ElicitationContent = serde_json::Map<String, serde_json::Value>;
+
+/// Only the relay may put this on the wire, in a separate host-to-account notification.
+#[cfg(unix)]
+#[derive(Clone, PartialEq)]
+pub struct RelayFormAnswer(pub ElicitationContent);
+
+#[cfg(unix)]
+impl std::fmt::Debug for RelayFormAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayFormAnswer([redacted])")
+    }
+}
 
 /// Standard MCP form-mode elicitation request payload.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -192,6 +206,9 @@ impl From<ElicitationAnswer> for ElicitationAction {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestElicitation {
     pub session_id: SessionId,
+    /// Agent questions can wait until answered or withdrawn by specifying zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub message: String,

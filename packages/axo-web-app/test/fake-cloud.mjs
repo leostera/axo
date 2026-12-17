@@ -5,6 +5,7 @@ import { createServer as createNetServer } from "node:net";
 import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
+import { ELICITATION_HISTORY_METHOD, elicitationHistoryRequestSchema, elicitationHistorySchema } from "@axo/protocol";
 import { PROJECT_USAGE_METHOD, projectUsageRequestSchema, projectUsageResultSchema } from "@axo/protocol";
 import { PROJECTS_METHOD, PROJECTS_CHANGED, PROJECT_CONFLICT, projectRequestSchema, BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
@@ -77,10 +78,28 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     response.end(JSON.stringify({ error: "not here" }));
   });
   const requests = new Map();
+  const history = new Map();
   const answers = [];
   let holdAnswers = false;
   const answerReplies = [];
   const send = (method, params) => { for (const socket of sockets) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params })); };
+  function ask(elicitation) {
+    const { id, sessionId, kind, askedBy, title, message, form, createdAt } = elicitation;
+    if (!history.has(id) && (kind === "confirm" || kind === "form")) {
+      history.set(id, { question: { id, sessionId, kind, askedBy, title, message, form, createdAt },
+        epoch: 1, cursor: transcripts.get(sessionId)?.length ?? 0 });
+    }
+    requests.set(id, elicitation);
+    send("axo.elicitation.requested", { hostId, elicitation });
+  }
+  function settle(id, action = "cancel") {
+    const question = requests.get(id);
+    if (!question) return;
+    requests.delete(id);
+    const entry = history.get(id);
+    if (entry) Object.assign(entry, { action, answeredAt: Date.now() });
+    send("axo.elicitation.resolved", { hostId, id, sessionId: question.sessionId, action });
+  }
   // The queue belongs to the host, even when the last browser disconnects.
   const queues = new Map();
   const queueOf = sessionId => queues.get(sessionId) ?? { revision: 0, items: [] };
@@ -123,6 +142,11 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         reply({ hosts: listedHosts, sessions });
         for (const elicitation of requests.values()) socket.send(JSON.stringify({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation } }));
         return;
+      }
+      if (call.method === ELICITATION_HISTORY_METHOD) {
+        const request = elicitationHistoryRequestSchema.parse(call.params);
+        const entries = [...history.values()].filter(entry => entry.action && entry.question.sessionId === request.sessionId && request.hostId === hostId);
+        return reply(elicitationHistorySchema.parse({ entries }));
       }
       if (call.method === PROJECT_USAGE_METHOD) {
         const request = projectUsageRequestSchema.parse(call.params);
@@ -189,9 +213,16 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         answers.push(call.params);
         const question = requests.get(call.params.elicitationId);
         if (!question) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: -32011, message: "Already answered" } }));
-        requests.delete(question.id);
-        send("axo.elicitation.resolved", { hostId, id: question.id, sessionId: question.sessionId, action: call.params.action });
-        const done = () => reply({ resolved: true });
+        const { action, content } = call.params;
+        settle(question.id, action);
+        const done = () => {
+          // Host resolution may arrive before the winning form submission is acknowledged.
+          if (question.kind === "form" && action === "accept" && content) {
+            history.get(question.id).content = content;
+            send("axo.elicitation.resolved", { hostId, id: question.id, sessionId: question.sessionId, action });
+          }
+          reply({ resolved: true });
+        };
         if (holdAnswers) answerReplies.push(done); else done();
         return;
       }
@@ -243,13 +274,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     skipNextPromptReply() { skipPromptReply = true; },
     holdAnswers() { holdAnswers = true; },
     releaseAnswers() { holdAnswers = false; for (const reply of answerReplies.splice(0)) reply(); },
-    ask(elicitation) { requests.set(elicitation.id, elicitation); send("axo.elicitation.requested", { hostId, elicitation }); },
-    settle(id, action = "cancel") {
-      const question = requests.get(id);
-      if (!question) return;
-      requests.delete(id);
-      send("axo.elicitation.resolved", { hostId, id, sessionId: question.sessionId, action });
-    },
+    ask, settle,
     rejectNextModelChange() { rejectNextModel = true; },
     activity(sessionId, lastMessageAt) {
       const index = sessions.findIndex(session => session.sessionId === sessionId);

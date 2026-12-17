@@ -3,8 +3,7 @@ import { hostIdSchema, hostRefSchema, sessionIdSchema } from "./v1.ts";
 
 /**
  * Elicitations (RFD0029): an agent asks the person, and only the person answers. axod owns each
- * one; HostDO keeps the pending ones in memory and shows them to the account's people; an answer
- * comes from a signed-in web or iOS client, never from a Mac.
+ * one. HostDO keeps pending requests and a separate read-only history for signed-in people.
  */
 export const ELICITATION_METHODS = {
   /** `axod mcp` → axod, on `axod.sock`: asks, and waits for the outcome. */
@@ -21,7 +20,7 @@ export const ELICITATION_LIMITS = {
   messageChars: 1_000,
   /** Pending at once on one Mac; more are refused until one settles. */
   pendingPerHost: 32,
-  /** How long one waits for an answer before it is cancelled. */
+  /** Default timeout. Agent questions can opt out with timeoutMs: 0. */
   timeoutMs: 5 * 60_000,
   /** Standard MCP form-mode limits. */
   maxFormProperties: 16,
@@ -245,6 +244,32 @@ export const elicitationResolvedSchema = z.object({
   action: elicitationOutcomeSchema,
 }).strict();
 export type ElicitationResolved = z.infer<typeof elicitationResolvedSchema>;
+
+/** A person's read-only history, separate from live requests and transcript records. */
+export const ELICITATION_HISTORY_METHOD = "axo.client.elicitations.history";
+const before = z.number().int().positive().optional();
+export const elicitationHistoryRequestSchema = z.object({
+  hostId: hostIdSchema, sessionId: sessionIdSchema, before,
+}).strict();
+export const elicitationHistoryEntrySchema = z.object({
+  question: elicitationSchema.pick({
+    id: true, sessionId: true, kind: true, message: true, title: true,
+    askedBy: true, form: true, createdAt: true,
+  }),
+  action: elicitationOutcomeSchema,
+  content: elicitationContentSchema.optional(),
+  /** The transcript position when the host asked. Cursor zero precedes the first record. */
+  epoch: z.number().int().positive(),
+  cursor: z.number().int().nonnegative(),
+  answeredAt: z.number().int().nonnegative(),
+}).strict();
+/** Oldest first within a page. Pass the opaque before token to read the preceding page. */
+export const elicitationHistorySchema = z.object({
+  entries: z.array(elicitationHistoryEntrySchema), before,
+}).strict();
+export type ElicitationHistoryRequest = z.infer<typeof elicitationHistoryRequestSchema>;
+export type ElicitationHistoryEntry = z.infer<typeof elicitationHistoryEntrySchema>;
+export type ElicitationHistory = z.infer<typeof elicitationHistorySchema>;
 
 /** A client's answer, to its ClientDO. */
 export const clientElicitationResolveParamsSchema = z.object({
