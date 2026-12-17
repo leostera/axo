@@ -1335,7 +1335,7 @@ a.link:hover { text-decoration: underline; }
 .skill-name, .skill-selected span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .skill-row .slash-description { flex: 1; min-width: 0; font-size: inherit; }
 .skill-origin { flex: none; color: var(--secondary); font-size: 12px; }
-.skill-selected { align-self: flex-start; display: inline-flex; align-items: center; max-width: 95%; gap: 5px; padding: 3px 7px; margin: 0 6px 4px; border-radius: 7px; background: var(--fill); color: var(--secondary); font-size: 12px; }
+.skill-selected { border: 0; align-self: flex-start; display: inline-flex; align-items: center; max-width: 95%; gap: 5px; padding: 3px 7px; margin: 0 6px 4px; border-radius: 7px; background: var(--fill); color: var(--secondary); font-size: 12px; }
 .skill-selected:hover { color: var(--text); }
 .user-skill { font-size: 12px; color: var(--secondary); max-width: 94%; }
 .user-skill summary { cursor: pointer; overflow-wrap: anywhere; }

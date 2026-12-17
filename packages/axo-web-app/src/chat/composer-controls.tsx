@@ -75,8 +75,10 @@ export function CompletionMenu({ kind, recent, replacing, state, matches, highli
       {matches.map((command, index) => (
         <button key={command.name} type="button" role="option" id={`${kind}-${index}`} aria-selected={index === highlighted}
           className={`slash-row${skills ? " skill-row" : ""}${index === highlighted ? " highlighted" : ""}`}
-          // The box keeps focus, so typing carries on.
+          // Mobile WebKit also emits mousedown after a tap. Blurring here would remove the
+          // skill list before click selects the row.
           onPointerDown={event => event.preventDefault()}
+          onMouseDown={event => event.preventDefault()}
           onPointerMove={event => { if (event.pointerType === "mouse") onHighlight(index); }}
           onClick={() => onPick(command)}>
           {skills ? <><Icon name="skill" size={16} /><span className="skill-name" title={`$${skillName(command)}`}>${skillName(command)}</span></>

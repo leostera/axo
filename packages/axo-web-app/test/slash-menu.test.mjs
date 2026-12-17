@@ -158,6 +158,9 @@ test("skill menu: complete a $mention at the caret and invoke the selected Pi sk
       const touchField = mobile.getByRole("textbox", { name: "Message", exact: true });
       await touchField.fill("$mc");
       const option = mobile.getByRole("option", { name: /\$mcpfs/ });
+      // A compatibility mousedown after touchend must not take focus before the tap's click.
+      const keptFocus = await option.evaluate(row => !row.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })));
+      assert.equal(keptFocus, true);
       await option.tap();
       assert.equal(await touchField.inputValue(), "$mcpfs ");
       assert.equal(await touchField.evaluate(e => e === document.activeElement), true);
