@@ -292,12 +292,14 @@ final class AxoMobileTabletTests: XCTestCase {
     add(attachment)
     Snapshots.save(screenshot.pngRepresentation, named: "axo-mobile-ipad")
     let editor = app.textViews["composer"]
-    let compactWidth = editor.frame.width
+    let restingWidth = editor.frame.width
+    XCTAssertGreaterThanOrEqual(app.buttons["attach"].frame.minY, editor.frame.maxY)
     editor.tapWhereItIs()
-    let expanded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-      editor.frame.width > compactWidth && app.buttons["attach"].frame.minY >= editor.frame.maxY
-    }, object: nil)
-    XCTAssertEqual(XCTWaiter.wait(for: [expanded], timeout: 8), .completed)
+    editor.typeText("Keep this draft")
+    wait {
+      editor.value as? String == "Keep this draft" && abs(editor.frame.width - restingWidth) < 2
+        && app.buttons["attach"].frame.minY >= editor.frame.maxY
+    }
     XCTAssertGreaterThanOrEqual(editor.frame.minX, sidebar.frame.maxX)
     XCTAssertTrue(sidebar.isHittable)
     Snapshots.save(app.screenshot().pngRepresentation, named: "axo-mobile-ipad-composer-focused")
