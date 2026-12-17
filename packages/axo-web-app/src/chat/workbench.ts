@@ -407,7 +407,8 @@ export function firstMessage(draft: string, project?: Project, coordinator = fal
   const instructions = project.instructions.trim();
   if (coordinator) {
     const lead = project.coordinator;
-    const brief = [draft.trim(), `You coordinate the project ${project.name}. Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.`,
+    const role = `You coordinate the project ${project.name}. Project ID: ${project.id}. Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.\n\nTo spin up a session in this project via Axo MCP: call hosts_list for online machines, create it with agents_create(projectId: "${project.id}", workspace: "file://<host>/<path>", ...), and delegate/collect results with agents_prompt, agents_submission, and agents_history. Use projects_move(projectId: "${project.id}", sessions: ["<host>:<sessionId>"]) to file existing sessions into this project, and projects_get(projectId: "${project.id}") to refresh the roster.`;
+    const brief = [draft.trim(), role,
       instructions && "Project instructions\n" + instructions].filter(Boolean).join("\n\n");
     // Keep instructions intact. Only the list of other sessions can be shortened to fit.
     const heading = lead ? "\n\nOther project sessions (host/session)" : "\n\nExisting sessions at project start (host/session)";

@@ -17,7 +17,8 @@ extension AccountProject {
   public func firstMessage(_ text: String, coordinator: Bool = false) -> String {
     let guidance = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
     if coordinator {
-      let role = "You coordinate the project \(name). Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request."
+      let projectID = id.uuidString.lowercased()
+      let role = "You coordinate the project \(name). Project ID: \(projectID). Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.\n\nTo spin up a session in this project via Axo MCP: call hosts_list for online machines, create it with agents_create(projectId: \"\(projectID)\", workspace: \"file://<host>/<path>\", ...), and delegate/collect results with agents_prompt, agents_submission, and agents_history. Use projects_move(projectId: \"\(projectID)\", sessions: [\"<host>:<sessionId>\"]) to file existing sessions into this project, and projects_get(projectId: \"\(projectID)\") to refresh the roster."
       var brief = [text, role, guidance.isEmpty ? "" : "Project instructions\n" + guidance]
         .filter { !$0.isEmpty }.joined(separator: "\n\n")
       // Preserve the full instructions and never split a session address to fit the prompt.

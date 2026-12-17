@@ -1047,6 +1047,9 @@ test("projects: a coordinator brief trims only whole roster lines and never trun
   project.instructions = "覚".repeat(5000);
   const brief = workbench.coordinatorBrief(project, lead);
   assert.ok("text" in brief);
+  assert.ok(brief.text.includes(`Project ID: ${project.id}.`), "coordinator brief should include project ID");
+  assert.ok(brief.text.includes(`agents_create(projectId: "${project.id}"`), "coordinator brief should explain agents_create projectId");
+  assert.ok(brief.text.includes(`projects_move(projectId: "${project.id}"`), "coordinator brief should explain projects_move");
   assert.ok(brief.text.includes(project.instructions));
   assert.ok(!brief.text.includes(lead.sessionId));
   const bytes = new TextEncoder().encode(brief.text).length;
