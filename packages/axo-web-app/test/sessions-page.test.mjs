@@ -254,7 +254,8 @@ test("desktop sidebar gives its space to the current view and leaves mobile navi
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {
   const transcripts = new Map([[sid(1), [record(1, { role: "user", content: "First" })]]]);
-  const app = await startApp(await startCloud(transcripts, [listed(sid(1), "Build", 1)]));
+  const cloud = await startCloud(transcripts, [listed(sid(1), "Build", 1)]);
+  const app = await startApp(cloud);
   try {
     const desktop = { width: 1200, height: 800 };
     const page = await app.browser.newPage({ viewport: desktop });
@@ -266,11 +267,15 @@ test("desktop sidebar gives its space to the current view and leaves mobile navi
     const chats = page.getByRole("navigation", { name: "Chats" });
     const content = page.locator(".layer-conversation");
 
+    cloud.pause();
     await page.goto(base + "/" + hostId + "/" + sid(1));
     await chats.waitFor();
     await hide.press("Enter");
     await show.waitFor();
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Show sidebar");
+    cloud.resume();
+    await page.getByText("First", { exact: true }).waitFor();
+    assert.ok(await show.evaluate(button => document.activeElement === button));
     assert.equal(await chats.count(), 0);
     assert.equal((await content.boundingBox()).width, desktop.width);
     await button("Chat info").click();
