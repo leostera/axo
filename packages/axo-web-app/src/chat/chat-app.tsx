@@ -407,7 +407,7 @@ const ChatsPanel = memo(function ChatsPanel({
     [openHostId, selectedSessionId],
   );
   const pageVisible = usePageVisible();
-  const accountName = profile?.name || "Account";
+  const accountName = profile?.name?.trim() || profile?.email?.trim();
   return (
     <nav className="panel chats-panel" aria-label="Chats">
       <header className="layer-bar top panel-header">
@@ -456,9 +456,9 @@ const ChatsPanel = memo(function ChatsPanel({
         )}
       </div>
       <footer className="layer-bar bottom panel-footer">
-        <button className="account-button" onClick={onAccount} aria-label="Account and computers" title="Account and computers">
-          {profile?.name ? <span className="avatar" aria-hidden="true">{initials(accountName)}</span> : <Icon name="person" />}
-          <span className="account-name">{accountName}</span>
+        <button className="account-button" onClick={onAccount} aria-label="Account and computers" title={accountName || "Account and computers"}>
+          {accountName ? <span className="avatar" aria-hidden="true">{initials(accountName)}</span> : <Icon name="person" />}
+          <span className="account-name">{accountName || "Account"}</span>
           <Icon name="chevronDown" size={13} />
         </button>
         <button className="circle-button" onClick={onSettings} aria-label="Settings" title="Settings"><Icon name="gear" /></button>

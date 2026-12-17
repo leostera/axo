@@ -127,6 +127,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
   const forks = [];
   let forkDecision = { kind: "keep", agent: "pi" };
   let authenticated = false;
+  let profile = { email: "fixture@example.test", name: null };
   let pairingRequestCount = 0;
   const tokenRequests = [];
   const macSignIns = [];
@@ -203,7 +204,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
       json(response, {
         authenticated: true,
         accountId: "6b0f0e0e-2c43-4b8e-9d0a-0d8f7b2b9c11",
-        profile: { email: "fixture@example.test", name: null },
+        profile,
         expiresAt: now,
       }, origin);
       return;
@@ -1002,7 +1003,9 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await info.getByRole("button", { name: "Close chat info" }).click();
 
     // The account, its Macs, and pairing another.
-    await chats.getByRole("button", { name: "Account and computers" }).click();
+    const accountButton = chats.getByRole("button", { name: "Account and computers", exact: true });
+    assert.equal(await accountButton.locator(".account-name").textContent(), "Fixture");
+    await accountButton.click();
     const account = page.getByRole("navigation", { name: "Account" });
     await expect(account.getByText("Browser fixture Mac"));
     await expect(account.getByText("4 chats"));
@@ -1082,6 +1085,16 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     authenticated = true;
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: /^Browser Agent/ }));
+    assert.equal(await accountButton.locator(".account-name").textContent(), "fixture@example.test");
+    assert.equal(await accountButton.getAttribute("title"), "fixture@example.test");
+    assert.equal(await accountButton.locator(".avatar").textContent(), "FE");
+
+    // Missing or blank profile fields must not reuse an earlier identity.
+    profile = { email: "  ", name: null };
+    await page.reload({ waitUntil: "networkidle" });
+    assert.equal(await accountButton.locator(".account-name").textContent(), "Account");
+    await expect(accountButton.locator('[data-icon="person"]'));
+    profile = { email: "fixture@example.test", name: null };
 
     // Settings keeps the selected chat in place. Both layouts edit the same preferences.
     const settingsButton = chats.getByRole("button", { name: "Settings", exact: true });

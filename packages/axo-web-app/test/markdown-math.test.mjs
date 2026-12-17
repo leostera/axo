@@ -31,7 +31,24 @@ test("web chat typesets completed math without changing the source or fetching e
     assert.equal(await reply.locator("img, a[href^='https://example.invalid']").count(), 0);
     assert.deepEqual(outbound, []);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: app.appUrl });
-    await reply.getByRole("button", { name: "Copy response" }).click();
+    const copy = reply.getByRole("button", { name: "Copy response" });
+    const actions = reply.locator(".message-actions");
+    const userTime = page.locator(".user-message .message-time");
+    const opacity = locator => locator.evaluate(el => getComputedStyle(el).opacity);
+    const before = await reply.boundingBox();
+    await page.locator(".user-bubble").hover();
+    assert.equal(await opacity(userTime), "1");
+    assert.equal(await opacity(actions), "0");
+    await reply.hover();
+    assert.equal(await opacity(userTime), "0");
+    assert.equal(await opacity(actions), "1");
+    assert.deepEqual(await reply.boundingBox(), before);
+    await page.mouse.move(0, 0);
+    assert.equal(await opacity(actions), "0");
+    await page.keyboard.press("Tab");
+    await copy.focus();
+    assert.equal(await opacity(actions), "1");
+    await copy.click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), answer);
 
     const streamed = String.raw`A streamed integral: $\int_0^1 x\,dx`;
