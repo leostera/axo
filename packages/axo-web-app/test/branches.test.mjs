@@ -88,7 +88,9 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
     await menu.waitFor();
   };
   await page.goto(url(1));
-  await page.getByRole("button", { name: "Branches" }).waitFor();
+  const picker = page.getByRole("button", { name: "Branches" });
+  await reply.getByRole("button", { name: "More actions" }).waitFor();
+  assert.equal(await picker.count(), 0);
   await input.fill("Unsent draft");
   await actions(reply);
   await shot("menu");
@@ -100,6 +102,7 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   await dialog.getByText("Create fork").click();
   const origin = page.getByRole("link", { name: /Forked from/ });
   await origin.waitFor();
+  await picker.getByText("2", { exact: true }).waitFor();
   assert.equal(page.url(), url(2));
   assert.deepEqual(calls[0].at, point(2));
   assert.equal(calls[0].name, fork.name);
@@ -141,7 +144,7 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   assert.equal(page.url(), url(1) + "#at-2");
   assert.equal(await page.getByText("Later native activity").count(), 0);
   await user.getByRole("button", { name: "More actions" }).waitFor();
-  await page.getByRole("button", { name: "Branches" }).click();
+  await picker.click();
   await page.getByRole("menuitem", { name: /Before edit/ }).waitFor();
   await shot("history");
   await page.keyboard.press("Escape");
@@ -174,6 +177,7 @@ test("A split link loads older pages, and a saved version refuses a mismatched t
   await page.goto(url(1) + "#at-6");
   const link = page.getByRole("link", { name: "Previous version" });
   await link.waitFor();
+  assert.equal(await page.getByRole("button", { name: "Branches" }).count(), 0, "A saved version is not a second branch");
   const bounds = await link.boundingBox();
   assert.ok(bounds.y > 0 && bounds.y < 750, "A deep link lands at its split");
   await link.click();
@@ -201,7 +205,6 @@ test("Edits respect skill invocation, attachments and destination-specific fork 
     return { error: { code: -32009, message: "Busy attempt " + calls.length } };
   }, hosts);
   await page.goto(url(1));
-  await page.getByRole("button", { name: "Branches" }).waitFor();
   const edit = page.getByRole("button", { name: "Edit", exact: true });
   assert.equal(await edit.first().isDisabled(), true, "Never resend with an implicit attachment loss");
   await edit.last().click();

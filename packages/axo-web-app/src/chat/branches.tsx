@@ -116,7 +116,7 @@ function BranchList({ scope, split, entries, label, children }: {
 
 export function BranchPicker() {
   const scope = useContext(BranchContext);
-  if (!scope?.history.branches.length) return null;
+  if (!scope || scope.history.branches.length < 2) return null;
   return <BranchList scope={scope} label="Branches">
     <Icon name="branch" size={16} /><span>Branches</span><b>{scope.history.branches.length}</b><Icon name="chevronDown" size={13} />
   </BranchList>;
