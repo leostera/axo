@@ -1,5 +1,5 @@
 import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
-import { QUEUE_CONFLICT, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
+import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -146,6 +146,7 @@ export interface AccountLink {
   renameHost(hostId: string, name: string): Promise<string>;
   open(request: OpenRequest): Promise<ClientOpenResult>;
   queue?(request: QueueRequest): Promise<QueueSnapshot>;
+  branches?(request: BranchRequest): Promise<BranchSnapshot>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
   closeSession(sessionId: string): void;
   resolveElicitation(hostId: string, elicitationId: string, action: ElicitationAnswer, device: DeviceProof | undefined, sealed?: Sealed, content?: ElicitationContent): Promise<void>;
@@ -432,12 +433,17 @@ export function tabClientIdentity(storage: Storage | null = globalThis.sessionSt
   return { current: () => memory ?? renew(), renew };
 }
 
+export type BranchSource = { hostId: string; sessionId: string; revision: number; epoch: number; head: number };
+export type BranchFocus = { cursor: number; offset?: number } | { cursor: "end"; notice?: string };
+
 interface OpenChat {
   hostId: string;
   sessionId: string;
   queue?: { revision: number; items: readonly FollowUp[] };
   /** Includes revisions already announced while a snapshot is still on the wire. */
   queueRevision: number;
+  branches?: BranchSnapshot;
+  changingBranch?: boolean;
 }
 
 export class ChatWorkbench {
@@ -888,6 +894,10 @@ export class ChatWorkbench {
     void this.backend.connect(this.identity.current(), {
       hosts: mine(hosts => this.listHosts(hosts)),
       sessions: mine((hostId, sessions) => this.updateSessions(hostId, sessions)),
+      branchesChanged: mine((hostId, sessionId) => {
+        const opened = this.opened;
+        if (opened?.hostId === hostId && opened.sessionId === sessionId) void this.refreshBranches(opened);
+      }),
       queueChanged: mine((hostId, sessionId, revision) => {
         const opened = this.opened;
         if (opened?.hostId !== hostId || opened.sessionId !== sessionId || revision <= opened.queueRevision) return;
@@ -1121,7 +1131,7 @@ export class ChatWorkbench {
       this.closeOpened();
     }
     const selection = this.selection;
-    if (selection?.kind === "chat" && this.openHost && !this.selectedSession && !this.chats.get(selection.sessionId)?.pending.length) {
+    if (selection?.kind === "chat" && this.openHost && !this.selectedSession && !this.chats.get(selection.sessionId)?.pending.length && !this.opened?.changingBranch) {
       // The chat on screen is gone from its Mac.
       this.selection = { kind: "new" };
     }
@@ -1131,6 +1141,7 @@ export class ChatWorkbench {
   openMac(hostId: string): void {
     if (hostId === this.openHostId) return;
     this.openHostId = hostId;
+    this.branchFocus = undefined;
     this.selection = { kind: "new" };
     this.closeOpened();
     this.failure = null;
@@ -1141,7 +1152,7 @@ export class ChatWorkbench {
 
   private receiveRecords(sessionId: string, epoch: number, records: TranscriptRecord[]): void {
     const chat = this.chats.get(sessionId);
-    if (!chat?.transcript || this.opened?.sessionId !== sessionId) return;
+    if (!chat?.transcript || this.opened?.sessionId !== sessionId || this.readOnly) return;
     if (chat.epoch !== null && chat.epoch !== epoch) return;
     chat.epoch = epoch;
     if (records[0] && records[0].cursor > chat.transcript.lastCursor + 1) {
@@ -1155,7 +1166,7 @@ export class ChatWorkbench {
   }
 
   private receiveProgress(sessionId: string, slot: string, snapshot: unknown): void {
-    if (this.opened?.sessionId !== sessionId) return;
+    if (this.opened?.sessionId !== sessionId || this.readOnly) return;
     const chat = this.chats.get(sessionId);
     if (!chat?.transcript) return;
     const hadLive = chat.transcript.live.length > 0;
@@ -1182,6 +1193,10 @@ export class ChatWorkbench {
       return;
     }
     if (chat.epoch !== null && epoch <= chat.epoch) return;
+    if (this.readOnly) {
+      void this.openChat(sessionId, true);
+      return;
+    }
     chat.olderRequest = null;
     chat.epoch = epoch;
     const first = chat.transcript.firstCursor;
@@ -1224,7 +1239,7 @@ export class ChatWorkbench {
   }
 
   /** Opens from the held cursor (or newest page); subsequent records follow on the socket. */
-  async openChat(sessionId: string): Promise<void> {
+  async openChat(sessionId: string, fresh = false): Promise<void> {
     const session = this.openHost?.sessions.find(candidate => candidate.sessionId === sessionId);
     const hostId = session?.hostId ?? this.openHostId;
     const connection = this.connection;
@@ -1241,7 +1256,7 @@ export class ChatWorkbench {
       }
       connection.closeSession(this.opened.sessionId);
     }
-    const opened = this.opened?.hostId === hostId && this.opened.sessionId === sessionId
+    const opened: OpenChat = this.opened?.hostId === hostId && this.opened.sessionId === sessionId
       ? this.opened : { hostId, sessionId, queueRevision: 0 };
     this.opened = opened;
     this.chats.delete(sessionId);
@@ -1253,15 +1268,37 @@ export class ChatWorkbench {
     // if a warm session fell far behind (or changed epoch), jump straight to the tail in one fetch
     // instead of pumping hundreds of intermediate records sequentially.
     const farBehind = knownEpoch !== null && (chat.epoch === null || knownEpoch > chat.epoch || (knownEpoch === chat.epoch && knownHead - cursor > initialPageSize));
-    const held = !chat.cached && chat.transcript && chat.transcript.records.length > 0 && chat.epoch !== null && !farBehind ? { epoch: chat.epoch, cursor } : null;
+    const held = !fresh && !session?.archived && !chat.cached && chat.transcript && chat.transcript.records.length > 0 && chat.epoch !== null && !farBehind ? { epoch: chat.epoch, cursor } : null;
     const epochBefore = chat.epoch;
     if (!held) chat.history = { kind: "loading" };
     this.changed(false);
     try {
-      const result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: initialPageSize } });
+      let result = await connection.open(held ? { hostId, sessionId, have: held } : { hostId, sessionId, window: { last: initialPageSize } });
       if (this.opened !== opened || this.chats.get(sessionId) !== chat || chat.openRequest !== request) return;
       // The account now watches this Session. Changes during the read trigger another snapshot.
-      void this.refreshQueue(opened);
+      if (session?.archived) {
+        // A native client can continue writing to an old session after the branch moved on.
+        // Never display those new records as part of a frozen version.
+        await this.refreshBranches(opened);
+        if (this.opened !== opened || chat.openRequest !== request) return;
+        if (connection.branches && !opened.branches) throw new Error("Could not verify the saved version.");
+        const saved = opened.branches?.entries.find(entry => entry.sessionId === sessionId)?.saved;
+        if (saved) {
+          if (result.epoch === saved.epoch && (result.records[0]?.cursor ?? 0) > saved.cursor) {
+            const page = await connection.older(sessionId, saved.cursor + 1, initialPageSize);
+            if (this.opened !== opened || chat.openRequest !== request) return;
+            result = { ...result, ...page };
+          }
+          const tip = result.records.find(record => record.cursor === saved.cursor);
+          if (result.epoch !== saved.epoch || tip?.hash !== saved.hash) {
+            throw new Error("The saved transcript has changed. This version can no longer be restored.");
+          }
+          result = { ...result, records: result.records.filter(record => record.cursor <= saved.cursor), progress: [] };
+        }
+      } else {
+        void this.refreshQueue(opened);
+        void this.refreshBranches(opened);
+      }
       chat.openRequest = null;
       if (chat.epoch !== epochBefore && chat.epoch !== null && result.epoch !== null && result.epoch < chat.epoch) {
         void this.openChat(sessionId);
@@ -1286,8 +1323,12 @@ export class ChatWorkbench {
       chat.history = { kind: "loaded", records: chat.transcript!.records.length, hasOlder: chat.older !== null };
       this.evictInactiveChats();
     } catch (error) {
+      if (chat.openRequest !== request && chat.openRequest !== null) return;
       if (chat.openRequest === request) chat.openRequest = null;
-      if (this.opened?.sessionId === sessionId) chat.history = { kind: "failed", message: describe(error) };
+      if (this.opened === opened) {
+        if (session?.archived) chat.transcript = null;
+        chat.history = { kind: "failed", message: describe(error) };
+      }
     }
     this.changed();
   }
@@ -1337,22 +1378,24 @@ export class ChatWorkbench {
   // MARK: - Selecting
 
   /** Shows a chat, on whichever Mac it is. */
-  selectChat(hostId: string, sessionId: string): void {
+  selectChat(hostId: string, sessionId: string, focus?: BranchFocus): void {
     this.navigationRevision += 1;
     if (hostId !== this.openHostId) this.openMac(hostId);
+    this.branchFocus = focus;
     this.selection = { kind: "chat", sessionId };
     const chat = this.chat(sessionId);
     this.chats.delete(sessionId);
     this.chats.set(sessionId, chat);
     if (!chat.transcript) this.hydrateCachedPreview(hostId, sessionId, chat);
     this.failure = null;
-    if (this.opened?.sessionId !== sessionId) void this.openChat(sessionId);
+    if (this.opened?.sessionId !== sessionId) void this.openChat(sessionId, focus?.cursor === "end");
     this.evictInactiveChats();
     this.changed();
   }
 
   /** A new chat on `hostId` (the open Mac when not given). */
   newChat(hostId: string | null = null): void {
+    this.branchFocus = undefined;
     this.navigationRevision += 1;
     if (hostId && hostId !== this.openHostId) this.openMac(hostId);
     this.selection = { kind: "new" };
@@ -1380,6 +1423,107 @@ export class ChatWorkbench {
     if (text) this.setDraft(text);
     this.setAttachments(files);
     this.changed();
+  }
+
+  /** A trail follows its split in the destination, including a split before the first message. */
+  branchFocus?: BranchFocus;
+  onBranchReplaced?: (previous: string, next: string) => void;
+
+  get branches(): BranchSnapshot | undefined {
+    const opened = this.opened;
+    if (this.selection?.kind === "chat" && opened?.sessionId === this.selection.sessionId
+      && opened.hostId === this.openHostId) return opened.branches;
+    return undefined;
+  }
+
+  get readOnly(): boolean {
+    if (this.selection?.kind !== "chat" || !this.openHostId) return false;
+    const session = this.sessions.get(this.openHostId)?.get(this.selection.sessionId);
+    return !!session && (session.archived || Boolean(this.branches?.entries.some(entry =>
+      entry.version && entry.hostId === session.hostId && entry.sessionId === session.sessionId)));
+  }
+
+  private async refreshBranches(opened: OpenChat): Promise<void> {
+    const connection = this.connection;
+    if (!connection?.active || !connection.branches) return;
+    try {
+      const { hostId, sessionId } = opened;
+      const snapshot = await connection.branches({ op: "list", hostId, sessionId });
+      if (this.opened !== opened || this.connection !== connection || (opened.branches && snapshot.revision <= opened.branches.revision)) return;
+      opened.branches = snapshot;
+      this.changed(false);
+    } catch (error) {
+      // Earlier clouds can still serve a normal chat. An archived route needs its return link.
+      if (this.opened === opened && this.readOnly && !opened.branches) {
+        this.failure = "Could not load version history. " + describe(error);
+        this.changed(false);
+      }
+    }
+  }
+
+  /** Capture what the person saw when opening the editor or confirmation, not on submission. */
+  get branchSource(): BranchSource | null {
+    const history = this.forkHistory, branches = this.branches;
+    return history && branches && this.openHostId
+      ? { ...history, hostId: this.openHostId, revision: branches.revision } : null;
+  }
+
+  /** The server performs the cut, snapshot and resend as one operation. Never use the draft. */
+  async changeBranch(request: BranchMutation): Promise<string | null> {
+    const connection = this.connection, opened = this.opened;
+    const source = this.branchSource;
+    if (!connection?.active || !connection.branches || !opened) return "Reconnect to change this conversation.";
+    if (opened.changingBranch) return "A branch change is already in progress.";
+    if (!source || source.sessionId !== request.sessionId || source.hostId !== request.hostId
+      || source.revision !== request.revision || source.epoch !== request.epoch
+      || (request.op === "fork" ? source.head < request.head : source.head !== request.head)) {
+      return "The conversation changed. Close this and choose the message again.";
+    }
+    const navigation = this.navigationRevision;
+    const stillHere = () => this.opened === opened && this.connection === connection && this.navigationRevision === navigation;
+    opened.changingBranch = true;
+    try {
+      const original = opened.branches?.entries.find(entry => entry.sessionId === opened.sessionId);
+      const active = opened.branches?.entries.find(entry => !entry.version && entry.branchId === original?.branchId);
+      const result = await connection.branches(request);
+      if (connection !== this.connection) return null;
+      const target = result.opened;
+      const host = target && this.hosts.find(host => host.hostId === target.hostId);
+      if (!target || !host) return result.warning ?? "Could not open the new session.";
+      if (!opened.branches || result.revision >= opened.branches.revision) opened.branches = result;
+      const entry = result.entries.find(item => item.sessionId === target.sessionId && item.hostId === target.hostId);
+      if (request.op !== "fork") {
+        const previous = active ?? opened;
+        const records = this.sessions.get(previous.hostId);
+        const session = records?.get(previous.sessionId);
+        if (session) records!.set(session.sessionId, { ...session, archived: true, hasAgent: false });
+        this.onBranchReplaced?.(previous.sessionId, target.sessionId);
+        // Edits, backtracks and restores replace the active session. Its unsent draft follows it.
+        const from = previous.hostId + "/chat/" + previous.sessionId;
+        const to = target.hostId + "/chat/" + target.sessionId;
+        for (const map of [this.drafts, this.draftSkills]) {
+          const value = map.get(from);
+          if (value && !map.has(to)) { map.set(to, value); map.delete(from); }
+        }
+        const files = this.draftFiles.get(from);
+        if (files && !this.draftFiles.has(to)) { this.draftFiles.set(to, files); this.draftFiles.delete(from); }
+      }
+      this.addCreatedSession(host, { sessionId: target.sessionId, name: entry?.name, createdAt: entry?.createdAt },
+        host.hostKind === "windows" ? "codex" : "pi");
+      if (stillHere()) {
+        const notice = request.op === "fork" || result.warning ? undefined
+          : request.op === "restore" ? "Version restored" : "Previous version saved";
+        this.selectChat(target.hostId, target.sessionId, { cursor: "end", notice });
+      }
+      if (result.warning && this.selectedSession?.sessionId === target.sessionId) this.failure = result.warning;
+      this.changed(false);
+      return null;
+    } catch (error) {
+      if (stillHere()) void this.refreshBranches(opened);
+      return describe(error);
+    } finally {
+      opened.changingBranch = false;
+    }
   }
 
   /** Only offer destinations once the selected chat has a live, forkable snapshot. */
@@ -1706,7 +1850,7 @@ export class ChatWorkbench {
    */
   async send(delivery: Delivery = this.defaultDelivery): Promise<SendOutcome> {
     const selection = this.selection;
-    if (this.isSending || !selection || !this.canSendDraft) return { kind: "failed" };
+    if (this.isSending || this.readOnly || !selection || !this.canSendDraft) return { kind: "failed" };
     if (selection.kind === "chat") return this.sending(async () => {
       const hostId = this.openHostId;
       const answers = [...this.answersInFlight.values()].filter(answer => answer.hostId === hostId && answer.sessionId === selection.sessionId);
@@ -1805,7 +1949,7 @@ export class ChatWorkbench {
 
   /** Live authenticated metadata authorizes a destination; a display-history fetch does not. */
   get canSendToSelection(): boolean {
-    return this.link === "connected" && this.hostsPhase === "loaded" && this.connection?.active === true
+    return !this.readOnly && this.link === "connected" && this.hostsPhase === "loaded" && this.connection?.active === true
       && this.openHost?.status === "online" && this.selection !== null
       && (this.selection.kind === "new" || Boolean(this.selectedSession && isChat(this.selectedSession)));
   }

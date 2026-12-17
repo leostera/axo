@@ -70,6 +70,8 @@ export interface ChatMessage {
    * starts, and its progress and its record carry the same stamp.
    */
   readonly key: string;
+  /** All pieces of a committed reply share its cloud record. No anchor on live or cached rows. */
+  readonly at?: { cursor: number; hash: string };
   readonly role: ChatRole;
   readonly share?: ShareStatus;
   readonly skill?: { name: string; instructions: string };
@@ -81,6 +83,8 @@ export interface ChatMessage {
   readonly images: ChatImage[];
   /** Files attached to a person's message that the model read as a path, not inline. */
   readonly files?: ChatFile[];
+  /** Also true for a remote image omitted from the display payload. */
+  readonly hasAttachments?: boolean;
 }
 
 export type QuestionKind = "confirm" | "input" | "select" | "editor" | "custom";
@@ -117,6 +121,8 @@ const questionKinds = new Set<QuestionKind>(["confirm", "input", "select", "edit
 /** One durable record: its place in the Session and its raw line. */
 export interface TranscriptRecord {
   readonly cursor: number;
+  /** Cached previews omit hashes and cannot be used as branch points. */
+  readonly hash?: string;
   readonly id: string | null;
   readonly format: string;
   readonly line: string;
@@ -390,9 +396,11 @@ export class ChatTranscript {
       const pieceId = index === 0 ? id : `${id}#${index}`;
       this.messages.push(makeMessage({
         id: pieceId, key: (role === "assistant" ? replyKey(timestamp, index) : null) ?? pieceId,
+        ...(record.hash ? { at: { cursor: record.cursor, hash: record.hash } } : {}),
         role: piece.role, text: piece.text, ...(piece.skill ? { skill: piece.skill } : {}),
         timestamp, tool, images: piece.images,
         ...(piece.files?.length ? { files: piece.files } : {}),
+        ...(piece.hasAttachments ? { hasAttachments: true } : {}),
       }));
     });
   }
@@ -469,6 +477,7 @@ interface Piece {
   tool: ToolActivity | null;
   images: ChatImage[];
   files?: ChatFile[];
+  hasAttachments?: boolean;
 }
 
 /** A reply's piece, by the stamp Pi gave the reply and the piece's place in it. */
@@ -500,12 +509,18 @@ function makeMessage(fields: Omit<ChatMessage, "blocks">): ChatMessage {
 function pieces(message: Record<string, unknown>, role: string): Piece[] {
   const content = message.content;
   if (role === "user") {
-    const { text, files } = attachmentsIn(visibleText(content));
+    const source = visibleText(content);
+    const { text, files } = attachmentsIn(source);
     const images = imagesIn(content);
     const skill = expandedSkill(text);
-    if (skill) return [{ role: "user", text: skill.prompt, skill: { name: skill.name, instructions: skill.instructions },
-      tool: null, images, ...(files.length ? { files } : {}) }];
-    return text || images.length || files.length ? [{ role: "user", text, tool: null, images, ...(files.length ? { files } : {}) }] : [];
+    if (!text && !images.length && !files.length) return [];
+    // Includes attachment markers stripped from the visible text and image data omitted in transit.
+    const hasAttachments = source !== text || (Array.isArray(content) && content.some(block => asObject(block)?.type === "image"));
+    return [{
+      role: "user", text: skill?.prompt ?? text, tool: null, images,
+      ...(skill ? { skill: { name: skill.name, instructions: skill.instructions } } : {}),
+      ...(files.length ? { files } : {}), ...(hasAttachments ? { hasAttachments } : {}),
+    }];
   }
   if (role !== "assistant") return [];
   const found = assistantBlocks(content);

@@ -102,12 +102,9 @@ button:disabled { cursor: default; }
   transition: transform .42s var(--spring), border-radius .42s var(--spring), box-shadow .42s;
   will-change: transform;
 }
-.stack.narrow .layer-account { z-index: 1; }
 .stack.narrow .layer-chats { z-index: 2; }
 .stack.narrow .layer-conversation { z-index: 3; }
 .stack.narrow .layer-info { z-index: 4; left: auto; width: var(--reveal); transform: translateX(100%); }
-.stack.narrow.at-account .layer-chats { transform: translateX(var(--reveal)); border-radius: 28px 0 0 28px; box-shadow: -8px 0 30px var(--shadow); }
-.stack.narrow.at-account .layer-conversation { transform: translateX(calc(var(--reveal) * 2)); }
 .stack.narrow.at-chats .layer-conversation { transform: translateX(var(--reveal)); border-radius: 28px 0 0 28px; box-shadow: -8px 0 30px var(--shadow); }
 .stack.narrow.at-info .layer-info { transform: translateX(0); border-radius: 28px 0 0 28px; box-shadow: -8px 0 30px var(--shadow); }
 .layer-edge { position: absolute; z-index: 10; top: 0; bottom: 0; left: var(--reveal); right: 0; padding: 0; border: 0; background: transparent; }
@@ -121,14 +118,13 @@ button:disabled { cursor: default; }
 }
 /* Keep 416px for the conversation when both side panels are open. */
 .stack.wide.info-open { grid-template-columns: min(var(--sidebar-width), calc(100vw - 676px)) minmax(0, 1fr) clamp(260px, 23vw, 320px); }
-.stack.wide .layer-account, .stack.wide .layer-chats { grid-column: 1; grid-row: 1; border-right: 0.5px solid var(--separator); }
+.stack.wide .layer-chats { grid-column: 1; grid-row: 1; border-right: 0.5px solid var(--separator); }
 .stack.wide .layer-conversation { grid-column: 2; grid-row: 1; }
 .stack.wide .layer-info { grid-column: 3; grid-row: 1; border-left: 0.5px solid var(--separator); }
-.stack.wide.sidebar-chats .layer-account, .stack.wide.sidebar-account .layer-chats { display: none; }
 .stack.wide:not(.info-open) .layer-info { display: none; }
 .stack.narrow .wide-only { display: none; }
-/* Only the strip left of the next layer shows, so that is all these panels use. */
-.stack.narrow .layer-chats .panel, .stack.narrow .layer-account .panel { width: var(--reveal); }
+/* Keep the sidebar within the revealed part of the layer. */
+.stack.narrow .layer-chats .panel { width: var(--reveal); }
 
 /* Keep navigation and panel controls in reach while the content scrolls. */
 .layer-bar {
@@ -143,7 +139,7 @@ button:disabled { cursor: default; }
 .panel-title { margin: 0; font-size: 17px; font-weight: 600; }
 .panel-header { padding-left: 20px; }
 .panel-footer { border-top: 1px solid var(--separator); }
-.chats-panel, .account-panel { background: var(--sidebar); }
+.chats-panel { background: var(--sidebar); }
 .chats-panel .panel-header { gap: 7px; border-color: transparent; }
 .header-mascot { display: block; height: 21px; cursor: pointer; }
 .wordmark { font-size: 18px; font-weight: 650; letter-spacing: -.55px; }
@@ -161,8 +157,11 @@ button:disabled { cursor: default; }
   border: 1px solid var(--separator); border-radius: 5px;
 }
 .account-button { flex: 1; min-width: 0; }
-.account-button .avatar { width: 26px; height: 26px; background: #098f7a; color: #fff; font-size: 11px; }
-.account-name { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.account-button .avatar { width: 26px; height: 26px; font-size: 11px; }
+.account-identity { display: grid; min-width: 0; flex: 1; gap: 1px; }
+.account-identity > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.account-identity small { color: var(--secondary); font-size: 11.5px; }
+.account-button:has(.account-identity small) { min-height: 42px; }
 .account-button .icon { color: var(--secondary); }
 .chat-section { margin-top: 20px; }
 .chat-section.first { margin-top: 4px; }
@@ -175,32 +174,30 @@ button:disabled { cursor: default; }
 .panel-empty strong { color: var(--text); font-size: 16px; }
 .panel-empty p { margin: 0; font-size: 13px; line-height: 1.4; }
 
-.profile { display: flex; align-items: center; gap: 14px; padding: 8px 10px 24px; }
-.avatar { display: grid; width: 46px; height: 46px; flex: none; place-items: center; border-radius: 50%; background: color-mix(in srgb, var(--text) 10%, transparent); font-size: 18.5px; font-weight: 600; }
-.profile-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-.profile-copy strong { overflow-wrap: anywhere; font-size: 16px; font-weight: 600; }
-.profile-copy span { overflow: hidden; color: var(--secondary); font-size: 14px; text-overflow: ellipsis; }
-.profile-copy small { color: var(--secondary); font-size: 11px; }
+.avatar { display: grid; flex: none; place-items: center; border-radius: 50%; font-weight: 600; background: #098f7a; color: #fff; }
+.profile { display: flex; min-width: 0; align-items: center; gap: 12px; }
+.profile .avatar { width: 40px; height: 40px; font-size: 15px; }
+.profile-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.profile-copy strong { font-size: 14px; font-weight: 600; }
+.profile-copy span, .profile-copy small { color: var(--secondary); font-size: 12px; }
+.machine-list { display: grid; gap: 3px; margin-top: 12px; }
+.mac-row-wrap { display: flex; align-items: center; padding-right: 7px; border-radius: 9px; }
+.mac-row-wrap:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.mac-row-wrap.selected { background: color-mix(in srgb, var(--text) 6%, transparent); }
 .mac-row {
-  display: flex; width: 100%; min-height: 54px; align-items: center; gap: 12px; padding: 6px 12px;
-  border: 0; border-radius: 12px; background: transparent; text-align: left;
+  display: flex; flex: 1; min-width: 0; min-height: 58px; align-items: center; gap: 12px; padding: 8px 12px;
+  border: 0; border-radius: 9px; background: transparent; text-align: left;
 }
-.mac-row:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 4%, transparent); }
-.mac-row.selected { background: color-mix(in srgb, var(--text) 6%, transparent); }
 .mac-row:disabled { color: var(--secondary); cursor: default; }
-.mac-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; }
-.mac-copy strong { overflow-wrap: anywhere; font-size: 15px; font-weight: 400; }
-.mac-row.selected .mac-copy strong { font-weight: 600; }
-/* The pencil shows on hover or focus, so the list stays quiet; touch screens always show it. */
-.mac-row-wrap { position: relative; }
+.mac-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; overflow-wrap: anywhere; }
+.mac-copy strong { font-size: 14px; font-weight: 500; }
+.mac-copy small { color: var(--secondary); font-size: 12px; line-height: 1.4; }
+.mac-copy .mac-dot { display: inline-block; width: 7px; height: 7px; margin-right: 5px; vertical-align: 1px; }
 .mac-icon { display: flex; flex: none; }
-.mac-rename { position: absolute; top: 50%; right: 30px; transform: translateY(-50%); opacity: 0; color: var(--secondary); }
-.mac-row-wrap:hover .mac-rename, .mac-rename:focus-visible { opacity: 1; }
-@media (hover: none) { .mac-rename { opacity: 1; } }
-.mac-row.editing { cursor: default; }
-.mac-name-input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--separator, color-mix(in srgb, var(--text) 14%, transparent)); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+.machine-list .plain-icon-button { flex: none; width: 32px; height: 32px; }
+.mac-row.editing { gap: 6px; padding-right: 7px; }
+.mac-name-input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--separator); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
 .mac-name-input::placeholder { color: var(--tertiary); font-size: 12px; }
-.mac-copy small { color: var(--secondary); font-size: 12px; }
 .mac-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--gray); opacity: 0.6; }
 .mac-dot.online { background: var(--green); opacity: 1; }
 
@@ -885,15 +882,6 @@ button.grouped-row:hover { background: var(--fill); }
   .chat-section { margin-top: 14px; }
   .section-title { padding: 0 8px; font-size: 12px; font-weight: 500; }
   .panel-note, .panel-empty p { font-size: 12px; }
-  .profile { gap: 10px; padding: 4px 8px 16px; }
-  .avatar { width: 38px; height: 38px; font-size: 14px; }
-  .profile-copy strong { font-size: 13px; }
-  .profile-copy span { font-size: 11.5px; }
-  .profile-copy small { font-size: 10px; }
-  .mac-row { min-height: 40px; gap: 10px; padding: 4px 8px; border-radius: 8px; }
-  .mac-row .icon { width: 18px; height: 18px; }
-  .mac-copy strong { font-size: 12.5px; }
-  .mac-copy small { font-size: 10.5px; }
   .info-mascot { width: 96px; margin-top: 4px; }
   .info-title { font-size: 15px; }
   .info-subtitle { margin-bottom: 16px; font-size: 11.5px; }
@@ -1071,7 +1059,7 @@ dialog.chat-action {
 }
 .preferences::backdrop { background: rgba(0, 0, 0, 0.32); }
 .preferences-layout { display: grid; height: 100%; grid-template: 48px minmax(0, 1fr) auto / 184px minmax(0, 1fr); }
-.preferences-header, .preferences-account, .preferences-computers {
+.preferences-header, .preferences-account, .preferences-machines {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
 .preferences-header { grid-column: 1 / -1; padding: 0 10px 0 18px; border-bottom: 1px solid var(--separator); }
@@ -1093,23 +1081,15 @@ dialog.chat-action {
   color: var(--secondary); font-size: 11px; overflow-wrap: anywhere;
 }
 .preferences-content { grid-area: 2 / 2 / 4; overflow: auto; overscroll-behavior: contain; padding: 22px 28px; font-size: 14px; }
-.preferences-content > h3, .preferences-computers { margin-bottom: 16px; }
+.preferences-content > h3, .preferences-machines { margin-bottom: 16px; }
 .preferences h4 { margin: 14px 0 8px; padding-top: 13px; border-top: 1px solid var(--separator); font-size: 14px; font-weight: 600; }
 .preferences-account ~ h4 { margin-top: 28px; padding-top: 23px; }
 .preferences .pill-button { min-height: 32px; padding: 0 12px; gap: 6px; border: 0; border-radius: 8px; font-size: 13px; font-weight: 500; }
-.preferences .profile { min-width: 0; gap: 12px; padding: 0; }
-.preferences .avatar { width: 40px; height: 40px; background: #098f7a; color: white; font-size: 15px; }
-.preferences .profile-copy strong { font-size: 14px; }
-.preferences .profile-copy span, .preferences .profile-copy small { font-size: 12px; }
 .preferences .sheet-note { margin-top: 8px; font-size: 12.5px; line-height: 1.5; }
 .preferences .grouped { overflow: visible; border-radius: 0; background: transparent; }
 .preferences .grouped-row { min-height: 37px; padding: 3px 0; gap: 10px; box-shadow: none; font-size: 14px; }
 .preferences select { width: min(180px, 48%); height: 31px; padding: 0 8px; border-radius: 7px; color: inherit; background: var(--fill); font-size: 13px; text-align: left; }
 .preferences input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); }
-.preferences .mac-row { gap: 12px; min-height: 58px; border-radius: 9px; }
-.preferences .mac-copy { padding-right: 28px; }
-.preferences .mac-copy strong { font-size: 14px; }
-.preferences .mac-copy small { font-size: 12px; }
 
 .preferences-themes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 14px; }
 .preferences-themes label { position: relative; cursor: pointer; font-size: 13px; text-align: center; text-transform: capitalize; }
@@ -1137,6 +1117,9 @@ dialog.chat-action {
   .preferences-themes { gap: 12px; }
   .theme-preview { height: clamp(58px, 18vw, 90px); }
   .preferences .grouped-row { min-height: 48px; }
+  .machine-list .plain-icon-button { width: 40px; height: 40px; }
+  .mac-name-input { font-size: 16px; }
+  .mac-row { padding-inline: 9px; gap: 9px; }
   .preferences select, .preferences .pill-button { min-height: 36px; }
 }
 @media (max-width: 460px) {

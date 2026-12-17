@@ -1002,29 +1002,36 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await shot("info");
     await info.getByRole("button", { name: "Close chat info" }).click();
 
-    // The account, its Macs, and pairing another.
-    const accountButton = chats.getByRole("button", { name: "Account and computers", exact: true });
+    // The sidebar identity opens Machines directly. It never replaces the list of chats.
+    const accountButton = chats.getByRole("button", { name: /^Machines for / });
     assert.equal(await accountButton.locator(".account-name").textContent(), "Fixture");
+    assert.equal(await accountButton.locator("small").textContent(), "fixture@example.test");
     await accountButton.click();
-    const account = page.getByRole("navigation", { name: "Account" });
-    await expect(account.getByText("Browser fixture Mac"));
-    await expect(account.getByText("4 chats"));
+    const preferences = page.getByRole("dialog", { name: "Settings", exact: true });
+    const machines = preferences.getByRole("region", { name: "Machines" });
+    assert.equal(await page.locator(".layer-account").count(), 0);
+    assert.equal(await machines.locator(".mac-row[aria-current=true] strong").textContent(), "Browser fixture Mac");
+    await expect(machines.getByText("Browser fixture Mac"));
+    await expect(machines.getByText("Online · 4 chats"));
     // Known Macs keep their hardware shape; unknown hardware gets a neutral computer.
-    assert.equal(await account.locator(".mac-row-wrap", { hasText: "Mac Studio" }).locator(".mac-icon").getAttribute("data-icon"), "macStudio");
-    assert.equal(await account.locator(".mac-row-wrap", { hasText: "Browser fixture Mac" }).locator(".mac-icon").getAttribute("data-icon"), "desktop");
-    await shot("account");
+    assert.equal(await machines.locator(".mac-row-wrap", { hasText: "Mac Studio" }).locator(".mac-icon").getAttribute("data-icon"), "macStudio");
+    assert.equal(await machines.locator(".mac-row-wrap", { hasText: "Browser fixture Mac" }).locator(".mac-icon").getAttribute("data-icon"), "desktop");
+    await shot("machines");
 
     // A Mac is named by its person: the pencil, a name, Enter.
-    const studioRow = account.locator(".mac-row-wrap", { hasText: "Mac Studio" });
+    const studioRow = machines.locator(".mac-row-wrap", { hasText: "Mac Studio" });
     await studioRow.hover();
     await studioRow.getByRole("button", { name: "Rename Mac Studio" }).click();
-    const nameField = account.getByLabel("Name for Mac Studio");
+    const nameField = machines.getByLabel("Name for Mac Studio");
+    await nameField.fill("Cancel this edit");
+    await nameField.press("Escape");
+    await studioRow.getByRole("button", { name: "Rename Mac Studio" }).click();
     await nameField.fill("Leo's Studio");
-    await shot("account-rename");
+    await shot("machines-rename");
     await nameField.press("Enter");
-    await expect(account.getByText("Leo's Studio", { exact: true }));
+    await expect(machines.getByText("Leo's Studio", { exact: true }));
     assert.ok(methods.includes("axo.client.host.rename"));
-    await account.getByRole("button", { name: "Pair a Mac" }).click();
+    await machines.getByRole("button", { name: "Pair a Mac" }).click();
     const pairing = page.getByRole("dialog", { name: "Pair a Mac" });
     await expect(pairing.getByText("B26A-NRKT", { exact: true }));
     assert.equal(pairingRequestCount, 1);
@@ -1034,7 +1041,11 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(await pairing.getByRole("link", { name: "Download Axo" }).getAttribute("href"), "/cdn/Axo.app.zip");
     await expect(pairing.getByText(/^curl -fsSL 'http:\/\/[^']+\/install\?code=B26A-NRKT' \| sh$/));
     await pairing.getByRole("button", { name: "Close Pair a Mac" }).click();
-    await account.getByRole("button", { name: "Back to chats" }).click();
+    await expect(machines.getByText("Leo's Studio", { exact: true }));
+    await machines.getByRole("button", { name: /^Leo's Studio/ }).click();
+    await preferences.waitFor({ state: "hidden" });
+    await expect(page.getByRole("heading", { name: "New chat", exact: true }));
+    await expect(composer.getByRole("button", { name: "Host: Leo's Studio" }));
     await expect(chats.getByRole("button", { name: /^Browser Agent/ }));
 
     // On a phone-sized screen the layers stack: the conversation first, the chats a swipe or a tap away.
@@ -1046,6 +1057,11 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.waitForFunction(() => document.querySelector(".layer-conversation").getBoundingClientRect().left > 200, null, { timeout: 5_000 });
     await page.waitForTimeout(500);
     await shot("phone-chats");
+    await accountButton.click();
+    await expect(machines.getByText("Leo's Studio", { exact: true }));
+    await shot("phone-machines");
+    await preferences.getByRole("button", { name: "Close Settings" }).click();
+    await expect(chats);
     await chats.getByRole("button", { name: /^Browser Agent/ }).click();
     await page.waitForFunction(() => document.querySelector(".layer-conversation").getBoundingClientRect().left === 0, null, { timeout: 5_000 });
     await expect(page.getByRole("heading", { name: "Browser Agent", exact: true }));
@@ -1086,7 +1102,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: /^Browser Agent/ }));
     assert.equal(await accountButton.locator(".account-name").textContent(), "fixture@example.test");
-    assert.equal(await accountButton.getAttribute("title"), "fixture@example.test");
+    assert.equal(await accountButton.getAttribute("title"), "Manage machines · fixture@example.test");
     assert.equal(await accountButton.locator(".avatar").textContent(), "FE");
 
     // Missing or blank profile fields must not reuse an earlier identity.
@@ -1098,7 +1114,6 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
 
     // Settings keeps the selected chat in place. Both layouts edit the same preferences.
     const settingsButton = chats.getByRole("button", { name: "Settings", exact: true });
-    const preferences = page.getByRole("dialog", { name: "Settings", exact: true });
     const sections = preferences.getByRole("navigation", { name: "Settings sections" });
     const chatSettings = sections.getByRole("button", { name: "Chats" });
     const activeFor = preferences.getByRole("combobox", { name: "Active for" });
@@ -1117,7 +1132,8 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(await activeFor.inputValue(), "10");
     await activeFor.selectOption("3");
     assert.ok(await sections.evaluate(nav => nav.scrollWidth <= nav.clientWidth));
-    await sections.getByRole("button", { name: "Computers" }).click();
+    await sections.getByRole("button", { name: "Machines" }).click();
+    assert.ok(await machines.evaluate(el => el.scrollWidth <= el.clientWidth));
     await expect(preferences.getByRole("button", { name: "Pair a Mac" }));
     await page.setViewportSize({ width: 1440, height: 960 });
     await sections.getByRole("button", { name: "Apps" }).click();

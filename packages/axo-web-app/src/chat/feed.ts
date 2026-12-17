@@ -342,7 +342,9 @@ function sameRow(a: FeedRow, b: FeedRow): boolean {
 
 function sameMessage(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) return true;
-  return a.key === b.key && a.id === b.id && a.role === b.role && a.share === b.share && a.text === b.text && a.timestamp === b.timestamp
+  // A cached preview can look identical to the verified record that gives it branch actions.
+  return a.at?.cursor === b.at?.cursor && a.at?.hash === b.at?.hash
+    && a.key === b.key && a.id === b.id && a.role === b.role && a.share === b.share && a.text === b.text && a.timestamp === b.timestamp
     && a.images.length === b.images.length && a.images.every((image, index) => image.src === b.images[index]?.src)
     && (a.files?.length ?? 0) === (b.files?.length ?? 0)
     && (a.tool === b.tool || (a.tool !== null && b.tool !== null && a.tool.callId === b.tool.callId

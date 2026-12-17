@@ -292,7 +292,7 @@ test("host icons distinguish platforms and retain them through cached reconnect"
     { ...base, hostId, label: "Linux server", hostKind: "linux" },
     { ...base, hostId: sid(101), label: "Windows PC", hostKind: "windows" },
     { ...base, hostId: sid(102), label: "MacBook", hostKind: "macos", model: { identifier: "MacBookPro18,3" } },
-    { ...base, hostId: sid(103), label: "Unknown computer", hostKind: "macos" },
+    { ...base, hostId: sid(103), label: "Unknown computer", hostKind: "macos", online: false },
   ];
   const cloud = await startCloud(new Map([[sid(1), [record(1, { role: "user", content: "Hello from Linux" })]]]), [listed(sid(1), "Icons", 1)], { hosts });
   let app;
@@ -301,10 +301,16 @@ test("host icons distinguish platforms and retain them through cached reconnect"
     const page = await app.browser.newPage({ viewport: { width: 1100, height: 800 } });
     await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
     await page.locator('.host-picker [data-icon="linux"]').waitFor();
-    await page.getByRole("button", { name: "Account and computers", exact: true }).click();
+    await page.getByRole("button", { name: /^Machines for / }).click();
+    const machines = page.getByRole("dialog", { name: "Settings" }).getByRole("region", { name: "Machines" });
+    await machines.waitFor();
     for (const [label, icon] of [["Linux server", "linux"], ["Windows PC", "windows"], ["MacBook", "laptop"], ["Unknown computer", "desktop"]]) {
-      assert.equal(await page.locator(".mac-row-wrap", { hasText: label }).locator(".mac-icon").getAttribute("data-icon"), icon);
+      assert.equal(await machines.locator(".mac-row-wrap", { hasText: label }).locator(".mac-icon").getAttribute("data-icon"), icon);
     }
+    const offline = machines.locator(".mac-row-wrap", { hasText: "Unknown computer" });
+    assert.match(await offline.locator("small").textContent(), /Offline .*last seen/);
+    assert.ok(await offline.locator(".mac-row").isDisabled());
+    assert.ok(await offline.getByRole("button", { name: "Rename Unknown computer" }).isEnabled());
     for (const theme of ["light", "dark"]) {
       await page.evaluate(theme => { document.documentElement.dataset.appearance = theme; }, theme);
       await page.screenshot({ path: output(`web-host-icons-${theme}.png`) });

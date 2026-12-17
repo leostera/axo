@@ -4,7 +4,7 @@ import { followInApp } from "./route.ts";
 import {
   activeWindowChoices, adjacentChat, chatSections, groupOf, updateActivityFocus, shownChatSections, earlierLimitChoices, groupOrders, groupTitles, holdingSections, pinnedOrders,
   regroupIntervalChoices, rowOrderTitles, sessionActivity, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
-  type ChatSection, type ChatActivityFocus, type SessionActivity, type GroupingSettings, type RowOrder, type SessionPins, type SessionSeen,
+  type ChatSection, type ChatActivityFocus, type SessionActivity, type GroupingSettings, type RowOrder, SessionPins, type SessionSeen,
 } from "./sidebar.ts";
 import { chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry } from "./workbench.ts";
 
@@ -34,6 +34,13 @@ class ChatListStore {
 
   togglePin(sessionId: string): void {
     this.current.pins = this.pins.toggled(sessionId);
+    savePins(this.pins);
+    this.changed();
+  }
+
+  replacePin(previous: string, next: string): void {
+    if (!this.pins.has(previous)) return;
+    this.current.pins = new SessionPins(this.pins.ids.map(id => id === previous ? next : id));
     savePins(this.pins);
     this.changed();
   }

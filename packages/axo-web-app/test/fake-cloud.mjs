@@ -5,7 +5,7 @@ import { createServer as createNetServer } from "node:net";
 import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
-import { QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
+import { BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
 import { chromium } from "playwright-core";
@@ -47,7 +47,7 @@ export async function freePort() {
  * A cloud with one Mac, whose socket the test drives: `transcripts` holds each chat's records, by
  * Session id, and `sessions` what the sidebar lists (see `listed`).
  */
-export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts } = {}) {
+export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches } = {}) {
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
   const uploads = fakeAssetUploads();
   const modelSets = [];
@@ -121,6 +121,17 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         reply({ hosts: listedHosts, sessions });
         for (const elicitation of requests.values()) socket.send(JSON.stringify({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation } }));
         return;
+      }
+      if (call.method === BRANCH_METHOD) {
+        const request = branchRequestSchema.parse(call.params);
+        const result = branches?.(request, send) ?? { revision: 0, entries: [] };
+        if (result.error) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: result.error }));
+        return reply(result);
+      }
+      if (call.method === "axo.client.session.older" && branches) {
+        const { sessionId, before, limit } = call.params;
+        const records = transcripts.get(sessionId).filter(line => line.cursor < before).slice(-limit);
+        return reply({ epoch: 1, records, older: records[0]?.cursor > 1 ? records[0].cursor : null });
       }
       if (call.method === QUEUE_METHOD) {
         const request = queueRequestSchema.parse(call.params);

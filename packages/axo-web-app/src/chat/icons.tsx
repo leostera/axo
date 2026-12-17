@@ -3,6 +3,7 @@ import type { ToolActivity, ToolKind } from "./transcript.ts";
 
 /** The few symbols the chat uses, drawn after their SF Symbols counterparts on the phone. */
 export type IconName =
+  | "branch" | "origin" | "northEast" | "history" | "backtrack"
   | "queued" | "grip" | "steer" | "trash"
   | "chat" | "skill" | "sessions" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
   | "close" | "terminal" | "code" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown"
@@ -11,6 +12,11 @@ export type IconName =
   | "bell" | "macStudio" | "macMini" | "desktop" | "tower" | "linux" | "windows";
 
 const paths: Record<IconName, string> = {
+  branch: "M6 3v12m3 3a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm12-12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm-3 3a9 9 0 0 1-9 9",
+  origin: "M9 14 4 9l5-5M4 9h12a4 4 0 0 1 4 4v7",
+  northEast: "M6 18 18 6M6 6h12v12",
+  history: "M3 12a9 9 0 1 1 2.5 6M3 4v8h7M12 7v5l3 2",
+  backtrack: "M9 14 4 9l5-5M4 9h10a5.5 5.5 0 0 1 0 11H9",
   grip: "M9 5h.4M15 5h.4M9 12h.4M15 12h.4M9 19h.4M15 19h.4",
   queued: "M4 4v12a3 3 0 0 0 3 3h13m-3-3 3 3-3 3M9 6h10M9 11h6",
   steer: "M3 5v4a4 4 0 0 0 4 4h14m-5-5 5 5-5 5",

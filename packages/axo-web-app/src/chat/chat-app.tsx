@@ -6,7 +6,7 @@ import { Conversation } from "./conversation.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
 import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
-import { ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
+import { chatList, ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
 import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
@@ -35,7 +35,7 @@ const WIDE_QUERY = "(min-width: 900px)";
 export type AccountProfile = { email: string | null; name: string | null };
 
 /** The phone's layers, left to right. The conversation is home. */
-type Layer = "account" | "chats" | "conversation" | "info";
+type Layer = "chats" | "conversation" | "info";
 
 type Appearance = "system" | "light" | "dark";
 const APPEARANCE_KEY = "axo.appearance";
@@ -84,14 +84,16 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
   const follow = (route: ChatRoute) => {
     const host = route.kind === "chat" ? workbench.hosts.find(candidate => candidate.hostId === route.hostId) : undefined;
     if (route.kind === "chat" && host) {
-      if (workbench.openHostId !== host.hostId || workbench.selection?.kind !== "chat"
-        || workbench.selection.sessionId !== route.sessionId) workbench.selectChat(host.hostId, route.sessionId);
+      const split = /^#at-(\d{1,10})$/.exec(window.location.hash);
+      if (split || workbench.openHostId !== host.hostId || workbench.selection?.kind !== "chat"
+        || workbench.selection.sessionId !== route.sessionId) workbench.selectChat(host.hostId, route.sessionId, split ? { cursor: Number(split[1]) } : undefined);
     } else workbench.newChat();
   };
 
   // What is on screen, in the URL. The first listing of the Macs opens the chat the URL names, if
   // it is still there; until then the URL waits to be read.
-  const path = routePath(basePath, workbench.openHostId, workbench.selection);
+  const cursor = workbench.selection?.kind === "chat" ? workbench.branchFocus?.cursor : undefined;
+  const path = routePath(basePath, workbench.openHostId, workbench.selection) + (typeof cursor === "number" ? "#at-" + cursor : "");
   // Resolve the destination before paint, so live readiness cannot expose Send on an old route.
   useLayoutEffect(() => {
     if (!["loaded", "cached"].includes(workbench.hostsPhase) || pageOpen) return;
@@ -123,7 +125,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
       }
       return;
     }
-    if (window.location.pathname === path) return;
+    if (window.location.pathname + window.location.hash === path) return;
     if (route) window.history.replaceState(null, "", path);
     else window.history.pushState(null, "", path);
   }, [path, workbench.hostsPhase, workbench.navigationRevision, pageOpen]);
@@ -155,6 +157,10 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 }) {
   const workbench = useMemo(() => new ChatWorkbench(backend ?? new RemoteAxoApi(apiBaseUrl), undefined, undefined, undefined, undefined, assetUploader(apiBaseUrl), accountId ? new ChatCache(accountId) : null), [backend, accountId]);
   useSyncExternalStore(workbench.subscribe, workbench.getVersion);
+  useEffect(() => {
+    workbench.onBranchReplaced = (from, to) => chatList.replacePin(from, to);
+    return () => { workbench.onBranchReplaced = undefined; };
+  }, [workbench]);
   const dictation = useMemo(() => BrowserDictation.supported ? new DraftDictation(workbench, new BrowserDictation()) : null, [workbench]);
   useEffect(() => dictation?.connect(), [dictation]);
   const wide = useWide();
@@ -163,7 +169,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const [sessionsOpen, setSessionsOpen] = useState(() => isSessionsPath(basePath, window.location.pathname));
   const [infoOpen, setInfoOpen] = useState(false);
   const [action, setAction] = useState<ChatRowAction | null>(null);
-  const [sheet, setSheet] = useState<"settings" | "pair" | "search" | null>(null);
+  const [sheet, setSheet] = useState<SettingsSection | "pair" | "search" | null>(null);
   // Settings › Apps is a page with its own URL. A sign-in comes back to an app's page (or, from
   // before, to `<base>/apps`) with how it went in the query, which is then dropped.
   const [settings, setSettings] = useState<SettingsRoute | null>(() => {
@@ -272,15 +278,14 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     show("conversation");
   };
   const pairMac = pairingUrl ? () => setSheet("pair") : undefined;
-  const handleShowAccount = useCallback(() => show("account"), [show]);
+  const handleOpenMachines = useCallback(() => setSheet("Machines"), []);
   const handleOpenSearch = useCallback(() => setSheet("search"), []);
-  const handleOpenSettings = useCallback(() => setSheet("settings"), []);
+  const handleOpenSettings = useCallback(() => setSheet("General"), []);
 
   // No swipes: the panes open and close by the bars' buttons alone, so selecting a message's text
   // (a drag, or a long press on a phone) is never taken for a swipe.
-  const sidebar: Layer = wide ? (layer === "account" ? "account" : "chats") : layer;
   const stackClass = wide
-    ? `stack wide sidebar-${sidebar}${infoOpen && !sessionsOpen ? " info-open" : ""}`
+    ? `stack wide${infoOpen && !sessionsOpen ? " info-open" : ""}`
     : `stack narrow at-${layer}`;
   const infoVisible = !sessionsOpen && (wide ? infoOpen : layer === "info");
   const questions = workbench.questions();
@@ -291,18 +296,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   return (
     <main className="chat-app">
       <div className={stackClass} inert={settings !== null}>
-        <div className="layer layer-account" inert={wide ? sidebar !== "account" : layer !== "account"}>
-          <AccountPanel
-            workbench={workbench}
-            profile={profile}
-            onOpenMac={openMac}
-            onShowChats={() => show("chats")}
-            onPair={pairMac}
-            onApps={appsUrl ? openApps : undefined}
-            onSettings={() => setSheet("settings")}
-          />
-        </div>
-        <div className="layer layer-chats" inert={wide ? sidebar !== "chats" : layer !== "chats"}>
+        <div className="layer layer-chats" inert={!wide && layer !== "chats"}>
           <ChatsPanel
             sessionsOpen={sessionsOpen}
             sessionsHref={sessionsPath(basePath)}
@@ -320,7 +314,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             onAction={handleAction}
             onNewChat={handleNewChat}
             profile={profile}
-            onAccount={handleShowAccount}
+            onMachines={handleOpenMachines}
             onApps={appsUrl ? openApps : undefined}
             onSearch={handleOpenSearch}
             onSettings={handleOpenSettings}
@@ -331,15 +325,14 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             <SessionsPage workbench={workbench} basePath={basePath} asking={asking} wide={wide}
               onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
           ) : (
-            <Conversation workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
+            <Conversation basePath={basePath} workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
               onShowChats={() => show("chats")} onToggleInfo={toggleInfo}
               onApps={appsUrl ? openApps : undefined} />
           )}
         </div>
-        {!wide && (layer === "chats" || layer === "account") ? (
+        {!wide && layer === "chats" ? (
           // The strip of the next layer is a way back to it, as on the phone.
-          <button className="layer-edge" onClick={() => show(layer === "account" ? "chats" : "conversation")}
-            aria-label={layer === "account" ? "Chats" : "Conversation"} />
+          <button className="layer-edge" onClick={() => show("conversation")} aria-label="Conversation" />
         ) : null}
         <div className="layer layer-info" inert={!infoVisible}>
           {infoVisible ? <InfoPanel workbench={workbench} asking={asking} onClose={toggleInfo} /> : null}
@@ -355,15 +348,15 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           handleSelectChat(hostId, sessionId);
         }} />
       ) : null}
-      {sheet === "settings" ? (
-        <SettingsSheet profile={profile} appearance={appearance} onAppearance={setAppearance}
-          onClose={() => setSheet(null)} onPair={pairMac}
+      {sheet && sheet !== "search" && sheet !== "pair" ? (
+        <SettingsSheet section={sheet} onSection={setSheet} profile={profile} appearance={appearance} onAppearance={setAppearance}
+          onClose={() => setSheet(null)}
           onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
           onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined}>
-          <ComputerList workbench={workbench} onOpenMac={openMac} />
+          <MachineSettings workbench={workbench} onOpen={openMac} onPair={pairMac} />
         </SettingsSheet>
       ) : null}
-      {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={() => setSheet(null)} /> : null}
+      {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={handleOpenMachines} /> : null}
       {settings && appsUrl ? (
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
       ) : null}
@@ -375,7 +368,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 const ChatsPanel = memo(function ChatsPanel({
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, navigationEnabled,
-  onSelect, onAction, onNewChat, profile, onAccount, onApps, onSearch, onSettings, sessionsOpen, sessionsHref, onShowAll,
+  onSelect, onAction, onNewChat, profile, onMachines, onApps, onSearch, onSettings, sessionsOpen, sessionsHref, onShowAll,
 }: {
   navigationEnabled: boolean;
   sessionsOpen: boolean;
@@ -393,7 +386,7 @@ const ChatsPanel = memo(function ChatsPanel({
   onAction: (action: ChatRowAction) => void;
   onNewChat: () => void;
   profile?: AccountProfile;
-  onAccount: () => void;
+  onMachines: () => void;
   onApps?: () => void;
   onSearch: () => void;
   onSettings: () => void;
@@ -407,7 +400,8 @@ const ChatsPanel = memo(function ChatsPanel({
     [openHostId, selectedSessionId],
   );
   const pageVisible = usePageVisible();
-  const accountName = profile?.name?.trim() || profile?.email?.trim();
+  const email = profile?.email?.trim();
+  const accountName = profile?.name?.trim() || email;
   return (
     <nav className="panel chats-panel" aria-label="Chats">
       <header className="layer-bar top panel-header">
@@ -449,17 +443,22 @@ const ChatsPanel = memo(function ChatsPanel({
           hostsPhase === "loaded" && hostsCount === 0 ? (
             <div className="panel-empty">
               <Icon name="laptop" size={28} />
-              <strong>No Macs yet</strong>
+              <strong>No machines yet</strong>
               <p>On a Mac, open Axo → Settings → Remote Access and link it with a pairing code.</p>
+              <button className="pill-button" onClick={onMachines}>Manage machines</button>
             </div>
           ) : <p className="panel-note">{hostsPhase === "loading" ? "Loading chats…" : "Your chats will appear here."}</p>
         )}
       </div>
       <footer className="layer-bar bottom panel-footer">
-        <button className="account-button" onClick={onAccount} aria-label="Account and computers" title={accountName || "Account and computers"}>
+        <button className="account-button" onClick={onMachines} aria-label={`Machines for ${accountName || "Account"}`} aria-haspopup="dialog"
+          title={accountName ? `Manage machines · ${email || accountName}` : "Manage machines"}>
           {accountName ? <span className="avatar" aria-hidden="true">{initials(accountName)}</span> : <Icon name="person" />}
-          <span className="account-name">{accountName || "Account"}</span>
-          <Icon name="chevronDown" size={13} />
+          <span className="account-identity">
+            <span className="account-name">{accountName || "Account"}</span>
+            {email && email !== accountName ? <small>{email}</small> : null}
+          </span>
+          <Icon name="desktop" size={16} />
         </button>
         <button className="circle-button" onClick={onSettings} aria-label="Settings" title="Settings"><Icon name="gear" /></button>
       </footer>
@@ -467,21 +466,17 @@ const ChatsPanel = memo(function ChatsPanel({
   );
 });
 
-// MARK: - Account
+// MARK: - Machines and identity
 
 function hostSummary(host: Host): string {
   const chats = host.sessions.filter(isChat).length;
   const count = chats === 1 ? "1 chat" : `${chats} chats`;
   if (host.status === "online") return count;
   const seen = Date.parse(host.lastSeenAt);
-  return Number.isNaN(seen) ? `${count} · offline` : `${count} · last seen ${relativeTime(seen)}`;
+  return Number.isNaN(seen) ? count : `${count} · last seen ${relativeTime(seen)}`;
 }
 
-/**
- * A Mac of the account: tap to start a chat on it, as on the phone (an offline one cannot), or
- * name it with the pencil. The network's name for a Mac is rarely what anyone calls it.
- */
-function MacRow({ host, selected, onOpen, onRename }: {
+function MachineRow({ host, selected, onOpen, onRename }: {
   host: Host;
   selected: boolean;
   onOpen: () => void;
@@ -490,39 +485,52 @@ function MacRow({ host, selected, onOpen, onRename }: {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(host.label);
   const [saving, setSaving] = useState(false);
-  const start = () => { setName(host.label); setEditing(true); };
+  const [failed, setFailed] = useState(false);
+  const start = () => { setName(host.label); setFailed(false); setEditing(true); };
   const save = async () => {
+    if (saving) return;
     if (name.trim() === host.label) return setEditing(false);
     setSaving(true);
+    setFailed(false);
     const saved = await onRename(name);
     setSaving(false);
     if (saved) setEditing(false);
+    else setFailed(true);
   };
   if (editing) {
     return (
-      <form className="mac-row editing" onSubmit={event => { event.preventDefault(); void save(); }}>
-        <Icon name={hostIcon(host)} size={22} />
-        <input className="mac-name-input" value={name} maxLength={64} autoFocus disabled={saving}
-          aria-label={`Name for ${host.label}`} placeholder="Empty goes back to the Mac's own name"
-          onChange={event => setName(event.target.value)}
-          onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setEditing(false); } }} />
-        <button type="submit" className="plain-icon-button" aria-label="Save the name" disabled={saving}><Icon name="check" size={16} /></button>
+      <form onSubmit={event => { event.preventDefault(); void save(); }}>
+        <div className="mac-row editing">
+          <Icon name={hostIcon(host)} size={21} />
+          <input className="mac-name-input" value={name} maxLength={64} autoFocus disabled={saving}
+            aria-label={`Name for ${host.label}`} placeholder="Use original name"
+            onChange={event => setName(event.target.value)}
+            onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setEditing(false); } }} />
+          <button type="button" className="plain-icon-button" aria-label="Cancel rename" disabled={saving} onClick={() => setEditing(false)}>
+            <Icon name="close" size={16} />
+          </button>
+          <button type="submit" className="plain-icon-button" aria-label="Save the name" disabled={saving}><Icon name="check" size={17} /></button>
+        </div>
+        {failed ? <p className="panel-warning" role="alert">Couldn’t save the name. Try again.</p> : null}
       </form>
     );
   }
   return (
-    <div className="mac-row-wrap">
-      <button className={selected ? "mac-row selected" : "mac-row"} aria-current={selected ? "true" : undefined} onClick={onOpen}
-        title="Start a draft on this Mac">
-        <span className="mac-icon" data-icon={hostIcon(host)} title={host.model?.name}><Icon name={hostIcon(host)} size={22} /></span>
+    <div className={selected ? "mac-row-wrap selected" : "mac-row-wrap"}>
+      <button className="mac-row" aria-current={selected ? "true" : undefined} onClick={onOpen} disabled={host.status !== "online"}
+        title={host.status === "online" ? `Start a new chat on ${host.label}` : `${host.label} is offline`}>
+        <span className="mac-icon" data-icon={hostIcon(host)} title={host.model?.name}><Icon name={hostIcon(host)} size={21} /></span>
         <span className="mac-copy">
           <strong>{host.label}</strong>
-          <small>{hostSummary(host)}</small>
+          <small>
+            <span className={`mac-dot ${host.status}`} aria-hidden="true" />
+            {host.status === "online" ? "Online" : "Offline"} · {hostSummary(host)}
+          </small>
         </span>
-        <span className={`mac-dot ${host.status}`} aria-label={host.status === "online" ? "Online" : "Offline"} />
+        {selected ? <Icon name="check" size={16} /> : null}
       </button>
-      <button className="plain-icon-button mac-rename" onClick={start} aria-label={`Rename ${host.label}`} title="Rename this Mac">
-        <Icon name="pencil" size={14} />
+      <button className="plain-icon-button" onClick={start} aria-label={`Rename ${host.label}`} title="Rename machine">
+        <Icon name="pencil" size={15} />
       </button>
     </div>
   );
@@ -533,70 +541,46 @@ function initials(name: string): string {
 }
 
 function Profile({ profile }: { profile?: AccountProfile }) {
-  const name = profile?.name || profile?.email || "Signed in";
+  const email = profile?.email?.trim();
+  const name = profile?.name?.trim() || email || "Signed in";
   return (
     <div className="profile">
       <span className="avatar" aria-hidden="true">{initials(name)}</span>
       <span className="profile-copy">
         <strong>{name}</strong>
-        {profile?.email && profile.name ? <span>{profile.email}</span> : null}
+        {email && name !== email ? <span>{email}</span> : null}
         <small>Signed in with Cloudflare</small>
       </span>
     </div>
   );
 }
 
-function ComputerList({ workbench, onOpenMac }: { workbench: ChatWorkbench; onOpenMac: (hostId: string) => void }) {
-  return (
-    <>
-      {workbench.hosts.map(host => (
-        <MacRow key={host.hostId} host={host} selected={host.hostId === workbench.openHostId}
-          onOpen={() => onOpenMac(host.hostId)} onRename={name => workbench.renameHost(host.hostId, name)} />
-      ))}
-      {workbench.hostsPhase === "loaded" && workbench.hosts.length === 0 ? <p className="panel-note">No Macs yet. Pair one to chat with it from here.</p> : null}
-    </>
-  );
-}
-
-function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onApps, onSettings }: {
+function MachineSettings({ workbench, onOpen, onPair }: {
   workbench: ChatWorkbench;
-  profile?: AccountProfile;
-  onOpenMac: (hostId: string) => void;
-  onShowChats: () => void;
+  onOpen: (hostId: string) => void;
   onPair?: () => void;
-  onApps?: () => void;
-  onSettings: () => void;
 }) {
   return (
-    <nav className="panel account-panel" aria-label="Account">
-      <header className="layer-bar top panel-header">
-        <h1 className="panel-title">Account</h1>
-        <span className="spacer" />
-        <button className="circle-button wide-only" onClick={onShowChats} aria-label="Back to chats"><Icon name="close" size={16} /></button>
-      </header>
-      <div className="panel-scroll">
-        <Profile profile={profile} />
-        <h2 className="section-title"><span>Computers</span></h2>
-        <ComputerList workbench={workbench} onOpenMac={onOpenMac} />
-        {onApps ? (
-          <>
-            <h2 className="section-title"><span>Apps</span></h2>
-            <button className="mac-row" onClick={onApps}>
-              <Icon name="plug" size={22} />
-              <span className="mac-copy">
-                <strong>Apps</strong>
-                <small>Gmail and MCP servers</small>
-              </span>
-            </button>
-          </>
-        ) : null}
+    <>
+      <div className="preferences-machines">
+        <h3>Machines</h3>
+        {onPair ? <button className="pill-button" onClick={onPair}><Icon name="pair" size={16} /> Pair a Mac</button> : null}
       </div>
-      <footer className="layer-bar bottom panel-footer">
-        {onPair ? <button className="pill-button primary" onClick={onPair}><Icon name="pair" size={18} /> Pair a Mac</button> : null}
-        <span className="spacer" />
-        <button className="circle-button" onClick={onSettings} aria-label="Settings"><Icon name="gear" /></button>
-      </footer>
-    </nav>
+      {workbench.hostsPhase === "failed" ? <p className="panel-warning" role="alert">{workbench.failure}</p> : null}
+      {workbench.hosts.length > 0 ? (
+        <>
+          <p className="sheet-note">Choose an online machine to start a new chat.</p>
+          <div className="machine-list">
+            {workbench.hosts.map(host => (
+              <MachineRow key={host.hostId} host={host} selected={host.hostId === workbench.openHostId}
+                onOpen={() => onOpen(host.hostId)} onRename={name => workbench.renameHost(host.hostId, name)} />
+            ))}
+          </div>
+        </>
+      ) : workbench.hostsPhase === "loaded" ? (
+        <p className="sheet-note">No machines yet.{onPair ? " Pair a Mac to start chatting." : ""}</p>
+      ) : workbench.hostsPhase === "loading" ? <p className="sheet-note" role="status">Loading machines…</p> : null}
+    </>
   );
 }
 
@@ -644,7 +628,7 @@ function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; a
         ) : (
           <p className="panel-note centered">Nothing here yet. Send a message and this chat starts on your Mac.</p>
         )}
-        {session && host ? (
+        {session && host && !workbench.readOnly ? (
           <div className="grouped info-actions">
             <button className="grouped-row nav-row" disabled={restarting || host.status !== "online"} onClick={() => setConfirmingRestart(true)}>
               {restarting ? <span className="spinner" aria-hidden="true" /> : <Icon name="restart" size={18} />}
@@ -719,8 +703,9 @@ function ThemePreview({ theme }: { theme: Appearance }) {
 const settingsSections = [
   { title: "General", icon: "gear" },
   { title: "Chats", icon: "chat" },
-  { title: "Computers", icon: "desktop" },
+  { title: "Machines", icon: "desktop" },
 ] as const;
+type SettingsSection = typeof settingsSections[number]["title"];
 
 function useModalDialog() {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -803,17 +788,17 @@ function ChatActionDialog({ workbench, action, onClose }: {
   );
 }
 
-function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, onPair, onApps, children }: {
+function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onSignOut, onApps, children }: {
+  section: SettingsSection;
+  onSection: (section: SettingsSection) => void;
   profile?: AccountProfile;
   appearance: Appearance;
   onAppearance: (value: Appearance) => void;
   onClose: () => void;
   onSignOut?: () => void;
-  onPair?: () => void;
   onApps?: () => void;
   children: ReactNode;
 }) {
-  const [section, setSection] = useState<typeof settingsSections[number]["title"]>("General");
   const dialog = useModalDialog();
   return (
     <dialog className="preferences" ref={dialog} aria-labelledby="settings-title" onCancel={onClose}
@@ -825,7 +810,7 @@ function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, 
         </header>
         <nav aria-label="Settings sections">
           {settingsSections.map(({ title, icon }) => (
-            <button key={title} aria-current={section === title ? "page" : undefined} onClick={() => setSection(title)}>
+            <button key={title} aria-current={section === title ? "page" : undefined} onClick={() => onSection(title)}>
               <Icon name={icon} size={17} />{title}
             </button>
           ))}
@@ -855,15 +840,7 @@ function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, 
               </div>
               <NotificationSettings />
             </>
-          ) : section === "Chats" ? <ChatListSettings /> : (
-            <>
-              <div className="preferences-computers">
-                <h3>Computers</h3>
-                {onPair ? <button className="pill-button" onClick={onPair}><Icon name="pair" size={16} /> Pair a Mac</button> : null}
-              </div>
-              {children}
-            </>
-          )}
+          ) : section === "Chats" ? <ChatListSettings /> : children}
         </section>
       </div>
     </dialog>

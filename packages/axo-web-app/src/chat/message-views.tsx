@@ -3,6 +3,7 @@ import { inlineSpans, parseMarkdown, type InlineSpan, type MarkdownBlock } from 
 import { canAnswerQuestionHere, type ChatMessage, type ChatQuestion } from "./transcript.ts";
 import { type AskedQuestion, type WaitingPrompt } from "./workbench.ts";
 import { pendingLabel } from "./pi-controls.ts";
+import { BranchMessage } from "./branches.tsx";
 import { Icon } from "./icons.tsx";
 import { highlight } from "./highlight.ts";
 import { ToolCard } from "./tool-views.tsx";
@@ -215,7 +216,9 @@ export const MessageView = memo(function MessageView({ message, working, live = 
   switch (message.role) {
     case "user":
       return (
-        <div className={`message user-message${entering}`}>
+        <BranchMessage message={message} className={`message user-message${entering}`}
+          controls={message.text && <CopyButton subject="message" text={message.text} />}
+          time={message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}>
           {message.images.length ? <div className="message-images">{message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}</div> : null}
           {message.files?.length ? (
             <div className="pending-files">
@@ -233,22 +236,16 @@ export const MessageView = memo(function MessageView({ message, working, live = 
               <pre><Redactable text={message.skill.instructions} /></pre>
             </details>
           ) : null}
-          {message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}
-        </div>
+        </BranchMessage>
       );
     case "assistant":
       return (
-        <div className={`message assistant-message${entering}`}>
+        <BranchMessage message={message} className={`message assistant-message${entering}`}
+          controls={live ? null : <><CopyButton text={message.text} /><ShareButton text={message.text} /></>}
+          time={!live && message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}>
           {message.images.length ? <div className="message-images">{message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}</div> : null}
           {text(false)}
-          {live ? null : (
-            <div className="message-actions">
-              <CopyButton text={message.text} />
-              <ShareButton text={message.text} />
-              {message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}
-            </div>
-          )}
-        </div>
+        </BranchMessage>
       );
     case "thinking":
       return (

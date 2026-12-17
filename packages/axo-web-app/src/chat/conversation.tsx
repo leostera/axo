@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
+import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
 import { ASSET_LIMITS } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
@@ -13,6 +13,8 @@ import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
 import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
+import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, useBranchScope } from "./branches.tsx";
+import { rowAt, type Split } from "./branch-history.ts";
 import { QueuedMessages } from "./queued-messages.tsx";
 import { SendButton, CompletionMenu } from "./composer-controls.tsx";
 import { ModelPicker } from "./model-picker.tsx";
@@ -30,7 +32,8 @@ const INITIAL_VISIBLE_ROWS = 20;
 const REVEAL_OLDER_STEP = 30;
 
 /** The current chat or draft. Narrow layouts reach the sidebar through the menu button. */
-export function Conversation({ workbench, wide, visible, onShowChats, onToggleInfo, onApps, dictation }: {
+export function Conversation({ basePath, workbench, wide, visible, onShowChats, onToggleInfo, onApps, dictation }: {
+  basePath: string;
   workbench: ChatWorkbench;
   wide: boolean;
   visible: boolean;
@@ -46,8 +49,10 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
   const selection = workbench.selection;
   const chat = session ? workbench.chat(session.sessionId) : null;
   const transcript = chat?.transcript ?? null;
+  const scope = useBranchScope(workbench, basePath);
+  const readOnly = workbench.readOnly;
   const online = workbench.canSendToSelection;
-  const canCompose = Boolean(host && selection) && !workbench.isSending;
+  const canCompose = !readOnly && Boolean(host && selection) && !workbench.isSending;
   const draftKey = workbench.selectedDraftKey;
   useLayoutEffect(() => {
     if (!visible) dictation?.composerHidden();
@@ -304,7 +309,42 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
       void workbench.loadOlderHistory(session.sessionId);
     }
   }, [session?.sessionId, history.kind, history.kind === "loaded" ? history.records : 0, hiddenTop, revealOlder, workbench]);
-  const requests = useInlineRequests(workbench, host?.hostId, session?.sessionId);
+  // A link can target a split well before the initial window. Read earlier pages only until
+  // its preceding row is present, then mount that row and place it where the reader left it.
+  const focus = workbench.branchFocus;
+  const placed = useRef<typeof focus>(undefined);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !session || !focus || focus === placed.current || chat?.cached || history.kind !== "loaded") return;
+    if (focus.cursor === "end") {
+      placed.current = focus;
+      following.current = true;
+      followEnd(element);
+      footer.current?.querySelector("textarea")?.focus({ preventScroll: true });
+      return;
+    }
+    if (!scope || !transcript) return;
+    const row = rowAt(feed.items, focus.cursor);
+    if (row === -1 && history.hasOlder && !workbench.failure) {
+      void workbench.loadOlderHistory(session.sessionId);
+      return;
+    }
+    if (hiddenTop > Math.max(0, row - 3)) {
+      setTailWindow({ sessionId: session.sessionId, cached: false, seeded: true, hiddenTop: Math.max(0, row - 3) });
+      return;
+    }
+    const split = element.querySelector<HTMLElement>(`[data-split="${focus.cursor}"]`);
+    const target = split ?? element.querySelector<HTMLElement>(`[data-record="${focus.cursor}"]`);
+    const y = focus.offset ?? (element.getBoundingClientRect().top + element.clientHeight * 0.38);
+    setScrollTop(element, target ? element.scrollTop + target.getBoundingClientRect().top - y : 0);
+    placed.current = focus;
+    following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 1;
+    setShowJump(!following.current);
+    lastScrollTop.current = element.scrollTop;
+    anchor.current = findAnchor(element);
+  }, [scope, session, focus, feed, chat?.cached, transcript, history, hiddenTop, workbench]);
+
+  const requests = useInlineRequests(workbench, host?.hostId, readOnly ? undefined : session?.sessionId);
   const empty = !session || (requests.length === 0 && messageCount === 0 && !transcript?.live.length && !chat?.waiting.length);
   const trouble = !host ? null
     : workbench.hostsPhase === "cached" ? `Connecting to ${host.label}…`
@@ -316,6 +356,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
       : transcript?.messages.some(message => message.tool?.status === "running") ? "Using tools…" : "Thinking…";
 
   return (
+    <BranchContext.Provider value={scope}>
     <section className="conversation" aria-label="Conversation" ref={section}>
       <header className="layer-bar top conversation-header">
         {wide ? (
@@ -325,8 +366,11 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
         )}
         <h1 className="conversation-title" title={chatTitle(session)}>{chatTitle(session)}</h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
+        <BranchPicker key={sessionKey} />
         <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>
       </header>
+      {!readOnly && focus?.cursor === "end" && focus.notice && <BranchNotice key={"notice-" + sessionKey} notice={focus.notice} />}
+      {readOnly && <SavedVersion key={sessionKey} workbench={workbench} />}
 
       <div className="transcript" ref={scroller} onScroll={onScroll} onWheel={onWheel}
         onTouchStart={onTouchStart} onTouchMove={onTouchMove} data-testid="transcript">
@@ -343,7 +387,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
           ) : null}
           {history.kind === "loading" && empty ? <p className="history-note">Loading the chat…</p> : null}
 
-          {empty && !preview && history.kind !== "loading" ? (
+          {!readOnly && empty && !preview && history.kind !== "loading" ? (
             <div className="empty-chat">
               <AxoMascot className="empty-chat-mascot" />
               <h2>What are we working on?</h2>
@@ -351,12 +395,12 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
             </div>
           ) : null}
 
-          <HoldRow.Provider value={holdRow}><ConversationRows feed={feed} hiddenTop={hiddenTop} dismiss={dismiss} /></HoldRow.Provider>
+          <HoldRow.Provider value={holdRow}><ConversationRows key={sessionKey} feed={feed} hiddenTop={hiddenTop} dismiss={dismiss} /></HoldRow.Provider>
           {requests.map(question => <ElicitationCard inline key={question.elicitation.id} question={question}
             canAnswer={online && !chat?.cached && workbench.link === "connected"}
             onAnswer={(action, values, content) => void workbench.answerQuestion(question.elicitation.id, action, values, content)} />)}
           {preview ? <PendingView prompt={{ id: "submitting", text: workbench.draft(), files: workbench.attachments().map(file => file.name), state: "sending", mine: true, delivery: "interrupt" }} onDismiss={() => {}} /> : null}
-          {(working || awaitingReply) ? (
+          {!readOnly && (working || awaitingReply) ? (
             <div className="agent-activity" data-testid="agent-activity">
               <span className="agent-activity-icon"><Icon name="sparkles" size={18} /></span>
               <span className="agent-activity-title">{activityTitle}</span>
@@ -380,7 +424,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
         ) : null}
         {/* What waits for the person sits above the message box, not at the end of the transcript:
             it holds the agent up, so it is seen wherever the reader is in the history (RFD0029). */}
-        {session && transcript?.question && canAnswerQuestionHere(transcript.question) ? (
+        {!readOnly && session && transcript?.question && canAnswerQuestionHere(transcript.question) ? (
           <div className="footer-questions" aria-label="Waiting for you">
             {transcript?.question ? (
               <QuestionCard
@@ -398,7 +442,7 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
           </button>
         ) : null}
         {workbench.hostFork ? <HostForkDialog workbench={workbench} fork={workbench.hostFork} /> : null}
-        <Composer
+        {!readOnly && <Composer
           workbench={workbench}
           dictation={dictation}
           placeholder={!host ? "Choose a Mac to start a draft" : "Message Axo"}
@@ -407,9 +451,10 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
           onSend={delivery => void send(delivery)}
           onEscape={stopReply}
           onApps={onApps}
-        />
+        />}
       </footer>
     </section>
+    </BranchContext.Provider>
   );
 }
 
@@ -1014,7 +1059,19 @@ const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismi
   useSyncExternalStore(feed.subscribe, feed.getVersion);
   const start = Math.min(hiddenTop, Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS));
   const visible = start > 0 ? feed.items.slice(start) : feed.items;
-  return <>{visible.map(item => <RowView key={item.id} item={item} dismiss={dismiss} />)}</>;
+  const scope = useContext(BranchContext);
+  const trails = new Map<number, Split[]>();
+  for (const split of scope?.history.splits.values() ?? []) {
+    const index = rowAt(feed.items, split.cursor);
+    if (index === -1 && (start !== 0 || (scope?.history.current && scope.workbench.peekChat(scope.history.current.sessionId)?.older))) continue;
+    if (!trails.has(index)) trails.set(index, []);
+    trails.get(index)!.push(split);
+  }
+  const at = (index: number) => trails.get(index)?.map(split => <BranchTrails key={split.cursor} split={split} />);
+  return <>{at(-1)}{visible.map((item, index) => <Fragment key={item.id}>
+    <RowView item={item} dismiss={dismiss} />
+    {at(index + start)}
+  </Fragment>)}</>;
 });
 
 /** One row: rendered when its own row changes (a reply's words coming out), and only then. */
