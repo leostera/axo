@@ -1,0 +1,148 @@
+import {
+  PROJECT_CONFLICT, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot,
+} from "@axo/protocol";
+
+export type ProjectOutcome = { result: ProjectSnapshot } | { error: { code: number; message: string } };
+type Metadata = Omit<Project, "sessions">;
+type Change = Exclude<ProjectRequest, { op: "list" }>;
+
+// Keep the complete directory well under the 16 MiB fragmented reply limit, including
+// UTF-8 and JSON escaping. Session rows contain only two UUIDs, never transcripts.
+const MAX_PROJECTS = 512;
+const MAX_METADATA_BYTES = 4 * 1024 * 1024;
+const MAX_MEMBERS = 32_768;
+
+function rejected(message: string, code = -32602): ProjectOutcome {
+  return { error: { code, message } };
+}
+
+/** One directory per account. The composite key makes a move one atomic reassignment. */
+export class ProjectStore {
+  private readonly sql: SqlStorage;
+
+  constructor(private readonly storage: DurableObjectStorage) {
+    this.sql = storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS project_state (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), revision INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name_key TEXT UNIQUE NOT NULL, metadata TEXT NOT NULL)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS project_sessions (
+      host_id TEXT NOT NULL, session_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
+      PRIMARY KEY(host_id, session_id))`);
+  }
+
+  private revision(): number {
+    return this.sql.exec<{ revision: number }>("SELECT revision FROM project_state").toArray()[0]?.revision ?? 0;
+  }
+
+  private advance(): number {
+    return this.sql.exec<{ revision: number }>(`INSERT INTO project_state VALUES(1, 1)
+      ON CONFLICT(singleton) DO UPDATE SET revision=revision+1 RETURNING revision`).one().revision;
+  }
+
+  list(): ProjectSnapshot {
+    const projects = new Map<string, Project>();
+    for (const { metadata } of this.sql.exec<{ metadata: string }>("SELECT metadata FROM projects ORDER BY rowid DESC")) {
+      const record = JSON.parse(metadata) as Metadata;
+      projects.set(record.id, { ...record, sessions: [] });
+    }
+    for (const ref of this.sql.exec<{ host_id: string; session_id: string; project_id: string }>(
+      "SELECT host_id, session_id, project_id FROM project_sessions ORDER BY rowid")) {
+      projects.get(ref.project_id)!.sessions.push({ hostId: ref.host_id, sessionId: ref.session_id });
+    }
+    return { revision: this.revision(), projects: [...projects.values()] };
+  }
+
+  /** Called after checking ownership on the relevant hosts. Recheck the revision here,
+   * as an assignment, a rename or a new branch could have landed during those reads. */
+  change(change: Change): ProjectOutcome {
+    return this.storage.transactionSync(() => {
+      if (change.revision !== this.revision())
+        return rejected("Projects changed. Refresh and try again.", PROJECT_CONFLICT);
+      const { id } = change;
+      const prior = id && this.sql.exec<{ metadata: string }>("SELECT metadata FROM projects WHERE id=?", id).toArray()[0];
+      const current = prior ? JSON.parse(prior.metadata) as Metadata : undefined;
+      if ("sessions" in change && id && !this.fits(change.sessions))
+        return rejected("This account has reached the project session limit.");
+
+      let metadata: Metadata | undefined;
+      switch (change.op) {
+        case "create": {
+          if (current) return rejected("This project already exists.");
+          if (this.sql.exec("SELECT id FROM projects LIMIT 1 OFFSET ?", MAX_PROJECTS - 1).toArray().length)
+            return rejected("This account has reached the project limit.");
+          const { id, name, icon, instructions, pinned } = change;
+          metadata = { id, name, icon, instructions, pinned, archived: false };
+          break;
+        }
+        case "update": {
+          if (!current) return rejected("Project not found.");
+          const { op, revision, ...patch } = change;
+          metadata = { ...current, ...patch };
+          break;
+        }
+        case "move":
+          if (id && !current) return rejected("Project not found.");
+          if (current?.archived) return rejected("Restore this project before adding sessions.");
+          break;
+      }
+      if (metadata) {
+        const message = this.save(metadata);
+        if (message) return rejected(message);
+      }
+      if ("sessions" in change && change.sessions.length) this.move(id, change.sessions);
+      this.advance();
+      return { result: this.list() };
+    });
+  }
+
+  private save(next: Metadata): string | undefined {
+    const key = next.name.normalize("NFC").toLowerCase();
+    if (this.sql.exec("SELECT 1 FROM projects WHERE name_key=? AND id<>?", key, next.id).toArray().length)
+      return "A project with this name already exists.";
+    const metadata = JSON.stringify(next);
+    const bytes = this.sql.exec<{ n: number }>(
+      "SELECT coalesce(sum(length(CAST(metadata AS BLOB))),0) AS n FROM projects WHERE id<>?", next.id).one().n;
+    if (bytes + new TextEncoder().encode(metadata).length > MAX_METADATA_BYTES)
+      return "Project storage is full. Shorten some project instructions and try again.";
+    this.sql.exec(`INSERT INTO projects VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+      name_key=excluded.name_key, metadata=excluded.metadata`, next.id, key, metadata);
+  }
+
+  private move(id: string | null, sessions: ProjectRef[]): void {
+    const refs = JSON.stringify(sessions);
+    if (id) this.sql.exec(`INSERT OR REPLACE INTO project_sessions
+      SELECT json_extract(value,'$.hostId'), json_extract(value,'$.sessionId'), ? FROM json_each(?)`, id, refs);
+    else this.sql.exec(`DELETE FROM project_sessions WHERE (host_id, session_id) IN
+      (SELECT json_extract(value,'$.hostId'), json_extract(value,'$.sessionId') FROM json_each(?))`, refs);
+  }
+
+  private fits(sessions: ProjectRef[]): boolean {
+    const remaining = MAX_MEMBERS - this.size();
+    if (remaining >= sessions.length) return true;
+    // At capacity, existing assignments can still move between projects.
+    const additions = this.sql.exec<{ n: number }>(`SELECT count(*) AS n FROM json_each(?) AS refs
+      WHERE NOT EXISTS (SELECT 1 FROM project_sessions
+      WHERE host_id=json_extract(refs.value,'$.hostId') AND session_id=json_extract(refs.value,'$.sessionId'))`,
+      JSON.stringify(sessions)).one().n;
+    return additions <= remaining;
+  }
+
+  private size(): number {
+    return this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM project_sessions").one().n;
+  }
+
+  /** Inside the branch commit transaction. Replacements transfer the active tip's
+   * assignment. Forks keep both sessions. Never overwrite an explicit assignment. */
+  branch(source: ProjectRef, child: ProjectRef, fork: boolean): number | undefined {
+    const row = this.sql.exec<{ project_id: string; metadata: string }>(`SELECT project_id, metadata
+      FROM project_sessions JOIN projects ON projects.id=project_id WHERE host_id=? AND session_id=?`,
+      source.hostId, source.sessionId).toArray()[0];
+    if (!row || (fork && ((JSON.parse(row.metadata) as Metadata).archived || this.size() >= MAX_MEMBERS))) return;
+    if (!fork) this.sql.exec("DELETE FROM project_sessions WHERE host_id=? AND session_id=?", source.hostId, source.sessionId);
+    const added = this.sql.exec("INSERT OR IGNORE INTO project_sessions VALUES(?, ?, ?)", child.hostId, child.sessionId, row.project_id);
+    if (!fork || added.rowsWritten) return this.advance();
+  }
+
+  revokeHost(hostId: string): number | undefined {
+    if (this.sql.exec("DELETE FROM project_sessions WHERE host_id=?", hostId).rowsWritten) return this.advance();
+  }
+}

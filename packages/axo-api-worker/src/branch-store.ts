@@ -104,7 +104,7 @@ export class BranchStore {
     });
   }
 
-  commit(change: BranchCommit): BranchSnapshot {
+  commit(change: BranchCommit, onCommit: (active: Reference) => void): BranchSnapshot {
     return this.storage.transactionSync(() => {
       const claim = this.receipt(change.requestId);
       const snapshot = this.list(change.source);
@@ -113,7 +113,8 @@ export class BranchStore {
       if (this.sql.exec("SELECT id FROM branch_members WHERE id=?", key(change.child)).toArray().length)
         throw new Error("Branch destination is already in use");
       const existing = new Set(snapshot.entries);
-      const entries = evolve(snapshot.entries.length ? snapshot.entries : [change.source], change);
+      const previous = snapshot.entries.length ? snapshot.entries : [change.source];
+      const entries = evolve(previous, change);
       for (const entry of entries) {
         if (existing.has(entry)) continue;
         this.sql.exec("INSERT INTO branch_members VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET entry=excluded.entry WHERE family=excluded.family",
@@ -122,6 +123,7 @@ export class BranchStore {
       const { hostId, sessionId } = change.child;
       const opened = { hostId, sessionId };
       this.sql.exec("UPDATE branch_ops SET opened=? WHERE id=?", JSON.stringify(opened), change.requestId);
+      onCommit(activeBranch(previous, change.source)!);
       return { revision: snapshot.revision + 1, entries, opened };
     });
   }

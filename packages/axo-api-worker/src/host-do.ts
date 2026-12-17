@@ -281,6 +281,10 @@ export class AxoHostDO extends AxoHostRelay {
   private progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly notices = new Map<string, HostNotice>();
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  // A create or fork can complete before the host pushes its next manifest. Keep
+  // only recently confirmed IDs until the index catches up. Loss on eviction is
+  // safe: an assignment must then wait for the authoritative index.
+  private readonly recentCreations = new Map<string, number>();
   /**
    * Commands waiting for the host's reply, by the id they were sent with, and the connection they
    * went out on: only that connection's end leaves their outcome unknown.
@@ -724,6 +728,23 @@ export class AxoHostDO extends AxoHostRelay {
 
   // ─── Delivery: ClientDO ↔ HostDO ───────────────────────────────────────────
 
+  private rememberCreation(sessionId: string): void {
+    const now = Date.now();
+    for (const [id, until] of this.recentCreations) if (until <= now) this.recentCreations.delete(id);
+    if (this.recentCreations.size >= LIMITS.pendingPerMachine) this.recentCreations.delete(this.recentCreations.keys().next().value!);
+    this.recentCreations.set(sessionId, now + 60_000);
+  }
+
+  /** A single index lookup per host, independent of its online presence. */
+  hasProjectSessions(ids: string[]): boolean {
+    const missing = this.ctx.storage.sql.exec<{ value: string }>(
+      "SELECT value FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM session_index WHERE session_id=value)",
+      JSON.stringify(ids)).toArray();
+    const now = Date.now();
+    return missing.every(({ value }) => (this.recentCreations.get(value) ?? 0) > now)
+      && ids.every(id => !this.branches.archived(id));
+  }
+
   /** Adds a ClientDO as a follower until its socket closes, and returns the host's index. */
   async subscribe(clientDO: string): Promise<HostSubscription> {
     this.ctx.storage.sql.exec(`INSERT INTO followers (client_do, behind) VALUES (?, 0)
@@ -854,6 +875,9 @@ export class AxoHostDO extends AxoHostRelay {
     const generation = (result.data as { hostGeneration?: unknown } | undefined)?.hostGeneration;
     if (!result.success || (generation !== undefined && generation !== command.generation))
       return command.resolve({ error: { code: -32004, message: "Invalid host outcome; reconcile commandId" } });
+    if ((command.method === "axo.remote.session.create" || command.method === "axo.remote.session.fork")
+      && "session" in result.data && result.data.session.hostId === this.identity()?.host_id)
+      this.rememberCreation(result.data.session.sessionId);
     command.resolve({ result: reply.result });
   }
 
@@ -1249,7 +1273,12 @@ export class AxoHostDO extends AxoHostRelay {
     const { hostId, hostGeneration } = params.target;
     if (hostId !== this.identity()?.host_id || this.active(hostId)?.route.generation !== hostGeneration)
       return { error: { code: -32005, message: "Destination computer is offline or has reconnected." } };
-    return this.callHost({ method: "axo.remote.session.branch", params, deadlineMs: 60_000 });
+    const outcome = await this.callHost({ method: "axo.remote.session.branch", params, deadlineMs: 60_000 });
+    if ("result" in outcome) {
+      const result = hostV1Results["axo.remote.session.branch"].safeParse(outcome.result);
+      if (result.success && result.data.session.hostId === hostId) this.rememberCreation(result.data.session.sessionId);
+    }
+    return outcome;
   }
 
   private notifyBranches(entries: BranchEntry[]) {

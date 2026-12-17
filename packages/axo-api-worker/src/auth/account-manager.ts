@@ -1,4 +1,6 @@
 import { BranchStore, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
+import { ProjectStore, type ProjectOutcome } from "../project-store";
+import { PROJECT_SESSION_PENDING, type ProjectRequest } from "@axo/protocol";
 import { DurableObject } from "cloudflare:workers";
 import { accountAssets } from "../assets/store";
 import { signInSchema, type SignIn } from "./sign-in-lease";
@@ -45,12 +47,13 @@ type AccountHostRow = {
 const MAX_SESSIONS = 20;
 const MAX_PENDING_LOGIN_CODES = 10;
 type HostStub = {
+  hasProjectSessions(ids: string[]): Promise<boolean>;
   disconnect(): Promise<void>;
   renamed(label: string): Promise<void>;
   presenceOf(): Promise<{ online: boolean; hostGeneration: string | null }>;
   callHost(request: { method: string; params: unknown; deadlineMs: number }): Promise<CallOutcome>;
 };
-type ClientStub = { hostsChanged(): Promise<boolean> };
+type ClientStub = { hostsChanged(): Promise<boolean>; projectsChanged(revision: number): Promise<void> };
 
 /** What kind of Mac it said it is, if it has said and it still reads as one. */
 function modelOf(row: AccountHostRow): { model?: HostModel } {
@@ -87,16 +90,57 @@ export type PairingRedemptionInput = {
 export class AxoAccountManager extends DurableObject<Env> {
   private readonly shares: AccountShares;
   private readonly branches: BranchStore;
+  private readonly projects: ProjectStore;
+
+  async projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome> {
+    const invalid = { error: { code: -32602, message: "Invalid project request." } };
+    if (signIn.kind !== "session" || !this.confirmSignIn(signIn, Date.now())) return invalid;
+    if (request.op === "list") return { result: this.projects.list() };
+    if ("sessions" in request && request.sessions.length) {
+      // Check each actual host index once, including offline hosts. A UUID alone is
+      // neither proof that a session exists nor proof that the account owns it.
+      const groups = new Map<string, string[]>();
+      for (const { hostId, sessionId } of request.sessions) {
+        if (!groups.has(hostId)) {
+          if (!this.activeHost(hostId)) return invalid;
+          groups.set(hostId, []);
+        }
+        groups.get(hostId)!.push(sessionId);
+      }
+      const indexed = await Promise.all(Array.from(groups, ([id, ids]) => this.hostDO(id)!.hasProjectSessions(ids)));
+      if (![...groups.keys()].every(id => this.activeHost(id)) || !this.confirmSignIn(signIn, Date.now())) return invalid;
+      if (!indexed.every(Boolean)) return { error: { code: PROJECT_SESSION_PENDING, message: "Session not found. Wait for it to sync and try again." } };
+    }
+    const result = this.projects.change(request);
+    if ("result" in result) this.projectsChanged(result.result.revision);
+    return result;
+  }
+
+  private projectsChanged(revision: number): void {
+    const followers = this.ctx.storage.sql.exec<{ client_do: string }>("SELECT client_do FROM client_followers").toArray();
+    this.ctx.waitUntil(Promise.all(followers.map(async ({ client_do }) => {
+      const client = this.ctx.exports.AxoClientDO.getByName(client_do) as unknown as ClientStub;
+      await client.projectsChanged(revision).catch(() => client.projectsChanged(revision)).catch(() => undefined);
+    })));
+  }
 
   async branchList(target: Reference) { return this.branches.list(target); }
   async branchClaim(intent: BranchIntent) { return this.branches.claim(intent); }
-  async branchCommit(change: BranchCommit) { return this.branches.commit(change); }
+  async branchCommit(change: BranchCommit) {
+    let revision: number | undefined;
+    const result = this.branches.commit(change, active => {
+      if (this.activeHost(change.child.hostId)) revision = this.projects.branch(active, change.child, change.op === "fork");
+    });
+    if (revision !== undefined) this.projectsChanged(revision);
+    return result;
+  }
   async branchRelease(requestId: string, digest: string) { this.branches.release(requestId, digest); }
   async branchDelivered(requestId: string) { this.branches.delivered(requestId); }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.branches = new BranchStore(ctx.storage);
+    this.projects = new ProjectStore(ctx.storage);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL UNIQUE
     )`);
@@ -409,6 +453,8 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   revokeHost(hostId: string, now = Date.now()): void {
     this.ctx.storage.sql.exec("UPDATE account_hosts SET revoked_at = ? WHERE host_id = ? AND revoked_at IS NULL", now, hostId);
+    const revision = this.projects.revokeHost(hostId);
+    if (revision !== undefined) this.projectsChanged(revision);
     // Its clients see it go offline, its Sessions still listed; they stop listing it when they
     // next say hello or refresh.
     this.disconnectHost(hostId);

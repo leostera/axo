@@ -5,6 +5,12 @@ import {
   branchSnapshotSchema,
   chainAtResultSchema,
   hostSyncResultSchema,
+  PROJECTS_METHOD,
+  PROJECTS_CHANGED,
+  PROJECT_CONFLICT,
+  PROJECT_SESSION_PENDING,
+  projectSnapshotSchema,
+  type ProjectRef,
   queueSnapshotSchema,
   truncateResultSchema,
   type ClientRecord,
@@ -551,6 +557,7 @@ test("a paired Mac follows the account's other Macs with its pairing credential,
   const clientId = `host-${laptop.hostId}`;
   const hello = await call<{ hosts: Array<{ hostId: string }>; sessions: Array<{ hostId: string; sessionId: string; head: number }> }>(
     peers, "axo.client.hello", { protocolVersion: 2, clientId });
+  assert.ok("error" in await peers.call(PROJECTS_METHOD, { op: "list" }), "pairing cannot read personal projects");
   // The Studio's Session, not the laptop's own: it has those already.
   assert.deepEqual(hello.hosts.map((listed) => listed.hostId), [studio.hostId]);
   assert.deepEqual(hello.sessions.map((listed) => [listed.hostId, listed.sessionId, listed.head]), [[studio.hostId, transcript.sessionId, 3]]);
@@ -786,6 +793,101 @@ test("a cut past the limit of kept records fails the call, deletes nothing, and 
   assert.equal((await append(f.daemon, f.transcript, 6)).outcome, "committed");
 });
 
+const projects = (peer: Peer, request: unknown = { op: "list" }) => call(peer, PROJECTS_METHOD, request, projectSnapshotSchema);
+const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
+  op: "create", id: crypto.randomUUID(), name, icon: "orbit", instructions: "Run tests locally", pinned: true, sessions, revision,
+});
+
+test("projects are shared across a person's tabs, distinguish hosts offline and reject stale bulk moves", async t => {
+  const { h, host, transcript, session } = await fixture(t);
+  const other = await pairHost(h, session, "Laptop");
+  const daemon = await connectHost(h, session, other);
+  t.after(() => daemon.close());
+  await call(daemon, "axo.host.sync", { hostId: other.hostId, hostGeneration: other.hostGeneration, round: 1,
+    sessions: [transcript.manifestRow()] });
+  daemon.close();
+  await daemon.closed;
+  const { client: first } = await connectClient(h, session);
+  t.after(() => first.close());
+  const clientId = "tab-" + crypto.randomUUID();
+  const second = await Peer.connectClient(h.url, clientId, session.headers);
+  t.after(() => second.close());
+  await call(second, "axo.client.hello", { protocolVersion: 3, clientId });
+  assert.deepEqual(await projects(second), { revision: 0, projects: [] });
+
+  const desktop = { hostId: host.hostId, sessionId: transcript.sessionId };
+  const laptop = { ...desktop, hostId: other.hostId };
+  const create = newProject([desktop, laptop]);
+  const seen = await projects(first, create);
+  assert.equal(seen.revision, 1);
+  assert.deepEqual(seen.projects[0]?.sessions, [desktop, laptop]);
+  assert.deepEqual(await until(second, PROJECTS_CHANGED), { revision: 1 });
+  assert.deepEqual(await projects(second), seen);
+  const stale = await first.call(PROJECTS_METHOD, newProject([desktop], 0, "Another"));
+  assert.ok("error" in stale && stale.error.code === PROJECT_CONFLICT);
+  assert.ok("error" in await first.call(PROJECTS_METHOD, newProject([], 1, " spock ")));
+  const pending = await first.call(PROJECTS_METHOD, newProject([desktop, { ...desktop, sessionId: crypto.randomUUID() }], 1, "Other"));
+  assert.ok("error" in pending && pending.error.code === PROJECT_SESSION_PENDING);
+  assert.deepEqual(await projects(second), seen, "no partial reassignment");
+  const { client: stranger } = await connectClient(h, await signIn(h));
+  t.after(() => stranger.close());
+  assert.deepEqual(await projects(stranger), { revision: 0, projects: [] });
+  assert.ok("error" in await stranger.call(PROJECTS_METHOD, create));
+
+  const next = newProject([laptop], 1, "Kondis");
+  const reassigned = await projects(second, next);
+  assert.deepEqual(reassigned.projects.map(p => p.sessions), [[laptop], [desktop]]);
+  const archived = await projects(first, { op: "update", id: next.id, revision: 2, name: "Kondis DST", archived: true, pinned: false });
+  assert.deepEqual(archived.projects[0], { ...reassigned.projects[0], name: "Kondis DST", pinned: false, archived: true });
+  const move = { op: "move", revision: 3, id: next.id, sessions: [desktop] };
+  assert.ok("error" in await first.call(PROJECTS_METHOD, move), "cannot file into an archive");
+  await projects(first, { op: "update", revision: 3, id: next.id, archived: false });
+  const moved = await projects(first, { ...move, revision: 4 });
+  assert.deepEqual(moved.projects.map(p => p.sessions), [[laptop, desktop], []]);
+  const detached = await projects(second, { op: "move", revision: 5, id: null, sessions: [laptop, desktop] });
+  assert.deepEqual(detached.projects.map(p => p.sessions), [[], []]);
+  const { client: fresh } = await connectClient(h, session);
+  t.after(() => fresh.close());
+  assert.deepEqual(await projects(fresh), detached);
+});
+
+test("a thousand offline sessions can be filed in one request and survive a worker restart", async t => {
+  const { h, host, session } = await fixture(t);
+  // Populate just the host's durable index. Projects must never read a thousand transcripts.
+  const refs = Array.from({ length: 1000 }, () => ({ hostId: host.hostId, sessionId: crypto.randomUUID() }));
+  await h.restart(() => {
+    const ids = JSON.stringify(refs.map(ref => ref.sessionId));
+    objectRows(h, "AxoHostDO", `INSERT INTO session_index(session_id,metadata_json,metadata_version)
+      SELECT value,(SELECT metadata_json FROM session_index LIMIT 1),1 FROM json_each('${ids}')`, true);
+  });
+  const { client } = await connectClient(h, session);
+  const create = newProject(refs);
+  const snapshot = await projects(client, create);
+  assert.deepEqual(snapshot.projects[0]?.sessions, refs);
+  client.close();
+  await h.restart();
+  const { client: resumed } = await connectClient(h, session);
+  t.after(() => resumed.close());
+  assert.deepEqual(await projects(resumed), snapshot);
+  const revoked = await fetch(new URL(`api/v1/account/hosts/${host.hostId}/revoke`, h.url), { method: "POST", headers: session.headers });
+  assert.equal(revoked.status, 204);
+  assert.deepEqual((await projects(resumed)).projects[0]?.sessions, []);
+  assert.ok("error" in await resumed.call(PROJECTS_METHOD, { op: "move", id: create.id, sessions: refs, revision: 2 }));
+});
+
+test("a host-confirmed new session can enter a project before the first prompt or manifest", async t => {
+  const { h, session, host, daemon } = await fixture(t);
+  const { client } = await connectClient(h, session);
+  t.after(() => client.close());
+  const { hostId, hostGeneration } = host;
+  const ref = { hostId, sessionId: crypto.randomUUID() };
+  const request = newProject([ref]);
+  assert.ok("error" in await client.call(PROJECTS_METHOD, request));
+  daemon.answer("axo.remote.session.create", () => ({ session: { ...ref, shells: [], layout: null, updatedAt: new Date().toISOString() } }));
+  await call(client, "axo.client.command", { hostId, method: "axo.remote.session.create", params: { target: { hostId, hostGeneration } } });
+  assert.deepEqual((await projects(client, request)).projects[0]?.sessions, [ref]);
+});
+
 const branches = "axo.client.branches";
 async function branchReply(daemon: Peer, hostId: string, keep: number, sessionId = crypto.randomUUID()) {
   const { method, id, params } = await daemon.next() as { method: string; id: string; params: Record<string, unknown> };
@@ -801,6 +903,7 @@ test("branch at a verified record, retry after a lost acknowledgement and follow
   const remote = await connectHost(h, session, second);
   t.after(() => remote.close());
   const list = { op: "list", ...scope };
+  await projects(web, newProject([scope]));
   assert.deepEqual(await call(web, branches, list), { revision: 0, entries: [] });
   await call(phone, "axo.client.session.open", scope);
   const at = { cursor: 2, hash: transcript.records(2)[0]!.hash };
@@ -818,6 +921,9 @@ test("branch at a verified record, retry after a lost acknowledgement and follow
   assert.equal(fork.revision, 1);
   assert.deepEqual(await until(phone, branches + ".changed"), scope);
   assert.deepEqual(await call(phone, branches, input), fork);
+  const directory = await projects(phone);
+  assert.deepEqual(directory.projects[0]?.sessions, [scope, fork.opened]);
+  assert.equal(directory.revision, 2, "a retried branch inherits membership once");
   assert.ok("error" in await phone.call(branches, { ...input, name: "Conflicting reuse" }));
   assert.ok("error" in await phone.call(branches, { ...input, requestId: crypto.randomUUID() }));
   const copy = await FakeTranscript.create(sessionId);
@@ -828,6 +934,7 @@ test("branch at a verified record, retry after a lost acknowledgement and follow
 
 test("edit branches before the first user message, protects the prior session, sends once and restores its verified tip", async t => {
   const { h, session, web, phone, daemon, transcript, scope, status } = await queueFixture(t);
+  await projects(web, newProject([scope]));
   const edit = { ...scope, op: "edit", text: "replacement", revision: 0, epoch: 1, head: 3,
     requestId: crypto.randomUUID(), at: { cursor: 1, hash: transcript.records(1)[0]!.hash } };
   assert.ok("error" in await web.call(branches, edit), "editing during work is refused");
@@ -847,6 +954,7 @@ test("edit branches before the first user message, protects the prior session, s
   assert.equal(snapshot.entries[0]?.keep, 0);
   assert.equal(snapshot.entries[1]?.branchId, scope.sessionId);
   assert.deepEqual(await call(phone, branches, edit), snapshot);
+  assert.deepEqual((await projects(web)).projects[0]?.sessions, [snapshot.opened]);
   assert.ok("error" in await web.call("axo.client.queue", { ...scope, op: "enqueue", id: crypto.randomUUID(), text: "late", attachments: [], revision: 0 }));
   assert.ok("error" in await web.call("axo.client.command", { hostId: scope.hostId, method: prompt.method,
     params: { ...prompt.params, sessionId: scope.sessionId } }));
@@ -872,6 +980,7 @@ test("edit branches before the first user message, protects the prior session, s
   assert.equal(history.entries[1]?.version, "restore");
   assert.equal(history.entries[2]?.branchId, scope.sessionId);
   assert.equal(history.opened?.sessionId, restored.sessionId);
+  assert.deepEqual((await projects(web)).projects[0]?.sessions, [history.opened], "transfer from the current tip, not the saved version");
 });
 
 test("backtrack refuses pending follow-ups and stale heads and preserves the selected user message", async t => {

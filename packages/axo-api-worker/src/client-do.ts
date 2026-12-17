@@ -1,3 +1,4 @@
+import type { ProjectOutcome } from "./project-store";
 import { DurableObject } from "cloudflare:workers";
 import { ElicitationReplay } from "./elicitation-replay";
 import { HTTPClientMailbox, closedHTTPClient, readHTTPClientRequest, type ClientConnection } from "./client-http";
@@ -5,6 +6,10 @@ import { json } from "./auth/account-access";
 import { leaseFrom, signInLeaseMs, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
 import {
   CLIENT_METHODS,
+  PROJECTS_METHOD,
+  PROJECTS_CHANGED,
+  projectRequestSchema,
+  type ProjectRequest,
   BRANCH_CHANGED,
   BRANCH_METHOD,
   branchRequestSchema,
@@ -81,7 +86,7 @@ function peerHostOf(clientId: string): string | null {
 }
 
 /** What a protocol 3 client asks of its account socket (RFD0032). */
-const PROTOCOL_3_METHODS = new Set<string>([CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost]);
+const PROTOCOL_3_METHODS = new Set<string>([CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost, PROJECTS_METHOD]);
 
 /** Frames a client may send per second; acknowledgements count. */
 const FRAMES_PER_SECOND = 60;
@@ -99,10 +104,11 @@ const attachmentSchema = z.object({
   window: z.number(),
   calls: z.number(),
   /**
-   * The protocol its hello asked for. In protocol 3 (RFD0032) this socket lists the account's
-   * hosts and nothing else: the client opens a socket on each host's HostDO for the rest.
+   * In protocol 3 (RFD0032) this socket handles account data, including host listings and
+   * projects. The client opens a socket on each HostDO for its sessions.
    */
   protocol: z.union([z.literal(2), z.literal(3)]).default(2),
+  projects: z.boolean().optional(),
 }).strict();
 type Attachment = z.infer<typeof attachmentSchema>;
 
@@ -119,6 +125,7 @@ type OpenRow = { session_id: string; host_id: string; epoch: number | null; sent
 type AccountStub = {
   clientHosts(clientDO?: string): Promise<Array<Omit<ClientHost, "online">>>;
   unfollow(clientDO: string): Promise<void>;
+  projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
   renameHost(hostId: string, name: string): Promise<string | null>;
   confirmSignIn(signIn: SignIn, now: number): Promise<boolean>;
 };
@@ -312,6 +319,15 @@ export class AxoClientDO extends DurableObject<Env> {
     return true;
   }
 
+  /** Only a person who opened the directory on this connection opts in to notices. */
+  async projectsChanged(revision: number): Promise<void> {
+    const socket = await this.signedInSocket();
+    if (!socket) return;
+    const peer = this.peer(socket);
+    if (peer?.projects && peer.signIn?.kind === "session" && this.isPerson())
+      this.send(socket, { jsonrpc: "2.0", method: PROJECTS_CHANGED, params: { revision } });
+  }
+
   /** HTTPS carries exactly the same protocol-2 frames without opening a socket on watchOS. */
   private async httpTransport(request: Request, peer: Attachment): Promise<Response> {
     const input = await readHTTPClientRequest(request);
@@ -472,6 +488,16 @@ export class AxoClientDO extends DurableObject<Env> {
           this.heads.delete(open.session_id);
           if (this.host(open.host_id)) await this.hostStub(open.host_id).unwatch(this.name(), open.session_id).catch(() => undefined);
           return null;
+        }
+        case PROJECTS_METHOD: {
+          if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage projects");
+          const params = projectRequestSchema.safeParse(call.params);
+          if (!params.success || call.id === undefined) return failure(id, -32602, "Invalid project request");
+          peer.projects = true;
+          socket.serializeAttachment(peer);
+          const outcome = await this.account().projectRequest(params.data, peer.signIn)
+            .catch((): ProjectOutcome => ({ error: { code: -32004, message: "Could not confirm the project state. Refresh projects." } }));
+          return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message) : success(id, outcome.result);
         }
         case BRANCH_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage branches");
