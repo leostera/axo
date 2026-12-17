@@ -734,13 +734,13 @@ pub(crate) async fn reopen_closed(core: &Arc<Core>) -> io::Result<SessionRecord>
 
 /// Marks an archived Session as reopening while it lives: its transcript is not deleted
 /// meanwhile (RFD0027).
-struct Reopening<'a> {
+pub(crate) struct Reopening<'a> {
     core: &'a Core,
     session_id: SessionId,
 }
 
 impl<'a> Reopening<'a> {
-    fn begin(core: &'a Core, session_id: SessionId) -> io::Result<Self> {
+    pub(crate) fn begin(core: &'a Core, session_id: SessionId) -> io::Result<Self> {
         if !lock(&core.reopening).insert(session_id) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,

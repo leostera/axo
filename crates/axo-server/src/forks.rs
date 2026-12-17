@@ -20,8 +20,11 @@ use axo_relay::peers::{CopyState, PeerIndex, Place};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::branch::{Params, Point};
 use crate::core::Core;
 use crate::sessions::{self, Transcript};
+
+mod selection;
 
 pub(crate) const REMOTE_METHOD: &str = "axo.remote.session.fork";
 pub(crate) const REMOTE_PLAN: &str = "axo.remote.session.fork.plan";
@@ -116,6 +119,8 @@ pub(crate) struct BridgeRequest {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Created {
     session: RemoteSessionSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep: Option<u64>,
 }
 
 fn unavailable() -> MethodError {
@@ -195,6 +200,8 @@ fn host<'a>(index: &'a PeerIndex, id: &str) -> Option<&'a Value> {
 struct Receipt<T> {
     account: String,
     request: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point: Option<Point>,
     child: SessionId,
 }
 
@@ -245,6 +252,7 @@ fn claim(path: &Path, value: &impl Serialize) -> io::Result<bool> {
 
 fn created(core: &Core, record: &axo_protocol::SessionRecord) -> Created {
     Created {
+        keep: None,
         session: RemoteSessionSnapshot::from_record(
             record,
             &core.host_id,
@@ -258,8 +266,10 @@ fn retry(
     receipt: Receipt<Request>,
     account: &str,
     request: &Request,
+    point: Option<&Point>,
 ) -> Result<Created, MethodError> {
-    if receipt.account != account || &receipt.request != request {
+    if receipt.account != account || &receipt.request != request || receipt.point.as_ref() != point
+    {
         return Err(MethodError::new(
             INVALID_PARAMS,
             "requestId already used for another fork",
@@ -345,6 +355,13 @@ fn harness_unavailable() -> MethodError {
 }
 
 fn snapshot_error(error: io::Error) -> MethodError {
+    if let Some(error) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<axo_agent::BranchError>())
+    {
+        return MethodError::new(REFUSED, error.to_string())
+            .with_data(json!({"kind":"branchPointUnavailable","created":false}));
+    }
     match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => MethodError::new(
             REFUSED,
@@ -361,8 +378,8 @@ pub(crate) struct StagedTranscript(PathBuf);
 impl StagedTranscript {
     fn write(
         directory: &Path,
-        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
-    ) -> io::Result<Self> {
+        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<u64>,
+    ) -> io::Result<(Self, u64)> {
         let path = directory.join(format!(".fork-{}.tmp", axo_protocol::new_uuid_v4()?));
         let file = OpenOptions::new()
             .write(true)
@@ -371,10 +388,10 @@ impl StagedTranscript {
             .open(&path)?;
         let staged = Self(path);
         let mut out = BufWriter::new(file);
-        write(&mut out)?;
+        let keep = write(&mut out)?;
         out.flush()?;
         out.get_ref().sync_all()?;
-        Ok(staged)
+        Ok((staged, keep))
     }
 
     pub(crate) fn publish(self, path: &Path) -> io::Result<()> {
@@ -393,17 +410,51 @@ pub(crate) async fn destination_fork(
     core: Arc<Core>,
     request: Request,
 ) -> Result<Created, MethodError> {
+    destination(core, request, None).await
+}
+
+pub(crate) async fn destination_branch<T>(
+    core: Arc<Core>,
+    params: Params<T>,
+) -> Result<Created, MethodError> {
+    if !params.point.valid(params.head) || params.epoch == 0 {
+        return Err(MethodError::new(INVALID_PARAMS, "Invalid branch point"));
+    }
+    let request = Request {
+        source_host_id: params.source_host_id,
+        session_id: params.session_id,
+        epoch: params.epoch,
+        head: params.head,
+        request_id: params.request_id,
+        folder: params.folder,
+        agent: params.agent,
+    };
+    destination(core, request, Some(params.point)).await
+}
+
+async fn destination(
+    core: Arc<Core>,
+    request: Request,
+    point: Option<Point>,
+) -> Result<Created, MethodError> {
     let account_id = account(&core).await?;
     let path = receipt_path(&core, ".fork-requests", request.request_id);
     let completed = receipt_path(&core, ".fork-completed", request.request_id);
     if let Some(receipt) = load(&path)? {
-        return retry(&completed, receipt, &account_id, &request);
+        return retry(&completed, receipt, &account_id, &request, point.as_ref());
     }
-    let history = confirmed_snapshot(&core, &account_id, request.snapshot()).await?;
+    let (history, local) = match &point {
+        Some(point) => selection::prepare(&core, &account_id, &request, point).await?,
+        None => (
+            confirmed_snapshot(&core, &account_id, request.snapshot()).await?,
+            None,
+        ),
+    };
     let folder = destination_folder(
         request
             .folder
             .as_deref()
+            .or_else(|| local.as_ref().map(|source| source.folder.as_path()))
             .unwrap_or_else(|| Path::new(history.source_folder())),
     )?;
     let child = SessionId::new_v4().map_err(operation_failed)?;
@@ -411,7 +462,7 @@ pub(crate) async fn destination_fork(
     let destination = core.host_id.clone();
     let directory = core.pi_directories.transcripts.clone();
     let child_folder = folder.clone();
-    let staged = tokio::task::spawn_blocking(move || {
+    let (staged, keep) = tokio::task::spawn_blocking(move || {
         StagedTranscript::write(&directory, |out| {
             history.write_child(
                 out,
@@ -426,24 +477,36 @@ pub(crate) async fn destination_fork(
     .await
     .map_err(|_| unknown())?
     .map_err(snapshot_error)?;
+    if let Some(point) = &point {
+        selection::recheck(&core, &account_id, &request, point, local).await?;
+    }
     if account(&core).await? != account_id {
         return Err(disconnected());
     }
     if request.agent.is_some_and(|agent| agent != AgentKind::Pi) || !pi_import_available(&core) {
         // Another invocation with this same ID may have claimed while we verified the copy.
         if let Some(receipt) = load(&path)? {
-            return retry(&completed, receipt, &account_id, &request);
+            return retry(&completed, receipt, &account_id, &request, point.as_ref());
         }
         return Err(harness_unavailable());
     }
+    let name = point.as_ref().and_then(|p| p.name.clone());
+    let keep = point.as_ref().map(|_| keep);
     let receipt = Receipt {
         account: account_id,
         request,
+        point,
         child,
     };
     if !claim(&path, &receipt).map_err(|_| unknown())? {
         let existing = load(&path)?.ok_or_else(unknown)?;
-        return retry(&completed, existing, &receipt.account, &receipt.request);
+        return retry(
+            &completed,
+            existing,
+            &receipt.account,
+            &receipt.request,
+            receipt.point.as_ref(),
+        );
     }
     // Losing an RPC reply does not cancel creation after the durable claim.
     tokio::spawn(async move {
@@ -451,7 +514,7 @@ pub(crate) async fn destination_fork(
             &core,
             folder,
             Transcript::PeerFork { id: child, staged },
-            None,
+            name,
             axo_agent::AgentKind::Pi,
         )
         .await
@@ -459,7 +522,8 @@ pub(crate) async fn destination_fork(
             operation_failed(error);
             unknown()
         })?;
-        let response = created(&core, &record);
+        let mut response = created(&core, &record);
+        response.keep = keep;
         if !claim(&completed, &response).map_err(|_| unknown())? {
             return Err(unknown());
         }

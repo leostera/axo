@@ -19,7 +19,8 @@
     "axo.remote.session.commands",
     "axo.remote.session.models",
     "axo.remote.session.model.set",
-    "axo.remote.session.fork.plan"
+    "axo.remote.session.fork.plan",
+    "axo.remote.session.branch"
   ],
   "planned": []
 }

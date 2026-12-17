@@ -101,6 +101,8 @@ pub fn mark_transcript_in_cloud(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTranscript {
     pub session_id: SessionId,
+    pub native_pi: bool,
+    pub folder: std::path::PathBuf,
     pub pi_session_file: Option<String>,
     pub archived: bool,
     pub in_cloud: bool,
@@ -128,7 +130,7 @@ pub fn load_transcript(
     database
         .query_row(
             "SELECT s.id, s.pi_session_file, s.state = 'archived', \
-             COALESCE(r.in_cloud, 0), COALESCE(r.position, 0), r.chain \
+             COALESCE(r.in_cloud, 0), COALESCE(r.position, 0), r.chain, s.agent = 'pi', s.initial_pwd \
              FROM sessions s LEFT JOIN relay_sync r ON r.session_id = s.id \
              WHERE s.id = ?1 OR (?1 IS NULL AND s.pi_session_file = ?2) LIMIT 1",
             params![session_id, pi_session_file],
@@ -140,6 +142,8 @@ pub fn load_transcript(
                     in_cloud: row.get(3)?,
                     position: stored_count(row.get(4)?)?,
                     chain: row.get(5)?,
+                    native_pi: row.get(6)?,
+                    folder: row.get::<_, String>(7)?.into(),
                 })
             },
         )

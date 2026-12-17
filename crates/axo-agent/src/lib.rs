@@ -139,7 +139,7 @@ fn test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
 }
 
 mod fork_history;
-pub use fork_history::PiForkHistory;
+pub use fork_history::{BranchError, PiForkHistory};
 
 mod bridge_path;
 

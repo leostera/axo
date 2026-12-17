@@ -1,5 +1,6 @@
 //! Account-authorized Pi-to-Codex fork on the Windows destination.
 use super::*;
+use crate::branch::{Params, Point};
 use axo_agent::{AgentKind, PiForkHistory};
 use axo_relay::peers::{CopyState, Place};
 use serde::Serialize;
@@ -46,6 +47,7 @@ enum Failure {
     StaleHost,
     Disconnected,
     Snapshot,
+    Point(axo_agent::BranchError),
     Folder,
     Harness,
     Conflict,
@@ -60,6 +62,10 @@ impl Failure {
             Self::StaleHost => (-32002, "Stale host"),
             Self::Disconnected => (-32003, "The paired account is unavailable"),
             Self::Snapshot => (-32004, "The confirmed source snapshot is unavailable"),
+            Self::Point(error) => {
+                return json!({"code":-32003,"message":error.to_string(),
+                "data":{"kind":"branchPointUnavailable","created":false}});
+            }
             Self::Folder => (-32602, "Choose a destination folder"),
             Self::Harness => (-32004, "The selected harness cannot import this source"),
             Self::Conflict => (-32602, "requestId already used for another fork"),
@@ -96,10 +102,31 @@ pub(super) fn answer(
         serde_json::from_value(params)
             .map_err(|_| Failure::Invalid)
             .and_then(|snapshot| host.plan(snapshot))
+    } else if method == crate::branch::METHOD {
+        serde_json::from_value::<Params<Target>>(params)
+            .map_err(|_| Failure::Invalid)
+            .and_then(|params| {
+                if !params.point.valid(params.head) || params.epoch == 0 {
+                    return Err(Failure::Invalid);
+                }
+                let request = Request {
+                    snapshot: Snapshot {
+                        target: params.target,
+                        source_host_id: params.source_host_id,
+                        session_id: params.session_id,
+                        epoch: params.epoch,
+                        head: params.head,
+                    },
+                    request_id: params.request_id,
+                    folder: params.folder,
+                    agent: params.agent,
+                };
+                host.fork(request, Some(params.point), cancelled)
+            })
     } else {
         serde_json::from_value(params)
             .map_err(|_| Failure::Invalid)
-            .and_then(|request| host.fork(request, cancelled))
+            .and_then(|request| host.fork(request, None, cancelled))
     };
     match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -121,18 +148,29 @@ impl Host {
             .ok_or(Failure::Disconnected)
     }
 
-    fn confirmed(&self, request: &Snapshot, account: &str) -> Result<Confirmed, Failure> {
+    fn confirmed(
+        &self,
+        request: &Snapshot,
+        account: &str,
+        branch: Option<&Point>,
+    ) -> Result<Confirmed, Failure> {
         let place = Place::of(&request.source_host_id, &request.session_id.to_string())
             .filter(|place| place.host_id != self.identity.host_id)
             .ok_or(Failure::Snapshot)?;
         let expected = CopyState {
             epoch: request.epoch,
-            cursor: request.head,
+            cursor: branch.map_or(request.head, |point| point.cursor),
         };
         if expected.epoch == 0 {
             return Err(Failure::Snapshot);
         }
         let account = account.to_owned();
+        let observed = request.head;
+        let check = branch.cloned();
+        if branch.is_some() {
+            tokio::runtime::Handle::current()
+                .block_on(crate::branch::wait_for_listing(&self.peers));
+        }
         let (agent, lines) = tokio::runtime::Handle::current()
             .block_on(self.peers.inspect(false, move |connected, index, mirror| {
                 if connected != account {
@@ -150,9 +188,12 @@ impl Host {
                     entry["hostId"] == place.host_id && entry["sessionId"] == place.session_id
                 });
                 let entry = sessions.next().ok_or(Failure::Snapshot)?;
+                let actual = entry["head"].as_u64().ok_or(Failure::Snapshot)?;
                 if sessions.next().is_some()
                     || entry["epoch"].as_u64() != Some(expected.epoch)
-                    || entry["head"].as_u64() != Some(expected.cursor)
+                    || !check.as_ref().map_or(actual == observed, |point| {
+                        point.current(observed, actual, entry["status"] == "ready")
+                    })
                 {
                     return Err(Failure::Snapshot);
                 }
@@ -164,13 +205,23 @@ impl Host {
                 Ok((agent, lines))
             }))
             .ok_or(Failure::Disconnected)??;
-        let history = PiForkHistory::open(lines).map_err(|_| Failure::Snapshot)?;
+        let history = match branch {
+            Some(point) => PiForkHistory::branch(
+                lines,
+                point.cursor,
+                point.hash.clone(),
+                point.before,
+                point.whole,
+            ),
+            None => PiForkHistory::open(lines),
+        }
+        .map_err(|_| Failure::Snapshot)?;
         Ok(Confirmed { agent, history })
     }
 
     fn plan(&self, request: Snapshot) -> Result<Value, Failure> {
         let account = self.account_for(&request)?;
-        let source = self.confirmed(&request, &account)?;
+        let source = self.confirmed(&request, &account, None)?;
         let backend = self.backend().map_err(unknown)?;
         let decision = if source.agent == AgentKind::Pi
             && backend.fork_codex
@@ -183,11 +234,22 @@ impl Host {
         Ok(json!({"sourceAgent":source.agent,"historyFormat":"pi/3","decision":decision}))
     }
 
-    fn fork(&self, request: Request, cancelled: &AtomicBool) -> Result<Value, Failure> {
+    fn fork(
+        &self,
+        request: Request,
+        branch: Option<Point>,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, Failure> {
         fork_import::check_cancelled(cancelled).map_err(unknown)?;
         let backend = self.backend().map_err(unknown)?;
         let account = self.account_for(&request.snapshot)?;
-        let key = json!({"account":account,"request":request}).to_string();
+        let mut identity = json!({"account":account,"request":request});
+        if let Some(point) = &branch {
+            identity["point"] = json!(point);
+            // Generation authenticates this call, but may change between retries.
+            identity["request"]["target"]["hostGeneration"] = Value::Null;
+        }
+        let key = identity.to_string();
         if let Some(reply) = prior(&backend, request.request_id, &key)? {
             return Ok(reply);
         }
@@ -195,7 +257,7 @@ impl Host {
         if let Some(reply) = prior(&backend, request.request_id, &key)? {
             return Ok(reply);
         }
-        let source = self.confirmed(&request.snapshot, &account)?;
+        let source = self.confirmed(&request.snapshot, &account, branch.as_ref())?;
         let selected = request.agent.unwrap_or(source.agent);
         if source.agent != AgentKind::Pi || selected != AgentKind::Codex || !backend.fork_codex {
             return Err(Failure::Harness);
@@ -223,7 +285,18 @@ impl Host {
             source.history,
             cancelled,
         )
-        .map_err(unknown)?;
+        .map_err(|error| {
+            match error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<axo_agent::BranchError>())
+            {
+                Some(failure) => Failure::Point(*failure),
+                None => unknown(error),
+            }
+        })?;
+        if let Some(point) = branch.as_ref().filter(|p| p.requires_idle()) {
+            self.confirmed(&request.snapshot, &account, Some(point))?;
+        }
         fork_import::check_cancelled(cancelled).map_err(unknown)?;
         // Link and creation share a lock at the commit boundary. A prepared fork cannot become
         // visible in a different account; the generation is stable for the life of this daemon.
@@ -258,12 +331,18 @@ impl Host {
         if self.account_for(&request.snapshot)? != account {
             return Err(Failure::Disconnected);
         }
-        let name = "Forked Codex session";
-        let reply = json!({"session":RemoteSessionSnapshot {
+        let name = branch
+            .as_ref()
+            .and_then(|point| point.name.as_ref())
+            .map_or("Forked Codex session", |name| name.as_str());
+        let mut reply = json!({"session":RemoteSessionSnapshot {
             host_id:self.identity.host_id.clone(),session_id:child, folder_name:axo_protocol::folder_name(&folder),
             name:name.into(),emoji:None,status:SessionStatus::Ready,has_agent:true,shells:vec![],layout:None,
             updated_at:axo_relay::current_timestamp(),last_message_at:None,created_at:None,pi:codex_runtime_model(&result),
         }});
+        if branch.is_some() {
+            reply["keep"] = json!(imported.retained_records);
+        }
         {
             let mut db = backend.database.lock().unwrap();
             let transaction = db

@@ -215,6 +215,19 @@ validateWith(forkResultSchema, forkResult);
 assert.ok(hostV1Results[fork.method].safeParse(forkResult).success);
 assert.equal(ajv.getSchema(forkResultSchema)({ accepted: true }), false);
 assert.equal(hostV1Results[fork.method].safeParse({ accepted: true }).success, false);
+const branch = { ...fork, method: "axo.remote.session.branch", params: {
+  ...fork.params, cursor: 1, hash: "sha256:" + "a".repeat(64), before: true, expectedHead: fork.params.head,
+} };
+validateWith(hostCallSchema, branch);
+hostV1Methods[branch.method].parse(branch.params);
+for (const invalid of [{ cursor: 0 }, { hash: "unknown" }, { before: "true" }, { extra: 1 }]) {
+  const params = { ...branch.params, ...invalid };
+  assert.equal(ajv.getSchema(hostCallSchema)({ ...branch, params }), false);
+  assert.equal(hostV1Methods[branch.method].safeParse(params).success, false);
+}
+const branchResult = { ...forkResult, keep: 0 };
+validateWith(forkResultSchema.replace("ForkResult", "BranchResult"), branchResult);
+hostV1Results[branch.method].parse(branchResult);
 const plan = await fixture("host-session-fork-plan.call.json");
 validateWith(hostCallSchema, plan);
 assert.ok(hostV1Methods[plan.method].safeParse(plan.params).success);

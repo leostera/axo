@@ -212,6 +212,14 @@ impl Extension for Remote {
         add(
             handler,
             core,
+            crate::branch::METHOD,
+            |core, request: crate::branch::Params<HostRef>| async move {
+                crate::forks::destination_branch(core, request).await
+            },
+        );
+        add(
+            handler,
+            core,
             "axo.remote.session.close",
             |core, request: SessionTargetParams| async move {
                 ops::close_session(&core, request.session_id)
@@ -992,6 +1000,12 @@ struct HostRef {
 /// A call's parameters, each naming the Mac it is for.
 trait Targeted {
     fn target(&self) -> &HostRef;
+}
+
+impl Targeted for crate::branch::Params<HostRef> {
+    fn target(&self) -> &HostRef {
+        &self.target
+    }
 }
 
 macro_rules! params {

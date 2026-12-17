@@ -59,6 +59,7 @@ pub(super) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
 
 pub(super) struct Imported {
     pub path: PathBuf,
+    pub retained_records: u64,
     private: PrivateDirectory,
 }
 
@@ -159,7 +160,7 @@ pub(super) fn convert(
     let private = PrivateDirectory::create(directory, child)?;
     let source = private.path.join("history.pi.jsonl");
     let mut input = CancelWriter(BufWriter::new(create_file(&source)?), cancelled);
-    history.write_child(
+    let retained_records = history.write_child(
         &mut input,
         child,
         folder,
@@ -189,6 +190,7 @@ pub(super) fn convert(
     fs::remove_file(converted)?;
     Ok(Imported {
         path: rollout,
+        retained_records,
         private,
     })
 }
@@ -432,6 +434,7 @@ mod tests {
         assert!(fs::metadata(&path)?.len() > 64 * 1024 * 1024);
         let imported = Imported {
             path: path.clone(),
+            retained_records: 65,
             private,
         };
         let mut count = 0;

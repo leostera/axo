@@ -1,5 +1,5 @@
-import { mentionsSkill, skillToken, validSkillName, type PiCommand, type SkillQuery } from "@axo/protocol";
-export { mentionsSkill, skillPrompt, type SkillQuery } from "@axo/protocol";
+import { skillToken, validSkillName, type PiCommand, type SkillQuery } from "@axo/protocol";
+export { expandedSkill, mentionsSkill, skillPrompt, type SkillQuery } from "@axo/protocol";
 
 // Pi advertises "skill:name". Older catalogs may supply the bare name.
 export function skillName(command: PiCommand): string {
@@ -39,15 +39,4 @@ export function insertSkill(text: string, token: SkillQuery, name: string) {
   const left = text.slice(0, token.start) + "$" + name;
   const right = text.slice(token.end);
   return { text: left + (right || " "), caret: left.length + (!right || right.startsWith(" ") ? 1 : 0) };
-}
-
-/** Fold Pi's expansion only when the original prompt still contains the corresponding mention. */
-export function expandedSkill(text: string) {
-  const header = /^<skill name="([^"\n]+)" location="[^"\n]+">\nReferences are relative to [^\n]+\.\n\n/u.exec(text);
-  if (!header || !validSkillName.test(header[1]!)) return null;
-  const stop = text.indexOf("\n</skill>\n\n", header[0].length);
-  if (stop < 0) return null;
-  const prompt = text.slice(stop + "\n</skill>\n\n".length);
-  if (!mentionsSkill(prompt, header[1]!)) return null;
-  return { name: header[1]!, instructions: text.slice(0, stop + "\n</skill>".length), prompt };
 }

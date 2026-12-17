@@ -421,6 +421,8 @@ pub const REMOTE_ONLY: &[&str] = &[
     "axo.remote.session.model.set",
     // Reads the destination’s compatible importers for a confirmed source snapshot.
     "axo.remote.session.fork.plan",
+    // Branch at a verified point in a published transcript.
+    "axo.remote.session.branch",
 ];
 
 /// The remote methods that must exist now: every [`Remote::Call`] and [`Remote::Events`] name,

@@ -35,3 +35,14 @@ export function mentionsSkill(text: string, name: string): boolean {
 export function skillPrompt(name: string, text: string): string {
   return "/skill:" + name + " " + text;
 }
+
+/** Fold Pi's expansion only when the original prompt still contains the corresponding mention. */
+export function expandedSkill(text: string) {
+  const header = /^<skill name="([^"\n]+)" location="[^"\n]+">\nReferences are relative to [^\n]+\.\n\n/u.exec(text);
+  if (!header || !validSkillName.test(header[1]!)) return null;
+  const stop = text.indexOf("\n</skill>\n\n", header[0].length);
+  if (stop < 0) return null;
+  const prompt = text.slice(stop + "\n</skill>\n\n".length);
+  if (!mentionsSkill(prompt, header[1]!)) return null;
+  return { name: header[1]!, instructions: text.slice(0, stop + "\n</skill>".length), prompt };
+}

@@ -188,7 +188,7 @@ const subscriptionIdSchema = z.object({ subscriptionId: z.uuid() }).strict();
 export const agentKindSchema = z.enum(["pi", "codex", "opencode", "claude-code"]);
 export type AgentKind = z.infer<typeof agentKindSchema>;
 
-const creationNameSchema = z.string().min(1).max(80)
+export const creationNameSchema = z.string().min(1).max(80)
   .regex(/^[^\u0000-\u001f\u007f-\u009f]+$/u)
   .refine(name => !/^\p{White_Space}|\p{White_Space}$/u.test(name), "No surrounding whitespace");
 
@@ -221,6 +221,13 @@ export const hostV1Methods = {
     agent: agentKindSchema.optional(),
   }).strict(),
   // The destination resolves the source agent and history from the confirmed snapshot.
+  "axo.remote.session.branch": forkSnapshotSchema.extend({
+    requestId: z.uuid(), cursor: z.number().int().positive(), hash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    expectedHead: z.number().int().nonnegative().optional(),
+    before: z.boolean(), whole: z.boolean().optional(),
+    folder: z.string().regex(/^(?:\/|[A-Za-z]:[\\/])[^\u0000]*$/u).optional(),
+    agent: z.enum(["pi", "codex"]).optional(), name: creationNameSchema.optional(),
+  }).strict(),
   "axo.remote.session.fork.plan": forkSnapshotSchema,
   "axo.remote.session.fork": forkSnapshotSchema.extend({
     requestId: z.uuid(),
@@ -377,6 +384,7 @@ export const hostV1Results = {
   "axo.host.subscribe": hostSubscribeResultSchema,
   "axo.host.unsubscribe": hostUnsubscribeResultSchema,
   "axo.remote.session.create": remoteSessionCreateResultSchema,
+  "axo.remote.session.branch": remoteSessionCreateResultSchema.extend({ keep: z.number().int().nonnegative() }).strict(),
   "axo.remote.session.fork": remoteSessionCreateResultSchema,
   "axo.remote.session.fork.plan": remoteSessionForkPlanResultSchema,
   "axo.remote.session.close": remoteSessionCloseResultSchema,

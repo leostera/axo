@@ -723,6 +723,17 @@ fn a_question_is_told_to_the_account_and_withdrawn_there_when_its_asker_leaves()
 }
 
 const FORK_METHOD: &str = "axo.remote.session.fork";
+const BRANCH_METHOD: &str = "axo.remote.session.branch";
+const HISTORY: &str =
+    include_str!("../../../../schemas/axo.leostera.dev/v1/fixtures/pi3-session.jsonl");
+
+fn branch_hash(position: usize) -> Value {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../schemas/axo.leostera.dev/v1/fixtures/pi3-vectors.json"
+    ))
+    .unwrap();
+    vectors["records"][position - 1]["hash"].clone()
+}
 const FORK_PLAN: &str = "axo.remote.session.fork.plan";
 const PEER: &str = "11111111-0000-4000-8000-000000000001";
 const PEER_GENERATION: &str = "11111111-0000-4000-8000-000000000002";
@@ -773,6 +784,191 @@ fn fork_hub(with_source: bool) -> FakeHub {
         })));
     }
     hub
+}
+
+#[test]
+fn a_local_branch_checks_the_native_head_and_edits_before_the_selected_user_message() {
+    let hub = fork_hub(false);
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let parent = axod.new_session();
+    let path = parent["piSessionFile"].as_str().unwrap();
+    let bytes = HISTORY.lines().take(5).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(path, &bytes).unwrap();
+    let mut listing = fork_listing(parent["id"].clone(), &target["hostId"]);
+    listing["head"] = json!(4);
+    // Saved versions appear archived to clients but remain open on the host.
+    listing["metadata"]["archived"] = json!(true);
+    listing["metadata"]["hasAgent"] = json!(false);
+    listing["status"] = Value::Null;
+    hub.respond_on_peer(
+        &format!("/peers/{}/client", target["hostId"].as_str().unwrap()),
+        "axo.client.hello",
+        Answer::Result(json!({
+            "online":true, "hostGeneration":target["hostGeneration"], "sessions":[listing]
+        })),
+    );
+    let params = json!({
+        "target":target, "sourceHostId":target["hostId"], "sessionId":parent["id"],
+        "requestId":REQUEST, "epoch":4, "head":4, "expectedHead":4,
+        "cursor":2, "hash":branch_hash(2), "before":true, "name":"First revision",
+    });
+    assert_eq!(
+        axod.err(BRANCH_METHOD, params.clone()).code,
+        METHOD_NOT_FOUND
+    );
+    let mut invalid = params.clone();
+    invalid["epoch"] = json!(3);
+    let refused = axod.wait_for("the confirmed own session index", || {
+        let error = hub.call(BRANCH_METHOD, invalid.clone()).unwrap_err();
+        (error["data"]["kind"] == "branchSourceChanged").then_some(error)
+    });
+    assert_eq!(refused["data"]["created"], false);
+    let mut invalid = params.clone();
+    invalid["hash"] = branch_hash(1);
+    assert_eq!(
+        hub.call(BRANCH_METHOD, invalid).unwrap_err()["data"]["kind"],
+        "branchPointUnavailable"
+    );
+    let mut invalid = params.clone();
+    invalid["cursor"] = json!(3);
+    invalid["hash"] = branch_hash(3);
+    invalid["before"] = json!(false);
+    let error = hub.call(BRANCH_METHOD, invalid).unwrap_err();
+    assert!(
+        error["message"].as_str().unwrap().contains("tool call"),
+        "{error}"
+    );
+    fs::write(path, format!("{bytes}{{\"type\":\"newer\"}}\n")).unwrap();
+    assert_eq!(
+        hub.call(BRANCH_METHOD, params.clone()).unwrap_err()["data"]["kind"],
+        "branchSourceChanged"
+    );
+    assert_eq!(axod.sessions().len(), 1);
+    fs::write(path, &bytes).unwrap();
+    let answer = hub.ok(BRANCH_METHOD, params.clone());
+    assert_eq!(answer["keep"], 1);
+    assert_eq!(answer["session"]["name"], "First revision");
+    assert_eq!(hub.ok(BRANCH_METHOD, params.clone()), answer);
+    let mut changed = params;
+    changed["before"] = json!(false);
+    assert_eq!(
+        hub.call(BRANCH_METHOD, changed.clone()).unwrap_err()["code"],
+        INVALID_PARAMS
+    );
+    assert_eq!(axod.sessions().len(), 2);
+    let child = the_session(&axod, &answer["session"]["sessionId"]);
+    assert_eq!(child["folder"], parent["folder"]);
+    let text = fs::read_to_string(child["piSessionFile"].as_str().unwrap()).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert_eq!(text.lines().nth(1), bytes.lines().nth(1));
+    assert!(!text.contains("héllo"));
+    let mut restore = changed;
+    restore.as_object_mut().unwrap().remove("expectedHead");
+    restore["cursor"] = json!(4);
+    restore["hash"] = branch_hash(4);
+    restore["whole"] = json!(true);
+    restore["requestId"] = json!(CHILD);
+    let restored = hub.ok(BRANCH_METHOD, restore);
+    assert_eq!(restored["keep"], 4);
+    assert_eq!(axod.sessions().len(), 3);
+    assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+    assert!(!axod.pi_log().contains("SENT:"));
+}
+
+#[test]
+fn a_local_branch_restores_an_archived_version_through_its_last_non_message_entry() {
+    let hub = fork_hub(false);
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let parent = axod.new_session();
+    let path = parent["piSessionFile"].as_str().unwrap();
+    let bytes = HISTORY.lines().take(7).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(path, &bytes).unwrap();
+    axod.ok("axo.session.close", json!({"sessionId":parent["id"]}));
+    assert!(axod.sessions().is_empty());
+    let own = format!("/peers/{}/client", target["hostId"].as_str().unwrap());
+    hub.respond_on_peer(
+        &own,
+        "axo.client.hello",
+        Answer::Result(json!({
+            "online":true, "hostGeneration":target["hostGeneration"],
+            "sessions":[{"hostId":target["hostId"], "sessionId":parent["id"], "epoch":1,
+                "head":6, "status":null, "metadata":{"archived":true, "hasAgent":true}}]
+        })),
+    );
+    let params = json!({
+        "target":target, "sourceHostId":target["hostId"], "sessionId":parent["id"],
+        "requestId":REQUEST, "epoch":1, "head":5, "whole":true,
+        "cursor":5, "hash":branch_hash(5), "before":false,
+    });
+    let answer = axod.wait_for("the archived session in the confirmed index", || match hub
+        .call(BRANCH_METHOD, params.clone())
+    {
+        Ok(answer) => Some(answer),
+        Err(error) if error["code"] == -32024 => None,
+        other => panic!("unexpected archive answer: {other:?}"),
+    });
+    assert_eq!(answer["keep"], 5);
+    let child = the_session(&axod, &answer["session"]["sessionId"]);
+    let text = fs::read_to_string(child["piSessionFile"].as_str().unwrap()).unwrap();
+    assert_eq!(text.lines().nth(5), bytes.lines().nth(5));
+    assert!(
+        !text.contains("a branch"),
+        "do not restore text after the saved tip"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+    assert_eq!(axod.sessions().len(), 1, "the parent must remain archived");
+    assert!(!axod.pi_log().contains("SENT:"));
+}
+
+#[test]
+fn a_peer_branch_accepts_later_appends_but_rejects_an_edit_while_working() {
+    let mut listing = fork_listing(json!(SOURCE), &json!(PEER));
+    listing["head"] = json!(4);
+    let hub = fork_hub_with_listing(vec![listing]);
+    let records = HISTORY
+        .lines()
+        .skip(1)
+        .take(4)
+        .enumerate()
+        .map(|(i, line)| json!({"cursor":i+1,"line":line}))
+        .collect::<Vec<_>>();
+    hub.respond_on_peer(
+        &format!("/peers/{PEER}/client"),
+        "axo.client.session.open",
+        Answer::Result(
+            json!({"epoch":4,"header":HISTORY.lines().next().unwrap(),"records":records}),
+        ),
+    );
+    let (axod, target) = linked(&hub, Pi::Fake);
+    let params = json!({
+        "target":target,"sourceHostId":PEER,"sessionId":SOURCE,"folder":axod.home(),
+        "requestId":REQUEST,"epoch":4,"head":2,"cursor":2,"hash":branch_hash(2),"before":false
+    });
+    let mut edit = params.clone();
+    edit["head"] = json!(4);
+    edit["expectedHead"] = json!(4);
+    edit["before"] = json!(true);
+    axod.wait_for("published peer history", || {
+        let error = hub.call(BRANCH_METHOD, edit.clone()).unwrap_err();
+        (error["data"]["kind"] == "branchSourceChanged").then_some(())
+    });
+    assert!(axod.sessions().is_empty());
+    let answer = axod.wait_for("the peer's committed prefix", || {
+        match hub.call(BRANCH_METHOD, params.clone()) {
+            Ok(reply) => Some(reply),
+            Err(error) if error["code"] == -32004 => None,
+            other => panic!("unexpected answer {other:?}"),
+        }
+    });
+    assert_eq!(answer["keep"], 2);
+    assert_eq!(hub.ok(BRANCH_METHOD, params), answer);
+    let child = the_session(&axod, &answer["session"]["sessionId"]);
+    let text = fs::read_to_string(child["piSessionFile"].as_str().unwrap()).unwrap();
+    assert!(text.contains("héllo"));
+    assert!(!text.contains("call_1"));
+    assert_eq!(text.lines().count(), 4);
+    assert_eq!(axod.sessions().len(), 1);
+    assert!(!axod.pi_log().contains("SENT:"));
 }
 
 #[test]

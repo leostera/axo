@@ -33,7 +33,10 @@ pub(super) fn answer(host: &Host, request: Value, cancelled: &AtomicBool) -> Opt
         None
     };
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-    if matches!(name, super::forks::PLAN | super::forks::CREATE) {
+    if matches!(
+        name,
+        super::forks::PLAN | super::forks::CREATE | crate::branch::METHOD
+    ) {
         return Some(super::forks::answer(host, id, name, params, cancelled));
     }
     let result = dispatch_remote_call(

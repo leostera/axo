@@ -1,4 +1,5 @@
 //! Prepare a native Pi transcript for another host without interpreting its history as commands.
+use crate::pi::pi3;
 use axo_protocol::SessionId;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -7,14 +8,72 @@ use std::path::Path;
 
 type Lines = Box<dyn Iterator<Item = io::Result<String>> + Send>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchError {
+    Changed,
+    Message,
+    ToolPair,
+}
+
+impl std::fmt::Display for BranchError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Changed => "The selected message changed. Refresh the session and try again.",
+            Self::Message => {
+                "Choose a user or assistant message. Only user messages can be edited."
+            }
+            Self::ToolPair => {
+                "This point splits a tool call from its result. Choose a completed reply."
+            }
+        })
+    }
+}
+
+impl std::error::Error for BranchError {}
+
+impl From<BranchError> for io::Error {
+    fn from(error: BranchError) -> Self {
+        io::Error::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
 /// A native Pi v3 transcript with a validated header and unread entries.
 /// The caller must independently authenticate its origin and verify the snapshot epoch/head.
 pub struct PiForkHistory {
     header: Value,
     lines: Lines,
+    selection: Option<Selection>,
 }
 
 impl PiForkHistory {
+    /// Read through the selected raw record (one-based, excluding the header). Hash the
+    /// original bytes *before* dropping an edited turn or sanitizing the child's queue.
+    /// Validation is streaming and completes only when the caller consumes this history.
+    pub fn branch(
+        mut lines: impl Iterator<Item = io::Result<String>> + Send + 'static,
+        cursor: u64,
+        hash: String,
+        before: bool,
+        whole: bool,
+    ) -> io::Result<Self> {
+        if cursor == 0 || (before && whole) {
+            return Err(BranchError::Message.into());
+        }
+        let header = lines.next().ok_or_else(invalid_history)??;
+        let transcript = pi3::Transcript::start(&header);
+        let mut history = Self::open(std::iter::once(Ok(header)).chain(lines))?;
+        history.selection = Some(Selection {
+            cursor,
+            hash,
+            before,
+            whole,
+            transcript,
+            tools: HashSet::new(),
+            incomplete: HashSet::new(),
+        });
+        Ok(history)
+    }
+
     /// Reads only the header, taking ownership of the remaining lines.
     pub fn open(
         mut lines: impl Iterator<Item = io::Result<String>> + Send + 'static,
@@ -30,6 +89,7 @@ impl PiForkHistory {
         Ok(Self {
             header,
             lines: Box::new(lines),
+            selection: None,
         })
     }
 
@@ -39,7 +99,7 @@ impl PiForkHistory {
 
     /// Consumes the transcript to check all entries without writing a child.
     pub fn validate(self) -> io::Result<()> {
-        scan_entries(self.lines, |_, _| Ok(())).map(|_| ())
+        scan_entries(self.lines, self.selection, |_, _| Ok(())).map(|_| ())
     }
 
     /// Validates and writes the child in one pass, retaining only IDs between entries.
@@ -52,7 +112,7 @@ impl PiForkHistory {
         source: &str,
         destination: &str,
         timestamp: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         let folder = folder
             .to_str()
             .filter(|_| folder.is_absolute())
@@ -69,7 +129,7 @@ impl PiForkHistory {
         self.header["id"] = json!(child);
         self.header["cwd"] = json!(folder);
         writeln!(output, "{}", self.header)?;
-        let entries = scan_entries(self.lines, |line, mut entry| {
+        let entries = scan_entries(self.lines, self.selection, |line, mut entry| {
             if entry["type"] == "custom" && entry["customType"] == "axo.command.queued" {
                 // Keep the ID so later entries still have a parent, but remove runnable input.
                 entry["customType"] = json!("axo.fork.discarded_queue");
@@ -86,20 +146,134 @@ impl PiForkHistory {
                 "type": "custom_message", "customType": "axo_host_fork", "id": entries.fresh_id()?,
                 "parentId": entries.head, "timestamp": timestamp, "content": content, "display": false,
             })
-        )
+        )?;
+        // The resumption boundary excludes the child's header and provenance marker.
+        Ok(entries.seen.len() as u64)
     }
+}
+
+struct Selection {
+    cursor: u64,
+    hash: String,
+    before: bool,
+    whole: bool,
+    transcript: pi3::Transcript,
+    tools: HashSet<String>,
+    /// A child of an unfinished tool exchange must be its continuation, never a sibling.
+    incomplete: HashSet<String>,
+}
+
+impl Selection {
+    fn include(&mut self, line: &str, entry: &Value) -> io::Result<bool> {
+        let position = self.transcript.count() + 1;
+        let parent = entry["parentId"].as_str();
+        let previous = self
+            .transcript
+            .records()
+            .last()
+            .and_then(|r| r.id.as_deref());
+        let follows = parent == previous;
+        if !follows
+            && (!self.tools.is_empty() || parent.is_some_and(|id| self.incomplete.contains(id)))
+        {
+            return Err(BranchError::ToolPair.into());
+        }
+        let record = self.transcript.push(line).ok_or_else(invalid_history)?;
+        let selected = position == self.cursor;
+        if selected && record.hash != self.hash {
+            return Err(BranchError::Changed.into());
+        }
+        let message = &entry["message"];
+        if entry["type"] == "message" {
+            update_tools(message, &mut self.tools)?;
+        }
+        if !self.tools.is_empty() {
+            if selected {
+                return Err(BranchError::ToolPair.into());
+            }
+            self.incomplete
+                .insert(record.id.clone().ok_or_else(invalid_history)?);
+        }
+        if selected && !self.whole {
+            let user = message["role"] == "user";
+            if entry["type"] != "message"
+                || (!user && (self.before || message["role"] != "assistant"))
+            {
+                return Err(BranchError::Message.into());
+            }
+            if self.before && !follows {
+                return Err(BranchError::Changed.into());
+            }
+            return Ok(!self.before);
+        }
+        // Pi writes a receipt directly before the user entry. Leaving it behind
+        // would associate the replacement message with the original command.
+        let receipt = self.before
+            && position == self.cursor - 1
+            && entry["type"] == "custom"
+            && entry["customType"] == "axo.command";
+        if receipt && !follows {
+            return Err(BranchError::Changed.into());
+        }
+        Ok(!receipt)
+    }
+}
+
+fn update_tools(message: &Value, pending: &mut HashSet<String>) -> io::Result<()> {
+    if message["role"] == "toolResult" {
+        if !message["toolCallId"]
+            .as_str()
+            .is_some_and(|id| pending.remove(id))
+        {
+            return Err(BranchError::ToolPair.into());
+        }
+        return Ok(());
+    }
+    if !pending.is_empty() {
+        return Err(BranchError::ToolPair.into());
+    }
+    if message["role"] == "assistant"
+        && let Some(content) = message["content"].as_array()
+    {
+        for call in content.iter().filter(|part| part["type"] == "toolCall") {
+            let id = call["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(BranchError::ToolPair)?;
+            if !pending.insert(id.to_owned()) {
+                return Err(BranchError::ToolPair.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scan_entries(
     lines: Lines,
+    mut selection: Option<Selection>,
     mut visit: impl FnMut(String, Value) -> io::Result<()>,
 ) -> io::Result<EntryIds> {
     let mut entries = EntryIds::default();
     for line in lines {
         let line = line?;
         let entry = parse_line(&line)?;
-        entries.record(&entry)?;
-        visit(line, entry)?;
+        let include = match &mut selection {
+            Some(point) => point.include(&line, &entry)?,
+            None => true,
+        };
+        if include {
+            entries.record(&entry)?;
+            visit(line, entry)?;
+        }
+        if selection
+            .as_ref()
+            .is_some_and(|point| point.transcript.count() == point.cursor)
+        {
+            return Ok(entries);
+        }
+    }
+    if selection.is_some() {
+        return Err(invalid_history());
     }
     Ok(entries)
 }
@@ -174,7 +348,11 @@ mod tests {
         PiForkHistory::open(std::iter::once(Ok(HEADER.to_owned())).chain(entries)).unwrap()
     }
 
-    fn write_child(history: PiForkHistory, output: impl Write, child: SessionId) -> io::Result<()> {
+    fn write_child(
+        history: PiForkHistory,
+        output: impl Write,
+        child: SessionId,
+    ) -> io::Result<u64> {
         history.write_child(
             output,
             child,
@@ -183,6 +361,59 @@ mod tests {
             "destination-host",
             TIMESTAMP,
         )
+    }
+
+    #[test]
+    fn edit_excludes_the_original_receipt_and_first_user_message() {
+        let receipt = r#"{"id":"r","parentId":null,"type":"custom","customType":"axo.command","data":{"commandId":"previous"}}"#;
+        let user = r#"{"id":"u","parentId":"r","type":"message","message":{"role":"user","content":"old text"}}"#;
+        let mut transcript = pi3::Transcript::start(HEADER);
+        transcript.push(receipt).unwrap();
+        let hash = transcript.push(user).unwrap().hash.clone();
+        let lines = [HEADER, receipt, user]
+            .into_iter()
+            .map(|s| Ok(s.to_owned()))
+            .chain(std::iter::once_with(|| {
+                panic!("read beyond the selected turn")
+            }));
+        let history = PiForkHistory::branch(lines, 2, hash, true, false).unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            write_child(history, &mut output, SessionId::new_v4().unwrap()).unwrap(),
+            0
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(!text.contains("previous"));
+        assert!(!text.contains("old text"));
+        let marker = parse_line(text.lines().nth(1).unwrap()).unwrap();
+        assert!(marker["parentId"].is_null());
+    }
+
+    #[test]
+    fn a_branch_cannot_retain_half_of_a_parallel_tool_exchange() {
+        let lines = [
+            r#"{"id":"a","parentId":null,"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"A"},{"type":"toolCall","id":"B"}]}}"#,
+            r#"{"id":"b","parentId":"a","type":"message","message":{"role":"toolResult","toolCallId":"B"}}"#,
+            r#"{"id":"c","parentId":"b","type":"message","message":{"role":"toolResult","toolCallId":"A"}}"#,
+            r#"{"id":"d","parentId":"c","type":"message","message":{"role":"assistant","content":"done"}}"#,
+            r#"{"id":"e","parentId":"b","type":"message","message":{"role":"assistant","content":"sibling"}}"#,
+        ];
+        let mut transcript = pi3::Transcript::start(HEADER);
+        for (index, line) in lines.iter().enumerate() {
+            let hash = transcript.push(line).unwrap().hash.clone();
+            let input = std::iter::once(HEADER)
+                .chain(lines)
+                .map(|s| Ok(s.to_owned()));
+            let result = PiForkHistory::branch(input, index as u64 + 1, hash, false, true)
+                .unwrap()
+                .validate();
+            assert_eq!(
+                result.is_ok(),
+                matches!(index, 2 | 3),
+                "record {index}: {result:?}"
+            );
+        }
     }
 
     #[test]

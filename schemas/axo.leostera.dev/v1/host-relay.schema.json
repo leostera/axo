@@ -30,6 +30,9 @@
           "$ref": "#/$defs/RemoteSessionCreateCall"
         },
         {
+          "$ref": "#/$defs/RemoteSessionBranchCall"
+        },
+        {
           "$ref": "#/$defs/RemoteSessionForkCall"
         },
         {
@@ -379,6 +382,36 @@
           "properties": {
             "method": { "const": "axo.remote.session.fork.plan" },
             "params": { "$ref": "#/$defs/ForkSnapshot", "unevaluatedProperties": false }
+          }
+        }
+      ],
+      "unevaluatedProperties": false,
+      "required": ["params"]
+    },
+    "RemoteSessionBranchCall": {
+      "description": "Copy a verified prefix at a durable cursor. Before excludes the selected user message. Whole restores a saved snapshot.",
+      "allOf": [
+        { "$ref": "#/$defs/BaseCall" },
+        {
+          "properties": {
+            "method": { "const": "axo.remote.session.branch" },
+            "params": {
+              "type": "object",
+              "$ref": "#/$defs/ForkSnapshot",
+              "unevaluatedProperties": false,
+              "required": ["requestId", "cursor", "hash", "before"],
+              "properties": {
+                "requestId": { "type": "string", "format": "uuid" },
+                "cursor": { "type": "integer", "minimum": 1 },
+                "hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                "folder": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])[^\\u0000]*$", "description": "An absolute destination path. If omitted, try the source path on the destination." },
+                "before": { "type": "boolean" },
+                "whole": { "type": "boolean" },
+                "expectedHead": { "type": "integer", "minimum": 0 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "agent": { "enum": ["pi", "codex"] }
+              }
+            }
           }
         }
       ],
@@ -1021,6 +1054,15 @@
       "properties": {
         "kind": { "const": "forkHarnessUnavailable" },
         "created": { "const": false }
+      }
+    },
+    "RemoteSessionBranchResult": {
+      "type": "object",
+      "required": ["session", "keep"],
+      "additionalProperties": false,
+      "properties": {
+        "session": { "$ref": "#/$defs/RemoteSessionCreateResult/properties/session" },
+        "keep": { "type": "integer", "minimum": 0 }
       }
     },
     "RemoteSessionForkResult": {

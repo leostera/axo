@@ -66,6 +66,18 @@ pub struct SnapshotLines {
     remaining_cursor: Option<u64>,
 }
 
+impl SnapshotLines {
+    /// Pin an open transcript at its current byte length. Never consume an append that
+    /// arrived after validation, or an unterminated line at the snapshot boundary.
+    pub fn pinned(file: File, cursor: u64) -> io::Result<Self> {
+        let length = file.metadata()?.len();
+        Ok(Self {
+            reader: BufReader::new(file.take(length)),
+            remaining_cursor: Some(cursor),
+        })
+    }
+}
+
 impl Iterator for SnapshotLines {
     type Item = io::Result<String>;
 
@@ -290,12 +302,7 @@ impl Mirror {
         }
         // An open handle keeps this inode across resets, starts and forgets. Later appends
         // cannot supply missing bytes, and a newer committed head cannot extend the cursor.
-        let file = File::open(self.file(place))?;
-        let length = file.metadata()?.len();
-        Ok(SnapshotLines {
-            reader: BufReader::new(file.take(length)),
-            remaining_cursor: Some(at.cursor),
-        })
+        SnapshotLines::pinned(File::open(self.file(place))?, at.cursor)
     }
 
     fn save(&self, place: &Place, state: CopyState) -> io::Result<()> {
