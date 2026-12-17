@@ -1,3 +1,4 @@
+import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
 import { ChatCache, type ChatSnapshot } from "./cache.ts";
 import type {
@@ -27,7 +28,11 @@ export const CODING_AGENTS: readonly { agent: CodingAgent; label: string }[] = [
   { agent: "opencode", label: "OpenCode" },
   { agent: "claude-code", label: "Claude Code" },
 ];
-import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
+const agentLabels = new Map(CODING_AGENTS.map(({ agent, label }) => [agent, label]));
+
+export function agentLabel(agent: CodingAgent | undefined): string {
+  return agent ? agentLabels.get(agent) ?? agent : "Unknown";
+}
 
 /**
  * The browser's chats: a port of the phone's `PhoneWorkbench` and `HostWorkbenchModel`, on the

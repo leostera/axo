@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
 import { ASSET_LIMITS } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
-import { BrandIcon } from "./brand-icon.tsx";
+import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { ElicitationCard, MessageView, PendingView, QuestionCard } from "./message-views.tsx";
@@ -12,7 +12,7 @@ import { dictationDownloadMB } from "./parakeet-assets.ts";
 import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
-import { CODING_AGENTS, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
+import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
 import { SendButton, SlashMenu } from "./composer-controls.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { matchingCommands, slashQuery, withCommand } from "./pi-controls.ts";
@@ -311,7 +311,9 @@ export function Conversation({ workbench, wide, visible, onShowChats, onToggleIn
   return (
     <section className="conversation" aria-label="Conversation" ref={section}>
       <header className="layer-bar top conversation-header">
-        {wide ? <Icon name="chat" size={17} /> : (
+        {wide ? (
+          session?.agent ? <AgentLogo agent={session.agent} size={17} /> : <Icon name="chat" size={17} />
+        ) : (
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
         <h1 className="conversation-title" title={chatTitle(session)}>{chatTitle(session)}</h1>
@@ -785,7 +787,6 @@ function HostForkDialog({ workbench, fork }: { workbench: ChatWorkbench; fork: N
   const decision = stage.kind === "ready" ? stage.plan.decision : null;
   const chosen = stage.kind === "ready" ? stage.chosen : undefined;
   const canConfirm = stage.kind === "uncertain" || decision?.kind === "keep" || (decision?.kind === "choose" && chosen !== undefined);
-  const agentLabel = (agent: string) => CODING_AGENTS.find(choice => choice.agent === agent)?.label ?? agent;
   useLayoutEffect(() => {
     const element = dialog.current;
     element?.showModal();
@@ -802,7 +803,7 @@ function HostForkDialog({ workbench, fork }: { workbench: ChatWorkbench; fork: N
           <p id={detailId}>This copies the chat history into a separate session. Project files are not copied.</p>
           {fork.error ? <p className="fork-error" role="alert">{fork.error}</p> : null}
           {stage.kind === "planning" ? <p className="fork-plan" role="status">Checking compatible coding agents…</p> : null}
-          {decision?.kind === "keep" ? <p className="fork-plan">Continue with {agentLabel(decision.agent)}.</p> : null}
+          {decision?.kind === "keep" ? <p className="fork-plan">Continue with <BrandIcon name={decision.agent} size={14} />{agentLabel(decision.agent)}.</p> : null}
           {decision?.kind === "choose" ? (
             <label className="fork-folder">
               Choose a coding agent on {fork.destination}
@@ -859,10 +860,10 @@ function AgentPicker({ workbench }: { workbench: ChatWorkbench }) {
   }, []);
   if (!drafting) {
     const agent = workbench.selectedSession?.agent;
-    const label = CODING_AGENTS.find(choice => choice.agent === agent)?.label;
-    return <span className="agent-picker agent-badge" role="img" aria-label={`Agent: ${label ?? "Unknown"}`} title={label ?? "Agent unknown"}>
+    const label = agentLabel(agent);
+    return <span className="agent-picker agent-badge" role="img" aria-label={`Agent: ${label}`} title={agent ? label : "Agent unknown"}>
       {agent ? <BrandIcon name={agent} /> : <Icon name="sparkles" size={15} />}
-      <span className="agent-picker-label">{label ?? "Agent"}</span>
+      <span className="agent-picker-label">{agent ? label : "Agent"}</span>
     </span>;
   }
   const agents = workbench.availableCodingAgents;
@@ -878,10 +879,10 @@ function AgentPicker({ workbench }: { workbench: ChatWorkbench }) {
       items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
     }
   }}>
-    <summary aria-label="Agent"><BrandIcon name={workbench.newChatAgent} /><span className="agent-picker-label">{CODING_AGENTS.find(choice => choice.agent === workbench.newChatAgent)?.label}</span><Icon name="chevronDown" size={12} /></summary>
+    <summary aria-label="Agent"><BrandIcon name={workbench.newChatAgent} /><span className="agent-picker-label">{agentLabel(workbench.newChatAgent)}</span><Icon name="chevronDown" size={12} /></summary>
     <div role="menu" aria-label="Coding agents">{agents.map(agent => <button type="button" role="menuitemradio" aria-checked={agent === workbench.newChatAgent} key={agent}
       onClick={() => { workbench.chooseAgent(agent); if (menu.current) { menu.current.open = false; menu.current.querySelector("summary")?.focus(); } }}>
-      <BrandIcon name={agent} />{CODING_AGENTS.find(choice => choice.agent === agent)?.label}
+      <BrandIcon name={agent} />{agentLabel(agent)}
     </button>)}</div>
   </details>;
 }

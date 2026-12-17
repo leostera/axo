@@ -630,10 +630,12 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(new URL(page.url()).pathname, "/__tests__/chat");
     await shot("new-chat");
 
-    // With two Macs, each chat says which it is on, and a new chat picks its Mac right by the message box.
-    const machines = recent.locator(".chat-row-host");
-    assert.deepEqual(await machines.allTextContents(), ["BFM", "BFM", "BFM"]);
-    assert.equal(await recent.locator('.chat-row-host[aria-label="Browser fixture Mac"][title="On Browser fixture Mac"]').count(), 3);
+    // Even with two Macs, the sidebar only shows the title and one activity slot.
+    for (const row of await recent.locator(".chat-row").all()) {
+      assert.deepEqual(await row.evaluate(el => Array.from(el.children, child => child.classList[0])),
+        ["chat-row-name", "chat-row-marker"]);
+    }
+    // The host is still selectable next to the message.
     const composer = page.locator(".conversation-footer .composer");
     await page.getByLabel("Message").fill("Check the disk");
     await composer.getByRole("button", { name: "Host: Browser fixture Mac" }).click();

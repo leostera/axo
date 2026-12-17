@@ -51,6 +51,10 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 button:disabled { cursor: default; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .icon { display: block; flex: none; }
+.agent-logo { display: inline-flex; flex: none; align-items: center; }
+[data-brand="pi"] { flex: none; }
+[data-brand="codex"], [data-brand="opencode"] { color: color-mix(in srgb, var(--text) 82%, transparent); }
+[data-brand="claude-code"] { color: light-dark(#c85d3b, #ed9478); }
 .spacer { flex: 1; }
 .app-loading { display: grid; width: 100%; height: 100%; place-items: center; color: var(--secondary); font-size: 14px; }
 
@@ -163,7 +167,7 @@ button:disabled { cursor: default; }
 .chat-section { margin-top: 20px; }
 .chat-section.first { margin-top: 4px; }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 2px; padding: 0 10px; color: var(--secondary); font-size: 12px; font-weight: 600; }
-.chat-row-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-row-name { padding: 0 6px 0 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel-note { margin: 8px 10px; color: var(--secondary); font-size: 14px; line-height: 1.4; }
 .panel-note.centered { text-align: center; }
 .panel-warning { margin: 8px 10px; color: var(--orange); font-size: 12px; }
@@ -471,10 +475,11 @@ button:disabled { cursor: default; }
 .chat-list { position: relative; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 
 .chat-row {
-  display: flex; width: 100%; height: var(--chat-row-height); align-items: center; gap: 7px; padding: 0 10px 0 4px;
+  grid-area: 1 / 1 / 2 / -1; display: grid; grid-template-columns: subgrid;
+  min-width: 0; height: var(--chat-row-height); align-items: center; padding: 0;
   border: 0; border-radius: 10px; background: transparent; font-size: 15px; text-align: left;
 }
-.chat-row-age { flex: none; min-width: 2.2em; color: var(--tertiary); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
+.chat-row-age { color: var(--tertiary); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
 
 /* Groups: Pinned, Active, Earlier, as the Mac's sidebar has them. */
 .chat-group-title { display: flex; align-items: center; gap: 4px; margin: 0; padding: 0 10px 5px; border: 0; background: none; color: var(--secondary); font-size: 13px; font-weight: 500; text-align: left; }
@@ -485,29 +490,28 @@ button:disabled { cursor: default; }
 .chat-group-count { margin-left: 2px; font-variant-numeric: tabular-nums; }
 .chat-group-rule { height: 0.5px; margin: 6px 22px; border: 0; background: var(--separator); }
 .chat-section + .chat-section { margin-top: 16px; }
-.chat-row-wrap { position: relative; display: flex; align-items: center; border-radius: 10px; -webkit-touch-callout: none; user-select: none; }
+.chat-row-wrap { --pin-size: 28px; display: grid; grid-template-columns: minmax(0, 1fr) 34px; align-items: center; border-radius: 10px; -webkit-touch-callout: none; user-select: none; }
 .chat-row-wrap:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .chat-row-wrap.selected { background: color-mix(in srgb, var(--text) 8%, transparent); }
-.chat-row-wrap .chat-row { width: auto; min-width: 0; flex: 1; }
-/* The group already identifies pinned rows. Keep a single marker beside each title. */
-.chat-row-marker, .search-marker { display: grid; place-items: center; flex: none; width: 14px; }
-.search-marker { width: 16px; color: var(--tertiary); }
-.info-status { display: inline-flex; align-items: center; gap: 6px; }
+/* One fixed slot for the age or live state. Hover actions only borrow space from the title. */
+.chat-row-marker { display: grid; place-items: center; padding-right: 10px; }
+.search-marker { display: grid; place-items: center; flex: none; width: 16px; color: var(--tertiary); }
+.info-status, .info-agent { display: inline-flex; align-items: center; gap: 6px; }
 .status-unavailable { color: var(--secondary); }
 .status-dot, .session-spinner { color: var(--secondary); }
 [data-tone="attention"] { color: var(--red); }
 [data-tone="unread"] { color: var(--blue); }
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.chat-row-pin { position: absolute; right: 6px; width: 28px; height: 28px; color: var(--secondary); opacity: 0; }
+.chat-row-pin { grid-area: 1 / 1; justify-self: end; margin-right: 4px; width: var(--pin-size); height: var(--pin-size); color: var(--secondary); opacity: 0; }
 @media (hover: none) {
   .chat-row-pin { pointer-events: none; }
 }
 @media (hover: hover) {
   .chat-row-wrap:hover .chat-row-pin { opacity: 1; }
-  .chat-row-wrap:hover .chat-row-age { opacity: 0; }
+  .chat-row-wrap:hover .chat-row-name { padding-right: calc(var(--pin-size) + 6px); }
 }
 .chat-row-pin:focus-visible { opacity: 1; pointer-events: auto; }
-.chat-row-wrap:has(.chat-row-pin:focus-visible) .chat-row-age { opacity: 0; }
+.chat-row-wrap:has(.chat-row-pin:focus-visible) .chat-row-name { padding-right: calc(var(--pin-size) + 6px); }
 .chat-row-name.unseen { font-weight: 600; }
 .chat-show-more { display: flex; flex: none; align-items: center; gap: 4px; text-decoration: none; width: 100%; height: var(--chat-row-height); padding: 0 10px; border: 0; border-radius: 10px; background: none; color: var(--secondary); font-size: 13px; text-align: left; }
 .chat-show-more:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
@@ -684,7 +688,6 @@ button.host-picker-button:hover { background-color: var(--fill-strong); color: v
 .host-menu-item:hover:not(:disabled) { background: var(--fill); }
 .host-menu-item:disabled { color: var(--tertiary); }
 .host-menu-item small { margin-left: auto; color: var(--tertiary); font-size: 12px; }
-.chat-row-host { flex: none; max-width: 20%; text-decoration: none; overflow: hidden; color: var(--tertiary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 /* Files in the message box, above it: a thumbnail or a page, the name, and how the upload goes. */
 .composer-files { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .composer-file {
@@ -776,6 +779,7 @@ button.host-picker-button:hover { background-color: var(--fill-strong); color: v
 .fork-dialog button:disabled { opacity: 0.55; }
 .fork-folder { display: grid; gap: 5px; margin-top: 12px; text-align: left; font-size: 13px; }
 .fork-dialog .fork-plan { margin-top: 10px; }
+.fork-plan [data-brand] { vertical-align: -2px; margin-right: 5px; }
 .fork-folder input, .fork-folder select { width: 100%; padding: 8px; border: 1px solid var(--separator); border-radius: 8px; background: var(--surface); color: inherit; font-size: 16px; }
 
 /* Sheets' inset groups, as the phone's lists. */
@@ -884,8 +888,7 @@ button.grouped-row:hover { background: var(--fill); }
   .chat-row { border-radius: 7px; font-size: 13px; }
   .chat-group-title { padding: 0 12px 6px; font-size: 12px; }
   .chat-group-rule { margin: 5px 10px; }
-  .chat-row-wrap { border-radius: 7px; }
-  .chat-row-pin { width: 22px; height: 22px; }
+  .chat-row-wrap { --pin-size: 22px; border-radius: 7px; }
   .chat-show-more { padding: 0 12px; border-radius: 7px; font-size: 12px; }
   .context-menu button { min-height: 32px; font-size: 13px; }
   .host-trouble { padding: 4px 10px; font-size: 11px; }
@@ -980,7 +983,7 @@ dialog.chat-action {
 .search-result-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
 .search-result-copy > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-result-copy small { color: var(--secondary); font-size: 12px; line-height: 16px; }
-.search-age { color: var(--tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.search-age { min-width: 2.2em; text-align: right; color: var(--tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .search-empty { display: grid; gap: 6px; padding: 48px 12px; color: var(--secondary); font-size: 13px; text-align: center; }
 .search-empty strong { color: var(--text); font-size: 15px; font-weight: 600; }
 .search-footer { height: 40px; justify-content: space-between; border-top: 1px solid var(--separator); font-size: 12px; }

@@ -83,12 +83,11 @@ export type ChatRowAction = { kind: "fork" | "restart" | "archive"; entry: ChatM
  * or recently active), then Earlier. Groups are worked out on a slow tick, so chats leave
  * Active a few at a time rather than one by one; rows hold still while the pointer is over the list.
  */
-export function ChatList({ entries, showHost, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
+export function ChatList({ entries, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
   entries: readonly ChatMenuEntry[];
   onAction: (action: ChatRowAction) => void;
   /** The chats whose agent waits for the person's answer (RFD0029). */
   asking: ReadonlySet<string>;
-  showHost: boolean;
   /** The chat on screen, marked seen while the page shows it. */
   openChat: ChatMenuEntry | null;
   pageVisible: boolean;
@@ -210,7 +209,7 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
               ) : index > 0 ? <hr className="chat-group-rule" /> : null}
               {earlier ? <div ref={earlierStart} /> : null}
               {shown.map(entry => (
-                <ChatRow key={chatKey(entry)} entry={entry} showHost={showHost} now={now}
+                <ChatRow key={chatKey(entry)} entry={entry} now={now}
                   pinned={pins.has(entry.session.sessionId)}
                   unseen={seen.isUnseen(entry) ? settings.unseenMarker : null}
                   asking={asking}
@@ -270,37 +269,31 @@ export function useClock(interval: number): number {
 }
 
 /** Color conveys attention or unread state. Motion conveys work, including work during a request. */
-export function SessionMarker({ activity, unread = false, fallback }: {
+export function SessionMarker({ activity, unread = false, fallback, age }: {
   activity: SessionActivity;
   unread?: boolean;
   fallback?: ReactNode;
+  age?: string;
 }) {
   const { status, working } = activity;
+  const title = (state: string) => age ? `${state} · Last activity ${age === "now" ? age : age + " ago"}` : state;
   const attention = status === "needsAttention";
   const tone = attention ? "attention" : unread ? "unread" : "seen";
   const label = attention ? "Needs your attention" : unread ? "New activity" : "";
   if (working) {
     const description = label ? `Working · ${label}` : "Working";
-    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={description} />;
+    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={title(description)} />;
   }
-  if (status === "unavailable") return <span className="status-unavailable" role="img" aria-label="Stopped" title="Stopped"><Icon name="warning" size={13} /></span>;
-  if (label) return <span className="status-dot" data-tone={tone} role="img" aria-label={label} title={label} />;
+  if (status === "unavailable") return <span className="status-unavailable" role="img" aria-label="Stopped" title={title("Stopped")}><Icon name="warning" size={13} /></span>;
+  if (label) return <span className="status-dot" data-tone={tone} role="img" aria-label={label} title={title(label)} />;
   return fallback ?? null;
-}
-
-// Leave space for the chat title. Keep numeric suffixes that distinguish similar machines.
-function compactHost(label: string): string {
-  const words = label.trim().split(/\s+/);
-  if (words.length === 1 || label.length <= 6) return label;
-  return words.map(word => /^\d+$/.test(word) ? word : Array.from(word)[0]?.toUpperCase()).join("");
 }
 
 /**
  * Hover or focus to pin or unpin. Right-click or long press for the full menu.
  */
-const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, asking, selected, onSelect, onTogglePin, onMenu }: {
+const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, selected, onSelect, onTogglePin, onMenu }: {
   entry: ChatMenuEntry;
-  showHost: boolean;
   now: number;
   pinned: boolean;
   unseen: GroupingSettings["unseenMarker"] | null;
@@ -322,6 +315,7 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, as
     press.current = current;
   };
   const active = lastActivity(session);
+  const age = active > 0 ? shortAge(active, now) : "";
   const bold = unseen === "dotAndBold" || unseen === "bold";
   const dot = unseen === "dotAndBold" || unseen === "dot";
   return (
@@ -336,12 +330,11 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, as
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
-        <span className="chat-row-marker">
-          <SessionMarker activity={sessionActivity(entry, asking)} unread={dot} />
-        </span>
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
-        {showHost ? <abbr className="chat-row-host" title={`On ${host.label}`} aria-label={host.label}>{compactHost(host.label)}</abbr> : null}
-        <span className="chat-row-age">{active > 0 ? shortAge(active, now) : ""}</span>
+        <span className="chat-row-marker">
+          <SessionMarker activity={sessionActivity(entry, asking)} unread={dot} age={age}
+            fallback={<span className="chat-row-age">{age}</span>} />
+        </span>
       </button>
       <button className="chat-row-pin plain-icon-button" onClick={() => onTogglePin(session.sessionId)}
         aria-label={pinned ? `Unpin ${chatTitle(session)}` : `Pin ${chatTitle(session)}`} aria-pressed={pinned}

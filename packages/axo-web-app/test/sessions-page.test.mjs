@@ -120,11 +120,23 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     const nav = page.getByRole("navigation", { name: "Chats" });
     const spinner = nav.getByRole("img", { name: "Working" });
     assert.equal(await spinner.count(), 0);
+    const age = nav.locator(".chat-row-age");
+    const title = nav.locator(".chat-row-name");
+    const titleWidth = (await title.boundingBox()).width;
+    const centerX = async locator => {
+      const { x, width } = await locator.boundingBox();
+      return x + width / 2;
+    };
+    const timeX = await centerX(age);
+    assert.ok(timeX > await centerX(title));
     cloud.status(id, "working");
     await spinner.waitFor();
+    assert.equal((await title.boundingBox()).width, titleWidth);
+    assert.ok(Math.abs(await centerX(spinner) - timeX) < 1);
     await page.getByLabel("Running", { exact: true }).waitFor();
     await page.clock.fastForward(2 * 60 * 60_000);
-    await nav.getByText("2h", { exact: true }).waitFor();
+    await nav.locator('.chat-row-marker [title*="2h ago"]').waitFor();
+    assert.equal(await nav.locator(".chat-row-age").count(), 0);
     await nav.getByRole("region", { name: "Active" }).getByRole("img", { name: "Working" }).waitFor();
     assert.equal(await spinner.evaluate(el => getComputedStyle(el).animationIterationCount), "infinite");
     await page.getByTestId("agent-activity").getByText("Using tools…").waitFor();
@@ -140,6 +152,9 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
       for (const slot of [nav.locator(".chat-row-marker"), row.locator(".sessions-marker")]) {
         const marker = slot.locator(`.${shape}[data-tone="${tone}"]`);
         await marker.waitFor();
+        if (await slot.evaluate(el => el.classList.contains("chat-row-marker"))) {
+          assert.ok(Math.abs(await centerX(marker) - timeX) < 1);
+        }
         assert.equal(await slot.locator(":scope > *").count(), 1);
         const color = await marker.evaluate(el => getComputedStyle(el).color);
         if (tone === "attention") assert.equal(color, "rgb(255, 59, 48)");
@@ -173,6 +188,40 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     await row.getByText("Ready").waitFor();
     await nav.getByRole("button", { name: "Mark all read" }).click();
     await nav.locator(".status-dot").waitFor({ state: "detached" });
+    await nav.locator(".chat-row-marker .chat-row-age").waitFor();
     assert.equal(await row.locator(".spinner, .status-dot").count(), 0);
+  } finally { await app.close(); }
+});
+
+test("search and Sessions show each reported agent logo and leave older sessions unbranded", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const agents = ["pi", "codex", "opencode", "claude-code"];
+  const sessions = [...agents, undefined].map((agent, i) => {
+    const row = listed(sid(i + 1), `Build ${i + 1}`, 1);
+    if (agent) row.metadata.agent = agent;
+    return row;
+  });
+  const transcripts = new Map(sessions.map(row => [row.sessionId, [record(1, { role: "user", content: row.metadata.name })]]));
+  const app = await startApp(await startCloud(transcripts, sessions));
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
+    const checkBrands = async selector => {
+      const logos = page.locator(`${selector} [data-brand]`);
+      await logos.first().waitFor();
+      assert.deepEqual((await logos.evaluateAll(els => els.map(el => el.dataset.brand))).sort(), [...agents].sort());
+      for (const logo of await logos.all()) assert.ok(await logo.isVisible());
+    };
+    await page.getByRole("button", { name: "Search chats", exact: true }).click();
+    await checkBrands(".search-result .agent-logo");
+    await page.keyboard.press("Escape");
+    await page.getByRole("link", { name: "Sessions", exact: true }).click();
+    await page.locator(".sessions-agent").getByText("Unknown").waitFor();
+    for (const width of [1200, 390, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      await checkBrands(".sessions-agent");
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
   } finally { await app.close(); }
 });

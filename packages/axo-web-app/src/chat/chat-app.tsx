@@ -8,6 +8,7 @@ import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
 import { ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
 import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
+import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
@@ -16,7 +17,7 @@ import { relativeTime } from "./message-views.tsx";
 import { SessionsPage } from "./sessions-page.tsx";
 import { followInApp, isSessionsPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type SettingsRoute } from "./route.ts";
 import {
-  chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
+  agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
 } from "./workbench.ts";
 import { assetUploader } from "./assets.ts";
@@ -397,8 +398,6 @@ const ChatsPanel = memo(function ChatsPanel({
   onSearch: () => void;
   onSettings: () => void;
 }) {
-  // With more than one Mac, each chat says which it is on.
-  const manyHosts = hostsCount > 1;
   const openChat = useMemo(
     () => selectedSessionId ? entries.find(entry => entry.host.hostId === openHostId && entry.session.sessionId === selectedSessionId) ?? null : null,
     [entries, openHostId, selectedSessionId],
@@ -437,7 +436,7 @@ const ChatsPanel = memo(function ChatsPanel({
       <div className="panel-scroll">
         {failure ? <p className="panel-warning">{failure}</p> : null}
         {entries.length > 0 ? (
-          <ChatList showHost={manyHosts} navigationEnabled={navigationEnabled} sessionsHref={sessionsHref} onShowAll={onShowAll}
+          <ChatList navigationEnabled={navigationEnabled} sessionsHref={sessionsHref} onShowAll={onShowAll}
             entries={entries}
             asking={asking}
             openChat={openChat}
@@ -632,6 +631,9 @@ function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; a
             <div><dt>Status</dt><dd className="info-status">
               {restarting ? "Restarting…" : <><SessionMarker activity={activity} />{sessionStatusNames[activity.status]}</>}
             </dd></div>
+            {session.agent ? <div><dt>Agent</dt><dd className="info-agent">
+              <BrandIcon name={session.agent} />{agentLabel(session.agent)}
+            </dd></div> : null}
             {runs ? <div><dt>Model</dt><dd>{runs}</dd></div> : null}
             <div><dt>Mac</dt><dd>{host.label}, {host.status === "online" ? "online" : "offline"}</dd></div>
             {session.folderName ? <div><dt>Folder</dt><dd>{session.folderName}</dd></div> : null}
@@ -940,6 +942,7 @@ function SearchSheet({ workbench, asking, onClose, onChoose }: {
                   <span>{title}</span>
                   <small>{detail}</small>
                 </span>
+                {session.agent ? <AgentLogo agent={session.agent} /> : null}
                 <span className="search-age">{time > 0 ? shortAge(time, now) : ""}</span>
               </button>
             );

@@ -1,20 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatRowMenu, SessionMarker, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
+import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { followInApp, routePath, sessionsPath } from "./route.ts";
 import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
-import { chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
+import { agentLabel, chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 
 import "./sessions-page.css";
 
 const pageSize = 50;
 const groups = { all: "All", ...groupTitles, unread: "Unread" };
-const agents = new Map(CODING_AGENTS.map(({ agent, label }) => [agent, label]));
-
-function agentName({ session }: ChatMenuEntry) {
-  return session.agent ? agents.get(session.agent) ?? session.agent : "Unknown";
-}
 
 /** The URL holds list state, so opening a session and going Back restores the same results. */
 export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAction, onClose, onShowChats }: {
@@ -59,7 +55,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
         if (status === "working" ? !activity.working : activity.status !== status) return false;
       }
       if (terms.length) {
-        const text = [chatTitle(session), session.folderName, host.label, agentName(entry), session.sessionId].join(" ").toLocaleLowerCase();
+        const text = [chatTitle(session), session.folderName, host.label, agentLabel(session.agent), session.sessionId].join(" ").toLocaleLowerCase();
         if (!terms.every(term => text.includes(term))) return false;
       }
       const section = groupOf(entry, state);
@@ -176,7 +172,10 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
                 <span className="sessions-host" title={host.label}>
                   <Icon name={hostIcon(host)} size={14} /><span>{host.label}</span>
                 </span>
-                <span className="sessions-agent">{agentName(entry)}</span>
+                <span className="sessions-agent" title={agentLabel(session.agent)}>
+                  {session.agent ? <BrandIcon name={session.agent} size={15} /> : null}
+                  <span>{agentLabel(session.agent)}</span>
+                </span>
                 <span className="sessions-state">{sessionStatusNames[activity.status]}</span>
                 <span className="sessions-time" title={updated ? new Date(updated).toLocaleString() : undefined}>
                   {updated ? shortAge(updated, now) : "—"}
