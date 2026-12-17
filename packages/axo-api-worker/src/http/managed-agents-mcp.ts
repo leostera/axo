@@ -57,6 +57,16 @@ import {
   handleTerminalResourceRead,
   type McpProfile,
 } from "../mcp/protocols-fleet";
+import {
+  FLEET_PROJECTS_CAPABILITIES,
+  PROJECT_TOOL_NAMES,
+  PROJECTS_EXTENSION_ID,
+  fileCreatedSessionInProject,
+  fleetProjectToolDefinitions,
+  handleFleetProjectToolCall,
+  validateProjectForCreate,
+  type FleetProjectsContext,
+} from "../mcp/projects-fleet";
 
 export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv & AssetsMcpEnv;
 
@@ -203,18 +213,21 @@ export async function serveAccountManagedAgentsMcp(
             ? { [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES }
             : profile === "computer-use"
               ? { [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES }
-              : profile === "elicitations"
-                ? {}
-                : {
-                    [EXTENSION_ID]: caps,
-                    [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
-                    [TASKS_EXTENSION_ID]: {},
-                    [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
-                    [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
-                    [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
-                    [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
-                    [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
-                  };
+              : profile === "projects"
+                ? { [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES }
+                : profile === "elicitations"
+                  ? {}
+                  : {
+                      [EXTENSION_ID]: caps,
+                      [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
+                      [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES,
+                      [TASKS_EXTENSION_ID]: {},
+                      [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
+                      [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
+                      [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
+                      [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
+                      [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
+                    };
       return jsonRpcResult(body.id, {
         protocolVersion,
         capabilities: {
@@ -228,9 +241,10 @@ export async function serveAccountManagedAgentsMcp(
           version: BUILD,
         },
         instructions:
-          `Axo account MCP server (managed-agents, sessions, resources/uploads, timers, terminals, computer-use). ${hostHint} ` +
-          "Call hosts_list to see all machines on this account. " +
-          "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp). " +
+          `Axo account MCP server (managed-agents, sessions, projects, resources/uploads, timers, terminals, computer-use). ${hostHint} ` +
+          "Call hosts_list to see all machines on this account and projects_list / projects_get to inspect projects. " +
+          "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp), " +
+          "and pass projectId in agents_create (or call projects_move) to file sessions into a project. " +
           "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.",
       });
     }
@@ -245,6 +259,7 @@ export async function serveAccountManagedAgentsMcp(
         exports,
         body,
         caller.accountId,
+        caller.sessionDigest,
         clientId,
         access,
         hosts,
@@ -423,6 +438,7 @@ async function handleAccountToolCall(
   exports: AuthExports,
   body: JsonRpcRequest,
   accountId: string,
+  sessionDigest: string,
   clientId: string,
   access: AgentAccessLevel,
   hosts: ResolvedHost[],
@@ -434,6 +450,24 @@ async function handleAccountToolCall(
   }
   const toolName = body.params.name;
   const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
+
+  const projectsContext = (): FleetProjectsContext => ({
+    accountId,
+    sessionDigest,
+    access,
+    hosts,
+    exports,
+    findHostByRef: (ref) => findHostByRef(hosts, ref),
+    encodeFleetId,
+  });
+
+  if (PROJECT_TOOL_NAMES.has(toolName)) {
+    if (profile !== "all" && profile !== "projects") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
+    const result = await handleFleetProjectToolCall(projectsContext(), toolName, rawArgs);
+    return jsonRpcResult(body.id ?? null, result);
+  }
 
   if (FILE_TOOL_NAMES.has(toolName)) {
     if (profile !== "all") {
@@ -480,6 +514,9 @@ async function handleAccountToolCall(
   }
 
   if (SESSION_TOOL_NAMES.has(toolName)) {
+    if (profile !== "all") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
     const result = await handleFleetSessionToolCall(
       {
         accountId,
@@ -518,11 +555,17 @@ async function handleAccountToolCall(
   }
 
   if (toolName === "agents_list") {
+    if (profile !== "all") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
     return handleFleetAgentsList(body.id ?? null, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
   if (toolName === "agents_create") {
-    return handleFleetAgentsCreate(env, body, rawArgs, accountId, clientId, access, hosts, ctx);
+    if (profile !== "all") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
+    return handleFleetAgentsCreate(env, body, rawArgs, accountId, clientId, access, hosts, ctx, projectsContext());
   }
 
   if (
@@ -533,6 +576,9 @@ async function handleAccountToolCall(
     toolName === "agents_cancel" ||
     toolName === "agents_delete"
   ) {
+    if (profile !== "all") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
     return handleFleetTargetedAgentTool(env, body, toolName, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
@@ -620,8 +666,24 @@ async function handleFleetAgentsCreate(
   access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
+  projectsCtx: FleetProjectsContext,
 ): Promise<Response> {
   const rpcId = body.id ?? null;
+
+  // Validate optional projectId BEFORE creating compute on the host so archived or unknown
+  // projects never leave an orphaned session behind.
+  let targetProjectId: string | undefined;
+  if (args.projectId !== undefined) {
+    const validated = await validateProjectForCreate(projectsCtx, args.projectId);
+    if (!validated.ok) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult(validated.code, validated.message, validated.retry),
+      );
+    }
+    targetProjectId = validated.projectId;
+  }
+
   const rawWorkspace = typeof args.workspace === "string" ? args.workspace : undefined;
   const parsedWorkspace = parseWorkspaceTarget(rawWorkspace, hosts);
 
@@ -686,6 +748,7 @@ async function handleFleetAgentsCreate(
   }
 
   const forwardedArgs: Record<string, unknown> = { ...args };
+  delete forwardedArgs.projectId;
   if (forwardedSessionId !== undefined) {
     forwardedArgs.sessionId = forwardedSessionId;
   }
@@ -695,7 +758,7 @@ async function handleFleetAgentsCreate(
     delete forwardedArgs.workspace;
   }
 
-  return executeManagedAgentToolOnHost({
+  const response = await executeManagedAgentToolOnHost({
     env,
     rpcId,
     body,
@@ -708,6 +771,39 @@ async function handleFleetAgentsCreate(
     fleetHostName: target.name,
     ctx,
   });
+
+  if (!targetProjectId) return response;
+
+  try {
+    const payload = (await response.clone().json()) as Record<string, unknown>;
+    const result = isRecord(payload.result) ? payload.result : null;
+    if (!result || result.isError === true || !isRecord(result.structuredContent)) return response;
+    const sc = result.structuredContent;
+    const agent = isRecord(sc.agent) ? sc.agent : null;
+    const fleetId = agent && typeof agent.sessionId === "string"
+      ? agent.sessionId
+      : agent && typeof agent.id === "string"
+        ? agent.id
+        : null;
+    const decoded = fleetId ? decodeFleetId(fleetId) : null;
+    const rawSessionId = decoded ? decoded.rawId : fleetId;
+    if (!rawSessionId) return response;
+
+    const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
+      hostId: target.hostId,
+      sessionId: rawSessionId,
+    });
+    const enriched: Record<string, unknown> = filed.filed
+      ? { ...sc, projectId: targetProjectId, projectFiled: true, projectRevision: filed.revision }
+      : { ...sc, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
+    return jsonRpcResult(rpcId, {
+      ...result,
+      content: [{ type: "text", text: JSON.stringify(enriched) }],
+      structuredContent: enriched,
+    });
+  } catch {
+    return response;
+  }
 }
 
 async function handleFleetTargetedAgentTool(
@@ -1577,6 +1673,9 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
       additionalProperties: false,
     },
   };
+  if (profile === "projects") {
+    return [hostsListTool, ...fleetProjectToolDefinitions()];
+  }
   if (profile !== "all") {
     return [hostsListTool, ...fleetProtocolToolDefinitions(profile)];
   }
@@ -1615,7 +1714,7 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
     {
       name: "agents_create",
       description:
-        "Create a new managed agent on a machine in this Axo account, or attach compute to an existing durable session log by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> (e.g. file://old_macbook_pro/tmp) to select a specific machine from hosts_list.",
+        "Create a new managed agent on a machine in this Axo account, or attach compute to an existing durable session log by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> (e.g. file://old_macbook_pro/tmp) to select a specific machine from hosts_list. Pass projectId (project UUID from projects_list/projects_get) to automatically file the new session into that project.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1627,6 +1726,11 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
           model: { type: "string", minLength: 1 },
           instructions: { type: "string", maxLength: 100_000 },
           workspace: { type: "string", minLength: 1 },
+          projectId: {
+            type: "string",
+            format: "uuid",
+            description: "Optional project UUID. Automatically files the newly created session into that project.",
+          },
         },
         required: ["idempotencyKey", "harness"],
         additionalProperties: false,
@@ -1705,6 +1809,7 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
       },
     },
     ...fleetSessionToolDefinitions(),
+    ...fleetProjectToolDefinitions(),
     ...fleetFileToolDefinitions(),
     ...fleetProtocolToolDefinitions("all"),
   ];

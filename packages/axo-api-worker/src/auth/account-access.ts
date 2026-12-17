@@ -1,5 +1,9 @@
 import { APP_ORIGIN, parseAuthConfiguration, type AuthEnvironment } from "./config";
 import { cookieValue, parseSessionToken, sessionDigests, SESSION_COOKIE, type SessionKind } from "./session";
+import type { SignIn } from "./sign-in-lease";
+import type { ProjectOutcome } from "../project-store";
+import type { ProjectUsageOutcome } from "../project-usage";
+import type { ProjectRequest, ProjectUsageRequest } from "@axo/protocol";
 
 export { APP_ORIGIN };
 
@@ -50,6 +54,8 @@ type AccountStub = {
   revokeHost?(hostId: string, now?: number): Promise<void>;
   listShares?(): Promise<unknown>;
   deleteShare?(shareId: string): Promise<boolean>;
+  projectRequest?(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
+  projectUsage?(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
   createPairing?(codeVerifier: string, pairingId: string, now: number, expiresAt: number): Promise<"created" | "collision" | "limited">;
   cancelPairing?(codeVerifier: string, pairingId: string): Promise<void>;
   redeemPairing?(input: {

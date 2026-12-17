@@ -149,6 +149,15 @@ app.all("/mcp/elicitations", context =>
     "elicitations",
   ),
 );
+app.all("/mcp/projects", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    "projects",
+  ),
+);
 
 app.all("/api/auth/cloudflare/start", context =>
   startLogin(

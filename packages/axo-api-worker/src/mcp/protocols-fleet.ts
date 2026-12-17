@@ -107,7 +107,7 @@ export const PROTOCOL_TOOL_NAMES = new Set<string>([
   ...AGENT_EXT_TOOL_NAMES,
 ]);
 
-export type McpProfile = "all" | "timers" | "terminals" | "computer-use" | "elicitations";
+export type McpProfile = "all" | "timers" | "terminals" | "computer-use" | "elicitations" | "projects";
 
 export const TERMINAL_RESOURCE_TEMPLATE = {
   uriTemplate: "terminal://{terminalId}/screen",
@@ -1236,5 +1236,6 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
   if (profile === "terminals") return terminalsTools;
   if (profile === "computer-use") return computerTools;
   if (profile === "elicitations") return elicitationTools;
+  if (profile === "projects") return [];
   return [...timersTools, ...terminalsTools, ...computerTools, ...elicitationTools, ...agentExtTools];
 }

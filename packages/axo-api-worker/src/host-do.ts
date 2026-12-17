@@ -49,7 +49,7 @@ import {
   type SessionMetadata,
   type SessionStatus,
 } from "@axo/protocol";
-import { forkHarnessUnavailableSchema, hostV1Methods, hostV1Results, type ForkHarnessUnavailable, type HostSnapshot, type HostMethod } from "@axo/protocol/v1";
+import { forkHarnessUnavailableSchema, hostV1Methods, hostV1Results, sessionIdSchema, type ForkHarnessUnavailable, type HostSnapshot, type HostMethod } from "@axo/protocol/v1";
 import { AxoHostRelay } from "./axo-host-relay";
 import type { CallerContext, Peer } from "./relay/peer";
 import { sessionDOName, type SessionBinding, type SessionHead } from "./session-store";
@@ -939,7 +939,7 @@ export class AxoHostDO extends AxoHostRelay {
       recordApiEvent({ event: "host_call", outcome: "offline" });
       return { error: { code: -32005, message: "Host offline; nothing sent" } };
     }
-    return this.callHost({
+    const outcome = await this.callHost({
       method: "axo.remote.mcp",
       params: {
         target: {
@@ -953,6 +953,11 @@ export class AxoHostDO extends AxoHostRelay {
       },
       deadlineMs: input.deadlineMs,
     });
+    if ("result" in outcome) {
+      const createdId = extractMcpCreatedSessionId(input.frame, outcome.result);
+      if (createdId) this.rememberCreation(createdId);
+    }
+    return outcome;
   }
 
   /**
@@ -1542,4 +1547,28 @@ function indexState(row: IndexRow): CloudSessionState {
 function outcomeKind(error: { code: number; message: string }): "error" | "disconnected" | "timeout" {
   if (error.code !== -32004) return "error";
   return error.message.startsWith("No answer") ? "timeout" : "disconnected";
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Extracts a newly created local sessionId from a successful `axo.remote.mcp` tool reply. */
+function extractMcpCreatedSessionId(frame: unknown, result: unknown): string | null {
+  if (!isPlainObject(frame) || frame.method !== "tools/call" || !isPlainObject(frame.params)) return null;
+  const toolName = frame.params.name;
+  if (toolName !== "agents_create" && toolName !== "sessions_create" && toolName !== "sessions_fork") return null;
+  if (!isPlainObject(result) || !isPlainObject(result.response)) return null;
+  const resp = result.response;
+  if (!isPlainObject(resp.result) || resp.result.isError === true) return null;
+  const sc = resp.result.structuredContent;
+  if (!isPlainObject(sc)) return null;
+  let candidate: unknown;
+  if (toolName === "agents_create" && isPlainObject(sc.agent)) {
+    candidate = typeof sc.agent.sessionId === "string" ? sc.agent.sessionId : sc.agent.id;
+  } else if (isPlainObject(sc.session)) {
+    candidate = typeof sc.session.id === "string" ? sc.session.id : sc.session.sessionId;
+  }
+  const parsed = sessionIdSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
 }
