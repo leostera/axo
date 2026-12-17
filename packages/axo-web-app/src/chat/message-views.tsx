@@ -227,6 +227,12 @@ export const MessageView = memo(function MessageView({ message, working, live = 
             </div>
           ) : null}
           {message.text ? <div className="user-bubble"><Markdown blocks={message.blocks} /></div> : null}
+          {message.skill ? (
+            <details className="user-skill">
+              <summary>${message.skill.name}</summary>
+              <pre><Redactable text={message.skill.instructions} /></pre>
+            </details>
+          ) : null}
           {message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}
         </div>
       );

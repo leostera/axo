@@ -1327,3 +1327,17 @@ a.link:hover { text-decoration: underline; }
 .share-status span { font-size: 13px; }
 .share-status p { margin: 0; }
 .share-status div { display: flex; align-items: center; gap: 8px; }
+
+/* Skills share the slash menu's placement and scrolling. */
+.skill-row { display: flex; min-width: 0; gap: 9px; min-height: 36px; font-size: 13px; }
+.skill-row .icon, .skill-selected .icon { flex: none; }
+.skill-name { flex: 0 0 auto; max-width: 44%; font-weight: 520; }
+.skill-name, .skill-selected span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.skill-row .slash-description { flex: 1; min-width: 0; font-size: inherit; }
+.skill-origin { flex: none; color: var(--secondary); font-size: 12px; }
+.skill-selected { align-self: flex-start; display: inline-flex; align-items: center; max-width: 95%; gap: 5px; padding: 3px 7px; margin: 0 6px 4px; border-radius: 7px; background: var(--fill); color: var(--secondary); font-size: 12px; }
+.skill-selected:hover { color: var(--text); }
+.user-skill { font-size: 12px; color: var(--secondary); max-width: 94%; }
+.user-skill summary { cursor: pointer; overflow-wrap: anywhere; }
+.user-skill pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow-y: auto; }
+@media (pointer: coarse) { .skill-row { min-height: 44px; } }

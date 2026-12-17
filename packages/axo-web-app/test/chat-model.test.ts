@@ -8,6 +8,7 @@ import { toolGroupTitle } from "../src/chat/tool-groups.ts";
 import { hostFamily, hostIcon } from "../src/chat/host-model.ts";
 import { ConversationFeed } from "../src/chat/feed.ts";
 import { ElicitationNotifications } from "../src/chat/elicitation-notifications.ts";
+import { insertSkill, matchingSkills, mentionsSkill, skillName, skillQuery } from "../src/chat/skills.ts";
 import { conversationRows, levelsOf, matchingCommands, matchingModels, modelsByProvider, pendingLabel, runtimeLabel, slashQuery, withCommand } from "../src/chat/pi-controls.ts";
 import type { UploadAsset } from "../src/chat/assets.ts";
 import { safeFileName } from "../src/chat/assets.ts";
@@ -1312,6 +1313,107 @@ test("a draft catalog belongs to host and agent, and discovery never starts a ch
   assert.deepEqual(writes.map(call => call.method), ["axo.remote.session.model.set", "axo.remote.session.prompt"]);
   assert.equal(writes[0]?.params.thinkingLevel, "high");
   assert.equal(writes[1]?.params.text, "Retain this");
+  workbench.dispose();
+});
+
+test("skill completion follows the cursor and leaves literals alone", () => {
+  for (const s of ["$42", "$USD", "$$", "cost$5", "\\$name", "`use $mc", "```sh\necho $mc", "${name}", "name$mc"]) {
+    assert.equal(skillQuery(s, s.length, s.length), null, s);
+  }
+  assert.equal(skillQuery("$mc", 1, 3), null);
+  const text = "👋\n($mcpold), continue";
+  const cursor = text.indexOf("$mc") + 3;
+  const token = skillQuery(text, cursor, cursor)!;
+  assert.equal(token.query, "mc");
+  assert.deepEqual(insertSkill(text, token, "mcpfs"), { text: "👋\n($mcpfs), continue", caret: 10 });
+  assert.equal(mentionsSkill("use $mcpfs.", "mcpfs"), true);
+  assert.equal(mentionsSkill("use $MCP", "MCP"), true, "an explicit pick can include an uppercase skill");
+  assert.equal(mentionsSkill("use $mcpfs-other", "mcpfs"), false);
+  assert.equal(mentionsSkill("use $mcpfs.tools", "mcpfs"), false);
+});
+
+test("skills match by name before description, deduplicate and reject extension command collisions", () => {
+  const skill = (name: string, description = "") => ({ name, description, source: "skill" as const });
+  const catalog = [skill("docs", "MCP tools"), skill("skill:my-composer"), skill("skill:mcpfs"), skill("mcpfs"),
+    skill("skill:mcp"), skill("skill:mcp-shadow"), { name: "skill:mcp-shadow", description: "", source: "extension" as const }];
+  assert.deepEqual(matchingSkills(catalog, "mcp").map(skillName), ["mcp", "mcpfs", "my-composer", "docs"]);
+  assert.deepEqual(matchingSkills(catalog, "mf").map(skillName), ["mcpfs"]);
+});
+
+test("removing a picked skill or retyping it as plain text leaves the prompt literal", async () => {
+  const { workbench, account } = await newPiSkillDraft();
+  workbench.setDraft("use $mcpfs-other");
+  assert.equal(workbench.draftSkill, null);
+  workbench.setDraft("use $mcpfs today");
+  assert.equal(workbench.draftSkill, null);
+  await workbench.send();
+  assert.equal(account.commands.at(-1)?.params.text, "use $mcpfs today");
+  workbench.dispose();
+});
+
+test("Pi skill expansions retain both the short prompt and inspectable instructions", () => {
+  const instructions = '<skill name="mcpfs" location="/tmp/mcpfs/SKILL.md">\nReferences are relative to /tmp/mcpfs.\n\nFind connected tools.\n</skill>';
+  const prompt = "use $mcpfs today";
+  const transcript = transcriptOf([said(1, "user", instructions + "\n\n" + prompt), said(2, "user", instructions + "\n\nplain text")]);
+  assert.equal(transcript.messages[0]?.text, prompt);
+  assert.deepEqual(transcript.messages[0]?.skill, { name: "mcpfs", instructions });
+  assert.equal(transcript.messages[1]?.text, instructions + "\n\nplain text");
+});
+
+async function newPiSkillDraft() {
+  const account = new FakeAccount();
+  account.hello.sessions[0].metadata.agent = "pi";
+  account.answers.set("axo.remote.session.commands", { commands: [{ name: "skill:mcpfs", description: "Discover tools", source: "skill" }] });
+  const { workbench } = await workbenchWith(account);
+  assert.equal(workbench.skillSourceId, sid(1));
+  await workbench.loadCommands(sid(1));
+  workbench.setDraft("use $mcpfs today");
+  workbench.chooseSkill("mcpfs");
+  assert.equal(workbench.draftSkill, "mcpfs");
+  return { workbench, account };
+}
+
+test("a new Pi draft borrows skill suggestions but checks the created session before sending", async () => {
+  const { workbench, account } = await newPiSkillDraft();
+  assert.deepEqual(account.commands.map(call => call.method), ["axo.remote.session.commands"]);
+  assert.deepEqual(await workbench.send(), { kind: "sent" });
+  assert.deepEqual(account.commands.slice(1).map(({ method, params }) => [method, params.sessionId]), [
+    ["axo.remote.session.create", undefined],
+    ["axo.remote.session.commands", sid(7)],
+    ["axo.remote.session.prompt", sid(7)],
+  ]);
+  assert.equal(account.commands.at(-1)?.params.text, "/skill:mcpfs use $mcpfs today");
+  assert.equal(workbench.draftSkill, null);
+  workbench.dispose();
+});
+
+test("an unavailable skill or refused prompt leaves the original words and skill ready for retry", async () => {
+  const { workbench, account } = await newPiSkillDraft();
+  account.answers.set("axo.remote.session.commands", { commands: [{ name: "skill:mcpfs", description: "", source: "extension" }] });
+  assert.deepEqual(await workbench.send(), { kind: "failed" });
+  assert.equal(account.commands.some(call => call.method.endsWith("session.prompt")), false);
+  assert.equal(workbench.draft(), "use $mcpfs today");
+  assert.equal(workbench.draftSkill, "mcpfs");
+
+  account.answers.set("axo.remote.session.commands", { commands: [{ name: "mcpfs", description: "", source: "skill" }] });
+  const command = account.command.bind(account);
+  account.command = (method, params) => {
+    if (method.endsWith("session.prompt")) account.failNext = new AxoRpcError("Host offline", -32005);
+    return command(method, params);
+  };
+  assert.deepEqual(await workbench.send(), { kind: "failed" });
+  assert.equal(account.commands.at(-1)?.params.text, "/skill:mcpfs use $mcpfs today");
+  assert.equal(workbench.draft(), "use $mcpfs today");
+  assert.equal(workbench.draftSkill, "mcpfs");
+  workbench.dispose();
+});
+
+test("switching harnesses clears a Pi skill selection but keeps the text", async () => {
+  const { workbench } = await newPiSkillDraft();
+  workbench.chooseAgent("codex");
+  assert.equal(workbench.skillSourceId, null);
+  assert.equal(workbench.draftSkill, null);
+  assert.equal(workbench.draft(), "use $mcpfs today");
   workbench.dispose();
 });
 

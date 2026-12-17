@@ -1,4 +1,5 @@
 import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
+import { expandedSkill } from "./skills.ts";
 import { parseShareStatus, type ShareStatus } from "./share-status.ts";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
 
@@ -71,6 +72,7 @@ export interface ChatMessage {
   readonly key: string;
   readonly role: ChatRole;
   readonly share?: ShareStatus;
+  readonly skill?: { name: string; instructions: string };
   readonly text: string;
   readonly blocks: MarkdownBlock[];
   /** Milliseconds since 1970, as Pi recorded it. */
@@ -376,7 +378,7 @@ export class ChatTranscript {
       const pieceId = index === 0 ? id : `${id}#${index}`;
       this.messages.push(makeMessage({
         id: pieceId, key: (role === "assistant" ? replyKey(timestamp, index) : null) ?? pieceId,
-        role: piece.role, text: piece.text,
+        role: piece.role, text: piece.text, ...(piece.skill ? { skill: piece.skill } : {}),
         timestamp, tool, images: piece.images,
         ...(piece.files?.length ? { files: piece.files } : {}),
       }));
@@ -450,6 +452,7 @@ export function assetImagesIn(output: string): ChatImage[] {
 
 interface Piece {
   role: ChatRole;
+  skill?: ChatMessage["skill"];
   text: string;
   tool: ToolActivity | null;
   images: ChatImage[];
@@ -487,6 +490,9 @@ function pieces(message: Record<string, unknown>, role: string): Piece[] {
   if (role === "user") {
     const { text, files } = attachmentsIn(visibleText(content));
     const images = imagesIn(content);
+    const skill = expandedSkill(text);
+    if (skill) return [{ role: "user", text: skill.prompt, skill: { name: skill.name, instructions: skill.instructions },
+      tool: null, images, ...(files.length ? { files } : {}) }];
     return text || images.length || files.length ? [{ role: "user", text, tool: null, images, ...(files.length ? { files } : {}) }] : [];
   }
   if (role !== "assistant") return [];

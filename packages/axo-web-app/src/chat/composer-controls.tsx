@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PiCommand } from "@axo/protocol";
+import { skillName } from "./skills.ts";
 import { Icon } from "./icons.tsx";
 import type { Delivery } from "./transcript.ts";
 import type { Loadable } from "./workbench.ts";
@@ -27,17 +28,21 @@ function LoadableNote({ state, what }: { state: Loadable<unknown> | null; what: 
 }
 
 /**
- * The `/` list above the box: the commands the chat's Pi runs when sent, as Pi lists them, narrowed
- * by what follows the `/`. Arrow keys move, Enter or Tab picks, Escape closes; the box keeps focus.
+ * The / and $ lists share positioning, focus, and keyboard selection with the message field.
  */
-export function SlashMenu({ state, matches, highlighted, onPick, onHighlight }: {
+export function CompletionMenu({ kind, recent, replacing, state, matches, highlighted, onPick, onHighlight }: {
+  kind: "slash" | "skill";
+  recent: boolean;
+  replacing: string | null;
   state: Loadable<PiCommand> | null;
   matches: readonly PiCommand[];
   highlighted: number;
   onPick: (command: PiCommand) => void;
   onHighlight: (index: number) => void;
 }) {
+  const skills = kind === "skill";
   const loaded = state?.kind === "loaded";
+  const what = skills ? "skills" : "commands";
   const list = useRef<HTMLDivElement>(null);
   const matchNames = JSON.stringify(matches.map(command => command.name));
   useLayoutEffect(() => {
@@ -64,17 +69,20 @@ export function SlashMenu({ state, matches, highlighted, onPick, onHighlight }: 
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [highlighted, matchNames]);
   return (
-    <div ref={list} className="slash-menu" role="listbox" aria-label="Commands" id="slash-menu">
-      {!loaded ? <LoadableNote state={state} what="commands" /> : !matches.length ? <p className="menu-note">No matching commands for this agent.</p> : null}
+    <div ref={list} className="slash-menu" role="listbox" aria-label={skills ? "Skills" : "Commands"} id={`${kind}-menu`}>
+      {!loaded ? <LoadableNote state={state} what={what} /> : !matches.length ? <p className="menu-note">No matching {what} for this agent.</p> : null}
+      {skills && replacing && matches.length ? <p className="menu-note">Pi loads one skill. Picking another replaces ${replacing}.</p> : null}
       {matches.map((command, index) => (
-        <button key={command.name} type="button" role="option" id={`slash-${index}`} aria-selected={index === highlighted}
-          className={index === highlighted ? "slash-row highlighted" : "slash-row"}
+        <button key={command.name} type="button" role="option" id={`${kind}-${index}`} aria-selected={index === highlighted}
+          className={`slash-row${skills ? " skill-row" : ""}${index === highlighted ? " highlighted" : ""}`}
           // The box keeps focus, so typing carries on.
           onPointerDown={event => event.preventDefault()}
           onPointerMove={event => { if (event.pointerType === "mouse") onHighlight(index); }}
           onClick={() => onPick(command)}>
-          <span className="slash-name" title={`/${command.name}`}>/{command.name}</span>
+          {skills ? <><Icon name="skill" size={16} /><span className="skill-name" title={`$${skillName(command)}`}>${skillName(command)}</span></>
+            : <span className="slash-name" title={`/${command.name}`}>/{command.name}</span>}
           <span className="slash-description" title={command.description}>{command.description}</span>
+          {skills ? <span className="skill-origin" title={recent ? "Suggested by a recent Pi session on this computer" : "Available in this Pi session"}>{recent ? "Recent · Pi" : "Pi"}</span> : null}
         </button>
       ))}
     </div>

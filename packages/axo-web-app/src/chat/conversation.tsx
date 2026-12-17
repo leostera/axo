@@ -13,8 +13,9 @@ import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
 import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
-import { SendButton, SlashMenu } from "./composer-controls.tsx";
+import { SendButton, CompletionMenu } from "./composer-controls.tsx";
 import { ModelPicker } from "./model-picker.tsx";
+import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from "./skills.ts";
 import { matchingCommands, slashQuery, withCommand } from "./pi-controls.ts";
 import { canAnswerQuestionHere, type Delivery } from "./transcript.ts";
 import { noteRender } from "./render-count.ts";
@@ -434,7 +435,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const cameraPicker = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const hasDraft = draft.trim().length > 0 || files.length > 0;
-  const bytes = encoder.encode(draft).length;
+  const skill = workbench.draftSkill;
+  const bytes = encoder.encode(skill ? skillPrompt(skill, draft) : draft).length;
   const tooLong = bytes > maxMessageBytes;
   const agentReady = workbench.selection?.kind !== "new" || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
   const ready = canSend && agentReady && workbench.canSendDraft && !tooLong && !workbench.isSending;
@@ -473,44 +475,88 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     }
   }, [draftKey, canCompose, listening]);
 
-  // The `/` list, for a chat whose Pi can be asked what it runs.
+  // Both menus use the agent's command list. A skill can appear anywhere the caret is typing.
   const session = workbench.selectedSession;
-  const query = session ? slashQuery(draft) : null;
-  const [dismissedSlash, setDismissedSlash] = useState<string | null>(null);
+  const [position, setPosition] = useState<number | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(null);
   const [highlighted, setHighlighted] = useState(0);
-  const slashOpen = query !== null && dismissedSlash !== draft;
-  const commands = session ? workbench.peekChat(session.sessionId)?.commands ?? null : null;
-  const matches = slashOpen && canSend && commands?.kind === "loaded" ? matchingCommands(commands.items, query) : [];
+  const readPosition = (input: HTMLTextAreaElement) => {
+    setPosition(input.selectionStart === input.selectionEnd ? input.selectionStart : null);
+  };
   useEffect(() => {
-    if (slashOpen && canSend && session) void workbench.loadCommands(session.sessionId);
-  }, [slashOpen, session?.sessionId, canSend]);
-  useEffect(() => setHighlighted(0), [query]);
+    const input = field.current;
+    if (!input) return;
+    // Native selection changes include touch handles and programmatic caret movement.
+    const sync = () => { if (document.activeElement === input) readPosition(input); };
+    input.addEventListener("selectionchange", sync);
+    return () => input.removeEventListener("selectionchange", sync);
+  }, [listening]);
+  const token = position === null ? null : skillQuery(draft, position, position);
+  const source = token ? workbench.skillSourceId : session?.sessionId;
+  const kind = token ? "skill" : "slash";
+  const query = token ? token.query : session ? slashQuery(draft) : null;
+  const menuKey = query === null ? null : [draftKey, kind, token?.start, query].join("/");
+  const menuOpen = !!source && query !== null && menuKey !== dismissed && token?.query !== skill && canSend && !listening;
+  const commands = source ? workbench.peekChat(source)?.commands ?? null : null;
+  const matches = menuOpen && commands?.kind === "loaded"
+    ? (token ? matchingSkills : matchingCommands)(commands.items, query) : [];
+  const active = Math.max(0, Math.min(highlighted, matches.length - 1));
+  useEffect(() => {
+    if (menuOpen && source) void workbench.loadCommands(source);
+  }, [menuOpen, source, kind]);
+  useEffect(() => {
+    setHighlighted(0);
+    setDismissed(null);
+  }, [menuKey]);
+  const replaceText = (text: string, next: number) => {
+    setPosition(next);
+    if (text === draft) field.current?.setSelectionRange(next, next);
+    else {
+      caret.current = next;
+      workbench.setDraft(text);
+    }
+  };
   const pickCommand = (command: (typeof matches)[number]) => {
-    workbench.setDraft(withCommand(command));
-    field.current?.focus();
+    if (token) {
+      const name = skillName(command);
+      const chosen = insertSkill(draft, token, name);
+      replaceText(chosen.text, chosen.caret);
+      workbench.chooseSkill(name);
+      setDismissed(menuKey);
+    } else {
+      const text = withCommand(command);
+      replaceText(text, text.length);
+    }
+    field.current?.focus({ preventScroll: true });
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashOpen && matches.length && !event.nativeEvent.isComposing) {
+    if (event.nativeEvent.isComposing) return;
+    const plain = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    if (menuOpen && matches.length && plain) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         setHighlighted(previous => (previous + (event.key === "ArrowDown" ? 1 : -1) + matches.length) % matches.length);
         return;
       }
-      if ((event.key === "Home" || event.key === "End") && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (event.key === "Home" || event.key === "End") {
         event.preventDefault();
         setHighlighted(event.key === "Home" ? 0 : matches.length - 1);
         return;
       }
-      if ((event.key === "Enter" && !event.shiftKey && !touchTyping()) || event.key === "Tab") {
+      if ((event.key === "Enter" && !touchTyping()) || event.key === "Tab") {
         event.preventDefault();
-        pickCommand(matches[Math.min(highlighted, matches.length - 1)]!);
+        pickCommand(matches[active]!);
         return;
       }
     }
-    if (slashOpen && event.key === "Escape") {
+    if (menuOpen && token && plain && event.key === "Enter" && !touchTyping() && (!commands || commands.kind === "loading")) {
       event.preventDefault();
-      setDismissedSlash(draft);
+      return;
+    }
+    if (menuOpen && event.key === "Escape") {
+      event.preventDefault();
+      setDismissed(menuKey);
       return;
     }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !touchTyping()) {
@@ -536,8 +582,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     const element = event.currentTarget;
     const start = element.selectionStart ?? draft.length;
     const end = element.selectionEnd ?? draft.length;
-    caret.current = start + text.length;
-    workbench.setDraft(draft.slice(0, start) + text + draft.slice(end));
+    replaceText(draft.slice(0, start) + text + draft.slice(end), start + text.length);
   };
 
   return (
@@ -549,8 +594,9 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
           {files.map(file => <AttachmentChip key={file.id} file={file} onRemove={() => workbench.detach(file.id)} onRetry={() => workbench.retryAttachment(file.id)} />)}
         </ul>
       ) : null}
-      {slashOpen && canSend && !(voice && listening) ? (
-        <SlashMenu state={commands} matches={matches} highlighted={highlighted} onHighlight={setHighlighted} onPick={pickCommand} />
+      {menuOpen ? (
+        <CompletionMenu kind={kind} recent={!session} replacing={skill} state={commands} matches={matches}
+          highlighted={active} onHighlight={setHighlighted} onPick={pickCommand} />
       ) : null}
       {voice && listening ? <VoiceListeningBar voice={voice} canSend={canSend} /> : (
         <form className={dragging ? "composer dragging" : "composer"} onSubmit={event => {
@@ -569,17 +615,27 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
           setDragging(false);
           attach(event.dataTransfer.files);
         }}>
+          {skill && !workbench.showingSubmittedDraft ? (
+            <button type="button" className="skill-selected" aria-label={`Remove $${skill} and keep the text`}
+              title="Remove the skill and keep the text" onClick={() => { workbench.chooseSkill(null); field.current?.focus(); }}>
+              <Icon name="skill" size={14} /><span>${skill}</span><Icon name="close" size={12} />
+            </button>
+          ) : null}
           <textarea
             ref={field}
             rows={1}
             value={workbench.showingSubmittedDraft ? "" : draft}
             placeholder={placeholder}
             aria-label="Message"
-            aria-controls={slashOpen ? "slash-menu" : undefined}
-            aria-activedescendant={slashOpen && matches.length ? `slash-${highlighted}` : undefined}
+            aria-controls={menuOpen ? `${kind}-menu` : undefined}
+            aria-autocomplete="list"
+            aria-activedescendant={menuOpen && matches.length ? `${kind}-${active}` : undefined}
             enterKeyHint={touchTyping() ? "enter" : "send"}
             disabled={!canCompose}
-            onChange={event => workbench.setDraft(event.target.value)}
+            onChange={event => { readPosition(event.currentTarget); workbench.setDraft(event.currentTarget.value); }}
+            onSelect={event => readPosition(event.currentTarget)}
+            onFocus={event => readPosition(event.currentTarget)}
+            onBlur={() => setPosition(null)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
           />

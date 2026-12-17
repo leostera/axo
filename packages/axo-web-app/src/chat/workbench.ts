@@ -1,3 +1,4 @@
+import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
 import { ChatCache, type ChatSnapshot } from "./cache.ts";
@@ -198,6 +199,8 @@ export interface PendingPrompt {
   /** Its commandId: the Mac takes it at most once, and its receipt in the log retires it. */
   readonly id: string;
   readonly text: string;
+  /** Frozen at submission so retries use the same command even after navigating. */
+  readonly skill?: string;
   /** Files already in the account's assets, fetched by the Mac before Pi gets the prompt (RFD0030). */
   readonly attachments: readonly Attachment[];
   /** Whether a busy agent takes it after its reply or at its next step. */
@@ -460,7 +463,10 @@ export class ChatWorkbench {
       const result = await connection.command("axo.remote.agents.list", { target: this.reference(host) });
       if (request !== this.agentCatalogRequest || this.agentHostKey !== key || this.connection !== connection) return;
       this.agentCatalog = CODING_AGENTS.filter(choice => result.agents.includes(choice.agent)).map(choice => choice.agent);
-      if (!this.agentCatalog.includes(this.newChatAgent) && this.agentCatalog[0]) this.newChatAgent = this.agentCatalog[0];
+      if (!this.agentCatalog.includes(this.newChatAgent) && this.agentCatalog[0]) {
+        this.draftSkills.delete(this.draftKey({ kind: "new" }));
+        this.newChatAgent = this.agentCatalog[0];
+      }
     } catch {
       if (request !== this.agentCatalogRequest || this.agentHostKey !== key || this.connection !== connection) return;
       this.agentCatalogFailure = "Could not check agents. Retry";
@@ -502,6 +508,7 @@ export class ChatWorkbench {
   /** What the Macs ask, by elicitation id, oldest first (RFD0029). */
   private readonly asked = new Map<string, AskedQuestion>();
   private readonly drafts = new Map<string, string>();
+  private readonly draftSkills = new Map<string, string>();
   private readonly draftModelChoices = new Map<string, { model: PiModel; thinkingLevel?: ThinkingLevel }>();
   private readonly initialModelChoices = new Map<string, { model: PiModel; thinkingLevel?: ThinkingLevel }>();
   private readonly preparedChats = new Map<string, string>();
@@ -1515,6 +1522,7 @@ export class ChatWorkbench {
   chooseAgent(agent: CodingAgent): void {
     if (this.isSending || this.selection?.kind !== "new" || agent === this.newChatAgent || !CODING_AGENTS.some(choice => choice.agent === agent)
       || (this.availableCodingAgents !== null && !this.availableCodingAgents.includes(agent))) return;
+    this.draftSkills.delete(this.draftKey(this.selection));
     this.newChatAgent = agent;
     this.changed();
   }
@@ -1550,7 +1558,38 @@ export class ChatWorkbench {
     this.writeDraft(this.draftKey(selection), text);
   }
 
+  /** New chats have no commands until first send. Only suggest skills from a recent Pi on this host. */
+  get skillSourceId(): string | null {
+    if (this.selection?.kind === "chat") {
+      const session = this.selectedSession;
+      return session && (!session.agent || session.agent === "pi") ? session.sessionId : null;
+    }
+    if (this.selection?.kind !== "new" || this.newChatAgent !== "pi") return null;
+    return this.recentChats.find(({ host, session }) =>
+      host.hostId === this.openHostId && host.hostGeneration === this.openHost?.hostGeneration
+      && (session.agent === "pi" || (!session.agent && session.pi))
+      && (session.status === "ready" || session.status === "working" || session.status === "needsAttention")
+    )?.session.sessionId ?? null;
+  }
+
+  get draftSkill(): string | null {
+    if (this.selection?.kind === "new" && this.newChatAgent !== "pi") return null;
+    const key = this.selectedDraftKey;
+    return key ? this.draftSkills.get(key) ?? null : null;
+  }
+
+  /** Pi takes one explicit skill. Typing, pasting or restoring ordinary dollar text cannot enable one. */
+  chooseSkill(name: string | null): void {
+    const key = this.selectedDraftKey;
+    if (!key) return;
+    if (name && mentionsSkill(this.draft(), name)) this.draftSkills.set(key, name);
+    else this.draftSkills.delete(key);
+    this.changed();
+  }
+
   private writeDraft(key: string, text: string): void {
+    const skill = this.draftSkills.get(key);
+    if (skill && !mentionsSkill(text, skill)) this.draftSkills.delete(key);
     if (text) {
       this.drafts.delete(key);
       this.drafts.set(key, text);
@@ -1686,7 +1725,9 @@ export class ChatWorkbench {
       const chat: Selection = { kind: "chat", sessionId: created.sessionId };
       this.preparedChats.delete(scope);
       if (choice) this.initialModelChoices.set(`${this.agentHostKey}/${created.sessionId}`, choice);
+      const skill = this.draftSkill;
       this.setDraft(this.draft(draft), chat);
+      if (skill && agent === "pi") this.draftSkills.set(this.draftKey(chat), skill);
       this.setDraft("", draft);
       this.setAttachments(this.attachments(draft), chat);
       this.setAttachments([], draft);
@@ -1763,6 +1804,33 @@ export class ChatWorkbench {
     return { kind: "failed" };
   }
 
+  /** A suggestion can be stale or project-specific. Ask the actual destination before dispatch. */
+  private async confirmSkill(selection: Selection & { kind: "chat" }, host: Host, name: string): Promise<boolean> {
+    const connection = this.connection!;
+    const revision = this.navigationRevision;
+    const current = () => this.navigationRevision === revision && this.connection === connection
+      && this.selection === selection && this.openHostId === host.hostId && this.openHost?.hostGeneration === host.hostGeneration;
+    try {
+      // A newly created Pi can briefly return an empty catalog before its first pi.commands event.
+      for (const delay of [0, 200, 500, 1000, 1500]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (!current()) return false;
+        const { commands } = await connection.command("axo.remote.session.commands", {
+          target: this.reference(host), sessionId: selection.sessionId,
+        });
+        if (!current()) return false;
+        if (commands.length || this.selectedSession?.status !== "starting") {
+          if (matchingSkills(commands, name).some(command => skillName(command) === name)) return true;
+          break;
+        }
+      }
+      this.report(`Pi doesn't list $${name} in this session. Pick another skill or remove it to send as text.`);
+    } catch (error) {
+      if (current()) this.report(`Could not verify $${name}. Your message was not sent. ${describe(error)}`);
+    }
+    return false;
+  }
+
   /**
    * Sends a message to a chat, with its commandId. It shows as pending until its receipt arrives
    * in the log; one whose fate is unknown is sent again with the same id, which the Mac takes at
@@ -1797,9 +1865,19 @@ export class ChatWorkbench {
         return this.report(`Could not confirm the starting model: ${describe(error)}. Your message was not sent.`);
       }
     }
+    const skill = this.draftSkill;
+    if (skill) {
+      if (new TextEncoder().encode(skillPrompt(skill, text)).length > maxMessageBytes)
+        return this.report("This message is too long with the selected skill. Shorten it and try again.");
+      if (!await this.confirmSkill(selection, host, skill) || !this.ready()) return { kind: "failed" };
+      const currentFiles = this.attachments(selection);
+      if (this.draftSkill !== skill || this.draft(selection).trim() !== text
+        || currentFiles.length !== files.length || files.some((file, index) => currentFiles[index] !== file))
+        return { kind: "failed" };
+    }
     const chat = this.chat(selection.sessionId);
     const attachments = files.flatMap(file => file.uploaded ? [file.uploaded] : []);
-    const pending: PendingPrompt = { id: this.newId(), text, attachments, delivery, state: "sending" };
+    const pending: PendingPrompt = { id: this.newId(), text, ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
     chat.pending = [...chat.pending, pending];
     this.setDraft("", selection);
     this.setAttachments([], selection);
@@ -1807,7 +1885,10 @@ export class ChatWorkbench {
     if (outcome.kind === "failed") {
       // Refused on its first try: nothing ran, so the words and files come back to the box.
       chat.pending = chat.pending.filter(candidate => candidate.id !== pending.id);
-      if (!this.draft(selection)) this.setDraft(text, selection);
+      if (!this.draft(selection)) {
+        this.setDraft(text, selection);
+        if (skill) this.draftSkills.set(this.draftKey(selection), skill);
+      }
       if (!this.attachments(selection).length) this.setAttachments(files, selection);
     }
     this.changed();
@@ -1819,7 +1900,8 @@ export class ChatWorkbench {
     let outcome: SendOutcome;
     try {
       const params = {
-        target: this.reference(host), sessionId, text: pending.text, commandId: pending.id,
+        target: this.reference(host), sessionId, commandId: pending.id,
+        text: pending.skill ? skillPrompt(pending.skill, pending.text) : pending.text,
         ...(pending.attachments.length ? { attachments: [...pending.attachments] } : {}),
       };
       // A follow-up goes without a delivery, as Macs before RFD0033 take it.
