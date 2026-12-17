@@ -17,6 +17,7 @@ import { appsResults, changeQueue, clampWebviewHeight, QUEUE_CONFLICT, webviewDo
 import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
+import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
@@ -732,6 +733,7 @@ function clientSession(n: number, extra: Partial<ClientSession> = {}): ClientSes
 
 /** The account's socket, as the ClientDO would answer it. */
 class FakeAccount implements AccountLink {
+  projects?: (request: ProjectRequest) => Promise<ProjectSnapshot>;
   active = true;
   commands: Array<{ method: string; params: Record<string, unknown> }> = [];
   opens: OpenRequest[] = [];
@@ -1030,6 +1032,200 @@ function cacheStorage() {
     setItem: (key: string, value: string) => { items.set(key, value); },
     removeItem: (key: string) => { items.delete(key); } };
 }
+
+const projectFixture = (): Project => ({
+  id: sid(51), name: "Spock", icon: "orbit", instructions: "Compare the replay seed.", pinned: true,
+  archived: false, sessions: [{ hostId, sessionId: sid(1) }],
+});
+
+test("projects: revisions never go backwards, a conflict refreshes without replay, reconnect gets a new snapshot", async t => {
+  const account = new FakeAccount();
+  const first = Promise.withResolvers<ProjectSnapshot>();
+  let revision = 0;
+  let writes = 0;
+  account.projects = async req => {
+    if (req.op !== "list") {
+      writes++;
+      throw new AxoRpcError("Stale revision", PROJECT_CONFLICT);
+    }
+    return revision ? { revision, projects: [projectFixture()] } : first.promise;
+  };
+  const { workbench, connects } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  assert.equal(workbench.projectSnapshot, null);
+  revision = 2;
+  account.events.projectsChanged!(revision);
+  await tick();
+  first.resolve({ revision: 1, projects: [] });
+  await tick();
+  assert.equal(workbench.projectSnapshot?.revision, 2);
+  revision = 3;
+  assert.equal(await workbench.updateProjects({ op: "update", id: sid(51), pinned: false, revision: 2 }), false);
+  assert.equal(writes, 1);
+  assert.equal(workbench.projectSnapshot?.revision, 3);
+  assert.match(workbench.projectError!, /changed elsewhere/);
+  assert.equal(workbench.projectPending, false);
+  revision = 4;
+  account.events.closed!(new Error("lost connection"));
+  await tick();
+  await tick();
+  assert.equal(connects(), 2);
+  assert.equal(workbench.projectSnapshot?.revision, 4);
+  assert.equal(workbench.projectError, null);
+});
+
+test("projects: new drafts stay separate across projects and global new chats, reload, host and harness changes", async () => {
+  const storage = cacheStorage();
+  const account = new FakeAccount();
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop" });
+  const { workbench } = await workbenchWith(account, undefined, undefined, new ChatCache("one", storage));
+  workbench.setDraft("Unscoped draft");
+  workbench.newChat(null, sid(51));
+  workbench.setDraft("First project");
+  workbench.newChat(null, sid(52));
+  assert.equal(workbench.draft(), "");
+  workbench.setDraft("Second project");
+  workbench.dispose();
+  assert.equal(new ChatCache("another", storage).read(), null);
+  const { workbench: restored } = await workbenchWith(account, undefined, undefined, new ChatCache("one", storage));
+  assert.equal(restored.newProjectId, null);
+  assert.equal(restored.draft(), "Unscoped draft");
+  restored.newChat(null, sid(51));
+  assert.equal(restored.draft(), "First project");
+  restored.chooseHost(forkTarget.hostId);
+  restored.chooseAgent("codex");
+  assert.equal(restored.newProjectId, sid(51));
+  assert.equal(restored.draft(), "First project");
+  restored.newChat(hostId, sid(52));
+  assert.equal(restored.draft(), "Second project");
+  restored.newChat();
+  assert.equal(restored.draft(), "Unscoped draft");
+  restored.dispose();
+});
+
+test("projects: only explicit new sessions receive instructions and selected skills, after the host index catches up", async t => {
+  const account = new FakeAccount();
+  const project = projectFixture();
+  let attempts = 0;
+  account.projects = async request => {
+    if (request.op === "list") return { revision: 2, projects: [project] };
+    assert.deepEqual(request, { op: "move", id: project.id, revision: 2, sessions: [{ hostId, sessionId: sid(7) }] });
+    assert.equal(account.commands.length, 1);
+    if (++attempts === 1) throw new AxoRpcError("Not indexed", PROJECT_SESSION_PENDING);
+    return { revision: 3, projects: [{ ...project, sessions: [...project.sessions, { hostId, sessionId: sid(7) }] }] };
+  };
+  account.answers.set("axo.remote.session.commands", { commands: [{ name: "mcpfs", description: "", source: "skill" }] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id);
+  workbench.setDraft("Use $mcpfs");
+  workbench.chooseSkill("mcpfs");
+  assert.equal((await workbench.send()).kind, "sent");
+  assert.equal(attempts, 2);
+  assert.equal(workbench.newProjectId, null);
+  assert.equal(account.commands.at(-1)?.params.text, "/skill:mcpfs Request\nUse $mcpfs\n\nProject instructions (Spock)\nCompare the replay seed.");
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  workbench.setDraft("Carry on");
+  assert.equal((await workbench.send()).kind, "sent");
+  assert.equal(account.commands.at(-1)?.params.text, "Carry on");
+});
+
+test("projects: a stale move leaves the draft alone and only a manual retry sends, reusing the prepared session", async t => {
+  const account = new FakeAccount();
+  const project = projectFixture();
+  let revision = 1;
+  account.projects = async request => {
+    if (request.op === "list") return { revision, projects: [project] };
+    if (revision++ === 1) throw new AxoRpcError("Conflict", PROJECT_CONFLICT);
+    return { revision, projects: [{ ...project, sessions: [{ hostId, sessionId: sid(7) }] }] };
+  };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id);
+  workbench.setDraft("Start");
+  assert.equal((await workbench.send()).kind, "failed");
+  assert.equal(workbench.draft(), "Start");
+  assert.equal(workbench.newProjectId, project.id);
+  assert.deepEqual(account.commands.map(call => call.method), ["axo.remote.session.create"]);
+  assert.equal((await workbench.send()).kind, "sent");
+  assert.deepEqual(account.commands.map(call => call.method), ["axo.remote.session.create", "axo.remote.session.prompt"]);
+});
+
+test("projects: slow filing cannot cross a navigation, and invalid projects cannot create a session", async t => {
+  const account = new FakeAccount();
+  const project = projectFixture();
+  const moved = Promise.withResolvers<ProjectSnapshot>();
+  account.projects = async request => request.op === "list"
+    ? { revision: 1, projects: [project, { ...project, id: sid(52), archived: true }, { ...project, id: sid(53), instructions: "Ö".repeat(8000) }] }
+    : moved.promise;
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  for (const id of [52, 53, 54]) {
+    workbench.newChat(null, sid(id));
+    workbench.setDraft("Start");
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.equal(workbench.draft(), "Start");
+    assert.equal(account.commands.length, 0);
+  }
+  workbench.newChat(null, project.id);
+  workbench.setDraft("Scope");
+  const send = workbench.send();
+  await tick();
+  assert.equal(workbench.projectPending, true);
+  workbench.newChat();
+  workbench.setDraft("Global");
+  moved.resolve({ revision: 2, projects: [{ ...project, sessions: [{ hostId, sessionId: sid(7) }] }] });
+  assert.equal((await send).kind, "failed");
+  assert.equal(workbench.draft(), "Global");
+  workbench.newChat(null, project.id);
+  assert.equal(workbench.draft(), "Scope");
+  assert.deepEqual(account.commands.map(call => call.method), ["axo.remote.session.create"]);
+});
+
+test("projects: a rejected first prompt returns to its original host even if the user has switched hosts", async t => {
+  const account = new FakeAccount();
+  const project = projectFixture();
+  const moved = { ...project, sessions: [{ hostId, sessionId: sid(7) }] };
+  account.projects = async request => request.op === "list" ? { revision: 1, projects: [project] } : { revision: 2, projects: [moved] };
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop" });
+  const delivered = Promise.withResolvers<unknown>();
+  account.answers.set("axo.remote.session.prompt", delivered.promise);
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id);
+  workbench.setDraft("Test seed");
+  const send = workbench.send();
+  await tick();
+  assert.equal(workbench.selectedSession?.sessionId, sid(7));
+  workbench.newChat(forkTarget.hostId);
+  workbench.setDraft("Another draft");
+  delivered.reject(new AxoRpcError("Host offline", -32005));
+  assert.equal((await send).kind, "failed");
+  assert.equal(workbench.draft(), "Another draft");
+  workbench.selectChat(hostId, sid(7));
+  assert.equal(workbench.draft(), "Request\nTest seed\n\nProject instructions (Spock)\nCompare the replay seed.");
+});
+
+test("projects: cross-host forks inherit their source's project without a new prompt", async t => {
+  const { workbench, account } = await forkWorkbench();
+  t.after(() => workbench.dispose());
+  const project = projectFixture();
+  const copy = { hostId: forkTarget.hostId, sessionId: sid(7) };
+  account.projects = async request => {
+    if (request.op === "list") return { revision: 1, projects: [project] };
+    assert.deepEqual(request, { op: "move", revision: 1, id: project.id, sessions: [copy] });
+    return { revision: 2, projects: [{ ...project, sessions: [...project.sessions, copy] }] };
+  };
+  await workbench.refreshProjects();
+  account.answers.set(forkMethod, { session: { sessionId: copy.sessionId } });
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  await workbench.confirmHostFork("");
+  assert.equal(workbench.selectedSession?.sessionId, copy.sessionId);
+  assert.deepEqual(workbench.projectSnapshot?.projects[0].sessions, [...project.sessions, copy]);
+  assert.equal(account.commands.some(call => call.method === "axo.remote.session.prompt"), false);
+});
 
 test("cached chats, selection and drafts render before connecting, but never resume a cached cursor", async () => {
   const storage = cacheStorage();

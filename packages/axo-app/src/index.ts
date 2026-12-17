@@ -7,6 +7,13 @@ import {
   branchChangedSchema,
   branchSnapshotSchema,
   type BranchSnapshot,
+  PROJECTS_CHANGED,
+  PROJECTS_METHOD,
+  projectChangedSchema,
+  projectRequestSchema,
+  projectSnapshotSchema,
+  type ProjectRequest,
+  type ProjectSnapshot,
   QUEUE_CHANGED,
   QUEUE_METHOD,
   ELICITATION_METHODS,
@@ -81,6 +88,7 @@ import type { DeviceProof } from "@axo/protocol";
 export type HostRef = z.infer<typeof hostRefSchema>;
 export type { Elicitation, ElicitationAnswer, ElicitationResolved };
 export type { BranchRequest, BranchSnapshot };
+export type { ProjectRequest, ProjectSnapshot };
 export type { QueueRequest, QueueSnapshot };
 export { answerMessage, devicePublicKey, keyFingerprint, newDeviceKey, sealInput, signAnswer } from "./seal.ts";
 export type { DeviceProof } from "@axo/protocol";
@@ -129,6 +137,7 @@ export interface AccountEvents {
   /** Sessions of one host that changed: listed, renamed, moved on, archived. */
   sessions?(hostId: string, sessions: ClientSession[]): void;
   branchesChanged?(hostId: string, sessionId: string): void;
+  projectsChanged?(revision: number): void;
   /** An open session's queue changed. Fetch the new snapshot if this revision is newer. */
   queueChanged?(hostId: string, sessionId: string, revision: number): void;
   /** The next records of an open Session, after `cursor - records.length`. */
@@ -554,6 +563,12 @@ export class AccountConnection {
     return branchSnapshotSchema.parse(await this.channelOf(request.hostId).request(BRANCH_METHOD, request));
   }
 
+  /** Projects can span hosts, including offline ones. Both protocols use the account socket. */
+  async projects(params: ProjectRequest): Promise<ProjectSnapshot> {
+    const request = projectRequestSchema.parse(params);
+    return projectSnapshotSchema.parse(await this.account.request(PROJECTS_METHOD, request));
+  }
+
   /** Reads or changes Axo's queue for a session and returns the resulting snapshot. */
   async queue(params: QueueRequest): Promise<QueueSnapshot> {
     const request = queueRequestSchema.parse(params);
@@ -703,6 +718,12 @@ export class AccountConnection {
         if (!parsed.success) return;
         for (const session of parsed.data.sessions) link?.sessions.set(session.sessionId, session);
         this.events.sessions?.(parsed.data.hostId, parsed.data.sessions);
+        return;
+      }
+      case PROJECTS_CHANGED: {
+        if (hostId !== null) return;
+        const parsed = projectChangedSchema.safeParse(params);
+        if (parsed.success) this.events.projectsChanged?.(parsed.data.revision);
         return;
       }
       case BRANCH_CHANGED: {

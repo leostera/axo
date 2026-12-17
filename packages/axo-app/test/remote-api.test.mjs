@@ -195,6 +195,7 @@ class FakeCloud {
         return queueMicrotask(() => socket.emit({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation: { id: sid(9), sessionId: sid(1), kind: "confirm", askedBy: "computerUse", message: "Go?", createdAt: 1, expiresAt: 2 } } }));
       }
       if (request.method === "axo.client.session.open") return reply({ epoch: 1, records: [], cursor: 2, older: null, progress: [] });
+      if (request.method === "axo.client.projects" && !host) return reply({ revision: 1, projects: [] });
     };
     this.sockets.push(socket);
     return socket;
@@ -206,6 +207,24 @@ class FakeCloud {
     return this.sockets.filter((socket) => socket.url.includes("/hosts/"));
   }
 }
+
+test("project requests and notices use only the account socket on both protocols", async t => {
+  for (const protocol of [2, 3]) {
+    const cloud = new FakeCloud();
+    const seen = [];
+    const connection = await new RemoteAxoApi("https://api.example.test/", cloud.make, { protocol })
+      .connect(clientId, { projectsChanged: revision => seen.push(revision) });
+    t.after(() => connection.close());
+    const request = { op: "move", id: sid(3), revision: 0, sessions: [{ hostId, sessionId: sid(1) }] };
+    assert.deepEqual(await connection.projects(request), { revision: 1, projects: [] });
+    assert.deepEqual(cloud.account().sent.at(-1).params, request);
+    const notice = { jsonrpc: "2.0", method: "axo.client.projects.changed", params: { revision: 2 } };
+    cloud.hostSockets()[0]?.emit(notice);
+    cloud.account().emit({ ...notice, params: { revision: "invalid" } });
+    cloud.account().emit(notice);
+    assert.deepEqual(seen, [2]);
+  }
+});
 
 test("protocol 3 lists hosts from the account, Sessions and presence from each host's socket, and routes opens to it", async () => {
   const cloud = new FakeCloud();

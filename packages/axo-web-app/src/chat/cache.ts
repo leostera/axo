@@ -1,4 +1,4 @@
-import { clientHelloResultSchema, clientRecordSchema, type ClientHello } from "@axo/protocol";
+import { clientHelloResultSchema, clientRecordSchema, uuid, type ClientHello } from "@axo/protocol";
 import type { TranscriptRecord } from "./transcript.ts";
 
 /** Display-only snapshots, never command queues, approvals, credentials or resume cursors. */
@@ -26,11 +26,18 @@ function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-function draftKeys(listing: ClientHello): Set<string> {
-  return new Set([
+function draftKeys(listing: ClientHello) {
+  const keys = new Set([
     ...listing.hosts.map(host => `${host.hostId}/new`),
     ...listing.sessions.map(session => `${session.hostId}/chat/${session.sessionId}`),
   ]);
+  // Scoped drafts are inert until the URL selects that exact project and the account confirms it.
+  return (key: string) => {
+    if (keys.has(key)) return true;
+    const split = key.lastIndexOf("/");
+    const base = key.slice(0, split);
+    return base.endsWith("/new") && keys.has(base) && uuid.safeParse(key.slice(split + 1)).success;
+  };
 }
 
 /** Storage is optional: private mode, corrupt data and quota exhaustion never break chats. */
@@ -83,10 +90,10 @@ export class ChatCache {
         const session = sessionOf(selection.hostId, selection.sessionId);
         selected = { hostId: selection.hostId, sessionId: session?.sessionId ?? null };
       }
-      const keys = draftKeys(listing);
+      const acceptsDraft = draftKeys(listing);
       const drafts: [string, string][] = [];
       for (const pair of value.drafts) {
-        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !keys.has(pair[0])
+        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !acceptsDraft(pair[0])
           || typeof pair[1] !== "string" || bytes(pair[1]) > 16000) return null;
         drafts.push([pair[0], pair[1]]);
       }
@@ -166,8 +173,8 @@ export class ChatCache {
         .map(chat => this.trimChat(chat.hostId, chat.sessionId, chat.records));
       const selected = snapshot.selected && hosts.has(snapshot.selected.hostId)
         && (snapshot.selected.sessionId === null || owns(snapshot.selected.hostId, snapshot.selected.sessionId)) ? snapshot.selected : null;
-      const keys = draftKeys(listing);
-      const drafts = snapshot.drafts.filter(([key, text]) => keys.has(key) && text.length > 0 && bytes(text) <= 16000).slice(-32);
+      const acceptsDraft = draftKeys(listing);
+      const drafts = snapshot.drafts.filter(([key, text]) => acceptsDraft(key) && text.length > 0 && bytes(text) <= 16000).slice(-32);
       while (true) {
         const body = JSON.stringify({ listing, selected, chats, drafts });
         if (body === this.lastWrittenBody) {

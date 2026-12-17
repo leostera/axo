@@ -1,5 +1,6 @@
 import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
 import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
+import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -147,6 +148,7 @@ export interface AccountLink {
   open(request: OpenRequest): Promise<ClientOpenResult>;
   queue?(request: QueueRequest): Promise<QueueSnapshot>;
   branches?(request: BranchRequest): Promise<BranchSnapshot>;
+  projects?(request: ProjectRequest): Promise<ProjectSnapshot>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
   closeSession(sessionId: string): void;
   resolveElicitation(hostId: string, elicitationId: string, action: ElicitationAnswer, device: DeviceProof | undefined, sealed?: Sealed, content?: ElicitationContent): Promise<void>;
@@ -308,7 +310,7 @@ export class Chat {
 /**
  * The open chat, or a new one waiting for its first message on the open Mac, in its home folder.
  */
-export type Selection = { kind: "chat"; sessionId: string } | { kind: "new" };
+export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string };
 
 export type SendOutcome =
   | { kind: "sent" }
@@ -398,6 +400,14 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Keep the request and any explicit $skill together. Instructions are visible in the first turn. */
+export function firstMessage(draft: string, project?: Project): string {
+  if (!project) return draft;
+  const instructions = project.instructions.trim();
+  if (!instructions) return draft;
+  return `Request\n${draft.trim()}\n\nProject instructions (${project.name})\n${instructions}`;
+}
+
 function sessionOf(session: ClientSession): Session {
   return {
     hostId: session.hostId,
@@ -479,7 +489,7 @@ export class ChatWorkbench {
       if (request !== this.agentCatalogRequest || this.agentHostKey !== key || this.connection !== connection) return;
       this.agentCatalog = CODING_AGENTS.filter(choice => result.agents.includes(choice.agent)).map(choice => choice.agent);
       if (!this.agentCatalog.includes(this.newChatAgent) && this.agentCatalog[0]) {
-        this.draftSkills.delete(this.draftKey({ kind: "new" }));
+        if (this.selection?.kind === "new") this.draftSkills.delete(this.draftKey(this.selection));
         this.newChatAgent = this.agentCatalog[0];
       }
     } catch {
@@ -685,6 +695,7 @@ export class ChatWorkbench {
   setVisible(visible: boolean): void {
     if (visible === this.visible) return;
     this.visible = visible;
+    if (visible && this.connection?.projects) void this.refreshProjects();
     this.changed(false);
   }
 
@@ -894,6 +905,9 @@ export class ChatWorkbench {
     void this.backend.connect(this.identity.current(), {
       hosts: mine(hosts => this.listHosts(hosts)),
       sessions: mine((hostId, sessions) => this.updateSessions(hostId, sessions)),
+      projectsChanged: mine(revision => {
+        if (revision > (this.projectSnapshot?.revision ?? -1)) void this.refreshProjects();
+      }),
       branchesChanged: mine((hostId, sessionId) => {
         const opened = this.opened;
         if (opened?.hostId === hostId && opened.sessionId === sessionId) void this.refreshBranches(opened);
@@ -930,6 +944,7 @@ export class ChatWorkbench {
       this.failure = null;
       this.reconnectAttempt = 0;
       this.applyListing(connection.hello);
+      if (connection.projects) void this.refreshProjects();
       if (!this.openHost) {
         const next = this.hosts.find(host => host.status === "online") ?? this.hosts[0];
         if (next) this.openMac(next.hostId);
@@ -955,6 +970,7 @@ export class ChatWorkbench {
 
   private connectionLost(error: Error): void {
     this.connection = null;
+    if (this.projectPending) this.projectError = "Connection lost. Check the project's state before trying again.";
     // What is still asked comes again with the next hello.
     this.asked.clear();
     // Another tab with this tab's id took the socket: this tab takes a new one.
@@ -1005,6 +1021,92 @@ export class ChatWorkbench {
 
   private reference(host: Host): HostRef {
     return { hostId: host.hostId, hostGeneration: host.hostGeneration };
+  }
+
+  // MARK: - Projects
+
+  projectSnapshot: ProjectSnapshot | null = null;
+  projectError: string | null = null;
+  projectPending = false;
+  private projectRead = 0;
+
+  get newProjectId(): string | null {
+    return this.selection?.kind === "new" ? this.selection.projectId ?? null : null;
+  }
+
+  /** Only the account socket can confirm membership. The display cache never supplies instructions. */
+  private receiveProjects(snapshot: ProjectSnapshot): void {
+    if (!this.projectSnapshot || snapshot.revision > this.projectSnapshot.revision) this.projectSnapshot = snapshot;
+  }
+
+  async refreshProjects(): Promise<void> {
+    const connection = this.connection;
+    if (!connection?.active || !connection.projects) return;
+    const read = ++this.projectRead;
+    try {
+      const snapshot = await connection.projects({ op: "list" });
+      if (connection !== this.connection) return;
+      this.receiveProjects(snapshot);
+      if (read === this.projectRead && !this.projectPending) this.projectError = null;
+    } catch {
+      if (connection !== this.connection || read !== this.projectRead || this.projectPending) return;
+      this.projectError = "Could not load projects. Try refreshing.";
+    }
+    this.changed(false);
+  }
+
+  /** Never replay a stale edit against a newer revision. Only a lagging host index is retryable. */
+  async updateProjects(request: Exclude<ProjectRequest, { op: "list" }>): Promise<boolean> {
+    const connection = this.connection;
+    if (this.projectPending || !connection?.active || !connection.projects) {
+      this.projectError = this.projectPending ? "Another project change is in progress. Try again." : "Reconnect to change projects.";
+      this.changed(false);
+      return false;
+    }
+    this.projectPending = true;
+    this.projectError = null;
+    this.changed(false);
+    try {
+      for (const delay of [0, 150, 500, 1000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (connection !== this.connection) return false;
+        try {
+          const snapshot = await connection.projects(request);
+          if (connection !== this.connection) return false;
+          this.receiveProjects(snapshot);
+          this.projectError = null;
+          return true;
+        } catch (error) {
+          if (!(error instanceof AxoRpcError && error.code === PROJECT_SESSION_PENDING)) throw error;
+        }
+      }
+      this.projectError = "A session is still syncing. Give it a moment and try again.";
+      return false;
+    } catch (error) {
+      if (connection !== this.connection) return false;
+      await this.refreshProjects();
+      if (connection !== this.connection) return false;
+      this.projectError = error instanceof AxoRpcError && error.code === PROJECT_CONFLICT
+        ? "Projects changed elsewhere. Review the latest version and try again."
+        : `Could not confirm the project change. ${describe(error)}`;
+      return false;
+    } finally {
+      this.projectRead++;
+      this.projectPending = false;
+      this.changed(false);
+    }
+  }
+
+  private projectOf({ hostId, sessionId }: ProjectRef): Project | undefined {
+    return this.projectSnapshot?.projects.find(p => p.sessions.some(ref => ref.hostId === hostId && ref.sessionId === sessionId));
+  }
+
+  /** A retry can find the session already filed. Never move it back from someone else's choice. */
+  private async fileNewSession(ref: ProjectRef, project: Project, revision: number): Promise<boolean> {
+    const existing = this.projectOf(ref);
+    if (!existing && !await this.updateProjects({ op: "move", id: project.id, revision, sessions: [ref] })) return false;
+    const current = this.projectOf(ref);
+    return current?.id === project.id && !current.archived && current.name === project.name && current.instructions === project.instructions;
   }
 
   // MARK: - Macs and their chats
@@ -1142,7 +1244,7 @@ export class ChatWorkbench {
     if (hostId === this.openHostId) return;
     this.openHostId = hostId;
     this.branchFocus = undefined;
-    this.selection = { kind: "new" };
+    this.selection = this.newProjectId ? { kind: "new", projectId: this.newProjectId } : { kind: "new" };
     this.closeOpened();
     this.failure = null;
     this.changed();
@@ -1394,11 +1496,11 @@ export class ChatWorkbench {
   }
 
   /** A new chat on `hostId` (the open Mac when not given). */
-  newChat(hostId: string | null = null): void {
+  newChat(hostId: string | null = null, projectId: string | null = null): void {
     this.branchFocus = undefined;
     this.navigationRevision += 1;
     if (hostId && hostId !== this.openHostId) this.openMac(hostId);
-    this.selection = { kind: "new" };
+    this.selection = projectId ? { kind: "new", projectId } : { kind: "new" };
     this.closeOpened();
     this.evictInactiveChats();
     this.failure = null;
@@ -1657,18 +1759,29 @@ export class ChatWorkbench {
     const pending: HostFork = { ...fork, stage: { kind: "sending", attempt }, error: undefined };
     this.forkAttempts.set(key, { attempt, sending: true });
     this.setHostFork(pending);
+    const snapshot = this.projectSnapshot;
+    const project = this.projectOf({ hostId: fork.source.hostId, sessionId: params.sessionId });
     try {
       const { session } = await route.connection.command("axo.remote.session.fork", params);
       if (session.sessionId === params.sessionId) throw new Error("The destination did not return an independent session.");
       this.forkAttempts.delete(key);
       if (this.hostFork !== pending) return;
-      if (!this.hosts.some(host => host.hostId === route.target.hostId && host.hostGeneration === route.target.hostGeneration)) {
+      const validDestination = () => this.hosts.some(host => host.hostId === route.target.hostId && host.hostGeneration === route.target.hostGeneration);
+      if (!validDestination()) {
         this.setHostFork({ ...fork, stage: { kind: "planFailed" }, error: "The destination host changed before the fork was opened." });
         return;
       }
-      this.fork = null;
       this.addCreatedSession(route.target, session, attempt.agent);
+      const destination = { hostId: route.target.hostId, sessionId: session.sessionId };
+      const filed = !snapshot || !project || project.archived || await this.fileNewSession(destination, project, snapshot.revision);
+      if (this.hostFork !== pending) return;
+      this.fork = null;
+      if (!validDestination()) {
+        this.report("The destination host changed before the fork could be opened.");
+        return;
+      }
       this.selectChat(route.target.hostId, session.sessionId);
+      if (!filed) this.report("Fork created. Check its project in the session menu.");
     } catch (error) {
       const message = describe(error);
       const rejected = forkHarnessRejected(error);
@@ -1705,7 +1818,8 @@ export class ChatWorkbench {
   // MARK: - Drafts and sending
 
   private draftKey(selection: Selection): string {
-    return selection.kind === "chat" ? `${this.openHostId}/chat/${selection.sessionId}` : `${this.openHostId}/new`;
+    if (selection.kind === "chat") return `${this.openHostId}/chat/${selection.sessionId}`;
+    return selection.projectId ? `${this.openHostId}/new/${selection.projectId}` : `${this.openHostId}/new`;
   }
 
   get selectedDraftKey(): string | null {
@@ -1879,6 +1993,17 @@ export class ChatWorkbench {
       const scope = this.draftCatalogScope;
       const choice = this.draftModelChoice;
       const agent = this.newChatAgent;
+      const snapshot = this.projectSnapshot;
+      const project = snapshot?.projects.find(p => p.id === draft.projectId);
+      const text = this.draft(draft);
+      const skill = this.draftSkill;
+      const first = firstMessage(text, project);
+      if (draft.projectId) {
+        if (!project || project.archived) return this.report("This project is unavailable or archived. Your draft is saved.");
+        if (this.projectPending) return this.report("Wait for the project change to finish, then send again.");
+        if (new TextEncoder().encode(skill ? skillPrompt(skill, first) : first).length > maxMessageBytes)
+          return this.report("The message and project instructions are too long together. Shorten one and try again.");
+      }
       let created: CreatedSession;
       const prepared = this.preparedChats.get(scope);
       try {
@@ -1892,16 +2017,29 @@ export class ChatWorkbench {
       } catch (error) {
         return this.report(`Could not start the chat: ${describe(error)}`);
       }
-      if (this.navigationRevision !== revision || this.selection !== draft || this.connection !== connection
-        || this.draftCatalogScope !== scope || !this.ready()) return { kind: "failed" };
+      const current = () => this.navigationRevision === revision && this.selection === draft
+        && this.connection === connection && this.draftCatalogScope === scope && this.ready();
+      if (!current()) return { kind: "failed" };
+      if (project && snapshot) {
+        const ref = { hostId: host.hostId, sessionId: created.sessionId };
+        const owner = this.projectOf(ref);
+        if (owner && owner.id !== project.id) {
+          this.preparedChats.delete(scope);
+          return this.report("The prepared session moved to another project. Send again to start a new one.");
+        }
+        const filed = await this.fileNewSession(ref, project, snapshot.revision);
+        if (!current()) return { kind: "failed" };
+        if (!filed) return this.report(this.projectError ?? "Project changed. Check the session’s project and try again.");
+        if (text !== this.draft(draft) || skill !== this.draftSkill) return this.report("Your draft changed. Review it and send again.");
+      }
       this.addCreatedSession(host, created, agent);
       // The words move to the chat they started; a refusal leaves them in its box.
       const chat: Selection = { kind: "chat", sessionId: created.sessionId };
       this.preparedChats.delete(scope);
       if (choice) this.initialModelChoices.set(`${this.agentHostKey}/${created.sessionId}`, choice);
-      const skill = this.draftSkill;
-      this.setDraft(this.draft(draft), chat);
-      if (skill && agent === "pi") this.draftSkills.set(this.draftKey(chat), skill);
+      const selectedSkill = this.draftSkill;
+      this.setDraft(project ? first : this.draft(draft), chat);
+      if (selectedSkill && agent === "pi") this.draftSkills.set(this.draftKey(chat), selectedSkill);
       this.setDraft("", draft);
       this.setAttachments(this.attachments(draft), chat);
       this.setAttachments([], draft);
@@ -2074,6 +2212,7 @@ export class ChatWorkbench {
     }
     const chat = this.chat(selection.sessionId);
     const pending: PendingPrompt = { id: this.newId(), text, ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
+    const key = this.draftKey(selection);
     chat.pending = [...chat.pending, pending];
     this.setDraft("", selection);
     this.setAttachments([], selection);
@@ -2081,11 +2220,12 @@ export class ChatWorkbench {
     if (outcome.kind === "failed") {
       // Refused on its first try: nothing ran, so the words and files come back to the box.
       chat.pending = chat.pending.filter(candidate => candidate.id !== pending.id);
-      if (!this.draft(selection)) {
-        this.setDraft(text, selection);
-        if (skill) this.draftSkills.set(this.draftKey(selection), skill);
+      // A host switch during delivery must not redirect the failed draft or its instructions.
+      if (!this.drafts.has(key)) {
+        this.writeDraft(key, text);
+        if (skill) this.draftSkills.set(key, skill);
       }
-      if (!this.attachments(selection).length) this.setAttachments(files, selection);
+      if (files.length && !this.draftFiles.has(key)) this.draftFiles.set(key, [...files]);
     }
     this.changed();
     return outcome;
@@ -2381,7 +2521,10 @@ export class ChatWorkbench {
       (await this.connection!.command("axo.remote.session.commands", { target, sessionId })).commands);
   }
 
-  get draftCatalogScope(): string { return `${this.agentHostKey}/${this.newChatAgent}`; }
+  get draftCatalogScope(): string {
+    const scope = `${this.agentHostKey}/${this.newChatAgent}`;
+    return this.newProjectId ? `${scope}/${this.newProjectId}` : scope;
+  }
 
   get draftModelChoice() { return this.draftModelChoices.get(this.draftCatalogScope); }
 
