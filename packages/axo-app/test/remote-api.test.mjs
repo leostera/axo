@@ -195,6 +195,9 @@ class FakeCloud {
         return queueMicrotask(() => socket.emit({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation: { id: sid(9), sessionId: sid(1), kind: "confirm", askedBy: "computerUse", message: "Go?", createdAt: 1, expiresAt: 2 } } }));
       }
       if (request.method === "axo.client.session.open") return reply({ epoch: 1, records: [], cursor: 2, older: null, progress: [] });
+      if (request.method === "axo.client.projects.usage" && !host) {
+        return reply({ revision: 1, rows: [{ hostId, sessionId: sid(1), inherited: 0, usage: null }] });
+      }
       if (request.method === "axo.client.projects.v2" && !host) return reply({ revision: 1, projects: [] });
     };
     this.sockets.push(socket);
@@ -247,6 +250,10 @@ test("project requests and notices use only the account socket on both protocols
     const request = { op: "move", id: sid(3), revision: 0, sessions: [{ hostId, sessionId: sid(1) }] };
     assert.deepEqual(await connection.projects(request), { revision: 1, projects: [] });
     assert.deepEqual(cloud.account().sent.at(-1).params, request);
+    const usage = { id: request.id, revision: 1, sessions: request.sessions };
+    assert.deepEqual((await connection.projectUsage(usage)).rows, [{ ...request.sessions[0], inherited: 0, usage: null }]);
+    assert.deepEqual(cloud.account().sent.at(-1).params, usage);
+    await assert.rejects(connection.projectUsage({ ...usage, revision: 2 }), /does not match/);
     const notice = { jsonrpc: "2.0", method: "axo.client.projects.changed", params: { revision: 2 } };
     cloud.hostSockets()[0]?.emit(notice);
     cloud.account().emit({ ...notice, params: { revision: "invalid" } });

@@ -1,0 +1,89 @@
+.usage-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  padding-bottom: env(safe-area-inset-bottom); font-variant-numeric: tabular-nums;
+}
+.usage-heading, .usage-controls {
+  display: flex; align-items: center; gap: 10px; padding-inline: var(--gutter);
+}
+.usage-heading { padding-block: 14px 8px; }
+.usage-heading h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.015em; }
+.usage-heading [role="status"], .usage-overview p, .usage-detail p {
+  color: var(--secondary); font-size: 12px; line-height: 1.5; margin: 0;
+}
+.usage-overview { padding: 0 var(--gutter) 20px; border-bottom: 1px solid var(--separator); }
+.usage-overview dl, .usage-detail dl { margin: 0; }
+.usage-overview dd, .usage-detail dd { margin: 0; color: var(--text); }
+.usage-overview .usage-totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 9px 0 0; }
+.usage-totals > div:not(:first-child) { border-left: 1px solid var(--separator); padding-left: 2.5cqw; }
+.usage-totals dt { color: var(--secondary); font-size: 13px; }
+.usage-totals dd { font-size: clamp(20px, 2.7cqw, 31px); font-weight: 500; letter-spacing: -.035em; margin: 3px 0; overflow-wrap: anywhere; }
+.usage-totals small { color: var(--secondary); font-size: 12px; line-height: 1.4; }
+.usage-overview .usage-breakdown { margin-top: 20px; }
+.usage-breakdown [data-kind="input"] { background: #2c80df; }
+.usage-breakdown [data-kind="output"] { background: #eb8543; }
+.usage-breakdown [data-kind="cacheWrite"] { background: #8e72d6; }
+.usage-breakdown [data-kind="cacheRead"] { background: #22ac98; }
+.usage-bar { display: flex; height: 9px; border-radius: 4px; overflow: hidden; gap: 2px; }
+.usage-bar > span { min-width: 2px; }
+.usage-breakdown dl { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 2.5cqw; padding-top: 10px; }
+.usage-breakdown dl > div, .usage-breakdown dt { display: flex; align-items: center; gap: 6px; }
+.usage-breakdown dl > div { font-size: 12px; }
+.usage-breakdown dt { color: var(--secondary); }
+.usage-breakdown dt i { width: 9px; height: 9px; border-radius: 2px; }
+.usage-overview p:last-child, .usage-detail .usage-breakdown { margin-top: 10px; }
+.usage-controls { justify-content: space-between; padding-block: 13px; }
+.usage-controls .sessions-search { max-width: 340px; }
+.usage-controls select { max-width: 42%; font-size: 12px; }
+.usage-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.usage-table th, .usage-table td {
+  text-align: right; font-weight: 400; font-size: 13px; padding: 0 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--separator) 70%, transparent);
+}
+.usage-table th:first-child { padding-left: var(--gutter); text-align: left; }
+.usage-table th:last-child, .usage-table td:last-child { padding-right: var(--gutter); }
+.usage-table thead th {
+  position: sticky; z-index: 1; top: 0; height: 33px; font-size: 12px; color: var(--secondary);
+  background: var(--sidebar); border-block: 1px solid var(--separator); width: clamp(86px, 11cqw, 156px);
+}
+.usage-table thead th:first-child { width: auto; padding-left: calc(var(--gutter) + 30px); }
+.usage-table thead th:last-child { width: calc(var(--gutter) + clamp(85px, 10cqw, 146px)); }
+.usage-table thead .usage-share { width: clamp(132px, 16cqw, 210px); }
+.usage-row:hover, .usage-row[data-open="true"], .usage-detail { background: var(--sidebar); }
+.usage-member { display: flex; align-items: center; min-height: 54px; }
+.usage-member .plain-icon-button, .usage-indent { width: 30px; flex: none; }
+.usage-member > div { min-width: 0; padding-block: 7px; }
+.usage-member > div > * { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.usage-member a { text-decoration: none; color: inherit; font-weight: 500; font-size: 13.5px; }
+.usage-member a:hover { text-decoration: underline; }
+.usage-row small { font-size: 12px; color: var(--secondary); margin-top: 2px; display: block; }
+.usage-row td { overflow-wrap: anywhere; }
+.usage-share > div { display: flex; align-items: center; gap: 8px; color: var(--secondary); font-size: 12px; }
+.usage-share > div > span { flex: 1; height: 5px; border-radius: 3px; background: var(--fill); overflow: hidden; }
+.usage-share i { display: block; height: 100%; background: var(--blue); border-radius: inherit; }
+.usage-detail td { text-align: left; padding: 12px var(--gutter) 14px calc(var(--gutter) + 30px); }
+.usage-detail .usage-breakdown { margin-bottom: 10px; }
+.usage-detail .usage-bar { height: 6px; }
+@container sessions (max-width: 835px) {
+  /* Keep six columns for the full-width details row when secondary metrics are hidden. */
+  .usage-table tr .usage-share { width: 0; padding: 0; overflow: hidden; white-space: nowrap; visibility: hidden; }
+  .usage-totals small { font-size: 11px; }
+}
+@container sessions (max-width: 700px) {
+  .usage-overview .usage-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+  .usage-totals > div:nth-child(3) { border-left: 0; padding-left: 0; }
+  .usage-table tr .usage-wide { width: 0; padding: 0; overflow: hidden; white-space: nowrap; visibility: hidden; }
+  .usage-breakdown dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-breakdown dl > div { flex-wrap: wrap; gap: 3px 6px; }
+  .usage-controls .sessions-search { max-width: none; }
+  .usage-controls select { height: 38px; padding-inline: 4px; }
+  .usage-heading [role="status"] { font-size: 11px; }
+  .usage-table th, .usage-table td { padding-inline: 3px; }
+  .usage-table thead th { width: 60px; }
+  .usage-table thead th:last-child { width: calc(var(--gutter) + 72px); }
+  .usage-row td { font-size: 12px; }
+  .usage-table th:first-child { padding-left: 4px; }
+  .usage-table thead th:first-child { padding-left: 40px; }
+  .usage-member .plain-icon-button, .usage-indent { width: 36px; height: 44px; }
+  .usage-member > div > a { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .usage-detail td { padding: 12px var(--gutter); }
+}

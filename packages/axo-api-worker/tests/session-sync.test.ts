@@ -6,6 +6,9 @@ import {
   chainAtResultSchema,
   hostSyncResultSchema,
   PROJECTS_METHOD,
+  PROJECT_USAGE_METHOD,
+  projectUsageResultSchema,
+  type BranchEntry,
   PROJECTS_CHANGED,
   PROJECT_CONFLICT,
   PROJECT_SESSION_PENDING,
@@ -16,6 +19,7 @@ import {
   type ClientRecord,
 } from "@axo/protocol";
 import { sessionMetadataSchema } from "@axo/protocol";
+import { sharedPrefixes, usageKey } from "../src/project-usage";
 import { withoutWorkspace } from "../src/stored-metadata";
 import { Peer } from "../testing/client";
 import { resolve } from "node:path";
@@ -558,6 +562,9 @@ test("a paired Mac follows the account's other Macs with its pairing credential,
   const hello = await call<{ hosts: Array<{ hostId: string }>; sessions: Array<{ hostId: string; sessionId: string; head: number }> }>(
     peers, "axo.client.hello", { protocolVersion: 2, clientId });
   assert.ok("error" in await peers.call(PROJECTS_METHOD, { op: "list" }), "pairing cannot read personal projects");
+  assert.ok("error" in await peers.call(PROJECT_USAGE_METHOD, {
+    id: crypto.randomUUID(), revision: 0, sessions: [{ hostId: studio.hostId, sessionId: transcript.sessionId }],
+  }), "pairing cannot read usage");
   // The Studio's Session, not the laptop's own: it has those already.
   assert.deepEqual(hello.hosts.map((listed) => listed.hostId), [studio.hostId]);
   assert.deepEqual(hello.sessions.map((listed) => [listed.hostId, listed.sessionId, listed.head]), [[studio.hostId, transcript.sessionId, 3]]);
@@ -798,6 +805,59 @@ const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
   op: "create", id: crypto.randomUUID(), name, icon: "orbit", instructions: "Run tests locally", pinned: true, sessions, revision,
 });
 
+test("project usage counts shared history once for siblings, nested forks and replaced parents", () => {
+  const entry = (id: string): BranchEntry => ({ hostId: "host", sessionId: id, name: id, branchId: id, createdAt: 1 });
+  const parent = { ...entry("A"), keep: 4, version: "edit" as const };
+  const fork = (id: string, sessionId: string, cursor: number) => ({ ...entry(id), parent: { hostId: "host", sessionId, cursor } });
+  const first = fork("B", "A", 12), second = fork("C", "A", 8), third = fork("D", "C", 14);
+  const edited = { ...entry("E"), branchId: "A" };
+  const entries = [parent, first, second, third, edited];
+  const offsets = (ids: string) => {
+    const shared = sharedPrefixes(entries, ref => ids.includes(ref.sessionId));
+    return entries.map(row => shared.get(usageKey(row)) ?? 0);
+  };
+  assert.deepEqual(offsets("BCDE"), [0, 4, 8, 14, 0]);
+  assert.deepEqual(offsets("BCD"), [0, 0, 8, 14, 0]);
+  assert.deepEqual(offsets("BD"), [0, 0, 0, 8, 0]);
+  assert.deepEqual(offsets("D"), [0, 0, 0, 0, 0]);
+});
+
+test("project usage reads only current project members on both account protocols without opening sessions", async t => {
+  const { h, host, transcript, session, daemon } = await fixture(t);
+  const { client } = await connectClient(h, session);
+  t.after(() => client.close());
+  const ref = { hostId: host.hostId, sessionId: transcript.sessionId };
+  const create = newProject([ref]);
+  await projects(client, create);
+  const request = { id: create.id, revision: 1, sessions: [ref] };
+  const read = (peer: Peer) => call(peer, PROJECT_USAGE_METHOD, request, projectUsageResultSchema);
+  assert.equal((await read(client)).rows[0]?.usage?.messages, 3);
+  const clientId = "tab-" + crypto.randomUUID();
+  const second = await Peer.connectClient(h.url, clientId, session.headers);
+  t.after(() => second.close());
+  await call(second, "axo.client.hello", { protocolVersion: 3, clientId });
+  await transcript.write({ type: "message", message: { role: "assistant",
+    content: [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }],
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10, cost: { total: 0.012 } } } });
+  await append(daemon, transcript, 4);
+  daemon.close();
+  await daemon.closed;
+  assert.deepEqual(await read(second), { revision: 1, rows: [{ ...ref, inherited: 0, usage: {
+    head: 4, through: 4, messages: 4, assistantMessages: 1, toolCalls: 1, meteredMessages: 1, pricedMessages: 1,
+    input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10, costUSD: 0.012,
+  } }] });
+  assert.deepEqual(await read(client), await read(second));
+  const callUsage = (overrides: object) => second.call(PROJECT_USAGE_METHOD, { ...request, ...overrides });
+  assert.ok("error" in await callUsage({ id: crypto.randomUUID() }));
+  assert.ok("error" in await callUsage({ sessions: [ref, { ...ref, sessionId: crypto.randomUUID() }] }));
+  assert.ok("error" in await callUsage({ sessions: [ref, ref] }));
+  assert.ok("error" in await callUsage({ sessions: Array.from({ length: 9 }, () => ({ ...ref, sessionId: crypto.randomUUID() })) }));
+  await projects(client, { op: "move", id: null, sessions: [ref], revision: 1 });
+  const stale = await callUsage({});
+  assert.ok("error" in stale && stale.error.code === PROJECT_CONFLICT);
+  assert.ok("error" in await callUsage({ revision: 2 }));
+});
+
 test("coordinator reservation is exclusive across clients, scoped and compatible with old tabs", async t => {
   const { web, scope, phone } = await queueFixture(t);
   const create = newProject([]);
@@ -946,6 +1006,13 @@ test("branch at a verified record, retry after a lost acknowledgement and follow
   assert.ok("error" in await phone.call(branches, { ...input, requestId: crypto.randomUUID() }));
   const copy = await FakeTranscript.create(sessionId);
   await call(remote, "axo.host.sync", { hostId: second.hostId, hostGeneration: second.hostGeneration, round: 1, sessions: [copy.manifestRow()] });
+  await copy.write(userMessage("line 1"), userMessage("line 2"), userMessage("new on branch"));
+  await append(remote, copy, 1, 1, true);
+  const usage = await call(phone, PROJECT_USAGE_METHOD, {
+    id: directory.projects[0]!.id, sessions: [fork.opened], revision: 2,
+  }, projectUsageResultSchema);
+  assert.equal(usage.rows[0]?.inherited, 2, "deduplicates even with the parent in a different batch");
+  assert.equal(usage.rows[0]?.usage?.messages, 1);
   const fromCopy = await call(phone, branches, { ...fork.opened, op: "list" }, branchSnapshotSchema);
   assert.deepEqual(fromCopy.entries, fork.entries);
 });

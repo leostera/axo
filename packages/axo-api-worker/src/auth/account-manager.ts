@@ -1,6 +1,8 @@
 import { BranchStore, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
 import { ProjectStore, type ProjectOutcome } from "../project-store";
-import { PROJECT_SESSION_PENDING, type ProjectRequest } from "@axo/protocol";
+import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type ProjectRequest, type ProjectUsageRequest, type SessionUsage } from "@axo/protocol";
+import { sessionDOName, type SessionBinding } from "../session-store";
+import { sharedPrefixes, usageKey, type ProjectUsageOutcome } from "../project-usage";
 import { DurableObject } from "cloudflare:workers";
 import { accountAssets } from "../assets/store";
 import { signInSchema, type SignIn } from "./sign-in-lease";
@@ -114,6 +116,41 @@ export class AxoAccountManager extends DurableObject<Env> {
     const result = this.projects.change(request);
     if ("result" in result) this.projectsChanged(result.result.revision);
     return result;
+  }
+
+  /** Only the signed-in account can resolve project members to their transcript stores. */
+  async projectUsage(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome> {
+    const invalid = { error: { code: -32602, message: "Project usage unavailable." } };
+    const changed = { error: { code: PROJECT_CONFLICT, message: "Project changed. Refresh usage." } };
+    const accountId = this.accountId();
+    const { id, revision, sessions } = request;
+    if (!accountId || signIn.kind !== "session" || !this.confirmSignIn(signIn, Date.now())) return invalid;
+    if (this.projects.revision() !== revision) return changed;
+    const members = this.projects.membersWithin(id, sessions);
+    if (!sessions.every(ref => this.activeHost(ref.hostId) && members.has(usageKey(ref)))) return invalid;
+
+    const offsets = new Map<string, number>();
+    for (const ref of sessions) {
+      if (offsets.has(usageKey(ref))) continue;
+      const { entries } = this.branches.list(ref);
+      if (!entries.length) continue;
+      const family = this.projects.membersWithin(id, entries);
+      const shared = sharedPrefixes(entries, entry => family.has(usageKey(entry)));
+      for (const entry of entries) offsets.set(usageKey(entry), shared.get(usageKey(entry)) ?? 0);
+    }
+    const rows = await Promise.all(sessions.map(async ref => {
+      const inherited = offsets.get(usageKey(ref)) ?? 0;
+      const name = sessionDOName(accountId, ref.hostId, ref.sessionId);
+      const store = this.ctx.exports.AxoSessionDO.getByName(name) as unknown as {
+        usage(binding: SessionBinding, after: number): Promise<SessionUsage | null>;
+      };
+      const usage = await store.usage({ accountId, ...ref }, inherited).catch(() => null);
+      return { ...ref, inherited, usage };
+    }));
+    // A move, a removed host or a revoked sign-in can race the batch.
+    if (!this.confirmSignIn(signIn, Date.now()) || !sessions.every(ref => this.activeHost(ref.hostId))) return invalid;
+    if (this.projects.revision() !== revision) return changed;
+    return { result: { revision, rows } };
   }
 
   private projectsChanged(revision: number): void {

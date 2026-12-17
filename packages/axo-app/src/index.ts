@@ -8,6 +8,11 @@ import {
   branchSnapshotSchema,
   type BranchSnapshot,
   PROJECTS_CHANGED,
+  PROJECT_USAGE_METHOD,
+  projectUsageRequestSchema,
+  projectUsageResultSchema,
+  type ProjectUsageRequest,
+  type ProjectUsageResult,
   PROJECTS_METHOD,
   projectChangedSchema,
   projectRequestSchema,
@@ -571,6 +576,16 @@ export class AccountConnection {
   async projects(params: ProjectRequest): Promise<ProjectSnapshot> {
     const request = projectRequestSchema.parse(params);
     return projectSnapshotSchema.parse(await this.account.request(PROJECTS_METHOD, request));
+  }
+
+  async projectUsage(params: ProjectUsageRequest): Promise<ProjectUsageResult> {
+    const request = projectUsageRequestSchema.parse(params);
+    const result = projectUsageResultSchema.parse(await this.account.request(PROJECT_USAGE_METHOD, request));
+    if (result.revision !== request.revision || result.rows.length !== request.sessions.length ||
+        result.rows.some((row, i) => row.hostId !== request.sessions[i]?.hostId || row.sessionId !== request.sessions[i]?.sessionId)) {
+      throw new Error("Usage does not match the requested project sessions.");
+    }
+    return result;
   }
 
   /** Reads or changes Axo's queue for a session and returns the resulting snapshot. */

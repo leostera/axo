@@ -92,9 +92,9 @@
   .project-workspace { grid-template-columns: minmax(0, 1fr); }
   .project-rail { display: none; }
 }
-@container sessions (max-width: 530px) {
+@container sessions (max-width: 600px) {
   .projects-heading:has(.project-switch) { flex-wrap: wrap; padding-block: 5px 8px; }
   .project-switch { order: 1; width: 100%; }
-  .project-switch button { flex: 1; min-height: 30px; }
+  .project-switch button { flex: 1 0 auto; min-height: 30px; padding-inline: 5px; }
   .projects-heading:has(.project-switch) h1 { max-width: calc(100% - 144px); }
 }

@@ -14,7 +14,7 @@ async function capture(page, name) {
   });
 }
 
-async function fixture() {
+async function fixture({ extraProject, projectUsage } = {}) {
   const hosts = [
     { hostId, hostGeneration: sid(51), label: "Mac Studio", hostKind: "macos", online: true, lastSeenAt: now },
     { hostId: sid(52), hostGeneration: sid(53), label: "Starbase 2", hostKind: "linux", online: true, lastSeenAt: now },
@@ -28,7 +28,8 @@ async function fixture() {
   sessions[0].metadata.lastMessageAt -= 86_400; // Earlier, alongside the active replay on the other host.
   const transcripts = new Map(sessions.map(s => [s.sessionId, [record(1, { role: "user", content: s.metadata.name })]]));
   const projects = [{ id: sid(72), name: "AlloyKit", instructions: "", icon: "bolt", sessions: [], pinned: false, archived: false }];
-  const cloud = await startCloud(transcripts, sessions, { hosts, projects });
+  if (extraProject) projects.push(extraProject);
+  const cloud = await startCloud(transcripts, sessions, { hosts, projects, projectUsage });
   const app = await startApp(cloud);
   const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
   page.setDefaultTimeout(6000);
@@ -238,5 +239,160 @@ test("opening a project is passive and its first coordinator message binds exact
   } catch (error) {
     await capture(page, "coordinator-failure");
     throw error;
+  } finally { await app.close(); }
+});
+
+const coordinator = { hostId, sessionId: sid(1) };
+const replay = { hostId: sid(52), sessionId: sid(2) };
+const timer = { hostId, sessionId: sid(4) };
+const spock = {
+  id: sid(74), name: "Spock", icon: "orbit", archived: false, pinned: false, instructions: "",
+  sessions: [coordinator, replay, timer], coordinator,
+};
+const managerUsage = {
+  head: 120, through: 120, messages: 78, toolCalls: 34, assistantMessages: 40, meteredMessages: 40, pricedMessages: 40,
+  input: 25300, output: 48700, cacheWrite: 341500, cacheRead: 6800000, totalTokens: 7215500, costUSD: 4.75,
+};
+const replayUsage = {
+  head: 80, through: 60, messages: 27, toolCalls: 15, assistantMessages: 20, meteredMessages: 16, pricedMessages: 5,
+  input: 14700, output: 11300, cacheWrite: 58500, cacheRead: 700000, totalTokens: 784500, costUSD: 0.65,
+};
+const usageRegion = page => page.getByRole("region", { name: "Project usage", exact: true });
+
+test("usage loads on demand across hosts, shows partial coverage and drills into session breakdowns", options, async () => {
+  const requests = [];
+  const { app, cloud, page, base } = await fixture({
+    extraProject: spock,
+    projectUsage(request) {
+      requests.push(request);
+      return { revision: request.revision, rows: request.sessions.map(ref => ({
+        ...ref, inherited: ref.sessionId === replay.sessionId ? 2 : 0,
+        usage: ref.sessionId === replay.sessionId ? replayUsage : ref.sessionId === coordinator.sessionId ? managerUsage : null,
+      })) };
+    },
+  });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    const url = base + "/projects/" + spock.id + "/";
+    await page.goto(url);
+    await button(page, "Sessions 3").click();
+    await button(page, "Usage").waitFor();
+    assert.deepEqual(requests, []);
+    cloud.pause();
+    await button(page, "Usage").click();
+    const usage = usageRegion(page);
+    const totals = usage.getByRole("region", { name: "Project totals" });
+    await totals.getByText("Partial totals · 3 pending").waitFor();
+    cloud.resume();
+    await totals.getByText("8,000,000", { exact: true }).waitFor();
+    assert.deepEqual(requests[0], { id: spock.id, revision: 0, sessions: spock.sessions });
+    assert.equal(page.url(), url + "?view=usage");
+    for (const text of ["Partial totals · 1 syncing · 1 unavailable", "56 of 60 replies metered individually", "Priced subtotal",
+      "$5.40", "45 of 60 replies priced individually", "105", "49", "40,000", "60,000", "400,000", "7,500,000"]) {
+      assert.equal(await totals.getByText(text, { exact: true }).count(), 1, text);
+    }
+    const table = usage.getByRole("table");
+    assert.match(await table.innerText(), /Coordinator · Mac Studio/);
+    assert.match(await table.innerText(), /Unavailable · Mac Studio/);
+    await capture(page, "usage");
+    await button(usage, "Usage details for Spock replay").click();
+    const detail = usage.getByRole("region", { name: "Breakdown for Spock replay" });
+    assert.match(await detail.innerText(), /Synced 60 of 80 records/);
+    assert.match(await detail.innerText(), /Excludes 2 copied records/);
+    assert.match(await detail.innerText(), /700,000/);
+    await capture(page, "usage-detail");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await capture(page, "usage-mobile");
+    for (const locator of [usage, usage.locator(".usage-scroll"), usage.locator(".projects-heading")]) {
+      assert.ok(await locator.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    }
+    assert.ok(await table.getByRole("rowheader").first().evaluate(el => el.clientWidth >= 180));
+    await usage.getByLabel("Sort usage").selectOption("session");
+    assert.match(await table.getByRole("rowheader").first().innerText(), /Check timer ordering/);
+    await usage.getByLabel("Find a session").fill("starbase");
+    assert.equal(await table.getByRole("rowheader").count(), 1);
+    assert.match(await totals.innerText(), /8,000,000/);
+    await link(usage, "Spock replay").click();
+    await page.waitForURL(base + "/" + replay.hostId + "/" + replay.sessionId);
+    await page.goBack();
+    await usageRegion(page).getByText("8,000,000", { exact: true }).waitFor();
+    assert.equal(await usageRegion(page).getByLabel("Find a session").inputValue(), "starbase");
+    assert.deepEqual(errors, []);
+  } catch (error) {
+    await capture(page, "usage-failure");
+    throw error;
+  } finally { await app.close(); }
+});
+
+test("usage is readable on archived projects, retries errors and distinguishes unknown prices from zero", options, async () => {
+  let usage;
+  const { app, page, base } = await fixture({
+    extraProject: { ...spock, sessions: [coordinator], archived: true },
+    projectUsage({ revision, sessions }) {
+      if (!usage) return { error: { code: -32004, message: "Usage unavailable" } };
+      return { revision, rows: sessions.map(ref => ({ ...ref, inherited: 0, usage })) };
+    },
+  });
+  try {
+    await page.goto(base + "/projects/" + spock.id + "/?view=usage");
+    const scope = usageRegion(page);
+    await scope.getByRole("alert").waitFor();
+    assert.equal(await button(scope, "Coordinator").count(), 0);
+    usage = { ...managerUsage, pricedMessages: 0, costUSD: 0 };
+    await button(scope, "Try again").click();
+    const totals = scope.getByRole("region", { name: "Project totals" });
+    await totals.getByText("0 of 40 replies priced").waitFor();
+    assert.doesNotMatch(await scope.innerText(), /\$0\.00/);
+    assert.equal(await scope.getByRole("cell", { name: "—", exact: true }).count(), 1);
+    usage = { ...managerUsage, costUSD: 0 };
+    await button(scope, "Refresh usage").click();
+    await totals.getByText("$0.00").waitFor();
+    assert.match(await totals.innerText(), /Reported cost/);
+    usage = { ...managerUsage, meteredMessages: 0, pricedMessages: 0, totalTokens: 7300000 };
+    await button(scope, "Refresh usage").click();
+    await totals.getByText("7,300,000").waitFor();
+    await totals.getByText("$4.75").waitFor();
+    assert.match(await totals.innerText(), /0 of 40 replies metered individually/);
+    assert.match(await totals.innerText(), /0 of 40 replies priced individually/);
+    assert.equal(await totals.locator(".usage-bar").count(), 0);
+    for (const name of ["7.3M", "$4.75"]) {
+      assert.equal(await scope.getByRole("cell", { name, exact: true }).count(), 1);
+    }
+    await page.goto(base + "/projects/" + sid(72) + "/?view=usage");
+    await scope.getByText("Usage appears when this project has sessions.").waitFor();
+  } catch (error) {
+    await capture(page, "usage-archived-failure");
+    throw error;
+  } finally { await app.close(); }
+});
+
+test("usage rolls staged reads forward once per session across result pages", options, async () => {
+  const refs = [coordinator, ...Array.from({ length: 50 }, (_, i) => ({ hostId, sessionId: sid(100 + i) }))];
+  const reads = [];
+  let first = true;
+  const { app, page, base } = await fixture({
+    extraProject: { ...spock, sessions: refs },
+    projectUsage({ revision, sessions }) {
+      reads.push(...sessions);
+      const rows = sessions.map(ref => ({
+        ...ref, inherited: 0, usage: first && ref.sessionId === coordinator.sessionId ? replayUsage : managerUsage,
+      }));
+      first = false;
+      return { revision, rows };
+    },
+  });
+  try {
+    await page.goto(base + "/projects/" + spock.id + "/?view=usage");
+    const usage = usageRegion(page);
+    const totals = usage.getByRole("region", { name: "Project totals" });
+    await totals.getByText("51 of 51 sessions reporting").waitFor();
+    await totals.getByText("$242.25").waitFor();
+    assert.deepEqual(reads, [...refs, coordinator]);
+    assert.equal(await usage.getByRole("rowheader").count(), 50);
+    await button(usage, "Next page").click();
+    assert.equal(await usage.getByRole("rowheader").count(), 1);
+    assert.match(await totals.innerText(), /367,990,500/);
+    assert.equal(reads.length, 52);
   } finally { await app.close(); }
 });

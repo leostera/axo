@@ -10,10 +10,12 @@ import {
   uuid,
   type AppendParams,
   type ClientRecord,
+  type SessionUsage,
 } from "@axo/protocol";
 import type { EntryRecord, TranscriptHeader } from "@leostera/atxf";
 import { addColumns, migrate, type SchemaStep } from "./schema";
 import { ATXF_CONVERTER, AtxfTranslator, storedForm, withNative } from "./session-atxf";
+import { createUsageTables, readUsage } from "./session-usage";
 import {
   SEGMENT_BYTES,
   SEGMENT_RECORDS,
@@ -203,6 +205,7 @@ const SESSION_SCHEMA: readonly SchemaStep[] = [
     // Preserve each cut epoch's header so replacing the header after truncate(0) never rewrites an older epoch.
     addColumns(sql, "storage_epochs", { header: "TEXT", header_hash: "TEXT" });
   },
+  createUsageTables,
 ];
 
 export class AxoSessionDO extends DurableObject<Env> {
@@ -242,6 +245,15 @@ export class AxoSessionDO extends DurableObject<Env> {
       heads: sql.exec<{ hash: string }>("SELECT hash FROM records WHERE referenced = 0 OR id IS NULL ORDER BY hash").toArray().map((row) => row.hash),
       ...this.storedField(),
     };
+  }
+
+  /** Usage after the inherited prefix, through at most one more page of the current epoch. */
+  async usage(binding: SessionBinding, after: number): Promise<SessionUsage | null> {
+    if (!this.owns(binding)) throw new Error("Session identity conflict");
+    if (!Number.isSafeInteger(after) || after < 0) throw new Error("Invalid inherited cursor");
+    const transcript = this.ctx.storage.sql.exec<{ epoch: number }>("SELECT epoch FROM transcript WHERE singleton = 1").toArray()[0];
+    if (!transcript) return null;
+    return readUsage(this.ctx.storage, transcript.epoch, this.count(), after, (cursor) => this.parts(cursor));
   }
 
   /**
@@ -357,6 +369,8 @@ export class AxoSessionDO extends DurableObject<Env> {
       this.keepForStorage(transcript.epoch, epoch, keep);
       sql.exec("DELETE FROM records WHERE cursor > ?", keep);
       sql.exec("DELETE FROM record_parts WHERE cursor > ?", keep);
+      sql.exec("DELETE FROM usage_rollups");
+      sql.exec("DELETE FROM usage_calls");
       // The translations of the cut rows went with them; the stream read them, so it starts over.
       sql.exec("DELETE FROM atxf_parts WHERE cursor > ?", keep);
       sql.exec("UPDATE transcript SET atxf_through = MIN(atxf_through, ?), atxf_error = NULL", keep);

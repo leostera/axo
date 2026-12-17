@@ -5,6 +5,7 @@ import { createServer as createNetServer } from "node:net";
 import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { resolve } from "node:path";
+import { PROJECT_USAGE_METHOD, projectUsageRequestSchema, projectUsageResultSchema } from "@axo/protocol";
 import { PROJECTS_METHOD, PROJECTS_CHANGED, PROJECT_CONFLICT, projectRequestSchema, BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
@@ -47,7 +48,7 @@ export async function freePort() {
  * A cloud with one Mac, whose socket the test drives: `transcripts` holds each chat's records, by
  * Session id, and `sessions` what the sidebar lists (see `listed`).
  */
-export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [] } = {}) {
+export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], projectUsage } = {}) {
   const projectState = { revision: 0, projects };
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
   const uploads = fakeAssetUploads();
@@ -122,6 +123,14 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         reply({ hosts: listedHosts, sessions });
         for (const elicitation of requests.values()) socket.send(JSON.stringify({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation } }));
         return;
+      }
+      if (call.method === PROJECT_USAGE_METHOD) {
+        const request = projectUsageRequestSchema.parse(call.params);
+        const result = projectUsage?.(request) ?? {
+          revision: projectState.revision, rows: request.sessions.map(ref => ({ ...ref, inherited: 0, usage: null })),
+        };
+        if (result.error) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: result.error }));
+        return reply(projectUsageResultSchema.parse(result));
       }
       if (call.method === PROJECTS_METHOD) {
         const { op, revision, ...params } = projectRequestSchema.parse(call.params);

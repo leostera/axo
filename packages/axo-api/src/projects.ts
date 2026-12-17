@@ -37,3 +37,28 @@ export type ProjectRef = z.infer<typeof projectRefSchema>;
 export type Project = z.infer<typeof projectSchema>;
 export type ProjectRequest = z.infer<typeof projectRequestSchema>;
 export type ProjectSnapshot = z.infer<typeof projectSnapshotSchema>;
+
+/** A usage read never returns the conversation or changes the open session. */
+export const PROJECT_USAGE_METHOD = "axo.client.projects.usage";
+export const PROJECT_USAGE_BATCH = 8;
+const count = z.number().int().nonnegative();
+export const projectUsageRequestSchema = z.object({
+  id: uuid, revision,
+  sessions: z.array(projectRefSchema).min(1).max(PROJECT_USAGE_BATCH).refine(refs =>
+    new Set(refs.map(ref => ref.hostId + "/" + ref.sessionId)).size === refs.length),
+}).strict();
+
+const sessionUsageSchema = z.object({
+  head: count, through: count, messages: count, toolCalls: count, assistantMessages: count,
+  meteredMessages: count, pricedMessages: count, input: count, output: count, cacheRead: count,
+  cacheWrite: count, totalTokens: count, costUSD: z.number().finite().nonnegative(),
+}).strict();
+const projectUsageRowSchema = projectRefSchema.extend({ inherited: count, usage: sessionUsageSchema.nullable() });
+export const projectUsageResultSchema = z.object({
+  revision, rows: z.array(projectUsageRowSchema).max(PROJECT_USAGE_BATCH),
+}).strict();
+
+export type SessionUsage = z.infer<typeof sessionUsageSchema>;
+export type ProjectUsageRequest = z.infer<typeof projectUsageRequestSchema>;
+export type ProjectUsageResult = z.infer<typeof projectUsageResultSchema>;
+export type ProjectUsageRow = z.infer<typeof projectUsageRowSchema>;

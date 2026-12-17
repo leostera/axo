@@ -1,6 +1,6 @@
 import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
 import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
-import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
+import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -149,6 +149,7 @@ export interface AccountLink {
   queue?(request: QueueRequest): Promise<QueueSnapshot>;
   branches?(request: BranchRequest): Promise<BranchSnapshot>;
   projects?(request: ProjectRequest): Promise<ProjectSnapshot>;
+  projectUsage?(request: ProjectUsageRequest): Promise<ProjectUsageResult>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
   closeSession(sessionId: string): void;
   resolveElicitation(hostId: string, elicitationId: string, action: ElicitationAnswer, device: DeviceProof | undefined, sealed?: Sealed, content?: ElicitationContent): Promise<void>;
@@ -1110,6 +1111,13 @@ export class ChatWorkbench {
   }
 
   /** Never replay a stale edit against a newer revision. Only a lagging host index is retryable. */
+  async projectUsage(request: ProjectUsageRequest): Promise<ProjectUsageResult> {
+    const connection = this.connection;
+    if (!connection?.active || !connection.projectUsage) throw new Error("Connect to Axo to load usage.");
+    if (this.projectSnapshot?.revision !== request.revision) throw new Error("Project changed. Refresh usage.");
+    return connection.projectUsage(request);
+  }
+
   async updateProjects(request: Exclude<ProjectRequest, { op: "list" }>): Promise<boolean> {
     const connection = this.connection;
     if (this.projectPending || !this.projectSnapshot || !connection?.active || !connection.projects) {

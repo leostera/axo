@@ -1,7 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project } from "@axo/protocol";
 import { SessionMarker, useChatListStore, useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
+import { ProjectUsagePage } from "./project-usage.tsx";
 import { projectSearch } from "./project-search.ts";
 import { ProjectIcon, projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath } from "./route.ts";
@@ -11,6 +12,13 @@ import { chatTitle, lastActivity, shortAge } from "./workbench.ts";
 
 import "./projects-page.css";
 
+function currentProjectView() {
+  const params = new URLSearchParams(window.location.search);
+  // Session list links predating the switch only contain their filter query.
+  if (params.get("view") === "usage") return "usage";
+  return window.location.search ? "sessions" : "coordinator";
+}
+
 export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...props }: SessionsPageProps & {
   projectId: string | null;
   conversation: ReactNode;
@@ -18,11 +26,18 @@ export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...p
 }) {
   const projects = useProjects();
   const project = projects.projects.find(item => item.id === projectId);
-  const [list, setList] = useState(() => !!window.location.search);
-  const showList = (value: boolean) => {
+  const [requested, setView] = useState(currentProjectView);
+  const view = project?.archived && requested === "coordinator" ? "sessions" : requested;
+  useEffect(() => {
+    const restore = () => setView(currentProjectView());
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+  const show = (next: ReturnType<typeof currentProjectView>) => {
+    if (view === next) return;
     window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "",
-      projectPath(props.basePath, projectId) + (value ? "?view=sessions" : ""));
-    setList(value);
+      projectPath(props.basePath, projectId) + (next === "coordinator" ? "" : "?view=" + next));
+    setView(next);
   };
   const header = (
     <header className="sessions-heading projects-heading">
@@ -32,10 +47,11 @@ export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...p
       {project ? <ProjectTitle basePath={props.basePath} project={project} /> : <h1>Projects</h1>}
       <span className="spacer" />
       {!projects.loaded && projects.projects.length > 0 && <span role="status">Showing saved projects</span>}
-      {project && projects.loaded && !project.archived && (
+      {project && projects.loaded && (
         <div className="project-switch" role="group" aria-label="Project view">
-          <button aria-pressed={!list} onClick={() => showList(false)}>Coordinator</button>
-          <button aria-pressed={list} onClick={() => showList(true)}>Sessions <span>{project.sessions.length}</span></button>
+          {!project.archived && <button aria-pressed={view === "coordinator"} onClick={() => show("coordinator")}>Coordinator</button>}
+          <button aria-pressed={view === "sessions"} onClick={() => show("sessions")}>Sessions <span>{project.sessions.length}</span></button>
+          <button aria-pressed={view === "usage"} onClick={() => show("usage")}>Usage</button>
         </div>
       )}
       {!projectId && projects.loaded && (
@@ -53,7 +69,14 @@ export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...p
       {projects.error} <button className="link" onClick={projects.refresh}>Try again</button>
     </div>
   );
-  if (project && projects.loaded && (list || project.archived)) {
+  if (project && projects.loaded && view === "usage") {
+    return <section className="sessions-page" aria-label="Project usage">
+      {header}
+      {failure}
+      <ProjectUsagePage {...props} project={project} />
+    </section>;
+  }
+  if (project && projects.loaded && view === "sessions") {
     return <SessionsPage {...props} key={project.id} project={project}
       header={<>{header}{failure}<ProjectActions project={project} /></>} />;
   }
@@ -61,7 +84,7 @@ export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...p
     return <section className="sessions-page" aria-label="Project coordinator">
       {header}
       {failure}
-      <CoordinatorHome {...props} project={project} onOpenList={() => showList(true)} onLeave={onLeaveCoordinator}>
+      <CoordinatorHome {...props} project={project} onOpenList={() => show("sessions")} onLeave={onLeaveCoordinator}>
         {conversation}
       </CoordinatorHome>
     </section>;

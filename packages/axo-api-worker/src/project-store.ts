@@ -37,7 +37,21 @@ export class ProjectStore {
       "SELECT host_id, session_id FROM project_coordinators WHERE project_id=?", id).toArray()[0];
   }
 
-  private revision(): number {
+  /** One membership lookup per batch or fork family, including versions on other hosts. */
+  membersWithin(projectId: string, refs: ProjectRef[]): Set<string> {
+    const members = new Set<string>();
+    for (let start = 0; start < refs.length; start += 512) {
+      const keys = refs.slice(start, start + 512).map(({ hostId, sessionId }) => [hostId, sessionId]);
+      const rows = this.sql.exec<{ host_id: string; session_id: string }>(`
+        SELECT host_id, session_id FROM json_each(?) JOIN project_sessions
+        ON host_id=json_extract(value,'$[0]') AND session_id=json_extract(value,'$[1]') WHERE project_id=?`,
+        JSON.stringify(keys), projectId);
+      for (const row of rows) members.add(row.host_id + "/" + row.session_id);
+    }
+    return members;
+  }
+
+  revision(): number {
     return this.sql.exec<{ revision: number }>("SELECT revision FROM project_state").toArray()[0]?.revision ?? 0;
   }
 
