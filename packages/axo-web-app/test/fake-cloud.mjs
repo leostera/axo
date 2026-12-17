@@ -140,7 +140,11 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         }));
         if (op === "coordinate") projects.find(p => p.id === params.id).coordinator = params.sessions[0];
         if (op === "promote") projects.find(p => p.id === params.id).coordinator = params.sessions[0];
-        else if (op === "update") Object.assign(projects.find(p => p.id === params.id), params);
+        else if (op === "update") {
+          const current = projects.find(p => p.id === params.id);
+          Object.assign(current, params);
+          if (params.symbol === null) delete current.symbol;
+        }
         else {
           for (const project of projects) project.sessions = project.sessions.filter(s =>
             !params.sessions.some(ref => ref.hostId === s.hostId && ref.sessionId === s.sessionId));

@@ -1,13 +1,14 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project, ProjectRef, ProjectRequest, ProjectSnapshot } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
+import { ProjectIcon, ProjectIconPicker } from "./project-icons.tsx";
 import { projectSearch } from "./project-search.ts";
 import { followInApp, projectPath, type ProjectView } from "./route.ts";
 import { chatKey, chatTitle, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 import "./projects.css";
 
 type Mutation = Exclude<ProjectRequest, { op: "list" }>;
-type ProjectDetails = Pick<Project, "name" | "icon" | "instructions" | "pinned">;
+type ProjectDetails = Pick<Project, "name" | "icon" | "symbol" | "instructions" | "pinned">;
 type FormState =
   | { kind: "create"; sessions: ProjectRef[] }
   | { kind: "add"; project: Project };
@@ -50,10 +51,6 @@ export function projectRef({ host, session }: ChatMenuEntry): ProjectRef {
 }
 
 const key = (ref: ProjectRef) => ref.hostId + "/" + ref.sessionId;
-const icons = ["folder", "orbit", "bolt", "cube", "layers", "cloud"] as const;
-export function ProjectIcon({ icon, size = 16 }: { icon: Project["icon"]; size?: number }) {
-  return <span className={"project-symbol symbol-" + icon}><Icon name={icon} size={size} /></span>;
-}
 
 export function ProjectLink({ project, children, className }: { project: Project; children?: ReactNode; className?: string }) {
   const { open, activeId, href } = useProjects();
@@ -63,7 +60,7 @@ export function ProjectLink({ project, children, className }: { project: Project
       event.preventDefault();
       open(project.id);
     }}>
-    <ProjectIcon icon={project.icon} /><span className="project-link-name">{project.name}</span>{children}
+    <ProjectIcon project={project} /><span className="project-link-name">{project.name}</span>{children}
   </a>;
 }
 
@@ -96,7 +93,8 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
     create: () => setDialog({ kind: "create", sessions: [] }),
     save: async (project, details) => {
       if (!snapshot || pending) return false;
-      return workbench.updateProjects({ op: "update", id: project.id, revision: snapshot.revision, ...details });
+      return workbench.updateProjects({ op: "update", id: project.id, revision: snapshot.revision,
+        ...details, symbol: details.symbol ?? null });
     },
     add: project => setDialog({ kind: "add", project }),
     move: sessions => setDialog({ kind: "move", sessions }),
@@ -230,7 +228,7 @@ function MovePicker({ sessions, create, submit, snapshot }: {
       {matches.map(project => {
         const current = assigned.every(id => id === project.id);
         return <button key={project.id} disabled={pending || current} onClick={() => move(project.id)}>
-          <ProjectIcon icon={project.icon} /><span>{project.name}</span>{current && <Icon name="check" size={15} />}
+          <ProjectIcon project={project} /><span>{project.name}</span>{current && <Icon name="check" size={15} />}
         </button>;
       })}
       {!matches.length && <p>{query.trim() ? "No matching projects" : "No active projects yet"}</p>}
@@ -243,7 +241,8 @@ function MovePicker({ sessions, create, submit, snapshot }: {
 }
 
 function sameDetails(a: ProjectDetails, b: ProjectDetails) {
-  return a.name === b.name && a.icon === b.icon && a.instructions === b.instructions && a.pinned === b.pinned;
+  return a.name === b.name && a.icon === b.icon && a.symbol === b.symbol &&
+    a.instructions === b.instructions && a.pinned === b.pinned;
 }
 
 // Keep following account updates until editing begins. A remote rename must never
@@ -252,9 +251,9 @@ export function useProjectFields(project?: Project, onNameChange?: () => void) {
   const { projects } = useProjects();
   const guidance = useId();
   const [draft, setDraft] = useState<{ original?: Project; value: ProjectDetails } | null>(null);
-  const { name, icon, instructions, pinned }: ProjectDetails = draft?.value ?? project
+  const { name, icon, symbol, instructions, pinned }: ProjectDetails = draft?.value ?? project
     ?? { name: "", icon: "folder", instructions: "", pinned: true };
-  const details = { name: name.trim(), icon, instructions: instructions.trim(), pinned };
+  const details = { name: name.trim(), icon, symbol, instructions: instructions.trim(), pinned };
   const duplicate = projects.some(item => item.id !== project?.id && item.name.toLocaleLowerCase() === details.name.toLocaleLowerCase());
   const bytes = new TextEncoder().encode(details.instructions).length;
   const dirty = !!project && !!draft && !sameDetails(project, details);
@@ -262,7 +261,7 @@ export function useProjectFields(project?: Project, onNameChange?: () => void) {
   const valid = !!details.name && !duplicate && !conflict && bytes <= 15000;
 
   function change(patch: Partial<ProjectDetails>) {
-    const value = { name, icon, instructions, pinned, ...patch };
+    const value = { name, icon, symbol, instructions, pinned, ...patch };
     setDraft(project && sameDetails(project, value) ? null : { original: draft?.original ?? project, value });
   }
 
@@ -272,12 +271,9 @@ export function useProjectFields(project?: Project, onNameChange?: () => void) {
         onChange={event => { change({ name: event.target.value }); onNameChange?.(); }} />
     </label>
     {duplicate && <div role="alert">A project already has this name.</div>}
-    <div className="project-icons" role="group" aria-label="Project icon">
-      {icons.map(item => <button key={item} type="button" aria-label={item} title={item} aria-pressed={icon === item} onClick={() => change({ icon: item })}>
-        <ProjectIcon icon={item} size={18} />
-      </button>)}
+    <ProjectIconPicker icon={icon} symbol={symbol} onChange={({ icon, symbol }) => change({ icon, symbol })}>
       <label><input type="checkbox" checked={pinned} onChange={event => change({ pinned: event.target.checked })} />Pin to sidebar</label>
-    </div>
+    </ProjectIconPicker>
     <label>Project instructions
       <textarea rows={3} value={instructions} aria-describedby={guidance} maxLength={32768}
         placeholder="How should agents work on this project?" onChange={event => change({ instructions: event.target.value })} />

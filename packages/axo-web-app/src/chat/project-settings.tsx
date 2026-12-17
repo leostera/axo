@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { Project } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
-import { ProjectIcon, useProjectFields, useProjects } from "./projects.tsx";
+import { ProjectIcon } from "./project-icons.tsx";
+import { useProjectFields, useProjects } from "./projects.tsx";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
 import "./project-settings.css";
 
@@ -11,7 +12,7 @@ export function ProjectSettings({ project, onClose }: { project: Project; onClos
       <ShowSidebar />
       <button className="project-settings-back" title={project.name} aria-label="Back to project" onClick={onClose}>
         <Icon name="chevronLeft" size={15} />
-        <ProjectIcon icon={project.icon} />
+        <ProjectIcon project={project} />
         <span>{project.name}</span>
       </button>
       <h1>Project settings</h1>

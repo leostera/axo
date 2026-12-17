@@ -3,7 +3,7 @@ import {
 } from "@axo/protocol";
 
 export type ProjectOutcome = { result: ProjectSnapshot } | { error: { code: number; message: string } };
-type Metadata = Omit<Project, "sessions" | "coordinator">;
+type Metadata = Omit<Project, "sessions" | "coordinator" | "symbol">;
 type Change = Exclude<ProjectRequest, { op: "list" }>;
 
 // Keep the complete directory well under the 16 MiB fragmented reply limit, including
@@ -24,6 +24,9 @@ export class ProjectStore {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS project_state (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), revision INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name_key TEXT UNIQUE NOT NULL, metadata TEXT NOT NULL)");
+    // Older workers return metadata verbatim. Keep it readable by strict clients after a rollback.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS project_symbols (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, symbol TEXT NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_sessions (
       host_id TEXT NOT NULL, session_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
       PRIMARY KEY(host_id, session_id))`);
@@ -62,9 +65,10 @@ export class ProjectStore {
 
   list(): ProjectSnapshot {
     const projects = new Map<string, Project>();
-    for (const { metadata } of this.sql.exec<{ metadata: string }>("SELECT metadata FROM projects ORDER BY rowid DESC")) {
+    for (const { metadata, symbol } of this.sql.exec<{ metadata: string; symbol: string | null }>(`
+      SELECT metadata, symbol FROM projects LEFT JOIN project_symbols ON projects.id=project_id ORDER BY projects.rowid DESC`)) {
       const record = JSON.parse(metadata) as Metadata;
-      projects.set(record.id, { ...record, sessions: [] });
+      projects.set(record.id, { ...record, ...(symbol === null ? {} : { symbol }), sessions: [] });
     }
     for (const ref of this.sql.exec<{ host_id: string; session_id: string; project_id: string }>(
       "SELECT host_id, session_id, project_id FROM project_sessions ORDER BY rowid")) {
@@ -89,6 +93,7 @@ export class ProjectStore {
         return rejected("This account has reached the project session limit.");
 
       let metadata: Metadata | undefined;
+      let symbol: string | null | undefined;
       switch (change.op) {
         case "create": {
           if (current) return rejected("This project already exists.");
@@ -96,12 +101,15 @@ export class ProjectStore {
             return rejected("This account has reached the project limit.");
           const { id, name, icon, instructions, pinned } = change;
           metadata = { id, name, icon, instructions, pinned, archived: false };
+          symbol = change.symbol;
           break;
         }
         case "update": {
           if (!current) return rejected("Project not found.");
-          const { op, revision, ...patch } = change;
+          const { op, revision, symbol: replacement, ...patch } = change;
           metadata = { ...current, ...patch };
+          // Older clients can change the icon or send the same fallback with a rename.
+          symbol = replacement === undefined && metadata.icon !== current.icon ? null : replacement;
           break;
         }
         case "coordinate":
@@ -125,6 +133,8 @@ export class ProjectStore {
       if (metadata) {
         const message = this.save(metadata);
         if (message) return rejected(message);
+        if (symbol === null) this.sql.exec("DELETE FROM project_symbols WHERE project_id=?", metadata.id);
+        else if (symbol !== undefined) this.sql.exec("INSERT OR REPLACE INTO project_symbols VALUES(?, ?)", metadata.id, symbol);
       }
       // Promotion changes only the role. Keep both sessions and their original membership order.
       if ("sessions" in change && change.op !== "promote" && change.sessions.length) this.move(id, change.sessions);

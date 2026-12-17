@@ -6,6 +6,8 @@ import {
   chainAtResultSchema,
   hostSyncResultSchema,
   PROJECTS_METHOD,
+  PROJECTS_V2_METHOD,
+  LEGACY_PROJECTS_METHOD,
   PROJECT_USAGE_METHOD,
   projectUsageResultSchema,
   type BranchEntry,
@@ -803,6 +805,58 @@ test("a cut past the limit of kept records fails the call, deletes nothing, and 
 const projects = (peer: Peer, request: unknown = { op: "list" }) => call(peer, PROJECTS_METHOD, request, projectSnapshotSchema);
 const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
   op: "create", id: crypto.randomUUID(), name, icon: "orbit", instructions: "Run tests locally", pinned: true, sessions, revision,
+});
+
+test("project symbols survive edits and stay out of older replies and project metadata", async t => {
+  const { h, session, host, transcript } = await fixture(t);
+  const clientId = "tab-" + crypto.randomUUID();
+  const web = await Peer.connectClient(h.url, clientId, session.headers);
+  t.after(() => web.close());
+  await call(web, "axo.client.hello", { protocolVersion: 3, clientId });
+  const create = { ...newProject([]), symbol: "database" };
+  const { id } = create;
+  const update = { op: "update", id };
+  const older = (method: string, params: unknown) => call(web, method, params, projectSnapshotSchema);
+
+  for (const method of [LEGACY_PROJECTS_METHOD, PROJECTS_V2_METHOD]) {
+    const rejected = await web.call(method, create);
+    assert.ok("error" in rejected && rejected.error.code === -32602);
+  }
+  const created = await projects(web, create);
+  assert.equal(created.projects[0]?.symbol, "database");
+  for (const method of [LEGACY_PROJECTS_METHOD, PROJECTS_V2_METHOD]) {
+    const rejected = await web.call(method, { ...update, revision: 1, symbol: null });
+    assert.ok("error" in rejected && rejected.error.code === -32602);
+  }
+  for (const symbol of ["unknown icon", "🚀🚀"]) {
+    const rejected = await web.call(PROJECTS_METHOD, { ...update, revision: 1, symbol });
+    assert.ok("error" in rejected && rejected.error.code === -32602);
+  }
+
+  const scope = { hostId: host.hostId, sessionId: transcript.sessionId };
+  const v2 = await older(PROJECTS_V2_METHOD, { op: "coordinate", id, sessions: [scope], revision: 1 });
+  assert.deepEqual(v2.projects[0]?.coordinator, scope);
+  assert.equal(v2.projects[0]?.symbol, undefined);
+  const v1 = await older(LEGACY_PROJECTS_METHOD, { ...update, revision: 2, name: "Renamed", icon: create.icon });
+  assert.equal(v1.projects[0]?.icon, create.icon);
+  assert.equal(v1.projects[0]?.symbol, undefined);
+  assert.equal(v1.projects[0]?.coordinator, undefined);
+  assert.equal((await projects(web)).projects[0]?.symbol, "database");
+
+  const changed = await projects(web, { ...update, revision: 3, icon: "cube", symbol: "👩🏽‍💻" });
+  assert.equal(changed.projects[0]?.symbol, "👩🏽‍💻");
+  const [row] = objectRows<{ metadata: string }>(h, "AxoAccountDirectory", "SELECT metadata FROM projects");
+  assert.ok(!("symbol" in JSON.parse(row.metadata)), "a rolled-back worker can return metadata verbatim");
+  const unpinned = await projects(web, { ...update, revision: 4, pinned: false });
+  assert.equal(unpinned.projects[0]?.symbol, "👩🏽‍💻");
+  const cleared = await projects(web, { ...update, revision: 5, symbol: null });
+  assert.equal(cleared.projects[0]?.symbol, undefined);
+  assert.equal(cleared.projects[0]?.icon, "cube");
+  const restored = await projects(web, { ...update, revision: 6, symbol: "star" });
+  assert.equal(restored.projects[0]?.symbol, "star");
+  const fallback = await older(PROJECTS_V2_METHOD, { ...update, revision: 7, icon: "cloud" });
+  assert.equal(fallback.projects[0]?.icon, "cloud");
+  assert.deepEqual(await projects(web), fallback, "changing the fallback in an older tab clears the symbol");
 });
 
 test("project usage counts shared history once for siblings, nested forks and replaced parents", () => {

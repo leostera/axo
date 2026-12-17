@@ -1,9 +1,17 @@
 .project-symbol { display: inline-flex; flex: none; color: var(--secondary); }
-.symbol-bolt { color: light-dark(#1669db, #75b4ff); }
-.symbol-orbit { color: light-dark(#6953d7, #aa9afa); }
-.symbol-layers { color: light-dark(#bf5e22, #f2a56e); }
-.symbol-cube { color: light-dark(#008671, #52c7b0); }
-.symbol-cloud { color: light-dark(#3376af, #79baec); }
+.symbol-bolt, .symbol-code, .symbol-network, .symbol-mail, .symbol-book { color: light-dark(#1669db, #75b4ff); }
+.symbol-orbit, .symbol-cpu, .symbol-moon, .symbol-flask, .symbol-waveform { color: light-dark(#6953d7, #aa9afa); }
+.symbol-layers, .symbol-branch, .symbol-plug, .symbol-pencil, .symbol-rocket { color: light-dark(#bf5e22, #f2a56e); }
+.symbol-cube, .symbol-database, .symbol-shield, .symbol-checklist, .symbol-chat { color: light-dark(#008671, #52c7b0); }
+.symbol-cloud, .symbol-globe, .symbol-chart, .symbol-camera { color: light-dark(#3376af, #79baec); }
+.symbol-terminal, .symbol-wrench { color: var(--text); }
+.symbol-star, .symbol-sparkles { color: light-dark(#ad7309, #ffca5b); }
+.symbol-video { color: light-dark(#bd366e, #fc92bb); }
+.project-symbol.symbol-emoji {
+  box-sizing: content-box;
+  align-items: center; justify-content: center; width: 1em; height: 1em; line-height: 1;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", emoji, sans-serif;
+}
 .project-link-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pinned-project { position: relative; }
 .pinned-project-link {
@@ -60,11 +68,34 @@ dialog.project-dialog {
 .project-dialog .project-guidance { margin-top: -6px; }
 .project-dialog button, .project-icons button { border: 0; background: none; }
 .project-dialog button:disabled { opacity: .55; }
-.project-icons { gap: 4px; flex-wrap: wrap; }
+.project-icons { gap: 4px; flex-wrap: wrap; container: icon-picker / inline-size; }
 .project-icons button { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; }
 .project-icons button[aria-pressed="true"] { background: var(--fill); box-shadow: inset 0 0 0 1px var(--separator); }
 .project-icons label { display: flex; gap: 6px; align-items: center; margin-left: auto; font-size: 12.5px; }
-.project-icons input { margin: 0; accent-color: var(--blue); }
+.project-icons input[type="checkbox"] { margin: 0; accent-color: var(--blue); }
+.project-icons .project-icons-more {
+  width: 48px; display: flex; justify-content: center; gap: 3px; color: var(--secondary);
+}
+.project-icons-more[aria-expanded="true"] { background: var(--fill); }
+.project-icons-more[aria-expanded="true"] > svg:last-child { transform: rotate(180deg); }
+.project-icon-options {
+  flex: 0 0 100%; min-width: 0; display: grid; gap: 9px; margin-top: 6px;
+  border-block: 1px solid var(--separator); padding: 10px 0 14px;
+}
+.project-icon-options > [role="group"] {
+  display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 2px;
+}
+.project-icon-options button { width: 100%; height: 35px; padding: 0; }
+.project-icon-options input[aria-invalid="true"] { outline: 1px solid var(--red); }
+.project-icon-options [role="alert"] { font-size: 12.5px; }
+@container icon-picker (min-width: 570px) {
+  .project-icon-options { grid-template-columns: 1fr 1fr; gap: 3px 24px; }
+  .project-icon-options > :first-child { grid-row: span 2; }
+  .project-icon-options [role="alert"] { grid-column: 2; }
+}
+@container icon-picker (max-width: 300px) {
+  .project-icons > button:not(.project-icons-more) { flex: 1; min-width: 24px; padding: 0; }
+}
 .project-pick-heading { border-top: 1px solid var(--separator); padding-top: 14px; }
 .project-pick-heading strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-weight: 550; }
 .project-pick-heading button { white-space: nowrap; }

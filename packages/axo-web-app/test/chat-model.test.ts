@@ -1057,7 +1057,7 @@ test("projects: cached names are inert, then account hello replaces them before 
   const storage = cacheStorage();
   const cache = new ChatCache("one", storage);
   const account = new FakeAccount();
-  const project = projectFixture();
+  const project = { ...projectFixture(), symbol: "👩🏽‍💻" };
   const coordinator = project.sessions[0];
   cache.write({
     listing: { ...account.hello, sessions: [clientSession(1), clientSession(2)] },

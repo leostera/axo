@@ -198,7 +198,7 @@ class FakeCloud {
       if (request.method === "axo.client.projects.usage" && !host) {
         return reply({ revision: 1, rows: [{ hostId, sessionId: sid(1), inherited: 0, usage: null }] });
       }
-      if (request.method === "axo.client.projects.v2" && !host) return reply({ revision: 1, projects: [] });
+      if (request.method === "axo.client.projects.v3" && !host) return reply({ revision: 1, projects: [] });
     };
     this.sockets.push(socket);
     return socket;
@@ -234,7 +234,7 @@ test("the account directory is available while a direct host hello is still wait
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(connected, false);
   assert.deepEqual(await early, { revision: 1, projects: [] });
-  assert.equal(cloud.account().sent.at(-1).method, "axo.client.projects.v2");
+  assert.equal(cloud.account().sent.at(-1).method, "axo.client.projects.v3");
   releaseHost();
   await opening;
   assert.equal(cloud.account().sent.length, 2);

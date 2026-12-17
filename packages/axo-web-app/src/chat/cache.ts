@@ -39,8 +39,8 @@ const memberKey = (ref: ProjectRef) => ref.hostId + "/" + ref.sessionId;
 /** Only reference sessions in this exact sorted, bounded listing. */
 function projectPreviews(projects: Project[], listing: ClientHello) {
   const offsets = new Map(listing.sessions.map((session, i) => [memberKey(session), i]));
-  return projects.map(({ id, name, icon, pinned, archived, sessions, coordinator }) => ({
-    id, name, icon, pinned, archived,
+  return projects.map(({ id, name, icon, symbol, pinned, archived, sessions, coordinator }) => ({
+    id, name, icon, symbol, pinned, archived,
     sessions: sessions.flatMap(ref => offsets.get(memberKey(ref)) ?? []),
     coordinator: coordinator && offsets.get(memberKey(coordinator)),
   }));

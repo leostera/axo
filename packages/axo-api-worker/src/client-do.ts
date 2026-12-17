@@ -7,7 +7,7 @@ import { json } from "./auth/account-access";
 import { leaseFrom, signInLeaseMs, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
 import {
   CLIENT_METHODS,
-  PROJECTS_METHOD, LEGACY_PROJECTS_METHOD,
+  PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD,
   PROJECTS_CHANGED,
   PROJECT_USAGE_METHOD,
   projectUsageRequestSchema,
@@ -90,7 +90,10 @@ function peerHostOf(clientId: string): string | null {
 }
 
 /** What a protocol 3 client asks of its account socket (RFD0032). */
-const PROTOCOL_3_METHODS = new Set<string>([CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost, PROJECTS_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD]);
+const PROTOCOL_3_METHODS = new Set<string>([
+  CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost,
+  PROJECTS_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD,
+]);
 
 /** Frames a client may send per second; acknowledgements count. */
 const FRAMES_PER_SECOND = 60;
@@ -504,19 +507,25 @@ export class AxoClientDO extends DurableObject<Env> {
           return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message) : success(id, outcome.result);
         }
         case LEGACY_PROJECTS_METHOD:
+        case PROJECTS_V2_METHOD:
         case PROJECTS_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session") return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage projects");
           const params = projectRequestSchema.safeParse(call.params);
           const legacy = call.method === LEGACY_PROJECTS_METHOD;
-          if (!params.success || call.id === undefined || (legacy && (params.data.op === "coordinate" || params.data.op === "promote")))
+          const supportsSymbols = call.method === PROJECTS_METHOD;
+          if (!params.success || call.id === undefined || (!supportsSymbols && "symbol" in params.data)
+            || (legacy && (params.data.op === "coordinate" || params.data.op === "promote")))
             return failure(id, -32602, "Invalid project request");
           peer.projects = true;
           socket.serializeAttachment(peer);
           const outcome = await this.account().projectRequest(params.data, peer.signIn)
             .catch((): ProjectOutcome => ({ error: { code: -32004, message: "Could not confirm the project state. Refresh projects." } }));
           if ("error" in outcome) return failure(id, outcome.error.code, outcome.error.message);
-          // An older open tab strictly validates the project shape.
-          if (legacy) for (const project of outcome.result.projects) delete project.coordinator;
+          // Older tabs strictly validate the project shape for their method.
+          if (!supportsSymbols) for (const project of outcome.result.projects) {
+            delete project.symbol;
+            if (legacy) delete project.coordinator;
+          }
           return success(id, outcome.result);
         }
         case BRANCH_METHOD: {

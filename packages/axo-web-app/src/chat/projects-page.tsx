@@ -7,7 +7,8 @@ import { ProjectCog, ProjectWorkspace, WorkspaceControls } from "./project-works
 import { ShowSidebar } from "./sidebar-toggle.tsx";
 import { ProjectUsagePage } from "./project-usage.tsx";
 import { projectSearch } from "./project-search.ts";
-import { ProjectIcon, ProjectLink, projectRef, useProjects } from "./projects.tsx";
+import { ProjectIcon } from "./project-icons.tsx";
+import { ProjectLink, projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath, type Directory } from "./route.ts";
 import { SessionsPage, useListQuery, type SessionsPageProps } from "./sessions-page.tsx";
 import { rowOrderTitles, sessionActivity } from "./sidebar.ts";
@@ -50,7 +51,7 @@ export function ProjectsPage({ route, conversation, onLeaveCoordinator, ...props
           projects.open(null);
         }}><Icon name="chevronLeft" size={15} /><span>Projects</span></a>
           : <button className="plain-icon-button" aria-label="Back to project" onClick={back}><Icon name="chevronLeft" size={17} /></button>}
-        <h1 title={project.name}><ProjectIcon icon={project.icon} size={17} /><span>{project.name}</span></h1>
+        <h1 title={project.name}><ProjectIcon project={project} size={17} /><span>{project.name}</span></h1>
         <span className="project-subpage">{view === "usage" ? "Usage" : "Sessions"}</span>
         <span className="spacer" />
         {view === "sessions" && <button className="plain-icon-button" title="Usage" aria-label="Usage"
@@ -266,7 +267,7 @@ function ProjectList({ workbench, asking, basePath }: SessionsPageProps) {
                 rememberScroll();
                 projects.open(project.id);
               }}>
-                <span className="projects-name"><ProjectIcon icon={project.icon} size={17} /><span title={project.name}>{project.name}</span></span>
+                <span className="projects-name"><ProjectIcon project={project} size={17} /><span title={project.name}>{project.name}</span></span>
                 <span className="projects-latest" title={totals?.latest}>{totals?.latest || "—"}</span>
                 <span className="projects-stats">
                   <span className="projects-count">{count}<span> {count === 1 ? "session" : "sessions"}</span></span>

@@ -38,6 +38,63 @@ async function fixture({ extraProject, projectUsage, extraSessions = [] } = {}) 
   return { app, cloud, page, base };
 }
 
+test("project icons and custom emoji follow the project through settings, tabs and reloads", options, async () => {
+  const { app, cloud, page, base } = await fixture();
+  const more = scope => button(scope, "More icons and emoji");
+  try {
+    await page.goto(base + "/projects/");
+    await button(page, "New project").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Project name").fill("KeystoneDB");
+    await more(dialog).click();
+    await capture(page, "icons-create");
+    await button(dialog, "database").click();
+    await button(dialog, "Create project").click();
+    await page.locator(".conversation-project .symbol-database").waitFor();
+    const project = cloud.projectState.projects.find(p => p.name === "KeystoneDB");
+    assert.equal(project.symbol, "database");
+    const other = await app.browser.newPage();
+    await other.goto(base + "/projects/");
+    await other.locator(".pinned-project-link .symbol-database").waitFor();
+    await button(page, "Project settings").click();
+    const settings = page.getByRole("form", { name: "Project settings" });
+    const save = button(settings, "Save changes");
+    await more(settings).click();
+    await capture(page, "icons-settings");
+    await button(settings, "🦀").click();
+    await button(settings, "Discard changes").click();
+    await more(settings).locator(".symbol-database").waitFor();
+    await more(settings).click();
+    const emoji = settings.getByLabel("Custom emoji");
+    for (const invalid of ["hello", "🚀🪐"]) {
+      await emoji.fill(invalid);
+      await settings.getByText("Use a single emoji.").waitFor();
+      assert.equal(await settings.evaluate(form => form.checkValidity()), false);
+    }
+    await emoji.fill("🇦🇷");
+    await button(settings, "Discard changes").click();
+    assert.equal(await emoji.inputValue(), "");
+    await emoji.fill("👩🏽‍💻");
+    await emoji.press("Enter");
+    assert.equal(project.symbol, "database");
+    await save.click();
+    await other.locator(".pinned-project-link .symbol-emoji").filter({ hasText: "👩🏽‍💻" }).waitFor();
+    assert.equal(project.symbol, "👩🏽‍💻");
+    await page.reload();
+    await more(settings).locator(".symbol-emoji").waitFor();
+    await page.setViewportSize({ width: 360, height: 780 });
+    await more(settings).click();
+    await capture(page, "icons-phone");
+    assert.ok(await settings.evaluate(form => form.scrollWidth <= form.clientWidth));
+    await emoji.press("Escape");
+    await button(settings, "bolt").click();
+    await save.click();
+    await other.locator(".pinned-project-link .symbol-bolt").waitFor();
+    assert.equal(project.symbol, undefined);
+    assert.equal(project.icon, "bolt");
+  } finally { await app.close(); }
+});
+
 test("projects keep sessions on their own hosts, sync pins and edits, archive without closing chats", options, async () => {
   const { app, cloud, page, base } = await fixture();
   const errors = [];
