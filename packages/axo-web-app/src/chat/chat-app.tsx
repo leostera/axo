@@ -6,7 +6,8 @@ import { Conversation } from "./conversation.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
 import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
-import { ChatList, ChatListSettings, MarkAllRead, type ChatRowAction } from "./chat-list.tsx";
+import { ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
+import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
@@ -283,6 +284,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const infoVisible = !sessionsOpen && (wide ? infoOpen : layer === "info");
   const questions = workbench.questions();
   const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
+  const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
   const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
 
   return (
@@ -312,7 +314,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             failure={workbench.hostsPhase === "failed" ? workbench.failure : null}
             openHostId={workbench.openHostId}
             selectedSessionId={sessionsOpen ? null : selectedSessionId}
-            askingKey={askingKey}
+            asking={asking}
             onSelect={handleSelectChat}
             onAction={handleAction}
             onNewChat={handleNewChat}
@@ -325,7 +327,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
           {sessionsOpen ? (
-            <SessionsPage workbench={workbench} basePath={basePath} askingKey={askingKey} wide={wide}
+            <SessionsPage workbench={workbench} basePath={basePath} asking={asking} wide={wide}
               onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
           ) : (
             <Conversation workbench={workbench} dictation={dictation} wide={wide} visible={!settings && !sheet && (wide || layer === "conversation")}
@@ -339,7 +341,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             aria-label={layer === "account" ? "Chats" : "Conversation"} />
         ) : null}
         <div className="layer layer-info" inert={!infoVisible}>
-          {infoVisible ? <InfoPanel workbench={workbench} onClose={toggleInfo} /> : null}
+          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} onClose={toggleInfo} /> : null}
         </div>
         {!wide && layer === "info" ? (
           <button className="layer-edge info-edge" onClick={() => show("conversation")} aria-label="Conversation" />
@@ -347,7 +349,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
       </div>
       {action ? <ChatActionDialog workbench={workbench} action={action} onClose={() => setAction(null)} /> : null}
       {sheet === "search" ? (
-        <SearchSheet workbench={workbench} onClose={() => setSheet(null)} onChoose={(hostId, sessionId) => {
+        <SearchSheet workbench={workbench} asking={asking} onClose={() => setSheet(null)} onChoose={(hostId, sessionId) => {
           setSheet(null);
           handleSelectChat(hostId, sessionId);
         }} />
@@ -371,7 +373,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 // MARK: - Chats
 
 const ChatsPanel = memo(function ChatsPanel({
-  workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, askingKey, navigationEnabled,
+  workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, navigationEnabled,
   onSelect, onAction, onNewChat, profile, onAccount, onApps, onSearch, onSettings, sessionsOpen, sessionsHref, onShowAll,
 }: {
   navigationEnabled: boolean;
@@ -385,7 +387,7 @@ const ChatsPanel = memo(function ChatsPanel({
   failure: string | null;
   openHostId: string | null;
   selectedSessionId: string | null;
-  askingKey: string;
+  asking: ReadonlySet<string>;
   onSelect: (hostId: string, sessionId: string) => void;
   onAction: (action: ChatRowAction) => void;
   onNewChat: () => void;
@@ -397,7 +399,6 @@ const ChatsPanel = memo(function ChatsPanel({
 }) {
   // With more than one Mac, each chat says which it is on.
   const manyHosts = hostsCount > 1;
-  const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
   const openChat = useMemo(
     () => selectedSessionId ? entries.find(entry => entry.host.hostId === openHostId && entry.session.sessionId === selectedSessionId) ?? null : null,
     [entries, openHostId, selectedSessionId],
@@ -602,9 +603,7 @@ function AccountPanel({ workbench, profile, onOpenMac, onShowChats, onPair, onAp
 
 // MARK: - Info
 
-const statusNames = { starting: "Starting", ready: "Ready", working: "Working", needsAttention: "Needs you", unavailable: "Unavailable" } as const;
-
-function InfoPanel({ workbench, onClose }: { workbench: ChatWorkbench; onClose: () => void }) {
+function InfoPanel({ workbench, asking, onClose }: { workbench: ChatWorkbench; asking: ReadonlySet<string>; onClose: () => void }) {
   const host = workbench.openHost;
   const session = workbench.selectedSession;
   const chat = session ? workbench.peekChat(session.sessionId) : null;
@@ -615,6 +614,7 @@ function InfoPanel({ workbench, onClose }: { workbench: ChatWorkbench; onClose: 
   const updated = session ? lastActivity(session) || Number.NaN : Number.NaN;
   const [confirmingRestart, setConfirmingRestart] = useState(false);
   const restarting = Boolean(chat?.restarting);
+  const activity = host && session ? sessionActivity({ host, session }, asking) : null;
   const runs = runtimeLabel(session?.pi);
   return (
     <aside className="panel info-panel" aria-label="Chat info">
@@ -624,12 +624,14 @@ function InfoPanel({ workbench, onClose }: { workbench: ChatWorkbench; onClose: 
         <button className="circle-button" onClick={onClose} aria-label="Close chat info"><Icon name="close" size={16} /></button>
       </header>
       <div className="panel-scroll">
-        <AxoMascot className="info-mascot" loading={session?.status === "working"} />
+        <AxoMascot className="info-mascot" loading={Boolean(activity?.working && !restarting)} />
         <h2 className="info-title">{[session?.emoji, chatTitle(session)].filter(Boolean).join(" ")}</h2>
         <p className="info-subtitle">{subtitle}</p>
-        {session && host ? (
+        {session && host && activity ? (
           <dl className="facts">
-            <div><dt>Status</dt><dd>{restarting ? "Restarting…" : session.status ? statusNames[session.status] : "Unknown"}</dd></div>
+            <div><dt>Status</dt><dd className="info-status">
+              {restarting ? "Restarting…" : <><SessionMarker activity={activity} />{sessionStatusNames[activity.status]}</>}
+            </dd></div>
             {runs ? <div><dt>Model</dt><dd>{runs}</dd></div> : null}
             <div><dt>Mac</dt><dd>{host.label}, {host.status === "online" ? "online" : "offline"}</dd></div>
             {session.folderName ? <div><dt>Folder</dt><dd>{session.folderName}</dd></div> : null}
@@ -867,7 +869,8 @@ function SettingsSheet({ profile, appearance, onAppearance, onClose, onSignOut, 
 }
 
 /** Find a chat by its title or folder across computers. */
-function SearchSheet({ workbench, onClose, onChoose }: {
+function SearchSheet({ workbench, asking, onClose, onChoose }: {
+  asking: ReadonlySet<string>;
   workbench: ChatWorkbench;
   onClose: () => void;
   onChoose: (hostId: string, sessionId: string) => void;
@@ -878,6 +881,7 @@ function SearchSheet({ workbench, onClose, onChoose }: {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const words = query.trim().toLocaleLowerCase();
+  const { seen } = useChatListStore();
   const chats = workbench.recentChats;
   const matches = useMemo(() => words ? chats.filter(({ session }) =>
     chatTitle(session).toLocaleLowerCase().includes(words) || session.folderName?.toLocaleLowerCase().includes(words))
@@ -929,7 +933,9 @@ function SearchSheet({ workbench, onClose, onChoose }: {
             return (
               <button key={chatKey(entry)} id={`chat-match-${position}`} className="search-result" title={`${title} — ${detail}`}
                 aria-current={position === index ? "true" : undefined} onClick={() => onChoose(host.hostId, session.sessionId)}>
-                <Icon name="chat" size={16} />
+                <span className="search-marker">
+                  <SessionMarker activity={sessionActivity(entry, asking)} unread={seen.isUnseen(entry)} fallback={<Icon name="chat" size={16} />} />
+                </span>
                 <span className="search-result-copy">
                   <span>{title}</span>
                   <small>{detail}</small>

@@ -164,11 +164,6 @@ button:disabled { cursor: default; }
 .chat-section.first { margin-top: 4px; }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 2px; padding: 0 10px; color: var(--secondary); font-size: 12px; font-weight: 600; }
 .chat-row-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; }
-.status-dot.working { background: var(--orange); animation: breathe 1.6s ease-in-out infinite; }
-.status-dot.attention { width: 8px; height: 8px; background: var(--red); }
-.status-unavailable { color: var(--secondary); }
-@keyframes breathe { 50% { opacity: 0.35; } }
 .panel-note { margin: 8px 10px; color: var(--secondary); font-size: 14px; line-height: 1.4; }
 .panel-note.centered { text-align: center; }
 .panel-warning { margin: 8px 10px; color: var(--orange); font-size: 12px; }
@@ -476,10 +471,10 @@ button:disabled { cursor: default; }
 .chat-list { position: relative; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 
 .chat-row {
-  display: flex; width: 100%; height: var(--chat-row-height); align-items: center; gap: 6px; padding: 0 10px;
+  display: flex; width: 100%; height: var(--chat-row-height); align-items: center; gap: 7px; padding: 0 10px 0 4px;
   border: 0; border-radius: 10px; background: transparent; font-size: 15px; text-align: left;
 }
-.chat-row-age { flex: none; min-width: 2em; color: var(--tertiary); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
+.chat-row-age { flex: none; min-width: 2.2em; color: var(--tertiary); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
 
 /* Groups: Pinned, Active, Earlier, as the Mac's sidebar has them. */
 .chat-group-title { display: flex; align-items: center; gap: 4px; margin: 0; padding: 0 10px 5px; border: 0; background: none; color: var(--secondary); font-size: 13px; font-weight: 500; text-align: left; }
@@ -494,22 +489,26 @@ button:disabled { cursor: default; }
 .chat-row-wrap:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .chat-row-wrap.selected { background: color-mix(in srgb, var(--text) 8%, transparent); }
 .chat-row-wrap .chat-row { width: auto; min-width: 0; flex: 1; }
-.chat-row-pin { width: 28px; height: 28px; flex: none; color: var(--secondary); }
-.chat-row-wrap.pinned .chat-row-pin { order: -1; margin-left: 2px; }
-.chat-row-wrap.pinned .chat-row { padding-left: 6px; }
-/* For unpinned rows the pin takes the timestamp's place on hover or keyboard focus. */
-.chat-row-wrap:not(.pinned) .chat-row-pin { position: absolute; right: 6px; opacity: 0; }
+/* The group already identifies pinned rows. Keep a single marker beside each title. */
+.chat-row-marker, .search-marker { display: grid; place-items: center; flex: none; width: 14px; }
+.search-marker { width: 16px; color: var(--tertiary); }
+.info-status { display: inline-flex; align-items: center; gap: 6px; }
+.status-unavailable { color: var(--secondary); }
+.status-dot, .session-spinner { color: var(--secondary); }
+[data-tone="attention"] { color: var(--red); }
+[data-tone="unread"] { color: var(--blue); }
+.status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.chat-row-pin { position: absolute; right: 6px; width: 28px; height: 28px; color: var(--secondary); opacity: 0; }
 @media (hover: none) {
-  .chat-row-wrap:not(.pinned) .chat-row-pin { pointer-events: none; }
+  .chat-row-pin { pointer-events: none; }
 }
 @media (hover: hover) {
-  .chat-row-wrap:not(.pinned):hover .chat-row-pin { opacity: 1; }
-  .chat-row-wrap:not(.pinned):hover .chat-row-age { opacity: 0; }
+  .chat-row-wrap:hover .chat-row-pin { opacity: 1; }
+  .chat-row-wrap:hover .chat-row-age { opacity: 0; }
 }
-.chat-row-wrap:not(.pinned) .chat-row-pin:focus-visible { opacity: 1; pointer-events: auto; }
-.chat-row-wrap:not(.pinned):has(.chat-row-pin:focus-visible) .chat-row-age { opacity: 0; }
+.chat-row-pin:focus-visible { opacity: 1; pointer-events: auto; }
+.chat-row-wrap:has(.chat-row-pin:focus-visible) .chat-row-age { opacity: 0; }
 .chat-row-name.unseen { font-weight: 600; }
-.unseen-dot { width: 6px; height: 6px; flex: none; margin-left: -8px; margin-right: -4px; border-radius: 50%; background: var(--blue); }
 .chat-show-more { display: flex; flex: none; align-items: center; gap: 4px; text-decoration: none; width: 100%; height: var(--chat-row-height); padding: 0 10px; border: 0; border-radius: 10px; background: none; color: var(--secondary); font-size: 13px; text-align: left; }
 .chat-show-more:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .context-menu { position: fixed; inset: auto; margin: 0; color: var(--text); max-height: calc(100dvh - 16px); min-width: 182px; padding: 5px; border: 0.5px solid var(--separator); border-radius: 12px;
@@ -520,6 +519,11 @@ button:disabled { cursor: default; }
 
 .spinner { display: block; width: 16px; height: 16px; flex: none; border: 2px solid var(--fill-strong); border-top-color: var(--secondary); border-radius: 50%; animation: spin .8s linear infinite; }
 .spinner.inverse { border-color: color-mix(in srgb, var(--bg) 35%, transparent); border-top-color: var(--bg); }
+.spinner.session-spinner {
+  width: 12px; height: 12px; border-color: color-mix(in srgb, currentColor 24%, transparent);
+  border-top-color: currentColor; border-left-color: currentColor;
+}
+@media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .host-trouble { padding: 6px 12px; border-radius: 999px; color: var(--orange); background: color-mix(in srgb, var(--bg) 55%, transparent); backdrop-filter: blur(20px); font-size: 12px; font-weight: 500; white-space: nowrap; }
@@ -816,7 +820,6 @@ button.grouped-row:hover { background: var(--fill); }
   .account-button { min-height: 35px; }
   .chat-section { margin-top: 14px; }
   .section-title { padding: 0 8px; font-size: 12px; font-weight: 500; }
-  .status-dot { width: 6px; height: 6px; }
   .panel-note, .panel-empty p { font-size: 12px; }
   .profile { gap: 10px; padding: 4px 8px 16px; }
   .avatar { width: 38px; height: 38px; font-size: 14px; }
@@ -878,8 +881,7 @@ button.grouped-row:hover { background: var(--fill); }
   .sheet-header h2 { font-size: 14px; }
   .sheet-note { font-size: 11px; }
   .chat-list-area { --chat-row-height: 32px; }
-  .chat-row { padding: 0 10px 0 12px; border-radius: 7px; font-size: 13px; }
-  .unseen-dot { margin-left: -10px; margin-right: -2px; }
+  .chat-row { border-radius: 7px; font-size: 13px; }
   .chat-group-title { padding: 0 12px 6px; font-size: 12px; }
   .chat-group-rule { margin: 5px 10px; }
   .chat-row-wrap { border-radius: 7px; }
@@ -974,11 +976,11 @@ dialog.chat-action {
 @media (hover: hover) {
   .search-result:not([aria-current]):hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
 }
-.search-result > .icon, .search-age { color: var(--tertiary); }
+
 .search-result-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
 .search-result-copy > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-result-copy small { color: var(--secondary); font-size: 12px; line-height: 16px; }
-.search-age { font-size: 12px; font-variant-numeric: tabular-nums; }
+.search-age { color: var(--tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .search-empty { display: grid; gap: 6px; padding: 48px 12px; color: var(--secondary); font-size: 13px; text-align: center; }
 .search-empty strong { color: var(--text); font-size: 15px; font-weight: 600; }
 .search-footer { height: 40px; justify-content: space-between; border-top: 1px solid var(--separator); font-size: 12px; }

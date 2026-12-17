@@ -1,36 +1,26 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChatRowMenu, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
+import { ChatRowMenu, SessionMarker, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { followInApp, routePath, sessionsPath } from "./route.ts";
-import { groupOf, groupTitles, ordered, rowOrderTitles } from "./sidebar.ts";
+import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 
 import "./sessions-page.css";
 
 const pageSize = 50;
 const groups = { all: "All", ...groupTitles, unread: "Unread" };
-const statuses = {
-  working: "Working", needsAttention: "Needs you", ready: "Ready", starting: "Starting",
-  unavailable: "Unavailable", offline: "Offline", unknown: "Unknown",
-};
 const agents = new Map(CODING_AGENTS.map(({ agent, label }) => [agent, label]));
-
-function sessionStatus({ host, session }: ChatMenuEntry, asking: Set<string>) {
-  if (asking.has(session.sessionId)) return "needsAttention";
-  if (host.status === "offline") return "offline";
-  return session.status ?? "unknown";
-}
 
 function agentName({ session }: ChatMenuEntry) {
   return session.agent ? agents.get(session.agent) ?? session.agent : "Unknown";
 }
 
 /** The URL holds list state, so opening a session and going Back restores the same results. */
-export function SessionsPage({ workbench, basePath, askingKey, wide, onSelect, onAction, onClose, onShowChats }: {
+export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAction, onClose, onShowChats }: {
   workbench: ChatWorkbench;
   basePath: string;
-  askingKey: string;
+  asking: ReadonlySet<string>;
   wide: boolean;
   onSelect: (hostId: string, sessionId: string) => void;
   onAction: (action: ChatRowAction) => void;
@@ -49,12 +39,11 @@ export function SessionsPage({ workbench, basePath, askingKey, wide, onSelect, o
   const agentParam = params.get("agent") ?? "";
   const agent = agentParam === "unknown" || CODING_AGENTS.some(item => item.agent === agentParam) ? agentParam : "";
   const statusParam = params.get("status") ?? "";
-  const status = Object.hasOwn(statuses, statusParam) ? statusParam : "";
+  const status = Object.hasOwn(sessionStatusNames, statusParam) ? statusParam : "";
   const groupParam = params.get("group") ?? "";
   const group = Object.hasOwn(groups, groupParam) ? groupParam : "all";
   const sortParam = params.get("sort");
   const sort = sortParam === "name" || sortParam === "created" ? sortParam : "activity";
-  const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
   const entries = workbench.recentChats;
 
   const { matches, counts } = useMemo(() => {
@@ -65,7 +54,10 @@ export function SessionsPage({ workbench, basePath, askingKey, wide, onSelect, o
       const { session, host } = entry;
       if (hostId && host.hostId !== hostId) return false;
       if (agent && (session.agent ?? "unknown") !== agent) return false;
-      if (status && sessionStatus(entry, asking) !== status) return false;
+      if (status) {
+        const activity = sessionActivity(entry, asking);
+        if (status === "working" ? !activity.working : activity.status !== status) return false;
+      }
       if (terms.length) {
         const text = [chatTitle(session), session.folderName, host.label, agentName(entry), session.sessionId].join(" ").toLocaleLowerCase();
         if (!terms.every(term => text.includes(term))) return false;
@@ -137,7 +129,7 @@ export function SessionsPage({ workbench, basePath, askingKey, wide, onSelect, o
         </select>
         <select aria-label="Status" value={status} onChange={event => update("status", event.target.value)}>
           <option value="">All statuses</option>
-          {Object.entries(statuses).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+          {Object.entries(sessionStatusNames).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
         </select>
       </div>
       <div className="sessions-options">
@@ -162,7 +154,7 @@ export function SessionsPage({ workbench, basePath, askingKey, wide, onSelect, o
           const pinned = pins.has(session.sessionId);
           const unread = seen.isUnseen(entry);
           const updated = lastActivity(session);
-          const state = sessionStatus(entry, asking);
+          const activity = sessionActivity(entry, asking);
           return (
             <div className="sessions-row" key={chatKey(entry)}
               onContextMenu={event => { event.preventDefault(); setMenu({ entry, x: event.clientX, y: event.clientY }); }}>
@@ -174,17 +166,18 @@ export function SessionsPage({ workbench, basePath, askingKey, wide, onSelect, o
                   onSelect(host.hostId, session.sessionId);
                 }}>
                 <span className="sessions-name">
-                  {unread ? <i aria-label="Unread" /> : null}
-                  <span className={unread ? "unseen" : ""} title={title}>
-                    {pinned ? <Icon name="pinFill" size={13} /> : null}{title}
+                  <span className="sessions-marker">
+                    <SessionMarker activity={activity} unread={unread}
+                      fallback={pinned ? <span role="img" aria-label="Pinned"><Icon name="pinFill" size={13} /></span> : null} />
                   </span>
+                  <span className={unread ? "unseen" : ""} title={title}>{title}</span>
                   {session.folderName ? <small title={session.folderName}>{session.folderName}</small> : null}
                 </span>
                 <span className="sessions-host" title={host.label}>
                   <Icon name={hostIcon(host)} size={14} /><span>{host.label}</span>
                 </span>
                 <span className="sessions-agent">{agentName(entry)}</span>
-                <span className="sessions-state" data-state={state}>{statuses[state]}</span>
+                <span className="sessions-state">{sessionStatusNames[activity.status]}</span>
                 <span className="sessions-time" title={updated ? new Date(updated).toLocaleString() : undefined}>
                   {updated ? shortAge(updated, now) : "—"}
                 </span>

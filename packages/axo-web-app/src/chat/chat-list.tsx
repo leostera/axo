@@ -1,12 +1,12 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Icon } from "./icons.tsx";
 import { followInApp } from "./route.ts";
 import {
   activeWindowChoices, adjacentChat, chatSections, groupOf, updateActivityFocus, shownChatSections, earlierLimitChoices, groupOrders, groupTitles, holdingSections, pinnedOrders,
-  regroupIntervalChoices, rowOrderTitles, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
-  type ChatSection, type ChatActivityFocus, type GroupingSettings, type RowOrder, type SessionPins, type SessionSeen,
+  regroupIntervalChoices, rowOrderTitles, sessionActivity, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
+  type ChatSection, type ChatActivityFocus, type SessionActivity, type GroupingSettings, type RowOrder, type SessionPins, type SessionSeen,
 } from "./sidebar.ts";
-import { chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry, type Host } from "./workbench.ts";
+import { chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry } from "./workbench.ts";
 
 // MARK: - Store
 
@@ -213,7 +213,7 @@ export function ChatList({ entries, showHost, asking, openChat, pageVisible, nav
                 <ChatRow key={chatKey(entry)} entry={entry} showHost={showHost} now={now}
                   pinned={pins.has(entry.session.sessionId)}
                   unseen={seen.isUnseen(entry) ? settings.unseenMarker : null}
-                  status={asking.has(entry.session.sessionId) ? "needsAttention" : entry.session.status}
+                  asking={asking}
                   selected={isSelected(entry.host.hostId, entry.session.sessionId)}
                   onSelect={onSelect}
                   onTogglePin={handleTogglePin}
@@ -269,13 +269,23 @@ export function useClock(interval: number): number {
   return now;
 }
 
-function StatusDot({ status }: { status: Host["sessions"][number]["status"] }) {
-  switch (status) {
-    case "working": return <span className="status-dot working" aria-label="Working" />;
-    case "needsAttention": return <span className="status-dot attention" aria-label="Needs your attention" />;
-    case "unavailable": return <span className="status-unavailable" aria-label="Stopped"><Icon name="warning" size={13} /></span>;
-    default: return null;
+/** Color conveys attention or unread state. Motion conveys work, including work during a request. */
+export function SessionMarker({ activity, unread = false, fallback }: {
+  activity: SessionActivity;
+  unread?: boolean;
+  fallback?: ReactNode;
+}) {
+  const { status, working } = activity;
+  const attention = status === "needsAttention";
+  const tone = attention ? "attention" : unread ? "unread" : "seen";
+  const label = attention ? "Needs your attention" : unread ? "New activity" : "";
+  if (working) {
+    const description = label ? `Working · ${label}` : "Working";
+    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={description} />;
   }
+  if (status === "unavailable") return <span className="status-unavailable" role="img" aria-label="Stopped" title="Stopped"><Icon name="warning" size={13} /></span>;
+  if (label) return <span className="status-dot" data-tone={tone} role="img" aria-label={label} title={label} />;
+  return fallback ?? null;
 }
 
 // Leave space for the chat title. Keep numeric suffixes that distinguish similar machines.
@@ -286,16 +296,15 @@ function compactHost(label: string): string {
 }
 
 /**
- * A chat in the list, which opens it. A pinned chat keeps its pin; any other shows one under the
- * pointer. Right-click (or a long press on a touch screen) opens its menu.
+ * Hover or focus to pin or unpin. Right-click or long press for the full menu.
  */
-const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, status, selected, onSelect, onTogglePin, onMenu }: {
+const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, asking, selected, onSelect, onTogglePin, onMenu }: {
   entry: ChatMenuEntry;
   showHost: boolean;
   now: number;
   pinned: boolean;
   unseen: GroupingSettings["unseenMarker"] | null;
-  status: Host["sessions"][number]["status"];
+  asking: ReadonlySet<string>;
   selected: boolean;
   onSelect: (hostId: string, sessionId: string) => void;
   onTogglePin: (sessionId: string) => void;
@@ -316,7 +325,7 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, st
   const bold = unseen === "dotAndBold" || unseen === "bold";
   const dot = unseen === "dotAndBold" || unseen === "dot";
   return (
-    <div className={["chat-row-wrap", selected ? "selected" : "", pinned ? "pinned" : ""].join(" ").trim()}
+    <div className={selected ? "chat-row-wrap selected" : "chat-row-wrap"}
       onContextMenu={event => {
         event.preventDefault();
         endPress();
@@ -327,10 +336,11 @@ const ChatRow = memo(function ChatRow({ entry, showHost, now, pinned, unseen, st
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
-        {dot ? <span className="unseen-dot" aria-label="New activity" /> : null}
+        <span className="chat-row-marker">
+          <SessionMarker activity={sessionActivity(entry, asking)} unread={dot} />
+        </span>
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
         {showHost ? <abbr className="chat-row-host" title={`On ${host.label}`} aria-label={host.label}>{compactHost(host.label)}</abbr> : null}
-        <StatusDot status={status} />
         <span className="chat-row-age">{active > 0 ? shortAge(active, now) : ""}</span>
       </button>
       <button className="chat-row-pin plain-icon-button" onClick={() => onTogglePin(session.sessionId)}

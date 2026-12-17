@@ -16,7 +16,7 @@ import { appsResults, clampWebviewHeight, webviewDocument, webviewOpenUrl, type 
 import { oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
-import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
+import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, updateActivityFocus, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
@@ -476,6 +476,18 @@ test("sidebar defaults and saved preferences keep Earlier bounded", () => {
   assert.equal(odd.earlierCollapsed, false);
   assert.equal(parseGrouping({ earlierLimit: 10 }).earlierLimit, 10);
   assert.deepEqual(parseGrouping({ unseenStayActive: true }), defaultGrouping, "obsolete stored preference cannot restore unread-as-active");
+});
+
+test("a pending request and a silent agent can both be active", () => {
+  const busy = session(1, "Axo", { status: "working", lastMessageAt: null });
+  const online = { host: host([busy]), session: busy };
+  const asking = new Set([busy.sessionId]);
+  assert.deepEqual(sessionActivity(online), { status: "working", working: true });
+  assert.deepEqual(sessionActivity(online, asking), { status: "needsAttention", working: true });
+  const ready = { ...online, session: { ...busy, status: "ready" as const } };
+  assert.deepEqual(sessionActivity(ready, asking), { status: "needsAttention", working: false });
+  assert.deepEqual(sessionActivity(ready), { status: "ready", working: false });
+  assert.deepEqual(sessionActivity({ ...online, host: host([busy], "offline") }), { status: "offline", working: false });
 });
 
 test("chats group as on the Mac: pinned, then working, asking or recently active, then earlier even if unread", () => {

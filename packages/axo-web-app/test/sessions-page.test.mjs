@@ -99,3 +99,80 @@ test("Earlier fits the sidebar and both links open the complete filterable list"
     await list.getByText("No matching sessions").waitFor();
   } finally { await app.close(); }
 });
+
+test("a silent command stays visibly working across sidebar groups and Sessions until the host settles it", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const id = sid(1);
+  const history = [
+    record(1, { role: "user", content: "Build the release" }),
+    record(2, { role: "assistant", timestamp: Date.now(), content: [
+      { type: "toolCall", id: "build", name: "bash", arguments: { command: "cargo build --release" } },
+    ] }),
+  ];
+  const cloud = await startCloud(new Map([[id, history]]), [listed(id, "Release", 2)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1100, height: 800 } });
+    await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
+    await page.clock.install();
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${id}`, { waitUntil: "networkidle" });
+    const nav = page.getByRole("navigation", { name: "Chats" });
+    const spinner = nav.getByRole("img", { name: "Working" });
+    assert.equal(await spinner.count(), 0);
+    cloud.status(id, "working");
+    await spinner.waitFor();
+    await page.getByLabel("Running", { exact: true }).waitFor();
+    await page.clock.fastForward(2 * 60 * 60_000);
+    await nav.getByText("2h", { exact: true }).waitFor();
+    await nav.getByRole("region", { name: "Active" }).getByRole("img", { name: "Working" }).waitFor();
+    assert.equal(await spinner.evaluate(el => getComputedStyle(el).animationIterationCount), "infinite");
+    await page.getByTestId("agent-activity").getByText("Using tools…").waitFor();
+    await nav.getByRole("link", { name: "Sessions" }).click();
+    const list = page.getByRole("region", { name: "All sessions" });
+    const row = list.getByRole("link", { name: /Release/ });
+    await row.locator(".spinner").waitFor();
+    await list.getByRole("button", { name: "Actions for Release" }).click();
+    await page.getByRole("menuitem", { name: "Pin to the top" }).click();
+    await nav.getByRole("region", { name: "Pinned" }).getByRole("img", { name: "Working" }).waitFor();
+    // A new message and a pending request change the color, never the marker's position.
+    const checkMarker = async (shape, tone) => {
+      for (const slot of [nav.locator(".chat-row-marker"), row.locator(".sessions-marker")]) {
+        const marker = slot.locator(`.${shape}[data-tone="${tone}"]`);
+        await marker.waitFor();
+        assert.equal(await slot.locator(":scope > *").count(), 1);
+        const color = await marker.evaluate(el => getComputedStyle(el).color);
+        if (tone === "attention") assert.equal(color, "rgb(255, 59, 48)");
+        if (tone === "unread") assert.equal(color, "rgb(0, 122, 255)");
+      }
+    };
+    const filter = list.getByRole("combobox", { name: "Status" });
+    await filter.selectOption("working");
+    await checkMarker("spinner", "seen");
+    const time = await page.evaluate(() => Date.now());
+    cloud.activity(id, Math.floor(time / 1000));
+    await checkMarker("spinner", "unread");
+    const ask = number => cloud.ask({ id: sid(number), sessionId: id, kind: "confirm", askedBy: "agent",
+      message: "Run release checks?", createdAt: time, expiresAt: time + 300_000 });
+    ask(10);
+    await checkMarker("spinner", "attention");
+    await filter.selectOption("needsAttention");
+    await checkMarker("spinner", "attention");
+    cloud.settle(sid(10));
+    await list.getByText("No matching sessions").waitFor();
+    await filter.selectOption("working");
+    await checkMarker("spinner", "unread");
+    ask(11);
+    await checkMarker("spinner", "attention");
+    cloud.status(id, "ready");
+    await list.getByText("No matching sessions").waitFor();
+    await list.getByRole("button", { name: "Clear filters" }).click();
+    await checkMarker("status-dot", "attention");
+    cloud.settle(sid(11));
+    await checkMarker("status-dot", "unread");
+    await row.getByText("Ready").waitFor();
+    await nav.getByRole("button", { name: "Mark all read" }).click();
+    await nav.locator(".status-dot").waitFor({ state: "detached" });
+    assert.equal(await row.locator(".spinner, .status-dot").count(), 0);
+  } finally { await app.close(); }
+});

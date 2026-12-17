@@ -33,7 +33,7 @@
   display: grid; flex: 1; align-items: center; min-width: 0;
   grid-template-columns: minmax(0, 1fr) 21% 11% 12% 7%; gap: 14px;
 }
-.sessions-head, .sessions-row { padding-inline: var(--gutter); border-bottom: 1px solid var(--separator); }
+.sessions-head, .sessions-row { padding-inline: max(24px, var(--gutter)) var(--gutter); border-bottom: 1px solid var(--separator); }
 .sessions-head {
   position: sticky; top: 0; z-index: 1; background: var(--sidebar); height: 32px; padding-right: calc(var(--gutter) + 36px);
   font-size: 12px; color: var(--secondary);
@@ -46,18 +46,11 @@
 .sessions-columns > span, .sessions-name > *, .sessions-host > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sessions-name { display: grid; gap: 2px; position: relative; font-size: 13.5px; line-height: 18px; }
 .sessions-columns .sessions-name { overflow: visible; min-width: 0; }
-.sessions-name .icon { display: inline-block; vertical-align: -2px; margin-right: 5px; color: var(--secondary); }
+.sessions-marker { position: absolute; left: -19px; top: 2px; display: grid; place-items: center; width: 14px; height: 14px; color: var(--secondary); }
 .sessions-name .unseen { font-weight: 600; }
-.sessions-name i { position: absolute; left: -12px; top: 6px; width: 6px; height: 6px; background: var(--blue); border-radius: 50%; }
 .sessions-name small, .sessions-agent, .sessions-host, .sessions-state, .sessions-time { font-size: 12px; line-height: 15px; color: var(--secondary); }
 .sessions-host { display: flex; gap: 6px; align-items: center; }
 .sessions-host .icon { color: var(--tertiary); width: 14px; }
-.sessions-state::before {
-  content: ""; display: inline-block; vertical-align: 1px; width: 6px; height: 6px; margin-right: 6px;
-  border-radius: 50%; background: var(--fill-strong);
-}
-.sessions-state:is([data-state="working"], [data-state="starting"])::before { background: var(--green); }
-.sessions-state[data-state="needsAttention"]::before { background: var(--orange); }
 .sessions-time, .sessions-pagination { font-variant-numeric: tabular-nums; }
 .sessions-empty { padding: 50px var(--gutter); text-align: center; color: var(--secondary); }
 .sessions-pagination {

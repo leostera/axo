@@ -212,6 +212,25 @@ export interface GroupingState {
   readonly asking?: ReadonlySet<string>;
 }
 
+export const sessionStatusNames = {
+  working: "Working", needsAttention: "Needs you", ready: "Ready", starting: "Starting",
+  unavailable: "Unavailable", offline: "Offline", unknown: "Unknown",
+} as const;
+
+export interface SessionActivity {
+  readonly status: keyof typeof sessionStatusNames;
+  readonly working: boolean;
+}
+
+/** A pending question and a running command are independent. Silence doesn't end a run. */
+export function sessionActivity({ host, session }: ChatMenuEntry, asking?: ReadonlySet<string>): SessionActivity {
+  const reported = host.status === "offline" ? "offline" : session.status ?? "unknown";
+  return {
+    status: asking?.has(session.sessionId) ? "needsAttention" : reported,
+    working: reported === "working",
+  };
+}
+
 /**
  * The group a chat belongs in: Pinned if pinned; Active while its agent works or waits for the
  * person or for a while after its last activity; otherwise Earlier. Unread markers do not
@@ -221,7 +240,8 @@ export function groupOf(entry: ChatMenuEntry, state: GroupingState): ChatGroup {
   const { session } = entry;
   if (state.pins.has(session.sessionId)) return "pinned";
   if (state.keepingActive === chatKey(entry)) return "active";
-  if (session.status === "working" || session.status === "needsAttention" || state.asking?.has(session.sessionId)) return "active";
+  const { status } = sessionActivity(entry, state.asking);
+  if (status === "working" || status === "needsAttention") return "active";
   if (state.now - lastActivity(session) < state.settings.activeWindowMinutes * 60_000) return "active";
   return "earlier";
 }
