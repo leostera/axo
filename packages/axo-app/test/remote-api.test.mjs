@@ -195,7 +195,7 @@ class FakeCloud {
         return queueMicrotask(() => socket.emit({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: { hostId, elicitation: { id: sid(9), sessionId: sid(1), kind: "confirm", askedBy: "computerUse", message: "Go?", createdAt: 1, expiresAt: 2 } } }));
       }
       if (request.method === "axo.client.session.open") return reply({ epoch: 1, records: [], cursor: 2, older: null, progress: [] });
-      if (request.method === "axo.client.projects" && !host) return reply({ revision: 1, projects: [] });
+      if (request.method === "axo.client.projects.v2" && !host) return reply({ revision: 1, projects: [] });
     };
     this.sockets.push(socket);
     return socket;
@@ -207,6 +207,35 @@ class FakeCloud {
     return this.sockets.filter((socket) => socket.url.includes("/hosts/"));
   }
 }
+
+test("the account directory is available while a direct host hello is still waiting", async t => {
+  const cloud = new FakeCloud();
+  let releaseHost;
+  const socket = url => {
+    const ws = cloud.make(url);
+    if (url.includes("/hosts/")) {
+      const send = ws.send;
+      ws.send = request => { releaseHost = () => send(request); };
+    }
+    return ws;
+  };
+  let early;
+  let connected = false;
+  const opening = new RemoteAxoApi("https://api.example.test/", socket).connect(clientId, {
+    projectsReady: list => { early = list(); },
+  }).then(connection => {
+    connected = true;
+    t.after(() => connection.close());
+    return connection;
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(connected, false);
+  assert.deepEqual(await early, { revision: 1, projects: [] });
+  assert.equal(cloud.account().sent.at(-1).method, "axo.client.projects.v2");
+  releaseHost();
+  await opening;
+  assert.equal(cloud.account().sent.length, 2);
+});
 
 test("project requests and notices use only the account socket on both protocols", async t => {
   for (const protocol of [2, 3]) {

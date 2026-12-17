@@ -1038,6 +1038,111 @@ const projectFixture = (): Project => ({
   archived: false, sessions: [{ hostId, sessionId: sid(1) }],
 });
 
+test("projects: cached names are inert, then account hello replaces them before host indexes arrive", async t => {
+  const storage = cacheStorage();
+  const cache = new ChatCache("one", storage);
+  const account = new FakeAccount();
+  const project = projectFixture();
+  const coordinator = project.sessions[0];
+  cache.write({
+    listing: { ...account.hello, sessions: [clientSession(1), clientSession(2)] },
+    selected: { hostId, sessionId: sid(2) }, chats: [], drafts: [],
+    projects: [{ ...project, coordinator, sessions: [...project.sessions, { hostId, sessionId: sid(9) }] }],
+  });
+  const body = [...storage.items.values()][0];
+  assert.doesNotMatch(body, /instructions|revision|Compare the replay seed/);
+  assert.equal(new ChatCache("other", storage).read(), null);
+  let reads = 0;
+  const directory = Promise.withResolvers<ProjectSnapshot>();
+  const hosts = Promise.withResolvers<FakeAccount>();
+  account.projects = async req => {
+    reads++;
+    assert.deepEqual(req, { op: "list" });
+    return directory.promise;
+  };
+  const workbench = new ChatWorkbench({
+    connect: async (_, events) => {
+      account.events = events;
+      events.projectsReady!(() => account.projects!({ op: "list" }));
+      return hosts.promise;
+    },
+  }, { current: () => "test", renew: () => "test" }, undefined, undefined, undefined, undefined, new ChatCache("one", storage));
+  t.after(() => workbench.dispose());
+  assert.deepEqual(workbench.cachedProjects, [{ ...project, coordinator, instructions: "" }]);
+  assert.deepEqual(workbench.filedSessions, new Set([hostId + "/" + sid(1)]));
+  assert.equal(workbench.projectSnapshot, null);
+  workbench.start();
+  assert.equal(await workbench.updateProjects({ op: "update", id: project.id, revision: 0, pinned: false }), false);
+  account.events.projectsChanged!(1);
+  account.events.projectsChanged!(1);
+  const alsoRefreshing = workbench.refreshProjects();
+  directory.resolve({ revision: 1, projects: [{ ...project, name: "Live" }] });
+  await alsoRefreshing;
+  assert.equal(workbench.link, "connecting");
+  assert.deepEqual(workbench.cachedProjects, []);
+  assert.equal(workbench.projectSnapshot?.projects[0].name, "Live");
+  hosts.resolve(account);
+  await tick();
+  assert.equal(workbench.link, "connected");
+  assert.equal(reads, 1);
+  workbench.flushCache();
+  assert.deepEqual(cache.read()?.projects, [{ ...project, name: "Live", instructions: "" }]);
+});
+
+test("projects: corrupt cached projections are discarded without affecting the session list", () => {
+  const storage = cacheStorage();
+  const cache = new ChatCache("one", storage);
+  const account = new FakeAccount();
+  cache.write({ listing: account.hello, selected: null, chats: [], drafts: [], projects: [projectFixture()] });
+  const [key, text] = [...storage.items][0];
+  const saved = JSON.parse(text);
+  for (const broken of [{ instructions: "unsafe" }, { icon: "unknown" }, { sessions: [4] }, { sessions: [0, 0] }, { coordinator: 3 }]) {
+    storage.items.set(key, JSON.stringify({ ...saved, projects: [{ ...saved.projects[0], ...broken }] }));
+    const restored = cache.read();
+    assert.equal(restored?.projects, undefined);
+    assert.equal(restored?.listing.sessions.length, 1);
+  }
+});
+
+test("projects: a late response from a discarded direct socket cannot replace the fallback directory", async t => {
+  const account = new FakeAccount();
+  const direct = Promise.withResolvers<ProjectSnapshot>();
+  const workbench = new ChatWorkbench({
+    connect: async (_, events) => {
+      events.projectsReady!(() => direct.promise);
+      events.projectsReady!(async () => ({ revision: 1, projects: [projectFixture()] }));
+      return account;
+    },
+  }, { current: () => "test", renew: () => "test" });
+  t.after(() => workbench.dispose());
+  workbench.start();
+  await tick();
+  direct.resolve({ revision: 3, projects: [] });
+  await tick();
+  assert.equal(workbench.projectSnapshot?.revision, 1);
+});
+
+test("projects: coalesce notices during a read and never apply a directory behind a known change", async t => {
+  const account = new FakeAccount();
+  const first = Promise.withResolvers<ProjectSnapshot>();
+  let reads = 0;
+  account.projects = async () => ++reads === 1 ? first.promise : { revision: 3, projects: [projectFixture()] };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  account.events.projectsChanged!(2);
+  account.events.projectsChanged!(4);
+  account.events.projectsChanged!(3);
+  first.resolve({ revision: 1, projects: [] });
+  await workbench.refreshProjects();
+  assert.equal(reads, 2);
+  assert.equal(workbench.projectSnapshot, null);
+  assert.match(workbench.projectError!, /refresh/i);
+  account.projects = async () => ({ revision: 4, projects: [] });
+  await workbench.refreshProjects();
+  assert.equal(workbench.projectSnapshot?.revision, 4);
+  assert.equal(workbench.projectError, null);
+});
+
 test("projects: revisions never go backwards, a conflict refreshes without replay, reconnect gets a new snapshot", async t => {
   const account = new FakeAccount();
   const first = Promise.withResolvers<ProjectSnapshot>();

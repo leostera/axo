@@ -33,7 +33,8 @@ const INITIAL_VISIBLE_ROWS = 20;
 const REVEAL_OLDER_STEP = 30;
 
 /** The current chat or draft. Narrow layouts reach the sidebar through the menu button. */
-export function Conversation({ basePath, workbench, wide, visible, onShowChats, onToggleInfo, onApps, dictation }: {
+export function Conversation({ coordinator, basePath, workbench, wide, visible, onShowChats, onToggleInfo, onApps, dictation }: {
+  coordinator?: boolean;
   basePath: string;
   workbench: ChatWorkbench;
   wide: boolean;
@@ -363,18 +364,18 @@ export function Conversation({ basePath, workbench, wide, visible, onShowChats, 
   return (
     <BranchContext.Provider value={scope}>
     <section className="conversation" aria-label="Conversation" ref={section}>
-      <header className="layer-bar top conversation-header">
-        {wide ? (
+      {(!coordinator || session || trouble) && <header className="layer-bar top conversation-header">
+        {wide || coordinator ? (
           session?.agent ? <AgentLogo agent={session.agent} size={17} /> : <Icon name="chat" size={17} />
         ) : (
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
-        {project && <ProjectLink className="conversation-project" project={project} />}
+        {!coordinator && project && <ProjectLink className="conversation-project" project={project} />}
         <h1 className="conversation-title" title={chatTitle(session)}>{chatTitle(session)}</h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
         <BranchPicker key={sessionKey} />
-        <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>
-      </header>
+        {!coordinator && <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>}
+      </header>}
       {!readOnly && focus?.cursor === "end" && focus.notice && <BranchNotice key={"notice-" + sessionKey} notice={focus.notice} />}
       {readOnly && <SavedVersion key={sessionKey} workbench={workbench} />}
 
@@ -396,8 +397,8 @@ export function Conversation({ basePath, workbench, wide, visible, onShowChats, 
           {!readOnly && empty && !preview && history.kind !== "loading" ? (
             <div className="empty-chat">
               <AxoMascot className="empty-chat-mascot" />
-              <h2>What are we working on?</h2>
-              <p>{session ? "Nothing here yet." : !host ? "Pair a Mac to start chatting." : host.status === "online" ? "Send a message to start a chat." : "Your Mac is offline."}</p>
+              <h2>{coordinator ? "What should we coordinate?" : "What are we working on?"}</h2>
+              <p>{session ? "Nothing here yet." : !host ? "Pair a Mac to start chatting." : host.status === "online" ? (coordinator ? "Send a message to start this project’s coordinator." : "Send a message to start a chat.") : "Your Mac is offline."}</p>
             </div>
           ) : null}
 
@@ -453,7 +454,7 @@ export function Conversation({ basePath, workbench, wide, visible, onShowChats, 
           dictation={dictation}
           placeholder={!host ? "Choose a Mac to start a draft" : "Message Axo"}
           canCompose={canCompose}
-          canSend={online && !workbench.isSending && (!workbench.newProjectId || (!!project && !project.archived))}
+          canSend={online && !workbench.isSending && (!workbench.newProjectId || (projects.loaded && !!project && !project.archived))}
           onSend={delivery => void send(delivery)}
           onEscape={stopReply}
           onApps={onApps}
@@ -495,7 +496,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const skill = workbench.draftSkill;
   const projects = useProjects();
   const project = workbench.newProjectId ? projects.projects.find(p => p.id === workbench.newProjectId) : undefined;
-  const outgoing = firstMessage(draft, project);
+  const coordinating = workbench.selection?.kind === "new" && workbench.selection.coordinator;
+  const outgoing = firstMessage(draft, project, coordinating);
   const bytes = encoder.encode(skill ? skillPrompt(skill, outgoing) : outgoing).length;
   const tooLong = bytes > maxMessageBytes;
   const agentReady = workbench.selection?.kind !== "new" || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
@@ -649,10 +651,10 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
 
   return (
     <div className="composer-stack">
-      {workbench.newProjectId && (project && !project.archived
-        ? project.instructions && <details className="draft-instructions" key={project.id}>
+      {workbench.newProjectId && (projects.loaded && project && !project.archived
+        ? (coordinating || project.instructions) && <details className="draft-instructions" key={project.id}>
           <summary>Project instructions included with your first message</summary>
-          <p>{project.instructions}</p>
+          <p>{coordinating ? firstMessage("", project, true) : project.instructions}</p>
         </details>
         : <p role="status" className="composer-note">{projects.error || (projects.loaded
           ? "This project is archived or unavailable. Your draft is saved." : "Loading project…")}</p>)}

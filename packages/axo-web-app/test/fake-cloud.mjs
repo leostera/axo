@@ -129,6 +129,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         if (revision !== projectState.revision) return socket.send(JSON.stringify({
           jsonrpc: "2.0", id: call.id, error: { code: PROJECT_CONFLICT, message: "Stale snapshot" },
         }));
+        if (op === "coordinate") projects.find(p => p.id === params.id).coordinator = params.sessions[0];
         if (op === "update") Object.assign(projects.find(p => p.id === params.id), params);
         else {
           for (const project of projects) project.sessions = project.sessions.filter(s =>

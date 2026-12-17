@@ -421,6 +421,7 @@ export function ChatRowMenu({ entry, x, y, pinned, onTogglePin, onAction, onClos
   onClose: () => void;
 }) {
   const projects = useProjects();
+  const project = projects.of(projectRef(entry));
   const menu = useRef<HTMLDivElement>(null);
   const pressedInMenu = useRef(false);
   useLayoutEffect(() => {
@@ -460,7 +461,11 @@ export function ChatRowMenu({ entry, x, y, pinned, onTogglePin, onAction, onClos
         items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
       }}>
       <button role="menuitem" onClick={onTogglePin}><Icon name={pinned ? "pinFill" : "pin"} size={15} />{pinned ? "Unpin" : "Pin to the top"}</button>
-      <button role="menuitem" onClick={() => { onClose(); projects.move([projectRef(entry)]); }}><Icon name="folder" size={15} />Move to project…</button>
+      <button role="menuitem" disabled={!projects.loaded || projects.pending} onClick={() => { onClose(); projects.move([projectRef(entry)]); }}><Icon name="folder" size={15} />Move to project…</button>
+      {projects.loaded && project && !project.archived && !project.coordinator &&
+        <button role="menuitem" disabled={projects.pending} onClick={() => { onClose(); projects.coordinate(project, projectRef(entry)); }}>
+          <Icon name="orbit" size={15} />Make coordinator
+        </button>}
       <button role="menuitem" onClick={() => onAction("fork")}><Icon name="fork" size={15} />Fork…</button>
       <button role="menuitem" onClick={() => onAction("restart")}><Icon name="restart" size={15} />Restart…</button>
       <hr />

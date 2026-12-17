@@ -60,6 +60,9 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     assert.deepEqual(project.sessions, [{ hostId, sessionId: sid(1) }, { hostId: sid(52), sessionId: sid(2) }]);
     const path = base + "/projects/" + project.id + "/";
     assert.equal(page.url(), path);
+    await heading(page, "What should we coordinate?");
+    await capture(page, "coordinator");
+    await button(page, "Sessions 2").click();
     const detail = page.getByRole("region", { name: "Project sessions" });
     assert.equal(await detail.locator(".sessions-row a").count(), 2);
     assert.equal(await nav.locator(".chat-row").filter({ hasText: "Spock" }).count(), 0);
@@ -102,6 +105,10 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     assert.equal(await list.getByRole("link", { name: /Check timer ordering/ }).count(), 0);
     assert.deepEqual(await other.locator(".chat-row-name").allTextContents(), ["AlloyKit benchmarks"]);
     await other.close();
+    await button(detail, "Actions for Spock DST manager").click();
+    await detail.getByRole("menuitem", { name: "Make coordinator" }).click();
+    await detail.locator(".sessions-row").filter({ hasText: "Spock DST manager" }).getByText(/Coordinator/).waitFor();
+    assert.deepEqual(project.coordinator, { hostId, sessionId: sid(1) });
     await button(detail, "Archive project").click();
     await button(dialog, "Archive project").click();
     await button(detail, "Restore project").waitFor();
@@ -112,6 +119,7 @@ test("projects keep sessions on their own hosts, sync pins and edits, archive wi
     await link(directory, "Spock DST").click();
     await button(detail, "Restore project").click();
     await button(dialog, "Restore project").click();
+    await button(page, "Sessions 3").click();
     await button(detail, "New session").waitFor();
     assert.equal(project.sessions.length, 3);
     assert.equal(cloud.prompts.length, 0);
@@ -146,6 +154,7 @@ test("move a session, find it by project, and start a scoped chat without changi
     await dialog.locator(".search-result").click();
     await page.locator(".conversation-project").click();
     await heading(page, "AlloyKit");
+    await button(page, "Sessions 1").click();
     await button(page, "New session").click();
     await page.reload();
     await page.locator(".draft-instructions").waitFor();
@@ -186,6 +195,48 @@ test("move a session, find it by project, and start a scoped chat without changi
     assert.equal(cloud.prompts.length, 1);
   } catch (error) {
     await capture(page, "flow-failure");
+    throw error;
+  } finally { await app.close(); }
+});
+
+test("opening a project is passive and its first coordinator message binds exactly one session", options, async () => {
+  const { app, cloud, page, base } = await fixture();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    const project = cloud.projectState.projects[0];
+    project.sessions.push({ hostId, sessionId: sid(3) });
+    project.instructions = "Measure before optimizing.";
+    const url = base + "/projects/" + project.id + "/";
+    await page.goto(url);
+    await heading(page, "What should we coordinate?");
+    assert.equal(project.coordinator, undefined);
+    assert.equal(cloud.prompts.length, 0);
+    const composer = page.getByPlaceholder("Message Axo");
+    await composer.fill("Plan the benchmark runs");
+    await button(page, "Sessions 1").click();
+    await button(page, "Coordinator").click();
+    assert.equal(await composer.inputValue(), "Plan the benchmark runs");
+    await composer.press("Enter");
+    await button(page, "Sessions 2").waitFor();
+    await page.locator(".draft-instructions").waitFor({ state: "detached" });
+    await page.waitForFunction(() => !document.querySelector(".empty-chat h2")?.textContent?.includes("coordinate"));
+    assert.deepEqual(project.coordinator, project.sessions[1]);
+    assert.equal(cloud.prompts.length, 1);
+    assert.equal(cloud.prompts[0].sessionId, project.coordinator.sessionId);
+    assert.match(cloud.prompts[0].text, /Plan the benchmark runs[\s\S]+coordinate the project AlloyKit[\s\S]+Measure before optimizing/);
+    assert.ok(cloud.prompts[0].text.includes(hostId + "/" + sid(3)));
+    assert.equal(page.url(), url);
+    await page.reload();
+    await page.locator(".project-workspace .conversation-header").waitFor();
+    assert.equal(await page.locator(".project-member").count(), 1);
+    assert.equal(await page.locator(".chat-row-name").filter({ hasText: "New session" }).count(), 0);
+    await page.locator(".project-member").click();
+    await page.waitForURL(base + "/" + hostId + "/" + sid(3));
+    assert.equal(cloud.prompts.length, 1);
+    assert.deepEqual(errors, []);
+  } catch (error) {
+    await capture(page, "coordinator-failure");
     throw error;
   } finally { await app.close(); }
 });

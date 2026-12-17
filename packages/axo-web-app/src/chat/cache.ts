@@ -1,4 +1,7 @@
-import { clientHelloResultSchema, clientRecordSchema, uuid, type ClientHello } from "@axo/protocol";
+import {
+  clientHelloResultSchema, clientRecordSchema, projectSnapshotSchema, uuid,
+  type ClientHello, type Project, type ProjectRef,
+} from "@axo/protocol";
 import type { TranscriptRecord } from "./transcript.ts";
 
 /** Display-only snapshots, never command queues, approvals, credentials or resume cursors. */
@@ -11,6 +14,8 @@ export interface ChatSnapshot {
   listing: ClientHello;
   /** Membership only. Never use cached data for instructions or project changes. */
   filed?: ReadonlySet<string>;
+  /** Display only. The cache strips instructions, and never records a revision. */
+  projects?: Project[];
   selected: { hostId: string; sessionId: string | null } | null;
   chats: CachedChat[];
   drafts: [string, string][];
@@ -28,6 +33,47 @@ function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+const projectDisplay = projectSnapshotSchema.shape.projects.element.omit({ instructions: true });
+const memberKey = (ref: ProjectRef) => ref.hostId + "/" + ref.sessionId;
+
+/** Only reference sessions in this exact sorted, bounded listing. */
+function projectPreviews(projects: Project[], listing: ClientHello) {
+  const offsets = new Map(listing.sessions.map((session, i) => [memberKey(session), i]));
+  return projects.map(({ id, name, icon, pinned, archived, sessions, coordinator }) => ({
+    id, name, icon, pinned, archived,
+    sessions: sessions.flatMap(ref => offsets.get(memberKey(ref)) ?? []),
+    coordinator: coordinator && offsets.get(memberKey(coordinator)),
+  }));
+}
+
+/** Reject just the projection on corruption. A session must belong to at most one project. */
+function readProjects(raw: unknown, listing: ClientHello): Project[] | undefined {
+  if (!Array.isArray(raw) || raw.length > 512) return;
+  const projects: Project[] = [];
+  const ids = new Set<string>();
+  const filed = new Set<string>();
+  for (const value of raw) {
+    const project = object(value);
+    if (!project || !Array.isArray(project.sessions) || project.sessions.length > listing.sessions.length) return;
+    const sessions: ProjectRef[] = [];
+    let coordinator: ProjectRef | undefined;
+    for (const offset of project.sessions) {
+      const session = Number.isInteger(offset) && listing.sessions[offset];
+      if (!session || filed.has(memberKey(session))) return;
+      filed.add(memberKey(session));
+      const ref = { hostId: session.hostId, sessionId: session.sessionId };
+      sessions.push(ref);
+      if (offset === project.coordinator) coordinator = ref;
+    }
+    if (project.coordinator !== undefined && !coordinator) return;
+    const parsed = projectDisplay.safeParse({ ...project, sessions, ...(coordinator && { coordinator }) });
+    if (!parsed.success || ids.has(parsed.data.id)) return;
+    ids.add(parsed.data.id);
+    projects.push({ ...parsed.data, instructions: "" });
+  }
+  return projects;
+}
+
 function draftKeys(listing: ClientHello) {
   const keys = new Set([
     ...listing.hosts.map(host => `${host.hostId}/new`),
@@ -38,7 +84,8 @@ function draftKeys(listing: ClientHello) {
     if (keys.has(key)) return true;
     const split = key.lastIndexOf("/");
     const base = key.slice(0, split);
-    return base.endsWith("/new") && keys.has(base) && uuid.safeParse(key.slice(split + 1)).success;
+    const draft = base.replace(/\/coordinator$/, "/new");
+    return draft.endsWith("/new") && keys.has(draft) && uuid.safeParse(key.slice(split + 1)).success;
   };
 }
 
@@ -101,14 +148,15 @@ export class ChatCache {
       }
       this.cachedChats = chats;
       // Cached presence/status must never imply a live or actionable Mac.
-      const filed = new Set<string>();
-      if (Array.isArray(value.filed)) {
+      const projects = readProjects(value.projects, listing);
+      const filed = new Set(projects?.flatMap(project => project.sessions.map(memberKey)));
+      if (!projects && Array.isArray(value.filed)) {
         for (const index of value.filed) {
           const session = Number.isInteger(index) && listing.sessions[index];
           if (session) filed.add(`${session.hostId}/${session.sessionId}`);
         }
       }
-      return { filed, listing: { hosts: listing.hosts.map(host => ({ ...host, online: false })), sessions: listing.sessions.map(session => ({ ...session, status: null })) }, selected, chats, drafts };
+      return { filed, projects, listing: { hosts: listing.hosts.map(host => ({ ...host, online: false })), sessions: listing.sessions.map(session => ({ ...session, status: null })) }, selected, chats, drafts };
     } catch { return null; }
   }
   /** Reads one chat's cached preview records on demand without hydrating every cached chat into memory. */
@@ -185,9 +233,10 @@ export class ChatCache {
       const acceptsDraft = draftKeys(listing);
       const drafts = snapshot.drafts.filter(([key, text]) => acceptsDraft(key) && text.length > 0 && bytes(text) <= 16000).slice(-32);
       // Store offsets into this exact listing, after sorting and pruning it.
-      const filed = listing.sessions.flatMap((s, i) => snapshot.filed?.has(`${s.hostId}/${s.sessionId}`) ? [i] : []);
+      const projects = snapshot.projects && projectPreviews(snapshot.projects, listing);
+      const filed = projects ? undefined : listing.sessions.flatMap((s, i) => snapshot.filed?.has(memberKey(s)) ? [i] : []);
       while (true) {
-        const body = JSON.stringify({ listing, selected, chats, drafts, filed });
+        const body = JSON.stringify({ listing, selected, chats, drafts, filed, projects });
         if (body === this.lastWrittenBody) {
           this.cachedChats = chats;
           return;

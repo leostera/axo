@@ -137,6 +137,8 @@ export interface AccountEvents {
   /** Sessions of one host that changed: listed, renamed, moved on, archived. */
   sessions?(hostId: string, sessions: ClientSession[]): void;
   branchesChanged?(hostId: string, sessionId: string): void;
+  /** The directory is readable at account hello, without waiting for every host's index. */
+  projectsReady?(list: () => Promise<ProjectSnapshot>): void;
   projectsChanged?(revision: number): void;
   /** An open session's queue changed. Fetch the new snapshot if this revision is newer. */
   queueChanged?(hostId: string, sessionId: string, revision: number): void;
@@ -484,6 +486,7 @@ export class AccountConnection {
       await connection.account.waitUntilOpen();
       const hello = await connection.account.request(CLIENT_METHODS.hello, { protocolVersion: CLIENT_PROTOCOL.relayed, clientId });
       connection.hello = clientHelloResultSchema.parse(hello);
+      events.projectsReady?.(() => connection.projects({ op: "list" }));
       return connection;
     } catch (error) {
       connection.close();
@@ -507,6 +510,7 @@ export class AccountConnection {
           throw error instanceof AxoRpcError && error.code === -32602 ? new ProtocolRefused("the account socket speaks protocol 2") : error;
         });
       connection.accountHosts = clientHelloResultSchema.parse(hello).hosts;
+      events.projectsReady?.(() => connection.projects({ op: "list" }));
       await Promise.all(connection.accountHosts.map((host) => connection.link(host.hostId, clientId)));
       connection.hello = connection.listing();
       for (const [hostId, elicitation] of connection.askedAtHello) events.elicitationRequested?.(hostId, elicitation);

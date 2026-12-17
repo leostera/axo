@@ -3,7 +3,7 @@ import {
 } from "@axo/protocol";
 
 export type ProjectOutcome = { result: ProjectSnapshot } | { error: { code: number; message: string } };
-type Metadata = Omit<Project, "sessions">;
+type Metadata = Omit<Project, "sessions" | "coordinator">;
 type Change = Exclude<ProjectRequest, { op: "list" }>;
 
 // Keep the complete directory well under the 16 MiB fragmented reply limit, including
@@ -27,6 +27,14 @@ export class ProjectStore {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_sessions (
       host_id TEXT NOT NULL, session_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
       PRIMARY KEY(host_id, session_id))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS project_coordinators (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id), host_id TEXT NOT NULL, session_id TEXT NOT NULL,
+      FOREIGN KEY(host_id, session_id) REFERENCES project_sessions(host_id, session_id) ON DELETE CASCADE)`);
+  }
+
+  private coordinator(id: string) {
+    return this.sql.exec<{ host_id: string; session_id: string }>(
+      "SELECT host_id, session_id FROM project_coordinators WHERE project_id=?", id).toArray()[0];
   }
 
   private revision(): number {
@@ -47,6 +55,9 @@ export class ProjectStore {
     for (const ref of this.sql.exec<{ host_id: string; session_id: string; project_id: string }>(
       "SELECT host_id, session_id, project_id FROM project_sessions ORDER BY rowid")) {
       projects.get(ref.project_id)!.sessions.push({ hostId: ref.host_id, sessionId: ref.session_id });
+    }
+    for (const row of this.sql.exec<{ project_id: string; host_id: string; session_id: string }>("SELECT * FROM project_coordinators")) {
+      projects.get(row.project_id)!.coordinator = { hostId: row.host_id, sessionId: row.session_id };
     }
     return { revision: this.revision(), projects: [...projects.values()] };
   }
@@ -79,6 +90,15 @@ export class ProjectStore {
           metadata = { ...current, ...patch };
           break;
         }
+        case "coordinate": {
+          if (!current || current.archived) return rejected("Project unavailable.");
+          if (this.coordinator(current.id)) return rejected("This project already has a coordinator.", PROJECT_CONFLICT);
+          const [ref] = change.sessions;
+          const owner = this.sql.exec<{ project_id: string }>(
+            "SELECT project_id FROM project_sessions WHERE host_id=? AND session_id=?", ref.hostId, ref.sessionId).toArray()[0];
+          if (owner && owner.project_id !== current.id) return rejected("The session belongs to another project.");
+          break;
+        }
         case "move":
           if (id && !current) return rejected("Project not found.");
           if (current?.archived) return rejected("Restore this project before adding sessions.");
@@ -89,6 +109,10 @@ export class ProjectStore {
         if (message) return rejected(message);
       }
       if ("sessions" in change && change.sessions.length) this.move(id, change.sessions);
+      if (change.op === "coordinate") {
+        const [ref] = change.sessions;
+        this.sql.exec("INSERT INTO project_coordinators VALUES(?, ?, ?)", id, ref.hostId, ref.sessionId);
+      }
       this.advance();
       return { result: this.list() };
     });
@@ -110,7 +134,9 @@ export class ProjectStore {
   private move(id: string | null, sessions: ProjectRef[]): void {
     const refs = JSON.stringify(sessions);
     if (id) this.sql.exec(`INSERT OR REPLACE INTO project_sessions
-      SELECT json_extract(value,'$.hostId'), json_extract(value,'$.sessionId'), ? FROM json_each(?)`, id, refs);
+      SELECT json_extract(value,'$.hostId'), json_extract(value,'$.sessionId'), ? FROM json_each(?)
+      WHERE NOT EXISTS (SELECT 1 FROM project_sessions WHERE host_id=json_extract(value,'$.hostId')
+        AND session_id=json_extract(value,'$.sessionId') AND project_id=?)`, id, refs, id);
     else this.sql.exec(`DELETE FROM project_sessions WHERE (host_id, session_id) IN
       (SELECT json_extract(value,'$.hostId'), json_extract(value,'$.sessionId') FROM json_each(?))`, refs);
   }
@@ -137,8 +163,11 @@ export class ProjectStore {
       FROM project_sessions JOIN projects ON projects.id=project_id WHERE host_id=? AND session_id=?`,
       source.hostId, source.sessionId).toArray()[0];
     if (!row || (fork && ((JSON.parse(row.metadata) as Metadata).archived || this.size() >= MAX_MEMBERS))) return;
+    const lead = !fork && this.coordinator(row.project_id);
     if (!fork) this.sql.exec("DELETE FROM project_sessions WHERE host_id=? AND session_id=?", source.hostId, source.sessionId);
     const added = this.sql.exec("INSERT OR IGNORE INTO project_sessions VALUES(?, ?, ?)", child.hostId, child.sessionId, row.project_id);
+    if (lead && lead.host_id === source.hostId && lead.session_id === source.sessionId && added.rowsWritten)
+      this.sql.exec("INSERT INTO project_coordinators VALUES(?, ?, ?)", row.project_id, child.hostId, child.sessionId);
     if (!fork || added.rowsWritten) return this.advance();
   }
 

@@ -798,6 +798,24 @@ const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
   op: "create", id: crypto.randomUUID(), name, icon: "orbit", instructions: "Run tests locally", pinned: true, sessions, revision,
 });
 
+test("coordinator reservation is exclusive across clients, scoped and compatible with old tabs", async t => {
+  const { web, scope, phone } = await queueFixture(t);
+  const create = newProject([]);
+  await projects(web, create);
+  const elect = { op: "coordinate", revision: 1, id: create.id, sessions: [scope] };
+  const results = await Promise.all([web.call(PROJECTS_METHOD, elect), phone.call(PROJECTS_METHOD, elect)]);
+  assert.equal(results.filter(r => "error" in r).length, 1);
+  const chosen = (await projects(phone)).projects[0]!;
+  assert.deepEqual(chosen.coordinator, scope);
+  assert.deepEqual(chosen.sessions, [scope]);
+  assert.ok("error" in await web.call(PROJECTS_METHOD, { ...elect, revision: 2 }));
+  const legacy = await call(phone, "axo.client.projects", { op: "list" }, projectSnapshotSchema);
+  assert.equal(legacy.projects[0]?.coordinator, undefined);
+  const moved = await projects(web, { op: "move", id: null, sessions: [scope], revision: 2 });
+  assert.equal(moved.projects[0]?.coordinator, undefined);
+  assert.deepEqual(moved.projects[0]?.sessions, []);
+});
+
 test("projects are shared across a person's tabs, distinguish hosts offline and reject stale bulk moves", async t => {
   const { h, host, transcript, session } = await fixture(t);
   const other = await pairHost(h, session, "Laptop");
@@ -934,7 +952,9 @@ test("branch at a verified record, retry after a lost acknowledgement and follow
 
 test("edit branches before the first user message, protects the prior session, sends once and restores its verified tip", async t => {
   const { h, session, web, phone, daemon, transcript, scope, status } = await queueFixture(t);
-  await projects(web, newProject([scope]));
+  const project = newProject([scope]);
+  await projects(web, project);
+  await projects(phone, { op: "coordinate", id: project.id, sessions: [scope], revision: 1 });
   const edit = { ...scope, op: "edit", text: "replacement", revision: 0, epoch: 1, head: 3,
     requestId: crypto.randomUUID(), at: { cursor: 1, hash: transcript.records(1)[0]!.hash } };
   assert.ok("error" in await web.call(branches, edit), "editing during work is refused");
@@ -955,6 +975,7 @@ test("edit branches before the first user message, protects the prior session, s
   assert.equal(snapshot.entries[1]?.branchId, scope.sessionId);
   assert.deepEqual(await call(phone, branches, edit), snapshot);
   assert.deepEqual((await projects(web)).projects[0]?.sessions, [snapshot.opened]);
+  assert.deepEqual((await projects(phone)).projects[0]?.coordinator, snapshot.opened);
   assert.ok("error" in await web.call("axo.client.queue", { ...scope, op: "enqueue", id: crypto.randomUUID(), text: "late", attachments: [], revision: 0 }));
   assert.ok("error" in await web.call("axo.client.command", { hostId: scope.hostId, method: prompt.method,
     params: { ...prompt.params, sessionId: scope.sessionId } }));
@@ -980,6 +1001,7 @@ test("edit branches before the first user message, protects the prior session, s
   assert.equal(history.entries[1]?.version, "restore");
   assert.equal(history.entries[2]?.branchId, scope.sessionId);
   assert.equal(history.opened?.sessionId, restored.sessionId);
+  assert.deepEqual((await projects(phone)).projects[0]?.coordinator, history.opened);
   assert.deepEqual((await projects(web)).projects[0]?.sessions, [history.opened], "transfer from the current tip, not the saved version");
 });
 

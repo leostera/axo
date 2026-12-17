@@ -1,6 +1,6 @@
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project } from "@axo/protocol";
-import { useClock } from "./chat-list.tsx";
+import { SessionMarker, useChatListStore, useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
 import { projectSearch } from "./project-search.ts";
 import { ProjectIcon, projectRef, useProjects } from "./projects.tsx";
@@ -11,9 +11,19 @@ import { chatTitle, lastActivity, shortAge } from "./workbench.ts";
 
 import "./projects-page.css";
 
-export function ProjectsPage({ projectId, ...props }: SessionsPageProps & { projectId: string | null }) {
+export function ProjectsPage({ projectId, conversation, onLeaveCoordinator, ...props }: SessionsPageProps & {
+  projectId: string | null;
+  conversation: ReactNode;
+  onLeaveCoordinator: () => void;
+}) {
   const projects = useProjects();
   const project = projects.projects.find(item => item.id === projectId);
+  const [list, setList] = useState(() => !!window.location.search);
+  const showList = (value: boolean) => {
+    window.history.replaceState({ ...window.history.state, sessionsScroll: 0 }, "",
+      projectPath(props.basePath, projectId) + (value ? "?view=sessions" : ""));
+    setList(value);
+  };
   const header = (
     <header className="sessions-heading projects-heading">
       {!props.wide && (
@@ -21,9 +31,15 @@ export function ProjectsPage({ projectId, ...props }: SessionsPageProps & { proj
       )}
       {project ? <ProjectTitle basePath={props.basePath} project={project} /> : <h1>Projects</h1>}
       <span className="spacer" />
-      {props.workbench.hostsPhase === "cached" && <span role="status">Showing saved sessions</span>}
+      {!projects.loaded && projects.projects.length > 0 && <span role="status">Showing saved projects</span>}
+      {project && projects.loaded && !project.archived && (
+        <div className="project-switch" role="group" aria-label="Project view">
+          <button aria-pressed={!list} onClick={() => showList(false)}>Coordinator</button>
+          <button aria-pressed={list} onClick={() => showList(true)}>Sessions <span>{project.sessions.length}</span></button>
+        </div>
+      )}
       {!projectId && projects.loaded && (
-        <button className="pill-button primary" onClick={() => projects.create()} disabled={projects.pending}>
+        <button className="pill-button primary" onClick={() => projects.create()} disabled={!projects.loaded || projects.pending}>
           <Icon name="plus" size={15} />New project
         </button>
       )}
@@ -37,19 +53,89 @@ export function ProjectsPage({ projectId, ...props }: SessionsPageProps & { proj
       {projects.error} <button className="link" onClick={projects.refresh}>Try again</button>
     </div>
   );
-  if (project) {
+  if (project && projects.loaded && (list || project.archived)) {
     return <SessionsPage {...props} key={project.id} project={project}
       header={<>{header}{failure}<ProjectActions project={project} /></>} />;
+  }
+  if (project) {
+    return <section className="sessions-page" aria-label="Project coordinator">
+      {header}
+      {failure}
+      <CoordinatorHome {...props} project={project} onOpenList={() => showList(true)} onLeave={onLeaveCoordinator}>
+        {conversation}
+      </CoordinatorHome>
+    </section>;
   }
   return (
     <section className="sessions-page" aria-label="Projects">
       {header}
       {failure}
-      {!projects.loaded ? !failure && <div className="sessions-empty" role="status">Loading projects…</div>
+      {!projects.loaded && (!projects.projects.length || projectId) ? !failure && <div className="sessions-empty" role="status">Loading projects…</div>
         : projectId ? <div className="sessions-empty">Project unavailable. <button className="link" onClick={() => projects.open(null)}>View all projects</button></div>
         : <ProjectList {...props} />}
     </section>
   );
+}
+
+function CoordinatorHome({ project, children, workbench, asking, onOpenList, onSelect, onLeave }: SessionsPageProps & {
+  project: Project; children: ReactNode; onOpenList: () => void; onLeave: () => void;
+}) {
+  const projects = useProjects();
+  const { seen } = useChatListStore();
+  const now = useClock(30_000);
+  const lead = project.coordinator;
+  const { selection, openHostId, hostsPhase, isSending } = workbench;
+  const members = workbench.recentChats.filter(entry => projects.of(projectRef(entry))?.id === project.id);
+  const coordinator = lead && members.find(({ host, session }) => host.hostId === lead.hostId && session.sessionId === lead.sessionId);
+  const others = members.filter(entry => entry !== coordinator);
+  const ready = projects.loaded && hostsPhase === "loaded";
+  const selected = lead
+    ? openHostId === lead.hostId && selection?.kind === "chat" && selection.sessionId === lead.sessionId
+    : selection?.kind === "new" && selection.coordinator && selection.projectId === project.id;
+  const destination = lead ? lead.hostId + "/" + lead.sessionId : project.id;
+  const opened = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!ready || isSending || selection !== workbench.selection || (lead && !coordinator)) return;
+    // An explicit fork follows its own chat. A new project revision can instead
+    // transfer ownership to a replacement session after an edit or backtrack.
+    if (!selected && opened.current === destination && selection?.kind === "chat") {
+      onLeave();
+      return;
+    }
+    if (selected) { opened.current = destination; return; }
+    if (lead) workbench.selectChat(lead.hostId, lead.sessionId);
+    else workbench.newChat(null, project.id, true);
+  }, [ready, isSending, lead, coordinator, selected, destination, project.id, workbench, onLeave, selection]);
+
+  return <div className="project-workspace">
+    {selected && projects.loaded ? children : <div className="sessions-empty" role="status">
+      {hostsPhase === "failed" ? workbench.failure : ready && lead && !coordinator && !isSending
+        ? "The coordinator isn’t in this machine’s session list. Check its connection in Settings."
+        : "Opening coordinator…"}
+    </div>}
+    <aside className="project-rail" aria-label="Other project sessions">
+      <div>
+        <button className="link" onClick={onOpenList} disabled={!projects.loaded}>Sessions <Icon name="chevronRight" size={13} /></button>
+        <span className="spacer" />
+        <button className="plain-icon-button" title="Add sessions" aria-label="Add sessions"
+          disabled={!projects.loaded || projects.pending} onClick={() => projects.add(project)}><Icon name="plus" size={16} /></button>
+        <button className="plain-icon-button" title="New session" aria-label="New session"
+          disabled={!projects.loaded || projects.pending} onClick={() => projects.start(project)}><Icon name="compose" size={16} /></button>
+      </div>
+      {others.length === 0 && ready && <p>Start a session or add one to this project.</p>}
+      {others.slice(0, 50).map(entry => {
+        const { host, session } = entry;
+        const title = chatTitle(session);
+        return <button className="project-member" key={host.hostId + "/" + session.sessionId}
+          onClick={() => onSelect(host.hostId, session.sessionId)} title={title}>
+          <span>{title}</span>
+          <SessionMarker activity={sessionActivity(entry, asking)} unread={seen.isUnseen(entry)}
+            fallback={<small>{shortAge(lastActivity(session), now)}</small>} />
+        </button>;
+      })}
+      {others.length > 50 && <button className="link" onClick={onOpenList}>Show all {members.length} sessions</button>}
+    </aside>
+  </div>;
 }
 
 function ProjectTitle({ project, basePath }: { project: Project; basePath: string }) {
@@ -66,7 +152,7 @@ function ProjectTitle({ project, basePath }: { project: Project; basePath: strin
       </a>
       <h1 title={project.name}><ProjectIcon icon={project.icon} size={17} /><span>{project.name}</span></h1>
       {!project.archived && (
-        <button className="plain-icon-button" title={pin} aria-label={pin} disabled={projects.pending} onClick={() => projects.pin(project)}>
+        <button className="plain-icon-button" title={pin} aria-label={pin} disabled={!projects.loaded || projects.pending} onClick={() => projects.pin(project)}>
           <Icon name={project.pinned ? "pinFill" : "pin"} size={16} />
         </button>
       )}
@@ -82,20 +168,20 @@ function ProjectActions({ project }: { project: Project }) {
         {project.archived ? <>
           <span>Archived</span>
           <span className="spacer" />
-          <button className="pill-button" onClick={() => projects.archive(project)} disabled={projects.pending}>
+          <button className="pill-button" onClick={() => projects.archive(project)} disabled={!projects.loaded || projects.pending}>
             <Icon name="history" size={15} />Restore project
           </button>
         </> : <>
-          <button className="pill-button primary" onClick={() => projects.start(project)} disabled={projects.pending}>
+          <button className="pill-button primary" onClick={() => projects.start(project)} disabled={!projects.loaded || projects.pending}>
             <Icon name="compose" size={15} />New session
           </button>
-          <button className="pill-button" onClick={() => projects.add(project)} disabled={projects.pending}>
+          <button className="pill-button" onClick={() => projects.add(project)} disabled={!projects.loaded || projects.pending}>
             <Icon name="plus" size={15} />Add sessions
           </button>
           <span className="spacer" />
-          <button className="plain-icon-button" title="Edit project" aria-label="Edit project" disabled={projects.pending}
+          <button className="plain-icon-button" title="Edit project" aria-label="Edit project" disabled={!projects.loaded || projects.pending}
             onClick={() => projects.edit(project)}><Icon name="pencil" size={16} /></button>
-          <button className="plain-icon-button" title="Archive project" aria-label="Archive project" disabled={projects.pending}
+          <button className="plain-icon-button" title="Archive project" aria-label="Archive project" disabled={!projects.loaded || projects.pending}
             onClick={() => projects.archive(project)}><Icon name="archive" size={16} /></button>
         </>}
       </div>
@@ -205,7 +291,7 @@ function ProjectList({ workbench, asking, basePath }: SessionsPageProps) {
                   {updated ? shortAge(updated, now) : "—"}
                 </span>
               </a>
-              {!project.archived && <button className="plain-icon-button" aria-label={pin} title={pin} disabled={projects.pending}
+              {!project.archived && <button className="plain-icon-button" aria-label={pin} title={pin} disabled={!projects.loaded || projects.pending}
                 onClick={() => projects.pin(project)}><Icon name={project.pinned ? "pinFill" : "pin"} size={15} /></button>}
             </div>
           );

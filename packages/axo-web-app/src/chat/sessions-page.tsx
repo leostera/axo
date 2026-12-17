@@ -242,7 +242,9 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
           const updated = lastActivity(session);
           const activity = sessionActivity(entry, asking);
           const assigned = project ? undefined : projects.of(projectRef(entry));
-          const subtitle = [assigned?.name, session.folderName].filter(Boolean).join(" · ");
+          const lead = (project ?? assigned)?.coordinator;
+          const coordinator = lead?.hostId === host.hostId && lead.sessionId === session.sessionId;
+          const subtitle = [coordinator && "Coordinator", assigned?.name, session.folderName].filter(Boolean).join(" · ");
           const checked = selection?.has(chatKey(entry));
           return (
             <div className="sessions-row" key={chatKey(entry)} data-selected={checked}

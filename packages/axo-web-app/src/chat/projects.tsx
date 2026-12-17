@@ -32,6 +32,7 @@ interface Projects {
   add(project: Project): void;
   move(sessions: ProjectRef[]): void;
   pin(project: Project): void;
+  coordinate(project: Project, session: ProjectRef): void;
   archive(project: Project): void;
 }
 
@@ -69,7 +70,7 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
   open: Projects["open"]; start: Projects["start"];
 }) {
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [pinError, setPinError] = useState(false);
+  const [mutationError, setMutationError] = useState(false);
   const { projectSnapshot: snapshot, projectPending: pending, projectError: error } = workbench;
   useEffect(() => {
     const clear = () => setDialog(null);
@@ -77,16 +78,17 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
     return () => window.removeEventListener("popstate", clear);
   }, []);
   // A session id alone is ambiguous across hosts. Build this once per account revision.
+  const items = snapshot?.projects ?? workbench.cachedProjects;
   const of = useMemo(() => {
     const index = new Map<string, Project>();
-    for (const project of snapshot?.projects ?? []) {
+    for (const project of items) {
       for (const session of project.sessions) index.set(key(session), project);
     }
     return (ref: ProjectRef) => index.get(key(ref));
-  }, [snapshot]);
+  }, [items]);
 
   const value = useMemo<Projects>(() => ({
-    projects: snapshot?.projects ?? [], loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
+    projects: items, loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
     href: id => projectPath(basePath, id), open, start,
     refresh: () => void workbench.refreshProjects(),
     create: () => setDialog({ kind: "create", sessions: [] }),
@@ -94,19 +96,24 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
     add: project => setDialog({ kind: "add", project }),
     move: sessions => setDialog({ kind: "move", sessions }),
     archive: project => setDialog({ kind: "archive", project }),
+    coordinate: async (project, ref) => {
+      if (!snapshot || pending) return;
+      const ok = await workbench.updateProjects({ op: "coordinate", id: project.id, sessions: [ref], revision: snapshot.revision });
+      setMutationError(!ok);
+    },
     pin: async project => {
       if (!snapshot || pending) return;
       const ok = await workbench.updateProjects({ op: "update", id: project.id, pinned: !project.pinned, revision: snapshot.revision });
-      setPinError(!ok);
+      setMutationError(!ok);
     },
-  }), [workbench, basePath, snapshot, pending, error, activeId, of, open, start]);
+  }), [workbench, basePath, snapshot, items, pending, error, activeId, of, open, start]);
 
   return <ProjectsContext.Provider value={value}>
     {children}
     {dialog && <ProjectDialog key={dialog.kind} state={dialog} workbench={workbench}
       close={() => setDialog(null)} create={sessions => setDialog({ kind: "create", sessions })} />}
-    {pinError && error && <div className="project-warning" role="alert">{error}
-      <button aria-label="Dismiss" className="plain-icon-button" onClick={() => setPinError(false)}><Icon name="close" /></button>
+    {mutationError && error && <div className="project-warning" role="alert">{error}
+      <button aria-label="Dismiss" className="plain-icon-button" onClick={() => setMutationError(false)}><Icon name="close" /></button>
     </div>}
   </ProjectsContext.Provider>;
 }

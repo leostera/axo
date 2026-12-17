@@ -229,7 +229,10 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   }, [workbench]);
   const closeSessions = () => {
     if (window.history.state?.fromChat) window.history.back();
-    else setDirectory(null);
+    else {
+      if (workbench.selection?.kind === "new" && workbench.selection.coordinator) workbench.newChat();
+      setDirectory(null);
+    }
   };
   useEffect(() => { if (directory) dictation?.composerHidden(); }, [directory, dictation]);
 
@@ -344,7 +347,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         </div>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
           {directory?.kind === "projects" ? (
-            <ProjectsPage key={directory.id} projectId={directory.id} workbench={workbench} basePath={basePath} asking={asking} wide={wide}
+            <ProjectsPage key={directory.id} projectId={directory.id}
+              conversation={<Conversation coordinator basePath={basePath} workbench={workbench} dictation={dictation} wide={wide}
+                visible={!settings && !sheet && (wide || layer === "conversation")} onShowChats={() => show("chats")}
+                onToggleInfo={toggleInfo} onApps={appsUrl ? openApps : undefined} />}
+              onLeaveCoordinator={() => setDirectory(null)} workbench={workbench} basePath={basePath} asking={asking} wide={wide}
               onSelect={handleSelectChat} onAction={handleAction} onClose={closeSessions} onShowChats={() => show("chats")} />
           ) : directory ? (
             <SessionsPage workbench={workbench} basePath={basePath} asking={asking} wide={wide}

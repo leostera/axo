@@ -310,7 +310,7 @@ export class Chat {
 /**
  * The open chat, or a new one waiting for its first message on the open Mac, in its home folder.
  */
-export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string };
+export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string; coordinator?: boolean };
 
 export type SendOutcome =
   | { kind: "sent" }
@@ -401,9 +401,15 @@ function describe(error: unknown): string {
 }
 
 /** Keep the request and any explicit $skill together. Instructions are visible in the first turn. */
-export function firstMessage(draft: string, project?: Project): string {
+export function firstMessage(draft: string, project?: Project, coordinator = false): string {
   if (!project) return draft;
   const instructions = project.instructions.trim();
+  if (coordinator) {
+    const roster = project.sessions.slice(0, 100).map(s => s.hostId + "/" + s.sessionId).join("\n");
+    return [draft.trim(), `You coordinate the project ${project.name}. Track decisions, use available session tools to delegate and collect results when requested, and flag blockers. Ask before taking actions beyond the request.`,
+      instructions && "Project instructions\n" + instructions, roster && "Existing sessions at project start (host/session)\n" + roster]
+      .filter(Boolean).join("\n\n");
+  }
   if (!instructions) return draft;
   return `Request\n${draft.trim()}\n\nProject instructions (${project.name})\n${instructions}`;
 }
@@ -617,6 +623,7 @@ export class ChatWorkbench {
     this.applyListing(saved.listing);
     this.hostsPhase = "cached";
     this.filedSessions = saved.filed ?? new Set();
+    this.cachedProjects = saved.projects ?? [];
     this.cachedPreviewKeys.clear();
     for (const savedChat of saved.chats) {
       this.cachedPreviewKeys.add(`${savedChat.hostId}/${savedChat.sessionId}`);
@@ -676,6 +683,7 @@ export class ChatWorkbench {
       return [{ hostId, sessionId, records: chat.transcript.records }];
     });
     this.cache.writeMerged({ listing: { hosts: this.listedHosts, sessions }, chats, filed: this.filedSessions,
+      projects: this.projectSnapshot?.projects ?? (this.cachedProjects.length ? this.cachedProjects : undefined),
       selected: this.openHostId ? { hostId: this.openHostId, sessionId: this.selection?.kind === "chat" ? this.selection.sessionId : null } : null,
       drafts: [...this.drafts] });
   }
@@ -688,6 +696,7 @@ export class ChatWorkbench {
     if (this.cacheTimer) clearTimeout(this.cacheTimer);
     this.cacheTimer = null;
     this.cachedPreviewKeys.clear();
+    this.cachedProjects = [];
     this.cache?.clear();
     this.cache = null; // In-flight socket callbacks must not repopulate a signed-out account.
   }
@@ -906,8 +915,11 @@ export class ChatWorkbench {
     void this.backend.connect(this.identity.current(), {
       hosts: mine(hosts => this.listHosts(hosts)),
       sessions: mine((hostId, sessions) => this.updateSessions(hostId, sessions)),
+      projectsReady: mine(list => this.useProjectList(list)),
       projectsChanged: mine(revision => {
-        if (revision > (this.projectSnapshot?.revision ?? -1)) void this.refreshProjects();
+        if (revision <= (this.projectSnapshot?.revision ?? -1)) return;
+        this.projectNotice = Math.max(revision, this.projectNotice);
+        if (!this.projectPending) void this.refreshProjects();
       }),
       branchesChanged: mine((hostId, sessionId) => {
         const opened = this.opened;
@@ -945,7 +957,8 @@ export class ChatWorkbench {
       this.failure = null;
       this.reconnectAttempt = 0;
       this.applyListing(connection.hello);
-      if (connection.projects) void this.refreshProjects();
+      // Backends without an early account hello expose the directory only once connected.
+      if (!this.listProjects && connection.projects) void this.refreshProjects();
       if (!this.openHost) {
         const next = this.hosts.find(host => host.status === "online") ?? this.hosts[0];
         if (next) this.openMac(next.hostId);
@@ -963,6 +976,7 @@ export class ChatWorkbench {
     }, error => {
       if (generation !== this.generation) return;
       if (this.hostsPhase === "loading") this.hostsPhase = "failed";
+      this.useProjectList(null);
       this.failure = describe(error);
       this.scheduleReconnect();
       this.changed();
@@ -971,6 +985,7 @@ export class ChatWorkbench {
 
   private connectionLost(error: Error): void {
     this.connection = null;
+    this.useProjectList(null);
     if (this.projectPending) this.projectError = "Connection lost. Check the project's state before trying again.";
     // What is still asked comes again with the next hello.
     this.asked.clear();
@@ -1016,6 +1031,7 @@ export class ChatWorkbench {
     this.restartTimers.clear();
     this.connection?.close();
     this.connection = null;
+    this.useProjectList(null);
     this.link = "idle";
     this.listeners.clear();
   }
@@ -1027,10 +1043,14 @@ export class ChatWorkbench {
   // MARK: - Projects
 
   projectSnapshot: ProjectSnapshot | null = null;
+  cachedProjects: Project[] = [];
   filedSessions?: ReadonlySet<string>;
   projectError: string | null = null;
   projectPending = false;
   private projectRead = 0;
+  private listProjects: (() => Promise<ProjectSnapshot>) | null = null;
+  private projectLoad: Promise<void> | null = null;
+  private projectNotice = -1;
 
   get newProjectId(): string | null {
     return this.selection?.kind === "new" ? this.selection.projectId ?? null : null;
@@ -1040,30 +1060,59 @@ export class ChatWorkbench {
   private receiveProjects(snapshot: ProjectSnapshot): void {
     if (this.projectSnapshot && snapshot.revision <= this.projectSnapshot.revision) return;
     this.projectSnapshot = snapshot;
+    this.cachedProjects = [];
     this.filedSessions = new Set(snapshot.projects.flatMap(p => p.sessions.map(s => `${s.hostId}/${s.sessionId}`)));
     this.scheduleCache();
   }
 
-  async refreshProjects(): Promise<void> {
+  /** A direct connection can fall back to a new relayed account socket during startup. */
+  private useProjectList(list: (() => Promise<ProjectSnapshot>) | null): void {
+    this.listProjects = list;
+    this.projectLoad = null;
+    this.projectNotice = -1;
+    if (list) void this.refreshProjects();
+  }
+
+  refreshProjects(): Promise<void> {
     const connection = this.connection;
-    if (!connection?.active || !connection.projects) return;
-    const read = ++this.projectRead;
-    try {
-      const snapshot = await connection.projects({ op: "list" });
-      if (connection !== this.connection) return;
-      this.receiveProjects(snapshot);
-      if (read === this.projectRead && !this.projectPending) this.projectError = null;
-    } catch {
-      if (connection !== this.connection || read !== this.projectRead || this.projectPending) return;
-      this.projectError = "Could not load projects. Try refreshing.";
+    if (!this.listProjects && connection?.active && connection.projects) {
+      this.listProjects = () => connection.projects!({ op: "list" });
     }
-    this.changed(false);
+    const list = this.listProjects;
+    if (!list) return Promise.resolve();
+    if (this.projectLoad) return this.projectLoad;
+    this.projectLoad = this.readProjects(list).finally(() => {
+      if (this.listProjects === list) this.projectLoad = null;
+    });
+    return this.projectLoad;
+  }
+
+  private async readProjects(list: () => Promise<ProjectSnapshot>): Promise<void> {
+    const read = ++this.projectRead;
+    while (list === this.listProjects) {
+      const notice = this.projectNotice;
+      try {
+        const snapshot = await list();
+        if (list !== this.listProjects) return;
+        if (snapshot.revision < this.projectNotice) throw new Error("Project directory behind account notice");
+        this.receiveProjects(snapshot);
+        if (read === this.projectRead && !this.projectPending) this.projectError = null;
+      } catch {
+        if (list !== this.listProjects) return;
+        // Coalesce a burst of notices, retrying only if a change arrived during this read.
+        if (notice < this.projectNotice) continue;
+        if (read !== this.projectRead || this.projectPending) return;
+        this.projectError = "Could not load projects. Try refreshing.";
+      }
+      this.changed(false);
+      return;
+    }
   }
 
   /** Never replay a stale edit against a newer revision. Only a lagging host index is retryable. */
   async updateProjects(request: Exclude<ProjectRequest, { op: "list" }>): Promise<boolean> {
     const connection = this.connection;
-    if (this.projectPending || !connection?.active || !connection.projects) {
+    if (this.projectPending || !this.projectSnapshot || !connection?.active || !connection.projects) {
       this.projectError = this.projectPending ? "Another project change is in progress. Try again." : "Reconnect to change projects.";
       this.changed(false);
       return false;
@@ -1098,6 +1147,7 @@ export class ChatWorkbench {
     } finally {
       this.projectRead++;
       this.projectPending = false;
+      if (this.projectNotice > (this.projectSnapshot?.revision ?? -1)) void this.refreshProjects();
       this.changed(false);
     }
   }
@@ -1249,7 +1299,7 @@ export class ChatWorkbench {
     if (hostId === this.openHostId) return;
     this.openHostId = hostId;
     this.branchFocus = undefined;
-    this.selection = this.newProjectId ? { kind: "new", projectId: this.newProjectId } : { kind: "new" };
+    if (!this.newProjectId) this.selection = { kind: "new" };
     this.closeOpened();
     this.failure = null;
     this.changed();
@@ -1501,11 +1551,11 @@ export class ChatWorkbench {
   }
 
   /** A new chat on `hostId` (the open Mac when not given). */
-  newChat(hostId: string | null = null, projectId: string | null = null): void {
+  newChat(hostId: string | null = null, projectId: string | null = null, coordinator = false): void {
     this.branchFocus = undefined;
     this.navigationRevision += 1;
     if (hostId && hostId !== this.openHostId) this.openMac(hostId);
-    this.selection = projectId ? { kind: "new", projectId } : { kind: "new" };
+    this.selection = projectId ? { kind: "new", projectId, ...(coordinator && { coordinator }) } : { kind: "new" };
     this.closeOpened();
     this.evictInactiveChats();
     this.failure = null;
@@ -1824,7 +1874,8 @@ export class ChatWorkbench {
 
   private draftKey(selection: Selection): string {
     if (selection.kind === "chat") return `${this.openHostId}/chat/${selection.sessionId}`;
-    return selection.projectId ? `${this.openHostId}/new/${selection.projectId}` : `${this.openHostId}/new`;
+    const scope = selection.coordinator ? "coordinator" : "new";
+    return selection.projectId ? `${this.openHostId}/${scope}/${selection.projectId}` : `${this.openHostId}/new`;
   }
 
   get selectedDraftKey(): string | null {
@@ -2002,7 +2053,8 @@ export class ChatWorkbench {
       const project = snapshot?.projects.find(p => p.id === draft.projectId);
       const text = this.draft(draft);
       const skill = this.draftSkill;
-      const first = firstMessage(text, project);
+      if (draft.coordinator && project?.coordinator) return this.report("This project already has a coordinator. Open it from Projects.");
+      const first = firstMessage(text, project, draft.coordinator);
       if (draft.projectId) {
         if (!project || project.archived) return this.report("This project is unavailable or archived. Your draft is saved.");
         if (this.projectPending) return this.report("Wait for the project change to finish, then send again.");
@@ -2032,9 +2084,17 @@ export class ChatWorkbench {
           this.preparedChats.delete(scope);
           return this.report("The prepared session moved to another project. Send again to start a new one.");
         }
-        const filed = await this.fileNewSession(ref, project, snapshot.revision);
+        const filed = draft.coordinator
+          ? await this.updateProjects({ op: "coordinate", id: project.id, revision: snapshot.revision, sessions: [ref] })
+          : await this.fileNewSession(ref, project, snapshot.revision);
         if (!current()) return { kind: "failed" };
         if (!filed) return this.report(this.projectError ?? "Project changed. Check the session’s project and try again.");
+        const latest = this.projectOf(ref);
+        if (!latest || latest.id !== project.id || latest.archived || latest.instructions !== project.instructions
+          || latest.name !== project.name || (draft.coordinator && (latest.coordinator?.hostId !== ref.hostId
+          || latest.coordinator.sessionId !== ref.sessionId))) {
+          return this.report("The project changed. Review its settings before sending.");
+        }
         if (text !== this.draft(draft) || skill !== this.draftSkill) return this.report("Your draft changed. Review it and send again.");
       }
       this.addCreatedSession(host, created, agent);
@@ -2462,6 +2522,11 @@ export class ChatWorkbench {
     const { sessionId } = session;
     const connection = this.connection;
     if (!connection || this.chatActionError(host, sessionId)) return false;
+    const coordinator = this.projectOf({ hostId: host.hostId, sessionId })?.coordinator;
+    if (coordinator?.hostId === host.hostId && coordinator.sessionId === sessionId) {
+      this.report("Remove the coordinator from its project before archiving it.");
+      return false;
+    }
     try {
       const result = await connection.command("axo.remote.session.close", { target: this.reference(host), sessionId });
       if (!result.closed || result.sessionId !== sessionId) throw new Error("Unexpected close confirmation.");
@@ -2528,6 +2593,7 @@ export class ChatWorkbench {
 
   get draftCatalogScope(): string {
     const scope = `${this.agentHostKey}/${this.newChatAgent}`;
+    if (this.selection?.kind === "new" && this.selection.coordinator) return `${scope}/coordinator/${this.newProjectId}`;
     return this.newProjectId ? `${scope}/${this.newProjectId}` : scope;
   }
 
