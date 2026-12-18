@@ -181,6 +181,27 @@ public enum AppUpgradeError: Error, LocalizedError, Equatable {
 /// in over the running bundle, keeping the previous one beside it as .Axo.app.previous, as
 /// `install_app` does for dist/Axo.app. The caller restarts into it.
 public enum AppUpgradeInstaller {
+  public static let canonicalBundleName = "Axo.app"
+  public static let previousBundleName = ".Axo.app.previous"
+  static let stagingBundlePrefix = ".Axo.app.staging-"
+
+  /// Whether `name` is one of the updater's own backup or staging bundle names.
+  public static func isTransientBundleName(_ name: String) -> Bool {
+    name.caseInsensitiveCompare(previousBundleName) == .orderedSame
+      || name.lowercased().hasPrefix(stagingBundlePrefix.lowercased())
+  }
+
+  /// The canonical installation destination for a running Axo bundle.
+  /// When Axo was launched from a stale `.Axo.app.previous` or `.Axo.app.staging-*` backup,
+  /// updates and relaunches target the sibling `Axo.app` instead of mutating the hidden backup.
+  public static func installationBundleURL(for runningBundle: URL) -> URL {
+    let standardized = runningBundle.standardizedFileURL
+    guard isTransientBundleName(standardized.lastPathComponent) else { return standardized }
+    return standardized.deletingLastPathComponent()
+      .appendingPathComponent(canonicalBundleName)
+      .standardizedFileURL
+  }
+
   /// The team the running Axo is signed by; `nil` when it is ad hoc.
   public static func runningTeam() -> String? {
     var code: SecCode?
@@ -246,6 +267,9 @@ public enum AppUpgradeInstaller {
     // Nothing downloaded this way is quarantined, but a copy that is would be translocated and
     // could not register its LaunchAgents.
     _ = try? run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path]) { .install("") }
+    // Ensure unpacked folders are user-writable so future atomic swaps and cleanup cannot fail
+    // on read-only archive modes.
+    _ = try? run("/bin/chmod", ["-R", "u+w", app.path]) { .install("") }
 
     try Task.checkCancellation()
     try verify(app, bundleIdentifier: bundleIdentifier, team: team)
@@ -259,10 +283,11 @@ public enum AppUpgradeInstaller {
     do {
       try await commitStaged(staged, over: bundle, authorizeInstallation: authorizeInstallation)
     } catch {
-      try? FileManager.default.removeItem(at: staged)
+      removeBundle(at: staged)
       throw error
     }
     preservePrevious(staged, beside: bundle)
+    registerWithLaunchServices(bundle)
     return found
   }
 
@@ -338,18 +363,19 @@ public enum AppUpgradeInstaller {
   static func swapIn(_ app: URL, over bundle: URL) throws {
     let staged = try stage(app, beside: bundle)
     do { try replaceStaged(staged, over: bundle) }
-    catch { try? FileManager.default.removeItem(at: staged); throw error }
+    catch { removeBundle(at: staged); throw error }
     preservePrevious(staged, beside: bundle)
   }
 
   static func stage(_ app: URL, beside bundle: URL) throws -> URL {
-    let staged = bundle.deletingLastPathComponent().appendingPathComponent(".Axo.app.staging-\(UUID().uuidString)")
+    let staged = bundle.deletingLastPathComponent()
+      .appendingPathComponent("\(stagingBundlePrefix)\(UUID().uuidString)")
     do {
       try run("/usr/bin/ditto", [app.path, staged.path]) {
         AppUpgradeError.install("could not copy it beside \(bundle.path)")
       }
     } catch {
-      try? FileManager.default.removeItem(at: staged)
+      removeBundle(at: staged)
       throw error
     }
     return staged
@@ -365,19 +391,112 @@ public enum AppUpgradeInstaller {
   }
 
   private static func replaceStaged(_ staged: URL, over bundle: URL) throws {
-    guard renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, bundle.path, UInt32(RENAME_SWAP)) == 0 else {
-      let reason = String(cString: strerror(errno))
-      try? FileManager.default.removeItem(at: staged)
-      throw AppUpgradeError.install("could not swap it in: \(reason)")
+    if renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, bundle.path, UInt32(RENAME_SWAP)) == 0 {
+      return
     }
+    let swapErrno = errno
+    if swapErrno == ENOENT,
+      FileManager.default.fileExists(atPath: staged.path),
+      !FileManager.default.fileExists(atPath: bundle.path)
+    {
+      if renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, bundle.path, UInt32(RENAME_EXCL)) == 0 {
+        return
+      }
+      let placeErrno = errno
+      removeBundle(at: staged)
+      throw AppUpgradeError.install("could not put it in place: \(String(cString: strerror(placeErrno)))")
+    }
+    removeBundle(at: staged)
+    throw AppUpgradeError.install("could not swap it in: \(String(cString: strerror(swapErrno)))")
   }
 
   /// Post-commit housekeeping runs off the main actor. If rotation fails, retain the old bundle
   /// in its unique staging directory rather than deleting the last recoverable copy.
   static func preservePrevious(_ staged: URL, beside bundle: URL) {
-    let previous = bundle.deletingLastPathComponent().appendingPathComponent(".Axo.app.previous")
-    try? FileManager.default.removeItem(at: previous)
+    let resolvedBundle = bundle.standardizedFileURL
+    let previous = resolvedBundle.deletingLastPathComponent()
+      .appendingPathComponent(previousBundleName)
+      .standardizedFileURL
+    // Never delete or overwrite the installation target itself when a caller installs directly
+    // over `.Axo.app.previous` (case-insensitive on APFS).
+    guard previous.path.caseInsensitiveCompare(resolvedBundle.path) != .orderedSame else {
+      removeBundle(at: staged)
+      return
+    }
+    guard FileManager.default.fileExists(atPath: staged.path) else { return }
+    removeBundle(at: previous)
     try? FileManager.default.moveItem(at: staged, to: previous)
+  }
+
+  /// Removes stale `.Axo.app.previous` backups (and old orphaned `.Axo.app.staging-*` directories)
+  /// beside a live canonical `bundle` once no running Axo instance is executing from them.
+  /// Leaving `.Axo.app.previous` in `/Applications` keeps the old bundle's inode and LaunchServices
+  /// registration alive, allowing Dock bookmarks or LaunchServices to relaunch the old build.
+  public static func cleanupStaleArtifacts(
+    beside bundle: URL,
+    activeBundlePaths: Set<String> = [],
+    stagingMaxAge: TimeInterval = 10 * 60,
+    now: Date = Date(),
+    unregisterRemoved: Bool = false
+  ) {
+    let resolvedBundle = bundle.standardizedFileURL
+    guard !isTransientBundleName(resolvedBundle.lastPathComponent),
+      bundleBuild(of: resolvedBundle) != nil
+    else { return }
+
+    let normalizedActive = Set(activeBundlePaths.flatMap { path -> [String] in
+      let url = URL(fileURLWithPath: path)
+      return [
+        url.standardizedFileURL.path,
+        url.resolvingSymlinksInPath().standardizedFileURL.path,
+      ]
+    })
+    let canonicalPaths: Set<String> = [
+      resolvedBundle.path,
+      resolvedBundle.resolvingSymlinksInPath().standardizedFileURL.path,
+    ]
+
+    let parent = resolvedBundle.deletingLastPathComponent()
+    guard let entries = try? FileManager.default.contentsOfDirectory(
+      at: parent, includingPropertiesForKeys: [.contentModificationDateKey], options: []
+    ) else { return }
+
+    for entry in entries {
+      let name = entry.lastPathComponent
+      guard isTransientBundleName(name) else { continue }
+      let entryStandard = entry.standardizedFileURL.path
+      let entryReal = entry.resolvingSymlinksInPath().standardizedFileURL.path
+      if canonicalPaths.contains(entryStandard) || canonicalPaths.contains(entryReal) { continue }
+      if normalizedActive.contains(entryStandard) || normalizedActive.contains(entryReal) { continue }
+      if name.lowercased().hasPrefix(stagingBundlePrefix.lowercased()) {
+        let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? now
+        guard now.timeIntervalSince(modified) >= stagingMaxAge else { continue }
+      }
+      if unregisterRemoved {
+        unregisterFromLaunchServices(entry)
+      }
+      removeBundle(at: entry)
+    }
+  }
+
+  private static func removeBundle(at url: URL) {
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    if (try? FileManager.default.removeItem(at: url)) != nil { return }
+    _ = try? run("/bin/chmod", ["-R", "u+w", url.path]) { .install("") }
+    try? FileManager.default.removeItem(at: url)
+  }
+
+  private static let lsregisterPath =
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+  private static func registerWithLaunchServices(_ bundle: URL) {
+    guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else { return }
+    _ = try? run(lsregisterPath, ["-f", bundle.path]) { .install("") }
+  }
+
+  private static func unregisterFromLaunchServices(_ bundle: URL) {
+    guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else { return }
+    _ = try? run(lsregisterPath, ["-u", bundle.path]) { .install("") }
   }
 
   /// Never replace the frontend by reopening an old/moved bundle while claiming the requested

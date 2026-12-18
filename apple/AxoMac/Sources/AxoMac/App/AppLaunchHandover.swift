@@ -163,9 +163,10 @@ enum InstalledUpdateCheck {
 
   static func offerRestartIfUpdated() {
     let running = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+    let destination = AppUpgradeInstaller.installationBundleURL(for: Bundle.main.bundleURL)
     guard
       let installed = buildToOffer(
-        running: running, installed: AppAgentController.installedBuild(of: Bundle.main.bundleURL),
+        running: running, installed: AppAgentController.installedBuild(of: destination),
         declined: declinedBuild)
     else { return }
     let alert = NSAlert()

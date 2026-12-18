@@ -239,6 +239,111 @@ final class AppUpgradeTests: XCTestCase {
     XCTAssertThrowsError(try AppUpgradeInstaller.relaunchURL(for: 373, installedAt: installed))
   }
 
+  func testSwapInOverPreviousBackupDoesNotClobberNewBuild() throws {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("axo-upgrade-prev-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let previous = folder.appendingPathComponent(".Axo.app.previous")
+    let download = folder.appendingPathComponent("download/Axo.app")
+    try write(build: "383", to: previous)
+    try write(build: "396", to: download)
+
+    try AppUpgradeInstaller.swapIn(download, over: previous)
+
+    XCTAssertEqual(AppUpgradeInstaller.bundleBuild(of: previous), 396)
+    XCTAssertEqual(try AppUpgradeInstaller.relaunchURL(for: 396, installedAt: previous), previous)
+    let remainingStaging = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+      .filter { $0.hasPrefix(".Axo.app.staging-") }
+    XCTAssertTrue(remainingStaging.isEmpty, "Unexpected staging leftovers: \(remainingStaging)")
+  }
+
+  func testInstallationBundleURLRedirectsPreviousAndStagingBackToCanonicalAxoApp() {
+    XCTAssertEqual(
+      AppUpgradeInstaller.installationBundleURL(for: URL(fileURLWithPath: "/Applications/Axo.app")).path,
+      "/Applications/Axo.app")
+    XCTAssertEqual(
+      AppUpgradeInstaller.installationBundleURL(for: URL(fileURLWithPath: "/Users/leo/dist/Axo.app")).path,
+      "/Users/leo/dist/Axo.app")
+    XCTAssertEqual(
+      AppUpgradeInstaller.installationBundleURL(for: URL(fileURLWithPath: "/Applications/.Axo.app.previous")).path,
+      "/Applications/Axo.app")
+    XCTAssertEqual(
+      AppUpgradeInstaller.installationBundleURL(for: URL(fileURLWithPath: "/Applications/.AXO.APP.PREVIOUS")).path,
+      "/Applications/Axo.app")
+    XCTAssertEqual(
+      AppUpgradeInstaller.installationBundleURL(for: URL(fileURLWithPath: "/Applications/.Axo.app.staging-1234")).path,
+      "/Applications/Axo.app")
+  }
+
+  func testSwapInPlacesNewBundleWhenCanonicalDestinationIsMissing() throws {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("axo-upgrade-missing-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let previous = folder.appendingPathComponent(".Axo.app.previous")
+    let canonical = folder.appendingPathComponent("Axo.app")
+    let download = folder.appendingPathComponent("download/Axo.app")
+    try write(build: "383", to: previous)
+    try write(build: "396", to: download)
+
+    try AppUpgradeInstaller.swapIn(download, over: canonical)
+
+    XCTAssertEqual(AppUpgradeInstaller.bundleBuild(of: canonical), 396)
+    XCTAssertEqual(try AppUpgradeInstaller.relaunchURL(for: 396, installedAt: canonical), canonical)
+    XCTAssertEqual(
+      AppUpgradeInstaller.bundleBuild(of: previous), 383,
+      "Placing a missing canonical bundle must leave a running .Axo.app.previous intact until handover")
+  }
+
+  func testCleanupStaleArtifactsRemovesUnusedPreviousAndOldStagingOnly() throws {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("axo-upgrade-cleanup-\(UUID().uuidString)")
+    defer {
+      // Ensure cleanup of test directory even if read-only permissions remain on failure.
+      let chmod = Process()
+      chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+      chmod.arguments = ["-R", "u+w", folder.path]
+      try? chmod.run()
+      chmod.waitUntilExit()
+      try? FileManager.default.removeItem(at: folder)
+    }
+    let app = folder.appendingPathComponent("Axo.app")
+    let previous = folder.appendingPathComponent(".Axo.app.previous")
+    let freshStaging = folder.appendingPathComponent(".Axo.app.staging-fresh")
+    let staleStaging = folder.appendingPathComponent(".Axo.app.staging-stale")
+    try write(build: "396", to: app)
+    try write(build: "383", to: previous)
+    try write(build: "397", to: freshStaging)
+    try write(build: "395", to: staleStaging)
+
+    // Simulate read-only directory permissions inside `.Axo.app.previous`.
+    try FileManager.default.setAttributes(
+      [.posixPermissions: 0o555], ofItemAtPath: previous.appendingPathComponent("Contents").path)
+
+    let now = Date()
+    try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: freshStaging.path)
+    try FileManager.default.setAttributes(
+      [.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: staleStaging.path)
+
+    // While an active process runs from `.Axo.app.previous`, keep it intact; remove only old staging.
+    AppUpgradeInstaller.cleanupStaleArtifacts(
+      beside: app, activeBundlePaths: [previous.path], stagingMaxAge: 600, now: now)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: previous.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: freshStaging.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: staleStaging.path))
+
+    // Calling cleanup with `.Axo.app.previous` itself as `beside` must be a no-op.
+    AppUpgradeInstaller.cleanupStaleArtifacts(
+      beside: previous, activeBundlePaths: [], stagingMaxAge: 600, now: now)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: previous.path))
+
+    // Once only the canonical `Axo.app` is active, `.Axo.app.previous` is removed (even when read-only).
+    AppUpgradeInstaller.cleanupStaleArtifacts(
+      beside: app, activeBundlePaths: [app.path], stagingMaxAge: 600, now: now)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: previous.path))
+    XCTAssertEqual(AppUpgradeInstaller.bundleBuild(of: app), 396)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: freshStaging.path))
+  }
+
   func testTheMenuNamesAnUpgradeByItsVersion() {
     XCTAssertEqual(AppUpgrade.published(release(build: 270, version: "0.3")).title, "Axo v0.3")
     XCTAssertEqual(AppUpgrade.installed(build: 271, axodBuild: nil, version: "0.4").title, "Axo v0.4")

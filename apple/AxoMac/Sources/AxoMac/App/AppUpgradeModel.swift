@@ -44,8 +44,9 @@ final class AppUpgradeModel {
   private static let backgroundInterval: TimeInterval = 60
   private static let manualBackgroundInterval: TimeInterval = 60 * 60
 
-  // Keep the installation destination across replacement; never follow the old bundle aside.
-  private let bundle = Bundle.main.bundleURL.standardizedFileURL
+  // Keep the canonical installation destination across replacement; never follow the old bundle
+  // aside or install updates back into `.Axo.app.previous`.
+  private let bundle = AppUpgradeInstaller.installationBundleURL(for: Bundle.main.bundleURL)
 
   /// This Axo as the About pane shows it: "Axo 0.2 (abc1234, build 269)".
   static var runningTitle: String {
@@ -65,11 +66,23 @@ final class AppUpgradeModel {
   /// Poll once a minute when opted in; otherwise keep hourly background checks.
   func start() {
     guard timer == nil else { return }
+    scheduleStaleArtifactCleanup()
     backgroundCheckedAt = Date()
     refresh(force: true)
     timer = Timer.scheduledTimer(withTimeInterval: Self.backgroundInterval, repeats: true) {
       _ in
       MainActor.assumeIsolated { AppUpgradeModel.shared.backgroundTick() }
+    }
+  }
+
+  private func scheduleStaleArtifactCleanup() {
+    let agent = AppAgentController()
+    let activePaths = Set(
+      ([agent.currentInstance()] + agent.otherInstances()).compactMap(\.bundlePath))
+    let destination = bundle
+    Task.detached(priority: .utility) {
+      AppUpgradeInstaller.cleanupStaleArtifacts(
+        beside: destination, activeBundlePaths: activePaths, unregisterRemoved: true)
     }
   }
 
