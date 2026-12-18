@@ -446,8 +446,13 @@ class RevealState {
 
     const shown: Shown[] = [];
     for (const [index, { message, live: isLive }] of all.entries()) {
-      const revealing = this.revealingKeys.has(message.key) && !this.done.has(message.key);
       const more = index < all.length - 1;
+      // Superseded thinking blocks must not stall subsequent thinking blocks, tool calls, or the
+      // final reply behind sequential word-by-word reveal.
+      if (message.role === "thinking" && more && this.revealingKeys.has(message.key) && !this.done.has(message.key)) {
+        this.finished(message.key);
+      }
+      const revealing = this.revealingKeys.has(message.key) && !this.done.has(message.key);
       shown.push({
         message, live: isLive, enter: this.entering.has(message.key),
         reveal: revealing ? { final: !isLive || more, hurry: more, fade: !this.historyLive.has(message.key) } : null,

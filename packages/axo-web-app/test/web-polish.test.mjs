@@ -463,3 +463,97 @@ test("streaming thinking messages stay pinned to the bottom without spurious Jum
     if (app) await app.close(); else { cloud.wss.close(); cloud.http.close(); }
   }
 });
+
+test("asking a message followed by 20 thinking blocks and a final reply stays pinned to the bottom without Jump button", browserOptions, async () => {
+  for (const [mode, reducedMotion] of [["standalone", "no-preference"], ["standalone-reduced", "reduce"], ["coordinator", "no-preference"]]) {
+    const isCoordinator = mode === "coordinator";
+    const sessionId = sid(mode === "standalone" ? 19 : mode === "standalone-reduced" ? 21 : 20);
+    const projectId = sid(88);
+    const history = Array.from({ length: 20 }, (_, i) => record(i + 1, {
+      role: i % 2 ? "assistant" : "user",
+      timestamp: 1_700_000_000_000 + i,
+      content: [{ type: "text", text: `Earlier ${i + 1}: ${"context line for scrollback ".repeat(6)}` }],
+    }));
+    const projects = isCoordinator ? [{
+      id: projectId, name: "Axo", instructions: "", icon: "bolt", archived: false, pinned: true,
+      coordinator: { hostId, sessionId },
+      sessions: [{ hostId, sessionId }],
+    }] : [];
+    const cloud = await startCloud(new Map([[sessionId, history]]), [listed(sessionId, mode, history.length)], { projects });
+    let app;
+    try {
+      app = await startApp(cloud);
+      const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
+      if (reducedMotion === "reduce") await page.emulateMedia({ reducedMotion: "reduce" });
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      const url = isCoordinator
+        ? `${app.appUrl}/__tests__/chat/projects/${projectId}/`
+        : `${app.appUrl}/__tests__/chat/${hostId}/${sessionId}`;
+      await page.goto(url, { waitUntil: "networkidle" });
+      await page.getByText("Earlier 20:", { exact: false }).waitFor();
+
+      // User asks a multi-line message (growing then shrinking the composer footer).
+      const box = page.getByRole("textbox", { name: "Message", exact: true });
+      await box.fill("Investigate all 20 steps\nand report back\nwith the summary");
+      await box.press("Enter");
+      await page.waitForFunction(() => true);
+      await page.waitForTimeout(40);
+      const prompt = cloud.prompts[0];
+      assert.ok(prompt, `${mode}: prompt sent`);
+      cloud.status(sessionId, "working");
+      cloud.custom(sessionId, "axo.command", { commandId: prompt.commandId });
+      cloud.write(sessionId, { role: "user", content: [{ type: "text", text: prompt.text }] });
+
+      // First a running bash tool with a multi-line preview (.tool-glance), then it completes
+      // (shrinking the row) immediately before 20 thinking blocks and the final assistant reply arrive.
+      const baseTs = 1_700_050_000_000;
+      cloud.write(sessionId, {
+        role: "assistant", timestamp: baseTs, stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "prep-bash", name: "bash", arguments: { command: "echo step1\necho step2\necho step3\necho step4" } }],
+      });
+      await page.locator(".tool-glance").waitFor();
+      await page.waitForTimeout(60);
+
+      cloud.write(sessionId, {
+        role: "toolResult", toolCallId: "prep-bash", toolName: "bash", isError: false,
+        content: [{ type: "text", text: "ok" }],
+      });
+      // Short gap so React commits the shrunk ToolCard before the 20 thinking blocks commit.
+      await page.waitForTimeout(2);
+
+      for (let i = 1; i <= 20; i++) {
+        const ts = baseTs + i * 1000;
+        const thought = `Thinking block ${i}: ${"analyzing every detail of the codebase carefully ".repeat(6)}`;
+        cloud.write(sessionId, {
+          role: "assistant", timestamp: ts, stopReason: "toolUse",
+          content: [
+            { type: "thinking", thinking: thought },
+            { type: "toolCall", id: `step-${i}`, name: "read", arguments: { path: `src/file${i}.ts` } },
+          ],
+        });
+        cloud.write(sessionId, {
+          role: "toolResult", toolCallId: `step-${i}`, toolName: "read", isError: false,
+          content: [{ type: "text", text: `contents ${i}` }],
+        });
+      }
+      cloud.write(sessionId, {
+        role: "assistant", timestamp: baseTs + 30_000,
+        content: [{ type: "text", text: "All 20 thinking steps complete — here is the final answer." }],
+      });
+      cloud.status(sessionId, "ready");
+
+      // Final answer must appear promptly (not stalled for 7s behind 20 sequential thinking reveals)
+      // and stay pinned at the bottom with no Jump button.
+      await page.getByText("All 20 thinking steps complete — here is the final answer.", { exact: true }).waitFor({ timeout: 2_500 });
+      await page.waitForFunction(() => {
+        const el = document.querySelector("[data-testid=transcript]");
+        return el && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+      }, null, { timeout: 2_500 });
+      assert.equal(await page.locator(".jump-button").count(), 0, `${mode}: Jump button must not appear while auto-scrolling through thinking blocks`);
+      assert.deepEqual(errors, []);
+    } finally {
+      if (app) await app.close(); else { cloud.wss.close(); cloud.http.close(); }
+    }
+  }
+});

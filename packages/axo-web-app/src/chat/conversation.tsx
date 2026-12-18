@@ -166,6 +166,24 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     lastScrollTop.current = element.scrollTop;
     lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
   };
+  /**
+   * Runs synchronously in layout effects after transcript/row commits so clamped shrinks
+   * (e.g. a completed tool card collapsing its running preview) update tracked bounds before
+   * subsequent growth or a delayed scroll event can mistake the clamp for upward reader scroll.
+   */
+  const syncLayout = useCallback(() => {
+    const element = scroller.current;
+    if (!element || !following.current || held.current) return;
+    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+    if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
+      lastScrollTop.current = element.scrollTop;
+      lastMaxScrollTop.current = maxTop;
+    } else if (element.scrollTop < lastScrollTop.current - 0.5 && maxTop >= lastMaxScrollTop.current - 0.5 && !isAtScrollEnd(maxTop - element.scrollTop)) {
+      return;
+    } else {
+      followEnd(element);
+    }
+  }, []);
   const [showJump, setShowJump] = useState(false);
   const [hasNew, setHasNew] = useState(false);
   /**
@@ -421,12 +439,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
       seenLastRow.current = feed.items.at(-1)?.id;
       seenLastMessage.current = feed.lastMessageId;
     }
-    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-    if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
-      lastScrollTop.current = element.scrollTop;
-      lastMaxScrollTop.current = maxTop;
-    }
-  }, [session?.sessionId, history.kind, working, awaitingReply, requests.length, empty, hiddenTop, showJump, hasQueuedBacklog]);
+    syncLayout();
+  }, [session?.sessionId, history.kind, working, awaitingReply, requests.length, empty, hiddenTop, showJump, hasQueuedBacklog, syncLayout]);
   const trouble = !host ? null
     : workbench.hostsPhase === "cached" ? `Connecting to ${host.label}…`
     : host.status !== "online" ? `${host.label} is offline`
@@ -481,7 +495,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
             onClick={() => workbench.loadEarlierAnswers()}>Load earlier answers</button>}
           <HoldRow.Provider value={holdRow}><ConversationRows key={sessionKey} feed={feed} hiddenTop={hiddenTop}
             answers={answers?.entries} epoch={chat?.epoch} hasOlder={!!chat?.older} through={readOnly ? transcript?.lastCursor : undefined}
-            dismiss={dismiss} /></HoldRow.Provider>
+            dismiss={dismiss} onLayout={syncLayout} /></HoldRow.Provider>
           {requests.map(question => <ElicitationCard inline key={question.elicitation.id} question={question}
             canAnswer={online && !chat?.cached && workbench.link === "connected"}
             onAnswer={(action, values, content) => void workbench.answerQuestion(question.elicitation.id, action, values, content)} />)}
@@ -1196,11 +1210,13 @@ function useInlineRequests(workbench: ChatWorkbench, hostId?: string, sessionId?
   return requests;
 }
 
-const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismiss, answers, epoch, hasOlder, through }: {
+const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismiss, answers, epoch, hasOlder, through, onLayout }: {
   feed: ConversationFeed; hiddenTop: number; dismiss: (id: string) => void;
   answers?: ElicitationHistoryEntry[]; epoch?: number | null; hasOlder: boolean; through?: number;
+  onLayout: () => void;
 }) {
-  useSyncExternalStore(feed.subscribe, feed.getVersion);
+  const feedVersion = useSyncExternalStore(feed.subscribe, feed.getVersion);
+  useLayoutEffect(() => { onLayout(); }, [feedVersion, hiddenTop, onLayout]);
   const start = Math.min(hiddenTop, Math.max(0, feed.items.length - INITIAL_VISIBLE_ROWS));
   const visible = start > 0 ? feed.items.slice(start) : feed.items;
   const scope = useContext(BranchContext);
@@ -1225,14 +1241,15 @@ const ConversationRows = memo(function ConversationRows({ feed, hiddenTop, dismi
     {trails.get(index)?.map(split => <BranchTrails key={split.cursor} split={split} />)}
   </>;
   return <>{at(-1)}{visible.map((item, index) => <Fragment key={item.id}>
-    <RowView item={item} dismiss={dismiss} />
+    <RowView item={item} dismiss={dismiss} onLayout={onLayout} />
     {at(index + start)}
   </Fragment>)}</>;
 });
 
 /** One row: rendered when its own row changes (a reply's words coming out), and only then. */
-const RowView = memo(function RowView({ item, dismiss }: { item: FeedItem; dismiss: (id: string) => void }) {
-  useSyncExternalStore(item.subscribe, item.getVersion);
+const RowView = memo(function RowView({ item, dismiss, onLayout }: { item: FeedItem; dismiss: (id: string) => void; onLayout: () => void }) {
+  const version = useSyncExternalStore(item.subscribe, item.getVersion);
+  useLayoutEffect(() => { if (version > 0) onLayout(); }, [version, onLayout]);
   const row = item.row;
   if (row.kind === "waiting") return <PendingView prompt={row.prompt} onDismiss={() => dismiss(row.prompt.id)} />;
   return <MessageView message={row.message} working={row.working} live={row.live} enter={row.enter}

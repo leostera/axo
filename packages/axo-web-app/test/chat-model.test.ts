@@ -4114,3 +4114,29 @@ test("live streaming thinking does not raise hasQueuedBacklog while multi-messag
   feed.dispose();
 });
 
+test("superseded thinking blocks finish immediately without blocking 20 thinking turns or the final reply", () => {
+  const transcript = transcriptOf([said(1, "user", "Analyze 20 steps")]);
+  const feed = feedOf(transcript);
+  let cursor = 2;
+  for (let i = 1; i <= 20; i++) {
+    transcript.append([
+      said(cursor++, "assistant", [
+        { type: "thinking", thinking: `Thought ${i}: inspecting module ${i}` },
+        { type: "toolCall", id: `tc-${i}`, name: "read", arguments: { path: `src/m${i}.ts` } },
+      ], { timestamp: 1000 + i }),
+    ]);
+  }
+  transcript.append([said(cursor++, "assistant", "Final summary after 20 steps.", { timestamp: 2000 })]);
+  feed.update(transcript, []);
+  assert.equal(feed.hasQueuedBacklog, false, "superseded thinking blocks must not build a Jump backlog");
+  // All 20 thinking blocks + 20 tool calls + the final assistant reply are immediately present.
+  assert.equal(feed.items.length, 1 + 40 + 1);
+  assert.equal(feed.items.at(-1)?.row.kind === "message" ? feed.items.at(-1)!.row.message.text : null, "Final summary after 20 steps.");
+  // Superseded thinking rows show whole (revealed === null); only the final assistant reply reveals.
+  const thinkingRows = feed.items.filter(item => item.row.kind === "message" && item.row.message.role === "thinking");
+  assert.equal(thinkingRows.length, 20);
+  assert.ok(thinkingRows.every(item => item.revealed === null), "all superseded thinking blocks render whole immediately");
+  assert.ok(feed.items.at(-1)?.revealed !== null, "the final assistant reply still reveals smoothly");
+  feed.dispose();
+});
+
