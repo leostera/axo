@@ -275,6 +275,8 @@ export class Chat {
   pending: PendingPrompt[] = [];
   history: HistoryState = { kind: "none" };
   stopping = false;
+  /** Working was inferred locally from live progress or live unsettled records while host status lagged. */
+  inferredWorking = false;
   /** A restart was asked for and the agent is not ready again yet. */
   restarting = false;
   /** The restart has been seen to take the agent down (or start it); its next `ready` ends it. */
@@ -629,7 +631,7 @@ export class ChatWorkbench {
   }
 
   private restoreCache(saved: ChatSnapshot): void {
-    this.applyListing(saved.listing);
+    this.applyListing(saved.listing, false);
     this.hostsPhase = "cached";
     this.filedSessions = saved.filed ?? new Set();
     this.cachedProjects = saved.projects ?? [];
@@ -655,6 +657,7 @@ export class ChatWorkbench {
     chat.transcript = new ChatTranscript();
     chat.transcript.append(records);
     chat.transcript.settle(false);
+    chat.inferredWorking = false;
     chat.cached = true;
     // Never use browser data as a trusted epoch/cursor: open a fresh window on reconnect.
     chat.epoch = null;
@@ -804,6 +807,7 @@ export class ChatWorkbench {
     if (this.activeFeed?.feed === chat.feed) this.activeFeed = null;
     chat.feed.clear();
     chat.transcript = null;
+    chat.inferredWorking = false;
     chat.commands = null;
     chat.models = null;
     chat.epoch = null;
@@ -823,9 +827,31 @@ export class ChatWorkbench {
     return null;
   }
 
+  /** Whether this tab knows a session currently has live work in flight. */
+  isSessionWorking(sessionId: string): boolean {
+    const chat = this.chats.get(sessionId);
+    if (!chat || chat.cached) return false;
+    if (chat.transcript?.working || chat.transcript?.hasLiveProgress) return true;
+    if (chat.pending.some(p => p.state === "sending" || p.state === "sent" || p.state === "waking" || p.state === "queued")) return true;
+    if (this.opened?.sessionId === sessionId && this.opened.queue?.items.some(item => item.state === "sending")) return true;
+    return false;
+  }
+
+  /** Session ids currently known locally to have live work in flight (for sidebar/project markers). */
+  get workingSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const sessionId of this.chats.keys()) {
+      if (this.isSessionWorking(sessionId)) ids.push(sessionId);
+    }
+    if (this.opened && !this.chats.has(this.opened.sessionId) && this.isSessionWorking(this.opened.sessionId)) {
+      ids.push(this.opened.sessionId);
+    }
+    return ids;
+  }
+
   /** Whether a session is currently Active (working, asking, or recently active) and should stay warm. */
   private isActiveSession(sessionId: string, now = Date.now()): boolean {
-    if (this.questions(sessionId).length > 0) return true;
+    if (this.questions(sessionId).length > 0 || this.isSessionWorking(sessionId)) return true;
     const session = this.findSession(sessionId);
     if (!session) return false;
     if (session.status === "working" || session.status === "needsAttention" || session.status === "starting") return true;
@@ -1322,10 +1348,24 @@ export class ChatWorkbench {
     }
   }
 
-  private applyListing(listing: ClientHello): void {
+  private applyListing(listing: ClientHello, live = true): void {
+    const previousStatuses = new Map<string, SessionStatus | null>();
+    if (live) {
+      for (const rows of this.sessions.values()) {
+        for (const session of rows.values()) previousStatuses.set(session.sessionId, session.status);
+      }
+    }
     this.sessions = new Map();
     this.listHosts(listing.hosts, false);
-    for (const session of listing.sessions) this.storeSession(session);
+    for (const session of listing.sessions) {
+      this.storeSession(session);
+      if (live) {
+        const chat = this.chats.get(session.sessionId);
+        if (chat?.transcript && !chat.cached) {
+          this.reconcileTranscriptStatus(chat, previousStatuses.get(session.sessionId) ?? null, session.status);
+        }
+      }
+    }
     this.pruneUnlistedSessions();
     this.rebuildHosts();
     this.hostsPhase = "loaded";
@@ -1350,16 +1390,15 @@ export class ChatWorkbench {
     let durableChanged = false;
     for (const session of sessions) {
       if (session.hostId !== hostId) continue;
+      const previousStatus = this.sessions.get(hostId)?.get(session.sessionId)?.status ?? null;
       if (this.storeSession(session)) durableChanged = true;
       const chat = this.chats.get(session.sessionId);
       if ((session.status === "ready" || session.status === "unavailable") && this.questions(session.sessionId).length === 0
         && ![...this.answersInFlight.values()].some(answer => answer.sessionId === session.sessionId)) {
         this.protectedSessions.delete(session.sessionId);
       }
-      if (chat?.transcript && session.status) {
-        const working = session.status === "working";
-        chat.transcript.settle(working);
-        if (!working) chat.stopping = false;
+      if (chat?.transcript && !chat.cached && session.status) {
+        this.reconcileTranscriptStatus(chat, previousStatus, session.status);
       }
       // A restart is over once the agent has gone down or started, and is ready again. A listing still
       // saying ready from before the restart does not end it.
@@ -1368,6 +1407,41 @@ export class ChatWorkbench {
     }
     this.rebuildHosts();
     this.changed(durableChanged);
+  }
+
+  /**
+   * Reconciles a live transcript's working flag against a host status update.
+   * An explicit `working -> ready` transition or `unavailable` settles the turn, while a duplicate
+   * `ready` echoed on head/metadata updates does not wipe live streaming or unsettled turn work.
+   */
+  private reconcileTranscriptStatus(chat: Chat, previousStatus: SessionStatus | null, status: SessionStatus | null): void {
+    const transcript = chat.transcript;
+    if (!transcript || !status) return;
+    if (status === "working") {
+      chat.inferredWorking = false;
+      transcript.settle(true);
+      return;
+    }
+    if (status === "unavailable") {
+      chat.inferredWorking = false;
+      transcript.settle(false);
+      chat.stopping = false;
+      return;
+    }
+    if (status === "ready") {
+      if (previousStatus === "working" || !chat.inferredWorking) {
+        chat.inferredWorking = false;
+        transcript.settle(false);
+        chat.stopping = false;
+      }
+      return;
+    }
+    if (status === "needsAttention" || status === "starting") {
+      if (!chat.inferredWorking) {
+        transcript.settle(false);
+        chat.stopping = false;
+      }
+    }
   }
 
   /** Stores a session's metadata and returns whether any persisted (non-ephemeral) field changed. */
@@ -1436,6 +1510,19 @@ export class ChatWorkbench {
       return;
     }
     this.changeChat(sessionId, transcript => transcript.append(records));
+    const currentStatus = this.findSession(sessionId)?.status ?? null;
+    if (currentStatus !== "unavailable") {
+      if (chat.transcript.hasUnsettledTurn || chat.transcript.hasLiveProgress) {
+        if (!chat.transcript.working) {
+          chat.transcript.working = true;
+          chat.inferredWorking = true;
+        }
+      } else if (chat.inferredWorking && currentStatus !== "working") {
+        chat.inferredWorking = false;
+        chat.transcript.working = false;
+        chat.stopping = false;
+      }
+    }
     this.settleHistory(chat);
     this.changed();
   }
@@ -1444,15 +1531,29 @@ export class ChatWorkbench {
     if (this.opened?.sessionId !== sessionId || this.readOnly) return;
     const chat = this.chats.get(sessionId);
     if (!chat?.transcript) return;
+    const wasWorking = chat.transcript.working;
     const hadLive = chat.transcript.live.length > 0;
     const prevQuestion = chat.transcript.question;
     chat.transcript.progress(slot, snapshot);
+    const currentStatus = this.findSession(sessionId)?.status ?? null;
+    if (slot !== "question" && currentStatus !== "unavailable") {
+      if (chat.transcript.hasLiveProgress) {
+        if (!chat.transcript.working) {
+          chat.transcript.working = true;
+          chat.inferredWorking = true;
+        }
+      } else if (chat.inferredWorking && !chat.transcript.hasUnsettledTurn && currentStatus !== "working") {
+        chat.inferredWorking = false;
+        chat.transcript.working = false;
+        chat.stopping = false;
+      }
+    }
     const hasLive = chat.transcript.live.length > 0;
     const nextQuestion = chat.transcript.question;
     const questionChanged = prevQuestion?.kind !== nextQuestion?.kind || prevQuestion?.title !== nextQuestion?.title;
     // Live text and partial tool output update the active FeedItem directly without forcing
     // ChatApp, the sidebar, or the surrounding Conversation shell to re-render on every chunk.
-    if (hadLive !== hasLive || questionChanged) {
+    if (wasWorking !== chat.transcript.working || hadLive !== hasLive || questionChanged) {
       this.changed(false);
     } else {
       this.keepFeed();
@@ -1588,11 +1689,25 @@ export class ChatWorkbench {
       }
       chat.epoch = result.epoch;
       chat.cached = false;
+      // Re-read live session metadata after the await: status may have changed to working while open() was in flight.
+      const liveSession = this.sessions.get(hostId)?.get(sessionId) ?? session;
       this.changeChat(sessionId, transcript => {
         transcript.append(result.records);
         for (const { slot, snapshot } of result.progress) transcript.progress(slot, snapshot);
-        const status = session?.status;
-        if (status) transcript.settle(status === "working");
+        const status = liveSession?.status ?? null;
+        if (status === "working") {
+          chat.inferredWorking = false;
+          transcript.settle(true);
+        } else if (status === "unavailable") {
+          chat.inferredWorking = false;
+          transcript.settle(false);
+        } else if (transcript.hasLiveProgress || (status === null && transcript.hasRunningTools)) {
+          chat.inferredWorking = true;
+          transcript.working = true;
+        } else if (status) {
+          chat.inferredWorking = false;
+          transcript.settle(false);
+        }
       });
       chat.feed.restoreHistory(chat.transcript, chat.feedPending);
       chat.history = { kind: "loaded", records: chat.transcript!.records.length, hasOlder: chat.older !== null };
@@ -2535,8 +2650,11 @@ export class ChatWorkbench {
   }
 
   private get queueBusy(): boolean {
-    const status = this.selectedSession?.status;
-    return status === "working" || status === "needsAttention" || this.followUps.length > 0;
+    const session = this.selectedSession;
+    if (!session) return false;
+    const status = session.status;
+    return status === "working" || status === "needsAttention" || status === "starting"
+      || this.isSessionWorking(session.sessionId) || this.followUps.length > 0;
   }
 
   get queueWhenBusy() { return this.queuePreference.enabled; }

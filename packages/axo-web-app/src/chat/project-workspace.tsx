@@ -27,7 +27,7 @@ export function WorkspaceControls() {
   </div>;
 }
 
-type WorkspaceProps = Pick<SessionsPageProps, "workbench" | "asking" | "onSelect" | "onAction">;
+type WorkspaceProps = Pick<SessionsPageProps, "workbench" | "asking" | "working" | "onSelect" | "onAction">;
 const defaultWidth = 43;
 
 /** A project owns its workspace even when a member is opened from a normal session link. */
@@ -41,7 +41,7 @@ export function ProjectWorkspace({ project, children, ...props }: WorkspaceProps
   return <SplitWorkspace key={owner.id} {...props} project={owner}>{children}</SplitWorkspace>;
 }
 
-function SplitWorkspace({ project, children, workbench, asking, onSelect, onAction }: WorkspaceProps & {
+function SplitWorkspace({ project, children, workbench, asking, working, onSelect, onAction }: WorkspaceProps & {
   project: Project; children: ReactNode;
 }) {
   const projects = useProjects();
@@ -121,7 +121,7 @@ function SplitWorkspace({ project, children, workbench, asking, onSelect, onActi
             title="Close workspace" aria-label="Close workspace"><Icon name={compact ? "close" : "sidebar"} size={17} /></button>
           <ProjectCog project={project} />
         </header>
-        <WorkspaceSessions {...{ project, members, workbench, asking, onAction, active, onSelect }}
+        <WorkspaceSessions {...{ project, members, workbench, asking, working, onAction, active, onSelect }}
           onClose={() => setMode("auto")} />
       </aside>}
     </div>
@@ -138,7 +138,7 @@ function groupFor(status: keyof typeof sessionStatusNames): Group {
   }
 }
 
-function WorkspaceSessions({ project, members, workbench, asking, onSelect, onAction, active, onClose }:
+function WorkspaceSessions({ project, members, workbench, asking, working, onSelect, onAction, active, onClose }:
   WorkspaceProps & { project: Project; members: ChatMenuEntry[]; active: string | null; onClose: () => void }) {
   const projects = useProjects();
   const { seen } = useChatListStore();
@@ -153,7 +153,7 @@ function WorkspaceSessions({ project, members, workbench, asking, onSelect, onAc
     const result = new Map<Group, ChatMenuEntry[]>(groups.map(group => [group, []]));
     if (!search.matches(project)) return result;
     for (const entry of members) {
-      const group = groupFor(sessionActivity(entry, asking).status);
+      const group = groupFor(sessionActivity(entry, asking, working).status);
       if (search.terms.length) {
         const { host, session } = entry;
         const text = [chatTitle(session), session.folderName, host.label, session.agent, group, entry === lead ? "coordinator" : ""].join(" ").toLowerCase();
@@ -162,10 +162,10 @@ function WorkspaceSessions({ project, members, workbench, asking, onSelect, onAc
       result.get(group)!.push(entry);
     }
     return result;
-  }, [members, lead, project, asking, query]);
+  }, [members, lead, project, asking, working, query]);
   const matchCount = [...grouped.values()].reduce((count, rows) => count + rows.length, 0);
   const openList = () => projects.open(project.id, "sessions");
-  const marker = (entry: ChatMenuEntry) => <SessionMarker activity={sessionActivity(entry, asking)}
+  const marker = (entry: ChatMenuEntry) => <SessionMarker activity={sessionActivity(entry, asking, working)}
     unread={seen.isUnseen(entry)} fallback={<span className="workspace-idle" />} />;
   const open = (entry: ChatMenuEntry) => {
     onClose();
@@ -204,7 +204,7 @@ function WorkspaceSessions({ project, members, workbench, asking, onSelect, onAc
             const { session, host } = entry;
             const title = chatTitle(session);
             const selected = chatKey(entry) === active;
-            const status = sessionActivity(entry, asking).status;
+            const status = sessionActivity(entry, asking, working).status;
             const subtitle = [entry === lead && "Coordinator", session.agent && agentLabel(session.agent),
               host.label, (status === "offline" || status === "unavailable") && sessionStatusNames[status], session.folderName].filter(Boolean).join(" · ");
             return <div className="project-member-row" key={chatKey(entry)}

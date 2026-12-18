@@ -822,11 +822,20 @@ class FakeAccount implements AccountLink {
     return name.trim() || "Studio";
   }
 
+  openGate: Promise<void> | null = null;
+  openProgress = new Map<string, Array<{ slot: string; snapshot: unknown }>>();
   async open(request: OpenRequest) {
     this.opens.push(request);
+    if (this.openGate) await this.openGate;
     const all = this.records.get(request.sessionId) ?? [];
     const records = request.have ? all.filter(record => record.cursor > request.have!.cursor) : all.slice(-(request.window?.last ?? 20));
-    return { epoch: all.length ? 1 : null, records, cursor: records.at(-1)?.cursor ?? request.have?.cursor ?? 0, older: !request.have && records[0] && records[0].cursor > 1 ? records[0].cursor : null, progress: [] };
+    return {
+      epoch: all.length ? 1 : null,
+      records,
+      cursor: records.at(-1)?.cursor ?? request.have?.cursor ?? 0,
+      older: !request.have && records[0] && records[0].cursor > 1 ? records[0].cursor : null,
+      progress: this.openProgress.get(request.sessionId) ?? [],
+    };
   }
 
   async older(sessionId: string, before: number, limit: number) {
@@ -3854,3 +3863,198 @@ test("project roles keep the draft on its chosen machine and never leak into ano
   assert.equal(workbench.newChatAgent, "pi");
   assert.equal(workbench.draftModelChoice, undefined);
 });
+
+// MARK: - Premature idle/ready regressions
+
+test("openChat uses live session status after open() resolves and keeps active progress", async t => {
+  const account = new FakeAccount();
+  account.records.set(sid(1), [said(1, "user", "Run the tests")]);
+  account.openProgress.set(sid(1), [{
+    slot: "message",
+    snapshot: { message: { role: "assistant", timestamp: 5000, content: [{ type: "text", text: "Running now..." }] } },
+  }]);
+  let releaseOpen!: () => void;
+  account.openGate = new Promise<void>(resolve => { releaseOpen = resolve; });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+
+  // Session starts ready when selectChat begins open().
+  const opening = workbench.openChat(sid(1));
+  // While open() is in flight, the host transitions the session to working.
+  account.events.sessions?.(hostId, [{ ...account.hello.sessions[0]!, status: "working" }]);
+  releaseOpen();
+  await opening;
+
+  const chat = workbench.chat(sid(1));
+  assert.equal(chat.transcript?.working, true, "stale pre-open ready status must not overwrite live working status");
+  assert.equal(chat.transcript?.live.length, 1, "active live progress returned by open() must not be wiped");
+  assert.equal(workbench.isSessionWorking(sid(1)), true);
+});
+
+const msgRecord = (cursor: number, payload: Record<string, unknown>): ClientRecord => ({
+  cursor,
+  id: typeof payload.id === "string" ? payload.id : `e-${cursor}`,
+  format: "pi/3",
+  line: JSON.stringify(payload),
+});
+
+test("openChat keeps working when open() returns active live progress despite stale ready status", async t => {
+  const account = new FakeAccount();
+  account.records.set(sid(1), [
+    said(1, "user", "Run build"),
+    msgRecord(2, {
+      type: "message",
+      id: "e-2",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "pnpm build" } }],
+      },
+    }),
+  ]);
+  account.openProgress.set(sid(1), [{
+    slot: "tc-1",
+    snapshot: { toolCallId: "tc-1", partialResult: { content: [{ type: "text", text: "compiling..." }] } },
+  }]);
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+
+  const chat = workbench.chat(sid(1));
+  assert.equal(chat.transcript?.working, true);
+  assert.equal(chat.transcript?.hasRunningTools, true);
+  assert.equal(chat.transcript?.hasLiveProgress, true);
+  assert.equal(workbench.isSessionWorking(sid(1)), true);
+  const entry = workbench.recentChats.find(e => e.session.sessionId === sid(1))!;
+  assert.deepEqual(
+    sessionActivity(entry, new Set(), new Set(workbench.workingSessionIds)),
+    { status: "working", working: true },
+  );
+});
+
+test("live tool-call turn stays working through duplicate ready notices until terminal reply or working->ready", async t => {
+  const account = new FakeAccount();
+  account.records.set(sid(1), [said(1, "user", "Earlier"), said(2, "assistant", "Earlier done")]);
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  const chat = workbench.chat(sid(1));
+  assert.equal(chat.transcript?.working, false);
+
+  // User prompt + assistant toolCall land via durable append while ephemeral status("working") lagged/dropped.
+  account.push(sid(1), [
+    said(3, "user", "Run tests"),
+    msgRecord(4, {
+      type: "message",
+      id: "e-4",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "tc-run", name: "bash", arguments: { command: "sleep 5" } }],
+      },
+    }),
+  ]);
+  assert.equal(chat.transcript?.working, true);
+  assert.equal(chat.transcript?.hasRunningTools, true);
+  assert.equal(workbench.isSessionWorking(sid(1)), true);
+
+  // A duplicate ready notice (e.g. head/metadata update before status("working") arrived) must not flip to idle.
+  account.events.sessions?.(hostId, [{ ...account.hello.sessions[0]!, head: 4, status: "ready" }]);
+  assert.equal(chat.transcript?.working, true, "duplicate ready notice must not clear inferred running tools");
+  assert.equal(workbench.isSessionWorking(sid(1)), true);
+
+  // Tool finishes; turn is now awaiting follow-up assistant reply — still working.
+  account.push(sid(1), [
+    msgRecord(5, {
+      type: "message",
+      id: "e-5",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-run",
+        content: [{ type: "text", text: "all green" }],
+      },
+    }),
+  ]);
+  assert.equal(chat.transcript?.hasRunningTools, false);
+  assert.equal(chat.transcript?.hasUnsettledTurn, true);
+  assert.equal(chat.transcript?.working, true);
+  account.events.sessions?.(hostId, [{ ...account.hello.sessions[0]!, head: 5, status: "ready" }]);
+  assert.equal(chat.transcript?.working, true, "still awaiting final assistant reply after toolResult");
+
+  // Terminal assistant reply settles the inferred working state cleanly.
+  account.push(sid(1), [
+    msgRecord(6, {
+      type: "message",
+      id: "e-6",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All tests passed." }] },
+    }),
+  ]);
+  assert.equal(chat.transcript?.hasUnsettledTurn, false);
+  assert.equal(chat.transcript?.working, false);
+  assert.equal(workbench.isSessionWorking(sid(1)), false);
+});
+
+test("authoritative working->ready and unavailable transitions always settle working state", async t => {
+  const account = new FakeAccount();
+  account.records.set(sid(1), [said(1, "user", "Start")]);
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+  const chat = workbench.chat(sid(1));
+
+  account.events.sessions?.(hostId, [{ ...account.hello.sessions[0]!, status: "working" }]);
+  account.push(sid(1), [
+    msgRecord(2, {
+      type: "message",
+      id: "e-2",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "tc-abort", name: "bash", arguments: { command: "long" } }],
+      },
+    }),
+  ]);
+  assert.equal(chat.transcript?.working, true);
+
+  // Authoritative working -> ready clears working (e.g. after Stop/abort).
+  account.events.sessions?.(hostId, [{ ...account.hello.sessions[0]!, status: "ready" }]);
+  assert.equal(chat.transcript?.working, false);
+  assert.equal(workbench.isSessionWorking(sid(1)), false);
+
+  // Inferred working from live progress is also cleared by unavailable.
+  account.events.progress?.(sid(1), "message", { message: { role: "assistant", timestamp: 9000, content: [{ type: "text", text: "Hi" }] } });
+  assert.equal(chat.transcript?.working, true);
+  account.events.sessions?.(hostId, [{ ...account.hello.sessions[0]!, status: "unavailable" }]);
+  assert.equal(chat.transcript?.working, false);
+  assert.equal(workbench.isSessionWorking(sid(1)), false);
+});
+
+test("sessionActivity and groupOf treat starting and local working sessions as working/active", () => {
+  const host = { hostId, hostGeneration: "gen-1", label: "Studio", status: "online" as const, lastSeenAt: "", sessions: [] };
+  const offlineHost = { ...host, status: "offline" as const };
+  const baseSession = {
+    sessionId: sid(1), name: "Build", emoji: null, folderName: "axo", hasAgent: true, agent: "pi" as const,
+    createdAt: 1, lastMessageAt: 1, updatedAt: 1, head: 1, archived: false, status: "ready" as const,
+  };
+  const pins = new SessionPins([]);
+  const seen = new SessionSeen(0, {});
+  const state = { pins, seen, now: 1_000_000_000, settings: defaultGrouping };
+
+  assert.deepEqual(sessionActivity({ host, session: { ...baseSession, status: "starting" } }), { status: "starting", working: true });
+  assert.equal(groupOf({ host, session: { ...baseSession, status: "starting" } }, state), "active");
+
+  const running = new Set([sid(1)]);
+  assert.deepEqual(sessionActivity({ host, session: baseSession }, undefined, running), { status: "working", working: true });
+  assert.equal(groupOf({ host, session: baseSession }, { ...state, working: running }), "active");
+
+  assert.deepEqual(sessionActivity({ host, session: baseSession }, new Set([sid(1)]), running), { status: "needsAttention", working: true });
+  assert.deepEqual(sessionActivity({ host: offlineHost, session: baseSession }, undefined, running), { status: "offline", working: false });
+  assert.deepEqual(sessionActivity({ host, session: { ...baseSession, status: "unavailable" } }, undefined, running), { status: "unavailable", working: false });
+});
+

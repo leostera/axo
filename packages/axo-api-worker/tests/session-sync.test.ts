@@ -1488,3 +1488,119 @@ test("branching locks the old session during a copy, and only a verified skill c
   daemon.send({ jsonrpc: "2.0", id: prompt.id, result: { accepted: true } });
   assert.equal((await editing).opened?.sessionId, sessionId);
 });
+
+test("HostDO keeps session status working through live tool calls even if ephemeral status(working) is dropped", async (t) => {
+  const { h, session, daemon, transcript } = await fixture(t, 1);
+  const { client } = await connectClient(h, session);
+  t.after(() => client.close());
+
+  const waitForStatus = async (expected: string) => {
+    for (;;) {
+      const notice = await until(client, "axo.client.sessions");
+      const match = (notice.sessions as Array<{ sessionId: string; status: string | null }>)
+        .find((s) => s.sessionId === transcript.sessionId);
+      if (match?.status === expected) return match;
+    }
+  };
+
+  daemon.send({ jsonrpc: "2.0", method: "axo.host.session.status", params: { sessionId: transcript.sessionId, status: "ready", at: 1000 } });
+  await waitForStatus("ready");
+
+  // Append an assistant tool call without any ephemeral status("working") notification.
+  const now = Date.now();
+  await transcript.write({
+    type: "message",
+    message: {
+      role: "assistant",
+      stopReason: "toolUse",
+      timestamp: now,
+      content: [{ type: "toolCall", id: "tc-build", name: "bash", arguments: { command: "pnpm test" } }],
+    },
+  });
+  assert.equal((await append(daemon, transcript, 2)).outcome, "committed");
+  assert.equal((await waitForStatus("working")).status, "working", "open tool call must report working to clients");
+
+  // Tool result lands; turn still awaits follow-up assistant reply -> status stays working.
+  await transcript.write({
+    type: "message",
+    message: {
+      role: "toolResult",
+      toolCallId: "tc-build",
+      timestamp: now + 1,
+      content: [{ type: "text", text: "ok" }],
+    },
+  });
+  assert.equal((await append(daemon, transcript, 3)).outcome, "committed");
+  const afterToolResult = await until(client, "axo.client.sessions");
+  const afterRow = (afterToolResult.sessions as Array<{ sessionId: string; status: string | null; head: number }>)
+    .find((s) => s.sessionId === transcript.sessionId);
+  assert.equal(afterRow?.head, 3);
+  assert.equal(afterRow?.status, "working", "status must stay working between toolResult and final assistant reply");
+
+  // Terminal assistant reply settles inferred working back to ready.
+  await transcript.write({
+    type: "message",
+    message: {
+      role: "assistant",
+      stopReason: "stop",
+      timestamp: now + 2,
+      content: [{ type: "text", text: "Done." }],
+    },
+  });
+  assert.equal((await append(daemon, transcript, 4)).outcome, "committed");
+  assert.equal((await waitForStatus("ready")).status, "ready", "terminal assistant reply settles status back to ready");
+});
+
+test("HostDO promotes live progress to working and ignores stale progress frames after explicit ready", async (t) => {
+  const { h, session, daemon, transcript, host } = await fixture(t, 1);
+  const { client } = await connectClient(h, session);
+  t.after(() => client.close());
+  await call(client, "axo.client.session.open", { hostId: host.hostId, sessionId: transcript.sessionId });
+
+  daemon.send({ jsonrpc: "2.0", method: "axo.host.session.status", params: { sessionId: transcript.sessionId, status: "ready", at: 1000 } });
+  for (;;) {
+    const notice = await until(client, "axo.client.sessions");
+    const match = (notice.sessions as Array<{ sessionId: string; status: string | null }>)
+      .find((s) => s.sessionId === transcript.sessionId);
+    if (match?.status === "ready") break;
+  }
+
+  // Live progress arrives without status("working") -> HostDO reports working.
+  daemon.send({
+    jsonrpc: "2.0",
+    method: "axo.host.session.progress",
+    params: { sessionId: transcript.sessionId, slot: "message", snapshot: { message: { role: "assistant", content: [{ type: "text", text: "Streaming" }] } }, at: 2000 },
+  });
+  let sawWorking = false;
+  let sawProgress = false;
+  while (!sawWorking || !sawProgress) {
+    const message = (await client.next()) as Notification;
+    if (message.method === "axo.client.session.progress" && message.params?.slot === "message" && message.params?.snapshot !== null) sawProgress = true;
+    if (message.method === "axo.client.sessions"
+      && (message.params?.sessions as Array<{ sessionId: string; status: string | null }>).some((s) => s.sessionId === transcript.sessionId && s.status === "working")) {
+      sawWorking = true;
+    }
+  }
+
+  // Explicit ready at t=3000 clears lingering work progress and settles status to ready.
+  daemon.send({ jsonrpc: "2.0", method: "axo.host.session.status", params: { sessionId: transcript.sessionId, status: "ready", at: 3000 } });
+  let sawReady = false;
+  let sawCleared = false;
+  while (!sawReady || !sawCleared) {
+    const message = (await client.next()) as Notification;
+    if (message.method === "axo.client.session.progress" && message.params?.slot === "message" && message.params?.snapshot === null) sawCleared = true;
+    if (message.method === "axo.client.sessions"
+      && (message.params?.sessions as Array<{ sessionId: string; status: string | null }>).some((s) => s.sessionId === transcript.sessionId && s.status === "ready")) {
+      sawReady = true;
+    }
+  }
+
+  // An older out-of-order progress frame (at=2500 < 3000) is ignored and never re-enters working.
+  daemon.send({
+    jsonrpc: "2.0",
+    method: "axo.host.session.progress",
+    params: { sessionId: transcript.sessionId, slot: "message", snapshot: { message: { role: "assistant", content: [{ type: "text", text: "Stale" }] } }, at: 2500 },
+  });
+  assert.equal(await settles(until(client, "axo.client.session.progress"), 300), false, "older progress frame after ready must be ignored");
+});
+

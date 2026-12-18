@@ -385,3 +385,57 @@ test("desktop sidebar gives its space to the current view and leaves mobile navi
     await hide.waitFor();
   } finally { await app.close(); }
 });
+
+test("live tool execution keeps sidebar, Sessions, Stop button and tool card working despite lagged ready notices", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const id = sid(1);
+  const history = [
+    record(1, { role: "user", content: "Check build" }),
+    record(2, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ready." }] }),
+  ];
+  const cloud = await startCloud(new Map([[id, history]]), [listed(id, "Build", 2)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1100, height: 800 } });
+    page.setDefaultTimeout(6000);
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${id}`);
+    await page.getByText("Ready.", { exact: true }).waitFor();
+    const nav = page.getByRole("navigation", { name: "Chats" });
+
+    // Durable append delivers a live tool call without status("working") ever arriving.
+    cloud.write(id, { role: "user", content: "Run test suite" });
+    cloud.write(id, {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "pnpm test" } }],
+    });
+    // A duplicate ready notice (e.g. head/metadata update) must NOT flip the UI to idle.
+    cloud.status(id, "ready");
+
+    await page.getByTestId("agent-activity").getByText("Using tools…").waitFor();
+    await page.getByLabel("Running", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Stop the reply" }).isEnabled(), true);
+    await nav.getByRole("img", { name: "Working" }).waitFor();
+
+    // Sessions page also reports Working, not Ready.
+    await nav.getByRole("link", { name: "Sessions" }).click();
+    const list = page.getByRole("region", { name: "All sessions" });
+    await list.getByRole("link", { name: /Build/ }).getByText("Working", { exact: true }).waitFor();
+
+    // Return to the chat, finish the tool call, then send the terminal assistant reply.
+    await nav.locator(".chat-row", { hasText: "Build" }).click();
+    cloud.write(id, { role: "toolResult", toolCallId: "tc-1", content: [{ type: "text", text: "ok" }] });
+    cloud.status(id, "ready");
+    // Still awaiting final assistant reply after toolResult.
+    await page.getByTestId("agent-activity").waitFor();
+    await nav.getByRole("img", { name: "Working" }).waitFor();
+
+    // Terminal assistant reply settles everything cleanly.
+    cloud.write(id, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All green." }] });
+    await page.getByText("All green.", { exact: true }).waitFor();
+    assert.equal(await page.getByTestId("agent-activity").count(), 0);
+    assert.equal(await nav.getByRole("img", { name: "Working" }).count(), 0);
+  } finally { await app.close(); }
+});
+

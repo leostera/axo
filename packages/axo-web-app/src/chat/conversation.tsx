@@ -302,8 +302,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   };
 
   const preview = workbench.showingSubmittedDraft;
-  const awaitingReply = preview || chat?.pending.some(p => p.state === "sending" || p.state === "sent");
-  const working = Boolean(transcript?.working);
+  const awaitingReply = preview || chat?.pending.some(p => p.state === "sending" || p.state === "sent" || p.state === "waking");
+  const working = Boolean(transcript?.working || (!chat?.cached && (session?.status === "working" || session?.status === "starting")));
   const canStop = online && !chat?.cached && working && !chat?.stopping;
   // A stop goes at once, without asking: interrupting has to be quick, and a reply stopped by
   // mistake costs only sending the message again.

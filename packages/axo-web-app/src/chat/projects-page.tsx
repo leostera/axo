@@ -184,7 +184,7 @@ function ProjectActions({ project }: { project: Project }) {
 
 const groups = { active: "Active", pinned: "Pinned", archived: "Archived" };
 
-function ProjectList({ workbench, asking, basePath }: SessionsPageProps) {
+function ProjectList({ workbench, asking, working, basePath }: SessionsPageProps) {
   const projects = useProjects();
   const entries = workbench.recentChats;
   const now = useClock(30_000);
@@ -204,7 +204,7 @@ function ProjectList({ workbench, asking, basePath }: SessionsPageProps) {
         totals = { sessions: 0, working: 0, needsYou: 0, latest: chatTitle(entry.session), updated: lastActivity(entry.session) };
         stats.set(project.id, totals);
       }
-      const activity = sessionActivity(entry, asking);
+      const activity = sessionActivity(entry, asking, working);
       totals.sessions++;
       if (activity.working) totals.working++;
       if (activity.status === "needsAttention") totals.needsYou++;
@@ -225,7 +225,7 @@ function ProjectList({ workbench, asking, basePath }: SessionsPageProps) {
       return sort === "activity" && age ? age : a.project.name.localeCompare(b.project.name);
     });
     return { counts, matches };
-  }, [projects.projects, projects.of, entries, asking, query, group, sort]);
+  }, [projects.projects, projects.of, entries, asking, working, query, group, sort]);
 
   const { rows, pagination } = paginate(matches, !!query || group !== "active", "projects");
   return (

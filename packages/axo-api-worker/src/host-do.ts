@@ -265,6 +265,10 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
 const PROGRESS_SAVE_MS = 1_000;
 /** A snapshot longer than this is held but not saved: a row holds at most 2 MB. */
 const MAX_SAVED_SNAPSHOT_CHARS = 512 * 1024;
+/** Ignore transcript records older than this when inferring live turn activity on catch-up. */
+const LIVE_TURN_RECORD_WINDOW_MS = 10 * 60_000;
+/** Epoch-millisecond floor distinguishing real wall-clock timestamps from synthetic test counters. */
+const REAL_TIMESTAMP_MIN_MS = 1_000_000_000_000;
 
 
 /** What a client may ask the Mac to do, through `command`, and the params each takes. */
@@ -300,6 +304,12 @@ export class AxoHostDO extends AxoHostRelay {
    */
   private readonly progress = new Map<string, Map<string, unknown>>();
   private readonly statuses = new Map<string, SessionStatus>();
+  /** Timestamp (`at`) of the last applied host status per session, to ignore older out-of-order updates. */
+  private readonly statusUpdatedAt = new Map<string, number>();
+  /** Unfinished tool calls in the current live turn, inferred from committed transcript records. */
+  private readonly activeToolCalls = new Map<string, Set<string>>();
+  /** Sessions whose latest committed live turn is mid-tool-loop (awaiting tool results or follow-up reply). */
+  private readonly activeTurns = new Set<string>();
   /** Slots changed since they were last saved, as `[sessionId, slot]`, keyed by both. */
   private readonly unsavedProgress = new Map<string, [string, string]>();
   private progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -513,9 +523,18 @@ export class AxoHostDO extends AxoHostRelay {
     if (call.method === HOST_SYNC_METHODS.progress) {
       const parsed = progressParamsSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
-      const { sessionId, slot, snapshot } = parsed.data;
+      const { sessionId, slot, snapshot, at } = parsed.data;
+      const reported = this.statuses.get(sessionId);
+      const settledAt = this.statusUpdatedAt.get(sessionId);
+      if (snapshot !== null && snapshot !== undefined
+        && (reported === "ready" || reported === "unavailable")
+        && settledAt !== undefined && at < settledAt) {
+        return true;
+      }
+      const before = this.effectiveStatus(sessionId);
       this.setProgress(sessionId, slot, snapshot ?? null);
       this.queue({ kind: "progress", sessionId, slot, snapshot: snapshot ?? null });
+      if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
       return true;
     }
     if (call.method === ELICITATION_METHODS.requested) {
@@ -561,12 +580,21 @@ export class AxoHostDO extends AxoHostRelay {
     if (call.method === HOST_SYNC_METHODS.status) {
       const parsed = statusParamsSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
-      this.statuses.set(parsed.data.sessionId, parsed.data.status);
+      const { sessionId, status, at } = parsed.data;
+      const previousAt = this.statusUpdatedAt.get(sessionId);
+      if (previousAt !== undefined && at < previousAt) return true;
+      this.statusUpdatedAt.set(sessionId, at);
+      this.statuses.set(sessionId, status);
       this.ctx.storage.sql.exec(`INSERT INTO session_statuses (session_id, status) VALUES (?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, parsed.data.sessionId, parsed.data.status);
-      const row = this.indexRow(parsed.data.sessionId);
+        ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, sessionId, status);
+      if (status === "ready" || status === "unavailable") {
+        this.activeToolCalls.delete(sessionId);
+        this.activeTurns.delete(sessionId);
+        this.clearWorkProgress(sessionId);
+      }
+      const row = this.indexRow(sessionId);
       if (row) this.queue({ kind: "session", session: this.clientSession(row) });
-      this.queues.status(parsed.data.sessionId, parsed.data.status);
+      this.queues.status(sessionId, status);
       return true;
     }
     return false;
@@ -676,11 +704,14 @@ export class AxoHostDO extends AxoHostRelay {
     this.renewRoute(peer);
     // Whatever the outcome, the answer says what the SessionDO holds, fenced: it verifies the row.
     this.adoptFence(result.fence);
-    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
-    // A fenced write reaches axod as the conflict it already handles by handshaking again.
-    if (result.outcome === "fenced") return { outcome: "conflict", epoch: result.epoch, count: result.count, chain: result.chain };
-    if (result.outcome !== "committed") return { outcome: result.outcome, epoch: result.epoch, count: result.count, chain: result.chain };
+    if (result.outcome !== "committed") {
+      this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
+      // A fenced write reaches axod as the conflict it already handles by handshaking again.
+      if (result.outcome === "fenced") return { outcome: "conflict", epoch: result.epoch, count: result.count, chain: result.chain };
+      return { outcome: result.outcome, epoch: result.epoch, count: result.count, chain: result.chain };
+    }
     this.noteStored(sessionId, result.stored);
+    const before = this.effectiveStatus(sessionId);
     for (const slot of result.cleared) {
       if (!this.progress.get(sessionId)?.has(slot)) continue;
       this.setProgress(sessionId, slot, null);
@@ -689,6 +720,9 @@ export class AxoHostDO extends AxoHostRelay {
     // The records it just committed go to protocol 3's sockets from here, with no read
     // (pushFromAppend). Those sends happen before the first await; axod's answer waits for no read.
     const committed = committedRecords(input.data, result.count, result.added);
+    this.noteCommittedActivity(sessionId, committed);
+    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
+    if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
     this.queues.committed(sessionId, committed);
     void this.clients.committed(sessionId, result.epoch, committed).catch(() => undefined);
     return { outcome: "committed", epoch: result.epoch, count: result.count, chain: result.chain, ...(result.stored === undefined ? {} : { stored: result.stored }) };
@@ -714,6 +748,10 @@ export class AxoHostDO extends AxoHostRelay {
     // A cut starts an epoch whose R2 copy the SessionDO has not described yet.
     this.noteStored(sessionId, undefined);
     if (result.outcome !== "truncated") return { round, outcome: "mismatch" as const };
+    const before = this.effectiveStatus(sessionId);
+    this.activeToolCalls.delete(sessionId);
+    this.activeTurns.delete(sessionId);
+    if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
     // This HostDO made the cut, so protocol 3's sockets learn where with no read.
     this.clients.cut(sessionId, result.epoch, keep);
     this.queue({ kind: "epoch", sessionId, epoch: result.epoch, head: result.count }, true);
@@ -1274,11 +1312,98 @@ export class AxoHostDO extends AxoHostRelay {
   private forgetActivity(): void {
     this.progress.clear();
     this.statuses.clear();
+    this.statusUpdatedAt.clear();
+    this.activeToolCalls.clear();
+    this.activeTurns.clear();
     this.unsavedProgress.clear();
     if (this.progressSaveTimer) clearTimeout(this.progressSaveTimer);
     this.progressSaveTimer = null;
     this.ctx.storage.sql.exec("DELETE FROM progress_slots");
     this.ctx.storage.sql.exec("DELETE FROM session_statuses");
+  }
+
+  private hasWorkProgress(sessionId: string): boolean {
+    const slots = this.progress.get(sessionId);
+    if (!slots) return false;
+    for (const slot of slots.keys()) {
+      if (slot !== "question") return true;
+    }
+    return false;
+  }
+
+  private clearWorkProgress(sessionId: string): void {
+    const slots = this.progress.get(sessionId);
+    if (!slots) return;
+    for (const slot of [...slots.keys()]) {
+      if (slot === "question") continue;
+      this.setProgress(sessionId, slot, null);
+      this.queue({ kind: "progress", sessionId, slot, snapshot: null });
+    }
+  }
+
+  private effectiveStatus(sessionId: string): SessionStatus | null {
+    const reported = this.statuses.get(sessionId) ?? null;
+    if (reported === "unavailable" || reported === "needsAttention" || reported === "working") return reported;
+    if (this.hasWorkProgress(sessionId) || this.activeTurns.has(sessionId) || (this.activeToolCalls.get(sessionId)?.size ?? 0) > 0) {
+      return "working";
+    }
+    return reported;
+  }
+
+  /**
+   * Tracks live tool-loop activity from newly committed transcript records so a dropped or delayed
+   * ephemeral `status("working")` notification cannot leave clients thinking a running turn is ready.
+   */
+  private noteCommittedActivity(sessionId: string, records: readonly ClientRecord[]): void {
+    const now = Date.now();
+    for (const record of records) {
+      if (!record.line.includes('"message"')) continue;
+      let parsed: unknown;
+      try { parsed = JSON.parse(record.line); } catch { continue; }
+      if (!parsed || typeof parsed !== "object") continue;
+      const entry = parsed as { type?: unknown; message?: unknown };
+      if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+      const message = entry.message as Record<string, unknown>;
+      const role = message.role;
+      const ts = typeof message.timestamp === "number" ? message.timestamp : null;
+      const isHistorical = ts !== null && ts >= REAL_TIMESTAMP_MIN_MS && now - ts > LIVE_TURN_RECORD_WINDOW_MS;
+      if (role === "user") {
+        this.activeToolCalls.delete(sessionId);
+        continue;
+      }
+      if (role === "toolResult") {
+        const callId = message.toolCallId;
+        if (typeof callId === "string") {
+          const open = this.activeToolCalls.get(sessionId);
+          open?.delete(callId);
+          if (open && open.size === 0) this.activeToolCalls.delete(sessionId);
+        }
+        if (!isHistorical) this.activeTurns.add(sessionId);
+        continue;
+      }
+      if (role === "assistant") {
+        const stopReason = typeof message.stopReason === "string" ? message.stopReason : null;
+        if (stopReason === "aborted" || stopReason === "error") {
+          this.activeToolCalls.delete(sessionId);
+          this.activeTurns.delete(sessionId);
+          continue;
+        }
+        const callIds = toolCallIdsIn(message);
+        if (callIds.length > 0 || stopReason === "toolUse") {
+          if (!isHistorical) {
+            this.activeTurns.add(sessionId);
+            if (callIds.length > 0) {
+              const open = this.activeToolCalls.get(sessionId) ?? new Set<string>();
+              for (const id of callIds) open.add(id);
+              this.activeToolCalls.set(sessionId, open);
+            }
+          }
+        } else {
+          this.activeToolCalls.delete(sessionId);
+          this.activeTurns.delete(sessionId);
+        }
+      }
+    }
   }
 
   /**
@@ -1606,7 +1731,7 @@ export class AxoHostDO extends AxoHostRelay {
       metadata: this.branches.archived(row.session_id) ? { ...metadata, archived: true, hasAgent: false } : row.missing ? { ...metadata, archived: true } : metadata,
       epoch: row.epoch,
       head: row.head,
-      status: this.statuses.get(row.session_id) ?? null,
+      status: this.effectiveStatus(row.session_id),
     };
   }
 
@@ -1688,6 +1813,25 @@ function outcomeKind(error: { code: number; message: string }): "error" | "disco
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function toolCallIdsIn(message: Record<string, unknown>): string[] {
+  const ids: string[] = [];
+  if (Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (!isPlainObject(block) || block.type !== "toolCall") continue;
+      const id = typeof block.id === "string" ? block.id : typeof block.callId === "string" ? block.callId : null;
+      if (id) ids.push(id);
+    }
+  }
+  if (Array.isArray(message.toolCalls)) {
+    for (const call of message.toolCalls) {
+      if (!isPlainObject(call)) continue;
+      const id = typeof call.id === "string" ? call.id : typeof call.callId === "string" ? call.callId : null;
+      if (id) ids.push(id);
+    }
+  }
+  return ids;
 }
 
 /** Extracts a newly created local sessionId from a successful `axo.remote.mcp` tool reply. */

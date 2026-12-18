@@ -234,6 +234,27 @@ export class ChatTranscript {
   private recordedReplies = new Set<number>();
   /** Running tools' output so far, by call id. */
   private toolOutput = new Map<string, string>();
+  /** Tool calls from the current turn whose results have not arrived yet. */
+  private activeTurnTools = new Set<string>();
+  /** Current turn has a tool call without a callId, awaiting a terminal assistant reply. */
+  private unidentifiedOpenTool = false;
+  /** Settlement state of the latest turn in the durable transcript. */
+  private turnPhase: "settled" | "awaitingAssistant" | "runningTools" | "awaitingAfterTools" = "settled";
+
+  /** Whether any tool call in the current turn has no recorded result yet. */
+  get hasRunningTools(): boolean {
+    return this.activeTurnTools.size > 0 || this.unidentifiedOpenTool;
+  }
+
+  /** Whether live streaming message or tool output progress is active. */
+  get hasLiveProgress(): boolean {
+    return this.live.length > 0 || this.toolOutput.size > 0;
+  }
+
+  /** Whether the latest turn in the durable transcript has not reached a terminal assistant reply. */
+  get hasUnsettledTurn(): boolean {
+    return this.turnPhase !== "settled";
+  }
 
   /** The first cursor held, or null when none is. */
   get firstCursor(): number | null {
@@ -325,6 +346,9 @@ export class ChatTranscript {
     this.queued = [];
     this.lastUserEntry = null;
     this.receipt = null;
+    this.activeTurnTools = new Set();
+    this.unidentifiedOpenTool = false;
+    this.turnPhase = "settled";
     for (const record of this.records) this.applyRecord(record);
   }
 
@@ -376,6 +400,9 @@ export class ChatTranscript {
       this.lastUserEntry = id;
       if (this.receipt !== null) this.delivered.set(this.receipt, id);
       this.receipt = null;
+      this.activeTurnTools.clear();
+      this.unidentifiedOpenTool = false;
+      this.turnPhase = "awaitingAssistant";
     }
     if (role === "toolResult") {
       this.recordResult(message);
@@ -389,12 +416,20 @@ export class ChatTranscript {
     const recorded = pieces(message, role);
     const warning = role === "assistant" ? limitWarning(message) : null;
     if (warning) recorded.push({ role: "warning", text: warning, tool: null, images: [] });
+    let startedTools = false;
     recorded.forEach((piece, index) => {
       const callId = piece.tool?.callId;
       const result = callId ? this.results.get(callId) : undefined;
       if (callId && result) this.results.delete(callId);
       const output = callId ? this.toolOutput.get(callId) : undefined;
       const tool = piece.tool && result ? filled(piece.tool, result) : piece.tool && output ? { ...piece.tool, output } : piece.tool;
+      if (role === "assistant" && piece.tool) {
+        startedTools = true;
+        if (!result) {
+          if (callId) this.activeTurnTools.add(callId);
+          else this.unidentifiedOpenTool = true;
+        }
+      }
       const pieceId = index === 0 ? id : `${id}#${index}`;
       this.messages.push(makeMessage({
         id: pieceId, key: (role === "assistant" ? replyKey(timestamp, index) : null) ?? pieceId,
@@ -406,6 +441,20 @@ export class ChatTranscript {
         ...(piece.hasAttachments ? { hasAttachments: true } : {}),
       }));
     });
+    if (role === "assistant") {
+      const stopReason = typeof message.stopReason === "string" ? message.stopReason : null;
+      if (stopReason === "aborted" || stopReason === "error") {
+        this.activeTurnTools.clear();
+        this.unidentifiedOpenTool = false;
+        this.turnPhase = "settled";
+      } else if (startedTools || stopReason === "toolUse") {
+        this.turnPhase = this.hasRunningTools ? "runningTools" : "awaitingAfterTools";
+      } else {
+        this.activeTurnTools.clear();
+        this.unidentifiedOpenTool = false;
+        this.turnPhase = "settled";
+      }
+    }
   }
 
   private recordResult(message: Record<string, unknown>): void {
@@ -420,6 +469,10 @@ export class ChatTranscript {
       page: pageIn(message.details),
     };
     this.toolOutput.delete(callId);
+    this.activeTurnTools.delete(callId);
+    if (this.turnPhase !== "settled") {
+      this.turnPhase = this.hasRunningTools ? "runningTools" : "awaitingAfterTools";
+    }
     const index = this.messages.findIndex(candidate => candidate.tool?.callId === callId);
     if (index >= 0) {
       this.results.delete(callId);

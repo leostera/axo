@@ -188,6 +188,8 @@ export interface GroupingState {
   readonly settings: GroupingSettings;
   /** Chats whose agent waits for the person's answer (RFD0029), which need them like `needsAttention`. */
   readonly asking?: ReadonlySet<string>;
+  /** Chats locally known to have live work in flight (streaming, running tools, or pending prompts). */
+  readonly working?: ReadonlySet<string>;
 }
 
 export const sessionStatusNames = {
@@ -201,12 +203,28 @@ export interface SessionActivity {
 }
 
 /** A pending question and a running command are independent. Silence doesn't end a run. */
-export function sessionActivity({ host, session }: ChatMenuEntry, asking?: ReadonlySet<string>): SessionActivity {
-  const reported = host.status === "offline" ? "offline" : session.status ?? "unknown";
-  return {
-    status: asking?.has(session.sessionId) ? "needsAttention" : reported,
-    working: reported === "working",
-  };
+export function sessionActivity(
+  { host, session }: ChatMenuEntry,
+  asking?: ReadonlySet<string>,
+  running?: ReadonlySet<string>,
+): SessionActivity {
+  if (host.status === "offline") return { status: "offline", working: false };
+  const reported = session.status ?? "unknown";
+  const needsYou = Boolean(asking?.has(session.sessionId));
+  if (reported === "unavailable") {
+    return { status: needsYou ? "needsAttention" : "unavailable", working: false };
+  }
+  const working = reported === "working" || reported === "starting" || Boolean(running?.has(session.sessionId));
+  const status = needsYou
+    ? "needsAttention"
+    : reported === "needsAttention"
+      ? "needsAttention"
+      : reported === "starting"
+        ? "starting"
+        : working
+          ? "working"
+          : reported;
+  return { status, working };
 }
 
 /**
@@ -217,8 +235,8 @@ export function sessionActivity({ host, session }: ChatMenuEntry, asking?: Reado
 export function groupOf(entry: ChatMenuEntry, state: GroupingState): ChatGroup {
   const { session } = entry;
   if (state.pins.has(session.sessionId)) return "pinned";
-  const { status } = sessionActivity(entry, state.asking);
-  if (status === "working" || status === "needsAttention") return "active";
+  const { status, working } = sessionActivity(entry, state.asking, state.working);
+  if (working || status === "working" || status === "needsAttention") return "active";
   if (state.now - lastActivity(session) < state.settings.activeWindowMinutes * 60_000) return "active";
   return "earlier";
 }

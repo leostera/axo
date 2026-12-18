@@ -358,6 +358,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const questions = workbench.questions();
   const askingKey = questions.map(question => question.elicitation.sessionId).join(",");
   const asking = useMemo(() => new Set(askingKey ? askingKey.split(",") : []), [askingKey]);
+  const workingKey = workbench.workingSessionIds.join(",");
+  const working = useMemo(() => new Set(workingKey ? workingKey.split(",") : []), [workingKey]);
   const selectedSessionId = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : null;
   const assistant = useMemo(() => {
     const ref = workbench.assistantSession;
@@ -368,7 +370,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   }, [workbench.hosts, workbench.assistantSession]);
 
   const pageProps = {
-    workbench, basePath, asking, wide, onSelect: handleSelectChat, onAction: handleAction,
+    workbench, basePath, asking, working, wide, onSelect: handleSelectChat, onAction: handleAction,
     onClose: closeSessions, onShowChats: () => show("chats"),
   };
   const chatProps = {
@@ -398,6 +400,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             openHostId={workbench.openHostId}
             selectedSessionId={directory ? null : selectedSessionId}
             asking={asking}
+            working={working}
             onSelect={handleSelectChat}
             onAction={handleAction}
             onNewChat={handleNewChat}
@@ -428,7 +431,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           <button className="layer-edge" onClick={() => show("conversation")} aria-label="Conversation" />
         ) : null}
         <div className="layer layer-info" inert={!infoVisible}>
-          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} inspected={inspected} onClose={toggleInfo} /> : null}
+          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} working={working} inspected={inspected} onClose={toggleInfo} /> : null}
         </div>
         {!wide && layer === "info" ? (
           <button className="layer-edge info-edge" onClick={() => show("conversation")} aria-label="Conversation" />
@@ -436,7 +439,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
       </div>
       {action ? <ChatActionDialog workbench={workbench} action={action} onClose={() => setAction(null)} /> : null}
       {sheet === "search" ? (
-        <SearchSheet workbench={workbench} asking={asking} onClose={() => setSheet(null)} onChoose={(hostId, sessionId) => {
+        <SearchSheet workbench={workbench} asking={asking} working={working} onClose={() => setSheet(null)} onChoose={(hostId, sessionId) => {
           setSheet(null);
           handleSelectChat(hostId, sessionId);
         }} />
@@ -463,7 +466,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
 const ChatsPanel = memo(function ChatsPanel({
   assistant, assistantOpen, assistantHref, onAssistant,
-  workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, navigationEnabled,
+  workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, working, navigationEnabled,
   onSelect, onAction, onNewChat, profile, onMachines, onApps, onSearch, onSettings, sessionsOpen, projectsOpen, sessionsHref, onShowAll,
 }: {
   assistant: ChatMenuEntry | null;
@@ -483,6 +486,7 @@ const ChatsPanel = memo(function ChatsPanel({
   openHostId: string | null;
   selectedSessionId: string | null;
   asking: ReadonlySet<string>;
+  working: ReadonlySet<string>;
   onSelect: (hostId: string, sessionId: string) => void;
   onAction: (action: ChatRowAction) => void;
   onNewChat: () => void;
@@ -523,7 +527,7 @@ const ChatsPanel = memo(function ChatsPanel({
           <span className="wordmark" aria-hidden="true">Axo</span>
         </a>
         {assistant && <span className="assistant-marker">
-          <SessionMarker activity={sessionActivity(assistant, asking)} unread={store.seen.isUnseen(assistant)} />
+          <SessionMarker activity={sessionActivity(assistant, asking, working)} unread={store.seen.isUnseen(assistant)} />
         </span>}
         <span className="spacer" />
         <MarkAllRead entries={withAssistant} />
@@ -560,6 +564,7 @@ const ChatsPanel = memo(function ChatsPanel({
           <ChatList navigationEnabled={navigationEnabled} sessionsHref={sessionsHref} onShowAll={onShowAll}
             entries={entries}
             asking={asking}
+            working={working}
             openChat={openChat}
             pageVisible={pageVisible}
             isSelected={isSelected}
@@ -713,8 +718,8 @@ function MachineSettings({ workbench, onOpen, onPair }: {
 
 // MARK: - Info
 
-function InfoPanel({ workbench, asking, inspected, onClose }: {
-  workbench: ChatWorkbench; asking: ReadonlySet<string>; inspected: InstructionTarget | null; onClose: () => void;
+function InfoPanel({ workbench, asking, working, inspected, onClose }: {
+  workbench: ChatWorkbench; asking: ReadonlySet<string>; working: ReadonlySet<string>; inspected: InstructionTarget | null; onClose: () => void;
 }) {
   const host = workbench.openHost;
   const session = workbench.selectedSession;
@@ -726,7 +731,7 @@ function InfoPanel({ workbench, asking, inspected, onClose }: {
   const updated = session ? lastActivity(session) || Number.NaN : Number.NaN;
   const [confirmingRestart, setConfirmingRestart] = useState(false);
   const restarting = Boolean(chat?.restarting);
-  const activity = host && session ? sessionActivity({ host, session }, asking) : null;
+  const activity = host && session ? sessionActivity({ host, session }, asking, working) : null;
   const runs = runtimeLabel(session?.pi);
   const projects = useProjects();
   const target = session && host ? { hostId: host.hostId, sessionId: session.sessionId } : null;
@@ -780,12 +785,12 @@ function InfoPanel({ workbench, asking, inspected, onClose }: {
       {confirmingRestart && session ? (
         <Alert
           title="Restart Pi?"
-          message={session.status === "working"
+          message={activity?.working
             ? "The reply it is writing stops. The conversation and the messages waiting for it are kept."
             : "Pi starts again on the same conversation. Messages waiting for it are kept."}
           confirm="Restart"
           cancel="Cancel"
-          destructive={session.status === "working"}
+          destructive={Boolean(activity?.working)}
           onConfirm={() => {
             setConfirmingRestart(false);
             void workbench.restart(session.sessionId);
@@ -988,8 +993,9 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
 }
 
 /** Find a chat by its title or folder across computers. */
-function SearchSheet({ workbench, asking, onClose, onChoose }: {
+function SearchSheet({ workbench, asking, working, onClose, onChoose }: {
   asking: ReadonlySet<string>;
+  working: ReadonlySet<string>;
   workbench: ChatWorkbench;
   onClose: () => void;
   onChoose: (hostId: string, sessionId: string) => void;
@@ -1070,7 +1076,7 @@ function SearchSheet({ workbench, asking, onClose, onChoose }: {
               <button key={chatKey(entry)} id={`chat-match-${position}`} className="search-result" title={`${title} — ${detail}`}
                 aria-current={position === index ? "true" : undefined} onClick={() => onChoose(host.hostId, session.sessionId)}>
                 <span className="search-marker">
-                  <SessionMarker activity={sessionActivity(entry, asking)} unread={seen.isUnseen(entry)} fallback={<Icon name="chat" size={16} />} />
+                  <SessionMarker activity={sessionActivity(entry, asking, working)} unread={seen.isUnseen(entry)} fallback={<Icon name="chat" size={16} />} />
                 </span>
                 <span className="search-result-copy">
                   <span>{title}</span>

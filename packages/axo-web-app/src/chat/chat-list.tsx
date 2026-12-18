@@ -98,11 +98,13 @@ function isEditableTarget(target: EventTarget | null): boolean {
 // MARK: - The list
 
 /** Pinned shortcuts above a single list of recent sessions. */
-export function ChatList({ entries, asking, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
+export function ChatList({ entries, asking, working, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
   entries: readonly ChatMenuEntry[];
   onAction: (action: ChatRowAction) => void;
   /** The chats whose agent waits for the person's answer (RFD0029). */
   asking: ReadonlySet<string>;
+  /** Chats locally known to have live work in flight. */
+  working?: ReadonlySet<string>;
   /** The chat on screen, marked seen while the page shows it. */
   openChat: ChatMenuEntry | null;
   pageVisible: boolean;
@@ -124,14 +126,14 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
       const project = projects.of(projectRef(entry));
       if (!project?.pinned || project.archived) continue;
       const marker = markers.get(project.id) ?? { working: false, attention: false, unread: false };
-      const status = sessionActivity(entry, asking);
+      const status = sessionActivity(entry, asking, working);
       marker.working ||= status.working;
       marker.attention ||= status.status === "needsAttention";
       marker.unread ||= seen.isUnseen(entry);
       markers.set(project.id, marker);
     }
     return markers;
-  }, [entries, projects.of, asking, seen, pinned]);
+  }, [entries, projects.of, asking, working, seen, pinned]);
   // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
   const now = useMinute();
   const { menu, showMenu } = useChatRowMenu(onAction);
@@ -273,6 +275,7 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
                   pinned={pins.has(entry.session.sessionId)}
                   unseen={seen.isUnseen(entry) ? settings.unseenMarker : null}
                   asking={asking}
+                  working={working}
                   selected={isSelected(entry.host.hostId, entry.session.sessionId)}
                   onSelect={onSelect}
                   onTogglePin={handleTogglePin}
@@ -346,12 +349,13 @@ export function SessionMarker({ activity, unread = false, fallback }: {
 /**
  * Hover or focus to pin, unpin or archive. Right-click or long press for the full menu.
  */
-const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, selected, onSelect, onTogglePin, onAction, onMenu }: {
+const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, working, selected, onSelect, onTogglePin, onAction, onMenu }: {
   entry: ChatMenuEntry;
   now: number;
   pinned: boolean;
   unseen: GroupingSettings["unseenMarker"] | null;
   asking: ReadonlySet<string>;
+  working?: ReadonlySet<string>;
   selected: boolean;
   onSelect: (hostId: string, sessionId: string) => void;
   onTogglePin: (sessionId: string) => void;
@@ -388,7 +392,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, sele
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
         <span className="chat-row-marker">
-          <SessionMarker activity={sessionActivity(entry, asking)} unread={dot}
+          <SessionMarker activity={sessionActivity(entry, asking, working)} unread={dot}
             fallback={<span className="chat-row-age">{age}</span>} />
         </span>
       </button>

@@ -20,6 +20,7 @@ export interface SessionsPageProps {
   workbench: ChatWorkbench;
   basePath: string;
   asking: ReadonlySet<string>;
+  working?: ReadonlySet<string>;
   wide: boolean;
   onSelect: (hostId: string, sessionId: string) => void;
   onAction: (action: ChatRowAction) => void;
@@ -80,7 +81,7 @@ export function useListQuery(path: string, loading: boolean, projectSessions = f
   return { params, update, scroller, rememberScroll, paginate };
 }
 
-export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAction, onClose, onShowChats, project, header }:
+export function SessionsPage({ workbench, basePath, asking, working, wide, onSelect, onAction, onClose, onShowChats, project, header }:
   SessionsPageProps & { project?: Project; header?: ReactNode }) {
   const store = useChatListStore();
   const { pins, settings, seen } = store;
@@ -108,7 +109,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
   const entries = workbench.recentChats;
 
   const { matches, counts } = useMemo(() => {
-    const state = { pins, settings, seen, now, asking };
+    const state = { pins, settings, seen, now, asking, working };
     const counts = { all: 0, pinned: 0, active: 0, earlier: 0, unread: 0 };
     // An unknown membership doesn't mean the session has no project.
     if (waitingForProjects) return { matches: [], counts };
@@ -120,7 +121,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
       if (hostId && host.hostId !== hostId) return false;
       if (agent && (session.agent ?? "unknown") !== agent) return false;
       if (status) {
-        const activity = sessionActivity(entry, asking);
+        const activity = sessionActivity(entry, asking, working);
         if (status === "working" ? !activity.working : activity.status !== status) return false;
       }
       if (search.terms.length) {
@@ -136,7 +137,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
     });
     // The workbench already orders the live list by latest activity.
     return { matches: sort === "activity" ? filtered : ordered(filtered, sort, pins), counts };
-  }, [entries, search, projects.of, projects.filed, projectId, waitingForProjects, hostId, agent, status, group, sort, pins, settings, seen, now, asking]);
+  }, [entries, search, projects.of, projects.filed, projectId, waitingForProjects, hostId, agent, status, group, sort, pins, settings, seen, now, asking, working]);
 
   const filtered = Boolean(query || (!project && projectId !== "none") || hostId || agent || status || group !== "all");
   const { rows, pagination } = paginate(matches, filtered, "sessions");
@@ -242,7 +243,7 @@ export function SessionsPage({ workbench, basePath, asking, wide, onSelect, onAc
           const pinned = pins.has(session.sessionId);
           const unread = seen.isUnseen(entry);
           const updated = lastActivity(session);
-          const activity = sessionActivity(entry, asking);
+          const activity = sessionActivity(entry, asking, working);
           const assigned = project ? undefined : projects.of(projectRef(entry));
           const lead = (project ?? assigned)?.coordinator;
           const coordinator = lead?.hostId === host.hostId && lead.sessionId === session.sessionId;
