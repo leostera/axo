@@ -370,3 +370,96 @@ test("host icons distinguish platforms and retain them through cached reconnect"
     await page.locator(".host-picker .mac-dot.online").waitFor();
   } finally { await app?.close(); }
 });
+
+test("streaming thinking messages stay pinned to the bottom without spurious Jump button, while manual scroll-up detaches", browserOptions, async () => {
+  const sessionId = sid(9);
+  const history = [
+    record(1, { role: "user", content: [{ type: "text", text: "Investigate the auto-scroll behavior" }] }),
+  ];
+  const cloud = await startCloud(new Map([[sessionId, history]]), [listed(sessionId, "Auto-scroll", history.length)]);
+  let app;
+  try {
+    app = await startApp(cloud);
+    const page = await app.browser.newPage({ viewport: { width: 1100, height: 760 }, deviceScaleFactor: 2 });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sessionId}`, { waitUntil: "networkidle" });
+    await page.getByText("Investigate the auto-scroll behavior", { exact: true }).waitFor();
+
+    // A non-scrolling wheel or pinch-zoom on a short chat must never detach following.
+    const transcript = page.getByTestId("transcript");
+    await transcript.dispatchEvent("wheel", { deltaY: -6, bubbles: true });
+    await transcript.dispatchEvent("wheel", { deltaY: -10, ctrlKey: true, bubbles: true });
+    assert.equal(await page.locator(".jump-button").count(), 0);
+
+    // Stream thinking blocks growing well past viewport height: must stay pinned to bottom with no Jump button.
+    cloud.status(sessionId, "working");
+    const ts = 1_700_000_500_000;
+    let thinking = "";
+    for (let step = 1; step <= 26; step++) {
+      thinking += `\n\nThought ${step}: Inspecting scroll geometry, resize observation, and live thinking reveal pacing carefully across frames so the transcript grows well past the viewport height.`;
+      cloud.progress(sessionId, {
+        message: { role: "assistant", timestamp: ts, content: [{ type: "thinking", thinking }] },
+      });
+      await page.waitForTimeout(25);
+    }
+    await page.getByText("Thought 26:", { exact: false }).waitFor({ timeout: 15_000 });
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-testid=transcript]");
+      return el && el.scrollHeight > el.clientHeight + 300 && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    }, null, { timeout: 10_000 });
+    assert.equal(await page.locator(".jump-button").count(), 0, "Jump button must not appear while following live thinking at the bottom");
+
+    // Horizontal swipe with slight vertical jitter or pinch-zoom at the bottom must not detach either.
+    await transcript.dispatchEvent("wheel", { deltaX: 48, deltaY: -2, bubbles: true });
+    await transcript.dispatchEvent("wheel", { deltaY: -12, ctrlKey: true, bubbles: true });
+    assert.equal(await page.locator(".jump-button").count(), 0);
+
+    // Commit thinking + text and verify zoom rounding (110%) still stays pinned through turn settlement.
+    await page.evaluate(() => { document.documentElement.style.zoom = "1.1"; });
+    cloud.write(sessionId, {
+      role: "assistant", timestamp: ts,
+      content: [
+        { type: "thinking", thinking },
+        { type: "text", text: "Completed first analysis pass." },
+      ],
+    });
+    cloud.progress(sessionId, null);
+    cloud.status(sessionId, "ready");
+    await page.getByText("Completed first analysis pass.", { exact: true }).waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-testid=transcript]");
+      return el && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    }, null, { timeout: 10_000 });
+    assert.equal(await page.locator(".jump-button").count(), 0);
+
+    // Manual upward scroll must detach auto-scroll and reveal the Jump button; new live thinking shows "Jump to new message".
+    await page.evaluate(() => { document.documentElement.style.zoom = ""; });
+    await page.mouse.move(550, 380);
+    await page.mouse.wheel(0, -320);
+    await page.getByRole("button", { name: "Jump to latest", exact: true }).waitFor({ timeout: 5_000 });
+    const pausedTop = await transcript.evaluate(el => el.scrollTop);
+
+    cloud.status(sessionId, "working");
+    cloud.progress(sessionId, {
+      message: {
+        role: "assistant", timestamp: ts + 10_000,
+        content: [{ type: "thinking", thinking: "Second turn thinking: ".repeat(30) }],
+      },
+    });
+    await page.getByRole("button", { name: "Jump to new message", exact: true }).waitFor({ timeout: 5_000 });
+    const afterGrowthTop = await transcript.evaluate(el => el.scrollTop);
+    assert.ok(Math.abs(afterGrowthTop - pausedTop) < 5, `manual scroll position stayed put (${pausedTop} -> ${afterGrowthTop})`);
+
+    // Clicking "Jump to new message" returns to the bottom and resumes following live updates.
+    await page.getByRole("button", { name: "Jump to new message", exact: true }).click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-testid=transcript]");
+      return el && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    }, null, { timeout: 5_000 });
+    assert.equal(await page.locator(".jump-button").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    if (app) await app.close(); else { cloud.wss.close(); cloud.http.close(); }
+  }
+});

@@ -39,6 +39,7 @@ export class ConversationFeed {
   private instant = false;
   private readonly reveal = new RevealState();
   private revealing: FeedItem[] = [];
+  private heldCount = 0;
   private clock: ReturnType<typeof setTimeout> | null = null;
   private lastTick = 0;
 
@@ -99,6 +100,8 @@ export class ConversationFeed {
 
   get isOnScreen(): boolean { return this.onScreen; }
   get hasRevealBacklog(): boolean { return this.revealing.length > 0; }
+  /** True only when multiple unseen rows are queued behind the current reveal animation. */
+  get hasQueuedBacklog(): boolean { return this.heldCount >= 2; }
   /** Presentation controls observe backlog changes without invalidating the message list. */
   subscribeBacklog = (listener: () => void): (() => void) => {
     this.backlogListeners.add(listener);
@@ -158,12 +161,14 @@ export class ConversationFeed {
   /** Releases all retained rows, transcript references and reveal state when leaving memory or screen. */
   clear(): void {
     const wasRevealing = this.hasRevealBacklog;
+    const wasQueued = this.hasQueuedBacklog;
     this.onScreen = false;
     this.instant = false;
     this.runClock(false);
     this.transcript = null;
     this.waiting = [];
     this.revealing = [];
+    this.heldCount = 0;
     this.reveal.reset();
     if (this.items.length > 0 || this.byId.size > 0) {
       this.items = [];
@@ -171,7 +176,7 @@ export class ConversationFeed {
       this.version += 1;
       for (const listener of this.listeners) listener();
     }
-    if (wasRevealing) {
+    if (wasRevealing || wasQueued) {
       for (const listener of this.backlogListeners) listener();
     }
   }
@@ -183,6 +188,7 @@ export class ConversationFeed {
 
   private rebuild(): void {
     const wasRevealing = this.hasRevealBacklog;
+    const wasQueued = this.hasQueuedBacklog;
     const transcript = this.transcript;
     const messages = transcript?.messages ?? [];
     const live = transcript?.live ?? [];
@@ -207,7 +213,8 @@ export class ConversationFeed {
       const row = wanted[index]!;
       if (group && row.kind === "message") wanted[index] = { ...row, group };
     });
-    this.keep(wanted, transcript, shown.length < messages.length + live.length);
+    this.heldCount = Math.max(0, messages.length + live.length - shown.length);
+    this.keep(wanted, transcript, this.heldCount > 0);
 
     this.revealing = this.items.filter(item => item.row.kind === "message" && item.row.reveal !== null);
     for (const item of this.items) {
@@ -215,7 +222,7 @@ export class ConversationFeed {
       item.set(item.row, out);
     }
     this.runClock(this.revealing.length > 0 || (presenting && this.reveal.hasEntries));
-    if (wasRevealing !== this.hasRevealBacklog) {
+    if (wasRevealing !== this.hasRevealBacklog || wasQueued !== this.hasQueuedBacklog) {
       for (const listener of this.backlogListeners) listener();
     }
   }

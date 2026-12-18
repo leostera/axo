@@ -7,6 +7,7 @@ import { attachmentsIn, canAnswerQuestionHere, ChatTranscript, toolInput, type T
 import { toolGroupTitle } from "../src/chat/tool-groups.ts";
 import { hostFamily, hostIcon } from "../src/chat/host-model.ts";
 import { ConversationFeed } from "../src/chat/feed.ts";
+import { canLeaveEndOnTouch, canLeaveEndOnWheel, followsAfterScroll, isAtScrollEnd } from "../src/chat/scroll-follow.ts";
 import { ElicitationNotifications } from "../src/chat/elicitation-notifications.ts";
 import { insertSkill, matchingSkills, mentionsSkill, skillName, skillQuery } from "../src/chat/skills.ts";
 import { conversationRows, levelsOf, matchingCommands, matchingModels, modelsByProvider, pendingLabel, runtimeLabel, slashQuery, withCommand } from "../src/chat/pi-controls.ts";
@@ -4056,5 +4057,60 @@ test("sessionActivity and groupOf treat starting and local working sessions as w
   assert.deepEqual(sessionActivity({ host, session: baseSession }, new Set([sid(1)]), running), { status: "needsAttention", working: true });
   assert.deepEqual(sessionActivity({ host: offlineHost, session: baseSession }, undefined, running), { status: "offline", working: false });
   assert.deepEqual(sessionActivity({ host, session: { ...baseSession, status: "unavailable" } }, undefined, running), { status: "unavailable", working: false });
+});
+
+test("scroll-follow preserves following across zoom drift, clamped shrinks, and non-scrolling gestures", () => {
+  assert.equal(isAtScrollEnd(1.1), true);
+  assert.equal(followsAfterScroll({ wasFollowing: true, previousTop: 1850.9, top: 1810.9, fromEnd: 1.091 }), true);
+  assert.equal(followsAfterScroll({ wasFollowing: true, previousTop: 1200, top: 1160, fromEnd: 90, clampedShrink: true }), true);
+  assert.equal(followsAfterScroll({ wasFollowing: true, previousTop: 1200, top: 1120, fromEnd: 80 }), false);
+  assert.equal(followsAfterScroll({ wasFollowing: false, previousTop: 400, top: 400, fromEnd: 600 }), false);
+
+  const wheel = { deltaX: 0, deltaY: -25, ctrlKey: false, defaultPrevented: false, scrollTop: 300, scrollHeight: 1200, clientHeight: 700, nestedCanScrollUp: false };
+  assert.equal(canLeaveEndOnWheel(wheel), true);
+  assert.equal(canLeaveEndOnWheel({ ...wheel, scrollTop: 0, scrollHeight: 700 }), false);
+  assert.equal(canLeaveEndOnWheel({ ...wheel, ctrlKey: true }), false);
+  assert.equal(canLeaveEndOnWheel({ ...wheel, deltaX: 30, deltaY: -2 }), false);
+  assert.equal(canLeaveEndOnWheel({ ...wheel, nestedCanScrollUp: true }), false);
+
+  const touch = { dx: 0, dy: 14, scrollTop: 300, scrollHeight: 1200, clientHeight: 700, nestedCanScrollUp: false };
+  assert.equal(canLeaveEndOnTouch(touch), true);
+  assert.equal(canLeaveEndOnTouch({ ...touch, scrollTop: 0, scrollHeight: 700 }), false);
+  assert.equal(canLeaveEndOnTouch({ ...touch, dx: 24, dy: 8 }), false);
+  assert.equal(canLeaveEndOnTouch({ ...touch, nestedCanScrollUp: true }), false);
+});
+
+test("live streaming thinking does not raise hasQueuedBacklog while multi-message floods do", () => {
+  const transcript = transcriptOf([said(1, "user", "Explain this")]);
+  const feed = feedOf(transcript);
+  transcript.progress("message", {
+    message: { role: "assistant", timestamp: 500, content: [{ type: "thinking", thinking: "Step 1: analyzing the layout carefully" }] },
+  });
+  feed.update(transcript, []);
+  assert.equal(feed.hasRevealBacklog, true);
+  assert.equal(feed.hasQueuedBacklog, false, "a single streaming thinking block is live, not a queued backlog");
+
+  // Transitioning from thinking to the reply text in the same turn holds at most 1 row briefly.
+  transcript.progress("message", {
+    message: {
+      role: "assistant", timestamp: 500,
+      content: [{ type: "thinking", thinking: "Step 1: analyzing the layout carefully" }, { type: "text", text: "Here is the answer." }],
+    },
+  });
+  feed.update(transcript, []);
+  assert.equal(feed.hasQueuedBacklog, false);
+
+  // A multi-message burst holds >= 2 rows behind the reveal and surfaces Jump.
+  transcript.append([
+    said(2, "assistant", "First queued reply", { timestamp: 501 }),
+    said(3, "assistant", "Second queued reply", { timestamp: 502 }),
+    said(4, "assistant", "Third queued reply", { timestamp: 503 }),
+  ]);
+  feed.update(transcript, []);
+  assert.equal(feed.hasQueuedBacklog, true);
+  feed.fastForward();
+  assert.equal(feed.hasQueuedBacklog, false);
+  assert.equal(feed.hasRevealBacklog, false);
+  feed.dispose();
 });
 

@@ -27,7 +27,7 @@ import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from 
 import { matchingCommands, slashQuery, withCommand } from "./pi-controls.ts";
 import { canAnswerQuestionHere, type Delivery } from "./transcript.ts";
 import { noteRender } from "./render-count.ts";
-import { followsAfterScroll } from "./scroll-follow.ts";
+import { canLeaveEndOnTouch, canLeaveEndOnWheel, followsAfterScroll, isAtScrollEnd } from "./scroll-follow.ts";
 
 /** How close to the top starts reading the page before. */
 const OLDER_SLACK_PX = 400;
@@ -95,7 +95,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
 
   // The rows, kept by the feed as the transcript changes; the list renders only as one is added.
   const feed = session && chat ? chat.feed : noFeed;
-  const hasRevealBacklog = useSyncExternalStore(feed.subscribeBacklog, () => feed.hasRevealBacklog, () => false);
+  const hasQueuedBacklog = useSyncExternalStore(feed.subscribeBacklog, () => feed.hasQueuedBacklog, () => false);
   // Render only the visible tail on session switch so switching to a 500-message session mounts
   // ~16 rows instead of the whole transcript. Scrolling up reveals hidden local rows first, then
   // fetches older server pages.
@@ -159,10 +159,12 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   }, []);
   const following = useRef(true);
   const lastScrollTop = useRef(0);
+  const lastMaxScrollTop = useRef(0);
   const followEnd = (element: HTMLDivElement) => {
     scrollToEnd(element);
     // Record commanded movement now, not when its delayed scroll event arrives.
     lastScrollTop.current = element.scrollTop;
+    lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
   };
   const [showJump, setShowJump] = useState(false);
   const [hasNew, setHasNew] = useState(false);
@@ -232,11 +234,27 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
         // A row the reader opened or folded stays where it is; the end is followed again only if
         // it is still in view.
         restoreAnchor(element, opened);
-        following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 1;
+        lastScrollTop.current = element.scrollTop;
+        lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+        following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
         setShowJump(!following.current);
-      } else if (following.current) followEnd(element);
-      else {
+      } else if (following.current) {
+        // Respect an upward scroll whose scroll event has not been dispatched yet, while still
+        // following across layout shrinks and sub-pixel zoom rounding.
+        const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+        if (element.scrollTop < lastScrollTop.current - 0.5 && maxTop >= lastMaxScrollTop.current - 0.5 && !isAtScrollEnd(maxTop - element.scrollTop)) {
+          following.current = false;
+          lastScrollTop.current = element.scrollTop;
+          lastMaxScrollTop.current = maxTop;
+          setShowJump(true);
+          if (added) setHasNew(true);
+        } else {
+          followEnd(element);
+        }
+      } else {
         restoreAnchor(element, anchor.current);
+        lastScrollTop.current = element.scrollTop;
+        lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
         if (added) setHasNew(true);
       }
       anchor.current = findAnchor(element);
@@ -250,16 +268,19 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     const element = scroller.current;
     if (!element || !session) return;
     // Near the end follows again, unless the view is on its way up from there.
-    const fromEnd = element.scrollHeight - element.scrollTop - element.clientHeight;
+    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+    const fromEnd = maxTop - element.scrollTop;
+    const clampedShrink = maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(fromEnd);
     following.current = followsAfterScroll({
       wasFollowing: following.current, previousTop: lastScrollTop.current,
-      top: element.scrollTop, fromEnd,
+      top: element.scrollTop, fromEnd, clampedShrink,
     });
     lastScrollTop.current = element.scrollTop;
+    lastMaxScrollTop.current = maxTop;
     setShowJump(!following.current);
     if (following.current) setHasNew(false);
     anchor.current = findAnchor(element);
-    if (element.scrollTop < OLDER_SLACK_PX) {
+    if (element.scrollTop < OLDER_SLACK_PX && !following.current) {
       if (!revealOlder() && chat?.history.kind === "loaded" && chat.history.hasOlder) {
         void workbench.loadOlderHistory(session.sessionId);
       }
@@ -269,18 +290,41 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   // Scrolling up leaves the end at once, before the first scroll event: a reply growing meanwhile
   // must not pull the view back down mid-fling.
   const leaveEnd = () => {
-    if (!following.current) return;
+    const element = scroller.current;
+    if (!following.current || !element) return;
+    if (element.scrollTop <= 0.5 || element.scrollHeight <= element.clientHeight + 1) return;
     following.current = false;
     setShowJump(true);
   };
-  const onWheel = (event: WheelEvent<HTMLDivElement>) => { if (event.deltaY < 0) leaveEnd(); };
-  const touchY = useRef<number | null>(null);
-  const onTouchStart = (event: TouchEvent<HTMLDivElement>) => { touchY.current = event.touches[0]?.clientY ?? null; };
+  const onWheel = (event: WheelEvent<HTMLDivElement>) => {
+    const element = scroller.current;
+    if (!element) return;
+    if (canLeaveEndOnWheel({
+      deltaX: event.deltaX, deltaY: event.deltaY, ctrlKey: event.ctrlKey,
+      defaultPrevented: event.defaultPrevented,
+      scrollTop: element.scrollTop, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
+      nestedCanScrollUp: hasNestedUpwardScroller(event.target, element),
+    })) leaveEnd();
+  };
+  const touchPoint = useRef<{ x: number; y: number } | null>(null);
+  const onTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    const touch = event.touches[0];
+    touchPoint.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+  };
   const onTouchMove = (event: TouchEvent<HTMLDivElement>) => {
-    const y = event.touches[0]?.clientY;
-    // A finger moving down the screen scrolls the transcript up.
-    if (y !== undefined && touchY.current !== null && y > touchY.current + 2) leaveEnd();
-    touchY.current = y ?? null;
+    const element = scroller.current;
+    const touch = event.touches[0];
+    if (element && touch && touchPoint.current) {
+      // A finger moving down the screen scrolls the transcript up.
+      const dx = touch.clientX - touchPoint.current.x;
+      const dy = touch.clientY - touchPoint.current.y;
+      if (canLeaveEndOnTouch({
+        dx, dy,
+        scrollTop: element.scrollTop, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
+        nestedCanScrollUp: hasNestedUpwardScroller(event.target, element),
+      })) leaveEnd();
+    }
+    touchPoint.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
   };
 
   const jumpToEnd = () => {
@@ -298,6 +342,11 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
 
   const send = async (delivery: Delivery = "interrupt") => {
     following.current = true;
+    setShowJump(false);
+    setHasNew(false);
+    held.current = null;
+    anchor.current = null;
+    if (scroller.current) followEnd(scroller.current);
     await workbench.send(delivery);
   };
 
@@ -352,15 +401,32 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     const y = focus.offset ?? (element.getBoundingClientRect().top + element.clientHeight * 0.38);
     setScrollTop(element, target ? element.scrollTop + target.getBoundingClientRect().top - y : 0);
     placed.current = focus;
-    following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 1;
+    following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
     setShowJump(!following.current);
     lastScrollTop.current = element.scrollTop;
+    lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
     anchor.current = findAnchor(element);
   }, [scope, session, focus, feed, chat?.cached, transcript, history, hiddenTop, workbench]);
 
   const requests = useInlineRequests(workbench, host?.hostId, readOnly ? undefined : session?.sessionId);
   const answers = session && !chat?.cached ? workbench.answers : undefined;
   const empty = !session || (requests.length === 0 && !answers?.entries.length && messageCount === 0 && !transcript?.live.length && !chat?.waiting.length);
+  // Keep commanded scroll tracking in sync across layout shrinks (e.g. activity row unmounting
+  // before a queued scroll event fires) and sync seen-row markers when initial short history loads
+  // without resizing the min-height: 100% column.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !following.current) return;
+    if (history.kind === "loaded" && element.scrollHeight <= element.clientHeight + 2) {
+      seenLastRow.current = feed.items.at(-1)?.id;
+      seenLastMessage.current = feed.lastMessageId;
+    }
+    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+    if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
+      lastScrollTop.current = element.scrollTop;
+      lastMaxScrollTop.current = maxTop;
+    }
+  }, [session?.sessionId, history.kind, working, awaitingReply, requests.length, empty, hiddenTop, showJump, hasQueuedBacklog]);
   const trouble = !host ? null
     : workbench.hostsPhase === "cached" ? `Connecting to ${host.label}…`
     : host.status !== "online" ? `${host.label} is offline`
@@ -455,7 +521,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
             ) : null}
           </div>
         ) : null}
-        {showJump || hasRevealBacklog ? (
+        {showJump || hasQueuedBacklog ? (
           <button className={hasNew ? "jump-button with-label" : "jump-button"} onClick={jumpToEnd}
             aria-label={hasNew ? "Jump to new message" : "Jump to latest"}>
             <Icon name="arrowDown" size={18} />{hasNew ? <span>Jump to new message</span> : null}
@@ -1067,6 +1133,19 @@ function setScrollTop(scroller: HTMLElement, top: number): void {
 
 function scrollToEnd(scroller: HTMLElement): void {
   setScrollTop(scroller, scroller.scrollHeight);
+}
+
+/** Whether an ancestor between `target` and `scroller` can scroll upward on its own. */
+function hasNestedUpwardScroller(target: EventTarget | null, scroller: HTMLElement): boolean {
+  let node = target instanceof Element ? target : null;
+  while (node && node !== scroller) {
+    if (node instanceof HTMLElement && node.scrollTop > 0 && node.scrollHeight > node.clientHeight + 1) {
+      const overflowY = getComputedStyle(node).overflowY;
+      if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
 }
 
 type ScrollAnchor = { element: Element; offset: number };
