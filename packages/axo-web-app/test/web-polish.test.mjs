@@ -160,6 +160,52 @@ test("web polish: bracket navigation follows the displayed pinned, held and coll
   } finally { await app?.close(); }
 });
 
+test("web polish: Cmd/Ctrl+K toggles Search chats instead of starting a new chat", browserOptions, async () => {
+  const sessions = [listed(sid(1), "Alpha chat", 1), listed(sid(2), "Beta chat", 1)];
+  const cloud = await startCloud(new Map(sessions.map(session => [session.sessionId, [record(1, { role: "user", content: session.metadata.name })]])), sessions);
+  let app;
+  try {
+    app = await startApp(cloud);
+    const page = await app.browser.newPage({ viewport: { width: 1100, height: 800 } });
+    const startUrl = `${app.appUrl}/__tests__/chat/${hostId}/${sid(1)}`;
+    await page.goto(startUrl, { waitUntil: "networkidle" });
+    await page.getByRole("heading", { name: "Alpha chat", exact: true }).waitFor();
+
+    const newChatBtn = page.getByRole("button", { name: "New chat", exact: true });
+    const searchBtn = page.getByRole("button", { name: "Search chats", exact: true });
+    assert.equal(await newChatBtn.getAttribute("aria-keyshortcuts"), null);
+    assert.equal(await newChatBtn.locator("kbd").count(), 0);
+    assert.equal(await searchBtn.getAttribute("aria-keyshortcuts"), "Meta+k Control+k");
+    assert.equal(await searchBtn.locator("kbd.wide-only").count(), 1);
+
+    const searchDialog = page.locator("dialog.chat-search[open]");
+    const searchInput = page.getByRole("textbox", { name: "Search chats" });
+    for (const shortcut of ["Meta+k", "Control+k"]) {
+      await page.keyboard.press(shortcut);
+      await searchDialog.waitFor();
+      assert.equal(await searchInput.evaluate(field => field === document.activeElement), true);
+      assert.equal(page.url(), startUrl, `${shortcut} opens Search without replacing the current chat`);
+      await page.keyboard.press(shortcut);
+      await searchDialog.waitFor({ state: "detached" });
+      assert.equal(page.url(), startUrl, `${shortcut} closes Search without starting a new chat`);
+    }
+
+    // Pressing Meta+n while Search is open does not close Search or start a new chat.
+    await page.keyboard.press("Meta+k");
+    await searchDialog.waitFor();
+    await page.keyboard.press("Meta+n");
+    assert.equal(await searchDialog.count(), 1);
+    assert.equal(page.url(), startUrl);
+    await page.keyboard.press("Meta+k");
+    await searchDialog.waitFor({ state: "detached" });
+
+    // Meta+n still starts a new chat when no sheet or dialog is open.
+    await page.keyboard.press("Meta+n");
+    await page.waitForFunction(url => window.location.href !== url, startUrl);
+    assert.equal(await page.locator('.chat-row[aria-current="page"]').count(), 0);
+  } finally { await app?.close(); }
+});
+
 test("history never animates on load or cache refresh, but incoming replies still do", browserOptions, async () => {
   const sessionId = sid(1);
   const cloud = await startCloud(new Map([[sessionId, [record(1, { role: "user", content: "Old question" }), record(2, { role: "assistant", timestamp: 2, content: "Old answer" })]]]), [listed(sessionId, "History", 2)]);

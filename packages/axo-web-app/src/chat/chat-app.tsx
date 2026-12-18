@@ -278,18 +278,28 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     return () => document.removeEventListener("visibilitychange", update);
   }, [workbench]);
 
-  // ⌘K or ⌘N: a new chat, as on the phone's Chat button.
+  // ⌘K toggles Search chats; ⌘N starts a new chat.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.repeat || !["k", "n"].includes(event.key.toLowerCase())) return;
-      event.preventDefault();
-      setDirectory(null);
-      workbench.newChat();
-      setLayer("conversation");
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.repeat || event.isComposing) return;
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        if (settings) return;
+        event.preventDefault();
+        setSheet(current => current === "search" ? null : "search");
+        return;
+      }
+      if (key === "n") {
+        if (settings || sheet || action) return;
+        event.preventDefault();
+        setDirectory(null);
+        workbench.newChat();
+        setLayer("conversation");
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [workbench]);
+  }, [workbench, settings, sheet, action]);
 
   // Side by side, the chats and the conversation are both on screen: showing either is home.
   const show = useCallback((next: Layer) => setLayer(wide && next === "chats" ? "conversation" : next), [wide]);
@@ -379,7 +389,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             sessionsOpen={directory?.kind === "sessions"} projectsOpen={directory?.kind === "projects"}
             sessionsHref={sessionsPath(basePath)}
             onShowAll={openSessions}
-            navigationEnabled={!sidebar?.collapsed && !directory && !settings && !sheet && !action}
+            navigationEnabled={!sidebar?.collapsed && (!directory || (directory.kind === "projects" && directory.id !== null)) && !settings && !sheet && !action}
             workbench={workbench}
             entries={workbench.recentChats}
             hostsCount={workbench.hosts.length}
@@ -520,11 +530,11 @@ const ChatsPanel = memo(function ChatsPanel({
         <HideSidebar />
       </header>
       <div className="chat-actions">
-        <button onClick={onNewChat} aria-label="New chat" aria-keyshortcuts="Meta+k Control+k">
-          <Icon name="compose" /> New chat
+        <button onClick={onNewChat} aria-label="New chat"><Icon name="compose" /> New chat</button>
+        <button onClick={onSearch} aria-label="Search chats" aria-keyshortcuts="Meta+k Control+k">
+          <Icon name="search" /> Search
           <kbd className="wide-only" aria-hidden="true">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"}</kbd>
         </button>
-        <button onClick={onSearch} aria-label="Search chats"><Icon name="search" /> Search</button>
         <a href={projects.href()} aria-current={projectsOpen ? "page" : undefined}
           onClick={event => {
             if (!followInApp(event.nativeEvent)) return;
@@ -1016,7 +1026,16 @@ function SearchSheet({ workbench, asking, onClose, onChoose }: {
 
   return (
     <dialog className="chat-search" ref={dialog} aria-label="Search" onCancel={onClose}
-      onKeyDown={event => event.stopPropagation()} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      onKeyDown={event => {
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
+          && !event.repeat && !event.nativeEvent.isComposing && event.key.toLowerCase() === "k") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+          return;
+        }
+        event.stopPropagation();
+      }} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="search-layout">
         <header className="search-bar">
           <Icon name="search" size={20} />

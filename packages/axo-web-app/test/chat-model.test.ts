@@ -18,7 +18,7 @@ import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, routePath, s
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
-import { adjacentChat, chatSections, shownChatSections, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
+import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
@@ -555,6 +555,46 @@ test("keyboard neighbors use rendered sections, not recency, and skip folded or 
   assert.equal(adjacentChat([], null, "next"), null);
   assert.deepEqual(shownChatSections(sections, true, 1).flatMap(section => section.shown).map(entry => entry.session.sessionId), [sid(3)]);
   assert.deepEqual(shownChatSections(sections, false, 50).flatMap(section => section.shown).map(entry => entry.session.sessionId), [3, 1, 4, 2].map(sid));
+});
+
+test("unified sidebar navigation orders pinned projects before pinned and shown sessions", () => {
+  const entries = recentChatList([host([session(1), session(2), session(3), session(4)])]);
+  const row = (n: number) => entries.find(entry => entry.session.sessionId === sid(n))!;
+  const sections = shownChatSections([
+    { group: "pinned", entries: [row(3)] },
+    { group: "sessions", entries: [row(1), row(4), row(2)] },
+  ], false, 2);
+  const pinnedProjects = [{ id: "proj-a" }, { id: "proj-b" }];
+  const targets = sidebarNavTargets(sections, pinnedProjects);
+  assert.deepEqual(targets.map(sidebarNavKey), [
+    "project:proj-a",
+    "project:proj-b",
+    `chat:${hostId}/${sid(3)}`,
+    `chat:${hostId}/${sid(1)}`,
+    `chat:${hostId}/${sid(4)}`,
+  ]);
+  assert.equal(sidebarNavKey(adjacentItem(targets, "project:proj-a", sidebarNavKey, "previous")!), "project:proj-a");
+  assert.equal(sidebarNavKey(adjacentItem(targets, "project:proj-a", sidebarNavKey, "next")!), "project:proj-b");
+  assert.equal(sidebarNavKey(adjacentItem(targets, "project:proj-b", sidebarNavKey, "next")!), `chat:${hostId}/${sid(3)}`);
+  assert.equal(sidebarNavKey(adjacentItem(targets, `chat:${hostId}/${sid(3)}`, sidebarNavKey, "previous")!), "project:proj-b");
+  assert.equal(sidebarNavKey(adjacentItem(targets, `chat:${hostId}/${sid(4)}`, sidebarNavKey, "next")!), `chat:${hostId}/${sid(4)}`);
+  assert.equal(sidebarNavKey(adjacentItem(targets, null, sidebarNavKey, "next")!), "project:proj-a");
+  assert.equal(sidebarNavKey(adjacentItem(targets, null, sidebarNavKey, "previous")!), `chat:${hostId}/${sid(4)}`);
+  assert.equal(sidebarNavKey(adjacentItem(targets, "project:unpinned", sidebarNavKey, "next")!), "project:proj-a");
+  assert.equal(adjacentItem([], null, sidebarNavKey, "next"), null);
+
+  // Pinned projects lead even when there are no pinned sessions or Sessions is folded.
+  const onlySessions = shownChatSections([{ group: "sessions", entries: [row(1)] }], false, 50);
+  assert.deepEqual(sidebarNavTargets(onlySessions, pinnedProjects).map(sidebarNavKey), [
+    "project:proj-a",
+    "project:proj-b",
+    `chat:${hostId}/${sid(1)}`,
+  ]);
+  const folded = shownChatSections([{ group: "sessions", entries: [row(1)] }], true, 50);
+  assert.deepEqual(sidebarNavTargets(folded, pinnedProjects).map(sidebarNavKey), [
+    "project:proj-a",
+    "project:proj-b",
+  ]);
 });
 
 test("model search scales to a large catalog and preserves source order across name, ID and provider queries", () => {

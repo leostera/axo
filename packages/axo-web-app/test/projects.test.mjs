@@ -881,3 +881,90 @@ test("project model defaults use separate searchable catalogs, survive reload, a
     assert.deepEqual(cloud.modelSets, []);
   } finally { await app.close(); }
 });
+
+test("bracket shortcuts step across pinned projects and sessions while bare brackets still type in the composer", options, async () => {
+  const { app, cloud, page, base } = await fixture({
+    extraProject: { id: sid(73), name: "Spock", instructions: "", icon: "orbit", sessions: [], pinned: true, archived: false },
+  });
+  // Pin AlloyKit too so there are two pinned projects sorted alphabetically (AlloyKit, Spock) above sessions.
+  cloud.projectState.projects[0].pinned = true;
+  try {
+    await page.goto(`${base}/${hostId}/${sid(1)}`, { waitUntil: "networkidle" });
+    await page.locator(".pinned-project-link", { hasText: "AlloyKit" }).waitFor();
+    await page.locator(".pinned-project-link", { hasText: "Spock" }).waitFor();
+    // Pin one session as well so Pinned contains both projects and sessions.
+    await button(page, "Pin Check timer ordering").click();
+
+    const currentLabel = () => page.evaluate(() => {
+      const active = document.querySelector('#chat-sidebar .chat-list [aria-current="page"]');
+      return active?.querySelector(".project-link-name, .chat-row-name")?.textContent ?? null;
+    });
+    const order = await page.evaluate(() =>
+      Array.from(document.querySelectorAll("#chat-sidebar .chat-list .project-link-name, #chat-sidebar .chat-list .chat-row-name"))
+        .map(node => node.textContent));
+    assert.equal(order[0], "AlloyKit");
+    assert.equal(order[1], "Spock");
+    assert.equal(order[2], "Check timer ordering");
+    assert.ok(order.length >= 6);
+
+    // Navigate to top pinned project, then step all the way down and up with Meta+BracketRight / Meta+BracketLeft
+    // even while the composer has focus.
+    await link(page.locator("#chat-sidebar"), "AlloyKit").click();
+    await page.waitForFunction(() => document.querySelector('#chat-sidebar .pinned-project-link[aria-current="page"] .project-link-name')?.textContent === "AlloyKit");
+    for (let index = 1; index < order.length; index++) {
+      await page.keyboard.press("Meta+BracketRight");
+      await page.waitForFunction(name => {
+        const active = document.querySelector('#chat-sidebar .chat-list [aria-current="page"]');
+        return active?.querySelector(".project-link-name, .chat-row-name")?.textContent === name;
+      }, order[index]);
+      assert.equal(await currentLabel(), order[index]);
+    }
+    for (let index = order.length - 2; index >= 0; index--) {
+      await page.keyboard.press("Meta+BracketLeft");
+      await page.waitForFunction(name => {
+        const active = document.querySelector('#chat-sidebar .chat-list [aria-current="page"]');
+        return active?.querySelector(".project-link-name, .chat-row-name")?.textContent === name;
+      }, order[index]);
+      assert.equal(await currentLabel(), order[index]);
+    }
+
+    // Bare `[` and `]` still type normally into the composer when it has focus.
+    const composer = page.getByRole("textbox", { name: "Message", exact: true });
+    await composer.click();
+    await page.keyboard.type("[hello]");
+    assert.equal(await composer.inputValue(), "[hello]");
+    assert.equal(await currentLabel(), "AlloyKit", "bare brackets in composer never navigate");
+
+    // When focus is outside editable controls, consecutive bare `]` and `[` step across projects and sessions.
+    await composer.evaluate(el => el.blur());
+    for (let index = 1; index < order.length; index++) {
+      await page.keyboard.press("]");
+      await page.waitForFunction(name => {
+        const active = document.querySelector('#chat-sidebar .chat-list [aria-current="page"]');
+        return active?.querySelector(".project-link-name, .chat-row-name")?.textContent === name;
+      }, order[index]);
+      assert.equal(await currentLabel(), order[index]);
+    }
+    for (let index = order.length - 2; index >= 0; index--) {
+      await page.keyboard.press("[");
+      await page.waitForFunction(name => {
+        const active = document.querySelector('#chat-sidebar .chat-list [aria-current="page"]');
+        return active?.querySelector(".project-link-name, .chat-row-name")?.textContent === name;
+      }, order[index]);
+      assert.equal(await currentLabel(), order[index]);
+    }
+
+    // Bracket navigation stays disabled on the /projects/ index page and while a <dialog open> is shown.
+    await link(page.locator("#chat-sidebar"), "Projects").click();
+    await heading(page, "Projects");
+    const indexUrl = page.url();
+    await page.keyboard.press("]");
+    await page.keyboard.press("Meta+BracketRight");
+    assert.equal(page.url(), indexUrl);
+    await button(page, "New project").click();
+    await page.locator("dialog.project-dialog[open]").waitFor();
+    await page.keyboard.press("Meta+BracketRight");
+    assert.equal(await page.locator("dialog.project-dialog[open]").count(), 1);
+    assert.equal(page.url(), indexUrl);
+  } finally { await app.close(); }
+});

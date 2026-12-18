@@ -3,7 +3,7 @@ import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
 import { followInApp } from "./route.ts";
 import {
-  adjacentChat, chatSections, shownChatSections, sessionLimitChoices, groupOrders, sidebarTitles, holdingSections, pinnedOrders,
+  adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, sessionLimitChoices, groupOrders, sidebarTitles, holdingSections, pinnedOrders,
   rowOrderTitles, sessionActivity, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
   type ChatSection, type SessionActivity, type GroupingSettings, type RowOrder, SessionPins, type SessionSeen,
 } from "./sidebar.ts";
@@ -19,6 +19,8 @@ class ChatListStore {
   private state: { pins: SessionPins; seen: SessionSeen; settings: GroupingSettings } | null = null;
   private readonly listeners = new Set<() => void>();
   private version = 0;
+  /** Keeps focus out of the composer during consecutive bare `[`/`]` sidebar steps. */
+  suppressComposerFocus = false;
 
   private get current() {
     return this.state ??= { pins: storedPins(), seen: storedSeen(Date.now()), settings: storedGrouping() };
@@ -83,6 +85,15 @@ export function useChatListStore(): ChatListStore {
 }
 
 export type ChatRowAction = { kind: "fork" | "restart" | "archive"; entry: ChatMenuEntry };
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  if (!element) return false;
+  if (element.closest("input, textarea, select")) return true;
+  if (element instanceof HTMLElement && element.isContentEditable) return true;
+  const editable = element.closest("[contenteditable]");
+  return Boolean(editable && editable.getAttribute("contenteditable")?.toLowerCase() !== "false");
+}
 
 // MARK: - The list
 
@@ -170,27 +181,46 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
   if (pinned.length && !sections.some(section => section.group === "pinned")) {
     sections.unshift({ group: "pinned", entries: [], shown: [], folded: false });
   }
-  const rows = sections.flatMap(section => section.shown);
+  const targets = sidebarNavTargets(sections, pinned);
+  const currentKey = projects.activeId
+    ? `project:${projects.activeId}`
+    : openChat ? `chat:${chatKey(openChat)}` : null;
+  useEffect(() => () => { store.suppressComposerFocus = false; }, [store]);
   useEffect(() => {
-    const release = () => setKeyboardHeld(null);
+    const release = () => {
+      setKeyboardHeld(null);
+      store.suppressComposerFocus = false;
+    };
     const pointerMoved = (event: PointerEvent) => {
-      if (event.movementX || event.movementY) release();
+      if (event.movementX || event.movementY) setKeyboardHeld(null);
     };
     const move = (event: KeyboardEvent) => {
       const bracket = event.code === "BracketLeft" || event.code === "BracketRight" || event.key === "[" || event.key === "]";
       if (!bracket && !["Meta", "Control", "Alt", "Shift"].includes(event.key)) release();
-      if (!pageVisible || event.defaultPrevented || event.isComposing
-        || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-      const direction = event.code === "BracketLeft" || event.key === "[" ? "previous"
-        : event.code === "BracketRight" || event.key === "]" ? "next" : null;
+      if (!pageVisible || event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
+      const modified = event.metaKey || event.ctrlKey;
+      const direction = modified
+        ? (event.code === "BracketLeft" || event.key === "[" ? "previous"
+          : event.code === "BracketRight" || event.key === "]" ? "next" : null)
+        : (event.key === "[" ? "previous" : event.key === "]" ? "next" : null);
       if (!direction) return;
-      const modal = document.querySelector('[role="dialog"], [role="alertdialog"]');
-      if (!navigationEnabled && !modal) return;
-      event.preventDefault(); // Never let session navigation become browser Back/Forward.
-      if (!navigationEnabled || modal) return;
+      const modal = document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"]');
+      if (modified) {
+        if (!navigationEnabled && !modal) return;
+        event.preventDefault(); // Never let session navigation become browser Back/Forward.
+        if (!navigationEnabled || modal) return;
+        store.suppressComposerFocus = false;
+      } else {
+        if (!navigationEnabled || modal || isEditableTarget(event.target) || isEditableTarget(document.activeElement)) return;
+        event.preventDefault();
+        store.suppressComposerFocus = true;
+      }
       setKeyboardHeld(ordered);
-      const next = adjacentChat(rows, openChat, direction);
-      if (next && (!openChat || chatKey(next) !== chatKey(openChat))) onSelect(next.host.hostId, next.session.sessionId);
+      const next = adjacentItem(targets, currentKey, sidebarNavKey, direction);
+      if (next && sidebarNavKey(next) !== currentKey) {
+        if (next.kind === "project") projects.open(next.id);
+        else onSelect(next.entry.host.hostId, next.entry.session.sessionId);
+      }
     };
     window.addEventListener("keydown", move);
     window.addEventListener("pointerdown", release);
@@ -202,10 +232,10 @@ export function ChatList({ entries, asking, openChat, pageVisible, navigationEna
       window.removeEventListener("pointermove", pointerMoved);
       window.removeEventListener("blur", release);
     };
-  }, [rows, ordered, openChat, navigationEnabled, pageVisible, onSelect]);
+  }, [targets, ordered, currentKey, navigationEnabled, pageVisible, projects.open, onSelect, store]);
   useEffect(() => {
     list.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
-  }, [openChat?.host.hostId, openChat?.session.sessionId]);
+  }, [projects.activeId, openChat?.host.hostId, openChat?.session.sessionId]);
 
   return (
     <div className="chat-list-area" ref={area}>

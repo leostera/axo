@@ -16,6 +16,7 @@ import { HoldRow } from "./tool-views.tsx";
 import { ProjectLink, useProjects } from "./projects.tsx";
 import { WorkspaceControls } from "./project-workspace.tsx";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
+import { chatList } from "./chat-list.tsx";
 import { agentLabel, chatTitle, maxMessageBytes, type ChatWorkbench, type DraftAttachment } from "./workbench.ts";
 import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, useBranchScope } from "./branches.tsx";
 import { rowAt, type Split } from "./branch-history.ts";
@@ -560,6 +561,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     if (!canCompose || listening) return;
     // Resolving the initial host can change the draft key after a keyboard toggle.
     if (document.activeElement?.getAttribute("aria-controls") === "chat-sidebar") return;
+    // Bare `[`/`]` sidebar navigation keeps focus out of the composer so consecutive presses keep stepping.
+    if (chatList.suppressComposerFocus) return;
     // The first render can have a disabled composer. Try again when it becomes ready, without
     // stealing focus from a dialog, search field or an interaction during reconnect.
     if (moved || !document.activeElement || document.activeElement === document.body) {

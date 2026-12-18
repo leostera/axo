@@ -286,12 +286,51 @@ export function shownChatSections(sections: readonly ChatSection[], sessionsFold
   });
 }
 
+/** Unified sidebar keyboard target in rendered top-to-bottom order. */
+export type SidebarNavTarget =
+  | { readonly kind: "project"; readonly id: string }
+  | { readonly kind: "chat"; readonly entry: ChatMenuEntry };
+
+export function sidebarNavKey(target: SidebarNavTarget): string {
+  return target.kind === "project" ? `project:${target.id}` : `chat:${chatKey(target.entry)}`;
+}
+
+/** Builds the unified sidebar target list in visual order: pinned projects inside the pinned section, then shown chats. */
+export function sidebarNavTargets(
+  sections: readonly { readonly group: keyof typeof sidebarTitles; readonly shown: readonly ChatMenuEntry[] }[],
+  pinnedProjects: readonly { readonly id: string }[],
+): SidebarNavTarget[] {
+  const targets: SidebarNavTarget[] = [];
+  let addedProjects = false;
+  for (const section of sections) {
+    if (section.group === "pinned") {
+      addedProjects = true;
+      for (const project of pinnedProjects) targets.push({ kind: "project", id: project.id });
+    }
+    for (const entry of section.shown) targets.push({ kind: "chat", entry });
+  }
+  if (!addedProjects && pinnedProjects.length) {
+    targets.unshift(...pinnedProjects.map(project => ({ kind: "project" as const, id: project.id })));
+  }
+  return targets;
+}
+
+/** Neighbor in the actual displayed order. Boundaries do not wrap into another part of the list. */
+export function adjacentItem<T>(
+  items: readonly T[],
+  selectedKey: string | null,
+  keyOf: (item: T) => string,
+  direction: "previous" | "next",
+): T | null {
+  if (!items.length) return null;
+  const index = selectedKey !== null ? items.findIndex(item => keyOf(item) === selectedKey) : -1;
+  if (index < 0) return (direction === "next" ? items[0] : items.at(-1)) ?? null;
+  return items[Math.max(0, Math.min(items.length - 1, index + (direction === "next" ? 1 : -1)))] ?? null;
+}
+
 /** Neighbor in the actual displayed order. Boundaries do not wrap into another part of the list. */
 export function adjacentChat(rows: readonly ChatMenuEntry[], selected: ChatMenuEntry | null, direction: "previous" | "next"): ChatMenuEntry | null {
-  if (!rows.length) return null;
-  const index = selected ? rows.findIndex(row => chatKey(row) === chatKey(selected)) : -1;
-  if (index < 0) return (direction === "next" ? rows[0] : rows.at(-1)) ?? null;
-  return rows[Math.max(0, Math.min(rows.length - 1, index + (direction === "next" ? 1 : -1)))] ?? null;
+  return adjacentItem(rows, selected ? chatKey(selected) : null, chatKey, direction);
 }
 
 // MARK: - Storage
