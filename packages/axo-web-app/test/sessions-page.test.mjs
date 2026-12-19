@@ -170,11 +170,15 @@ test("a silent command stays visibly working across sidebar groups and Sessions 
     await nav.getByRole("region", { name: "Pinned" }).getByRole("img", { name: "Working" }).waitFor();
     // A new message and a pending request change the color, never the marker's position.
     const checkMarker = async (shape, tone) => {
+      const rowNameBox = await row.locator(".sessions-name").boundingBox();
       for (const slot of [nav.locator(".chat-row-marker"), row.locator(".sessions-marker")]) {
         const marker = slot.locator(`.${shape}[data-tone="${tone}"]`);
         await marker.waitFor();
         if (await slot.evaluate(el => el.classList.contains("chat-row-marker"))) {
           assert.ok(Math.abs(await centerX(marker) - timeX) < 1);
+        } else {
+          const markerBox = await marker.boundingBox();
+          assert.ok(markerBox.x >= rowNameBox.x + rowNameBox.width, "sessions marker stays on the right of the session title");
         }
         assert.equal(await slot.locator(":scope > *").count(), 1);
         const color = await marker.evaluate(el => getComputedStyle(el).color);

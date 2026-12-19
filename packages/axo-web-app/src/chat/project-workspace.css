@@ -65,17 +65,17 @@
   display: flex; gap: 10px; align-items: center; width: 100%; background: transparent;
   border: none; border-radius: 8px; color: var(--text); padding: 8px;
 }
-.project-member > span:nth-child(2), .project-member small {
+.project-member-copy, .project-member small {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
 }
-.project-member > span:nth-child(2) { flex: 1; font-weight: 500; }
+.project-member-copy { flex: 1; font-weight: 500; }
+.project-member-meta { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: none; min-width: 28px; }
+.project-member-marker { display: grid; place-items: center; flex: none; width: 14px; height: 14px; }
 .workspace-lead .icon { color: var(--secondary); }
 .project-rail small { display: block; font-weight: 400; margin-top: 3px; font-size: 12px; color: var(--secondary); }
 .project-member-row { position: relative; border-radius: 8px; }
 .project-member time { flex: none; font-size: 12px; color: var(--secondary); font-variant-numeric: tabular-nums; }
 .workspace-idle { width: 13px; height: 13px; border: 1.5px dashed var(--tertiary); border-radius: 50%; flex: none; }
-.project-member > :first-child { margin-inline: 1px 2px; }
-.project-member > .status-dot { margin-inline: 4px 5px; }
 .project-member-row > .plain-icon-button { position: absolute; right: 5px; top: calc(50% - 14px); }
 .project-member-row:hover, .project-member-row:focus-within, .workspace-lead:hover {
   background: color-mix(in srgb, var(--text) 4%, transparent);
@@ -84,10 +84,11 @@
 .workspace-sessions p { padding-inline: 8px; font-size: 13px; color: var(--secondary); line-height: 1.55; }
 @media (hover: hover) {
   .project-member-row:not(:hover, :focus-within) > .plain-icon-button { opacity: 0; pointer-events: none; }
-  .project-member-row:is(:hover, :focus-within) time { visibility: hidden; min-width: 18px; }
+  .project-member-row:is(:hover, :focus-within) .project-member-meta { visibility: hidden; }
 }
 @media (hover: none) {
   .project-member { padding-right: 38px; }
+  .project-member-meta { min-width: auto; }
   .project-member time { display: none; }
 }
 @container rail (max-width: 365px) {

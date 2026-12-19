@@ -1075,15 +1075,15 @@ function SearchSheet({ workbench, asking, working, onClose, onChoose }: {
             return (
               <button key={chatKey(entry)} id={`chat-match-${position}`} className="search-result" title={`${title} — ${detail}`}
                 aria-current={position === index ? "true" : undefined} onClick={() => onChoose(host.hostId, session.sessionId)}>
-                <span className="search-marker">
-                  <SessionMarker activity={sessionActivity(entry, asking, working)} unread={seen.isUnseen(entry)} fallback={<Icon name="chat" size={16} />} />
-                </span>
                 <span className="search-result-copy">
                   <span>{title}</span>
                   <small>{detail}</small>
                 </span>
                 {session.agent ? <AgentLogo agent={session.agent} /> : null}
                 <span className="search-age">{time > 0 ? shortAge(time, now) : ""}</span>
+                <span className="search-marker">
+                  <SessionMarker activity={sessionActivity(entry, asking, working)} unread={seen.isUnseen(entry)} />
+                </span>
               </button>
             );
           })}

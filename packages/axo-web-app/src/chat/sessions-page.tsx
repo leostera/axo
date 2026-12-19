@@ -263,10 +263,6 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                   onSelect(host.hostId, session.sessionId);
                 }}>
                 <span className="sessions-name">
-                  <span className="sessions-marker">
-                    <SessionMarker activity={activity} unread={unread}
-                      fallback={pinned ? <span role="img" aria-label="Pinned"><Icon name="pinFill" size={13} /></span> : null} />
-                  </span>
                   <span className={unread ? "unseen" : ""} title={title}>{title}</span>
                   {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
                 </span>
@@ -279,7 +275,11 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                 </span>
                 <span className="sessions-state">{sessionStatusNames[activity.status]}</span>
                 <span className="sessions-time" title={updated ? new Date(updated).toLocaleString() : undefined}>
-                  {updated ? shortAge(updated, now) : "—"}
+                  <span>{updated ? shortAge(updated, now) : "—"}</span>
+                  <span className="sessions-marker">
+                    <SessionMarker activity={activity} unread={unread}
+                      fallback={pinned ? <span role="img" aria-label="Pinned"><Icon name="pinFill" size={13} /></span> : null} />
+                  </span>
                 </span>
               </a>
               <ChatActionsButton entry={entry} showMenu={showMenu} />

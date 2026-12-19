@@ -532,9 +532,9 @@ button:disabled { cursor: default; }
 /* Archive replaces the time or status. Pin sits immediately to its left. */
 .chat-row-marker, .chat-row-archive { grid-area: 1 / 2; justify-self: center; margin-right: 10px; }
 .chat-row-marker { display: grid; place-items: center; pointer-events: none; }
-.search-marker { display: grid; place-items: center; flex: none; width: 16px; color: var(--tertiary); }
+.search-marker { display: grid; place-items: center; flex: none; width: 14px; height: 14px; color: var(--tertiary); }
 .info-status, .info-agent { display: inline-flex; align-items: center; gap: 6px; }
-.status-unavailable { color: var(--secondary); }
+.status-unavailable { display: inline-flex; color: var(--secondary); }
 .status-dot, .session-spinner { color: var(--secondary); }
 [data-tone="attention"] { color: var(--red); }
 [data-tone="unread"] { color: var(--blue); }

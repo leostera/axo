@@ -968,3 +968,141 @@ test("bracket shortcuts step across pinned projects and sessions while bare brac
     assert.equal(page.url(), indexUrl);
   } finally { await app.close(); }
 });
+
+test("activity indicators align on the right across sidebar, workspace rail, sessions page, and search sheet", options, async () => {
+  const longTitle = "Very long session title that truncates cleanly beside right-side indicators";
+  const extraSessions = [
+    { ...listed(sid(10), longTitle, 1), status: "working" },
+    listed(sid(11), "Unread project session with updates", 1),
+    listed(sid(12), "Attention needed session", 1),
+    { ...listed(sid(13), "Unfiled active sidebar session", 1), status: "working" },
+  ];
+  const project = {
+    ...spock,
+    pinned: true,
+    sessions: [...spock.sessions, { hostId, sessionId: sid(10) }, { hostId, sessionId: sid(11) }, { hostId, sessionId: sid(12) }],
+  };
+  const { app, cloud, page, base } = await fixture({ extraProject: project, extraSessions });
+  try {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto(base + "/projects/" + project.id + "/");
+    await heading(page, "Spock DST manager");
+    // Mark one project session unread and one needing attention, plus live activity on sidebar unfiled session.
+    const nowSec = Math.floor(Date.now() / 1000) + 10;
+    cloud.activity(sid(11), nowSec);
+    cloud.ask({
+      id: sid(90), sessionId: sid(12), kind: "confirm", askedBy: "agent",
+      message: "Approve deployment?", createdAt: Date.now(), expiresAt: Date.now() + 300_000,
+    });
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    await workspace.locator(".project-member-marker .status-dot[data-tone='attention']").waitFor();
+    await workspace.locator(".project-member-marker .status-dot[data-tone='unread']").waitFor();
+    await workspace.locator(".project-member-marker .session-spinner").first().waitFor();
+    await workspace.locator(".project-member-marker .workspace-idle").first().waitFor();
+    await capture(page, "right-indicators-workspace");
+
+    // 1. Sidebar pinned project & chat rows: marker sits strictly right of the row label.
+    const sidebar = page.locator("#chat-sidebar");
+    const pinnedLink = sidebar.locator(".pinned-project-link", { hasText: "Spock" });
+    const pinnedName = await pinnedLink.locator(".project-link-name").boundingBox();
+    const pinnedMarker = await pinnedLink.locator(".pinned-project-marker").boundingBox();
+    assert.ok(pinnedMarker.x >= pinnedName.x + pinnedName.width - 1, "pinned project indicator is on the right");
+
+    const sidebarRow = sidebar.locator(".chat-row", { hasText: "Unfiled active sidebar session" });
+    const sidebarName = await sidebarRow.locator(".chat-row-name").boundingBox();
+    const sidebarMarker = await sidebarRow.locator(".chat-row-marker .session-spinner").boundingBox();
+    assert.ok(sidebarMarker.x >= sidebarName.x + sidebarName.width - 1, "sidebar chat indicator is on the right");
+
+    // 2. Project workspace rail: every row's marker is to the right of copy & time, vertically aligned, no left gutter.
+    const railSummaryX = (await workspace.locator("summary").first().boundingBox()).x;
+    const memberRows = workspace.locator(".project-member");
+    const memberCount = await memberRows.count();
+    assert.ok(memberCount >= 5);
+    const markerXs = [];
+    for (let i = 0; i < memberCount; i++) {
+      const row = memberRows.nth(i);
+      const copyBox = await row.locator(".project-member-copy").boundingBox();
+      const timeBox = await row.locator("time").boundingBox();
+      const markerBox = await row.locator(".project-member-marker").boundingBox();
+      assert.ok(Math.abs(copyBox.x - (railSummaryX + 8)) <= 2, "workspace row copy aligns cleanly on the left with no dead gutter");
+      assert.ok(timeBox.x >= copyBox.x + copyBox.width - 1, "timestamp sits right of copy");
+      assert.ok(markerBox.x >= timeBox.x + timeBox.width - 1, "workspace marker sits right of timestamp");
+      markerXs.push(markerBox.x + markerBox.width / 2);
+    }
+    for (const cx of markerXs) assert.ok(Math.abs(cx - markerXs[0]) <= 1, "workspace markers form one vertical right column");
+    assert.ok(await workspace.evaluate(el => el.scrollWidth <= el.clientWidth), "workspace rail has no horizontal overflow on wide viewport");
+
+    // Hovering a workspace row hides meta and reveals actions without shifting copy width.
+    const firstRowWrap = workspace.locator(".project-member-row").first();
+    const copyBefore = (await firstRowWrap.locator(".project-member-copy").boundingBox()).width;
+    await firstRowWrap.hover();
+    assert.equal(await firstRowWrap.locator(".project-member-meta").evaluate(el => getComputedStyle(el).visibility), "hidden");
+    assert.equal(await firstRowWrap.locator("> .plain-icon-button").evaluate(el => getComputedStyle(el).opacity), "1");
+    assert.ok(Math.abs((await firstRowWrap.locator(".project-member-copy").boundingBox()).width - copyBefore) <= 1);
+    await capture(page, "right-indicators-workspace-hover");
+    await page.mouse.move(0, 0);
+
+    // 3. Search sheet: marker sits strictly right of copy and age, aligned across rows, no overflow.
+    await sidebar.getByRole("button", { name: "Search chats" }).click();
+    const searchDialog = page.locator("dialog.chat-search[open]");
+    await searchDialog.waitFor();
+    const results = searchDialog.locator(".search-result");
+    const resultCount = await results.count();
+    assert.ok(resultCount >= 5);
+    const searchMarkerXs = [];
+    for (let i = 0; i < Math.min(resultCount, 6); i++) {
+      const r = results.nth(i);
+      const copyBox = await r.locator(".search-result-copy").boundingBox();
+      const ageBox = await r.locator(".search-age").boundingBox();
+      const markerBox = await r.locator(".search-marker").boundingBox();
+      assert.ok(ageBox.x >= copyBox.x + copyBox.width - 1, "search age sits right of copy");
+      assert.ok(markerBox.x >= ageBox.x + ageBox.width - 1, "search marker sits right of age");
+      searchMarkerXs.push(markerBox.x + markerBox.width / 2);
+    }
+    for (const cx of searchMarkerXs) assert.ok(Math.abs(cx - searchMarkerXs[0]) <= 1, "search markers align vertically");
+    assert.ok(await searchDialog.locator(".search-results").evaluate(el => el.scrollWidth <= el.clientWidth), "search results have no horizontal overflow");
+    await capture(page, "right-indicators-search");
+    await page.keyboard.press("Escape");
+
+    // 4. All Sessions page (wide + narrow): marker sits strictly right of session name, aligned, no overflow.
+    await sidebar.getByRole("link", { name: "Sessions" }).click();
+    const sessionsPage = page.getByRole("region", { name: "All sessions" });
+    await sessionsPage.locator('select[aria-label="Project"]').selectOption("all");
+    await sessionsPage.locator(".sessions-marker .session-spinner").first().waitFor();
+    const sRows = sessionsPage.locator(".sessions-row a.sessions-columns");
+    const sCount = await sRows.count();
+    assert.ok(sCount >= 5);
+    const sMarkerXs = [];
+    for (let i = 0; i < Math.min(sCount, 6); i++) {
+      const r = sRows.nth(i);
+      const nameBox = await r.locator(".sessions-name").boundingBox();
+      const markerBox = await r.locator(".sessions-marker").boundingBox();
+      assert.ok(markerBox.x >= nameBox.x + nameBox.width - 1, "sessions page marker sits right of title");
+      sMarkerXs.push(markerBox.x + markerBox.width / 2);
+    }
+    for (const cx of sMarkerXs) assert.ok(Math.abs(cx - sMarkerXs[0]) <= 1, "sessions page markers align vertically");
+    assert.ok(await sessionsPage.locator(".sessions-scroll").evaluate(el => el.scrollWidth <= el.clientWidth), "sessions page wide has no overflow");
+    await capture(page, "right-indicators-sessions-wide");
+
+    // Narrow mobile viewport checks (390x780) for Sessions page, Search sheet, and Project workspace rail.
+    await page.setViewportSize({ width: 390, height: 780 });
+    await sessionsPage.locator(".sessions-marker .session-spinner").first().waitFor();
+    const activeRow = sRows.filter({ has: page.locator(".sessions-marker .session-spinner") }).first();
+    const mNameBox = await activeRow.locator(".sessions-name").boundingBox();
+    const mMarkerBox = await activeRow.locator(".sessions-marker").boundingBox();
+    assert.ok(mMarkerBox.x >= mNameBox.x + mNameBox.width - 1, "mobile sessions marker sits right of title");
+    assert.ok(await sessionsPage.locator(".sessions-scroll").evaluate(el => el.scrollWidth <= el.clientWidth), "sessions page narrow has no overflow");
+    await capture(page, "right-indicators-sessions-mobile");
+
+    await page.goto(base + "/projects/" + project.id + "/", { waitUntil: "networkidle" });
+    await button(page, "Open workspace").click();
+    const mobileWorkspace = page.getByRole("complementary", { name: "Workspace" });
+    await mobileWorkspace.locator(".project-member-marker .session-spinner").first().waitFor();
+    const mRow = mobileWorkspace.locator(".project-member").first();
+    const mCopy = await mRow.locator(".project-member-copy").boundingBox();
+    const mWMarker = await mRow.locator(".project-member-marker").boundingBox();
+    assert.ok(mWMarker.x >= mCopy.x + mCopy.width - 1, "mobile workspace marker sits right of copy");
+    assert.ok(await mobileWorkspace.evaluate(el => el.scrollWidth <= el.clientWidth), "mobile workspace rail has no overflow");
+    await capture(page, "right-indicators-workspace-mobile");
+  } finally { await app.close(); }
+});

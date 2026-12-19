@@ -33,31 +33,33 @@
 .sessions-sort { display: flex; align-items: center; flex: none; color: var(--secondary); }
 .sessions-sort .icon { display: none; }
 .sessions-sort select { max-width: none; padding-inline: 0; border: none; color: inherit; font-size: 12px; }
-.sessions-selection { min-height: 40px; padding-left: max(24px, var(--gutter)); border-bottom: 1px solid var(--separator); }
+.sessions-selection { min-height: 40px; padding-left: var(--gutter); border-bottom: 1px solid var(--separator); }
 .sessions-selection .link:disabled { color: var(--tertiary); text-decoration: none; }
 .sessions-page [type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--blue); cursor: pointer; }
 .sessions-row [type="checkbox"] { margin-right: 16px; }
 .sessions-row[data-selected="true"] { background: color-mix(in srgb, var(--blue) 7%, var(--bg)); }
-.sessions-page .sessions-head.selecting { padding-left: calc(max(24px, var(--gutter)) + 41px); }
+.sessions-page .sessions-head.selecting { padding-left: calc(var(--gutter) + 41px); }
 .sessions-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding-top: 34px; }
 .sessions-columns {
   display: grid; flex: 1; align-items: center; min-width: 0;
-  grid-template-columns: minmax(0, 1fr) 21% max(100px, 11%) 12% 7%; gap: 14px;
+  grid-template-columns: minmax(0, 1fr) 21% max(100px, 11%) 12% minmax(68px, 9%); gap: 14px;
 }
-.sessions-head, .sessions-row { padding-inline: max(24px, var(--gutter)) var(--gutter); border-bottom: 1px solid var(--separator); }
+.sessions-head, .sessions-row { padding-inline: var(--gutter); border-bottom: 1px solid var(--separator); }
 .sessions-head {
   position: sticky; top: 0; z-index: 1; background: var(--sidebar); height: 32px; padding-right: calc(var(--gutter) + 36px);
   font-size: 12px; color: var(--secondary);
 }
 .sessions-head span:last-child, .sessions-time { text-align: right; }
+.sessions-head.sessions-columns span:last-child { padding-right: 22px; }
 .sessions-row { display: flex; align-items: center; gap: 10px; border-bottom-color: color-mix(in srgb, var(--separator) 65%, transparent); }
 .sessions-row:hover, .sessions-row:focus-within { background: var(--sidebar); }
 .sessions-row a { min-height: 48px; padding-block: 6px; text-decoration: none; color: inherit; outline-offset: -2px; }
 .sessions-row .plain-icon-button { width: 26px; height: 26px; }
 .sessions-columns > span, .sessions-name > *, .sessions-host > span, .sessions-agent > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.sessions-name { display: grid; gap: 2px; position: relative; font-size: 13.5px; line-height: 18px; }
-.sessions-columns .sessions-name { overflow: visible; min-width: 0; }
-.sessions-marker { position: absolute; left: -19px; top: 2px; display: grid; place-items: center; width: 14px; height: 14px; color: var(--secondary); }
+.sessions-name { display: grid; gap: 2px; min-width: 0; font-size: 13.5px; line-height: 18px; }
+.sessions-time { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.sessions-columns > .sessions-time { overflow: visible; }
+.sessions-marker { display: grid; place-items: center; flex: none; width: 14px; height: 14px; color: var(--secondary); }
 .sessions-name .unseen { font-weight: 600; }
 .sessions-name small, .sessions-agent, .sessions-host, .sessions-state, .sessions-time { font-size: 12px; line-height: 15px; color: var(--secondary); }
 .sessions-host, .sessions-agent { display: flex; gap: 6px; align-items: center; }
@@ -70,7 +72,7 @@
 .sessions-page .plain-icon-button:disabled { opacity: .35; background: none; }
 
 @container sessions (max-width: 840px) {
-  .sessions-columns { grid-template-columns: minmax(0, 1fr) 22% 100px 75px 50px; gap: 10px; }
+  .sessions-columns { grid-template-columns: minmax(0, 1fr) 22% 100px 75px 68px; gap: 10px; }
   .sessions-controls { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 8px; }
   .sessions-controls:has(.sessions-project-filter) { grid-template-columns: 1fr 1.2fr 1fr 1fr; }
   .sessions-search-tools { grid-column: 1 / -1; }
@@ -96,6 +98,7 @@
   .sessions-row a { min-height: 56px; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 8px; }
   .sessions-name { grid-column: 1 / 3; font-size: 14px; }
   .sessions-time { grid-row: 1; grid-column: 3; }
+  .sessions-marker:empty { display: none; }
   .sessions-agent { grid-area: 2 / 1; }
   .sessions-host { grid-area: 2 / 2; border-left: 1px solid var(--separator); padding-left: 8px; }
   .sessions-state { grid-area: 2 / 3; text-align: right; }
