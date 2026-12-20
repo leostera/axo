@@ -71,6 +71,16 @@ class ToolBoundaries(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 install_mac.check_sessions(args)
 
+    def test_daemon_ready_accepts_unchanged_axod_across_mac_only_version_bump(self):
+        manifest = {"version": "0.128", "axodBuild": 141}
+        with patch.object(install_mac, "rpc", return_value={"version": "0.127.0", "buildNumber": 141, "ready": True}):
+            self.assertTrue(install_mac.daemon_ready(manifest))
+        with patch.object(install_mac, "rpc", return_value={"version": "0.127.0", "buildNumber": 140, "ready": True}):
+            self.assertFalse(install_mac.daemon_ready(manifest))
+        with patch.object(install_mac, "rpc", return_value={"version": "0.129.0", "buildNumber": 142, "ready": True}):
+            with self.assertRaises(RuntimeError):
+                install_mac.daemon_ready(manifest)
+
     def test_private_or_credential_bearing_manifest_urls_are_rejected(self):
         base = ["--source", "a" * 40, "--team", "TEAM123456", "--run-dir", "/private/release-check"]
         for url in ["http://example.test/latest.json", "https://user:secret@example.test/latest.json", "https://example.test/latest.json?token=private"]:

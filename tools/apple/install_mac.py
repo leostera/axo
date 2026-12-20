@@ -79,7 +79,7 @@ def daemon_ready(manifest):
     health = rpc("axo.daemon.health")
     require(health["buildNumber"] <= manifest["axodBuild"], "Never downgrade a newer daemon")
     return (health["buildNumber"] == manifest["axodBuild"] and health.get("ready") is True
-            and health["version"] in (manifest["version"], manifest["version"] + ".0"))
+            and version_parts(health["version"]) <= version_parts(manifest["version"]))
 
 
 def app_installed(args, manifest):

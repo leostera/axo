@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.128 (Mac app build 397, phone build 104, axod 141 unchanged)
+
+- Added Erlang/OTP-style agent supervision across `axo-api-worker`, `mcp/managed-agents`, and mobile coordinator role prompts (`agents_supervise`, `agents_unsupervise`, `agents_supervisions`, and `supervisor` on `agents_create` with automatic `[Supervision: completed|blocked|failed]` follow-ups).
+- Removed the macOS floating bubble and unified Ask Axo with Apple Speech and open-mic dictation.
+- Fixed macOS self-upgrade to avoid clobbering `.Axo.app.previous`, redirect transient backup/staging bundle paths to canonical `Axo.app`, and clean up stale backups on startup.
+- Fixed premature idle/Ready status during active turns in web and cloud relay, kept live thinking sessions auto-scrolling without spurious Jump buttons or layout-shrink detachments, right-aligned session activity indicators, and fixed sidebar shortcut stepping and Cmd/Ctrl+K search toggle.
+- Mac app (build 397), iPhone/iPad (build 104), and `axo.leostera.dev` web/API/relay are updated; `axod`/CLI (build 141), Linux (`starbase_2`), and Windows (`starbase_3`) are unchanged and not restarted or republished.
+
 ## 0.127 (Mac app build 396, axod 141)
 
 - Axo, project coordinators and project sessions receive their roles separately from your messages. Project guidance stays editable in Project settings and is treated as user context.
