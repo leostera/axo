@@ -177,6 +177,7 @@ type AccountStub = ShareAccount & BranchDirectory & {
   touchHost(hostId: string, hostGeneration: string, now: number): Promise<{ acknowledged: true; lastSeenAt: string }>;
   appsCall(call: AppsCall): Promise<HostCommandOutcome>;
   clientHosts(): Promise<Array<{ hostId: string; hostGeneration: string }>>;
+  coordinatorProject(ref: { hostId: string; sessionId: string }): Promise<{ projectId: string; projectName: string } | null>;
   confirmSignIn(signIn: SignIn, now: number, onHost?: string): Promise<boolean>;
   supervisionsForWorker(worker: { hostId: string; sessionId: string }): Promise<WorkerSupervisionsRoute | null>;
   supervisionConsumeOnce(supervisionId: string): Promise<boolean>;
@@ -1050,6 +1051,26 @@ export class AxoHostDO extends AxoHostRelay {
     if (!active) return { error: { code: -32005, message: "Host offline; nothing queued" } };
     if (parsed.data.target.hostId !== identity.host_id || parsed.data.target.hostGeneration !== active.route.generation)
       return { error: { code: -32002, message: "Stale host" } };
+    if (remote === "axo.remote.session.close") {
+      const { sessionId } = parsed.data as z.infer<typeof hostRemoteMethods["axo.remote.session.close"]>;
+      const coordinator = await this.account()
+        .coordinatorProject({ hostId: identity.host_id, sessionId })
+        .catch(() => "error" as const);
+      if (coordinator === "error") {
+        return { error: { code: -32005, message: "Could not verify coordinator status; nothing sent." } };
+      }
+      if (coordinator) {
+        return {
+          error: {
+            code: -32602,
+            message: "Choose another coordinator in Projects before archiving this session.",
+          },
+        };
+      }
+      if (this.active(identity.host_id)?.route.connection_id !== active.route.connection_id) {
+        return { error: { code: -32002, message: "Host changed. Nothing sent." } };
+      }
+    }
     if (remote === "axo.remote.session.prompt") {
       const { sessionId, commandId, target } = parsed.data as z.infer<typeof hostRemoteMethods["axo.remote.session.prompt"]>;
       const failure = await this.prepareContext(identity.host_id, target.hostGeneration, sessionId, commandId);
@@ -1173,13 +1194,40 @@ export class AxoHostDO extends AxoHostRelay {
     }
     const frame = input.frame;
     if (isPlainObject(frame) && frame.method === "tools/call" && isPlainObject(frame.params)
-      && frame.params.name === "agents_prompt" && isPlainObject(frame.params.arguments)) {
-      const id = sessionIdSchema.safeParse(frame.params.arguments.agentId);
-      if (id.success) {
-        const failure = await this.prepareContext(identity.host_id, active.route.generation, id.data);
-        if (failure) return failure;
-        if (this.active(identity.host_id)?.route.connection_id !== active.route.connection_id)
-          return { error: { code: -32002, message: "Host changed. Nothing sent." } };
+      && isPlainObject(frame.params.arguments)) {
+      if (frame.params.name === "agents_delete" || frame.params.name === "sessions_delete") {
+        const rawTargetId = frame.params.name === "agents_delete"
+          ? frame.params.arguments.agentId
+          : frame.params.arguments.sessionId;
+        const parsedId = sessionIdSchema.safeParse(rawTargetId);
+        if (parsedId.success) {
+          const coordinator = await this.account()
+            .coordinatorProject({ hostId: identity.host_id, sessionId: parsedId.data })
+            .catch(() => "error" as const);
+          if (coordinator === "error") {
+            return { error: { code: -32005, message: "Could not verify coordinator status; nothing sent." } };
+          }
+          if (coordinator) {
+            const verb = frame.params.arguments.mode === "erase" ? "deleting" : "archiving";
+            return {
+              error: {
+                code: -32602,
+                message: `Choose another coordinator in Projects before ${verb} this session.`,
+              },
+            };
+          }
+          if (this.active(identity.host_id)?.route.connection_id !== active.route.connection_id) {
+            return { error: { code: -32002, message: "Host changed. Nothing sent." } };
+          }
+        }
+      } else if (frame.params.name === "agents_prompt") {
+        const id = sessionIdSchema.safeParse(frame.params.arguments.agentId);
+        if (id.success) {
+          const failure = await this.prepareContext(identity.host_id, active.route.generation, id.data);
+          if (failure) return failure;
+          if (this.active(identity.host_id)?.route.connection_id !== active.route.connection_id)
+            return { error: { code: -32002, message: "Host changed. Nothing sent." } };
+        }
       }
     }
     const outcome = await this.callHost({

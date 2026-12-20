@@ -645,6 +645,138 @@ export async function fileCreatedSessionInProject(
   return { filed: true, revision: outcome.snapshot.revision };
 }
 
+const PROJECT_TOOL_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  projects_list: new Set(["includeArchived"]),
+  projects_get: new Set(["projectId", "name"]),
+  projects_create: new Set(["name", "icon", "instructions", "pinned", "sessions", "revision"]),
+  projects_update: new Set(["projectId", "name", "icon", "instructions", "pinned", "archived", "revision"]),
+  projects_move: new Set(["projectId", "sessions", "revision"]),
+  projects_coordinate: new Set(["projectId", "session", "mode", "revision"]),
+  projects_usage: new Set(["projectId", "sessions"]),
+};
+
+export async function resolveProjectMembersForList(
+  ctx: FleetProjectsContext,
+  rawProjectId: unknown,
+): Promise<
+  | { ok: true; projectId: string; projectName: string; membersByHost: Map<string, Set<string>> }
+  | { ok: false; code: "forbidden" | "unsupported" | "agentUnavailable"; message: string; retry: "never" | "safe" }
+> {
+  if (ctx.access !== "all") {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: "Filtering agents by project requires account-owner access (agents:manage).",
+      retry: "never",
+    };
+  }
+  const parsed = uuid.safeParse(rawProjectId);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: "unsupported",
+      message: "projectId must be a valid project UUID.",
+      retry: "never",
+    };
+  }
+  const listed = await listSnapshot(ctx);
+  if (!listed.ok) {
+    return {
+      ok: false,
+      code: "agentUnavailable",
+      message: "Could not read project directory.",
+      retry: "safe",
+    };
+  }
+  const project = listed.snapshot.projects.find((p) => p.id === parsed.data);
+  if (!project) {
+    return {
+      ok: false,
+      code: "unsupported",
+      message: `Project "${parsed.data}" not found.`,
+      retry: "never",
+    };
+  }
+  const membersByHost = new Map<string, Set<string>>();
+  for (const ref of project.sessions) {
+    let set = membersByHost.get(ref.hostId);
+    if (!set) {
+      set = new Set<string>();
+      membersByHost.set(ref.hostId, set);
+    }
+    set.add(ref.sessionId);
+  }
+  return {
+    ok: true,
+    projectId: project.id,
+    projectName: project.name,
+    membersByHost,
+  };
+}
+
+export async function verifyAgentDeleteProjectPrecondition(
+  ctx: FleetProjectsContext,
+  rawProjectId: unknown,
+  ref: ProjectRef,
+): Promise<
+  | { ok: true }
+  | { ok: false; code: "forbidden" | "unsupported" | "agentUnavailable"; message: string; retry: "never" | "safe" }
+> {
+  const resolved = await resolveProjectMembersForList(ctx, rawProjectId);
+  if (!resolved.ok) return resolved;
+  const hostMembers = resolved.membersByHost.get(ref.hostId);
+  if (!hostMembers || !hostMembers.has(ref.sessionId)) {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: `Agent is not a member of project "${resolved.projectName}". Refusing cross-project delete.`,
+      retry: "never",
+    };
+  }
+  return { ok: true };
+}
+
+export async function checkCoordinatorDeleteGuard(
+  exports: AuthExports,
+  accountId: string,
+  ref: ProjectRef,
+  mode: unknown,
+): Promise<
+  | { ok: true }
+  | { ok: false; code: "forbidden" | "agentUnavailable"; message: string; retry: "never" | "safe" }
+> {
+  const manager = exports.AxoAccountManager?.getByName(accountId);
+  if (!manager || typeof manager.coordinatorProject !== "function") {
+    return {
+      ok: false,
+      code: "agentUnavailable",
+      message: "Could not verify coordinator status. Nothing deleted.",
+      retry: "safe",
+    };
+  }
+  let coordinator: { projectId: string; projectName: string } | null;
+  try {
+    coordinator = await manager.coordinatorProject(ref);
+  } catch {
+    return {
+      ok: false,
+      code: "agentUnavailable",
+      message: "Could not verify coordinator status. Nothing deleted.",
+      retry: "safe",
+    };
+  }
+  if (coordinator) {
+    const verb = mode === "erase" ? "deleting" : "archiving";
+    return {
+      ok: false,
+      code: "forbidden",
+      message: `Choose another coordinator in Projects before ${verb} this session.`,
+      retry: "never",
+    };
+  }
+  return { ok: true };
+}
+
 // ─── Main tool call dispatcher ──────────────────────────────────────────────
 
 export async function handleFleetProjectToolCall(
@@ -658,6 +790,19 @@ export async function handleFleetProjectToolCall(
       "Projects require account-owner access (agents:manage).",
       "never",
     );
+  }
+
+  const allowedKeys = PROJECT_TOOL_ALLOWED_KEYS[toolName];
+  if (allowedKeys) {
+    const unknownKeys = Object.keys(rawArgs).filter((key) => !allowedKeys.has(key));
+    if (unknownKeys.length > 0) {
+      const allowedList = [...allowedKeys].join(", ") || "none";
+      return errResult(
+        "invalid_argument",
+        `Unknown argument(s) for ${toolName}: ${unknownKeys.join(", ")}. Allowed arguments: ${allowedList}.`,
+        "never",
+      );
+    }
   }
 
   switch (toolName) {

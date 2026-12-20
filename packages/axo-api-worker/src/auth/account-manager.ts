@@ -245,6 +245,10 @@ export class AxoAccountManager extends DurableObject<Env> {
     return this.assistant.resolve(request);
   }
 
+  coordinatorProject(ref: Reference): { projectId: string; projectName: string } | null {
+    return this.projects.coordinatorProject(ref);
+  }
+
   async projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome> {
     const invalid = { error: { code: -32602, message: "Invalid project request." } };
     if (signIn.kind !== "session" || !this.confirmSignIn(signIn, Date.now())) return invalid;

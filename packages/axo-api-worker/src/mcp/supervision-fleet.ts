@@ -75,6 +75,12 @@ type HostAgentCheckStub = {
 const VALID_EVENTS = new Set<string>(CANONICAL_SUPERVISION_EVENTS);
 const VALID_DELIVERIES = new Set<string>(["followUp", "steer"]);
 
+const SUPERVISION_TOOL_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  agents_supervise: new Set(["supervisor", "worker", "on", "delivery", "once"]),
+  agents_unsupervise: new Set(["supervisionId", "supervisor", "worker"]),
+  agents_supervisions: new Set(["supervisor", "worker"]),
+};
+
 export function fleetSupervisionToolDefinitions(): Array<Record<string, unknown>> {
   const idSchema = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
   const eventSchema = { type: "string", enum: ["completed", "blocked", "failed"] };
@@ -271,6 +277,17 @@ export async function handleFleetSupervisionToolCall(
     !manager?.supervisionsList
   ) {
     return errResult("internal", "Account directory does not support supervision.", "unknown");
+  }
+
+  const allowedKeys = SUPERVISION_TOOL_ALLOWED_KEYS[toolName];
+  if (allowedKeys) {
+    const unknownKeys = Object.keys(args).filter((key) => !allowedKeys.has(key));
+    if (unknownKeys.length > 0) {
+      return errResult(
+        "unsupported",
+        `Unknown argument(s) for ${toolName}: ${unknownKeys.join(", ")}. Allowed arguments: ${[...allowedKeys].join(", ")}.`,
+      );
+    }
   }
 
   switch (toolName) {

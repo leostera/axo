@@ -43,6 +43,21 @@ export class ProjectStore {
       "SELECT host_id, session_id FROM project_coordinators WHERE project_id=?", id).toArray()[0];
   }
 
+  coordinatorProject(ref: ProjectRef): { projectId: string; projectName: string } | null {
+    const row = this.sql.exec<{ project_id: string; metadata: string }>(
+      `SELECT c.project_id, p.metadata
+       FROM project_coordinators c
+       JOIN projects p ON p.id = c.project_id
+       WHERE c.host_id=? AND c.session_id=?
+       LIMIT 1`,
+      ref.hostId,
+      ref.sessionId,
+    ).toArray()[0];
+    if (!row) return null;
+    const metadata = JSON.parse(row.metadata) as Metadata;
+    return { projectId: row.project_id, projectName: metadata.name };
+  }
+
   hasSession(ref: ProjectRef): boolean {
     return this.sql.exec("SELECT 1 FROM project_sessions WHERE host_id=? AND session_id=?",
       ref.hostId, ref.sessionId).toArray().length > 0;

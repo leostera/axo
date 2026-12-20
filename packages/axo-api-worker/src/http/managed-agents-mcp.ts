@@ -22,6 +22,7 @@ import {
 import {
   decodeFleetCursor,
   mergeFleetAgentsPage,
+  parseAgentSortSeconds,
   type FleetHostPage,
 } from "../mcp/fleet-pagination";
 import {
@@ -45,6 +46,7 @@ import {
   type AssetsMcpEnv,
 } from "../mcp/resources-uploads";
 import {
+  AGENT_EXT_TOOL_NAMES,
   COMPUTER_USE_PROTOCOL_ID,
   FLEET_COMPUTER_USE_CAPABILITIES,
   FLEET_TERMINALS_CAPABILITIES,
@@ -63,10 +65,13 @@ import {
   FLEET_PROJECTS_CAPABILITIES,
   PROJECT_TOOL_NAMES,
   PROJECTS_EXTENSION_ID,
+  checkCoordinatorDeleteGuard,
   fileCreatedSessionInProject,
   fleetProjectToolDefinitions,
   handleFleetProjectToolCall,
+  resolveProjectMembersForList,
   validateProjectForCreate,
+  verifyAgentDeleteProjectPrecondition,
   type FleetProjectsContext,
 } from "../mcp/projects-fleet";
 import {
@@ -100,6 +105,63 @@ const EXTENSION_ID = "dev.leostera.mcp/managed-agents";
 const TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks";
 const EXTENSION_VERSION = "2026-12-10";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-06-18", "2025-03-26"];
+const VALID_AGENT_STATUSES = new Set([
+  "starting",
+  "idle",
+  "working",
+  "input_required",
+  "unavailable",
+  "archived",
+]);
+
+const PER_HOST_MANAGED_AGENT_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  agents_list: new Set(["status", "limit", "cursor"]),
+  agents_get: new Set(["agentId"]),
+  agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "sessionId", "model", "instructions", "workspace"]),
+  agents_prompt: new Set(["agentId", "requestId", "text", "delivery"]),
+  agents_submission: new Set(["agentId", "submissionId", "waitMs"]),
+  agents_history: new Set(["agentId", "from", "cursor", "limit", "format"]),
+  agents_cancel: new Set(["agentId", "submissionId"]),
+  agents_delete: new Set(["agentId", "mode"]),
+};
+
+const cachedAllowedKeysByProfile = new Map<McpProfile, Map<string, ReadonlySet<string>>>();
+
+function allowedToolKeysForProfile(profile: McpProfile): Map<string, ReadonlySet<string>> {
+  let map = cachedAllowedKeysByProfile.get(profile);
+  if (!map) {
+    map = new Map<string, ReadonlySet<string>>();
+    for (const def of fleetToolDefinitions(profile) as Array<Record<string, unknown>>) {
+      if (typeof def.name !== "string") continue;
+      const schema = isRecord(def.inputSchema) ? def.inputSchema : null;
+      const props = schema && isRecord(schema.properties) ? Object.keys(schema.properties) : [];
+      map.set(def.name, new Set(props));
+    }
+    cachedAllowedKeysByProfile.set(profile, map);
+  }
+  return map;
+}
+
+function findUnknownKeys(args: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
+  return Object.keys(args).filter((key) => !allowed.has(key));
+}
+
+function unknownArgsMessage(toolName: string, unknownKeys: string[], allowed: ReadonlySet<string>): string {
+  const allowedList = [...allowed].join(", ") || "none";
+  return `Unknown argument(s) for ${toolName}: ${unknownKeys.join(", ")}. Allowed arguments: ${allowedList}.`;
+}
+
+function isAfterHostCursor(agent: Record<string, unknown>, hostCursor: string | undefined): boolean {
+  if (!hostCursor || hostCursor === "done") return true;
+  const match = /^l1:(-?\d+):(.+)$/.exec(hostCursor);
+  if (!match) return true;
+  const cursorTs = Number(match[1]);
+  const cursorId = match[2]!;
+  const rawId = typeof agent.id === "string" ? agent.id : "";
+  if (!rawId) return false;
+  const sortTs = parseAgentSortSeconds(agent);
+  return sortTs < cursorTs || (sortTs === cursorTs && rawId < cursorId);
+}
 
 const DEFAULT_MANAGED_AGENTS_CAPABILITIES = {
   version: EXTENSION_VERSION,
@@ -399,17 +461,42 @@ export async function serveHostManagedAgentsMcp(
     isRecord(body.params) &&
     typeof body.params.name === "string"
   ) {
+    if (body.params.arguments !== undefined && !isRecord(body.params.arguments)) {
+      return jsonRpcError(body.id ?? null, -32602, "tools/call params.arguments must be an object");
+    }
     const toolName = body.params.name;
     const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
-    if (
-      toolName === "agents_create" ||
-      toolName === "agents_get" ||
-      toolName === "agents_list" ||
-      toolName === "agents_prompt" ||
-      toolName === "agents_submission" ||
-      toolName === "agents_cancel" ||
-      toolName === "agents_delete"
-    ) {
+    const perHostAllowed = PER_HOST_MANAGED_AGENT_ALLOWED_KEYS[toolName];
+    if (perHostAllowed) {
+      const unknown = findUnknownKeys(rawArgs, perHostAllowed);
+      if (unknown.length > 0) {
+        return jsonRpcResult(
+          body.id ?? null,
+          managedAgentsErrorResult("unsupported", unknownArgsMessage(toolName, unknown, perHostAllowed), "never"),
+        );
+      }
+      if (toolName === "agents_delete") {
+        if (rawArgs.mode !== "archive" && rawArgs.mode !== "erase") {
+          return jsonRpcResult(
+            body.id ?? null,
+            managedAgentsErrorResult("unsupported", 'mode must be "archive" or "erase".', "never"),
+          );
+        }
+        if (typeof rawArgs.agentId === "string" && rawArgs.agentId.length > 0) {
+          const guard = await checkCoordinatorDeleteGuard(
+            exports,
+            caller.accountId,
+            { hostId: target.hostId, sessionId: rawArgs.agentId },
+            rawArgs.mode,
+          );
+          if (!guard.ok) {
+            return jsonRpcResult(
+              body.id ?? null,
+              managedAgentsErrorResult(guard.code, guard.message, guard.retry),
+            );
+          }
+        }
+      }
       return executeManagedAgentToolOnHost({
         env,
         rpcId: body.id ?? null,
@@ -423,6 +510,24 @@ export async function serveHostManagedAgentsMcp(
         fleetHostName: null,
         ctx,
       });
+    }
+    if (toolName === "sessions_delete" && typeof rawArgs.sessionId === "string" && rawArgs.sessionId.length > 0) {
+      const guard = await checkCoordinatorDeleteGuard(
+        exports,
+        caller.accountId,
+        { hostId: target.hostId, sessionId: rawArgs.sessionId },
+        rawArgs.mode,
+      );
+      if (!guard.ok) {
+        return jsonRpcResult(
+          body.id ?? null,
+          managedAgentsErrorResult(
+            guard.code === "agentUnavailable" ? "internal" : "unsupported",
+            guard.message,
+            guard.code === "agentUnavailable" ? "unknown" : "never",
+          ),
+        );
+      }
     }
   }
 
@@ -470,8 +575,45 @@ async function handleAccountToolCall(
   if (!isRecord(body.params) || typeof body.params.name !== "string") {
     return jsonRpcError(body.id ?? null, -32602, "tools/call requires params.name");
   }
+  if (body.params.arguments !== undefined && !isRecord(body.params.arguments)) {
+    return jsonRpcError(body.id ?? null, -32602, "tools/call params.arguments must be an object");
+  }
   const toolName = body.params.name;
   const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
+
+  // Strictly reject unknown/unrecognized argument keys for every tool exposed on this profile.
+  const allowedArgsForTool = allowedToolKeysForProfile(profile).get(toolName);
+  if (allowedArgsForTool) {
+    const unknownKeys = findUnknownKeys(rawArgs, allowedArgsForTool);
+    if (unknownKeys.length > 0) {
+      const msg = unknownArgsMessage(toolName, unknownKeys, allowedArgsForTool);
+      if (PROJECT_TOOL_NAMES.has(toolName)) {
+        const envelope = { error: { code: "invalid_argument", message: msg, retry: "never" } };
+        return jsonRpcResult(body.id ?? null, {
+          isError: true,
+          content: [{ type: "text", text: JSON.stringify(envelope) }],
+          structuredContent: envelope,
+        });
+      }
+      if (FILE_TOOL_NAMES.has(toolName)) {
+        const envelope = { error: { code: "invalidInput", message: msg } };
+        return jsonRpcResult(body.id ?? null, {
+          isError: true,
+          content: [{ type: "text", text: JSON.stringify(envelope) }],
+          structuredContent: envelope,
+        });
+      }
+      if (PROTOCOL_TOOL_NAMES.has(toolName) && !AGENT_EXT_TOOL_NAMES.has(toolName)) {
+        const envelope = { error: { code: "invalid_argument", message: msg, retry: "never" } };
+        return jsonRpcResult(body.id ?? null, {
+          isError: true,
+          content: [{ type: "text", text: JSON.stringify(envelope) }],
+          structuredContent: envelope,
+        });
+      }
+      return jsonRpcResult(body.id ?? null, managedAgentsErrorResult("unsupported", msg, "never"));
+    }
+  }
 
   const projectsContext = (): FleetProjectsContext => ({
     accountId,
@@ -599,7 +741,17 @@ async function handleAccountToolCall(
     if (profile !== "all" && profile !== "managed-agents") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
-    return handleFleetAgentsList(body.id ?? null, rawArgs, accountId, clientId, access, hosts, ctx);
+    return handleFleetAgentsList(
+      body.id ?? null,
+      rawArgs,
+      accountId,
+      clientId,
+      access,
+      hosts,
+      ctx,
+      projectsContext(),
+      profile,
+    );
   }
 
   if (toolName === "agents_create") {
@@ -632,7 +784,20 @@ async function handleAccountToolCall(
     if (profile !== "all" && profile !== "managed-agents") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
-    return handleFleetTargetedAgentTool(env, exports, body, toolName, rawArgs, accountId, clientId, access, hosts, ctx);
+    return handleFleetTargetedAgentTool(
+      env,
+      exports,
+      body,
+      toolName,
+      rawArgs,
+      accountId,
+      clientId,
+      access,
+      hosts,
+      ctx,
+      projectsContext(),
+      profile,
+    );
   }
 
   return jsonRpcError(body.id ?? null, -32602, `Unknown tool: ${toolName}`);
@@ -646,6 +811,8 @@ async function handleFleetAgentsList(
   access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
+  projectsCtx: FleetProjectsContext,
+  profile: McpProfile = "all",
 ): Promise<Response> {
   let limit = 50;
   if (args.limit !== undefined) {
@@ -658,8 +825,31 @@ async function handleFleetAgentsList(
     limit = args.limit;
   }
 
+  if (args.status !== undefined) {
+    if (
+      !Array.isArray(args.status) ||
+      args.status.length === 0 ||
+      !args.status.every((s) => typeof s === "string" && VALID_AGENT_STATUSES.has(s))
+    ) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult(
+          "unsupported",
+          "status must be a non-empty array of valid agent statuses.",
+          "never",
+        ),
+      );
+    }
+  }
+
   let frontier: Record<string, string> = {};
-  if (typeof args.cursor === "string" && args.cursor.length > 0) {
+  if (args.cursor !== undefined) {
+    if (typeof args.cursor !== "string" || args.cursor.length === 0) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("unsupported", "Invalid pagination cursor.", "never"),
+      );
+    }
     const decoded = decodeFleetCursor(args.cursor);
     if (decoded === null) {
       return jsonRpcResult(
@@ -670,34 +860,123 @@ async function handleFleetAgentsList(
     frontier = decoded;
   }
 
-  const onlineHosts = hosts.filter((h) => h.online && frontier[h.hostId] !== "done");
+  let projectMembersByHost: Map<string, Set<string>> | null = null;
+  if (args.projectId !== undefined) {
+    if (profile === "managed-agents") {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("unsupported", "projectId is not supported on /mcp/managed-agents.", "never"),
+      );
+    }
+    const resolved = await resolveProjectMembersForList(projectsCtx, args.projectId);
+    if (!resolved.ok) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult(resolved.code, resolved.message, resolved.retry),
+      );
+    }
+    if (resolved.membersByHost.size === 0) {
+      return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+    }
+    projectMembersByHost = resolved.membersByHost;
+  }
+
+  const onlineHosts = hosts.filter((h) => {
+    if (!h.online || frontier[h.hostId] === "done") return false;
+    if (projectMembersByHost !== null) {
+      const members = projectMembersByHost.get(h.hostId);
+      if (!members || members.size === 0) return false;
+    }
+    return true;
+  });
+
   const hostPages = await Promise.all(
     onlineHosts.map(async (host): Promise<FleetHostPage> => {
-      const hostArgs: Record<string, unknown> = { limit };
-      if (args.status !== undefined) hostArgs.status = args.status;
-      const hostCursor = frontier[host.hostId];
-      if (hostCursor) hostArgs.cursor = hostCursor;
-      const frame = {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "agents_list", arguments: hostArgs },
-      };
-      const outcome = await callHostMcp(accountId, host.hostId, clientId, access, frame, 8_000, ctx);
-      const result = extractHostToolPayload(outcome);
-      if (!result || result.isError || !isRecord(result.data) || !Array.isArray(result.data.agents)) {
-        return { hostId: host.hostId, hostName: host.name, agents: [] };
+      const memberSet = projectMembersByHost?.get(host.hostId) ?? null;
+      if (!memberSet) {
+        const hostArgs: Record<string, unknown> = { limit };
+        if (args.status !== undefined) hostArgs.status = args.status;
+        const hostCursor = frontier[host.hostId];
+        if (hostCursor) hostArgs.cursor = hostCursor;
+        const frame = {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "agents_list", arguments: hostArgs },
+        };
+        const outcome = await callHostMcp(accountId, host.hostId, clientId, access, frame, 8_000, ctx);
+        const result = extractHostToolPayload(outcome);
+        if (!result || result.isError || !isRecord(result.data) || !Array.isArray(result.data.agents)) {
+          return { hostId: host.hostId, hostName: host.name, agents: [] };
+        }
+        const rawAgents = result.data.agents.filter(isRecord);
+        const nextCursor =
+          typeof result.data.nextCursor === "string" && result.data.nextCursor.length > 0
+            ? result.data.nextCursor
+            : undefined;
+        return {
+          hostId: host.hostId,
+          hostName: host.name,
+          agents: rawAgents,
+          ...(nextCursor ? { nextCursor } : {}),
+        };
       }
-      const rawAgents = result.data.agents.filter(isRecord);
-      const nextCursor =
-        typeof result.data.nextCursor === "string" && result.data.nextCursor.length > 0
-          ? result.data.nextCursor
-          : undefined;
+
+      // Project-filtered query: paginate through the host until all project members on this host
+      // are found or the host is exhausted, so members beyond the first unfiltered page are never missed.
+      const matched: Array<Record<string, unknown>> = [];
+      const seenIds = new Set<string>();
+      const startCursor = frontier[host.hostId];
+      let pageCursor = startCursor;
+      let trailingCursor: string | undefined;
+      const MAX_FILTERED_PAGES = 20;
+
+      for (let page = 0; page < MAX_FILTERED_PAGES; page += 1) {
+        const hostArgs: Record<string, unknown> = { limit: 100 };
+        if (args.status !== undefined) hostArgs.status = args.status;
+        if (pageCursor) hostArgs.cursor = pageCursor;
+        const frame = {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "agents_list", arguments: hostArgs },
+        };
+        const outcome = await callHostMcp(accountId, host.hostId, clientId, access, frame, 8_000, ctx);
+        const result = extractHostToolPayload(outcome);
+        if (!result || result.isError || !isRecord(result.data) || !Array.isArray(result.data.agents)) {
+          trailingCursor = undefined;
+          break;
+        }
+        for (const item of result.data.agents) {
+          if (!isRecord(item)) continue;
+          const rawId = typeof item.id === "string" ? item.id : "";
+          const rawSid = typeof item.sessionId === "string" ? item.sessionId : "";
+          const isMember = (rawId && memberSet.has(rawId)) || (rawSid && memberSet.has(rawSid));
+          if (!isMember) continue;
+          const dedupId = rawId || rawSid;
+          if (seenIds.has(dedupId)) continue;
+          seenIds.add(dedupId);
+          if (isAfterHostCursor(item, startCursor)) {
+            matched.push(item);
+          }
+        }
+        const nextCursor =
+          typeof result.data.nextCursor === "string" && result.data.nextCursor.length > 0
+            ? result.data.nextCursor
+            : undefined;
+        if (!nextCursor || seenIds.size >= memberSet.size || nextCursor === pageCursor) {
+          trailingCursor = undefined;
+          break;
+        }
+        pageCursor = nextCursor;
+        trailingCursor = nextCursor;
+      }
+
       return {
         hostId: host.hostId,
         hostName: host.name,
-        agents: rawAgents,
-        ...(nextCursor ? { nextCursor } : {}),
+        agents: matched,
+        ...(trailingCursor ? { nextCursor: trailingCursor } : {}),
       };
     }),
   );
@@ -955,6 +1234,8 @@ async function handleFleetTargetedAgentTool(
   access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
+  projectsCtx: FleetProjectsContext,
+  profile: McpProfile = "all",
 ): Promise<Response> {
   const rawAgentId = typeof args.agentId === "string" ? args.agentId : "";
   const decodedAgent = decodeFleetId(rawAgentId);
@@ -977,6 +1258,46 @@ async function handleFleetTargetedAgentTool(
     ...args,
     agentId: decodedAgent.rawId,
   };
+  if (toolName === "agents_delete") {
+    if (args.mode !== "archive" && args.mode !== "erase") {
+      return jsonRpcResult(
+        body.id ?? null,
+        managedAgentsErrorResult("unsupported", 'mode must be "archive" or "erase".', "never"),
+      );
+    }
+    if (args.projectId !== undefined) {
+      if (profile === "managed-agents") {
+        return jsonRpcResult(
+          body.id ?? null,
+          managedAgentsErrorResult("unsupported", "projectId is not supported on /mcp/managed-agents.", "never"),
+        );
+      }
+      const memberCheck = await verifyAgentDeleteProjectPrecondition(
+        projectsCtx,
+        args.projectId,
+        { hostId: target.hostId, sessionId: decodedAgent.rawId },
+      );
+      if (!memberCheck.ok) {
+        return jsonRpcResult(
+          body.id ?? null,
+          managedAgentsErrorResult(memberCheck.code, memberCheck.message, memberCheck.retry),
+        );
+      }
+      delete forwardedArgs.projectId;
+    }
+    const guard = await checkCoordinatorDeleteGuard(
+      exports,
+      accountId,
+      { hostId: target.hostId, sessionId: decodedAgent.rawId },
+      args.mode,
+    );
+    if (!guard.ok) {
+      return jsonRpcResult(
+        body.id ?? null,
+        managedAgentsErrorResult(guard.code, guard.message, guard.retry),
+      );
+    }
+  }
   if (typeof args.submissionId === "string") {
     const decodedSub = decodeFleetId(args.submissionId);
     if (decodedSub && decodedSub.hostName === target.name) {
@@ -1842,7 +2163,10 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
     hostsListTool,
     {
       name: "agents_list",
-      description: "List managed agents across all online machines on this Axo account.",
+      description:
+        profile === "managed-agents"
+          ? "List managed agents across all online machines on this Axo account."
+          : "List managed agents across all online machines on this Axo account. Pass projectId (project UUID from projects_list/projects_get) to filter strictly to members of that project.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1856,6 +2180,16 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
           },
           limit: { type: "integer", minimum: 1, maximum: 100 },
           cursor: { type: "string", minLength: 1 },
+          ...(profile === "all"
+            ? {
+                projectId: {
+                  type: "string",
+                  format: "uuid",
+                  description:
+                    "Optional project UUID (from projects_list/projects_get). Filters returned agents strictly to members of that project.",
+                },
+              }
+            : {}),
         },
         additionalProperties: false,
       },
@@ -1988,12 +2322,25 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
     },
     {
       name: "agents_delete",
-      description: "Archive or erase a managed agent.",
+      description:
+        profile === "managed-agents"
+          ? "Archive or erase a managed agent."
+          : "Archive or erase a managed agent. Refuses to archive or erase a project coordinator. Pass optional projectId to refuse deletion if the agent is not a member of that project.",
       inputSchema: {
         type: "object",
         properties: {
           agentId: idSchema,
           mode: { type: "string", enum: ["archive", "erase"] },
+          ...(profile === "all"
+            ? {
+                projectId: {
+                  type: "string",
+                  format: "uuid",
+                  description:
+                    "Optional project UUID precondition. When provided, refuses deletion unless the target agent is a member of that project.",
+                },
+              }
+            : {}),
         },
         required: ["agentId", "mode"],
         additionalProperties: false,

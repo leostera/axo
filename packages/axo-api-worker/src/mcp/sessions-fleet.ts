@@ -16,6 +16,7 @@ import {
   mergeFleetAgentsPage,
   type FleetHostPage,
 } from "./fleet-pagination";
+import { checkCoordinatorDeleteGuard } from "./projects-fleet";
 
 export const SESSIONS_EXTENSION_ID = "dev.leostera.mcp/sessions";
 
@@ -249,6 +250,21 @@ async function relaySessionCallToHost(
   return sessionSuccessResult(rewritten);
 }
 
+let cachedSessionToolAllowedKeys: Map<string, ReadonlySet<string>> | null = null;
+
+function sessionToolAllowedKeys(): Map<string, ReadonlySet<string>> {
+  if (!cachedSessionToolAllowedKeys) {
+    cachedSessionToolAllowedKeys = new Map();
+    for (const def of fleetSessionToolDefinitions()) {
+      const props = isRecord(def.inputSchema) && isRecord(def.inputSchema.properties)
+        ? Object.keys(def.inputSchema.properties)
+        : [];
+      cachedSessionToolAllowedKeys.set(def.name, new Set(props));
+    }
+  }
+  return cachedSessionToolAllowedKeys;
+}
+
 /**
  * Handles any `sessions_*` tool call on the account-wide `/mcp` endpoint, returning the MCP
  * `tools/call` `result` object (either success or `{ isError: true, structuredContent: { error } }`).
@@ -259,6 +275,17 @@ export async function handleFleetSessionToolCall(
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
+  const allowedKeys = sessionToolAllowedKeys().get(toolName);
+  if (allowedKeys) {
+    const unknownKeys = Object.keys(args).filter((key) => !allowedKeys.has(key));
+    if (unknownKeys.length > 0) {
+      return sessionErrorResult(
+        "unsupported",
+        `Unknown argument(s) for ${toolName}: ${unknownKeys.join(", ")}. Allowed arguments: ${[...allowedKeys].join(", ") || "none"}.`,
+        "never",
+      );
+    }
+  }
   switch (toolName) {
     case "sessions_list":
       return handleFleetSessionsList(bridge, args);
@@ -438,6 +465,21 @@ async function handleSingleSessionTool(
   const target = bridge.findHostByRef(decoded.hostName);
   if (!target) {
     return sessionErrorResult("unknownSession", "Unknown session.", "never");
+  }
+  if (toolName === "sessions_delete") {
+    const guard = await checkCoordinatorDeleteGuard(
+      bridge.exports,
+      bridge.accountId,
+      { hostId: target.hostId, sessionId: decoded.rawId },
+      args.mode,
+    );
+    if (!guard.ok) {
+      return sessionErrorResult(
+        guard.code === "agentUnavailable" ? "internal" : "unsupported",
+        guard.message,
+        guard.code === "agentUnavailable" ? "unknown" : "never",
+      );
+    }
   }
   if (!target.online) {
     return sessionErrorResult("internal", `Machine "${target.name}" is offline.`, "unknown");

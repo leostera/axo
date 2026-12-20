@@ -61,6 +61,7 @@ type AccountStub = {
   revokeHost?(hostId: string, now?: number): Promise<void>;
   listShares?(): Promise<unknown>;
   deleteShare?(shareId: string): Promise<boolean>;
+  coordinatorProject?(ref: { hostId: string; sessionId: string }): Promise<{ projectId: string; projectName: string } | null>;
   projectRequest?(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
   projectUsage?(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
   supervisionsUpsert?(input: SupervisionUpsertInput): Promise<SupervisionUpsertOutcome>;
