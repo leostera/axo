@@ -1,6 +1,6 @@
 import WebKit
 
-/// A one-way call to the assistant in the dedicated top-level window. Neither a
+/// A one-way call to the assistant in the dedicated top-level Ask Axo window. Neither a
 /// Cloudflare sign-in page nor another chat should ever receive a transcript.
 @MainActor
 final class AssistantVoiceBridge {
@@ -17,18 +17,18 @@ final class AssistantVoiceBridge {
 
   func focusAssistant() {
     guard let webView, let url = webView.url, Self.isAxo(url),
-          !url.path.hasPrefix("/api/auth/"), url != BubbleAssistant.bubbleURL else { return }
-    webView.load(URLRequest(url: BubbleAssistant.bubbleURL))
+          !url.path.hasPrefix("/api/auth/"), url != AskAxoView.embeddedURL else { return }
+    webView.load(URLRequest(url: AskAxoView.embeddedURL))
   }
 
   private static func isAxo(_ url: URL) -> Bool {
-    url.scheme == "https" && url.host == BubbleAssistant.bubbleURL.host &&
+    url.scheme == "https" && url.host == AskAxoView.embeddedURL.host &&
       url.port == nil && url.user == nil && url.password == nil
   }
 
   static func canDeliver(committed: URL?, current: URL?) -> Bool {
     guard let committed, isAxo(committed) else { return false }
-    return current == BubbleAssistant.bubbleURL
+    return current == AskAxoView.embeddedURL
   }
 
   func deliver(id: UUID, text: String, wav: String) async -> Receipt {

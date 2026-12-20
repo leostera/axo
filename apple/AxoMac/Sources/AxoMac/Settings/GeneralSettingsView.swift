@@ -84,13 +84,13 @@ private struct AssistantShortcutSettings: View {
 
   var body: some View {
     Section("Ask Axo") {
-      Picker("Hold to talk", selection: Binding(get: { shortcut.key }, set: shortcut.setKey)) {
+      Picker("Voice shortcut", selection: Binding(get: { shortcut.key }, set: shortcut.setKey)) {
         ForEach(AssistantTalkKey.allCases, id: \.self) { key in
           Text(key.title).tag(key)
         }
       }
       if shortcut.key != .off {
-        Text("Hold the key by itself to talk. Release to send to your assistant, or press Escape to cancel.")
+        Text("Hold the key by itself to talk and release to send. Double-tap to toggle hands-free open mic. Press Escape to cancel.")
           .font(.caption).foregroundStyle(.secondary)
         Toggle("Include voice recording", isOn: $attachVoice)
         Text(attachVoice

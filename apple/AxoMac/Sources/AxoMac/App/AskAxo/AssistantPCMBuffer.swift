@@ -1,35 +1,50 @@
 import Foundation
 
-/// Bounds, audio format constants, and endpointing thresholds for one Bubble voice capture.
-struct BubbleVoiceConfiguration: Equatable, Sendable {
-  /// Sample rate expected by Parakeet Unified English 0.6B CoreML (16 kHz mono Float32).
+/// Bounds, audio format constants, and endpointing thresholds for one Ask Axo voice capture.
+struct AssistantSpeechConfiguration: Equatable, Sendable {
+  /// Sample rate for optional voice attachment WAV and RMS endpointing (16 kHz mono Float32).
   static let sampleRate = 16_000
 
-  /// Hard upper bound on `BubbleVoice.transcript` length.
+  /// Hard upper bound on transcript length.
   let maxTranscriptCharacters: Int
   /// Hard ceiling on captured audio duration in seconds (bounds both memory and mic lifetime).
   let maxDurationSeconds: Double
-  /// Whether energy-based natural end-of-speech detection automatically ends recording on a pause.
+  /// Whether energy-based natural end-of-speech detection automatically finishes capture on a pause.
   let enableNaturalEndOfSpeech: Bool
+  /// Whether prolonged initial silence automatically ends capture.
+  let enableInitialSilenceTimeout: Bool
   /// Minimum chunk RMS amplitude treated as active speech (0...1).
   let speechRMSThreshold: Float
   /// Continuous speech duration required to arm natural end-of-speech.
   let minSpeechDuration: Duration
-  /// Trailing silence after speech before natural end-of-speech stops capture and transcribes.
+  /// Trailing silence after speech before natural end-of-speech stops capture.
   let endOfSpeechSilence: Duration
-  /// Maximum wait for initial speech before stopping cleanly with no-speech error.
+  /// Maximum wait for initial speech before stopping cleanly when `enableInitialSilenceTimeout` is true.
   let initialSpeechTimeout: Duration
   /// Extra wall-clock slack above `maxDurationSeconds` for the backup timer when CoreAudio stalls.
   let wallClockSlack: Duration
+
+  static let holdToTalk = AssistantSpeechConfiguration(
+    enableNaturalEndOfSpeech: false,
+    enableInitialSilenceTimeout: false
+  )
+
+  static let openMic = AssistantSpeechConfiguration(
+    enableNaturalEndOfSpeech: true,
+    enableInitialSilenceTimeout: true,
+    endOfSpeechSilence: .milliseconds(1_600),
+    initialSpeechTimeout: .seconds(12)
+  )
 
   init(
     maxTranscriptCharacters: Int = 4_000,
     maxDurationSeconds: Double = 60,
     enableNaturalEndOfSpeech: Bool = true,
+    enableInitialSilenceTimeout: Bool = true,
     speechRMSThreshold: Float = 0.015,
     minSpeechDuration: Duration = .milliseconds(250),
-    endOfSpeechSilence: Duration = .milliseconds(1_500),
-    initialSpeechTimeout: Duration = .seconds(8),
+    endOfSpeechSilence: Duration = .milliseconds(1_600),
+    initialSpeechTimeout: Duration = .seconds(12),
     wallClockSlack: Duration = .seconds(2)
   ) {
     self.maxTranscriptCharacters = max(1, maxTranscriptCharacters)
@@ -38,13 +53,14 @@ struct BubbleVoiceConfiguration: Equatable, Sendable {
       ? min(maxDurationSeconds, 90)
       : 60
     self.enableNaturalEndOfSpeech = enableNaturalEndOfSpeech
+    self.enableInitialSilenceTimeout = enableInitialSilenceTimeout
     self.speechRMSThreshold =
       speechRMSThreshold.isFinite && speechRMSThreshold > 0
       ? min(speechRMSThreshold, 1)
       : 0.015
     self.minSpeechDuration = Self.clampPositive(minSpeechDuration, fallback: .milliseconds(250))
-    self.endOfSpeechSilence = Self.clampPositive(endOfSpeechSilence, fallback: .milliseconds(1_500))
-    self.initialSpeechTimeout = Self.clampPositive(initialSpeechTimeout, fallback: .seconds(8))
+    self.endOfSpeechSilence = Self.clampPositive(endOfSpeechSilence, fallback: .milliseconds(1_600))
+    self.initialSpeechTimeout = Self.clampPositive(initialSpeechTimeout, fallback: .seconds(12))
     self.wallClockSlack = Self.clampPositive(wallClockSlack, fallback: .seconds(2))
   }
 
@@ -81,18 +97,24 @@ struct BubbleVoiceConfiguration: Equatable, Sendable {
   }
 }
 
-/// Bounded paged storage for mono 16 kHz Float32 microphone samples, with lightweight RMS
-/// endpointing for natural end-of-speech and initial-silence detection.
-struct BubbleVoicePCMBuffer: Sendable {
+/// Bounded paged storage for mono 16 kHz Float32 microphone samples, with RMS level reporting
+/// and lightweight endpointing for open-mic end-of-speech and initial-silence detection.
+struct AssistantPCMBuffer: Sendable {
   enum Trigger: Equatable, Sendable {
     case endOfSpeech
     case reachedInitialSilence
     case reachedLimit
   }
 
+  struct AppendOutcome: Equatable, Sendable {
+    let level: Float
+    let trigger: Trigger?
+  }
+
   private let pageSize: Int
   private let maxSamples: Int
   private let enableNaturalEndOfSpeech: Bool
+  private let enableInitialSilenceTimeout: Bool
   private let speechRMSThreshold: Float
   private let minSpeechSamples: Int
   private let endOfSpeechSilenceSamples: Int
@@ -106,10 +128,11 @@ struct BubbleVoicePCMBuffer: Sendable {
 
   var isAtLimit: Bool { count >= maxSamples }
 
-  init(configuration: BubbleVoiceConfiguration = BubbleVoiceConfiguration()) {
-    pageSize = BubbleVoiceConfiguration.sampleRate
+  init(configuration: AssistantSpeechConfiguration = .openMic) {
+    pageSize = AssistantSpeechConfiguration.sampleRate
     maxSamples = configuration.maxSamples
     enableNaturalEndOfSpeech = configuration.enableNaturalEndOfSpeech
+    enableInitialSilenceTimeout = configuration.enableInitialSilenceTimeout
     speechRMSThreshold = configuration.speechRMSThreshold
     minSpeechSamples = configuration.minSpeechSamples
     endOfSpeechSilenceSamples = configuration.endOfSpeechSilenceSamples
@@ -117,15 +140,17 @@ struct BubbleVoicePCMBuffer: Sendable {
   }
 
   @discardableResult
-  mutating func append(_ samples: [Float]) -> Trigger? {
+  mutating func append(_ samples: [Float]) -> AppendOutcome {
     samples.withUnsafeBufferPointer { append($0) }
   }
 
   @discardableResult
-  mutating func append(_ input: UnsafeBufferPointer<Float>) -> Trigger? {
-    guard !input.isEmpty, count < maxSamples else { return isAtLimit ? .reachedLimit : nil }
+  mutating func append(_ input: UnsafeBufferPointer<Float>) -> AppendOutcome {
+    guard !input.isEmpty, count < maxSamples else {
+      return AppendOutcome(level: 0, trigger: isAtLimit ? .reachedLimit : nil)
+    }
     let acceptedCount = min(input.count, maxSamples - count)
-    guard acceptedCount > 0 else { return .reachedLimit }
+    guard acceptedCount > 0 else { return AppendOutcome(level: 0, trigger: .reachedLimit) }
 
     var sumSquares: Double = 0
     var cursor = 0
@@ -148,6 +173,9 @@ struct BubbleVoicePCMBuffer: Sendable {
     }
 
     let rms = Float((sumSquares / Double(acceptedCount)).squareRoot())
+    // Normalize typical speech RMS (~0.01..0.20) to a smooth 0...1 bar height.
+    let level = min(1, max(0, rms / 0.15))
+
     if rms >= speechRMSThreshold {
       consecutiveSpeechSamples += acceptedCount
       trailingSilenceSamples = 0
@@ -161,19 +189,20 @@ struct BubbleVoicePCMBuffer: Sendable {
       }
     }
 
+    let trigger: Trigger?
     if count >= maxSamples {
-      return .reachedLimit
-    }
-    if enableNaturalEndOfSpeech,
+      trigger = .reachedLimit
+    } else if enableNaturalEndOfSpeech,
       hasDetectedSpeech,
       trailingSilenceSamples >= endOfSpeechSilenceSamples
     {
-      return .endOfSpeech
+      trigger = .endOfSpeech
+    } else if enableInitialSilenceTimeout, !hasDetectedSpeech, count >= initialSpeechTimeoutSamples {
+      trigger = .reachedInitialSilence
+    } else {
+      trigger = nil
     }
-    if !hasDetectedSpeech, count >= initialSpeechTimeoutSamples {
-      return .reachedInitialSilence
-    }
-    return nil
+    return AppendOutcome(level: level, trigger: trigger)
   }
 
   /// Copies all captured mono 16 kHz samples into one contiguous Float array and frees pages.
@@ -200,8 +229,50 @@ struct BubbleVoicePCMBuffer: Sendable {
   }
 }
 
-/// Sanitizes and bounds transcriber output before publishing it to UI.
-enum BubbleVoiceTranscriptSanitizer {
+/// Combines finalized and volatile segments from streaming Apple Speech results into one clean string.
+struct AssistantTranscriptAssembler: Equatable, Sendable {
+  private var finalized = ""
+  private var volatile = ""
+  private let maxCharacters: Int
+
+  init(maxCharacters: Int = 4_000) {
+    self.maxCharacters = max(1, maxCharacters)
+  }
+
+  mutating func apply(segment: String, isFinal: Bool) -> String {
+    if isFinal {
+      finalized = Self.join(finalized, segment)
+      volatile = ""
+    } else {
+      volatile = segment
+    }
+    return current
+  }
+
+  /// Replaces the full transcript (used by `SFSpeechRecognizer`, which always emits the full string).
+  mutating func replaceFull(_ text: String) -> String {
+    finalized = text
+    volatile = ""
+    return current
+  }
+
+  var current: String {
+    AssistantTranscriptSanitizer.sanitize(Self.join(finalized, volatile), maxCharacters: maxCharacters)
+  }
+
+  private static func join(_ lhs: String, _ rhs: String) -> String {
+    guard !lhs.isEmpty else { return rhs }
+    guard !rhs.isEmpty else { return lhs }
+    guard let last = lhs.last, let first = rhs.first else { return lhs + rhs }
+    if last.isWhitespace || first.isWhitespace || ".,!?;:)'’\"".contains(first) {
+      return lhs + rhs
+    }
+    return lhs + " " + rhs
+  }
+}
+
+/// Sanitizes and bounds transcriber output before publishing it to UI or dispatching.
+enum AssistantTranscriptSanitizer {
   static func sanitize(_ raw: String, maxCharacters: Int) -> String {
     let limit = max(0, maxCharacters)
     guard limit > 0, !raw.isEmpty else { return "" }

@@ -1,17 +1,45 @@
+import AppKit
 import WebKit
 import XCTest
 
 @testable import AxoMac
 
-@MainActor final class BubbleAssistantTests: XCTestCase {
-  func testBubbleAndBrowserOpenTheSameAccountRoute() {
-    XCTAssertEqual(BubbleAssistant.browserURL.absoluteString, "https://axo.leostera.dev/app/assistant")
-    XCTAssertEqual(BubbleAssistant.bubbleURL.absoluteString, "https://axo.leostera.dev/app/assistant?surface=bubble")
+@MainActor
+private final class StubSpeechSession: AssistantSpeechSession, @unchecked Sendable {
+  private(set) var canceled = false
+
+  func finish() async throws -> AssistantSpeechResult {
+    AssistantSpeechResult(transcript: "", samples: [], hasDetectedSpeech: false)
+  }
+
+  func cancel() {
+    canceled = true
+  }
+}
+
+@MainActor
+private final class StubSpeechEngine: AssistantSpeechEngine {
+  var sessions: [StubSpeechSession] = []
+
+  func startSession(
+    configuration: AssistantSpeechConfiguration,
+    onEvent: @escaping @Sendable (AssistantSpeechEvent) -> Void
+  ) async throws -> any AssistantSpeechSession {
+    let session = StubSpeechSession()
+    sessions.append(session)
+    return session
+  }
+}
+
+@MainActor final class AskAxoTests: XCTestCase {
+  func testEmbeddedAndBrowserOpenTheSameAccountRoute() {
+    XCTAssertEqual(AskAxoView.browserURL.absoluteString, "https://axo.leostera.dev/app/assistant")
+    XCTAssertEqual(AskAxoView.embeddedURL.absoluteString, "https://axo.leostera.dev/app/assistant?surface=bubble")
   }
 
   func testAxoAndCloudflareCanCompleteASignIn() {
     for target in [
-      BubbleAssistant.bubbleURL.absoluteString,
+      AskAxoView.embeddedURL.absoluteString,
       "https://axo.leostera.dev/api/auth/cloudflare/start",
       "https://dash.cloudflare.com/oauth2/auth",
       "https://axo.leostera.dev/api/auth/cloudflare/callback",
@@ -48,8 +76,8 @@ import XCTest
     XCTAssertTrue(first.userContentController.userScripts.isEmpty)
   }
 
-  func testVoiceOnlyTargetsTheExactBubbleAssistantPage() {
-    let assistant = BubbleAssistant.bubbleURL
+  func testVoiceOnlyTargetsTheExactAssistantPage() {
+    let assistant = AskAxoView.embeddedURL
     let signedIn = URL(string: "https://axo.leostera.dev/app")
     XCTAssertTrue(AssistantVoiceBridge.canDeliver(committed: assistant, current: assistant))
     XCTAssertTrue(AssistantVoiceBridge.canDeliver(committed: signedIn, current: assistant))
@@ -82,7 +110,7 @@ import XCTest
           return 'sent';
         };
       </script>
-      """, baseURL: BubbleAssistant.bubbleURL)
+      """, baseURL: AskAxoView.embeddedURL)
     let deadline = ContinuousClock.now + .seconds(6)
     while page.isLoading || page.url == nil {
       guard ContinuousClock.now < deadline else { return XCTFail("WebKit fixture did not load") }
@@ -99,5 +127,41 @@ import XCTest
     XCTAssertEqual(other, .waiting)
     let received = try await page.evaluateJavaScript("window.received")
     XCTAssertEqual(received as? [[String]], [[id.uuidString, text, String(audio.count)]])
+  }
+
+  func testAskAxoControllerCoordinatesOpenMicAndCancelCleanly() async throws {
+    let engine = StubSpeechEngine()
+    let dictation = AssistantDictation(engine: engine, bridge: AssistantVoiceBridge()) { _, _, _ in .sent }
+    let controller = AskAxoController(dictation: dictation)
+
+    XCTAssertFalse(controller.isWindowOpen)
+    XCTAssertFalse(controller.isOpenMicActive)
+
+    dictation.toggleOpenMic()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while dictation.state != .listening(.openMic) {
+      guard ContinuousClock.now < deadline else { return XCTFail("Open mic did not start") }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(controller.isOpenMicActive)
+
+    controller.cancelDictation()
+    XCTAssertFalse(controller.isOpenMicActive)
+    XCTAssertEqual(dictation.state, .idle)
+    XCTAssertEqual(engine.sessions.first?.canceled, true)
+  }
+
+  func testCompanionUsesUnifiedAskAxoControllerWithoutFloatingBubble() {
+    let sessions = SessionsModel(client: nil)
+    let engine = StubSpeechEngine()
+    let dictation = AssistantDictation(engine: engine, bridge: AssistantVoiceBridge()) { _, _, _ in .sent }
+    let controller = AskAxoController(dictation: dictation)
+    let companion = AxoCompanion(
+      sessions: sessions,
+      daemonIsRunning: { false },
+      askAxoController: controller
+    )
+    XCTAssertTrue(companion.askAxoController === controller)
+    XCTAssertFalse(companion.askAxoController.isWindowOpen)
   }
 }

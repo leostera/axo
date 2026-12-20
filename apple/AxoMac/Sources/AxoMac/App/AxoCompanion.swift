@@ -1,27 +1,27 @@
 import Foundation
 
-/// App-lifetime coordination: the daemon connection, the Session catalog and Remote Access.
+/// App-lifetime coordination: the daemon connection, the Session catalog, Remote Access,
+/// and the unified Ask Axo window + global voice shortcut.
 /// Created once per process, so opening or closing windows never starts duplicate loops.
 @MainActor
 final class AxoCompanion {
   let sessions: SessionsModel
   let remoteAccess: RemoteAccessModel
-  private let bubbles: BubbleWindows
+  let askAxoController: AskAxoController
   private let catalogSync: TerminalCatalogSync?
   private var observations: [ObservationLoop] = []
 
-  func installAssistantShortcut() { AssistantShortcut.shared.install(bubbles) }
-  func askAxo() { bubbles.askAxo() }
+  func installAssistantShortcut() { AssistantShortcut.shared.install(askAxoController) }
+  func askAxo() { askAxoController.show() }
 
   init(
     sessions: SessionsModel,
     daemonIsRunning: @escaping @MainActor () -> Bool,
-    daemonUnreachable: @escaping @MainActor () -> Void = {}
+    daemonUnreachable: @escaping @MainActor () -> Void = {},
+    askAxoController: AskAxoController? = nil
   ) {
     self.sessions = sessions
-    let bubbles = BubbleWindows(sessions: sessions)
-    self.bubbles = bubbles
-    FloatingAxos.shared.openLauncher = { [weak bubbles] point in bubbles?.show(at: point) }
+    self.askAxoController = askAxoController ?? AskAxoController()
     let remoteAccess = RemoteAccessModel(client: sessions.settingsClient)
     self.remoteAccess = remoteAccess
     catalogSync = sessions.catalogClient.map {

@@ -7,7 +7,6 @@ final class AxoURLSchemeDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     LaunchBoot.scheduleFallback()
-    StatusItemDrag.install()
     observeOtherAxos()
     AppNotifications.shared.install()
     AppUpgradeModel.shared.start()

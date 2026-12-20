@@ -1,12 +1,12 @@
 import SwiftUI
 import WebKit
 
-/// The same account assistant as the web app, independent of this Mac’s local
-/// session catalog. The web app owns sign-in, the return to /app/assistant,
-/// and routing to the current project coordinators.
-struct BubbleAssistant: View {
+/// The unified Ask Axo surface: the same account assistant as the web app, paired with
+/// native Apple Speech dictation (global hold-to-talk and open-mic).
+struct AskAxoView: View {
   static let browserURL = URL(string: "https://axo.leostera.dev/app/assistant")!
-  static let bubbleURL = browserURL.appending(queryItems: [.init(name: "surface", value: "bubble")])
+  /// The web app registers `window.axoAssistantVoice` specifically on `?surface=bubble`.
+  static let embeddedURL = browserURL.appending(queryItems: [.init(name: "surface", value: "bubble")])
 
   enum Phase { case loading, ready, failed }
   @State private var phase = Phase.loading
@@ -38,15 +38,17 @@ struct BubbleAssistant: View {
   }
 }
 
-/// Separate from BubbleAppView, which renders untrusted MCP results. This
-/// view has its own persistent sign-in store and no native message handlers.
+/// Dedicated WebKit container for Ask Axo with its own persistent sign-in store
+/// and no native JS message handlers.
 struct AssistantWebView: NSViewRepresentable {
-  @Binding var phase: BubbleAssistant.Phase
+  @Binding var phase: AskAxoView.Phase
   let bridge: AssistantVoiceBridge
 
   static func configuration() -> WKWebViewConfiguration {
     let configuration = WKWebViewConfiguration()
-    configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "C93E051B-99E6-4305-B67A-160780AE8218")!)
+    configuration.websiteDataStore = WKWebsiteDataStore(
+      forIdentifier: UUID(uuidString: "C93E051B-99E6-4305-B67A-160780AE8218")!
+    )
     return configuration
   }
 
@@ -56,7 +58,7 @@ struct AssistantWebView: NSViewRepresentable {
     let webView = WKWebView(frame: .zero, configuration: Self.configuration())
     bridge.webView = webView
     webView.navigationDelegate = context.coordinator
-    webView.load(URLRequest(url: BubbleAssistant.bubbleURL))
+    webView.load(URLRequest(url: AskAxoView.embeddedURL))
     return webView
   }
 
@@ -69,16 +71,19 @@ struct AssistantWebView: NSViewRepresentable {
   }
 
   @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
-    private var phase: Binding<BubbleAssistant.Phase>
+    private var phase: Binding<AskAxoView.Phase>
     let bridge: AssistantVoiceBridge
 
-    init(phase: Binding<BubbleAssistant.Phase>, bridge: AssistantVoiceBridge) {
+    init(phase: Binding<AskAxoView.Phase>, bridge: AssistantVoiceBridge) {
       self.phase = phase
       self.bridge = bridge
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+    func webView(
+      _ webView: WKWebView,
+      decidePolicyFor action: WKNavigationAction,
+      decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
       let url = action.request.url
       if let frame = action.targetFrame, Self.allowed(url, mainFrame: frame.isMainFrame) {
         decisionHandler(.allow)
@@ -94,8 +99,11 @@ struct AssistantWebView: NSViewRepresentable {
     }
 
     // Recheck the final destination after server-side redirects.
-    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
-                 decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+    func webView(
+      _ webView: WKWebView,
+      decidePolicyFor response: WKNavigationResponse,
+      decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+    ) {
       let status = (response.response as? HTTPURLResponse)?.statusCode ?? 200
       let allowed = Self.allowed(response.response.url, mainFrame: response.isForMainFrame)
         && (!response.isForMainFrame || (status < 400 && response.canShowMIMEType))
@@ -109,7 +117,7 @@ struct AssistantWebView: NSViewRepresentable {
       if !mainFrame && ["about:blank", "about:srcdoc"].contains(url.absoluteString) { return true }
       guard url.scheme == "https", url.port == nil || url.port == 443,
             url.user == nil, url.password == nil else { return false }
-      return url.host == BubbleAssistant.browserURL.host || url.host == "dash.cloudflare.com"
+      return url.host == AskAxoView.browserURL.host || url.host == "dash.cloudflare.com"
         || (!mainFrame && url.host == "challenges.cloudflare.com")
     }
 

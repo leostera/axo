@@ -100,10 +100,7 @@ private struct AxoMenuBarLabel: View {
     Label {
       Text("Axo")
     } icon: {
-      if FloatingAxos.shared.menuBarIconHidden {
-        // Stretched out of shape: the rubber Axo is drawn over the menu bar instead.
-        Image(nsImage: Self.blank)
-      } else if let image = mascot.menuBarImage {
+      if let image = mascot.menuBarImage {
         // A question waits: Axo takes a color until it is answered.
         Image(nsImage: elicitations.questions.isEmpty ? image : AxoMascot.tinted(image, AxoMascot.askingColor))
       } else {
@@ -111,7 +108,6 @@ private struct AxoMenuBarLabel: View {
       }
     }
       .task {
-        FloatingAxos.shared.mark = { [mascot] in mascot.menuBarImage }
         if !didOpenWindow {
           didOpenWindow = true
           if opensSessionsWindow { QuickOpen.shared.show() }
@@ -124,13 +120,6 @@ private struct AxoMenuBarLabel: View {
         openPairingSettings()
       }
   }
-
-  /// Nothing, the icon's size: the item keeps its place while the icon is hidden.
-  private static let blank: NSImage = {
-    let image = NSImage(size: AxoMascot.menuBarSize)
-    image.isTemplate = true
-    return image
-  }()
 
   private func openPairingSettings() {
     settingsSection = .remoteAccess
@@ -184,7 +173,6 @@ private struct AxoMenu: View {
     Button("Ask Axo") { DispatchQueue.main.async { askAxo() } }
     Button("Sessions…  ⌥Space") { showPanel() }
     Button("New Session") { sessions.startSession(named: nil) }
-    Button("Show Axo Bubble") { FloatingAxos.shared.floatBubble() }
     if !sessions.sessions.isEmpty {
       Menu("Open in Ghostty") {
         ForEach(sessions.sessions.prefix(10)) { session in
@@ -193,12 +181,6 @@ private struct AxoMenu: View {
           }
         }
       }
-    }
-
-    // Drag the menu bar icon to pull an Axo out; this, or dropping one back on the icon, puts
-    // them away.
-    if !FloatingAxos.shared.axos.isEmpty {
-      Button(FloatingAxos.shared.axos.count == 1 ? "Put Axo Away" : "Put Axos Away") { FloatingAxos.shared.putAllAway() }
     }
 
     Button("Settings…") {

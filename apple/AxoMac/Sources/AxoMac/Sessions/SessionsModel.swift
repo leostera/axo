@@ -136,14 +136,6 @@ final class SessionsModel {
         in: FileManager.default.homeDirectoryForCurrentUser))
   }
 
-  /// The creation reply may arrive before the catalog event. Both upsert by ID.
-  func createChat() async throws -> SessionID {
-    guard let client else { throw missingClient }
-    let session = try await client.createSession(agent: defaultCodingAgent, like: nil)
-    if catalog.session(for: session.id) == nil { catalog = catalog.upserting(session) }
-    return session.id
-  }
-
   static func newSessionArguments(named name: String?) -> [String] {
     ["axo"] + (name.map { ["--name=\($0)"] } ?? [])
   }

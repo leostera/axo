@@ -145,8 +145,6 @@ let package = Package(
     .target(
       name: "AxoMac",
       dependencies: [
-        "AxoCompanion",
-        "AxoRubber",
         "AxoSquishy",
         "AxoDaemonManager",
         "AxoProtocol",

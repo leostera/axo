@@ -5,14 +5,14 @@ import Foundation
 enum AssistantRecording {
   static func wavBase64(_ samples: [Float]) async -> String {
     guard !samples.isEmpty, !Task.isCancelled else { return "" }
-    let config = BubbleVoiceConfiguration()
+    let config = AssistantSpeechConfiguration.holdToTalk
     let pcm = samples.prefix(config.maxSamples).map { sample -> Int16 in
       let clamped = sample.isFinite ? max(-1, min(1, sample)) : 0
       return Int16((clamped * (clamped < 0 ? 32_768 : 32_767)).rounded()).littleEndian
     }
     guard !Task.isCancelled else { return "" }
     let byteCount = UInt32(pcm.count * 2)
-    let sampleRate = UInt32(BubbleVoiceConfiguration.sampleRate)
+    let sampleRate = UInt32(AssistantSpeechConfiguration.sampleRate)
     var wav = Data(capacity: 44 + Int(byteCount))
     func write<T: FixedWidthInteger>(_ value: T) {
       withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }

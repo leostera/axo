@@ -30,55 +30,144 @@ enum AssistantTalkKey: String, CaseIterable {
   }
 }
 
-/// Only a sustained solo modifier followed by a clean release can send a message.
+/// Recognizes both push-to-talk (sustained solo hold -> clean release) and hands-free open-mic
+/// (clean solo double-tap to start, solo tap to send/stop, Escape or system interrupt to cancel).
 struct AssistantKeyHold {
+  static let doubleTapWindow: Duration = .milliseconds(400)
+
   enum Event: Equatable {
     case flags(code: Int, flags: CGEventFlags)
-    case held, interrupt
+    case held
+    case escape
+    case nonModifierInput
+    case interrupt
   }
 
-  enum Action: Equatable { case arm, disarm, begin, send, cancel }
-  private enum Phase { case idle, pending, listening }
-  private var phase = Phase.idle
+  enum Action: Equatable {
+    case arm
+    case disarm
+    case beginHold
+    case sendHold
+    case cancelHold
+    case toggleOpenMic
+    case sendOpenMic
+    case cancelOpenMic
+  }
 
-  mutating func handle(_ event: Event, key: AssistantTalkKey) -> Action? {
-    if let binding = key.binding {
-      switch event {
-      case .flags(let code, let flags) where code == binding.code:
-        let modifiers = flags.intersection([.maskAlternate, .maskShift, .maskControl, .maskCommand, .maskSecondaryFn])
-        if modifiers == binding.flag && flags.rawValue & UInt64(binding.opposite) == 0 {
-          guard phase == .idle else { return nil }
-          phase = .pending
-          return .arm
-        }
-        if modifiers.isEmpty && phase == .listening {
-          phase = .idle
-          return .send
-        }
-      case .held where phase == .pending:
-        phase = .listening
-        return .begin
-      default: break
+  private enum Phase { case idle, pending, holding }
+  private var phase = Phase.idle
+  private var lastTapRelease: Duration?
+  private var openMicKeyDown = false
+
+  mutating func handle(
+    _ event: Event,
+    key: AssistantTalkKey,
+    at now: Duration = .zero,
+    openMicActive: Bool = false
+  ) -> Action? {
+    guard let binding = key.binding else {
+      let previousPhase = phase
+      phase = .idle
+      lastTapRelease = nil
+      openMicKeyDown = false
+      if openMicActive { return .cancelOpenMic }
+      switch previousPhase {
+      case .idle: return nil
+      case .pending: return .disarm
+      case .holding: return .cancelHold
       }
     }
+
+    if openMicActive {
+      phase = .idle
+      lastTapRelease = nil
+      switch event {
+      case .escape, .interrupt:
+        openMicKeyDown = false
+        return .cancelOpenMic
+      case .nonModifierInput:
+        openMicKeyDown = false
+        return nil
+      case .flags(let code, let flags) where code == binding.code:
+        let modifiers = Self.activeModifiers(from: flags)
+        if modifiers == binding.flag && flags.rawValue & UInt64(binding.opposite) == 0 {
+          openMicKeyDown = true
+          return nil
+        }
+        if modifiers.isEmpty && openMicKeyDown {
+          openMicKeyDown = false
+          return .sendOpenMic
+        }
+        openMicKeyDown = false
+        return nil
+      case .flags:
+        openMicKeyDown = false
+        return nil
+      case .held:
+        return nil
+      }
+    }
+
+    openMicKeyDown = false
+    switch event {
+    case .flags(let code, let flags) where code == binding.code:
+      let modifiers = Self.activeModifiers(from: flags)
+      if modifiers == binding.flag && flags.rawValue & UInt64(binding.opposite) == 0 {
+        guard phase == .idle else { return nil }
+        phase = .pending
+        return .arm
+      }
+      if modifiers.isEmpty {
+        switch phase {
+        case .holding:
+          phase = .idle
+          lastTapRelease = nil
+          return .sendHold
+        case .pending:
+          phase = .idle
+          if let previous = lastTapRelease, now >= previous, now - previous <= Self.doubleTapWindow {
+            lastTapRelease = nil
+            return .toggleOpenMic
+          }
+          lastTapRelease = now
+          return .disarm
+        case .idle:
+          return nil
+        }
+      }
+    case .held:
+      guard phase == .pending else { return nil }
+      phase = .holding
+      lastTapRelease = nil
+      return .beginHold
+    default:
+      break
+    }
+
+    lastTapRelease = nil
     defer { phase = .idle }
     switch phase {
     case .idle: return nil
     case .pending: return .disarm
-    case .listening: return .cancel
+    case .holding: return .cancelHold
     }
+  }
+
+  private static func activeModifiers(from flags: CGEventFlags) -> CGEventFlags {
+    flags.intersection([.maskAlternate, .maskShift, .maskControl, .maskCommand, .maskSecondaryFn])
   }
 }
 
-/// One passive listener for the app lifetime. Only modifier changes identify a key.
-/// A non-modifier press (including Escape) or click simply abandons the gesture.
+/// One passive listener for the app lifetime. Only modifier changes identify the talk key.
+/// A non-modifier press or click abandons a hold gesture; Escape cancels hold or open-mic.
 @MainActor @Observable
 final class AssistantShortcut: NSObject {
   static let shared = AssistantShortcut()
   private(set) var key: AssistantTalkKey
   private(set) var global = false
-  @ObservationIgnored private weak var bubbles: BubbleWindows?
+  @ObservationIgnored private weak var askAxo: AskAxoController?
   @ObservationIgnored private var hold = AssistantKeyHold()
+  @ObservationIgnored private let startInstant = ContinuousClock.now
   @ObservationIgnored private var timer: Task<Void, Never>?
   @ObservationIgnored private var tap: CFMachPort?
   @ObservationIgnored private var localMonitor: Any?
@@ -89,8 +178,8 @@ final class AssistantShortcut: NSObject {
     super.init()
   }
 
-  func install(_ bubbles: BubbleWindows) {
-    self.bubbles = bubbles
+  func install(_ askAxo: AskAxoController) {
+    self.askAxo = askAxo
     refresh()
     let center = NotificationCenter.default
     center.addObserver(self, selector: #selector(refresh), name: NSApplication.didBecomeActiveNotification, object: nil)
@@ -119,13 +208,13 @@ final class AssistantShortcut: NSObject {
   }
 
   @objc private func resigned() {
-    if !global { interrupt() }
+    if !global && !(askAxo?.isOpenMicActive ?? false) { interrupt() }
   }
 
   @objc private func interrupt() { receive(.interrupt) }
 
   @objc private func refresh() {
-    guard bubbles != nil else { return }
+    guard askAxo != nil else { return }
     let enabled = key != .off
     let granted = enabled && CGPreflightListenEventAccess()
     if let tap, !granted || !CFMachPortIsValid(tap) {
@@ -144,10 +233,13 @@ final class AssistantShortcut: NSObject {
         matching: [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
       ) { [weak self] event in
         MainActor.assumeIsolated {
-          if event.type == .flagsChanged {
+          switch event.type {
+          case .flagsChanged:
             self?.receive(.flags(code: Int(event.keyCode), flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))))
-          } else {
-            self?.interrupt()
+          case .keyDown where Int(event.keyCode) == kVK_Escape:
+            self?.receive(.escape)
+          default:
+            self?.receive(.nonModifierInput)
           }
         }
         return event
@@ -167,11 +259,14 @@ final class AssistantShortcut: NSObject {
           case .flagsChanged:
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
             shortcut.receive(.flags(code: code, flags: event.flags))
+          case .keyDown:
+            let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            shortcut.receive(code == kVK_Escape ? .escape : .nonModifierInput)
           case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            shortcut.interrupt()
+            shortcut.receive(.interrupt)
             if let tap = shortcut.tap { CGEvent.tapEnable(tap: tap, enable: true) }
           default:
-            shortcut.interrupt()
+            shortcut.receive(.nonModifierInput)
           }
         }
         return Unmanaged.passUnretained(event)
@@ -183,7 +278,9 @@ final class AssistantShortcut: NSObject {
   }
 
   private func receive(_ event: AssistantKeyHold.Event) {
-    switch hold.handle(event, key: key) {
+    let elapsed = startInstant.duration(to: .now)
+    let openMicActive = askAxo?.isOpenMicActive ?? false
+    switch hold.handle(event, key: key, at: elapsed, openMicActive: openMicActive) {
     case .arm:
       timer = Task { [weak self] in
         // Let normal shortcuts such as Option-Space pass without opening the microphone.
@@ -205,15 +302,27 @@ final class AssistantShortcut: NSObject {
           else { missed = true }
         }
       }
-    case .disarm: timer?.cancel()
-    case .begin: bubbles?.beginAssistantDictation()
-    case .send:
+    case .disarm:
       timer?.cancel()
-      bubbles?.endAssistantDictation()
-    case .cancel:
+    case .beginHold:
+      askAxo?.beginHoldDictation()
+    case .sendHold:
       timer?.cancel()
-      bubbles?.cancelAssistantDictation()
-    case nil: break
+      askAxo?.endHoldDictation()
+    case .cancelHold:
+      timer?.cancel()
+      askAxo?.cancelDictation()
+    case .toggleOpenMic:
+      timer?.cancel()
+      askAxo?.toggleOpenMic()
+    case .sendOpenMic:
+      timer?.cancel()
+      askAxo?.sendOpenMic()
+    case .cancelOpenMic:
+      timer?.cancel()
+      askAxo?.cancelDictation()
+    case nil:
+      break
     }
   }
 }

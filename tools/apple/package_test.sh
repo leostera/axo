@@ -72,6 +72,7 @@ fi
 codesign -d --entitlements - --xml "$app" > "$TEST_TMPDIR/app-entitlements.plist" 2>/dev/null
 check "app microphone entitlement" "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$TEST_TMPDIR/app-entitlements.plist")" true
 /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$plist" >/dev/null
+/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$plist" >/dev/null
 
 # The identifier the registered LaunchAgent was approved with; see sign_mac_app.sh.
 check "axod's signing identifier" "$(codesign -dv "$app/Contents/Helpers/axod" 2>&1 | sed -n 's/^Identifier=//p')" axod

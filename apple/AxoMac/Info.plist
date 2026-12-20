@@ -29,6 +29,8 @@
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Axo listens while you speak a prompt and transcribes it on this Mac. Audio never leaves your Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Axo uses Apple Speech to transcribe your voice prompts on this Mac.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSUserActivityTypes</key>
