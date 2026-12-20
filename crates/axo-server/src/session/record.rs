@@ -68,6 +68,25 @@ pub(crate) fn idle_pi_record(
     }
 }
 
+/// A terminal pane with no process yet: it starts transparently when attached to or written to.
+pub(crate) fn dormant_terminal_record(
+    id: ShellId,
+    pane_id: Option<String>,
+    initial_pwd: PathBuf,
+    attach_socket_path: &Path,
+) -> ShellRecord {
+    ShellRecord {
+        id,
+        pane_id,
+        role: PaneRole::Terminal,
+        process_id: 0,
+        initial_pwd,
+        pty_device: String::new(),
+        attach_socket_path: attach_socket_path.to_path_buf(),
+        availability: Availability::Available,
+    }
+}
+
 /// The Session's status from its panes and its Pi's activity.
 pub(crate) fn status(shells: &[ShellRecord], pi: Option<SessionStatus>) -> SessionStatus {
     if shells
@@ -77,7 +96,7 @@ pub(crate) fn status(shells: &[ShellRecord], pi: Option<SessionStatus>) -> Sessi
         SessionStatus::Unavailable
     } else if shells
         .iter()
-        .any(|shell| shell.availability == Availability::Dormant)
+        .any(|shell| shell.role == PaneRole::Pi && shell.availability == Availability::Dormant)
     {
         // Idle, and ready for a prompt, which starts its Pi.
         SessionStatus::Ready

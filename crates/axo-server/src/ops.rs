@@ -64,13 +64,14 @@ pub(crate) async fn set_layout(core: &Core, id: SessionId, layout: Layout) -> io
         .await?
 }
 
-/// The input of a pane: one of this Mac's Sessions', or a remote pane.
+/// The input of a pane: one of this Mac's Sessions' (waking a dormant terminal transparently),
+/// or a remote pane.
 async fn input(core: &Core, id: SessionId, shell_id: ShellId) -> io::Result<Arc<TerminalInput>> {
     if let Some(input) = core.peers.input(id, shell_id) {
         return Ok(input);
     }
     handle(core, id)?
-        .with(move |session| session.input(shell_id))
+        .with(move |session| session.ensure_input(shell_id))
         .await?
 }
 
@@ -107,7 +108,7 @@ pub(crate) async fn write_text(
     text: TerminalText,
 ) -> io::Result<()> {
     let terminal = handle(core, id)?
-        .with(move |session| session.input(shell_id))
+        .with(move |session| session.ensure_input(shell_id))
         .await??;
     log::info!(
         "event=terminal.write session_id={id} shell_id={} bytes={}",
@@ -121,7 +122,7 @@ pub(crate) async fn write_text(
 }
 
 /// The last `lines` lines of a pane's screen and scrollback as plain text, and whether earlier
-/// lines were left out.
+/// lines were left out. Reading a dormant terminal returns an empty screen without waking it.
 pub(crate) async fn screen(
     core: &Core,
     id: SessionId,
@@ -132,14 +133,14 @@ pub(crate) async fn screen(
         .peers
         .with_pane(Some(id), shell_id, |_, running| Arc::clone(&running.output))
     {
-        Some(output) => output,
+        Some(output) => Some(output),
         None => {
             handle(core, id)?
-                .with(move |session| session.output(shell_id))
+                .with(move |session| session.output_if_running(shell_id))
                 .await??
         }
     };
-    let text = output.screen_text();
+    let text = output.map_or_else(String::new, |output| output.screen_text());
     let (text, truncated) = last_lines(&text, lines);
     Ok(rpc::TerminalScreen {
         text: text.to_owned(),

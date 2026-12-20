@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use axo_agent::AgentEvent;
 use axo_protocol::rpc;
@@ -116,6 +117,25 @@ impl SessionHandle {
     }
 }
 
+/// Metadata for an open companion terminal pane, whether its shell process is currently running
+/// (`Session::panes`) or dormant (no OS PTY allocated yet).
+struct TerminalPane {
+    pane_id: Option<String>,
+    initial_pwd: PathBuf,
+    /// Explicit size requested while dormant; applied when the PTY spawns.
+    pending_size: Option<WindowSize>,
+}
+
+impl TerminalPane {
+    fn new(pane_id: Option<String>, initial_pwd: PathBuf) -> Self {
+        Self {
+            pane_id,
+            initial_pwd,
+            pending_size: None,
+        }
+    }
+}
+
 /// One open Session's state, owned by its task.
 pub(crate) struct Session {
     pub(crate) core: Arc<Core>,
@@ -127,6 +147,9 @@ pub(crate) struct Session {
     row: StoredSessionRow,
     /// Every pane whose process runs.
     panes: BTreeMap<ShellId, Running>,
+    /// Open terminal panes (running or dormant). A terminal absent from `panes` holds no OS PTY
+    /// and spawns transparently on first attach or input.
+    terminals: BTreeMap<ShellId, TerminalPane>,
     /// Its Pi pane, running or not.
     pi: Option<Pi>,
     /// The task ends after this message.
@@ -135,9 +158,9 @@ pub(crate) struct Session {
     quiet: bool,
 }
 
-/// Opens `stored` as a Session: its terminals start now; its Pi starts as `pi` says. With a
-/// `waiter`, the Session appears only once its Pi has started (or failed to), and `waiter` hears
-/// which.
+/// Opens `stored` as a Session: its companion terminals stay dormant until attached to or written
+/// to; its Pi starts as `pi` says. With a `waiter`, the Session appears only once its Pi has
+/// started (or failed to), and `waiter` hears which.
 pub(crate) async fn open(
     core: &Arc<Core>,
     stored: StoredSession,
@@ -161,6 +184,7 @@ pub(crate) async fn open(
         mailbox: sender.downgrade(),
         row,
         panes: BTreeMap::new(),
+        terminals: BTreeMap::new(),
         pi: None,
         ended: false,
         quiet: waiter.is_some(),
@@ -213,27 +237,26 @@ impl Session {
         self.mailbox.clone()
     }
 
-    /// Starts the stored panes: terminals now, Pi as `pi` says. A terminal that cannot start
-    /// (its folder was deleted, say) is archived as if its shell had exited; a Session left with
-    /// no pane is archived.
+    /// Registers the stored panes: companion terminals stay dormant (0 OS PTYs allocated) until
+    /// attached to or written to; Pi starts as `pi` says. A terminal whose folder is gone is
+    /// archived as if its shell had exited; a Session left with no pane is archived.
     async fn restore(&mut self, stored: StoredSession, pi: PiStart, waiter: Option<Waiter>) {
         let mut failed = Vec::new();
         for (shell_id, role, pane_id) in &stored.shell_ids {
             match role {
                 PaneRole::Terminal => {
-                    let size = self.pane_size(*shell_id);
-                    let settings = self.core.settings();
-                    match spawn_shell(&self.core, self.id, &settings.shell_command, &stored.initial_pwd, size) {
-                        Ok(running) => self.install(*shell_id, running),
-                        Err(error) => {
-                            log::warn!(
-                                "event=session.shell_restore_failed session_id={} shell_id={} error_kind={:?} reason={error}",
-                                self.id,
-                                shell_id.get(),
-                                error.kind()
-                            );
-                            failed.push(*shell_id);
-                        }
+                    if stored.initial_pwd.is_dir() {
+                        self.terminals.insert(
+                            *shell_id,
+                            TerminalPane::new(pane_id.clone(), stored.initial_pwd.clone()),
+                        );
+                    } else {
+                        log::warn!(
+                            "event=session.shell_restore_failed session_id={} shell_id={} error_kind=NotFound reason=initial_pwd is not a directory",
+                            self.id,
+                            shell_id.get(),
+                        );
+                        failed.push(*shell_id);
                     }
                 }
                 PaneRole::Pi => match pane_id {
@@ -299,6 +322,7 @@ impl Session {
     /// Every open pane, running or not.
     pub(crate) fn open_shell_ids(&self) -> BTreeSet<ShellId> {
         let mut ids: BTreeSet<ShellId> = self.panes.keys().copied().collect();
+        ids.extend(self.terminals.keys().copied());
         ids.extend(self.pi.as_ref().map(|pi| pi.shell_id));
         ids
     }
@@ -380,6 +404,16 @@ impl Session {
             .iter()
             .map(|(shell_id, running)| running.record(*shell_id, attach))
             .collect();
+        for (shell_id, terminal) in &self.terminals {
+            if !self.panes.contains_key(shell_id) {
+                shells.push(record::dormant_terminal_record(
+                    *shell_id,
+                    terminal.pane_id.clone(),
+                    terminal.initial_pwd.clone(),
+                    attach,
+                ));
+            }
+        }
         if let Some(pi) = &self.pi
             && !self.panes.contains_key(&pi.shell_id)
         {
@@ -485,6 +519,7 @@ impl Session {
         if let Some(pi) = &mut self.pi {
             pi.let_go();
         }
+        self.terminals.clear();
         stop_in_background(std::mem::take(&mut self.panes).into_values().collect());
     }
 
@@ -496,6 +531,7 @@ impl Session {
         if let Some(pi) = &mut self.pi {
             pi.let_go();
         }
+        self.terminals.clear();
         let mut stopping = tokio::task::JoinSet::new();
         for (_, running) in std::mem::take(&mut self.panes) {
             stopping.spawn(running.stop());
@@ -534,6 +570,7 @@ impl Session {
             self.pi_exited().await;
             return;
         }
+        self.terminals.remove(&shell_id);
         let remaining: HashSet<ShellId> = self.open_shell_ids().into_iter().collect();
         if remaining.is_empty() {
             self.close("shell_exited").await;
@@ -577,6 +614,8 @@ impl Session {
             }
         };
         let record = running.record(shell_id, &self.core.attach_socket_path);
+        self.terminals
+            .insert(shell_id, TerminalPane::new(None, self.row.folder.clone()));
         self.install(shell_id, running);
         self.publish();
         self.shell_activity(shell_id, ShellActivity::Started);
@@ -615,6 +654,7 @@ impl Session {
             )
         })
         .await?;
+        self.terminals.remove(&shell_id);
         stop_in_background(self.panes.remove(&shell_id).into_iter().collect());
         self.publish();
         self.shell_activity(shell_id, ShellActivity::Exited);
@@ -692,25 +732,112 @@ impl Session {
         self.panes.get(&shell_id).ok_or_else(|| not_open("shell"))
     }
 
+    /// Spawns a dormant companion terminal pane's shell PTY on demand, preserving its shell ID,
+    /// pane metadata, initial working directory, and any pending resize.
+    fn ensure_terminal_running(&mut self, shell_id: ShellId) -> io::Result<()> {
+        if self.panes.contains_key(&shell_id) {
+            return Ok(());
+        }
+        let Some(terminal) = self.terminals.get(&shell_id) else {
+            return Err(not_open("shell"));
+        };
+        if self.core.is_stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Axod is shutting down",
+            ));
+        }
+        let size = terminal
+            .pending_size
+            .unwrap_or_else(|| self.pane_size(shell_id));
+        let initial_pwd = terminal.initial_pwd.clone();
+        let pane_id = terminal.pane_id.clone();
+        let settings = self.core.settings();
+        let mut running = spawn_shell(
+            &self.core,
+            self.id,
+            &settings.shell_command,
+            &initial_pwd,
+            size,
+        )?;
+        running.pane_id = pane_id;
+        let pid = running.child.id();
+        if let Some(terminal) = self.terminals.get_mut(&shell_id) {
+            terminal.pending_size = None;
+        }
+        self.install(shell_id, running);
+        log::info!(
+            "event=session.terminal_woken session_id={} shell_id={} pid={pid}",
+            self.id,
+            shell_id.get()
+        );
+        self.publish();
+        self.shell_activity(shell_id, ShellActivity::Started);
+        Ok(())
+    }
+
     pub(crate) fn input(&self, shell_id: ShellId) -> io::Result<Arc<TerminalInput>> {
         self.running(shell_id)
             .map(|running| Arc::clone(&running.input))
     }
 
+    /// Input for a pane, transparently waking a dormant terminal pane first.
+    pub(crate) fn ensure_input(&mut self, shell_id: ShellId) -> io::Result<Arc<TerminalInput>> {
+        if !self.panes.contains_key(&shell_id) && self.terminals.contains_key(&shell_id) {
+            self.ensure_terminal_running(shell_id)?;
+        }
+        let running = self
+            .panes
+            .get_mut(&shell_id)
+            .ok_or_else(|| not_open("shell"))?;
+        running.last_activity = Instant::now();
+        Ok(Arc::clone(&running.input))
+    }
+
+    #[cfg(test)]
     pub(crate) fn output(&self, shell_id: ShellId) -> io::Result<Arc<TerminalOutput>> {
         self.running(shell_id)
             .map(|running| Arc::clone(&running.output))
     }
 
-    pub(crate) fn resize(&self, shell_id: ShellId, size: WindowSize) -> io::Result<()> {
-        let running = self.running(shell_id)?;
-        process::resize(&running.master, &running.child, size)
+    /// Output of a running pane, or `Ok(None)` for a dormant terminal pane without waking it.
+    pub(crate) fn output_if_running(
+        &self,
+        shell_id: ShellId,
+    ) -> io::Result<Option<Arc<TerminalOutput>>> {
+        if let Some(running) = self.panes.get(&shell_id) {
+            return Ok(Some(Arc::clone(&running.output)));
+        }
+        if self.terminals.contains_key(&shell_id) {
+            return Ok(None);
+        }
+        Err(not_open("shell"))
+    }
+
+    pub(crate) fn resize(&mut self, shell_id: ShellId, size: WindowSize) -> io::Result<()> {
+        if let Some(running) = self.panes.get_mut(&shell_id) {
+            running.last_activity = Instant::now();
+            return process::resize(&running.master, &running.child, size);
+        }
+        if let Some(terminal) = self.terminals.get_mut(&shell_id) {
+            terminal.pending_size = Some(size);
+            return Ok(());
+        }
+        Err(not_open("shell"))
     }
 
     /// Whether closing the pane would stop something: a Pi in a turn, or a shell running a
-    /// program in the foreground.
+    /// program in the foreground. Dormant terminals are never busy and are not woken.
     pub(crate) fn busy(&self, shell_id: ShellId) -> io::Result<rpc::ShellBusy> {
-        let running = self.running(shell_id)?;
+        let Some(running) = self.panes.get(&shell_id) else {
+            if self.terminals.contains_key(&shell_id) {
+                return Ok(rpc::ShellBusy {
+                    busy: false,
+                    foreground_process: None,
+                });
+            }
+            return Err(not_open("shell"));
+        };
         if running.role == PaneRole::Pi {
             return Ok(rpc::ShellBusy {
                 busy: self.pi.as_ref().is_some_and(Pi::working),
@@ -734,15 +861,19 @@ impl Session {
         })
     }
 
-    /// One more attachment to a pane: a copy of its PTY master, its output, and whether it is
-    /// the first.
+    /// One more attachment to a pane: transparently wakes a dormant terminal pane, then returns
+    /// a copy of its PTY master and its output.
     pub(crate) fn attach(&mut self, shell_id: ShellId) -> io::Result<crate::attachments::Attached> {
+        if !self.panes.contains_key(&shell_id) && self.terminals.contains_key(&shell_id) {
+            self.ensure_terminal_running(shell_id)?;
+        }
         let running = self
             .panes
             .get_mut(&shell_id)
             .ok_or_else(|| not_open("shell"))?;
         let master = running.duplicate_master()?;
         running.attachments += 1;
+        running.last_activity = Instant::now();
         let attached = crate::attachments::Attached {
             master,
             output: Arc::clone(&running.output),
@@ -763,9 +894,44 @@ impl Session {
             return;
         }
         running.attachments = running.attachments.saturating_sub(1);
+        running.last_activity = Instant::now();
         if running.attachments == 0 {
             self.shell_activity(shell_id, ShellActivity::Detached);
         }
+    }
+
+    /// Sleeps any running companion terminal panes that have been untouched past `timeout`, have
+    /// no attached clients, and have neither a foreground command nor any child processes.
+    /// The pane stays open in `self.terminals` (dormant) and wakes transparently on next use.
+    pub(crate) fn sleep_idle_terminals(&mut self, timeout: Duration) -> Vec<ShellId> {
+        let eligible: Vec<ShellId> = self
+            .panes
+            .iter()
+            .filter(|(shell_id, running)| {
+                self.terminals.contains_key(shell_id)
+                    && running.role == PaneRole::Terminal
+                    && is_idle_terminal(running, timeout)
+            })
+            .map(|(shell_id, _)| *shell_id)
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let mut stopped = Vec::with_capacity(eligible.len());
+        for &shell_id in &eligible {
+            if let Some(running) = self.panes.remove(&shell_id) {
+                log::info!(
+                    "event=session.terminal_slept session_id={} shell_id={} pid={}",
+                    self.id,
+                    shell_id.get(),
+                    running.child.id()
+                );
+                stopped.push(running);
+            }
+        }
+        stop_in_background(stopped);
+        self.publish();
+        eligible
     }
 
     /// The Session's folder, as stored.
@@ -792,8 +958,89 @@ impl Session {
     /// How many clients are attached to a pane.
     #[cfg(test)]
     pub(crate) fn attachments(&self, shell_id: ShellId) -> io::Result<usize> {
-        Ok(self.running(shell_id)?.attachments)
+        if let Some(running) = self.panes.get(&shell_id) {
+            return Ok(running.attachments);
+        }
+        if self.terminals.contains_key(&shell_id) {
+            return Ok(0);
+        }
+        Err(not_open("shell"))
     }
+
+    /// Whether a pane currently has a live OS PTY process allocated.
+    #[cfg(test)]
+    pub(crate) fn has_running_pty(&self, shell_id: ShellId) -> bool {
+        self.panes.contains_key(&shell_id)
+    }
+
+    /// How many companion terminal panes currently hold live OS PTYs.
+    #[cfg(test)]
+    pub(crate) fn running_terminal_count(&self) -> usize {
+        self.panes
+            .values()
+            .filter(|running| running.role == PaneRole::Terminal)
+            .count()
+    }
+}
+
+/// Whether `running` is an untouched, unattached shell with no active foreground command and no
+/// child processes. Fails closed on any OS query error so an active shell is never killed.
+fn is_idle_terminal(running: &Running, timeout: Duration) -> bool {
+    if running.attachments > 0 || running.idle_for() < timeout {
+        return false;
+    }
+    let shell_pid = running.child.id() as libc::pid_t;
+    if shell_pid <= 0 {
+        return false;
+    }
+    // SAFETY: `running.master` stays open while the shell is in `self.panes`.
+    let foreground = unsafe { libc::tcgetpgrp(running.master.as_raw_fd()) };
+    if foreground == -1 || foreground != shell_pid {
+        return false;
+    }
+    !has_child_processes(shell_pid)
+}
+
+#[cfg(target_vendor = "apple")]
+fn has_child_processes(pid: libc::pid_t) -> bool {
+    unsafe extern "C" {
+        fn proc_listchildpids(
+            ppid: libc::pid_t,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let mut pids = [0 as libc::pid_t; 1];
+    // SAFETY: `pids` is writable for its byte size; passing a non-null buffer avoids Darwin's
+    // slack-margin estimate and returns exact bytes written (0 iff `pid` has no children).
+    let bytes = unsafe {
+        proc_listchildpids(
+            pid,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    bytes != 0
+}
+
+#[cfg(target_os = "linux")]
+fn has_child_processes(pid: libc::pid_t) -> bool {
+    let tasks = format!("/proc/{pid}/task");
+    let Ok(entries) = std::fs::read_dir(&tasks) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        match std::fs::read_to_string(entry.path().join("children")) {
+            Ok(contents) if contents.trim().is_empty() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+fn has_child_processes(_pid: libc::pid_t) -> bool {
+    true
 }
 
 #[cfg(target_vendor = "apple")]

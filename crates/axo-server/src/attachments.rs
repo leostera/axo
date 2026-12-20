@@ -116,13 +116,26 @@ fn rejection(error: &io::Error) -> attach::Rejection {
     }
 }
 
-/// Finds the pane `shell_id` and registers one more attachment with it: one of this Mac's
-/// Sessions, or a remote pane.
-async fn attach_to(core: &Core, shell_id: ShellId) -> io::Result<Attached> {
+enum AttachError {
+    NotAllowed,
+    Io(io::Error),
+}
+
+/// Finds the pane `shell_id`, verifies `admit` BEFORE waking any dormant terminal PTY, and
+/// registers one more attachment with it: one of this Mac's Sessions, or a remote pane.
+async fn attach_to(
+    core: &Core,
+    shell_id: ShellId,
+    peer: &Peer,
+    admit: Admit,
+) -> Result<Attached, AttachError> {
     if let Some(attached) = core.peers.with_pane(None, shell_id, |session_id, running| {
-        let master = running.duplicate_master()?;
+        if !admit(core, peer, session_id) {
+            return Err(AttachError::NotAllowed);
+        }
+        let master = running.duplicate_master().map_err(AttachError::Io)?;
         running.attachments += 1;
-        Ok::<_, io::Error>(Attached {
+        Ok(Attached {
             master,
             output: Arc::clone(&running.output),
             session_id,
@@ -131,9 +144,15 @@ async fn attach_to(core: &Core, shell_id: ShellId) -> io::Result<Attached> {
     }) {
         return attached;
     }
-    crate::sessions::owner_of(core, None, shell_id)?
+    let owner = crate::sessions::owner_of(core, None, shell_id).map_err(AttachError::Io)?;
+    if !admit(core, peer, owner.id) {
+        return Err(AttachError::NotAllowed);
+    }
+    owner
         .with(move |session| session.attach(shell_id))
-        .await?
+        .await
+        .map_err(AttachError::Io)?
+        .map_err(AttachError::Io)
 }
 
 async fn detach_from(core: &Core, shell_id: ShellId, runtime_id: RuntimeId) {
@@ -188,9 +207,19 @@ async fn serve(core: Arc<Core>, stream: UnixStream, admit: Admit) {
             return;
         }
     };
-    let attached = match attach_to(&core, shell_id).await {
+    let attached = match attach_to(&core, shell_id, &peer, admit).await {
         Ok(attached) => attached,
-        Err(error) => {
+        Err(AttachError::NotAllowed) => {
+            log::warn!(
+                "event=session.attach_rejected shell_id={} reason=not_allowed",
+                shell_id.get()
+            );
+            tokio::task::spawn_blocking(move || {
+                let _ = attach::write_rejection(&mut handshake, attach::Rejection::NotAllowed);
+            });
+            return;
+        }
+        Err(AttachError::Io(error)) => {
             log::warn!(
                 "event=session.attach_rejected shell_id={} error_kind={:?}",
                 shell_id.get(),
@@ -202,17 +231,6 @@ async fn serve(core: Arc<Core>, stream: UnixStream, admit: Admit) {
             return;
         }
     };
-    if !admit(&core, &peer, attached.session_id) {
-        log::warn!(
-            "event=session.attach_rejected shell_id={} reason=not_allowed",
-            shell_id.get()
-        );
-        detach_from(&core, shell_id, attached.runtime_id).await;
-        tokio::task::spawn_blocking(move || {
-            let _ = attach::write_rejection(&mut handshake, attach::Rejection::NotAllowed);
-        });
-        return;
-    }
     let Attached {
         master,
         output,

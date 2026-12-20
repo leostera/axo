@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axo_agent::WriterLock;
 use axo_protocol::{Availability, Event, GridSize, PaneRole, SessionId, ShellId, ShellRecord};
@@ -52,6 +52,8 @@ pub(crate) struct Running {
     pub(crate) input: Arc<TerminalInput>,
     /// Live terminal attachments.
     pub(crate) attachments: usize,
+    /// When this pane was last started, attached/detached, resized, or given input.
+    pub(crate) last_activity: Instant,
     /// A Pi's transcript lock, released only once it has exited.
     _writer_lock: Option<WriterLock>,
 }
@@ -75,8 +77,16 @@ impl Running {
             device: pty.device,
             output: pty.output,
             attachments: 0,
+            last_activity: Instant::now(),
             _writer_lock: writer_lock,
         })
+    }
+
+    /// How long since anything happened on this pane (input, output, resize, attach/detach).
+    pub(crate) fn idle_for(&self) -> Duration {
+        self.last_activity
+            .max(self.output.last_output_at())
+            .elapsed()
     }
 
     /// How long this pane's process gets to exit when stopped, before SIGKILL.

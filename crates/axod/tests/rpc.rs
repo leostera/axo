@@ -1230,10 +1230,20 @@ fn a_created_session_survives_a_restart_and_nothing_replaces_the_last_one() {
     let pi_shell_id = pane_with_role(&session, "pi")["id"].as_i64().unwrap();
     let shell = terminal_shell(&session);
     assert_eq!(shell["initialPwd"], home);
-    assert!(shell["ptyDevice"].as_str().unwrap().starts_with("/dev/"));
+    assert_eq!(
+        shell["processId"].as_u64().unwrap(),
+        0,
+        "companion terminal stays dormant until attached or written to"
+    );
     assert!(server_directory.join("axo.db").exists());
 
     let (_attachment, master) = open_shell(&socket, &session, shell);
+    let woken = active_sessions(&socket);
+    let woken_shell = terminal_shell(&woken[0]);
+    assert!(woken_shell["ptyDevice"].as_str().unwrap().starts_with("/dev/"));
+    let original_process_id = woken_shell["processId"].as_u64().unwrap();
+    assert!(original_process_id > 0);
+    cleanup.track(&woken[0]);
     write_pty(master.as_raw_fd(), b"printf 'AXOD_PTY_E2E_OK\\n'\n");
     assert!(
         stream_contains(&_attachment, b"AXOD_PTY_E2E_OK", READY_WAIT),
@@ -1242,7 +1252,6 @@ fn a_created_session_survives_a_restart_and_nothing_replaces_the_last_one() {
 
     let session_id = session["id"].as_str().unwrap().to_owned();
     let shell_id = shell["id"].as_i64().unwrap();
-    let original_process_id = shell["processId"].as_u64().unwrap();
     let split_shell = rpc_with_params(
         &socket,
         "axo.shell.create",

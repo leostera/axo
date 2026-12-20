@@ -108,8 +108,8 @@ async fn a_stalled_client_is_released_without_blocking_the_shell() {
     fixture.listen();
     let record = fixture.new_session().await;
     let terminal = pane(&record, PaneRole::Terminal);
-    let output = output(&fixture, record.id, terminal).await;
     let _never_read = attach(&fixture, terminal).await;
+    let output = output(&fixture, record.id, terminal).await;
     let chunk = vec![b'x'; 64 * 1024];
     let deadline = Instant::now() + Duration::from_secs(10);
     while output.subscriber_count() > 0 {

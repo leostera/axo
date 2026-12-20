@@ -9,6 +9,7 @@ mod claude;
 mod codex;
 mod idle_pis;
 mod input_key;
+mod lazy_terminals;
 mod lifecycle;
 mod opencode;
 mod peers;

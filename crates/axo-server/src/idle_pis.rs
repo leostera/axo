@@ -6,13 +6,15 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use axo_protocol::SessionId;
+use axo_protocol::{SessionId, ShellId};
 
 use crate::core::Core;
 use crate::settings::IdleLimits;
 
-/// How often axod looks at the idle Pis.
+/// How often axod looks at the idle Pis and idle companion terminals.
 const TICK: Duration = Duration::from_secs(60);
+/// Default time an unattached, idle companion shell stays alive before its PTY is released.
+const DEFAULT_TERMINAL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a Pi must be idle before the limit counts it: a Pi between two prompts of a burst
 /// is not idle.
 const LIMIT_GRACE: Duration = Duration::from_secs(60);
@@ -36,7 +38,7 @@ impl Policy {
     }
 }
 
-/// Looks at the idle Pis every minute until axod stops or goes.
+/// Looks at the idle Pis and idle companion terminals every minute until axod stops or goes.
 pub(crate) async fn run(core: Weak<Core>) {
     loop {
         tokio::time::sleep(TICK).await;
@@ -45,7 +47,47 @@ pub(crate) async fn run(core: Weak<Core>) {
         };
         let policy = Policy::of(core.settings().idle_limits());
         look(&core, policy).await;
+        reap_idle_terminals(&core, terminal_idle_timeout(policy.limits)).await;
     }
+}
+
+pub(crate) fn terminal_idle_timeout(limits: IdleLimits) -> Duration {
+    limits.timeout.unwrap_or(DEFAULT_TERMINAL_IDLE_TIMEOUT)
+}
+
+/// Sleeps unattached, idle companion terminal shells that have no active foreground command or
+/// child processes, releasing their OS PTYs while keeping their pane metadata intact.
+pub(crate) async fn reap_idle_terminals(
+    core: &Arc<Core>,
+    timeout: Duration,
+) -> Vec<(SessionId, ShellId)> {
+    let mut reaping = tokio::task::JoinSet::new();
+    for handle in core.registry.all() {
+        reaping.spawn(async move {
+            let slept = tokio::time::timeout(
+                ANSWER_WAIT,
+                handle.with(move |session| session.sleep_idle_terminals(timeout)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            slept
+                .into_iter()
+                .map(|shell_id| (handle.id, shell_id))
+                .collect::<Vec<_>>()
+        });
+    }
+    let mut reaped = Vec::new();
+    while let Some(answer) = reaping.join_next().await {
+        if let Ok(panes) = answer {
+            reaped.extend(panes);
+        }
+    }
+    if !reaped.is_empty() {
+        log::info!("event=idle_terminals.slept count={}", reaped.len());
+    }
+    reaped
 }
 
 /// Puts to sleep the idle Pis `policy` chooses; the Sessions it asked.

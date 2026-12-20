@@ -246,11 +246,19 @@ async fn a_terminal_whose_program_exits_leaves_the_session_at_once() {
     let fixture = Fixture::new().await;
     let record = fixture.new_session().await;
     let terminal = pane(&record, PaneRole::Terminal);
+    // Wake the lazy companion terminal first so it has a live shell process to kill.
+    crate::ops::write_text(
+        &fixture.core,
+        record.id,
+        terminal,
+        axo_protocol::rpc::TerminalText::try_from("\n".to_owned()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let terminal_pid = pid(&fixture.listed(record.id).unwrap(), PaneRole::Terminal);
+    assert!(terminal_pid > 1, "woken terminal must have a real PID");
     // SAFETY: kills the stand-in shell this test's core started.
-    assert_eq!(
-        unsafe { libc::kill(pid(&record, PaneRole::Terminal), libc::SIGKILL) },
-        0
-    );
+    assert_eq!(unsafe { libc::kill(terminal_pid, libc::SIGKILL) }, 0);
     fixture
         .until("the terminal to leave its Session", || {
             fixture
@@ -308,6 +316,22 @@ async fn a_pane_runs_on_a_real_pty_whose_master_axod_alone_keeps() {
     let fixture = Fixture::new().await;
     let record = fixture.new_session().await;
     let terminal = pane(&record, PaneRole::Terminal);
+    // Companion terminal starts dormant with no PTY allocated until woken.
+    assert!(
+        !sessions::handle(&fixture.core, record.id)
+            .unwrap()
+            .with(move |session| session.has_running_pty(terminal))
+            .await
+            .unwrap()
+    );
+    crate::ops::write_text(
+        &fixture.core,
+        record.id,
+        terminal,
+        axo_protocol::rpc::TerminalText::try_from("\n".to_owned()).unwrap(),
+    )
+    .await
+    .unwrap();
     let (close_on_exec, device) = sessions::handle(&fixture.core, record.id)
         .unwrap()
         .with(move |session| session.pty(terminal))

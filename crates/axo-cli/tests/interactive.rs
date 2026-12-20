@@ -522,6 +522,7 @@ fn bare_axo_creates_once_in_cwd_and_detach_reattaches_the_same_live_agent() {
         std::path::Path::new(session["folder"].as_str().unwrap()),
         folder.canonicalize().unwrap()
     );
+    daemon.wait_for_pi(session);
     terminal.send(b"raw-cli-\x03\xff\x1b[A");
     terminal.sees(b"raw-cli-\x03\xff\x1b[A");
     terminal.send(b"\r\nreplay-marker\r\n");

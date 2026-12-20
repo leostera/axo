@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axo_managed_agents::{Principal, check_visible};
-use axo_protocol::{PaneRole, SessionRecord, ShellRecord};
+use axo_protocol::{Availability, PaneRole, SessionRecord, ShellRecord};
 use axo_protocol::rpc::TerminalText;
 use axo_protocol::timers::{AfterMillis, Delivery, IntervalMillis, TimerId, Timing};
 use axo_protocol::{SessionId, ShellId, new_uuid_v4};
@@ -430,6 +430,10 @@ fn parse_terminal_id(raw: &str) -> Result<(SessionId, ShellId), ProtocolError> {
     Ok((sid, shell_id))
 }
 
+fn shell_is_open_terminal(shell: &ShellRecord) -> bool {
+    shell.process_id > 0 || shell.availability == Availability::Available
+}
+
 fn shell_to_terminal_json(
     session: &SessionRecord,
     shell: &ShellRecord,
@@ -439,7 +443,7 @@ fn shell_to_terminal_json(
 ) -> Value {
     let created_at = format_rfc3339(session.created_at.saturating_mul(1000) as i64);
     let updated_at = now_rfc3339();
-    let status = if shell.process_id > 0 {
+    let status = if shell_is_open_terminal(shell) {
         "running"
     } else {
         "exited"
@@ -546,7 +550,7 @@ async fn dispatch_terminals(
                     if shell.role != PaneRole::Terminal {
                         continue;
                     }
-                    if !include_exited && shell.process_id == 0 {
+                    if !include_exited && !shell_is_open_terminal(shell) {
                         continue;
                     }
                     terminals.push(shell_to_terminal_json(session, shell, writable, 80, 24));
@@ -684,7 +688,7 @@ async fn dispatch_terminals(
                 .into_iter()
                 .find(|s| s.id == sid)
                 .and_then(|s| s.shells.into_iter().find(|sh| sh.id == shell_id))
-                .is_some_and(|sh| sh.process_id > 0);
+                .is_some_and(|sh| shell_is_open_terminal(&sh));
             let seq = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
