@@ -83,6 +83,27 @@ export const MANAGED_AGENTS_TOOL_SPECS = {
     description: "Archive or permanently delete a managed agent.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   },
+  agents_supervise: {
+    input: TOOLS.agents_supervise.input,
+    output: TOOLS.agents_supervise.output,
+    description: "Register or update a durable supervision link so a supervisor agent receives lifecycle signals from a worker agent.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    optional: true,
+  },
+  agents_unsupervise: {
+    input: TOOLS.agents_unsupervise.input,
+    output: TOOLS.agents_unsupervise.output,
+    description: "Remove a supervision link by supervisionId or (supervisor, worker) pair.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    optional: true,
+  },
+  agents_supervisions: {
+    input: TOOLS.agents_supervisions.input,
+    output: TOOLS.agents_supervisions.output,
+    description: "Inspect active supervision links, optionally filtered by supervisor or worker.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    optional: true,
+  },
 } as const satisfies ToolSpecMap;
 
 export type ManagedAgentsBackend = ExtensionBackend<typeof MANAGED_AGENTS_TOOL_SPECS>;
@@ -133,5 +154,11 @@ export function createManagedAgentsClient(client: Client) {
       base.call("agents_cancel", input),
     delete: (input: Parameters<typeof base.call<"agents_delete">>[1]) =>
       base.call("agents_delete", input),
+    supervise: (input: Parameters<typeof base.call<"agents_supervise">>[1]) =>
+      base.call("agents_supervise", input),
+    unsupervise: (input: Parameters<typeof base.call<"agents_unsupervise">>[1]) =>
+      base.call("agents_unsupervise", input),
+    supervisions: (input: Parameters<typeof base.call<"agents_supervisions">>[1] = {}) =>
+      base.call("agents_supervisions", input),
   };
 }

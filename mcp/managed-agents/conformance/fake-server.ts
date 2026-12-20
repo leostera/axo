@@ -16,11 +16,11 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import {
   buildJsonSchema,
+  CORE_TOOL_NAMES,
   ERROR_RETRY_BY_CODE,
   EXTENSION_ID,
   LIMITS,
   TOOLS,
-  TOOL_NAMES,
   type Agent,
   type Delivery,
   type ErrorCode,
@@ -275,7 +275,7 @@ export class FakeManagedAgentsServer {
 
     if (method === "tools/list") {
       return {
-        tools: TOOL_NAMES.map((name) => ({
+        tools: CORE_TOOL_NAMES.map((name) => ({
           name,
           description: `Managed agents tool: ${name}`,
           inputSchema: this.jsonSchemaDefs[`${name}.input`],

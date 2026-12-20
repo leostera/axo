@@ -85,6 +85,7 @@ export const ExtensionSettingsSchema = z
     delete: z.array(DeleteModeSchema).min(1),
     history: z.array(z.string().min(1)).min(1),
     offlineQueue: z.boolean().optional(),
+    supervision: z.boolean().optional(),
   })
   .refine((settings) => settings.history.includes("messages"), {
     message: 'history must include "messages"',
@@ -193,6 +194,31 @@ export const HistoryItemSchema = z.object({
 });
 export type HistoryItem = z.infer<typeof HistoryItemSchema>;
 
+export const SupervisionEventSchema = z.enum(["completed", "blocked", "failed"]);
+export type SupervisionEvent = z.infer<typeof SupervisionEventSchema>;
+
+export const DEFAULT_SUPERVISION_EVENTS: readonly SupervisionEvent[] = [
+  "completed",
+  "blocked",
+  "failed",
+];
+
+export const SupervisionDeliverySchema = z.enum(["followUp", "steer"]);
+export type SupervisionDelivery = z.infer<typeof SupervisionDeliverySchema>;
+
+export const SupervisionSchema = z.object({
+  id: IdSchema,
+  supervisor: IdSchema,
+  worker: IdSchema,
+  on: z.array(SupervisionEventSchema).min(1),
+  delivery: SupervisionDeliverySchema,
+  once: z.boolean(),
+  createdAt: TimestampSchema,
+  updatedAt: TimestampSchema,
+  _meta: MetaSchema.optional(),
+});
+export type Supervision = z.infer<typeof SupervisionSchema>;
+
 // ─── §12 Errors ─────────────────────────────────────────────────────────────
 
 export const ErrorRetrySchema = z.enum(["safe", "unknown", "never"]);
@@ -267,10 +293,15 @@ export const AgentsCreateInputSchema = z.object({
   model: z.string().min(1).optional(),
   instructions: z.string().max(LIMITS.instructionsMaxLength).optional(),
   workspace: z.string().min(1).optional(),
+  supervisor: IdSchema.optional(),
+  superviseOn: z.array(SupervisionEventSchema).min(1).optional(),
+  superviseDelivery: SupervisionDeliverySchema.optional(),
+  superviseOnce: z.boolean().optional(),
 });
 export const AgentsCreateOutputSchema = z.object({
   agent: AgentSchema,
   created: z.boolean(),
+  supervision: SupervisionSchema.optional(),
 });
 
 export const AgentsPromptInputSchema = z.object({
@@ -321,6 +352,50 @@ export const AgentsDeleteInputSchema = z.object({
 });
 export const AgentsDeleteOutputSchema = z.object({
   agent: AgentSchema.optional(),
+});
+
+export const AgentsSuperviseInputSchema = z
+  .object({
+    supervisor: IdSchema,
+    worker: IdSchema,
+    on: z.array(SupervisionEventSchema).min(1).optional(),
+    delivery: SupervisionDeliverySchema.optional(),
+    once: z.boolean().optional(),
+  })
+  .refine((v) => v.supervisor !== v.worker, {
+    message: "supervisor and worker must be distinct agents",
+    path: ["worker"],
+  });
+export const AgentsSuperviseOutputSchema = z.object({
+  supervision: SupervisionSchema,
+  created: z.boolean(),
+});
+
+export const AgentsUnsuperviseInputSchema = z
+  .object({
+    supervisionId: IdSchema.optional(),
+    supervisor: IdSchema.optional(),
+    worker: IdSchema.optional(),
+  })
+  .refine(
+    (v) =>
+      v.supervisionId !== undefined ||
+      (v.supervisor !== undefined && v.worker !== undefined),
+    {
+      message: "provide supervisionId, or both supervisor and worker",
+    },
+  );
+export const AgentsUnsuperviseOutputSchema = z.object({
+  removed: z.boolean(),
+  supervisionId: IdSchema.optional(),
+});
+
+export const AgentsSupervisionsInputSchema = z.object({
+  supervisor: IdSchema.optional(),
+  worker: IdSchema.optional(),
+});
+export const AgentsSupervisionsOutputSchema = z.object({
+  supervisions: z.array(SupervisionSchema),
 });
 
 export const TOOLS = {
@@ -380,7 +455,45 @@ export const TOOLS = {
     readOnly: false,
     destructive: true,
   },
+  agents_supervise: {
+    name: "agents_supervise",
+    input: AgentsSuperviseInputSchema,
+    output: AgentsSuperviseOutputSchema,
+    readOnly: false,
+    destructive: false,
+  },
+  agents_unsupervise: {
+    name: "agents_unsupervise",
+    input: AgentsUnsuperviseInputSchema,
+    output: AgentsUnsuperviseOutputSchema,
+    readOnly: false,
+    destructive: false,
+  },
+  agents_supervisions: {
+    name: "agents_supervisions",
+    input: AgentsSupervisionsInputSchema,
+    output: AgentsSupervisionsOutputSchema,
+    readOnly: true,
+    destructive: false,
+  },
 } as const;
+
+export const CORE_TOOL_NAMES = [
+  "agents_list",
+  "agents_get",
+  "agents_create",
+  "agents_prompt",
+  "agents_submission",
+  "agents_history",
+  "agents_cancel",
+  "agents_delete",
+] as const;
+
+export const SUPERVISION_TOOL_NAMES = [
+  "agents_supervise",
+  "agents_unsupervise",
+  "agents_supervisions",
+] as const;
 
 export type ToolName = keyof typeof TOOLS;
 export const TOOL_NAMES = Object.keys(TOOLS) as ToolName[];
@@ -419,6 +532,8 @@ export function buildJsonSchema(): Record<string, unknown> {
           workspaces: WorkspacesModeSchema.optional(),
           delete: z.array(DeleteModeSchema).min(1),
           history: z.array(z.string().min(1)).min(1),
+          offlineQueue: z.boolean().optional(),
+          supervision: z.boolean().optional(),
         }),
       ),
       properties: {
@@ -430,6 +545,8 @@ export function buildJsonSchema(): Record<string, unknown> {
               workspaces: WorkspacesModeSchema.optional(),
               delete: z.array(DeleteModeSchema).min(1),
               history: z.array(z.string().min(1)).min(1),
+              offlineQueue: z.boolean().optional(),
+              supervision: z.boolean().optional(),
             }),
           ).properties as Record<string, unknown>
         ),
@@ -447,6 +564,9 @@ export function buildJsonSchema(): Record<string, unknown> {
     Submission: toDef(SubmissionSchema),
     HistoryItemKind: toDef(HistoryItemKindSchema),
     HistoryItem: toDef(HistoryItemSchema),
+    SupervisionEvent: toDef(SupervisionEventSchema),
+    SupervisionDelivery: toDef(SupervisionDeliverySchema),
+    Supervision: toDef(SupervisionSchema),
     ErrorRetry: toDef(ErrorRetrySchema),
     ErrorCode: toDef(ErrorCodeSchema),
     ToolError: toDef(ToolErrorSchema),

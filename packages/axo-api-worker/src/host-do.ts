@@ -62,11 +62,24 @@ import { sessionDOName, type SessionBinding, type SessionHead } from "./session-
 import { recordApiEvent } from "./observability";
 import {
   drainHostInbox,
+  enqueueOfflinePrompt,
   hasKeystone,
   isPermanentRefusalCode,
   type DrainSendOutcome,
   type InboxSubmissionRecord,
 } from "./mcp/inbox";
+import type { WorkerSupervisionsRoute } from "./auth/account-manager";
+import type { SupervisionDelivery, SupervisionEvent } from "./supervision-store";
+import {
+  SUPERVISION_NOTIFY_CLIENT_ID,
+  extractAssistantTextSnippet,
+  extractQuestionProgressDetail,
+  formatSupervisionSignal,
+  formatWorkerLabel,
+  supervisionRequestId,
+  type TerminalAssistantOutcome,
+  type WorkerLifecycleSignal,
+} from "./supervision-signals";
 import { addColumns, migrate, type SchemaStep } from "./schema";
 import { DIRECT_CLIENT_ROLE, HostClients, isDirectClient } from "./host-clients";
 import { withoutWorkspace } from "./stored-metadata";
@@ -165,6 +178,8 @@ type AccountStub = ShareAccount & BranchDirectory & {
   appsCall(call: AppsCall): Promise<HostCommandOutcome>;
   clientHosts(): Promise<Array<{ hostId: string; hostGeneration: string }>>;
   confirmSignIn(signIn: SignIn, now: number, onHost?: string): Promise<boolean>;
+  supervisionsForWorker(worker: { hostId: string; sessionId: string }): Promise<WorkerSupervisionsRoute | null>;
+  supervisionConsumeOnce(supervisionId: string): Promise<boolean>;
 };
 
 /** The HostDO's schema, one step per change (RFD0032, Release P). */
@@ -260,6 +275,11 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
     sql.exec("CREATE TABLE IF NOT EXISTS branch_versions (session_id TEXT PRIMARY KEY)");
   },
   ElicitationHistoryStore.migrate,
+  (sql) => {
+    // Persistent dedup keys for OTP supervision signals dispatched from this host's workers.
+    sql.exec(`CREATE TABLE IF NOT EXISTS supervision_dispatched (
+      dedup_key TEXT PRIMARY KEY, dispatched_at INTEGER NOT NULL)`);
+  },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -310,6 +330,14 @@ export class AxoHostDO extends AxoHostRelay {
   private readonly activeToolCalls = new Map<string, Set<string>>();
   /** Sessions whose latest committed live turn is mid-tool-loop (awaiting tool results or follow-up reply). */
   private readonly activeTurns = new Set<string>();
+  /** Sessions that performed live work while `starting` or `working`; cleared once settled or offline. */
+  private readonly workedSinceStart = new Set<string>();
+  /** Latest live terminal assistant record per session; cleared when a new turn begins. */
+  private readonly lastLiveAssistant = new Map<string, TerminalAssistantOutcome>();
+  /** In-flight worker event keys to avoid duplicate concurrent supervision lookups. */
+  private readonly inFlightSupervisionEvents = new Set<string>();
+  /** Coalesce timers for bare `working -> needsAttention` transitions without a remote elicitation yet. */
+  private readonly pendingAttentionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Slots changed since they were last saved, as `[sessionId, slot]`, keyed by both. */
   private readonly unsavedProgress = new Map<string, [string, string]>();
   private progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -477,10 +505,18 @@ export class AxoHostDO extends AxoHostRelay {
 
   protected override presenceChanged(hostGeneration: string, status: "online" | "offline"): void {
     if (status === "offline") {
+      const working = this.liveWorkingSessions();
       this.forgetActivity();
       for (const elicitation of this.pendingElicitations())
         this.queue({ kind: "elicitationResolved", resolved: { id: elicitation.id, sessionId: elicitation.sessionId, action: "cancel" } });
       this.ctx.storage.sql.exec("DELETE FROM pending_elicitations");
+      for (const sessionId of working) {
+        this.scheduleSupervisionSignal(sessionId, {
+          kind: "failed",
+          eventKey: `offline:${sessionId}:${hostGeneration}`,
+          detail: "Host disconnected while agent was working.",
+        });
+      }
     }
     this.queue({ kind: "presence", online: status === "online", hostGeneration }, true);
   }
@@ -532,6 +568,9 @@ export class AxoHostDO extends AxoHostRelay {
         return true;
       }
       const before = this.effectiveStatus(sessionId);
+      if (snapshot !== null && snapshot !== undefined && slot !== "question") {
+        this.workedSinceStart.add(sessionId);
+      }
       this.setProgress(sessionId, slot, snapshot ?? null);
       this.queue({ kind: "progress", sessionId, slot, snapshot: snapshot ?? null });
       if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
@@ -540,10 +579,22 @@ export class AxoHostDO extends AxoHostRelay {
     if (call.method === ELICITATION_METHODS.requested) {
       const parsed = elicitationSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
-      if (!this.rememberElicitation(parsed.data)) return true;
+      const remembered = this.rememberElicitation(parsed.data);
+      if (remembered === "rejected") return true;
       await this.schedule();
       recordApiEvent({ event: "elicitation_requested", kind: parsed.data.kind });
       this.queue({ kind: "elicitationRequested", elicitation: parsed.data }, true);
+      if (remembered === "added" && parsed.data.expiresAt > Date.now()) {
+        this.cancelPendingAttentionTimer(parsed.data.sessionId);
+        this.scheduleSupervisionSignal(parsed.data.sessionId, {
+          kind: "blocked",
+          eventKey: `elicitation:${parsed.data.sessionId}:${parsed.data.id}`,
+          elicitationId: parsed.data.id,
+          elicitationKind: parsed.data.kind,
+          title: parsed.data.title ?? null,
+          message: parsed.data.message,
+        });
+      }
       return true;
     }
     if (call.method === "axo.elicitation.formAnswer") {
@@ -560,6 +611,7 @@ export class AxoHostDO extends AxoHostRelay {
       const pending = this.pendingElicitations().find(question => question.id === parsed.data.id);
       const identity = this.identity();
       if (pending && pending.sessionId !== parsed.data.sessionId) return true;
+      this.cancelPendingAttentionTimer(parsed.data.sessionId);
       this.ctx.storage.transactionSync(() => {
         this.history.settled(parsed.data);
         if (pending && identity) {
@@ -583,6 +635,8 @@ export class AxoHostDO extends AxoHostRelay {
       const { sessionId, status, at } = parsed.data;
       const previousAt = this.statusUpdatedAt.get(sessionId);
       if (previousAt !== undefined && at < previousAt) return true;
+      const before = this.effectiveStatus(sessionId);
+      const hadWork = before === "working" || (before === "starting" && this.workedSinceStart.has(sessionId));
       this.statusUpdatedAt.set(sessionId, at);
       this.statuses.set(sessionId, status);
       this.ctx.storage.sql.exec(`INSERT INTO session_statuses (session_id, status) VALUES (?, ?)
@@ -595,6 +649,7 @@ export class AxoHostDO extends AxoHostRelay {
       const row = this.indexRow(sessionId);
       if (row) this.queue({ kind: "session", session: this.clientSession(row) });
       this.queues.status(sessionId, status);
+      this.handleSupervisionStatusTransition(sessionId, before, status, hadWork, at);
       return true;
     }
     return false;
@@ -720,9 +775,15 @@ export class AxoHostDO extends AxoHostRelay {
     // The records it just committed go to protocol 3's sockets from here, with no read
     // (pushFromAppend). Those sends happen before the first await; axod's answer waits for no read.
     const committed = committedRecords(input.data, result.count, result.added);
-    this.noteCommittedActivity(sessionId, committed);
+    const liveTerminal = this.noteCommittedActivity(sessionId, result.epoch, committed);
     this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
-    if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
+    const after = this.effectiveStatus(sessionId);
+    if (before !== after) this.queueSession(sessionId);
+    if (before === "working" && after === "ready" && liveTerminal) {
+      this.lastLiveAssistant.delete(sessionId);
+      this.workedSinceStart.delete(sessionId);
+      this.notifyWorkerTurnSettled(sessionId, liveTerminal);
+    }
     this.queues.committed(sessionId, committed);
     void this.clients.committed(sessionId, result.epoch, committed).catch(() => undefined);
     return { outcome: "committed", epoch: result.epoch, count: result.count, chain: result.chain, ...(result.stored === undefined ? {} : { stored: result.stored }) };
@@ -751,6 +812,9 @@ export class AxoHostDO extends AxoHostRelay {
     const before = this.effectiveStatus(sessionId);
     this.activeToolCalls.delete(sessionId);
     this.activeTurns.delete(sessionId);
+    this.workedSinceStart.delete(sessionId);
+    this.lastLiveAssistant.delete(sessionId);
+    this.cancelPendingAttentionTimer(sessionId);
     if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
     // This HostDO made the cut, so protocol 3's sockets learn where with no read.
     this.clients.cut(sessionId, result.epoch, keep);
@@ -825,6 +889,16 @@ export class AxoHostDO extends AxoHostRelay {
     const { metadata } = this.clientSession(row);
     if (metadata.archived) return "archived";
     return metadata.hasAgent ? "active" : "unavailable";
+  }
+
+  /** Authoritative check for whether an agent exists on this host and is not archived. */
+  supervisionAgentState(sessionId: string): "active" | "archived" | "unknown" {
+    if (this.branches.archived(sessionId)) return "archived";
+    const row = this.indexRow(sessionId);
+    if (!row) return (this.recentCreations.get(sessionId) ?? 0) > Date.now() ? "active" : "unknown";
+    const { metadata } = this.clientSession(row);
+    if (metadata.archived) return "archived";
+    return "active";
   }
 
   /** A single index lookup per host, independent of its online presence. */
@@ -1315,11 +1389,313 @@ export class AxoHostDO extends AxoHostRelay {
     this.statusUpdatedAt.clear();
     this.activeToolCalls.clear();
     this.activeTurns.clear();
+    this.workedSinceStart.clear();
+    this.lastLiveAssistant.clear();
+    for (const timer of this.pendingAttentionTimers.values()) clearTimeout(timer);
+    this.pendingAttentionTimers.clear();
     this.unsavedProgress.clear();
     if (this.progressSaveTimer) clearTimeout(this.progressSaveTimer);
     this.progressSaveTimer = null;
     this.ctx.storage.sql.exec("DELETE FROM progress_slots");
     this.ctx.storage.sql.exec("DELETE FROM session_statuses");
+  }
+
+  private liveWorkingSessions(): string[] {
+    const candidates = new Set<string>([
+      ...this.statuses.keys(),
+      ...this.progress.keys(),
+      ...this.activeTurns,
+      ...this.activeToolCalls.keys(),
+    ]);
+    const working: string[] = [];
+    for (const sessionId of candidates) {
+      if (this.effectiveStatus(sessionId) === "working") working.push(sessionId);
+    }
+    return working;
+  }
+
+  private cancelPendingAttentionTimer(sessionId: string): void {
+    const timer = this.pendingAttentionTimers.get(sessionId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.pendingAttentionTimers.delete(sessionId);
+  }
+
+  private handleSupervisionStatusTransition(
+    sessionId: string,
+    before: SessionStatus | null,
+    status: SessionStatus,
+    hadWork: boolean,
+    at: number,
+  ): void {
+    if (status === "working") {
+      this.workedSinceStart.add(sessionId);
+      this.cancelPendingAttentionTimer(sessionId);
+      if (before !== "working") this.lastLiveAssistant.delete(sessionId);
+      return;
+    }
+    if (status === "ready") {
+      this.cancelPendingAttentionTimer(sessionId);
+      const outcome = this.lastLiveAssistant.get(sessionId) ?? null;
+      this.lastLiveAssistant.delete(sessionId);
+      this.workedSinceStart.delete(sessionId);
+      if (hadWork) this.notifyWorkerTurnSettled(sessionId, outcome, at);
+      return;
+    }
+    if (status === "unavailable") {
+      this.cancelPendingAttentionTimer(sessionId);
+      const outcome = this.lastLiveAssistant.get(sessionId) ?? null;
+      this.lastLiveAssistant.delete(sessionId);
+      this.workedSinceStart.delete(sessionId);
+      if (!hadWork) return;
+      const row = this.indexRow(sessionId);
+      const eventKey = `unavailable:${sessionId}:e${row?.epoch ?? 0}:c${row?.head ?? 0}:at${at}`;
+      this.scheduleSupervisionSignal(sessionId, {
+        kind: "failed",
+        eventKey,
+        detail: "Agent became unavailable while working.",
+        errorMessage: outcome?.stopReason === "error" ? outcome.errorMessage : null,
+        snippet: outcome?.snippet ?? null,
+      });
+      return;
+    }
+    if (status === "needsAttention" && hadWork) {
+      if (this.pendingElicitations().some((request) => request.sessionId === sessionId)) return;
+      const question = this.progress.get(sessionId)?.get("question");
+      if (question !== undefined) {
+        const detail = extractQuestionProgressDetail(question);
+        this.scheduleSupervisionSignal(sessionId, {
+          kind: "blocked",
+          eventKey: `attention:${sessionId}:at${at}`,
+          title: detail.title,
+          message: detail.message,
+        });
+        return;
+      }
+      // Coalesce briefly so a back-to-back `axo.elicitation.requested` carries the rich prompt instead of double-signalling.
+      this.cancelPendingAttentionTimer(sessionId);
+      const timer = setTimeout(() => {
+        this.pendingAttentionTimers.delete(sessionId);
+        if (this.statuses.get(sessionId) !== "needsAttention") return;
+        if (this.pendingElicitations().some((request) => request.sessionId === sessionId)) return;
+        const latestQuestion = this.progress.get(sessionId)?.get("question");
+        const detail = latestQuestion !== undefined ? extractQuestionProgressDetail(latestQuestion) : { title: null, message: null };
+        this.scheduleSupervisionSignal(sessionId, {
+          kind: "blocked",
+          eventKey: `attention:${sessionId}:at${at}`,
+          title: detail.title,
+          message: detail.message,
+        });
+      }, 100);
+      this.pendingAttentionTimers.set(sessionId, timer);
+    }
+  }
+
+  private notifyWorkerTurnSettled(sessionId: string, outcome: TerminalAssistantOutcome | null, statusAt?: number): void {
+    const row = this.indexRow(sessionId);
+    const epoch = outcome?.epoch ?? row?.epoch ?? 0;
+    const head = outcome?.cursor ?? row?.head ?? 0;
+    const eventKey = head > 0
+      ? `settled:${sessionId}:e${epoch}:c${head}`
+      : `settled:${sessionId}:e0:c0:at${statusAt ?? Date.now()}`;
+    if (outcome?.stopReason === "error") {
+      this.scheduleSupervisionSignal(sessionId, {
+        kind: "failed",
+        eventKey,
+        detail: "Turn ended with an error.",
+        errorMessage: outcome.errorMessage ?? "Turn ended with an error.",
+        snippet: outcome.snippet,
+      });
+      return;
+    }
+    if (outcome?.stopReason === "aborted") {
+      this.scheduleSupervisionSignal(sessionId, {
+        kind: "failed",
+        eventKey,
+        detail: "Turn was aborted.",
+        snippet: outcome.snippet,
+      });
+      return;
+    }
+    this.scheduleSupervisionSignal(sessionId, {
+      kind: "completed",
+      eventKey,
+      snippet: outcome?.snippet ?? null,
+    });
+  }
+
+  private claimSupervisionDispatch(dedupKey: string): boolean {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    const inserted = sql.exec(
+      "INSERT OR IGNORE INTO supervision_dispatched (dedup_key, dispatched_at) VALUES (?, ?)",
+      dedupKey, now,
+    );
+    if (!inserted.rowsWritten) return false;
+    sql.exec("DELETE FROM supervision_dispatched WHERE dispatched_at < ?", now - 24 * 60 * 60_000);
+    sql.exec(`DELETE FROM supervision_dispatched WHERE dedup_key IN (
+      SELECT dedup_key FROM supervision_dispatched ORDER BY dispatched_at DESC LIMIT -1 OFFSET 1000)`);
+    return true;
+  }
+
+  private scheduleSupervisionSignal(sessionId: string, event: WorkerLifecycleSignal): void {
+    if (!this.identity()) return;
+    if (this.branches.archived(sessionId)) return;
+    const row = this.indexRow(sessionId);
+    if (row && this.clientSession(row).metadata.archived && event.kind !== "failed") return;
+    const flightKey = `${sessionId}:${event.eventKey}`;
+    if (this.inFlightSupervisionEvents.has(flightKey)) return;
+    this.inFlightSupervisionEvents.add(flightKey);
+    this.ctx.waitUntil(this.dispatchSupervisionSignals(sessionId, event, flightKey));
+  }
+
+  private async dispatchSupervisionSignals(
+    sessionId: string,
+    event: WorkerLifecycleSignal,
+    flightKey: string,
+  ): Promise<void> {
+    try {
+      const identity = this.identity();
+      if (!identity) return;
+      const route = await this.account().supervisionsForWorker({ hostId: identity.host_id, sessionId }).catch(() => null);
+      if (!route || route.supervisions.length === 0) return;
+
+      const matching = route.supervisions.filter(
+        (sup) =>
+          sup.on.includes(event.kind) &&
+          !(sup.supervisor.hostId === identity.host_id && sup.supervisor.sessionId === sessionId),
+      );
+      if (matching.length === 0) return;
+
+      const row = this.indexRow(sessionId);
+      let metadata: SessionMetadata | null = null;
+      if (row) {
+        const parsed = sessionMetadataSchema.safeParse(JSON.parse(row.metadata_json));
+        if (parsed.success) metadata = parsed.data;
+      }
+      const workerCompositeId = `${route.workerHostName}:${sessionId}`;
+      const workerLabel = formatWorkerLabel(metadata, sessionId);
+
+      await Promise.allSettled(
+        matching.map(async (sup) => {
+          const dedupKey = `${sup.id}:${event.eventKey}`;
+          if (!this.claimSupervisionDispatch(dedupKey)) return;
+          if (sup.once) {
+            const consumed = await this.account().supervisionConsumeOnce(sup.id).catch(() => false);
+            if (!consumed) return;
+          }
+          const text = formatSupervisionSignal({
+            supervisionId: sup.id,
+            event,
+            workerCompositeId,
+            workerLabel,
+          });
+          const requestId = await supervisionRequestId(dedupKey);
+          const targetHost = sup.supervisor.hostId === identity.host_id
+            ? this
+            : (this.ctx.exports.AxoHostDO.getByName(
+                hostDOName(identity.account_id, sup.supervisor.hostId),
+              ) as unknown as Pick<AxoHostDO, "deliverSupervisionSignal">);
+          await targetHost.deliverSupervisionSignal({
+            accountId: identity.account_id,
+            supervisorSessionId: sup.supervisor.sessionId,
+            requestId,
+            text,
+            delivery: sup.delivery,
+            eventKind: event.kind,
+          });
+        }),
+      );
+    } catch {
+      // Fault-isolated: supervision delivery errors must never impact the worker.
+    } finally {
+      this.inFlightSupervisionEvents.delete(flightKey);
+    }
+  }
+
+  /**
+   * Internal RPC delivering an OTP `[Supervision: ...]` signal prompt to a supervisor agent on
+   * this host (or queueing in KeystoneDB's durable inbox when this host is offline). Never throws.
+   */
+  async deliverSupervisionSignal(input: {
+    accountId: string;
+    supervisorSessionId: string;
+    requestId: string;
+    text: string;
+    delivery: SupervisionDelivery;
+    eventKind: SupervisionEvent;
+  }): Promise<{ outcome: "delivered" | "queued" | "offline" | "error" }> {
+    try {
+      const identity = this.identity();
+      if (!identity || identity.account_id !== input.accountId) {
+        return { outcome: "offline" };
+      }
+      if (this.branches.blocked(input.supervisorSessionId)) {
+        return { outcome: "error" };
+      }
+      const row = this.indexRow(input.supervisorSessionId);
+      if (row && this.clientSession(row).metadata.archived) {
+        return { outcome: "error" };
+      }
+
+      const active = this.active(identity.host_id);
+      const online = Boolean(active?.route.ready && active.route.generation);
+      if (online) {
+        const call = await this.mcpCall({
+          accountId: input.accountId,
+          clientId: SUPERVISION_NOTIFY_CLIENT_ID,
+          access: "all",
+          frame: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "agents_prompt",
+              arguments: {
+                agentId: input.supervisorSessionId,
+                requestId: input.requestId,
+                text: input.text,
+                delivery: input.delivery,
+              },
+            },
+          },
+          deadlineMs: 15_000,
+        });
+        if (!("error" in call)) {
+          const raw = isPlainObject(call.result) && isPlainObject(call.result.response) ? call.result.response : null;
+          const toolResult = raw && isPlainObject(raw.result) ? raw.result : null;
+          const outcome = toolResult && toolResult.isError !== true ? "delivered" : "error";
+          recordApiEvent({ event: "supervision_signal", kind: input.eventKind, outcome });
+          return { outcome };
+        }
+        if (call.error.code !== -32005 && call.error.code !== -32002) {
+          recordApiEvent({ event: "supervision_signal", kind: input.eventKind, outcome: "error" });
+          return { outcome: "error" };
+        }
+      }
+
+      if (hasKeystone(this.env)) {
+        const queued = await enqueueOfflinePrompt(this.env, {
+          accountId: input.accountId,
+          hostId: identity.host_id,
+          clientId: SUPERVISION_NOTIFY_CLIENT_ID,
+          access: "all",
+          agentId: input.supervisorSessionId,
+          requestId: input.requestId,
+          text: input.text,
+          delivery: input.delivery,
+        });
+        const outcome = queued.ok ? "queued" : "error";
+        recordApiEvent({ event: "supervision_signal", kind: input.eventKind, outcome });
+        return { outcome };
+      }
+
+      recordApiEvent({ event: "supervision_signal", kind: input.eventKind, outcome: "offline" });
+      return { outcome: "offline" };
+    } catch {
+      recordApiEvent({ event: "supervision_signal", kind: input.eventKind, outcome: "error" });
+      return { outcome: "error" };
+    }
   }
 
   private hasWorkProgress(sessionId: string): boolean {
@@ -1353,9 +1729,11 @@ export class AxoHostDO extends AxoHostRelay {
   /**
    * Tracks live tool-loop activity from newly committed transcript records so a dropped or delayed
    * ephemeral `status("working")` notification cannot leave clients thinking a running turn is ready.
+   * Returns the latest live terminal assistant outcome in the batch, if any.
    */
-  private noteCommittedActivity(sessionId: string, records: readonly ClientRecord[]): void {
+  private noteCommittedActivity(sessionId: string, epoch: number, records: readonly ClientRecord[]): TerminalAssistantOutcome | null {
     const now = Date.now();
+    let liveTerminal: TerminalAssistantOutcome | null = null;
     for (const record of records) {
       if (!record.line.includes('"message"')) continue;
       let parsed: unknown;
@@ -1369,6 +1747,12 @@ export class AxoHostDO extends AxoHostRelay {
       const isHistorical = ts !== null && ts >= REAL_TIMESTAMP_MIN_MS && now - ts > LIVE_TURN_RECORD_WINDOW_MS;
       if (role === "user") {
         this.activeToolCalls.delete(sessionId);
+        if (!isHistorical) {
+          this.lastLiveAssistant.delete(sessionId);
+          liveTerminal = null;
+          const reported = this.statuses.get(sessionId);
+          if (reported === "starting" || reported === "working") this.workedSinceStart.add(sessionId);
+        }
         continue;
       }
       if (role === "toolResult") {
@@ -1378,7 +1762,10 @@ export class AxoHostDO extends AxoHostRelay {
           open?.delete(callId);
           if (open && open.size === 0) this.activeToolCalls.delete(sessionId);
         }
-        if (!isHistorical) this.activeTurns.add(sessionId);
+        if (!isHistorical) {
+          this.activeTurns.add(sessionId);
+          this.workedSinceStart.add(sessionId);
+        }
         continue;
       }
       if (role === "assistant") {
@@ -1386,12 +1773,29 @@ export class AxoHostDO extends AxoHostRelay {
         if (stopReason === "aborted" || stopReason === "error") {
           this.activeToolCalls.delete(sessionId);
           this.activeTurns.delete(sessionId);
+          if (!isHistorical) {
+            const errorMessage = typeof message.errorMessage === "string" && message.errorMessage.trim()
+              ? message.errorMessage
+              : null;
+            const outcome: TerminalAssistantOutcome = {
+              epoch,
+              cursor: record.cursor,
+              stopReason,
+              errorMessage,
+              snippet: extractAssistantTextSnippet(message),
+            };
+            this.lastLiveAssistant.set(sessionId, outcome);
+            liveTerminal = outcome;
+            const reported = this.statuses.get(sessionId);
+            if (reported === "starting" || reported === "working") this.workedSinceStart.add(sessionId);
+          }
           continue;
         }
         const callIds = toolCallIdsIn(message);
         if (callIds.length > 0 || stopReason === "toolUse") {
           if (!isHistorical) {
             this.activeTurns.add(sessionId);
+            this.workedSinceStart.add(sessionId);
             if (callIds.length > 0) {
               const open = this.activeToolCalls.get(sessionId) ?? new Set<string>();
               for (const id of callIds) open.add(id);
@@ -1401,9 +1805,23 @@ export class AxoHostDO extends AxoHostRelay {
         } else {
           this.activeToolCalls.delete(sessionId);
           this.activeTurns.delete(sessionId);
+          if (!isHistorical) {
+            const outcome: TerminalAssistantOutcome = {
+              epoch,
+              cursor: record.cursor,
+              stopReason,
+              errorMessage: null,
+              snippet: extractAssistantTextSnippet(message),
+            };
+            this.lastLiveAssistant.set(sessionId, outcome);
+            liveTerminal = outcome;
+            const reported = this.statuses.get(sessionId);
+            if (reported === "starting" || reported === "working") this.workedSinceStart.add(sessionId);
+          }
         }
       }
     }
+    return liveTerminal;
   }
 
   /**
@@ -1456,21 +1874,21 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   /**
-   * Keeps what the Mac asks; asked again (a new socket), it keeps its place. False when the host
-   * already has as many waiting as it may.
+   * Keeps what the Mac asks; asked again (a new socket), it keeps its place. Returns `"added"`
+   * for a brand-new elicitation, `"replayed"` for an identical replay, or `"rejected"` when settled/full.
    */
-  private rememberElicitation(elicitation: Elicitation): boolean {
+  private rememberElicitation(elicitation: Elicitation): "added" | "replayed" | "rejected" {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM settled_requests WHERE expires_at<=?", Date.now());
-    if (sql.exec("SELECT 1 FROM settled_requests WHERE id=?", elicitation.id).toArray().length) return false;
+    if (sql.exec("SELECT 1 FROM settled_requests WHERE id=?", elicitation.id).toArray().length) return "rejected";
     const previous = sql.exec<{ elicitation_json: string }>("SELECT elicitation_json FROM pending_elicitations WHERE id = ?", elicitation.id).toArray()[0];
     const known = Boolean(previous);
     if (previous) {
       try {
-        if (JSON.stringify(elicitationSchema.parse(JSON.parse(previous.elicitation_json))) !== JSON.stringify(elicitation)) return false;
-      } catch { return false; }
+        if (JSON.stringify(elicitationSchema.parse(JSON.parse(previous.elicitation_json))) !== JSON.stringify(elicitation)) return "rejected";
+      } catch { return "rejected"; }
     }
-    if (!known && this.pendingElicitations().length >= ELICITATION_LIMITS.pendingPerHost) return false;
+    if (!known && this.pendingElicitations().length >= ELICITATION_LIMITS.pendingPerHost) return "rejected";
     this.ctx.storage.transactionSync(() => {
       sql.exec(`INSERT INTO pending_elicitations (id, elicitation_json, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET elicitation_json = excluded.elicitation_json, expires_at = excluded.expires_at`,
@@ -1479,7 +1897,7 @@ export class AxoHostDO extends AxoHostRelay {
       // A replay updates pending state but never re-arms an already attempted request.
       sql.exec("INSERT OR IGNORE INTO request_push (id, next_at) VALUES (?, ?)", elicitation.id, Date.now() + 1);
     });
-    return true;
+    return known ? "replayed" : "added";
   }
 
   /** Generic routing data from current authoritative state; no question text crosses to APNs. */

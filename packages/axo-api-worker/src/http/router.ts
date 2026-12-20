@@ -113,6 +113,15 @@ app.all("/mcp", context =>
     "all",
   ),
 );
+app.all("/mcp/managed-agents", context =>
+  serveAccountManagedAgentsMcp(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    "managed-agents",
+  ),
+);
 app.all("/mcp/timers", context =>
   serveAccountManagedAgentsMcp(
     context.req.raw,

@@ -37,7 +37,9 @@ type ApiEvent =
   | { event: "host_apps_call"; outcome: "result" | "error" | "unknown" | "refused" }
   | { event: "host_call"; outcome: "result" | "error" | "offline" | "disconnected" | "timeout" }
   /** One `axo.apps.*` call the account answered; `outcome` is "result" or the error code. */
-  | { event: "apps_call"; method: string; outcome: string; durationMs: number };
+  | { event: "apps_call"; method: string; outcome: string; durationMs: number }
+  /** OTP supervision lifecycle signal dispatched from a worker agent to a supervisor agent. */
+  | { event: "supervision_signal"; kind: "completed" | "blocked" | "failed"; outcome: "delivered" | "queued" | "offline" | "error" };
 
 export function recordApiEvent(event: ApiEvent): void {
   console.info(JSON.stringify(event));

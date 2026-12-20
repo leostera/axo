@@ -80,7 +80,7 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 16;
+const HOST_STEPS = 17;
 const SESSION_STEPS = 7;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
@@ -107,6 +107,14 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.ok(hasTable(h, "AxoHostDO", "inbox_drain"));
   assert.ok(hasTable(h, "AxoHostDO", "session_queues"));
   assert.ok(hasTable(h, "AxoHostDO", "elicitation_history"));
+  assert.ok(hasTable(h, "AxoHostDO", "supervision_dispatched"));
+
+  await h.restart(() => {
+    objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=16; DROP TABLE supervision_dispatched", true);
+  });
+  daemon = await connectHost(h, session, host);
+  assert.ok(hasTable(h, "AxoHostDO", "supervision_dispatched"));
+  daemon.close();
 
   await h.restart(() => {
     objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=15; DROP TABLE elicitation_history", true);

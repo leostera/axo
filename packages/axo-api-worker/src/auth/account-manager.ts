@@ -4,6 +4,14 @@ import { AssistantStore, type AssistantOutcome } from "../assistant-store";
 import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
 import { BranchStore, sameSession, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
 import { ProjectStore, type ProjectOutcome } from "../project-store";
+import {
+  SupervisionStore,
+  type StoredSupervision,
+  type SupervisionListFilter,
+  type SupervisionRemoveInput,
+  type SupervisionUpsertInput,
+  type SupervisionUpsertOutcome,
+} from "../supervision-store";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type ProjectRequest, type ProjectUsageRequest, type SessionUsage } from "@axo/protocol";
 import { sessionDOName, type SessionBinding } from "../session-store";
 import { sharedPrefixes, usageKey, type ProjectUsageOutcome } from "../project-usage";
@@ -16,7 +24,7 @@ import { LIMITS, type SharedSnapshot, type SharePublishResult, type ClientHost }
 import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, type HostModel, type HostSnapshot } from "@axo/protocol/v1";
 import { constantTimeEqual } from "./crypto";
 import { hostDOName } from "../host-do";
-import { AccountApps, type CallOutcome, type AppsCall } from "../apps/account";
+import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
 import type { DeviceSignIn } from "../apps/builtin";
 import { googleClient } from "../apps/builtin/google";
 import type { AppLink, AppLinkRequest, AppMacSignIn, AppPhoneSignIn, AppPhoneSignInRequest, CallRecord, AccountApp } from "@axo/protocol";
@@ -95,6 +103,12 @@ export type PairingRedemptionInput = {
   now: number;
 };
 
+export type WorkerSupervisionsRoute = {
+  workerHostName: string;
+  workerHostLabel: string;
+  supervisions: StoredSupervision[];
+};
+
 /**
  * One account's state: sign-ins, pairing and its hosts. Each host's socket, presence and
  * Sessions live in that host's HostDO (RFD0018), which reaches this object by RPC.
@@ -103,6 +117,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   private readonly shares: AccountShares;
   private readonly branches: BranchStore;
   private readonly projects: ProjectStore;
+  private readonly supervisions: SupervisionStore;
   private readonly contexts: SessionContexts;
   private readonly assistant: AssistantStore;
 
@@ -127,6 +142,65 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   pendingContexts(hostId: string, generation: string, after: number) {
     return this.activeHost(hostId)?.host_generation === generation ? this.contexts.pending(hostId, after) : [];
+  }
+
+  // ─── Managed-Agents OTP Supervision ────────────────────────────────────────
+
+  supervisionsUpsert(input: SupervisionUpsertInput): SupervisionUpsertOutcome {
+    if (!this.activeHost(input.supervisor.hostId) || !this.activeHost(input.worker.hostId)) {
+      return { ok: false, code: "unsupported", message: "Host is not linked to this account." };
+    }
+    return this.supervisions.upsert(input);
+  }
+
+  supervisionsRemove(input: SupervisionRemoveInput): { removed: boolean; supervisionId?: string } {
+    return this.supervisions.remove(input);
+  }
+
+  supervisionsList(filter?: SupervisionListFilter): StoredSupervision[] {
+    return this.supervisions.list(filter).filter(
+      (sup) => Boolean(this.activeHost(sup.supervisor.hostId) && this.activeHost(sup.worker.hostId)),
+    );
+  }
+
+  supervisionsForWorker(worker: Reference): WorkerSupervisionsRoute | null {
+    if (!this.activeHost(worker.hostId)) return null;
+    const activeSupervisions = this.supervisions.forWorker(worker).filter(
+      (sup) =>
+        Boolean(this.activeHost(sup.supervisor.hostId)) &&
+        !(sup.supervisor.hostId === worker.hostId && sup.supervisor.sessionId === worker.sessionId),
+    );
+    if (activeSupervisions.length === 0) return null;
+
+    // Match deterministic slug naming used by `listResolvedHosts` in managed-agents-mcp.ts.
+    const rows = this.ctx.storage.sql.exec<AccountHostRow>(
+      "SELECT * FROM account_hosts WHERE revoked_at IS NULL ORDER BY host_id LIMIT ?", LIMITS.machines,
+    ).toArray();
+    const taken = new Set<string>(["self"]);
+    let workerHostName: string | null = null;
+    let workerHostLabel = worker.hostId;
+    for (const row of rows) {
+      const label = shownLabel(row);
+      const base = serviceName(label);
+      let name = base;
+      for (let n = 2; taken.has(name); n++) name = `${base}_${n}`;
+      taken.add(name);
+      if (row.host_id === worker.hostId) {
+        workerHostName = name;
+        workerHostLabel = label;
+        break;
+      }
+    }
+    if (!workerHostName) return null;
+    return { workerHostName, workerHostLabel, supervisions: activeSupervisions };
+  }
+
+  supervisionConsumeOnce(supervisionId: string): boolean {
+    return this.supervisions.consumeOnce(supervisionId);
+  }
+
+  supervisionsRemoveAgent(ref: Reference): number {
+    return this.supervisions.removeAgent(ref);
   }
 
   private refreshContexts(refs: Reference[], projectId?: string) {
@@ -280,6 +354,7 @@ export class AxoAccountManager extends DurableObject<Env> {
       }
       changed.push(active, change.child);
       revision = this.projects.branch(active, change.child, change.op === "fork");
+      this.supervisions.branch(active, change.child, change.op === "fork");
     });
     if (assistantReplaced || revision !== undefined) this.refreshContexts(changed);
     if (assistantReplaced) this.assistantChanged();
@@ -293,6 +368,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     super(ctx, env);
     this.branches = new BranchStore(ctx.storage);
     this.projects = new ProjectStore(ctx.storage);
+    this.supervisions = new SupervisionStore(ctx.storage);
     this.contexts = new SessionContexts(ctx.storage);
     this.assistant = new AssistantStore(ctx.storage.sql);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account (
@@ -609,6 +685,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   revokeHost(hostId: string, now = Date.now()): void {
     this.ctx.storage.sql.exec("UPDATE account_hosts SET revoked_at = ? WHERE host_id = ? AND revoked_at IS NULL", now, hostId);
     this.contexts.forgetHost(hostId);
+    this.supervisions.revokeHost(hostId);
     if (this.assistant.revokeHost(hostId)) this.assistantChanged();
     const revision = this.projects.revokeHost(hostId);
     if (revision !== undefined) this.projectsChanged(revision);

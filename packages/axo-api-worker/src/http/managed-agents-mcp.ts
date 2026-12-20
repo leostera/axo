@@ -69,6 +69,15 @@ import {
   validateProjectForCreate,
   type FleetProjectsContext,
 } from "../mcp/projects-fleet";
+import {
+  SUPERVISION_TOOL_NAMES,
+  attachSupervisorAfterCreate,
+  fleetSupervisionToolDefinitions,
+  handleFleetSupervisionToolCall,
+  validateSupervisorForCreate,
+  type FleetSupervisionContext,
+  type ValidatedCreateSupervisor,
+} from "../mcp/supervision-fleet";
 
 export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv & AssetsMcpEnv;
 
@@ -204,33 +213,48 @@ export async function serveAccountManagedAgentsMcp(
       const caps = {
         ...(await discoverFleetCapabilities(caller.accountId, clientId, access, hosts, ctx)),
         ...(hasKeystone(env) ? { offlineQueue: true } : {}),
+        supervision: true,
       };
       const onlineNames = hosts.filter((h) => h.online).map((h) => h.name);
       const hostHint = onlineNames.length
         ? `Online machines: ${onlineNames.join(", ")}.`
         : "No machines are currently online.";
       const extMap: Record<string, unknown> =
-        profile === "timers"
-          ? { [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES }
-          : profile === "terminals"
-            ? { [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES }
-            : profile === "computer-use"
-              ? { [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES }
-              : profile === "projects"
-                ? { [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES }
-                : profile === "elicitations"
-                  ? {}
-                  : {
-                      [EXTENSION_ID]: caps,
-                      [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
-                      [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES,
-                      [TASKS_EXTENSION_ID]: {},
-                      [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
-                      [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
-                      [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
-                      [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
-                      [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
-                    };
+        profile === "managed-agents"
+          ? { [EXTENSION_ID]: caps, [TASKS_EXTENSION_ID]: {} }
+          : profile === "timers"
+            ? { [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES }
+            : profile === "terminals"
+              ? { [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES }
+              : profile === "computer-use"
+                ? { [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES }
+                : profile === "projects"
+                  ? { [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES }
+                  : profile === "elicitations"
+                    ? {}
+                    : {
+                        [EXTENSION_ID]: caps,
+                        [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
+                        [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES,
+                        [TASKS_EXTENSION_ID]: {},
+                        [MCP_UI_EXTENSION_ID]: MCP_UI_CAPABILITIES,
+                        [FILE_UPLOADS_EXTENSION_ID]: FILE_UPLOADS_CAPABILITIES,
+                        [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES,
+                        [TERMINALS_PROTOCOL_ID]: FLEET_TERMINALS_CAPABILITIES,
+                        [COMPUTER_USE_PROTOCOL_ID]: FLEET_COMPUTER_USE_CAPABILITIES,
+                      };
+      const instructions =
+        profile === "managed-agents"
+          ? `Axo managed-agents MCP server. ${hostHint} ` +
+            "Call hosts_list to see machines on this account. Pass workspace as file://<host>/<path> in agents_create to target a specific machine. " +
+            "Pass supervisor: \"<host>:<sessionId>\" in agents_create (or call agents_supervise) to receive automatic [Supervision: completed|blocked|failed] signals without polling loops. " +
+            "Agent and submission IDs are formatted as <host>:<id> and route automatically."
+          : `Axo account MCP server (managed-agents, sessions, projects, resources/uploads, timers, terminals, computer-use). ${hostHint} ` +
+            "Call hosts_list to see all machines on this account and projects_list / projects_get to inspect projects. " +
+            "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp), " +
+            "and pass projectId in agents_create (or call projects_move) to file sessions into a project. " +
+            "Pass supervisor: \"<host>:<sessionId>\" in agents_create (or call agents_supervise) to receive automatic [Supervision: completed|blocked|failed] signals without polling loops. " +
+            "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.";
       return jsonRpcResult(body.id, {
         protocolVersion,
         capabilities: {
@@ -243,12 +267,7 @@ export async function serveAccountManagedAgentsMcp(
           name: profile === "all" ? "axo" : `axo-${profile}`,
           version: BUILD,
         },
-        instructions:
-          `Axo account MCP server (managed-agents, sessions, projects, resources/uploads, timers, terminals, computer-use). ${hostHint} ` +
-          "Call hosts_list to see all machines on this account and projects_list / projects_get to inspect projects. " +
-          "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp), " +
-          "and pass projectId in agents_create (or call projects_move) to file sessions into a project. " +
-          "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.",
+        instructions,
       });
     }
 
@@ -464,6 +483,25 @@ async function handleAccountToolCall(
     encodeFleetId,
   });
 
+  const supervisionContext = (): FleetSupervisionContext => ({
+    accountId,
+    access,
+    hosts,
+    exports,
+    ctx,
+    findHostByRef: (ref) => findHostByRef(hosts, ref),
+    encodeFleetId,
+    decodeFleetId,
+  });
+
+  if (SUPERVISION_TOOL_NAMES.has(toolName)) {
+    if (profile !== "all" && profile !== "managed-agents") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
+    const result = await handleFleetSupervisionToolCall(supervisionContext(), toolName, rawArgs);
+    return jsonRpcResult(body.id ?? null, result);
+  }
+
   if (PROJECT_TOOL_NAMES.has(toolName)) {
     if (profile !== "all" && profile !== "projects") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
@@ -558,17 +596,29 @@ async function handleAccountToolCall(
   }
 
   if (toolName === "agents_list") {
-    if (profile !== "all") {
+    if (profile !== "all" && profile !== "managed-agents") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
     return handleFleetAgentsList(body.id ?? null, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
   if (toolName === "agents_create") {
-    if (profile !== "all") {
+    if (profile !== "all" && profile !== "managed-agents") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
-    return handleFleetAgentsCreate(env, body, rawArgs, accountId, clientId, access, hosts, ctx, projectsContext());
+    return handleFleetAgentsCreate(
+      env,
+      body,
+      rawArgs,
+      accountId,
+      clientId,
+      access,
+      hosts,
+      ctx,
+      projectsContext(),
+      supervisionContext(),
+      profile,
+    );
   }
 
   if (
@@ -579,10 +629,10 @@ async function handleAccountToolCall(
     toolName === "agents_cancel" ||
     toolName === "agents_delete"
   ) {
-    if (profile !== "all") {
+    if (profile !== "all" && profile !== "managed-agents") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
-    return handleFleetTargetedAgentTool(env, body, toolName, rawArgs, accountId, clientId, access, hosts, ctx);
+    return handleFleetTargetedAgentTool(env, exports, body, toolName, rawArgs, accountId, clientId, access, hosts, ctx);
   }
 
   return jsonRpcError(body.id ?? null, -32602, `Unknown tool: ${toolName}`);
@@ -670,14 +720,48 @@ async function handleFleetAgentsCreate(
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
   projectsCtx: FleetProjectsContext,
+  supervisionCtx: FleetSupervisionContext,
+  profile: McpProfile = "all",
 ): Promise<Response> {
   const rpcId = body.id ?? null;
+
+  // Validate optional supervisor BEFORE creating compute so invalid supervisors never leave orphans.
+  let validatedSupervisor: ValidatedCreateSupervisor | undefined;
+  if (args.supervisor !== undefined) {
+    const validated = await validateSupervisorForCreate(supervisionCtx, args);
+    if (!validated.ok) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult(validated.code, validated.message, validated.retry),
+      );
+    }
+    validatedSupervisor = validated.config;
+  } else if (
+    args.superviseOn !== undefined ||
+    args.superviseDelivery !== undefined ||
+    args.superviseOnce !== undefined
+  ) {
+    return jsonRpcResult(
+      rpcId,
+      managedAgentsErrorResult(
+        "unsupported",
+        "superviseOn, superviseDelivery, and superviseOnce require supervisor.",
+        "never",
+      ),
+    );
+  }
 
   // Validate optional projectId BEFORE creating compute on the host so archived or unknown
   // projects never leave an orphaned session behind.
   let targetProjectId: string | undefined;
   let defaults: ProjectModel | undefined;
   if (args.projectId !== undefined) {
+    if (profile === "managed-agents") {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("unsupported", "projectId is not supported on /mcp/managed-agents.", "never"),
+      );
+    }
     const validated = await validateProjectForCreate(projectsCtx, args.projectId);
     if (!validated.ok) {
       return jsonRpcResult(
@@ -758,6 +842,10 @@ async function handleFleetAgentsCreate(
 
   const forwardedArgs: Record<string, unknown> = { ...args };
   delete forwardedArgs.projectId;
+  delete forwardedArgs.supervisor;
+  delete forwardedArgs.superviseOn;
+  delete forwardedArgs.superviseDelivery;
+  delete forwardedArgs.superviseOnce;
   if (defaults && args.harness === undefined) forwardedArgs.harness = defaults.agent;
   // An explicit harness or model takes precedence. Never send an identity from one harness to another.
   const applyModel = defaults?.agent === forwardedArgs.harness && args.model === undefined ? defaults : undefined;
@@ -784,7 +872,7 @@ async function handleFleetAgentsCreate(
     ctx,
   });
 
-  if (!targetProjectId) return response;
+  if (!targetProjectId && !validatedSupervisor) return response;
 
   try {
     const payload = (await response.clone().json()) as Record<string, unknown>;
@@ -804,28 +892,46 @@ async function handleFleetAgentsCreate(
       return response;
     }
 
-    // A replay has already been configured and may now have a different model.
-    // Wait for the same acknowledgement as the web client before returning the new agent.
-    let modelError = false;
-    if (applyModel?.model && typeof sc.created !== "boolean") throw new Error("Missing creation status");
-    if (sc.created === true && applyModel?.model) {
-      const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
-      const saved = await stub.command("axo.remote.session.model.set", {
-        target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
-        model: applyModel.model, ...(applyModel.thinkingLevel && { thinkingLevel: applyModel.thinkingLevel }),
-      }).catch(() => null);
-      modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
+    let enriched: Record<string, unknown> = { ...sc };
+
+    // Atomically register OTP supervision right after creation (`spawn_monitor`) — zero race window.
+    if (validatedSupervisor) {
+      const attached = await attachSupervisorAfterCreate(supervisionCtx, validatedSupervisor, {
+        hostId: target.hostId,
+        sessionId: rawSessionId,
+      });
+      if (attached.attached) {
+        enriched = { ...enriched, supervision: attached.supervision };
+      } else {
+        enriched = { ...enriched, supervisionError: attached.error };
+      }
     }
 
-    const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
-      hostId: target.hostId,
-      sessionId: rawSessionId,
-    });
-    if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-      `Created ${fleetId} but could not set the project model. Check this session before sending a prompt.`, "never"));
-    const enriched: Record<string, unknown> = filed.filed
-      ? { ...sc, projectId: targetProjectId, projectFiled: true, projectRevision: filed.revision }
-      : { ...sc, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
+    if (targetProjectId) {
+      // A replay has already been configured and may now have a different model.
+      // Wait for the same acknowledgement as the web client before returning the new agent.
+      let modelError = false;
+      if (applyModel?.model && typeof sc.created !== "boolean") throw new Error("Missing creation status");
+      if (sc.created === true && applyModel?.model) {
+        const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
+        const saved = await stub.command("axo.remote.session.model.set", {
+          target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
+          model: applyModel.model, ...(applyModel.thinkingLevel && { thinkingLevel: applyModel.thinkingLevel }),
+        }).catch(() => null);
+        modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
+      }
+
+      const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
+        hostId: target.hostId,
+        sessionId: rawSessionId,
+      });
+      if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+        `Created ${fleetId} but could not set the project model. Check this session before sending a prompt.`, "never"));
+      enriched = filed.filed
+        ? { ...enriched, projectId: targetProjectId, projectFiled: true, projectRevision: filed.revision }
+        : { ...enriched, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
+    }
+
     return jsonRpcResult(rpcId, {
       ...result,
       content: [{ type: "text", text: JSON.stringify(enriched) }],
@@ -840,6 +946,7 @@ async function handleFleetAgentsCreate(
 
 async function handleFleetTargetedAgentTool(
   env: ManagedAgentsMcpEnv,
+  exports: AuthExports,
   body: JsonRpcRequest,
   toolName: string,
   args: Record<string, unknown>,
@@ -882,7 +989,7 @@ async function handleFleetTargetedAgentTool(
     }
   }
 
-  return executeManagedAgentToolOnHost({
+  const response = await executeManagedAgentToolOnHost({
     env,
     rpcId: body.id ?? null,
     body,
@@ -895,6 +1002,26 @@ async function handleFleetTargetedAgentTool(
     fleetHostName: target.name,
     ctx,
   });
+
+  if (toolName === "agents_delete") {
+    ctx.waitUntil(
+      response
+        .clone()
+        .json()
+        .then(async (payload) => {
+          if (isRecord(payload) && isRecord(payload.result) && payload.result.isError !== true) {
+            const manager = exports.AxoAccountManager?.getByName(accountId);
+            await manager?.supervisionsRemoveAgent?.({
+              hostId: target.hostId,
+              sessionId: decodedAgent.rawId,
+            });
+          }
+        })
+        .catch(() => undefined),
+    );
+  }
+
+  return response;
 }
 
 /**
@@ -1708,10 +1835,10 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
   if (profile === "projects") {
     return [hostsListTool, ...fleetProjectToolDefinitions()];
   }
-  if (profile !== "all") {
+  if (profile !== "all" && profile !== "managed-agents") {
     return [hostsListTool, ...fleetProtocolToolDefinitions(profile)];
   }
-  return [
+  const managedAgentTools = [
     hostsListTool,
     {
       name: "agents_list",
@@ -1746,26 +1873,57 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
     {
       name: "agents_create",
       description:
-        "Create a new managed agent on a machine in this Axo account, or attach compute to an existing durable session log by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> (e.g. file://old_macbook_pro/tmp) to select a specific machine from hosts_list. Pass projectId (project UUID from projects_list/projects_get) to automatically file the new session into that project.",
+        profile === "managed-agents"
+          ? "Create a new managed agent on a machine in this account, or attach compute to an existing durable session log by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> to select a specific machine from hosts_list. Pass supervisor (<host>:<sessionId>) to atomically register supervision (`spawn_monitor`)."
+          : "Create a new managed agent on a machine in this Axo account, or attach compute to an existing durable session log by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> (e.g. file://old_macbook_pro/tmp) to select a specific machine from hosts_list. Pass supervisor (<host>:<sessionId>) to atomically register OTP supervision (`spawn_monitor`), or projectId (project UUID from projects_list/projects_get) to automatically file the new session into that project.",
       inputSchema: {
         type: "object",
         properties: {
           idempotencyKey: keySchema,
-          harness: { ...idSchema, description: "Omit for new project agents to use a configured project harness. Otherwise required." },
+          harness: {
+            ...idSchema,
+            description:
+              profile === "managed-agents"
+                ? "Harness ID to launch."
+                : "Omit for new project agents to use a configured project harness. Otherwise required.",
+          },
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },
           sessionId: idSchema,
           model: { type: "string", minLength: 1 },
           instructions: { type: "string", maxLength: 100_000 },
           workspace: { type: "string", minLength: 1 },
-          projectId: {
-            type: "string",
-            format: "uuid",
-            description: "Optional project UUID. Automatically files the newly created session into that project.",
+          supervisor: {
+            ...idSchema,
+            description: "Optional supervisor agent ID (<host>:<sessionId>). Atomically registers supervision right after creation (spawn_monitor).",
           },
+          superviseOn: {
+            type: "array",
+            minItems: 1,
+            items: { type: "string", enum: ["completed", "blocked", "failed"] },
+            description: 'Optional lifecycle events for supervisor (default: ["completed", "blocked", "failed"]).',
+          },
+          superviseDelivery: {
+            type: "string",
+            enum: ["followUp", "steer"],
+            description: 'Optional delivery mode for supervision signals (default: "followUp").',
+          },
+          superviseOnce: {
+            type: "boolean",
+            description: "Optional one-shot flag for supervision (default: false).",
+          },
+          ...(profile === "all"
+            ? {
+                projectId: {
+                  type: "string",
+                  format: "uuid",
+                  description: "Optional project UUID. Automatically files the newly created session into that project.",
+                },
+              }
+            : {}),
         },
-        required: ["idempotencyKey"],
-        anyOf: [{ required: ["harness"] }, { required: ["projectId"] }],
+        required: profile === "managed-agents" ? ["idempotencyKey", "harness"] : ["idempotencyKey"],
+        ...(profile === "all" ? { anyOf: [{ required: ["harness"] }, { required: ["projectId"] }] } : {}),
         additionalProperties: false,
       },
     },
@@ -1841,6 +1999,13 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
         additionalProperties: false,
       },
     },
+    ...fleetSupervisionToolDefinitions(),
+  ];
+  if (profile === "managed-agents") {
+    return managedAgentTools;
+  }
+  return [
+    ...managedAgentTools,
     ...fleetSessionToolDefinitions(),
     ...fleetProjectToolDefinitions(),
     ...fleetFileToolDefinitions(),

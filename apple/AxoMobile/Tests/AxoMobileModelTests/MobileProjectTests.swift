@@ -142,6 +142,8 @@ final class MobileProjectTests: XCTestCase {
     XCTAssertTrue(brief.contains("You coordinate the project Spock."))
     XCTAssertTrue(brief.contains("Project ID: \(project.id.uuidString.lowercased())."))
     XCTAssertTrue(brief.contains("agents_create(projectId: \"\(project.id.uuidString.lowercased())\""))
+    XCTAssertTrue(brief.contains("supervisor: \"<your host>:<sessionId>\""))
+    XCTAssertTrue(brief.contains("agents_supervise"))
     XCTAssertTrue(brief.contains("projects_move(projectId: \"\(project.id.uuidString.lowercased())\""))
     XCTAssertTrue(brief.contains(instructions))
     XCTAssertFalse(brief.contains(lead.sessionId.rawValue))

@@ -31,9 +31,83 @@ test("JSON Schema bundle defines every reserved tool input and output", () => {
     assert.ok(bundle.$defs[`${name}.input`], `missing $defs["${name}.input"]`);
     assert.ok(bundle.$defs[`${name}.output`], `missing $defs["${name}.output"]`);
   }
-  for (const core of ["ExtensionSettings", "Agent", "Submission", "HistoryItem", "ToolError", "ErrorResult"]) {
+  for (const core of [
+    "ExtensionSettings",
+    "Agent",
+    "Submission",
+    "HistoryItem",
+    "SupervisionEvent",
+    "SupervisionDelivery",
+    "Supervision",
+    "ToolError",
+    "ErrorResult",
+  ]) {
     assert.ok(bundle.$defs[core], `missing $defs["${core}"]`);
   }
+});
+
+test("supervision schemas validate supervise, unsupervise, supervisions, and spawn_monitor", () => {
+  const validSup = {
+    id: "sup_1234",
+    supervisor: "studio:11111111-1111-4111-8111-111111111111",
+    worker: "air:22222222-2222-4222-8222-222222222222",
+    on: ["completed", "blocked", "failed"],
+    delivery: "followUp",
+    once: false,
+    createdAt: "2026-12-20T00:00:00Z",
+    updatedAt: "2026-12-20T00:00:00Z",
+  };
+
+  TOOLS.agents_supervise.input.parse({
+    supervisor: validSup.supervisor,
+    worker: validSup.worker,
+    on: ["completed", "failed"],
+    delivery: "followUp",
+    once: true,
+  });
+  // Self-supervision must be rejected.
+  assert.throws(() =>
+    TOOLS.agents_supervise.input.parse({
+      supervisor: validSup.supervisor,
+      worker: validSup.supervisor,
+    }),
+  );
+  TOOLS.agents_supervise.output.parse({ supervision: validSup, created: true });
+
+  TOOLS.agents_unsupervise.input.parse({ supervisionId: validSup.id });
+  TOOLS.agents_unsupervise.input.parse({
+    supervisor: validSup.supervisor,
+    worker: validSup.worker,
+  });
+  // Must provide either supervisionId or (supervisor, worker).
+  assert.throws(() => TOOLS.agents_unsupervise.input.parse({}));
+  assert.throws(() => TOOLS.agents_unsupervise.input.parse({ supervisor: validSup.supervisor }));
+  TOOLS.agents_unsupervise.output.parse({ removed: true, supervisionId: validSup.id });
+
+  TOOLS.agents_supervisions.input.parse({});
+  TOOLS.agents_supervisions.input.parse({ supervisor: validSup.supervisor });
+  TOOLS.agents_supervisions.output.parse({ supervisions: [validSup] });
+
+  TOOLS.agents_create.input.parse({
+    idempotencyKey: "spawn-monitor-key-1",
+    harness: "pi",
+    supervisor: validSup.supervisor,
+    superviseOn: ["completed", "blocked"],
+    superviseDelivery: "followUp",
+    superviseOnce: false,
+  });
+  TOOLS.agents_create.output.parse({
+    agent: {
+      id: validSup.worker,
+      name: "worker",
+      harness: "pi",
+      status: "starting",
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    },
+    created: true,
+    supervision: validSup,
+  });
 });
 
 test("JSON examples in specification/draft/managed-agents.md validate against schema.ts", () => {

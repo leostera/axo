@@ -6,8 +6,9 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
+  CORE_TOOL_NAMES,
   isTerminalSubmissionState,
-  TOOL_NAMES,
+  SUPERVISION_TOOL_NAMES,
   type Delivery,
   type HarnessCapability,
   type Submission,
@@ -122,7 +123,10 @@ export async function runConformance(
     );
     const listed = await client.listTools();
     const byName = new Map(listed.map((t) => [t.name, t]));
-    for (const toolName of TOOL_NAMES) {
+    const required = discovered.settings.supervision
+      ? [...CORE_TOOL_NAMES, ...SUPERVISION_TOOL_NAMES]
+      : [...CORE_TOOL_NAMES];
+    for (const toolName of required) {
       const tool = byName.get(toolName);
       assert.ok(tool, `tools/list missing reserved tool ${toolName}`);
       assert.ok(tool.inputSchema, `tool ${toolName} missing inputSchema`);

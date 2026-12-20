@@ -4,6 +4,13 @@ import type { SignIn } from "./sign-in-lease";
 import type { ProjectOutcome } from "../project-store";
 import type { ProjectUsageOutcome } from "../project-usage";
 import type { ProjectRequest, ProjectUsageRequest } from "@axo/protocol";
+import type {
+  StoredSupervision,
+  SupervisionListFilter,
+  SupervisionRemoveInput,
+  SupervisionUpsertInput,
+  SupervisionUpsertOutcome,
+} from "../supervision-store";
 
 export { APP_ORIGIN };
 
@@ -56,6 +63,10 @@ type AccountStub = {
   deleteShare?(shareId: string): Promise<boolean>;
   projectRequest?(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
   projectUsage?(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
+  supervisionsUpsert?(input: SupervisionUpsertInput): Promise<SupervisionUpsertOutcome>;
+  supervisionsRemove?(input: SupervisionRemoveInput): Promise<{ removed: boolean; supervisionId?: string }>;
+  supervisionsList?(filter?: SupervisionListFilter): Promise<StoredSupervision[]>;
+  supervisionsRemoveAgent?(ref: { hostId: string; sessionId: string }): Promise<number>;
   createPairing?(codeVerifier: string, pairingId: string, now: number, expiresAt: number): Promise<"created" | "collision" | "limited">;
   cancelPairing?(codeVerifier: string, pairingId: string): Promise<void>;
   redeemPairing?(input: {

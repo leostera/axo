@@ -486,3 +486,14 @@ Scenarios and a machine-checked model of §6 to §8 accompany this document.
 - **Agent Client Protocol** connects an editor to the agent it draws. A server MAY also speak it for interactive use; the two answer different questions.
 - **A2A** exchanges tasks and messages between agents that trust each other as peers. This extension is for the party that runs agents and the parties that direct them.
 - **AXP**, the Agent Xchange Protocol drafted in the Axo repository, specified hosts, hubs, replicated logs and pairing. This extension takes its command and delivery semantics and leaves transport, replication and device trust to MCP and to each server.
+
+## 19. Supervision (optional)
+
+When a server advertises `"supervision": true` in its `dev.leostera.mcp/managed-agents` extension capabilities, it exposes Erlang/OTP-style agent-to-agent monitoring without polling loops:
+
+- **`agents_supervise`** (`erlang:monitor/2`): Registers or updates a durable supervision link `{ supervisor, worker, on?, delivery?, once? }` (`on` defaults to `["completed", "blocked", "failed"]`, `delivery` defaults to `"followUp"`, `once` defaults to `false`). Self-supervision (`supervisor === worker`) MUST be rejected.
+- **`agents_unsupervise`** (`erlang:demonitor/1`): Removes a supervision link by `supervisionId` or `{ supervisor, worker }`.
+- **`agents_supervisions`**: Lists active supervision links, optionally filtered by `supervisor` and/or `worker`.
+- **`agents_create({ supervisor, superviseOn?, superviseDelivery?, superviseOnce? })`** (`spawn_monitor`): Atomically registers a supervision link from `supervisor` to the newly created worker immediately upon creation, eliminating any race between creation and monitoring.
+
+On genuine live worker transitions (`completed`, `blocked`, `failed`), the server delivers a concise signal prompt to each subscribed supervisor using the link's `delivery` mode (`followUp` or `steer`) and a deterministic `requestId`. Links with `once: true` are automatically removed on first delivery. Supervision is purely agent-to-agent and carries no dependency on any higher-level grouping or workspace model.

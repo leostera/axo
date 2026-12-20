@@ -83,6 +83,37 @@ function stubBackend(): ManagedAgentsBackend {
       agents.delete(agentId);
       return { agent };
     },
+    agents_supervise: ({ supervisor, worker, on, delivery, once }) => ({
+      supervision: {
+        id: "sup-1",
+        supervisor,
+        worker,
+        on: on ?? ["completed", "blocked", "failed"],
+        delivery: delivery ?? "followUp",
+        once: once ?? false,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+      created: true,
+    }),
+    agents_unsupervise: ({ supervisionId }) => ({
+      removed: true,
+      supervisionId: supervisionId ?? "sup-1",
+    }),
+    agents_supervisions: () => ({
+      supervisions: [
+        {
+          id: "sup-1",
+          supervisor: "agent-1",
+          worker: "agent-2",
+          on: ["completed", "blocked", "failed"],
+          delivery: "followUp",
+          once: false,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      ],
+    }),
   };
 }
 
@@ -91,6 +122,7 @@ const VALID_CAPS = {
   isolation: "none" as const,
   delete: ["archive" as const, "erase" as const],
   history: ["messages"],
+  supervision: true,
 };
 
 test("managedAgentsExtension wires into McpServer, advertises capabilities, and round-trips typed calls & errors", async () => {
@@ -130,8 +162,24 @@ test("managedAgentsExtension wires into McpServer, advertises capabilities, and 
       harness: "pi",
       name: "Axo Web",
       idempotencyKey: "key-12345678",
+      supervisor: "agent-1",
     });
     assert.equal(created.agent.id, "agent-2");
+
+    const sup = await api.supervise({
+      supervisor: "agent-1",
+      worker: "agent-2",
+      on: ["completed", "failed"],
+      once: true,
+    });
+    assert.equal(sup.created, true);
+    assert.equal(sup.supervision.once, true);
+
+    const sups = await api.supervisions({ supervisor: "agent-1" });
+    assert.equal(sups.supervisions.length, 1);
+
+    const unsup = await api.unsupervise({ supervisionId: sup.supervision.id });
+    assert.equal(unsup.removed, true);
 
     await assert.rejects(
       () => api.get({ agentId: "missing" }),
