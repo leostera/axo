@@ -130,6 +130,8 @@ final class CloudAssistantTests: XCTestCase {
     world.state.refusesCreate = false
     await world.phone.refreshCloudModels()
     XCTAssertFalse(world.phone.assistantNeedsProvider)
+    XCTAssertNil(world.phone.assistantFailure)
+    XCTAssertNil(world.phone.current?.failure)
   }
 
   func testClearedLegacyBindingReturnsToCloudDraftAndKeepsMacHistory() async throws {

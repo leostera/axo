@@ -726,6 +726,7 @@ public final class PhoneWorkbench {
     guard let current, current.isCloud, link == .connected else { return }
     if let session = selection?.session { await current.loadModels(in: session) }
     else { await current.loadDraftModels(for: .pi) }
+    if !assistantNeedsProvider, assistantFailure == CloudAssistant.setupMessage { assistantFailure = nil }
   }
 
   private func startAssistant(from draft: Selection) async -> SendOutcome {

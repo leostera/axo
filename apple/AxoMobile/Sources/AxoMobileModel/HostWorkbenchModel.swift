@@ -947,8 +947,9 @@ public final class HostWorkbenchModel {
 
   private func receiveCloudModels(_ models: [PiModel]) {
     guard isCloud else { return }
+    let recovered = cloudNeedsProvider && !models.isEmpty
     cloudNeedsProvider = models.isEmpty
-    if !models.isEmpty, failure == CloudAssistant.setupMessage { failure = nil }
+    if recovered || (!models.isEmpty && failure == CloudAssistant.setupMessage) { failure = nil }
   }
 
   private func noteCloudFailure(_ error: Error) {
