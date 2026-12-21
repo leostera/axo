@@ -1047,7 +1047,7 @@ test("activity indicators align on the right across sidebar, workspace rail, ses
     const sidebarMarker = await sidebarRow.locator(".chat-row-marker .session-spinner").boundingBox();
     assert.ok(sidebarMarker.x >= sidebarName.x + sidebarName.width - 1, "sidebar chat indicator is on the right");
 
-    // 2. Project workspace rail: every row's marker is to the right of copy & time, vertically aligned, no left gutter.
+    // 2. Project workspace rail: leading icons occupy the left gutter; copy, time and status stay aligned.
     const railSummaryX = (await workspace.locator("summary").first().boundingBox()).x;
     const memberRows = workspace.locator(".project-member");
     const memberCount = await memberRows.count();
@@ -1058,7 +1058,10 @@ test("activity indicators align on the right across sidebar, workspace rail, ses
       const copyBox = await row.locator(".project-member-copy").boundingBox();
       const timeBox = await row.locator("time").boundingBox();
       const markerBox = await row.locator(".project-member-marker").boundingBox();
-      assert.ok(Math.abs(copyBox.x - (railSummaryX + 8)) <= 2, "workspace row copy aligns cleanly on the left with no dead gutter");
+      const iconBox = await row.locator(".session-icon").boundingBox();
+      assert.ok(Math.abs(iconBox.x - (railSummaryX + 8)) <= 2, "workspace icons align with the left inset");
+      assert.ok(Math.abs(copyBox.x - (iconBox.x + iconBox.width + 10)) <= 1, "copy follows the leading mark with a compact gap");
+      assert.ok(Math.abs(iconBox.y - copyBox.y) <= 2, "leading marks align with the title rather than the full row");
       assert.ok(timeBox.x >= copyBox.x + copyBox.width - 1, "timestamp sits right of copy");
       assert.ok(markerBox.x >= timeBox.x + timeBox.width - 1, "workspace marker sits right of timestamp");
       markerXs.push(markerBox.x + markerBox.width / 2);

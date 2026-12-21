@@ -21,7 +21,7 @@ test("directory defaults stabilize Working and Active rows but explicit sort cho
     const page = await app.browser.newPage();
     await page.goto(`${app.appUrl}/__tests__/chat/sessions/`, { waitUntil: "networkidle" });
     const list = page.getByRole("region", { name: "All sessions" });
-    const rows = list.locator(".sessions-name > span[title]:not(.session-details)");
+    const rows = list.locator(".sessions-name-copy > span[title]:not(.session-details)");
     const names = async () => (await rows.allTextContents()).map(name => name.trim());
     const alphabetical = ["alpha", "build 2", "Build 10", "Zulu"];
     await rows.nth(5).waitFor();
@@ -38,7 +38,7 @@ test("directory defaults stabilize Working and Active rows but explicit sort cho
     await sort.selectOption("activity");
     assert.deepEqual(await names(), ["Build 10", "Zulu", "alpha", "build 2"]);
     cloud.activity(sid(1), seconds + 200);
-    await page.waitForFunction(() => document.querySelector(".sessions-name > span[title]:not(.session-details)")?.textContent === "Zulu");
+    await page.waitForFunction(() => document.querySelector(".sessions-name-copy > span[title]:not(.session-details)")?.textContent === "Zulu");
     assert.deepEqual(await names(), ["Zulu", "Build 10", "alpha", "build 2"]);
     await sort.selectOption("created");
     assert.deepEqual(await names(), ["Zulu", "alpha", "Build 10", "build 2"]);
