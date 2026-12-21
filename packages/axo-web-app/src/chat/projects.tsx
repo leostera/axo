@@ -10,7 +10,7 @@ import "./projects.css";
 type Mutation = Exclude<ProjectRequest, { op: "list" }>;
 type ProjectDetails = Pick<Project, "name" | "icon" | "symbol" | "instructions" | "pinned" | "coordinatorModel" | "sessionModel">;
 type FormState =
-  | { kind: "create"; sessions: ProjectRef[] }
+  | { kind: "create"; sessions: ProjectRef[]; onCreated?: (projectId: string) => void }
   | { kind: "add"; project: Project };
 
 type Dialog = FormState
@@ -31,7 +31,7 @@ interface Projects {
   open(id: string | null, view?: ProjectView): void;
   start(project: Project): void;
   refresh(): void;
-  create(): void;
+  create(onCreated?: (projectId: string) => void): void;
   save(project: Project, details: ProjectDetails): Promise<boolean>;
   add(project: Project): void;
   move(sessions: ProjectRef[]): void;
@@ -91,7 +91,7 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
     workbench, projects: items, loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
     href: id => projectPath(basePath, id), open, start,
     refresh: () => void workbench.refreshProjects(),
-    create: () => setDialog({ kind: "create", sessions: [] }),
+    create: onCreated => setDialog({ kind: "create", sessions: [], onCreated }),
     save: async (project, details) => {
       if (!snapshot || pending) return false;
       return workbench.updateProjects({ op: "update", id: project.id, revision: snapshot.revision,
@@ -145,7 +145,10 @@ function ProjectDialog({ state, workbench, close, create }: {
     if (!ref.current?.open) return;
     if (!saved) return setFailed(true);
     close();
-    if (change.op === "create") open(change.id);
+    if (change.op === "create") {
+      if (state.kind === "create" && state.onCreated) state.onCreated(change.id);
+      else open(change.id);
+    }
   }
 
   const snapshot = workbench.projectSnapshot;

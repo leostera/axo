@@ -24,6 +24,7 @@ import { rowAt, type Split } from "./branch-history.ts";
 import { QueuedMessages } from "./queued-messages.tsx";
 import { SendButton, CompletionMenu } from "./composer-controls.tsx";
 import { ModelPicker } from "./model-picker.tsx";
+import { NewSessionPicker } from "./new-session-picker.tsx";
 import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from "./skills.ts";
 import { matchingCommands, slashQuery, withCommand } from "./pi-controls.ts";
 import { canAnswerQuestionHere, type Delivery } from "./transcript.ts";
@@ -598,6 +599,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   onApps?: () => void;
 }) {
   const draft = workbench.draft();
+  const newSession = workbench.selection?.kind === "new" && !workbench.isAssistant;
   const files = workbench.attachments();
   const field = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -626,12 +628,24 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   useLayoutEffect(() => {
     const element = field.current;
     if (!element) return;
-    element.style.height = "auto";
-    element.style.height = `${Math.min(element.scrollHeight, 220)}px`;
+    const fit = () => {
+      element.style.height = "auto";
+      element.style.height = `${Math.min(element.scrollHeight, 220)}px`;
+    };
+    fit();
+    // Project selection can mount a split workspace before it measures its mobile width.
+    let width = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (element.clientWidth === width) return;
+      width = element.clientWidth;
+      fit();
+    });
+    observer.observe(element);
     if (caret.current !== null) {
       element.setSelectionRange(caret.current, caret.current);
       caret.current = null;
     }
+    return () => observer.disconnect();
   }, [draft, listening]);
 
   const draftKey = workbench.selectedDraftKey;
@@ -782,6 +796,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
       ) : null}
       <QueuedMessages workbench={workbench} preference={preference} />
       {voice && listening ? <VoiceListeningBar voice={voice} canSend={canSend} /> : (
+        <div className={newSession ? "new-session-composer" : undefined}>
+        {newSession && <NewSessionPicker workbench={workbench} />}
         <form className={dragging ? "composer dragging" : "composer"} onSubmit={event => {
           event.preventDefault();
           if (ready) onSend(workbench.defaultDelivery);
@@ -841,7 +857,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
               else if (choice === "files") picker.current?.click();
               else onApps?.();
             }} plugins={Boolean(onApps)} />
-            <HostPicker workbench={workbench} />
+            {!newSession && <HostPicker workbench={workbench} />}
             <AgentPicker workbench={workbench} />
             <ModelPicker workbench={workbench} session={session} disabled={!canSend || workbench.isSending || !!workbench.projectModel} />
             <button type="button" className="round-button composer-mic"
@@ -853,6 +869,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
             <SendButton ready={ready} onSend={onSend} preference={preference} queueByDefault={queueByDefault} />
           </div>
         </form>
+        </div>
       )}
     </div>
   );

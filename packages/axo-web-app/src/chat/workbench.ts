@@ -322,7 +322,7 @@ export class Chat {
 /**
  * The open chat, or a new one waiting for its first message on the open Mac, in its home folder.
  */
-export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string; coordinator?: boolean; assistant?: true };
+export type Selection = { kind: "chat"; sessionId: string } | { kind: "new"; projectId?: string; coordinator?: boolean; assistant?: true; draftScope?: string; ignoreProjectModel?: true };
 
 export type SendOutcome =
   | { kind: "sent" }
@@ -476,7 +476,7 @@ export class ChatWorkbench {
   private preferredAgent: CodingAgent = "pi";
   get projectModel(): ProjectModel | undefined {
     const draft = this.selection;
-    if (draft?.kind !== "new" || !draft.projectId) return;
+    if (draft?.kind !== "new" || !draft.projectId || draft.ignoreProjectModel) return;
     const project = this.projectSnapshot?.projects.find(item => item.id === draft.projectId);
     return draft.coordinator ? project?.coordinatorModel : project?.sessionModel;
   }
@@ -1835,6 +1835,7 @@ export class ChatWorkbench {
     if (!hostId && !projectId && this.isAssistant && this.hosts.some(host => host.hostId === this.assistantReturnHostId)) {
       hostId = this.assistantReturnHostId;
     }
+    if (!hostId && this.openHost?.status !== "online") hostId = this.hosts.find(host => host.status === "online")?.hostId ?? null;
     this.branchFocus = undefined;
     this.navigationRevision += 1;
     const next: Selection = projectId ? { kind: "new", projectId, ...(coordinator && { coordinator }) } : { kind: "new" };
@@ -1850,12 +1851,33 @@ export class ChatWorkbench {
     this.changed();
   }
 
+  /** A delayed New Project dialog may only select into the draft that opened it. */
+  onDraftProjectCreated(): (projectId: string) => void {
+    const draft = this.selection, revision = this.navigationRevision;
+    return projectId => {
+      if (this.selection === draft && this.navigationRevision === revision) this.chooseDraftProject(projectId);
+    };
+  }
+
+  /** Change filing, not draft identity: scoped drafts, uploads and dictation stay intact. */
+  chooseDraftProject(projectId: string | null): void {
+    const draft = this.selection;
+    if (this.isSending || draft?.kind !== "new" || draft.assistant || (draft.projectId ?? null) === projectId) return;
+    if (projectId && !this.projectSnapshot?.projects.some(project => project.id === projectId && !project.archived)) return;
+    const draftScope = draft.draftScope ?? this.draftKey(draft).slice(`${this.openHostId}/`.length);
+    this.navigationRevision += 1;
+    const ignoreProjectModel = draft.ignoreProjectModel || this.draftModelChoices.has(this.manualModelKey);
+    this.selection = { kind: "new", draftScope, ...(projectId && { projectId }), ...(ignoreProjectModel && { ignoreProjectModel: true }) };
+    this.failure = null;
+    this.changed();
+  }
+
   /** A new draft moves to the chosen host; an existing chat asks before forking. */
   chooseHost(hostId: string): void {
     if (this.isAssistant) return;
     const selection = this.selection;
     const target = this.hosts.find(host => host.hostId === hostId);
-    if (!selection || !target || hostId === this.openHostId || this.hostFork) return;
+    if (this.isSending || !selection || !target || target.status !== "online" || hostId === this.openHostId || this.hostFork) return;
     if (selection.kind === "chat") {
       this.offerHostFork(selection, target);
       return;
@@ -1866,6 +1888,7 @@ export class ChatWorkbench {
     this.setDraft("", selection);
     this.setAttachments([], selection);
     this.openMac(hostId);
+    this.selection = selection;
     if (text) this.setDraft(text);
     this.setAttachments(files);
     this.changed();
@@ -2169,6 +2192,7 @@ export class ChatWorkbench {
   private draftKey(selection: Selection, hostId = this.openHostId): string {
     if (selection.kind === "chat") return `${hostId}/chat/${selection.sessionId}`;
     if (selection.assistant) return "assistant";
+    if (selection.draftScope) return `${hostId}/${selection.draftScope}`;
     const scope = selection.coordinator ? "coordinator" : "new";
     return selection.projectId ? `${hostId}/${scope}/${selection.projectId}` : `${hostId}/new`;
   }
@@ -2954,9 +2978,11 @@ export class ChatWorkbench {
     return this.newProjectId ? `${scope}/${this.newProjectId}` : scope;
   }
 
+  private get manualModelKey(): string { return `${this.agentHostKey}/${this.selectedDraftKey}/${this.newChatAgent}`; }
+
   get draftModelChoice(): { model: PiModel; thinkingLevel?: ThinkingLevel } | undefined {
     const settings = this.projectModel;
-    if (!settings) return this.draftModelChoices.get(this.draftCatalogScope);
+    if (!settings) return this.draftModelChoices.get(this.manualModelKey);
     if (!settings.model) return;
     // The session's own catalog is authoritative before its first prompt.
     return { model: { ...settings.model, name: settings.model.id, thinkingLevels: [] }, thinkingLevel: settings.thinkingLevel };
@@ -2998,12 +3024,13 @@ export class ChatWorkbench {
   chooseDraftModel(scope: string, model?: PiModel, thinkingLevel?: ThinkingLevel): boolean {
     if (this.isSending || this.projectModel || this.selection?.kind !== "new" || scope !== this.draftCatalogScope) return false;
     if (model && this.newChatAgent === "claude-code") return false;
-    if (!model) this.draftModelChoices.delete(scope);
+    const key = this.manualModelKey;
+    if (!model) this.draftModelChoices.delete(key);
     else {
       const actual = this.draftModels?.kind === "loaded"
         ? this.draftModels.items.find(item => item.provider === model.provider && item.id === model.id) : undefined;
       if (!actual || (thinkingLevel && !actual.thinkingLevels.includes(thinkingLevel))) return false;
-      this.draftModelChoices.set(scope, { model: actual, thinkingLevel });
+      this.draftModelChoices.set(key, { model: actual, thinkingLevel });
     }
     this.changed();
     return true;

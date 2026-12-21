@@ -4099,6 +4099,117 @@ test("project roles keep the draft on its chosen machine and never leak into ano
   assert.equal(workbench.draftModelChoice, undefined);
 });
 
+test("draft project selection preserves identity, text and existing workspace drafts", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  account.projects = async () => ({ revision: 1, projects: [project, { ...project, id: sid(52), archived: true }] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id);
+  assert.equal(workbench.newProjectId, project.id, "workspace preselects its project");
+  workbench.setDraft("Workspace draft");
+  workbench.newChat();
+  assert.equal(workbench.newProjectId, null, "global New chat is unfiled");
+  workbench.setDraft("Global draft");
+  const key = workbench.selectedDraftKey;
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newProjectId, project.id);
+  assert.equal(workbench.draft(), "Global draft");
+  assert.equal(workbench.selectedDraftKey, key, "uploads and dictation retain their destination");
+  workbench.chooseDraftProject(sid(52));
+  assert.equal(workbench.newProjectId, project.id, "archived projects cannot be selected");
+  workbench.chooseDraftProject(null);
+  assert.equal(workbench.newProjectId, null);
+  assert.equal(workbench.draft(), "Global draft");
+  workbench.newChat(null, project.id);
+  assert.equal(workbench.draft(), "Workspace draft", "another scoped draft is never overwritten");
+  workbench.chooseDraftProject(null);
+  assert.equal(workbench.draft(), "Workspace draft");
+});
+
+test("global drafts prefer the last online host and reject an offline destination", async t => {
+  const account = new FakeAccount();
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop", online: false });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.setDraft("Keep this");
+  workbench.chooseHost(forkTarget.hostId);
+  assert.equal(workbench.openHostId, hostId);
+  assert.equal(workbench.draft(), "Keep this");
+  workbench.newChat(forkTarget.hostId);
+  workbench.newChat();
+  assert.equal(workbench.openHostId, hostId, "a global draft falls back to an online host");
+  assert.equal(workbench.newProjectId, null);
+});
+
+test("New Project callback selects the created project only in its original draft", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  account.projects = async () => ({ revision: 1, projects: [project] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.setDraft("Keep these words");
+  const created = workbench.onDraftProjectCreated();
+  created(project.id);
+  assert.equal(workbench.newProjectId, project.id);
+  assert.equal(workbench.draft(), "Keep these words");
+  const abandoned = workbench.onDraftProjectCreated();
+  workbench.newChat();
+  abandoned(project.id);
+  assert.equal(workbench.newProjectId, null);
+  workbench.openAssistant();
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newProjectId, null, "Ask Axo never gets project filing");
+});
+
+test("project defaults follow selection unless this draft has a manual model", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  project.sessionModel = { agent: "opencode", model: { provider: "local", id: "project" } };
+  account.projects = async () => ({ revision: 1, projects: [project] });
+  const manual = { provider: "openai", id: "manual", name: "My model", thinkingLevels: [] };
+  account.answers.set("axo.remote.agents.models", { models: [manual] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newChatAgent, "opencode");
+  assert.equal(workbench.draftModelChoice?.model.id, "project");
+  workbench.chooseDraftProject(null);
+  await workbench.loadDraftModels();
+  assert.equal(workbench.chooseDraftModel(workbench.draftCatalogScope, manual), true);
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newChatAgent, "pi");
+  assert.equal(workbench.draftModelChoice?.model.id, "manual");
+  workbench.chooseDraftProject(null);
+  assert.equal(workbench.draftModelChoice?.model.id, "manual");
+});
+
+test("draft host and project choice files on the selected host before prompting", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop" });
+  const ref = { hostId: forkTarget.hostId, sessionId: sid(7) };
+  let filed = false;
+  account.projects = async request => {
+    if (request.op === "list") return { revision: 1, projects: [project] };
+    assert.deepEqual(request, { op: "move", id: project.id, revision: 1, sessions: [ref] });
+    assert.equal(account.commands.some(call => call.method.endsWith("session.prompt")), false);
+    filed = true;
+    return { revision: 2, projects: [{ ...project, sessions: [...project.sessions, ref] }] };
+  };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.setDraft("Start on the laptop");
+  workbench.chooseDraftProject(project.id);
+  workbench.chooseHost(forkTarget.hostId);
+  assert.equal(workbench.draft(), "Start on the laptop");
+  assert.equal(workbench.newProjectId, project.id);
+  assert.equal((await workbench.send()).kind, "sent");
+  assert.ok(filed);
+  assert.equal(workbench.projectOf(ref)?.id, project.id);
+  assert.equal(account.commands.find(call => call.method.endsWith("session.create"))?.params.target.hostId, forkTarget.hostId);
+});
+
 // MARK: - Premature idle/ready regressions
 
 test("openChat uses live session status after open() resolves and keeps active progress", async t => {
