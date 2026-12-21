@@ -6,6 +6,40 @@ import { xaiAdapter } from "./providers/xai";
 import { googleAdapter } from "./providers/google";
 import { abortable, readSSE, ProviderStreamError } from "./providers/transport";
 
+/** Classify only known machine codes. Never reflect upstream messages, prompts or credentials. */
+async function providerFailure(response: Response, signal: AbortSignal): Promise<string> {
+  const prefix = `Provider request failed (HTTP ${response.status})`;
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel();
+    return `${prefix}. Reconnect this provider in Settings → Providers.`;
+  }
+  if ((response.status === 400 || response.status === 404) && response.body) {
+    const reader = response.body.getReader();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const chunk = await abortable(reader.read(), deadline);
+        if (chunk.done) break;
+        bytes += chunk.value.byteLength;
+        if (bytes > 8192) return prefix;
+        chunks.push(chunk.value);
+      }
+      const body = new Uint8Array(bytes);
+      let offset = 0;
+      for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+      const error = JSON.parse(new TextDecoder().decode(body))?.error;
+      if (error?.code === "model_not_found" || error?.subreason === "model_not_in_accessible_catalog" || error?.param === "model")
+        return `${prefix}. The selected model is not available for this account. Choose a current model in Settings → Providers.`;
+    } catch { signal.throwIfAborted(); }
+    finally { void reader.cancel().catch(() => undefined); reader.releaseLock(); }
+    return prefix;
+  }
+  await response.body?.cancel();
+  return response.status === 429 ? `${prefix}. The provider is rate limited or its quota is exhausted. Try later or switch providers.` : prefix;
+}
+
 /** Every callback owns a full, independent snapshot; failures retain already streamed content. */
 export async function streamCloudCompletion(input: CloudCompletionInput): Promise<CloudAssistantMessage> {
   const message: CloudAssistantMessage = {
@@ -22,9 +56,7 @@ export async function streamCloudCompletion(input: CloudCompletionInput): Promis
       body: JSON.stringify(adapter.body), signal: input.signal, redirect: "manual",
     }), input.signal);
     if (!response.ok) {
-      await response.body?.cancel();
-      // Never reflect upstream bodies: they can contain credentials, prompts or account details.
-      throw new ProviderStreamError(`Provider request failed (HTTP ${response.status})`);
+      throw new ProviderStreamError(await providerFailure(response, input.signal));
     }
     if (!response.body) throw new ProviderStreamError("Provider returned no stream");
     await readSSE(response.body, input.signal, async (event) => {

@@ -42,6 +42,7 @@ export type CloudRuntimeDeps = {
   update(sessionId: string, metadata: SessionMetadata): void;
   progress(sessionId: string, slot: string, snapshot: unknown): void;
   status(sessionId: string, status: SessionStatus): void;
+  currentStatus(sessionId: string): SessionStatus | null;
   waitUntil(promise: Promise<unknown>): void;
   workChanged(): void;
   readSource(hostId: string, sessionId: string, epoch: number, through: number): Promise<ClientRecord[]>;
@@ -64,6 +65,7 @@ export class CloudAgentRuntime {
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL,
       state TEXT NOT NULL, entry_id TEXT NOT NULL, created_at INTEGER NOT NULL)`);
     deps.sql.exec("CREATE INDEX IF NOT EXISTS cloud_prompt_queue ON cloud_prompts(session_id,state,created_at)");
+    deps.sql.exec("UPDATE cloud_prompts SET state='completed' WHERE state='done'");
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_creations (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, session_id TEXT NOT NULL)`);
     this.transcripts = new CloudTranscripts({ ...deps.transcript, header: id => this.session(id).header });
   }
@@ -86,7 +88,7 @@ export class CloudAgentRuntime {
       await this.settleOpenTools(row.session_id);
       const message = this.failure("Axo Cloud restarted during this turn. Review the saved tool results before retrying; an interrupted action may have completed.");
       await this.transcripts.append(row.session_id, [{ type: "message", message }]);
-      this.deps.sql.exec("UPDATE cloud_prompts SET state='done' WHERE session_id=? AND state='running'", row.session_id);
+      this.deps.sql.exec("UPDATE cloud_prompts SET state='failed' WHERE session_id=? AND state='running'", row.session_id);
       this.deps.sql.exec("UPDATE cloud_sessions SET active_prompt=NULL WHERE session_id=?", row.session_id);
       this.deps.status(row.session_id, "ready");
       this.deps.event("recovered");
@@ -115,7 +117,7 @@ export class CloudAgentRuntime {
   private async defaultModel() {
     const snapshot = await this.providers();
     if (snapshot.defaultModel && snapshot.providers.some(p => p.id === snapshot.defaultModel!.provider && p.connected)) return snapshot.defaultModel;
-    const provider = snapshot.providers.find(p => p.connected);
+    const provider = snapshot.providers.find(p => p.connected && p.models.length > 0);
     return provider?.models[0] ? { provider: provider.id, model: provider.models[0].id, thinking: "off" as const } : null;
   }
 
@@ -154,7 +156,7 @@ export class CloudAgentRuntime {
     const meta = this.deps.metadata(id)!;
     return { hostId: this.deps.hostId, sessionId: id, shells: [], layout: null, updatedAt: new Date().toISOString(),
       ...(meta.name ? { name: meta.name } : {}), emoji: meta.emoji, folderName: null,
-      hasAgent: meta.hasAgent, status: this.busy(id) ? "working" : "ready", createdAt: meta.createdAt ?? 0,
+      hasAgent: meta.hasAgent, status: this.deps.currentStatus(id) ?? (this.busy(id) ? "working" : "ready"), createdAt: meta.createdAt ?? 0,
       lastMessageAt: meta.lastMessageAt, pi: meta.pi };
   }
 
@@ -162,10 +164,11 @@ export class CloudAgentRuntime {
     const snapshot = this.snapshot(id);
     const metadata = this.deps.metadata(id)!;
     return { id, sessionId: id, name: snapshot.name ?? "Cloud session", emoji: metadata.emoji,
-      harness: "pi", status: metadata.archived ? "archived" : this.busy(id) ? "working" : "idle",
+      harness: "pi", status: metadata.archived ? "archived" : this.deps.currentStatus(id) === "needsAttention" ? "input_required" : this.busy(id) ? "working" : "idle",
       workspace: "/", createdAt: new Date((metadata.createdAt ?? 0) * 1000).toISOString(),
       updatedAt: new Date((metadata.lastMessageAt ?? metadata.createdAt ?? 0) * 1000).toISOString(),
-      model: metadata.pi?.model, thinkingLevel: metadata.pi?.thinkingLevel ?? "off" };
+      ...(metadata.pi?.model ? { model: `${metadata.pi.model.provider}/${metadata.pi.model.id}` } : {}),
+      thinkingLevel: metadata.pi?.thinkingLevel ?? "off" };
   }
   list(): Array<Record<string, unknown>> {
     return this.deps.sql.exec<{ session_id: string }>("SELECT session_id FROM cloud_sessions ORDER BY rowid DESC")
@@ -175,7 +178,7 @@ export class CloudAgentRuntime {
     const row = this.deps.sql.exec<PromptRow>("SELECT * FROM cloud_prompts WHERE id=? AND session_id=?", requestId, id).toArray()[0];
     if (!row) throw new CloudAgentError("Unknown cloud prompt submission");
     return { id: `sub_${row.id}`, agentId: id, requestId: row.id, delivery: row.delivery,
-      state: row.state === "running" || row.state === "done" ? "delivered" : row.state === "cancelled" ? "cancelled" : "queued",
+      state: row.state === "accepting" ? "queued" : row.state,
       createdAt: new Date(row.created_at).toISOString(), updatedAt: new Date(row.created_at).toISOString() };
   }
 
@@ -186,7 +189,7 @@ export class CloudAgentRuntime {
     if (model && !(await this.models()).some(candidate => candidate.provider === model.provider && candidate.id === model.id))
       throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
     if (this.busy(id)) throw new CloudAgentError("The session started working; stop it before switching models", -32009);
-    const selected = model ? { ...model, name: model.id } : meta.pi?.model ?? null;
+    const selected = model ? { provider: model.provider, id: model.id, name: model.id } : meta.pi?.model ?? null;
     this.deps.update(id, { ...meta, pi: { model: selected, thinkingLevel: thinkingLevel ?? meta.pi?.thinkingLevel ?? "off" } });
     const entries: Record<string, unknown>[] = [];
     if (model) entries.push({ type: "model_change", provider: model.provider, modelId: model.id });
@@ -250,17 +253,20 @@ export class CloudAgentRuntime {
       this.deps.sql.exec("UPDATE cloud_sessions SET active_prompt=? WHERE session_id=?", prompt.id, id);
       this.deps.status(id, "working");
       this.deps.event("started");
+      let terminal: "completed" | "failed" | "cancelled" = "failed";
       try {
         await this.deliver(prompt, turn);
         const outcome = await this.run(id, turn);
+        terminal = turn.controller.signal.aborted ? "cancelled" : outcome;
         this.deps.event(turn.controller.signal.aborted ? "aborted" : outcome);
       } catch (error) {
+        terminal = turn.controller.signal.aborted ? "cancelled" : "failed";
         this.deps.event(turn.controller.signal.aborted ? "aborted" : "failed");
         await this.settleOpenTools(id);
         const message = this.failure(turn.controller.signal.aborted ? "Turn stopped." : error instanceof CloudAgentError ? error.message : "The cloud turn failed. Check the provider connection in Settings → Providers and try again.", turn.controller.signal.aborted);
         await this.transcripts.append(id, [{ type: "message", message }]);
       } finally {
-        for (const requestId of turn.prompts) this.deps.sql.exec("UPDATE cloud_prompts SET state='done' WHERE id=?", requestId);
+        for (const requestId of turn.prompts) this.deps.sql.exec("UPDATE cloud_prompts SET state=? WHERE id=?", terminal, requestId);
         this.deps.sql.exec("UPDATE cloud_sessions SET active_prompt=NULL WHERE session_id=?", id);
         this.deps.progress(id, "message", null);
         this.turns.delete(id);
@@ -277,6 +283,8 @@ export class CloudAgentRuntime {
       { type: "custom", customType: "axo.command", data: { commandId: prompt.id } },
       { id: prompt.entry_id, type: "message", message: { role: "user", content: [{ type: "text", text: prompt.text }], timestamp: Date.now() } },
     ]);
+    const metadata = this.deps.metadata(prompt.session_id)!;
+    this.deps.update(prompt.session_id, { ...metadata, lastMessageAt: Math.floor(Date.now() / 1000) });
     await this.deps.context(prompt.session_id, prompt.id);
   }
   private async injectSteering(id: string, turn: ActiveTurn, messages: CloudMessage[]): Promise<boolean> {

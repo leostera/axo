@@ -1,59 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ClientRecord, SessionMetadata } from "@axo/protocol";
-import { CloudAgentRuntime, type CloudRuntimeDeps } from "../src/cloud-agent/runtime";
-import { sqlStorage } from "./sql-storage";
-
-function fixture() {
-  const sql = sqlStorage();
-  const accountId = crypto.randomUUID(), hostId = crypto.randomUUID();
-  const records = new Map<string, ClientRecord[]>();
-  const metadata = new Map<string, SessionMetadata>();
-  const background: Promise<unknown>[] = [];
-  const events: string[] = [];
-  const commits: number[] = [];
-  let failAtCount: number | undefined;
-  const deps: CloudRuntimeDeps = {
-    sql, accountId, hostId, env: {} as Env, exports: {} as Cloudflare.Exports,
-    account: {
-      cloudProviderRequest: async () => ({ providers: [], defaultModel: null }),
-      resolveCloudProvider: async () => null,
-    },
-    metadata: id => metadata.get(id), update: (id, value) => { metadata.set(id, value); },
-    progress() {}, status() {}, workChanged() {}, context: async () => ({ role: "none", revision: 0 }),
-    event: value => { events.push(value); }, waitUntil: promise => { background.push(promise); },
-    tools: async () => ({ definitions: [], call: async () => "unused" }),
-    readSource: async (_host, id, _epoch, through) => (records.get(id) ?? []).slice(0, through),
-    transcript: {
-      binding: sessionId => ({ accountId, hostId, sessionId }),
-      store: id => ({
-        head: async () => ({ epoch: 1, count: records.get(id)?.length ?? 0 }) as never,
-        read: async (_binding, request) => {
-          const all = records.get(id) ?? [];
-          const start = request.last ? Math.max(0, all.length - request.last) : request.after ?? 0;
-          return { kind: "records", epoch: 1, records: all.slice(start, start + request.limit) } as never;
-        },
-      }),
-      commit: async params => {
-        assert.ok(params.records.length > 0 && params.records.length <= 64);
-        const all = records.get(params.sessionId) ?? [];
-        if (failAtCount !== undefined && all.length === failAtCount) {
-          failAtCount = undefined;
-          throw new Error("simulated interrupted append");
-        }
-        assert.equal(params.from, all.length + 1);
-        commits.push(params.records.length);
-        for (const record of params.records) all.push({ ...record, format: "pi/3", cursor: all.length + 1 });
-        records.set(params.sessionId, all);
-      },
-    },
-  };
-  const runtime = new CloudAgentRuntime(deps);
-  return { sql, runtime, deps, records, commits, events, background, hostId,
-    failAt(count: number) { failAtCount = count; },
-    async flush() { for (let i = 0; i < background.length; i++) await background[i]; },
-  };
-}
+import { cloudRuntimeFixture as fixture } from "./cloud-runtime-fixture";
 
 for (const committed of [false, true]) test(`recovery reconciles an accepting prompt with durable queued receipt=${committed}`, async () => {
   const f = fixture();
@@ -65,7 +12,7 @@ for (const committed of [false, true]) test(`recovery reconciles an accepting pr
   await f.runtime.recover();
   await f.flush();
   const row = f.sql.exec<{ state: string }>("SELECT state FROM cloud_prompts WHERE id=?", requestId).toArray()[0];
-  assert.equal(row?.state, committed ? "done" : undefined);
+  assert.equal(row?.state, committed ? "failed" : undefined);
   assert.equal(f.runtime.hasWork(), false, "retired work no longer keeps a cloud wakeup alive");
   const messages = (await f.runtime.transcripts.records(session.sessionId)).map(record => JSON.parse(record.line));
   assert.equal(messages.filter(entry => entry.message?.role === "user").length, committed ? 1 : 0);

@@ -49,10 +49,11 @@ export function openaiAdapter(input: CloudCompletionInput, message: CloudAssista
     ...(input.tools.length ? { tools: input.tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false })) } : {}),
     ...(!codex ? { max_output_tokens: 16_384 } : {}),
   };
-  if (/^(?:gpt-5|o[1-9])/.test(input.model)) {
-    const cannotDisable = /codex/.test(input.model) || /^o[1-9]/.test(input.model);
+  const gptMajor = Number(/^gpt-(\d+)(?:[.-]|$)/.exec(input.model)?.[1] ?? 0);
+  if (gptMajor >= 5 || /^o[1-9]/.test(input.model)) {
+    const cannotDisable = codex || gptMajor >= 6 || /codex/.test(input.model) || /^o[1-9]/.test(input.model);
     const effort = input.thinking === "off" || input.thinking === "none" ? cannotDisable ? "low" : "none"
-      : input.thinking === "minimal" && (codex || /^gpt-5\.[2-9]/.test(input.model)) ? "low" : input.thinking;
+      : input.thinking === "minimal" && (codex || gptMajor >= 6 || /^gpt-5\.[2-9]/.test(input.model)) ? "low" : input.thinking;
     body.reasoning = { effort: effort || "medium", summary: "auto" };
   }
   const slots = new Map<number, Slot>();

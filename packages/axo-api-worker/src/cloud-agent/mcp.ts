@@ -2,12 +2,13 @@ import { z } from "zod";
 import { uuid, thinkingLevelSchema } from "@axo/protocol";
 import { CloudAgentError, type CloudAgentRuntime } from "./runtime";
 import { textContent } from "./transcript";
+import { readCloudHistory } from "./history";
 import type { HostCommandOutcome } from "../cloud-contracts/session";
 
 const object = z.record(z.string(), z.unknown());
 const idArgs = z.object({ agentId: uuid });
 const sessionArgs = z.object({ sessionId: uuid });
-const pageArgs = z.object({ limit: z.number().int().min(1).max(100).default(50), cursor: z.string().optional() });
+const pageArgs = z.object({ limit: z.number().int().min(1).max(200).default(50), cursor: z.string().regex(/^cloud:\d+$/).optional() });
 const errorResult = (error: unknown) => ({ isError: true,
   content: [{ type: "text", text: error instanceof CloudAgentError ? error.message : "Invalid cloud tool arguments" }],
   structuredContent: { error: { code: "invalidArguments", message: error instanceof CloudAgentError ? error.message : "Invalid cloud tool arguments", retry: "never" } } });
@@ -38,11 +39,12 @@ async function tool(runtime: CloudAgentRuntime, name: string, args: Record<strin
     case "agents_list":
     case "sessions_list": {
       const { limit, cursor } = pageArgs.parse(args);
-      const all = runtime.list().filter(row => !args.status || row.status === args.status);
+      const statuses = args.status === undefined ? undefined : z.array(z.string()).min(1).parse(args.status);
+      const all = runtime.list().filter(row => !statuses || statuses.includes(String(row.status)));
       const offset = cursor ? Number(cursor.replace(/^cloud:/, "")) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new CloudAgentError("Invalid cloud cursor");
       const rows = all.slice(offset, offset + limit);
-      return { [name === "agents_list" ? "agents" : "sessions"]: rows, ...(offset + limit < all.length ? { cursor: `cloud:${offset + limit}` } : {}) };
+      return { [name === "agents_list" ? "agents" : "sessions"]: rows, ...(offset + limit < all.length ? { nextCursor: `cloud:${offset + limit}` } : {}) };
     }
     case "agents_get": {
       const { agentId } = idArgs.parse(args);
@@ -85,8 +87,12 @@ async function tool(runtime: CloudAgentRuntime, name: string, args: Record<strin
       return { stopped: await runtime.stop(agentId, {}, true) };
     }
     case "agents_cancel": {
-      const { agentId, submissionId } = idArgs.extend({ submissionId: z.string().min(1) }).parse(args);
-      return { stopped: await runtime.stop(agentId, { commandIds: [submissionId.replace(/^sub_/, "")] }) };
+      const { agentId, submissionId } = idArgs.extend({ submissionId: z.string().min(1).optional() }).parse(args);
+      runtime.agent(agentId);
+      if (!submissionId) return { stopped: await runtime.stop(agentId, {}, true) };
+      const requestId = submissionId.replace(/^sub_/, "");
+      const stopped = await runtime.stop(agentId, { commandIds: [requestId] });
+      return { stopped: stopped || runtime.submission(agentId, requestId).state === "cancelled" };
     }
     case "agents_delete":
     case "sessions_delete": {
@@ -108,15 +114,20 @@ async function tool(runtime: CloudAgentRuntime, name: string, args: Record<strin
     }
     case "agents_models": return { models: await runtime.models() };
     case "agents_configure": {
-      const input = idArgs.extend({ provider: z.string().optional(), model: z.string().optional(), thinkingLevel: thinkingLevelSchema.optional() }).parse(args);
-      const selected = input.model ? (await runtime.models()).find(m => m.id === input.model && (!input.provider || m.provider === input.provider)) : undefined;
-      if (input.model && !selected) throw new CloudAgentError("Unknown connected cloud model");
+      const input = idArgs.extend({ provider: z.string().optional(), modelId: z.string().optional(), thinkingLevel: thinkingLevelSchema.optional() }).parse(args);
+      if (input.provider && !input.modelId) throw new CloudAgentError("Choose modelId when changing the provider");
+      const selected = input.modelId ? (await runtime.models()).find(m => m.id === input.modelId && (!input.provider || m.provider === input.provider)) : undefined;
+      if (input.modelId && !selected) throw new CloudAgentError("Unknown connected cloud model");
       await runtime.setModel(input.agentId, selected, input.thinkingLevel);
       return { agent: runtime.agent(input.agentId) };
     }
-    case "agents_history":
+    case "agents_history": {
+      const { agentId } = idArgs.parse(args);
+      runtime.agent(agentId);
+      return readCloudHistory(runtime.transcripts, agentId, args);
+    }
     case "sessions_read": {
-      const id = name === "agents_history" ? idArgs.parse(args).agentId : sessionArgs.parse(args).sessionId;
+      const id = sessionArgs.parse(args).sessionId;
       runtime.agent(id);
       const records = await runtime.transcripts.records(id, 512);
       const from = typeof args.from === "number" ? args.from : 0;

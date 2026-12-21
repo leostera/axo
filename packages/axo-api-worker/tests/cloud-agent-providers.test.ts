@@ -101,6 +101,27 @@ function fixture(variant = variants[0]!, source = success(variant.resolved.provi
   return { input, snapshots, requests, controller, response: (fn: () => Response) => { response = fn; }, run: () => streamCloudCompletion(input) };
 }
 
+test("retired account models produce an actionable error without reflecting upstream secrets", async () => {
+  const f = fixture(variants.find(value => value.name === "OpenAI Codex OAuth")!);
+  f.response(() => Response.json({ error: { code: "model_not_found", message: secret,
+    subreason: "model_not_in_accessible_catalog" } }, { status: 400 }));
+  const message = await f.run();
+  assert.equal(message.stopReason, "error");
+  assert.match(message.errorMessage!, /selected model is not available.*Settings → Providers/);
+  assert.ok(!JSON.stringify(message).includes(secret));
+});
+
+test("live-discovered GPT generations keep reasoning controls instead of silently ignoring thinking", async () => {
+  const variant = variants.find(value => value.name === "OpenAI Codex OAuth")!;
+  for (const [thinking, effort] of [["high", "high"], ["off", "low"], ["minimal", "low"]] as const) {
+    const f = fixture(variant);
+    f.input.model = "gpt-6.3-astra";
+    f.input.thinking = thinking;
+    await f.run();
+    assert.equal(f.requests[0]!.body.reasoning.effort, effort);
+  }
+});
+
 for (const variant of variants) {
   test(`${variant.name}: streams accumulated independent snapshots, tools, reasoning, usage and correct authenticated request`, async () => {
     const f = fixture(variant);

@@ -10,6 +10,8 @@ export class FakeOpenAI {
   readonly clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
   tokenLifetime = 3600;
   readonly revoked: string[] = [];
+  readonly modelRequests: Request[] = [];
+  modelCatalog: unknown = { models: [{ slug: "gpt-5.5", display_name: "GPT-5.5", description: "Frontier", supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }] }] };
   readonly responses: Array<{ body: Record<string, unknown>; headers: Headers }> = [];
   private readonly devices = new Map<string, { userCode: string; approvedBy: { email: string; accountId: string } | null; declined: boolean; redeemed: boolean }>();
   private readonly codes = new Map<string, { verifier: string; email: string; accountId: string; used: boolean }>();
@@ -103,7 +105,10 @@ export class FakeOpenAI {
     const who = token ? this.access.get(token) : undefined;
     if (!who) return json({ detail: "Unauthorized" }, 401);
     if (request.headers.get("chatgpt-account-id") !== who.accountId) return json({ detail: "wrong account" }, 403);
-    if (url.pathname === "/backend-api/codex/models") return json({ models: [{ slug: "gpt-5.5", display_name: "GPT-5.5", description: "Frontier", supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }] }] });
+    if (url.pathname === "/backend-api/codex/models") {
+      this.modelRequests.push(request);
+      return json(this.modelCatalog);
+    }
     if (url.pathname === "/backend-api/wham/usage") return json({ plan_type: "pro", rate_limit: { primary_window: { used_percent: 12 } } });
     if (url.pathname === "/backend-api/codex/responses" && request.method === "POST") {
       const body = (await request.json()) as Record<string, unknown>;

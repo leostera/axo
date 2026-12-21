@@ -345,6 +345,12 @@ export class AxoHostDO extends AxoHostRelay {
   private cloud(): CloudAgentRuntime {
     if (this.cloudRuntime) return this.cloudRuntime;
     const identity = this.identity()!;
+    // The first cloud release could spread catalog-only thinkingLevels into pi.model. Repair
+    // only that invalid derived field; preserve user selections, instructions and history.
+    const repaired = this.ctx.storage.sql.exec<{ session_id: string }>(`UPDATE session_index
+      SET metadata_json=json_remove(metadata_json,'$.pi.model.thinkingLevels'), metadata_version=metadata_version+1
+      WHERE json_type(metadata_json,'$.pi.model.thinkingLevels') IS NOT NULL RETURNING session_id`).toArray();
+    for (const row of repaired) this.queueSession(row.session_id);
     // In-memory approvals never survive eviction. Cancel old cards before recovering turns.
     for (const question of this.pendingElicitations())
       this.settleQuestion({ id: question.id, sessionId: question.sessionId, action: "cancel" });
@@ -371,6 +377,7 @@ export class AxoHostDO extends AxoHostRelay {
         this.queue({ kind: "progress", sessionId: id, slot, snapshot });
       },
       status: (id, status) => this.reportStatus(id, status, Date.now()),
+      currentStatus: id => this.effectiveStatus(id),
       waitUntil: promise => this.ctx.waitUntil(promise),
       workChanged: () => this.ctx.waitUntil(this.schedule()),
       tools: (sessionId, signal) => createCloudTools({ accountId: identity.account_id, hostId: identity.host_id, sessionId,

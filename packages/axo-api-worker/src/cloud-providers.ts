@@ -11,6 +11,71 @@ export class CloudProviderRefused extends Error {}
 const PURPOSE = "axo-cloud-provider-v1";
 const MARGIN_MS = 5 * 60_000;
 const TTL_MS = 15 * 60_000;
+const CATALOG_TTL_MS = 5 * 60_000;
+const CATALOG_TIMEOUT_MS = 3000;
+const MAX_MODELS = 2048;
+type CloudModel = CloudProvidersSnapshot["providers"][number]["models"][number];
+type CatalogConnection = { resolved: ResolvedCloudProvider; row: Row | undefined; appAccount: string | null; identity: string };
+type CatalogCache = { identity: string; expiresAt: number; models?: CloudModel[]; pending?: Promise<CloudModel[]> };
+const modelId = z.string().trim().min(1).max(256).regex(/^[\w./:@+-]+$/);
+const modelLabel = z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/);
+const catalogEnvelope = z.object({
+  data: z.array(z.unknown()).max(MAX_MODELS).optional(), models: z.array(z.unknown()).max(MAX_MODELS).optional(),
+  has_more: z.boolean().optional(), last_id: z.string().max(1024).optional(), nextPageToken: z.string().max(1024).optional(),
+});
+const apiModel = z.object({ id: modelId, display_name: modelLabel.optional(), name: modelLabel.optional() });
+const codexModel = z.object({ slug: modelId, display_name: modelLabel.optional() });
+const geminiModel = z.object({ name: modelId, displayName: modelLabel.optional(), supportedGenerationMethods: z.array(z.string().max(128)).max(32) });
+
+async function catalogDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void work.catch(() => undefined);
+    throw new CloudProviderRefused("Model catalog timed out");
+  }
+  let abort!: () => void;
+  const aborted = new Promise<never>((_, reject) => { abort = () => reject(new CloudProviderRefused("Model catalog timed out")); signal.addEventListener("abort", abort, { once: true }); });
+  try { return await Promise.race([work, aborted]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
+function parseCatalogModels(resolved: ResolvedCloudProvider, body: z.infer<typeof catalogEnvelope>): CloudModel[] {
+  const values = resolved.provider === "google" || resolved.credential.kind === "openai" ? body.models : body.data;
+  if (!values) throw new CloudProviderRefused("Invalid model catalog");
+  return values.flatMap((value): CloudModel[] => {
+    if (resolved.provider === "google") {
+      const parsed = geminiModel.safeParse(value);
+      if (!parsed.success || !parsed.data.supportedGenerationMethods.includes("generateContent")) return [];
+      const id = parsed.data.name.replace(/^models\//, "");
+      return id ? [{ id, label: parsed.data.displayName ?? id }] : [];
+    }
+    if (resolved.credential.kind === "openai") {
+      const parsed = codexModel.safeParse(value);
+      return parsed.success ? [{ id: parsed.data.slug, label: parsed.data.display_name ?? parsed.data.slug }] : [];
+    }
+    const parsed = apiModel.safeParse(value);
+    return parsed.success ? [{ id: parsed.data.id, label: parsed.data.display_name ?? parsed.data.name ?? parsed.data.id }] : [];
+  });
+}
+
+function catalogRequest(resolved: ResolvedCloudProvider): { url: URL; headers: Record<string, string> } {
+  const { credential, provider } = resolved;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (credential.kind === "openai") {
+    headers.Authorization = `Bearer ${credential.accessToken}`;
+    headers.originator = "axo";
+    if (credential.chatgptAccountId) headers["chatgpt-account-id"] = credential.chatgptAccountId;
+    return { url: new URL("https://chatgpt.com/backend-api/codex/models?client_version=1.0.0"), headers };
+  }
+  if (provider === "google") {
+    if (credential.kind !== "apiKey") throw new CloudProviderRefused("Gemini needs an API key");
+    headers["x-goog-api-key"] = credential.apiKey;
+  } else if (provider === "anthropic") {
+    headers["anthropic-version"] = "2023-06-01";
+    if (credential.kind === "apiKey") headers["x-api-key"] = credential.apiKey;
+    else { headers.Authorization = `Bearer ${credential.accessToken}`; headers["anthropic-beta"] = "oauth-2025-04-20"; }
+  } else headers.Authorization = `Bearer ${credential.kind === "apiKey" ? credential.apiKey : credential.accessToken}`;
+  return { url: new URL(`${resolved.baseUrl}${provider === "anthropic" ? "/v1" : ""}/models`), headers };
+}
 const secret = z.string().min(1).max(32_768);
 const credentialSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("apiKey"), apiKey: secret }),
@@ -51,6 +116,7 @@ import type { ResolvedCloudProvider } from "./cloud-contracts/types";
 
 export class CloudProviders {
   private readonly refreshing = new Map<string, Promise<Credential | null>>();
+  private readonly catalogs = new Map<CloudProviderId, CatalogCache>();
   constructor(private readonly deps: Deps) {
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_providers (
       id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0, sealed TEXT, updated_at INTEGER NOT NULL)`);
@@ -81,30 +147,123 @@ export class CloudProviders {
     return parsed.success ? parsed.data : null;
   }
   async snapshot(): Promise<CloudProvidersSnapshot> {
-    const providers: CloudProvidersSnapshot["providers"] = [];
-    for (const definition of CATALOG) {
-      const row = this.row(definition.id);
-      const credential = row ? await this.open(row) : null;
-      // A disconnect leaves a tombstone: it must not silently reconnect the shared App account.
-      const appAccount = definition.id === "openai" && !row ? this.deps.existingChatGPT?.() : null;
-      const connected = !!appAccount || !!(credential && row && this.same(row));
-      const oauth = credential && credential.kind !== "apiKey" ? credential : null;
-      providers.push({
-        id: definition.id, label: definition.label, connected,
+    // One shared deadline and parallel requests bound the entire snapshot, not 3s per provider.
+    const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
+    const candidates = await Promise.all(CATALOG.map(async definition => {
+      const preview = {
+        id: definition.id, label: definition.label, connected: false,
         supportsDeviceLogin: definition.id === "openai" || definition.id === "xai",
         supportsOAuthCodeLogin: definition.id === "anthropic", supportsApiKey: true,
-        models: definition.models.map(id => ({ id, label: id })),
-        baseUrl: oauth?.kind === "openai" || appAccount ? "https://chatgpt.com/backend-api/codex/responses" : definition.baseUrl,
-        ...(connected ? {
-          authKind: appAccount ? "appOAuth" as const : credential?.kind === "apiKey" ? "apiKey" as const : credential?.kind === "anthropic" ? "oauthCode" as const : "deviceCode" as const,
-          ...(appAccount ? { accountLabel: appAccount } : oauth?.kind === "openai" ? { accountLabel: oauth.email ?? oauth.chatgptAccountId ?? "ChatGPT account" } : oauth?.accountLabel ? { accountLabel: oauth.accountLabel } : {}),
-          ...(credential?.kind === "apiKey" ? { keyHint: `••••${credential.apiKey.length > 8 ? credential.apiKey.slice(-4) : ""}` } : {}),
+        models: definition.models.map(id => ({ id, label: id })), baseUrl: definition.baseUrl,
+      };
+      let connection: CatalogConnection | null = null;
+      let provider: CloudProvidersSnapshot["providers"][number] = preview;
+      try {
+        connection = await catalogDeadline(this.catalogConnection(definition.id), signal);
+        if (!connection) return { provider, connection, preview };
+        const { credential } = connection.resolved;
+        const oauth = credential.kind === "apiKey" ? null : credential;
+        provider = {
+          ...preview, connected: true, models: [], baseUrl: connection.resolved.baseUrl,
+          authKind: connection.appAccount ? "appOAuth" : credential.kind === "apiKey" ? "apiKey" : credential.kind === "anthropic" ? "oauthCode" : "deviceCode",
+          ...(connection.appAccount ? { accountLabel: connection.appAccount } : oauth?.kind === "openai" ? { accountLabel: oauth.email ?? oauth.chatgptAccountId ?? "ChatGPT account" } : oauth?.accountLabel ? { accountLabel: oauth.accountLabel } : {}),
+          ...(credential.kind === "apiKey" ? { keyHint: `••••${credential.apiKey.length > 8 ? credential.apiKey.slice(-4) : ""}` } : {}),
           ...(oauth?.expiresAt ? { expiresAt: oauth.expiresAt } : {}),
-          ...(row ? { updatedAt: row.updated_at } : {}),
-        } : {}),
-      });
-    }
+          ...(connection.row ? { updatedAt: connection.row.updated_at } : {}),
+        };
+        provider.models = structuredClone(await catalogDeadline(this.catalog(connection, signal), signal));
+      } catch { /* Connected failures are empty, never silently replaced with curated models. */ }
+      return { provider, connection, preview };
+    }));
+    const current = await Promise.all(candidates.map(candidate => candidate.connection ? this.catalogCurrent(candidate.connection, signal) : true));
+    const providers = candidates.map((candidate, index) => {
+      const connection = candidate.connection;
+      if (!connection) return candidate.provider;
+      // Check stored generations synchronously after ALL async validations settle, too.
+      const unchanged = connection.row ? this.same(connection.row)
+        : !this.row(connection.resolved.provider) && this.deps.existingChatGPT?.() === connection.appAccount;
+      if (current[index] && unchanged) return candidate.provider;
+      return { ...candidate.preview, models: [] };
+    });
     return { providers, defaultModel: this.defaultModel() };
+  }
+
+  private async catalogConnection(id: CloudProviderId): Promise<CatalogConnection | null> {
+    const before = this.row(id);
+    const appAccount = !before && id === "openai" ? this.deps.existingChatGPT?.() ?? null : null;
+    const resolved = await this.resolve(id);
+    const row = this.row(id);
+    if (!resolved || before?.generation !== row?.generation || (!row && appAccount !== (this.deps.existingChatGPT?.() ?? null))) return null;
+    const identity = JSON.stringify([this.deps.accountId, id, row?.generation, row?.sealed, appAccount, resolved.credential]);
+    return { resolved, row, appAccount, identity };
+  }
+  private async catalogCurrent(connection: CatalogConnection, signal: AbortSignal): Promise<boolean> {
+    const { row, appAccount, resolved } = connection;
+    if (row) return this.same(row);
+    if (this.row(resolved.provider) || !appAccount || this.deps.existingChatGPT?.() !== appAccount) return false;
+    try {
+      const latest = await catalogDeadline(Promise.resolve(this.deps.resolveChatGPT?.(appAccount)), signal);
+      return !this.row(resolved.provider) && this.deps.existingChatGPT?.() === appAccount && JSON.stringify(latest) === JSON.stringify(resolved.credential);
+    } catch { return false; }
+  }
+  private async catalog(connection: CatalogConnection, signal: AbortSignal): Promise<CloudModel[]> {
+    const id = connection.resolved.provider;
+    const cached = this.catalogs.get(id);
+    if (cached?.identity === connection.identity) {
+      if (cached.models && cached.expiresAt > this.now()) return cached.models;
+      if (cached.pending) return catalogDeadline(cached.pending, signal);
+    }
+    const slot: CatalogCache = { identity: connection.identity, expiresAt: 0 };
+    this.catalogs.set(id, slot);
+    slot.pending = (async () => {
+      try {
+        const models = await this.fetchCatalog(connection.resolved, signal);
+        if (!signal.aborted && this.catalogs.get(id) === slot && await this.catalogCurrent(connection, signal)) {
+          slot.models = models; slot.expiresAt = this.now() + CATALOG_TTL_MS;
+          return models;
+        }
+      } catch { /* Failure bodies and credentials never cross the public boundary. */ }
+      if (this.catalogs.get(id) === slot) this.catalogs.delete(id);
+      return [];
+    })();
+    try { return await catalogDeadline(slot.pending, signal); }
+    finally { slot.pending = undefined; }
+  }
+  private async fetchCatalog(resolved: ResolvedCloudProvider, signal: AbortSignal): Promise<CloudModel[]> {
+    const { url, headers } = catalogRequest(resolved);
+    const models = new Map<string, CloudModel>();
+    const seenPages = new Set<string>();
+    for (let page = 0; page < 10; page++) {
+      const response = await catalogDeadline(this.deps.fetcher(url.href, { headers, signal, redirect: "manual" }), signal);
+      if (!response.ok || !response.body) { void response.body?.cancel().catch(() => undefined); throw new CloudProviderRefused("Model catalog unavailable"); }
+      const reader = response.body.getReader();
+      let text = "", bytes = 0;
+      const decoder = new TextDecoder();
+      try {
+        for (;;) {
+          const chunk = await catalogDeadline(reader.read(), signal);
+          if (chunk.done) break;
+          bytes += chunk.value.byteLength;
+          if (bytes > 1_048_576) throw new CloudProviderRefused("Model catalog too large");
+          text += decoder.decode(chunk.value, { stream: true });
+        }
+        text += decoder.decode();
+      } finally { void reader.cancel().catch(() => undefined); reader.releaseLock(); }
+      const body = catalogEnvelope.parse(JSON.parse(text));
+      for (const model of parseCatalogModels(resolved, body)) {
+        models.set(model.id, models.get(model.id) ?? model);
+        if (models.size > MAX_MODELS) throw new CloudProviderRefused("Model catalog too large");
+      }
+      const next = resolved.provider === "google" ? body.nextPageToken : resolved.provider === "anthropic" && body.has_more ? body.last_id : undefined;
+      if (!next) {
+        if (body.has_more) throw new CloudProviderRefused("Invalid model catalog pagination");
+        return [...models.values()];
+      }
+      if (seenPages.has(next)) throw new CloudProviderRefused("Invalid model catalog pagination");
+      seenPages.add(next);
+      url.searchParams.set(resolved.provider === "google" ? "pageToken" : "after_id", next);
+    }
+    throw new CloudProviderRefused("Model catalog has too many pages");
   }
 
   async request(input: CloudProviderRequest): Promise<CloudProviderResult> {
@@ -139,12 +298,14 @@ export class CloudProviders {
     if (flow) this.flow(flow.provider, flow.id);
     const changed = this.deps.sql.exec("UPDATE cloud_providers SET sealed = ?, generation = generation + 1, updated_at = ? WHERE id = ? AND generation = ?", sealed, this.now(), row.id, row.generation).rowsWritten;
     if (!changed) throw new CloudProviderRefused("The connection changed. Start again.");
+    this.catalogs.delete(row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE provider = ?", row.id);
   }
   private async disconnect(id: CloudProviderId) {
     const row = this.ensureRow(id);
     // Invalidate before yielding, so an in-flight exchange/renewal can never resurrect a grant.
     this.deps.sql.exec("UPDATE cloud_providers SET sealed = NULL, generation = generation + 1, updated_at = ? WHERE id = ?", this.now(), id);
+    this.catalogs.delete(id);
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE provider = ?", id);
     if (this.defaultModel()?.provider === id) this.deps.sql.exec("DELETE FROM cloud_provider_default WHERE singleton = 1");
     this.deps.waitUntil((async () => {

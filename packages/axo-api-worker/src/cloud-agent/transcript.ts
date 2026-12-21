@@ -52,6 +52,29 @@ export class CloudTranscripts {
     await this.deps.commit({ sessionId, epoch: head?.epoch ?? 1, from: (head?.count ?? 0) + 1, header, records });
   }
 
+  async head(sessionId: string): Promise<SessionHead | null> {
+    await this.writing.get(sessionId);
+    return this.deps.store(sessionId).head(this.deps.binding(sessionId));
+  }
+
+  async page(sessionId: string, after: number, limit: number): Promise<ClientRecord[]> {
+    await this.writing.get(sessionId);
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200)
+      throw new Error("Invalid cloud transcript page");
+    const binding = this.deps.binding(sessionId), store = this.deps.store(sessionId);
+    const head = await store.head(binding);
+    if (!head) return [];
+    const records: ClientRecord[] = [];
+    const through = Math.min(head.count, after + limit);
+    while (after < through) {
+      const page = await store.read(binding, { epoch: head.epoch, after, limit: Math.min(64, through - after) });
+      if (page.kind !== "records" || page.epoch !== head.epoch || !page.records.length) throw new Error("Cloud transcript changed; retry the read");
+      records.push(...page.records);
+      after = page.records.at(-1)!.cursor;
+    }
+    return records;
+  }
+
   async records(sessionId: string, last = 512): Promise<ClientRecord[]> {
     await this.writing.get(sessionId);
     const binding = this.deps.binding(sessionId);

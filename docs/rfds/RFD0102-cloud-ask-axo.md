@@ -35,6 +35,8 @@ Current project assignment is read and confirmed from the account at prompt deli
 
 ### Providers and tools
 
+Connected providers discover their account-authenticated live model catalogs instead of treating a static preview as availability. Discovery runs in parallel under a shared three-second deadline, with a five-minute single-flight cache scoped to credential identity and generation. Retired models are not silently substituted for explicit user defaults; an unavailable selected model gives actionable, secret-free feedback.
+
 Provider adapters stream Anthropic Messages, OpenAI Responses (including Codex OAuth), xAI chat completions and Gemini SSE. They preserve provider-native reasoning/signature replay where needed, normalize usage and tool calls, retain partial output on failures, and propagate cancellation. Credentials stay in account-owned provider storage; upstream error bodies are not reflected into transcripts.
 
 The cloud tool registry receives the existing account Fleet definitions and dispatcher by injection. The HTTP MCP endpoint and cloud calls share `src/mcp/account-tools.ts`; cloud-agent modules do not import parent Durable Object or HTTP implementations. App tool names are deterministic, provider-safe opaque dispatch keys, while core Fleet tool names remain unchanged. AccountApps reuses its existing discovery, authorization, logging and dispatch for built-in apps, third-party MCP and assets. Local shell/filesystem adapters are not exposed. When the combined catalog exceeds 120 tools, Fleet names remain direct and app/MCP tools use schema discovery plus an app-only invocation router. This keeps advertised functions below provider limits without removing any connected tool or bypassing its existing validation/authorization path.
@@ -43,7 +45,8 @@ Own-session `elicitation_create` uses an abort-bound in-worker waiter. HostDO re
 
 ### Durability and bounds
 
-- Prompt acceptance follows a committed queued-command receipt; request IDs bind to their original session, text and delivery mode.
+- Prompt acceptance follows a committed queued-command receipt; request IDs bind to their original session, text and delivery mode. Fleet responses use the shared managed-agent schemas: model strings, `modelId` configuration, status-array filters, `nextCursor` listing, and queued/running/completed/failed/cancelled submission states.
+- Managed-agent history is normalized into user, assistant, tool-call, tool-result and notice items. Scoped record/part cursors page in either direction without whole-history reads, including when one native assistant record contains more tool calls than a page.
 - Active/queued work keeps a durable HostDO wakeup, composed with existing lease and notification deadlines; idle hosts do not poll. Each cloud HostDO wake starts recovery, even if the account object stayed alive. Startup reconciles interrupted acceptance against committed receipts. Ambiguous running work is failed, not replayed; missing tool outcomes are recorded as uncertain before the failed turn.
 - Follow-ups wait, steering joins the next loop boundary, interrupts take priority, and stop targets observed turns or named submissions rather than an unrelated later turn.
 - The loop has 25 provider rounds, at most 32 queued prompts per session and 16 active session drains per host. Context uses a bounded transcript suffix. Tool discovery and calls have isolated deadlines and byte-bounded output; an indefinite human question is bounded by its parent abort scope instead of a zero-ms timer.

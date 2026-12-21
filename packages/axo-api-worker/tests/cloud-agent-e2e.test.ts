@@ -6,6 +6,7 @@ import type { Peer } from "../testing/client";
 import { connectClient, connectHost, FakeTranscript, pairHost, userMessage } from "./account-support";
 import { harness, signIn, type AccountSession, type Harness } from "./harness";
 import { objectRows } from "./storage";
+import { AgentsCreateOutputSchema, AgentsPromptOutputSchema, AgentsSubmissionOutputSchema, AgentsHistoryOutputSchema, AgentsCancelOutputSchema } from "../../../mcp/managed-agents/schema/draft/schema";
 
 const API_KEY = "test-anthropic-cloud-e2e-private-key";
 type Wire = Record<string, any>;
@@ -31,6 +32,8 @@ class Anthropic {
   readonly requests: Array<{ headers: Headers; body: Wire }> = [];
   readonly replies: Array<string | Response> = [];
   async handle(request: Request): Promise<Response | undefined> {
+    if (request.url === "https://api.anthropic.com/v1/models") return Response.json({ data:
+      ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"].map(id => ({ id, display_name: id })) });
     if (request.url !== "https://api.anthropic.com/v1/messages") return undefined;
     assert.equal(request.method, "POST");
     this.requests.push({ headers: request.headers, body: await request.json() as Wire });
@@ -456,4 +459,66 @@ for (const op of ["get", "claim"] as const) test(`assistant ${op} migrates a leg
   assert.ok("error" in await client.call(ASSISTANT_METHOD, { op: "bind", token, ...oldRef }));
   const project = { op: "create", id: crypto.randomUUID(), name: "Kept Mac", icon: "orbit", instructions: "", pinned: false, revision: 0, sessions: [oldRef] };
   assert.ok("result" in await client.call(PROJECTS_METHOD, project), "old session is ordinary project-eligible history, not the reserved assistant");
+});
+
+test("restart repairs the first cloud release's derived model field without changing selections or history", async t => {
+  const f = await fixture(t);
+  const ref = await f.create("Keep this conversation");
+  const before = await entries(f.client, ref);
+  f.client.close();
+  await f.h.restart(() => {
+    objectRows(f.h, "AxoHostDO", `UPDATE session_index SET metadata_json=json_set(metadata_json,
+      '$.pi.model.thinkingLevels',json('["off","high"]')),metadata_version=metadata_version+1 WHERE session_id='${ref.sessionId}'`, true);
+  });
+  const { client, hello } = await connectClient(f.h, f.session); t.after(() => client.close());
+  const restored = hello.sessions.find(row => row.sessionId === ref.sessionId)!;
+  assert.equal(restored.metadata.name, "Keep this conversation");
+  assert.equal(restored.metadata.pi?.model?.id, "claude-opus-4-6");
+  assert.equal((restored.metadata.pi?.model as Wire).thinkingLevels, undefined);
+  assert.deepEqual(await entries(client, ref), before);
+});
+
+test("account Fleet MCP uses cloud modelId, normalized history and terminal submission/cancel contracts", async t => {
+  const f = await fixture(t);
+  const fleet = async (name: string, args: Wire): Promise<Wire> => {
+    const response = await fetch(new URL("/mcp", f.h.url), { method: "POST",
+      headers: { ...f.session.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+    assert.equal(response.status, 200);
+    const wire = await response.json() as Wire;
+    assert.ok(wire.result && !wire.result.isError, JSON.stringify(wire));
+    return wire.result.structuredContent;
+  };
+  const created = await fleet("agents_create", { idempotencyKey: "fleet-cloud-smoke", harness: "pi",
+    workspace: "file://axo_cloud/", name: "Fleet cloud", purpose: "Check the cloud protocol" });
+  AgentsCreateOutputSchema.parse(created);
+  const agentId = created.agent.id;
+  const ref = { hostId: f.hostId, sessionId: agentId.split(":").at(-1) };
+  const configured = await fleet("agents_configure", { agentId, provider: "anthropic", modelId: "claude-haiku-4-5", thinkingLevel: "low" });
+  assert.equal(configured.agent.model, "anthropic/claude-haiku-4-5");
+  f.provider.replies.push(answer("Fleet cloud is online."));
+  const accepted = await fleet("agents_prompt", { agentId, requestId: crypto.randomUUID(), text: "Check Fleet", delivery: "turn" });
+  AgentsPromptOutputSchema.parse(accepted);
+  await finished(f.client, ref);
+  const completed = await eventually(() => fleet("agents_submission", { agentId, submissionId: accepted.submission.id }), value => value.submission.state === "completed");
+  AgentsSubmissionOutputSchema.parse(completed);
+  assert.equal(f.provider.requests[0]!.body.model, "claude-haiku-4-5");
+  const history = await fleet("agents_history", { agentId, from: "end", limit: 1 });
+  AgentsHistoryOutputSchema.parse(history);
+  assert.equal(history.items[0].kind, "assistant");
+  assert.equal(history.items[0].text, "Fleet cloud is online.");
+  assert.ok(history.nextCursor);
+  const earlier = await fleet("agents_history", { agentId, cursor: history.nextCursor, limit: 1 });
+  assert.equal(earlier.items[0].kind, "user");
+  const idle = await fleet("agents_list", { status: ["idle"] });
+  assert.ok(idle.agents.some((agent: Wire) => agent.id === agentId));
+  f.provider.hold();
+  const active = await fleet("agents_prompt", { agentId, requestId: crypto.randomUUID(), text: "Then cancel", delivery: "turn" });
+  await eventually(() => Promise.resolve(f.provider.requests.length), count => count === 2);
+  const stopped = await fleet("agents_cancel", { agentId });
+  AgentsCancelOutputSchema.parse(stopped);
+  assert.equal(stopped.stopped, true);
+  await finished(f.client, ref, 2);
+  const cancelled = await eventually(() => fleet("agents_submission", { agentId, submissionId: active.submission.id }), value => value.submission.state === "cancelled");
+  AgentsSubmissionOutputSchema.parse(cancelled);
 });

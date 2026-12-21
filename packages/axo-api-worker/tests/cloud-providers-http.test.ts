@@ -26,6 +26,7 @@ test("agents:own scoped credentials cannot read or change provider settings", as
 
 test("OpenAI device login, polling, test, default and disconnect round-trip through the real account Durable Object", async () => {
   const openai = new FakeOpenAI();
+  openai.modelCatalog = { models: [{ slug: "gpt-6.3-astra", display_name: "GPT 6.3 Astra" }] };
   const h = await harness({ outbound: request => openai.handle(request) });
   try {
     const account = await signIn(h);
@@ -43,7 +44,11 @@ test("OpenAI device login, polling, test, default and disconnect round-trip thro
     assert.equal((await post({ op: "pollLogin", provider: "openai", flowId: flow.flowId })).status, "connected");
     assert.deepEqual(await post({ op: "test", provider: "openai" }), { ok: true });
     const saved = await post({ op: "setDefault", defaultModel: { provider: "openai", model: "gpt-5.4", thinking: "high" } });
-    assert.equal(cloudProvidersSnapshotSchema.parse(saved).defaultModel?.thinking, "high");
+    const catalog = cloudProvidersSnapshotSchema.parse(saved);
+    assert.equal(catalog.defaultModel?.thinking, "high");
+    assert.equal(catalog.defaultModel?.model, "gpt-5.4", "an explicit default is preserved, not silently substituted");
+    assert.deepEqual(catalog.providers.find(p => p.id === "openai")?.models, [{ id: "gpt-6.3-astra", label: "GPT 6.3 Astra" }]);
+    assert.equal(openai.modelRequests.length, 1);
     assert.equal(openai.leaks(JSON.stringify(saved)), false);
     const disconnected = cloudProvidersSnapshotSchema.parse(await post({ op: "disconnect", provider: "openai" }));
     assert.equal(disconnected.defaultModel, null);
@@ -52,7 +57,14 @@ test("OpenAI device login, polling, test, default and disconnect round-trip thro
 });
 
 test("provider HTTP settings are authenticated, origin checked, isolated by account, and resolver is never client-callable", async () => {
-  const h = await harness();
+  const catalogRequests: Request[] = [];
+  const h = await harness({ outbound: async request => {
+    if (request.url === "https://api.anthropic.com/v1/models") {
+      catalogRequests.push(request);
+      return Response.json({ data: [{ id: "claude-account-live", display_name: "Account Claude" }] });
+    }
+    return undefined;
+  } });
   try {
     const a = await signIn(h, "providers-a");
     const b = await signIn(h, "providers-b");
@@ -70,6 +82,8 @@ test("provider HTTP settings are authenticated, origin checked, isolated by acco
     assert.match(connected.headers.get("cache-control")!, /no-store/);
     const snapshot = cloudProvidersSnapshotSchema.parse(await connected.json());
     assert.equal(snapshot.providers.find(p => p.id === "anthropic")?.authKind, "apiKey");
+    assert.deepEqual(snapshot.providers.find(p => p.id === "anthropic")?.models, [{ id: "claude-account-live", label: "Account Claude" }]);
+    assert.equal(catalogRequests[0]?.headers.get("x-api-key"), "private-anthropic-api-key-1234");
     assert.equal(JSON.stringify(snapshot).includes("private-anthropic-api-key"), false);
     const other = cloudProvidersSnapshotSchema.parse(await (await fetch(url, { headers: b.headers })).json());
     assert.ok(other.providers.every(p => !p.connected));
