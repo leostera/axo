@@ -34,7 +34,7 @@ test("live messages detect URLs without fetching them or changing code and copy 
     await checkLinks(reply);
     assert.deepEqual(outbound, [], "rendering a link must not fetch it");
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: app.appUrl });
-    await reply.getByRole("button", { name: "Copy response" }).click();
+    await reply.getByRole("button", { name: "Copy message" }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), answer);
     const popup = page.waitForEvent("popup");
     await reply.getByRole("link", { name: url, exact: true }).click();

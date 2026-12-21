@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { hostV1Methods, type BranchEntry, type BranchMutation } from "@axo/protocol";
 import { branchHistory, forkName, type BranchHistory, type Split } from "./branch-history.ts";
@@ -299,15 +299,12 @@ function BranchDialog({ action, scope, close }: ActionProps) {
   </dialog>, document.body);
 }
 
-/** Native context menus still work on selected text, links and Shift-right-click. */
+/** Message actions stay directly reachable; context menus belong to the browser. */
 export function BranchMessage({ message, className, children, controls, time }: {
   message: ChatMessage; className: string; children: ReactNode; controls: ReactNode; time: ReactNode;
 }) {
   const scope = useContext(BranchContext);
-  const [menu, open] = useState<Position | null>(null);
   const [action, set] = useState<Action | null>(null);
-  const [copyError, showCopyError] = useState(false);
-  const selected = useRef(false);
   const available = scope && message.at;
   const own = message.role === "user";
   const editable = own && available && !scope.readOnly;
@@ -317,55 +314,28 @@ export function BranchMessage({ message, className, children, controls, time }: 
   const choose = (kind: Action["kind"]) => {
     const source = scope?.workbench.branchSource;
     if (!source || !message.at) return;
-    open(null);
     set({ kind, source, message: { ...message, at: message.at } });
   };
-  function context(event: MouseEvent<HTMLDivElement>) {
-    if (!available || event.shiftKey || selected.current || (event.target as Element).closest("a,button,input,textarea")) return;
-    event.preventDefault();
-    open(event.clientX || event.clientY
-      ? { trigger: event.currentTarget, x: event.clientX, y: event.clientY }
-      : below(event.currentTarget));
-  }
   const active = scope && action && action.source.sessionId === scope.workbench.selectedSession?.sessionId;
   if (active && action.kind === "edit") return <EditMessage action={action} scope={scope} close={close} />;
-  return <div className={className} data-record={message.at?.cursor} data-menu={!!menu || undefined}
-    tabIndex={available ? 0 : undefined} onContextMenu={context}
-    onPointerDown={e => {
-      const selection = window.getSelection();
-      selected.current = !!selection?.toString() && selection.containsNode(e.currentTarget, true);
-    }}
-    onKeyDown={e => {
-      if (available && (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey))) {
-        e.preventDefault();
-        open(below(e.currentTarget));
-      }
-    }}>
+  return <div className={className} data-record={message.at?.cursor}>
     {children}
     {(controls || available || time) && <div className="message-actions">
       {controls}
-      {editable && <button type="button" className="plain-icon-button" disabled={!!reason} aria-label="Edit" title={reason ?? "Edit"}
+      {editable && <button type="button" className="plain-icon-button" disabled={!!reason}
+        aria-label="Edit & resend" title={reason ?? "Edit & resend"}
         onClick={() => choose("edit")}><Icon name="pencil" size={15} /></button>}
-      {available && <button type="button" className="plain-icon-button" aria-haspopup="menu" aria-expanded={!!menu}
-        title="More actions" aria-label="More actions" onClick={e => open(menu ? null : below(e.currentTarget))}><Icon name="more" size={16} /></button>}
+      {available && <>
+        <button type="button" className="plain-icon-button" disabled={!!scope.blocked}
+          aria-label="Fork from here" title={scope.blocked ?? "Fork from here"}
+          onClick={() => choose("fork")}><Icon name="branch" size={15} /></button>
+        {!scope.readOnly && <button type="button" className="plain-icon-button"
+          disabled={!!scope.blocked || scope.workbench.branchSource?.head === message.at!.cursor}
+          aria-label="Backtrack to here" title={scope.blocked ?? "Backtrack to here"}
+          onClick={() => choose("backtrack")}><Icon name="backtrack" size={15} /></button>}
+      </>}
       {time}
     </div>}
-    {available && menu && <Menu position={menu} close={() => open(null)} label="Message actions">
-      <button role="menuitem" disabled={!!scope.blocked} onClick={() => choose("fork")}><Icon name="branch" size={15} />Fork from here</button>
-      {!scope.readOnly && <button role="menuitem" disabled={!!scope.blocked || scope.workbench.branchSource?.head === message.at!.cursor}
-        onClick={() => choose("backtrack")}><Icon name="backtrack" size={15} />Backtrack to here</button>}
-      {editable && <button role="menuitem" disabled={!!reason} title={reason} onClick={() => choose("edit")}>
-        <Icon name="pencil" size={15} />Edit &amp; resend
-      </button>}
-      {(editable || scope.blocked) && reason && <small>{reason}</small>}
-      <hr />
-      <button role="menuitem" disabled={!message.text} onClick={async () => {
-        open(null);
-        try { await navigator.clipboard.writeText(message.text); showCopyError(false); }
-        catch { showCopyError(true); }
-      }}><Icon name="copy" size={15} />Copy message</button>
-    </Menu>}
-    {copyError && <small className="branch-error" role="alert">Copy unavailable</small>}
     {active && <BranchDialog action={action} scope={scope} close={close} />}
   </div>;
 }

@@ -24,7 +24,7 @@ async function open(t, phone, transcripts, sessions, branches, hosts) {
   const app = await startApp(cloud);
   t.after(() => app.close());
   const page = await app.browser.newPage({
-    viewport: phone ? { width: 390, height: 844 } : { width: 1180, height: 900 },
+    viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
     hasTouch: phone, reducedMotion: "reduce",
   });
   page.setDefaultTimeout(6000);
@@ -86,29 +86,68 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
     return { ...snapshot, opened: { hostId, sessionId: child.sessionId } };
   });
   await page.addInitScript(id => {
+    // A browser supporting native sharing must still show only the requested footer actions.
+    Object.defineProperty(navigator, "share", { configurable: true, value: async () => {} });
     if (!localStorage.getItem("sidebar.pinnedSessions.v1")) localStorage.setItem("sidebar.pinnedSessions.v1", JSON.stringify([id]));
   }, sid(1));
   const pins = () => page.evaluate(() => JSON.parse(localStorage.getItem("sidebar.pinnedSessions.v1")));
   const input = page.getByRole("textbox", { name: "Message", exact: true });
   const reply = page.locator(".assistant-message").first();
   const user = page.locator(".user-message").last();
-  const menu = page.getByRole("menu", { name: "Message actions" });
-  const actions = async row => {
-    if (phone) await row.getByRole("button", { name: "More actions" }).tap();
-    else await row.click({ button: "right" });
-    await menu.waitFor();
+  const actions = async (row, readOnly = false) => {
+    const footer = row.locator(".message-actions");
+    await row.getByRole("button", { name: "Copy message", exact: true }).focus();
+    assert.equal(await footer.getByRole("button", { name: "More actions" }).count(), 0);
+    assert.equal(await footer.locator('[aria-haspopup="menu"]').count(), 0);
+    assert.deepEqual(await footer.getByRole("button").evaluateAll(buttons => buttons.map(button => button.getAttribute("aria-label"))),
+      readOnly ? ["Copy message", "Fork from here"] : (await row.getAttribute("class")).includes("user-message")
+        ? ["Copy message", "Edit & resend", "Fork from here", "Backtrack to here"]
+        : ["Copy message", "Fork from here", "Backtrack to here"]);
+    assert.equal(await footer.getByRole("button", { name: "Copy message", exact: true }).count(), 1);
+    assert.equal(await page.getByRole("menu", { name: "Message actions" }).count(), 0);
+    const bounds = await footer.evaluate(el => {
+      const buttons = [...el.querySelectorAll("button, time")].map(node => {
+        const box = node.getBoundingClientRect();
+        return { top: box.top, bottom: box.bottom, left: box.left, right: box.right };
+      });
+      return { buttons, width: innerWidth };
+    });
+    for (const box of bounds.buttons) {
+      assert.ok(box.left >= 0 && box.right <= bounds.width, "Every action stays in the viewport");
+      assert.ok(box.top < bounds.buttons[0].bottom && box.bottom > bounds.buttons[0].top, "Actions and timestamp share one row");
+    }
+    for (const button of await footer.getByRole("button").all()) {
+      assert.equal((await button.innerText()).trim(), "", "Actions are icon-only");
+      assert.equal(await button.locator("svg").count(), 1);
+      assert.ok(await button.getAttribute("title"), "Each action has a tooltip");
+    }
   };
   await page.goto(url(1));
   const picker = page.getByRole("button", { name: "Branches", exact: true });
   const versions = page.getByRole("button", { name: "Versions", exact: true });
-  await reply.getByRole("button", { name: "More actions" }).waitFor();
+  await reply.getByRole("button", { name: "Fork from here" }).waitFor();
   assert.equal(await picker.count(), 0);
   assert.equal(await versions.count(), 0);
   await input.fill("Unsent draft");
   await actions(reply);
-  await shot("menu");
-  assert.equal(await menu.getByText("Edit & resend").count(), 0);
-  await menu.getByText("Fork from here").click();
+  await actions(user);
+  if (!phone) await reply.hover();
+  await shot("inline-actions");
+  assert.equal(await reply.getByRole("button", { name: "Edit & resend" }).count(), 0);
+  assert.equal(await user.getByRole("button", { name: "Edit & resend" }).count(), 1);
+  assert.equal(await page.locator(".assistant-message").last().getByRole("button", { name: "Backtrack to here" }).isDisabled(), true);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  for (const row of [user, reply]) {
+    await row.getByRole("button", { name: "Copy message", exact: true }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await row.locator(".markdown").innerText());
+  }
+  // Right-click and the context-menu key no longer open a custom action menu.
+  await reply.dispatchEvent("contextmenu", { bubbles: true, cancelable: true });
+  await reply.dispatchEvent("keydown", { key: "F10", shiftKey: true, bubbles: true });
+  assert.equal(await page.getByRole("menu", { name: "Message actions" }).count(), 0);
+  const forkButton = reply.getByRole("button", { name: "Fork from here", exact: true });
+  if (phone) await forkButton.tap();
+  else { await forkButton.focus(); await forkButton.press("Enter"); }
   const dialog = page.getByRole("dialog", { name: "Fork from here" });
   await dialog.getByLabel("Session name").fill(fork.name);
   await shot("fork");
@@ -129,7 +168,7 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   await shot("trails");
   assert.equal(await input.inputValue(), "Unsent draft");
   await actions(user);
-  await menu.getByText("Edit & resend").click();
+  await user.getByRole("button", { name: "Edit & resend", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "Edit message" });
   await editor.fill("Use the original frame instead.");
   await shot("edit");
@@ -156,15 +195,16 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   await restore.waitFor();
   assert.equal(await input.count(), 0);
   await page.getByText("The rebuilt frame passes both decoders.", { exact: true }).waitFor();
-  await actions(user);
-  assert.equal(await menu.locator("button").count(), 2);
-  await page.keyboard.press("Escape");
+  await actions(user, true);
+  assert.equal(await user.getByRole("button", { name: "Fork from here" }).count(), 1);
+  assert.equal(await user.getByRole("button", { name: "Edit & resend" }).count(), 0);
+  assert.equal(await user.getByRole("button", { name: "Backtrack to here" }).count(), 0);
   cloud.write(sid(1), { role: "assistant", content: "Later native activity" });
   await page.reload({ waitUntil: "networkidle" });
   await restore.waitFor();
   assert.equal(page.url(), url(1) + "#at-2");
   assert.equal(await page.getByText("Later native activity").count(), 0);
-  await user.getByRole("button", { name: "More actions" }).waitFor();
+  await user.getByRole("button", { name: "Fork from here" }).waitFor();
   const history = await openPicker(page, "Versions");
   await history.getByRole("menuitem", { name: /Before edit/ }).waitFor();
   assert.equal(await history.getByRole("menuitem").count(), 1, "Versions excludes active branches");
@@ -178,7 +218,7 @@ for (const phone of [false, true]) test("Branch at a message, edit, follow histo
   assert.equal(calls[2].head, 4);
   assert.equal(calls[2].at, undefined);
   await actions(reply);
-  await menu.getByText("Backtrack to here").click();
+  await reply.getByRole("button", { name: "Backtrack to here", exact: true }).click();
   await page.getByRole("button", { name: "Backtrack", exact: true }).click();
   await page.waitForURL(url(5));
   await page.getByRole("button", { name: /3 previous versions/ }).click();
@@ -229,7 +269,7 @@ test("Edits respect skill invocation, attachments and destination-specific fork 
     return { error: { code: -32009, message: "Busy attempt " + calls.length } };
   }, hosts);
   await page.goto(url(1));
-  const edit = page.getByRole("button", { name: "Edit", exact: true });
+  const edit = page.getByRole("button", { name: "Edit & resend", exact: true });
   assert.equal(await edit.first().isDisabled(), true, "Never resend with an implicit attachment loss");
   await edit.last().click();
   const editor = page.getByRole("textbox", { name: "Edit message" });
@@ -246,9 +286,9 @@ test("Edits respect skill invocation, attachments and destination-specific fork 
   assert.equal(calls[1].skill, undefined);
   await editor.press("Escape");
   const row = page.locator(".assistant-message");
-  await row.focus();
-  await row.press("Shift+F10");
-  await page.getByText("Fork from here").click();
+  const fork = row.getByRole("button", { name: "Fork from here", exact: true });
+  await fork.focus();
+  await fork.press("Enter");
   const dialog = page.getByRole("dialog", { name: "Fork from here" });
   await dialog.getByLabel("Machine").selectOption(sid(9));
   const path = dialog.getByLabel("Destination folder");
@@ -277,11 +317,13 @@ test("A non-Pi session keeps its branch links and explains unavailable actions",
   await page.goto(url(2));
   const origin = page.getByRole("link", { name: /Forked from/ });
   await origin.waitFor();
-  await page.locator(".user-message").first().click({ button: "right" });
-  await page.getByText("Branching requires a Pi session.").waitFor();
-  for (const name of ["Fork from here", "Backtrack to here", "Edit & resend"])
-    assert.equal(await page.getByRole("menuitem", { name }).isDisabled(), true);
-  await page.keyboard.press("Escape");
+  const row = page.locator(".user-message").first();
+  for (const name of ["Fork from here", "Backtrack to here", "Edit & resend"]) {
+    const button = row.getByRole("button", { name, exact: true });
+    assert.equal(await button.isDisabled(), true);
+    assert.equal(await button.getAttribute("title"), "Branching requires a Pi session.");
+  }
+  assert.equal(await row.getByRole("button", { name: "Copy message", exact: true }).isEnabled(), true);
   await origin.click();
   await page.getByRole("link", { name: /Forked to/ }).waitFor();
   assert.equal(page.url(), url(1) + "#at-2");

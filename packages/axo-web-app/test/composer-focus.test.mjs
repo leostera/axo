@@ -198,8 +198,7 @@ test("local Fork and Backtrack dialogs return focus after Cancel, Close and Esca
   const row = page.locator(".user-message").last();
   for (const [action, title] of [["Fork from here", "Fork from here"], ["Backtrack to here", "Backtrack to this message?"]]) {
     for (const dismiss of ["Cancel", "Close", "Escape"]) {
-      await button(row, "More actions").click();
-      await page.getByRole("menuitem", { name: action, exact: true }).click();
+      await button(row, action).click();
       const dialog = page.getByRole("dialog", { name: title, exact: true });
       await dialog.waitFor();
       assert.equal(await focused(composer(page)), false);
@@ -284,8 +283,7 @@ test("inline branch edits, queued-message edits, rename inputs and elicitation f
     assert.deepEqual(await page.evaluate(() => window.composerFocusCalls), []);
   };
   const user = page.locator(".user-message").last();
-  await button(user, "More actions").click();
-  await page.getByRole("menuitem", { name: "Edit & resend", exact: true }).click();
+  await button(user, "Edit & resend").click();
   const branch = page.getByRole("textbox", { name: "Edit message", exact: true });
   await branch.fill("Keep editing this branch");
   await noFocusOnReturn();

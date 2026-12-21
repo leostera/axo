@@ -59,8 +59,6 @@ const REDACTED = /\[redacted:([^\]\s]{1,64})\]/g;
 /** In an as-is snapshot, a marker-shaped string is literal conversation text. */
 export const ShowRedactionMarkers = createContext(true);
 
-export const InspectInstructions = createContext<((commandId: string, text: string) => void) | null>(null);
-
 /** Text with each redaction drawn as a short marker; its kind is in the tooltip. */
 export function Redactable({ text }: { text: string }) {
   const showMarkers = useContext(ShowRedactionMarkers);
@@ -170,32 +168,28 @@ function Timestamp({ milliseconds }: { milliseconds: number }) {
   return <time className="message-time" dateTime={date.toISOString()} title={date.toLocaleString()}>{relativeTime(milliseconds)}</time>;
 }
 
-function CopyButton({ text, subject = "response" }: { text: string; subject?: string }) {
+function CopyButton({ text, subject = "message" }: { text: string; subject?: string }) {
   const [copied, setCopied] = useState(false);
+  const [copyError, showCopyError] = useState(false);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
+      showCopyError(false);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       setCopied(false);
+      showCopyError(true);
     }
   };
-  return (
-    <button className="plain-icon-button" onClick={() => void copy()} aria-label={`${copied ? "Copied" : "Copy"} ${subject}`}>
-      <Icon name={copied ? "check" : "copy"} size={17} />
+  const label = `Copy ${subject}`;
+  return <>
+    <button type="button" className="plain-icon-button" disabled={!text} onClick={() => void copy()}
+      aria-label={label} title={copied ? `Copied ${subject}` : label}>
+      <Icon name={copied ? "check" : "copy"} size={15} />
     </button>
-  );
-}
-
-/** Shares a reply where the browser can (the system's share sheet), as the phone does. */
-function ShareButton({ text }: { text: string }) {
-  if (typeof navigator.share !== "function") return null;
-  return (
-    <button className="plain-icon-button" onClick={() => void navigator.share({ text }).catch(() => {})} aria-label="Share response">
-      <Icon name="share" size={17} />
-    </button>
-  );
+    {copyError && <small className="branch-error" role="alert">Copy unavailable</small>}
+  </>;
 }
 
 /** How a message written while the chat is on screen is let out (see `RevealMarkdown`). */
@@ -213,7 +207,6 @@ export const MessageView = memo(function MessageView({ message, working, live = 
   // The one growing (being written, or its words let out) apart from the rest, which should not
   // render at all as it grows.
   noteRender(live || revealed !== null ? "Growing" : "Message");
-  const inspect = useContext(InspectInstructions);
   const entering = enter ? " message-enter" : "";
   const text = (thinking: boolean) => revealed !== null
     ? <RevealedMarkdown text={message.text.slice(0, revealed)} thinking={thinking} fade={fade} />
@@ -222,11 +215,7 @@ export const MessageView = memo(function MessageView({ message, working, live = 
     case "user":
       return (
         <BranchMessage message={message} className={`message user-message${entering}`}
-          controls={<>
-            {message.text && <CopyButton subject="message" text={message.text} />}
-            {inspect && message.commandId && <button className="plain-icon-button" type="button" title="Instructions" aria-label="Instructions"
-              onClick={() => inspect(message.commandId!, message.text)}><Icon name="book" size={15} /></button>}
-          </>}
+          controls={<CopyButton text={message.text} />}
           time={message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}>
           {message.images.length ? <div className="message-images">{message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}</div> : null}
           {message.files?.length ? (
@@ -251,7 +240,7 @@ export const MessageView = memo(function MessageView({ message, working, live = 
     case "assistant":
       return (
         <BranchMessage message={message} className={`message assistant-message${entering}`}
-          controls={live ? null : <><CopyButton text={message.text} /><ShareButton text={message.text} /></>}
+          controls={live ? null : <CopyButton text={message.text} />}
           time={!live && message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}>
           {message.images.length ? <div className="message-images">{message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}</div> : null}
           {text(false)}

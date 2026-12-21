@@ -16,8 +16,8 @@ import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
 import { sessionAgentId, sessionInfoContext, sessionInfoModel } from "./session-info.ts";
-import { InspectInstructions, relativeTime } from "./message-views.tsx";
-import { SessionInstructions, type InstructionTarget } from "./session-instructions.tsx";
+import { relativeTime } from "./message-views.tsx";
+import { SessionInstructions } from "./session-instructions.tsx";
 import { ProjectLink, ProjectsProvider, projectRef, useProjects } from "./projects.tsx";
 import { projectSearch } from "./project-search.ts";
 import { ProjectWorkspace } from "./project-workspace.tsx";
@@ -183,7 +183,6 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const [layer, setLayer] = useState<Layer>("conversation");
   const [directory, setDirectory] = useState(() => parseDirectory(basePath, window.location.pathname));
   const [infoOpen, setInfoOpen] = useState(false);
-  const [inspected, setInspected] = useState<InstructionTarget | null>(null);
   const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<SettingsSection | "pair" | "search" | null>(null);
   // Settings › Apps is a page with its own URL. A sign-in comes back to an app's page (or, from
@@ -314,15 +313,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 
   // Side by side, the chats and the conversation are both on screen: showing either is home.
   const show = useCallback((next: Layer) => setLayer(wide && next === "chats" ? "conversation" : next), [wide]);
-  const inspectInstructions = useCallback((commandId: string, text: string) => {
-    const session = workbench.selectedSession;
-    if (!session) return;
-    setInspected({ hostId: session.hostId, sessionId: session.sessionId, commandId, text });
-    if (wide) setInfoOpen(true);
-    else setLayer("info");
-  }, [workbench, wide]);
   const toggleInfo = useCallback(() => {
-    setInspected(null);
     if (wide) setInfoOpen(open => !open);
     else setLayer(current => current === "info" ? "conversation" : "info");
   }, [wide]);
@@ -424,7 +415,6 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             onSettings={handleOpenSettings}
           />
         </div>
-        <InspectInstructions.Provider value={inspectInstructions}>
         <div className="layer layer-conversation" inert={!wide && layer !== "conversation"} style={{ display: "flex", flexDirection: "column" }}>
           {!directory && workbench.assistantNeedsProvider ? (
             <div className="chat-failure" role="status" aria-label="Connect a provider" style={{ margin: "8px 10px", flexShrink: 0 }}>
@@ -450,13 +440,12 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           )}
           </div>
         </div>
-        </InspectInstructions.Provider>
         {!wide && layer === "chats" ? (
           // The strip of the next layer is a way back to it, as on the phone.
           <button className="layer-edge" onClick={() => show("conversation")} aria-label="Conversation" />
         ) : null}
         <div className="layer layer-info" inert={!infoVisible}>
-          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} working={working} inspected={inspected} onClose={toggleInfo} /> : null}
+          {infoVisible ? <InfoPanel workbench={workbench} asking={asking} working={working} onClose={toggleInfo} /> : null}
         </div>
         {!wide && layer === "info" ? (
           <button className="layer-edge info-edge" onClick={() => show("conversation")} aria-label="Conversation" />
@@ -746,8 +735,8 @@ function MachineSettings({ workbench, onOpen, onPair }: {
 
 // MARK: - Info
 
-function InfoPanel({ workbench, asking, working, inspected, onClose }: {
-  workbench: ChatWorkbench; asking: ReadonlySet<string>; working: ReadonlySet<string>; inspected: InstructionTarget | null; onClose: () => void;
+function InfoPanel({ workbench, asking, working, onClose }: {
+  workbench: ChatWorkbench; asking: ReadonlySet<string>; working: ReadonlySet<string>; onClose: () => void;
 }) {
   const host = workbench.openHost;
   const session = workbench.selectedSession;
@@ -776,8 +765,7 @@ function InfoPanel({ workbench, asking, working, inspected, onClose }: {
         <AxoMascot className="info-mascot" loading={Boolean(activity?.working && !restarting)} />
         <h2 className="info-title">{workbench.isAssistant ? "Axo assistant" : [session?.emoji, chatTitle(session)].filter(Boolean).join(" ")}</h2>
         <p className="info-subtitle">{subtitle}</p>
-        <SessionInstructions key={workbench.selectedDraftKey} workbench={workbench}
-          inspected={inspected && inspected.hostId === target?.hostId && inspected.sessionId === target.sessionId ? inspected : null} />
+        <SessionInstructions key={workbench.selectedDraftKey} workbench={workbench} />
         {session && host && activity ? (
           <dl className="facts">
             {sessionInfoContext(session).map(row => <div className="info-summary" key={row.label}>

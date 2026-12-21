@@ -241,10 +241,6 @@ button:disabled { cursor: default; }
 .session-instructions summary { cursor: pointer; padding: 8px 0; }
 .session-instructions summary span { float: right; }
 .session-instructions code { font-size: 11px; }
-.session-instructions blockquote {
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-  margin: 8px 0; padding-left: 8px; border-left: 2px solid var(--separator);
-}
 
 /* The conversation */
 .conversation { position: relative; display: flex; height: 100%; flex-direction: column; background: var(--bg); }

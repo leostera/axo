@@ -457,7 +457,7 @@ test("the workspace bounds long lists and keeps the open session reachable", opt
   } finally { await app.close(); }
 });
 
-test("inspect assigned roles and user context for a coordinator, a past turn and a pending draft", options, async () => {
+test("inspect assigned roles and user context in Chat info for next, last supplied and pending turns", options, async () => {
   const project = { ...spock, instructions: "Keep the same seed." };
   const assignment = { projectId: project.id, projectName: project.name };
   const current = { role: "coordinator", ...assignment, instructions: project.instructions, revision: 1797436380000 };
@@ -468,8 +468,8 @@ test("inspect assigned roles and user context for a coordinator, a past turn and
     sessionContext(request) {
       assert.equal(request.hostId, coordinator.hostId);
       assert.equal(request.sessionId, coordinator.sessionId);
-      if (request.commandId) assert.equal(request.commandId, commandId);
-      return { current, supplied: request.commandId ? before : null };
+      assert.equal(request.commandId, undefined);
+      return { current, supplied: before };
     },
   });
   try {
@@ -493,16 +493,11 @@ test("inspect assigned roles and user context for a coordinator, a past turn and
     await inspect.getByText("User context", { exact: true }).waitFor();
     await capture(page, "coordinator-instructions");
     await picker.selectOption("last");
-    await inspect.getByText("No confirmed delivery yet.").waitFor();
-    await button(page, "Close chat info").click();
-    await page.locator(".user-message").filter({ hasText: "Run the replay" }).hover();
-    await button(page, "Instructions").click();
+    assert.equal(await page.locator(".message-actions").getByRole("button", { name: "Instructions", exact: true }).count(), 0);
     await inspect.getByText("Project member", { exact: true }).waitFor();
     await inspect.getByText("Revision " + before.revision).waitFor();
-    await inspect.locator("summary").filter({ hasText: "Project instructions" }).click();
     await inspect.getByText(before.instructions, { exact: true }).waitFor();
-    assert.equal(await picker.inputValue(), "message");
-    await inspect.locator("summary").filter({ hasText: "Axo role" }).click();
+    assert.equal(await picker.inputValue(), "last");
     await capture(page, "turn-instructions");
     await picker.selectOption("next");
     await inspect.getByText("Project coordinator", { exact: true }).waitFor();

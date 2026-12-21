@@ -31,7 +31,7 @@ test("web chat typesets completed math without changing the source or fetching e
     assert.equal(await reply.locator("img, a[href^='https://example.invalid']").count(), 0);
     assert.deepEqual(outbound, []);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: app.appUrl });
-    const copy = reply.getByRole("button", { name: "Copy response" });
+    const copy = reply.getByRole("button", { name: "Copy message" });
     const actions = reply.locator(".message-actions");
     const userTime = page.locator(".user-message .message-time");
     const opacity = locator => locator.evaluate(el => getComputedStyle(el).opacity);
