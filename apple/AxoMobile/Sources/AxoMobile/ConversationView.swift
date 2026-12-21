@@ -5,15 +5,6 @@ import SwiftUI
 /// One chat: the replies and what was asked, newest at the bottom. With no `session` it is a new
 /// chat that does not exist yet; it comes to exist, in the Mac's Home Workspace, when its first
 /// message is sent.
-private struct ConversationPullIndicator: View {
-  let feed: ConversationFeed
-  let pull: ConversationPull
-
-  var body: some View {
-    if !feed.items.isEmpty { SpinningPullMascotView(pull: pull) }
-  }
-}
-
 struct ConversationView: View {
   /// Sends, and keeps each chat's box. Passed whole, rather than as a binding and closures: a
   /// reference compares by identity, so a parent redrawing does not redraw this; and the box's
@@ -44,7 +35,6 @@ struct ConversationView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(SidewaysScrolling.self) private var sidewaysScrolling
-  @Environment(\.assetLoader) private var assetLoader
   @AppStorage("accentColor") private var accentColor: AppAccentColor = .white
   private var keyboardIsUp: Bool { bottomInset > 100 }
 
@@ -110,12 +100,10 @@ struct ConversationView: View {
   /// The rows, in a list that owns where it is scrolled to (`ConversationList`); it runs under the
   /// bars, which it is told the height of.
   private var conversation: some View {
-    ConversationList(
-        content: .init(
-          feed: feed, chat: chat, phone: phone, workbench: workbench, session: session?.sessionId, canSend: canSend,
-          actions: actions, pull: pull, loadOlder: loadOlder, refresh: refresh),
-        scroll: scroll, sidewaysScrolling: sidewaysScrolling, tint: accentColor.color, assetLoader: assetLoader
-      )
+    ConversationTranscript(
+      feed: feed, chat: chat, phone: phone, workbench: workbench, session: session?.sessionId, canSend: canSend,
+      actions: actions, pull: pull, scroll: scroll, sidewaysScrolling: sidewaysScrolling, tint: accentColor.color
+    )
       // Read beneath the top/bottom bars, never beneath a split-view sidebar.
       .ignoresSafeArea(edges: .vertical)
       // Following what is new; watched apart, so the reply growing does not redraw the list.
@@ -135,27 +123,6 @@ struct ConversationView: View {
     .overlay(alignment: .top) {
       ConversationPullIndicator(feed: feed, pull: pull)
     }
-  }
-
-  /// Reloads the conversation; a new chat has nothing to reload, but Axo still goes round.
-  private func refresh() {
-    Task {
-      let started = ContinuousClock.now
-      if let session {
-        await workbench?.loadHistory(of: session.sessionId)
-        await phone.refreshBranches()
-      }
-      // Long enough for Axo to be slung off and come back.
-      let least: Duration = .milliseconds(800)
-      let took = ContinuousClock.now - started
-      if took < least { try? await Task.sleep(for: least - took) }
-      pull.state.finished()
-    }
-  }
-
-  private func loadOlder() {
-    guard let id = session?.sessionId else { return }
-    Task { await workbench?.loadOlderHistory(of: id) }
   }
 
   /// The selected destination is visible, not just a hidden accessibility label.
@@ -312,6 +279,15 @@ struct ConversationView: View {
     // system's own bars do, rather than above all of it; with the keyboard up, just above it.
     .padding(.bottom, keyboardIsUp ? 6 : max(6, bottomInset - 22))
     .ignoresSafeArea(.container, edges: .bottom)
+  }
+}
+
+private struct ConversationPullIndicator: View {
+  let feed: ConversationFeed
+  let pull: ConversationPull
+
+  var body: some View {
+    if !feed.items.isEmpty { SpinningPullMascotView(pull: pull) }
   }
 }
 
