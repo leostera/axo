@@ -124,11 +124,17 @@ struct ChatComposer: View {
         .accessibilityIdentifier("selected-skill")
         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18)
       }
-      if let voice, isListening {
-        VoiceListeningBar(voice: voice, canSend: canSend)
-      } else {
-        VStack(spacing: -12) {
-          if let phone, phone.showsNewSessionShelf { NewSessionShelfView(phone: phone, voice: voice) }
+      VStack(spacing: -12) {
+        if let phone, phone.showsNewSessionShelf { NewSessionShelfView(phone: phone, voice: voice) }
+        if let voice, isListening {
+          VStack(alignment: .leading, spacing: 8) {
+            if let phone, phone.isDrafting {
+              AgentPicker(phone: phone, voice: voice, currentAgent: agent)
+                .padding(.horizontal, 18)
+            }
+            VoiceListeningBar(voice: voice, canSend: canSend)
+          }
+        } else {
           box
         }
       }

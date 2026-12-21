@@ -86,6 +86,7 @@ final class AxoMobileDraftPreservationTests: XCTestCase {
     XCTAssertTrue(heard.waitForExistence(timeout: 5))
     let complete = NSPredicate(format: "label == %@", "Make the tests pass")
     XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: complete, object: heard)], timeout: 8), .completed)
+    XCTAssertTrue(app.buttons["draft-project-picker"].exists, "Dictation keeps the destination shelf available")
     changeHostAndAgent(app)
     XCTAssertTrue(app.buttons["voice-stop"].exists, "Changing execution options must not stop the recording")
     app.buttons["voice-stop"].tapWhereItIs()
