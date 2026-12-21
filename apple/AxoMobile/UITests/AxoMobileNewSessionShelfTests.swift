@@ -42,7 +42,10 @@ final class AxoMobileNewSessionShelfTests: XCTestCase {
     let picker = app.buttons["draft-project-picker"]
     XCTAssertTrue(picker.waitForExistence(timeout: 8))
     picker.tapWhereItIs()
-    app.buttons.containing(.staticText, identifier: "Axo").firstMatch.tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Choose project"].waitForExistence(timeout: 5))
+    let project = app.buttons["Axo"]
+    XCTAssertTrue(project.waitForExistence(timeout: 5))
+    project.tapWhereItIs()
     XCTAssertTrue(app.buttons["Project: Axo"].waitForExistence(timeout: 5))
     picker.tapWhereItIs()
     app.buttons["draft-no-project"].tapWhereItIs()

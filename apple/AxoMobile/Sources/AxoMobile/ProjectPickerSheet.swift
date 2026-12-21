@@ -32,6 +32,7 @@ struct ProjectPickerSheet: View {
                 }
               }
             }
+            .accessibilityLabel(project.name)
             .accessibilityAddTraits(project.id == phone.selection?.projectID ? .isSelected : [])
             .accessibilityIdentifier("draft-project-\(project.id.uuidString.lowercased())")
           }
