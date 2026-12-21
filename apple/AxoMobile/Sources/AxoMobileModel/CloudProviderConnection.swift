@@ -26,7 +26,7 @@ public final class CloudProviderConnection {
     onSnapshot: @escaping @MainActor (CloudProvidersSnapshot) -> Void,
     onFailure: @escaping @MainActor (Error) -> Void = { _ in },
     pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-    now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 * 1000 }
+    now: @escaping @Sendable () -> Double = { Date.now.timeIntervalSince1970 * 1000 }
   ) {
     self.provider = provider; self.service = service; self.onSnapshot = onSnapshot
     self.onFailure = onFailure; self.pause = pause; self.now = now
@@ -85,7 +85,9 @@ public final class CloudProviderConnection {
         form = .login(login)
         watch(login)
       }
-    } catch is CancellationError {} catch {
+    } catch is CancellationError {
+      MobileDiagnostics.providers.debug("cloud_provider.operation.cancelled")
+    } catch {
       guard generation == ticket else { return }
       fail(error)
     }
@@ -138,7 +140,9 @@ public final class CloudProviderConnection {
             return
           }
         }
-      } catch is CancellationError {} catch {
+      } catch is CancellationError {
+        MobileDiagnostics.providers.debug("cloud_provider.poll.cancelled")
+      } catch {
         guard let self, self.generation == ticket else { return }
         self.cancel()
         self.fail(error)

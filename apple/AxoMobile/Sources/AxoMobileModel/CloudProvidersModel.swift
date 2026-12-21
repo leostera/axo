@@ -27,7 +27,9 @@ public final class CloudProvidersModel {
       try Task.checkCancellation()
       guard revision == ticket else { return }
       adopt(value)
-    } catch is CancellationError {} catch { report(error) }
+    } catch is CancellationError {
+      MobileDiagnostics.providers.debug("cloud_providers.refresh.cancelled")
+    } catch { report(error) }
   }
 
   /// A mutation wins over an older listing request, including a read started before sign-in.
@@ -47,7 +49,9 @@ public final class CloudProvidersModel {
       try Task.checkCancellation()
       adopt(value)
       notice = model == nil ? "Cloud default cleared." : "Cloud default saved."
-    } catch is CancellationError {} catch { report(error) }
+    } catch is CancellationError {
+      MobileDiagnostics.providers.debug("cloud_providers.default_update.cancelled")
+    } catch { report(error) }
   }
 
   public func report(_ error: Error) {

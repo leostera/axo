@@ -222,6 +222,35 @@ final class CloudProvidersStateTests: XCTestCase {
     XCTAssertEqual(connection.form, .none)
   }
 
+  func testCancelledRefreshAndDefaultUpdateKeepSnapshotWithoutUserError() async throws {
+    let service = ProviderService(cancelRequests: true)
+    var failures = 0
+    let model = CloudProvidersModel(service: service, onFailure: { _ in failures += 1 })
+    let original = try JSONDecoder().decode(CloudProvidersSnapshot.self, from: Data(providerSnapshotJSON.utf8))
+    model.adopt(original)
+    await model.refresh()
+    XCTAssertEqual(model.snapshot, original)
+    XCTAssertFalse(model.isLoading)
+    XCTAssertNil(model.notice)
+    await model.saveDefault(CloudDefaultModel(provider: .openai, model: "gpt-test", thinking: .high))
+    XCTAssertEqual(model.snapshot, original)
+    XCTAssertFalse(model.isSaving)
+    XCTAssertNil(model.notice)
+    XCTAssertEqual(failures, 0)
+  }
+
+  func testCancelledProviderActionClearsBusyWithoutPublishingCredentialsOrError() async {
+    let service = ProviderService(cancelRequests: true)
+    let connection = CloudProviderConnection(provider: .openai, service: service,
+      onSnapshot: { _ in XCTFail("Cancelled operation must not publish a snapshot") },
+      onFailure: { _ in XCTFail("Cancellation is not a user-facing provider error") })
+    await connection.start()
+    XCTAssertFalse(connection.isBusy)
+    XCTAssertEqual(connection.form, .none)
+    XCTAssertNil(connection.notice)
+    XCTAssertFalse(connection.hasError)
+  }
+
   func testTestDisconnectAndDefaultMutations() async throws {
     let service = ProviderService()
     let model = CloudProvidersModel(service: service)
@@ -294,11 +323,18 @@ private actor ProviderService: CloudProvidersService {
   var savedDefault: CloudDefaultModel?
   let oauth: Bool
   let holdStart: Bool
+  let cancelRequests: Bool
   private var startWait: CheckedContinuation<Void, Never>?
   var isHoldingStart: Bool { startWait != nil }
-  init(oauth: Bool = false, holdStart: Bool = false) { self.oauth = oauth; self.holdStart = holdStart }
-  func get() async throws -> CloudProvidersSnapshot { try JSONDecoder().decode(CloudProvidersSnapshot.self, from: Data(providerSnapshotJSON.utf8)) }
+  init(oauth: Bool = false, holdStart: Bool = false, cancelRequests: Bool = false) {
+    self.oauth = oauth; self.holdStart = holdStart; self.cancelRequests = cancelRequests
+  }
+  func get() async throws -> CloudProvidersSnapshot {
+    if cancelRequests { throw CancellationError() }
+    return try JSONDecoder().decode(CloudProvidersSnapshot.self, from: Data(providerSnapshotJSON.utf8))
+  }
   func start(provider: CloudProviderID) async throws -> CloudProviderLogin {
+    if cancelRequests { throw CancellationError() }
     if holdStart { await withCheckedContinuation { startWait = $0 } }
     return try JSONDecoder().decode(CloudProviderLogin.self, from: Data((oauth ? providerOAuthJSON : providerDeviceJSON).utf8))
   }

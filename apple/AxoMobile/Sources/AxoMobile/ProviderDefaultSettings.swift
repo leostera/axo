@@ -33,38 +33,7 @@ struct ProviderDefaultSettings: View {
         Text("Current default: \(saved.provider.rawValue) / \(saved.model)\(saved.thinking.map { " · " + $0.title } ?? "")")
           .font(.footnote).foregroundStyle(.secondary)
       } else { Text("No cloud default selected.").foregroundStyle(.secondary) }
-      if connected.isEmpty {
-        Text("Connect a provider to choose a default.")
-      } else {
-        Picker("Default provider", selection: $provider) {
-          Text("Choose provider").tag(nil as CloudProviderID?)
-          ForEach(connected) { Text($0.label).tag(Optional($0.id)) }
-        }
-        .onChange(of: provider) { _, _ in
-          modelID = selected?.models.first?.id ?? ""
-          custom = selected?.models.isEmpty ?? true
-          thinking = nil
-        }
-        if let selected {
-          Toggle("Custom model", isOn: $custom)
-            .onChange(of: custom) { _, isCustom in modelID = isCustom ? "" : selected.models.first?.id ?? "" }
-          if custom {
-            TextField("Custom model ID", text: $modelID)
-              .textInputAutocapitalization(.never).autocorrectionDisabled()
-          } else {
-            Picker("Default model", selection: $modelID) {
-              Text("Choose model").tag("")
-              ForEach(selected.models) { Text($0.label).tag($0.id) }
-            }
-          }
-          Picker("Thinking", selection: $thinking) {
-            Text("Provider default").tag(nil as CloudThinking?)
-            ForEach(CloudThinking.allCases) { Text($0.title).tag(Optional($0)) }
-          }
-        }
-        Button("Save default") { Task { await model.saveDefault(value) } }
-          .disabled(value == nil || model.isSaving)
-      }
+      defaultSelection
       if snapshot.defaultModel != nil {
         Button("Clear default") { Task { await model.saveDefault(nil) } }.disabled(model.isSaving)
       }
@@ -75,5 +44,42 @@ struct ProviderDefaultSettings: View {
     }
     .disabled(model.isSaving)
     .accessibilityIdentifier("provider-default-model")
+  }
+
+  @ViewBuilder private var defaultSelection: some View {
+    if connected.isEmpty {
+      Text("Connect a provider to choose a default.")
+    } else {
+      Picker("Default provider", selection: $provider) {
+        Text("Choose provider").tag(nil as CloudProviderID?)
+        ForEach(connected) { Text($0.label).tag(Optional($0.id)) }
+      }
+      .onChange(of: provider) { _, _ in
+        modelID = selected?.models.first?.id ?? ""
+        custom = selected?.models.isEmpty ?? true
+        thinking = nil
+      }
+      if let selected { modelOptions(selected) }
+      Button("Save default") { Task { await model.saveDefault(value) } }
+        .disabled(value == nil || model.isSaving)
+    }
+  }
+
+  @ViewBuilder private func modelOptions(_ selected: CloudProvider) -> some View {
+    Toggle("Custom model", isOn: $custom)
+      .onChange(of: custom) { _, isCustom in modelID = isCustom ? "" : selected.models.first?.id ?? "" }
+    if custom {
+      TextField("Custom model ID", text: $modelID)
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+    } else {
+      Picker("Default model", selection: $modelID) {
+        Text("Choose model").tag("")
+        ForEach(selected.models) { Text($0.label).tag($0.id) }
+      }
+    }
+    Picker("Thinking", selection: $thinking) {
+      Text("Provider default").tag(nil as CloudThinking?)
+      ForEach(CloudThinking.allCases) { Text($0.title).tag(Optional($0)) }
+    }
   }
 }

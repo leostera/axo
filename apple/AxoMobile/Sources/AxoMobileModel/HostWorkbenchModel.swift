@@ -765,6 +765,7 @@ public final class HostWorkbenchModel {
     do {
       return try await freshSkillCommands(in: id)
     } catch is CancellationError {
+      MobileDiagnostics.catalogs.debug("catalog.commands.cancelled")
     } catch {
       account.noteFailure(error)
     }
@@ -796,6 +797,7 @@ public final class HostWorkbenchModel {
       receiveCloudModels(models)
       if models.isEmpty { draftModelsFailure = isCloud ? CloudAssistant.setupMessage : "This agent reported no available models." }
     } catch is CancellationError {
+      MobileDiagnostics.catalogs.debug("catalog.draft_models.cancelled")
     } catch {
       guard draftModelsRequest == request else { return }
       account.noteFailure(error)
@@ -849,6 +851,7 @@ public final class HostWorkbenchModel {
       chat(id).models = models
       receiveCloudModels(models)
     } catch is CancellationError {
+      MobileDiagnostics.catalogs.debug("catalog.session_models.cancelled")
     } catch {
       account.noteFailure(error)
       noteCloudFailure(error)
@@ -940,6 +943,7 @@ public final class HostWorkbenchModel {
       try await work()
       failure = nil
     } catch is CancellationError {
+      MobileDiagnostics.actions.debug("session.action.cancelled")
     } catch {
       fail(error)
     }

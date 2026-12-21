@@ -13,6 +13,17 @@ struct ProvidersSettingsView: View {
       onFailure: { account.noteFailure($0) }))
   }
 
+  private func orderedProviders(in snapshot: CloudProvidersSnapshot) -> [CloudProvider] {
+    CloudProviderID.allCases.compactMap { id in snapshot.providers.first { $0.id == id } }
+  }
+
+  private func noticeSection(_ notice: String) -> some View {
+    Section {
+      Text(notice).accessibilityIdentifier("providers-notice")
+      Button("Try again") { Task { await model.refresh() } }
+    }
+  }
+
   var body: some View {
     Form {
       Section {
@@ -20,22 +31,15 @@ struct ProvidersSettingsView: View {
           .foregroundStyle(.secondary)
       }
       if let snapshot = model.snapshot {
-        ForEach(CloudProviderID.allCases) { id in
-          if let provider = snapshot.providers.first(where: { $0.id == id }) {
-            ProviderSettingsCard(provider: provider, model: model)
-          }
+        ForEach(orderedProviders(in: snapshot)) { provider in
+          ProviderSettingsCard(provider: provider, model: model)
         }
         ProviderDefaultSettings(snapshot: snapshot, model: model)
           .id(snapshot.defaultModel)
       } else if model.isLoading {
         ProgressView("Loading providers…")
       }
-      if let notice = model.notice {
-        Section {
-          Text(notice).accessibilityIdentifier("providers-notice")
-          Button("Try again") { Task { await model.refresh() } }
-        }
-      }
+      if let notice = model.notice { noticeSection(notice) }
     }
     .navigationTitle("Providers")
     .accessibilityIdentifier("providers-settings")
