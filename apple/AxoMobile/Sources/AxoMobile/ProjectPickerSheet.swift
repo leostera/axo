@@ -24,7 +24,7 @@ struct ProjectPickerSheet: View {
             activeID: phone.selection?.projectID)) { project in
             Button { choose(project.id) } label: {
               HStack(spacing: 10) {
-                Image(systemName: project.icon.symbol).foregroundStyle(project.icon.color)
+                ProjectIcon(project: project)
                 Text(project.name).foregroundStyle(.primary)
                 Spacer(minLength: 8)
                 if project.id == phone.selection?.projectID {

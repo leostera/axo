@@ -23,6 +23,62 @@ final class NewSessionShelfTests: XCTestCase {
     return world
   }
 
+  func testRealProjectRoleDefaultsAreAdaptedAtWorkbenchConstruction() async throws {
+    let mac = Mac("Studio", online: true)
+    let project = AccountProject(name: "Work", coordinatorModel: .init(agent: .codex,
+      model: .init(provider: "openai:work", id: "coordinator"), thinkingLevel: .high),
+      sessionModel: .init(agent: .pi, model: .init(provider: model.provider, id: model.id), thinkingLevel: .off))
+    let world = try await world([mac], projects: [project])
+    let phone = world.workbench!
+    defer { phone.stop() }
+    phone.beginNewChat(in: project.id)
+    let session = try XCTUnwrap(phone.selection)
+    phone.applyDraftProjectAgent()
+    XCTAssertEqual(phone.newChatAgent, .pi)
+    XCTAssertEqual(phone.modelChoice(for: session)?.model.provider, model.provider)
+    XCTAssertEqual(phone.modelChoice(for: session)?.model.id, model.id)
+    XCTAssertEqual(phone.modelChoice(for: session)?.thinkingLevel, .off)
+
+    phone.select(host: mac.id, session: nil, projectID: project.id, coordinator: true)
+    phone.applyDraftProjectAgent()
+    let coordinator = try XCTUnwrap(phone.selection)
+    XCTAssertEqual(phone.newChatAgent, .codex)
+    XCTAssertEqual(phone.modelChoice(for: coordinator)?.model.provider, "openai:work")
+    XCTAssertEqual(phone.modelChoice(for: coordinator)?.model.id, "coordinator")
+    XCTAssertEqual(phone.modelChoice(for: coordinator)?.thinkingLevel, .high)
+    phone.select(host: mac.id, session: nil, projectID: project.id, assistant: true)
+    XCTAssertNil(phone.draftProjectModel(for: try XCTUnwrap(phone.selection)))
+    XCTAssertTrue(world.creations.places.isEmpty)
+  }
+
+  func testRealProjectDefaultsTrackUpdatesAndExplicitHostDefaultWins() async throws {
+    var project = AccountProject(name: "Work", sessionModel: .init(agent: .pi,
+      model: .init(provider: model.provider, id: model.id), thinkingLevel: .high))
+    let world = try await world([Mac("Studio", online: true)], projects: [project])
+    let phone = world.workbench!
+    defer { phone.stop() }
+    phone.beginNewChat(in: project.id)
+    let destination = try XCTUnwrap(phone.selection)
+    XCTAssertEqual(phone.modelChoice(for: destination)?.thinkingLevel, .high)
+    project.sessionModel?.thinkingLevel = .off
+    phone.projects.receive(ProjectSnapshot(revision: 2, projects: [project]))
+    XCTAssertEqual(phone.modelChoice(for: destination)?.thinkingLevel, .off)
+    phone.chooseModel(nil, for: destination)
+    XCTAssertNil(phone.draftProjectModel(for: destination))
+    XCTAssertNil(phone.modelChoice(for: destination))
+  }
+
+  func testRealProjectHarnessOnlyDefaultDoesNotInventAModel() async throws {
+    let project = AccountProject(name: "Work", sessionModel: .init(agent: .claudeCode))
+    let world = try await world([Mac("Studio", online: true)], projects: [project])
+    let phone = world.workbench!
+    defer { phone.stop() }
+    phone.beginNewChat(in: project.id)
+    phone.applyDraftProjectAgent()
+    XCTAssertEqual(phone.newChatAgent, .claudeCode)
+    XCTAssertNil(phone.modelChoice(for: try XCTUnwrap(phone.selection)))
+  }
+
   func testShelfOnlyAppearsForUncreatedNonAssistantSessions() async throws {
     let mac = Mac("Studio", online: true, sessions: [1])
     let world = try await world([mac])
@@ -270,7 +326,7 @@ final class NewSessionShelfTests: XCTestCase {
     phone.setDraft("First message", for: try XCTUnwrap(phone.selection))
     let channel = try await world.transport.channel()
     let sending = Task { await phone.send() }
-    let filing = try await channel.nextRequest("axo.client.projects.v2")
+    let filing = try await channel.nextRequest("axo.client.projects.v4")
     XCTAssertEqual(filing.params["op"] as? String, "move")
     XCTAssertTrue(world.creations.prompts.isEmpty)
     channel.reply(to: filing.id, result: #"{"revision":2,"projects":[{"id":"\#(project.id.uuidString.lowercased())","name":"Work","icon":"folder","instructions":"","pinned":true,"archived":false,"sessions":[{"hostId":"\#(mac.id.uuidString.lowercased())","sessionId":"\#(SessionID(integerLiteral: 99).rawValue)"}]}]}"#)

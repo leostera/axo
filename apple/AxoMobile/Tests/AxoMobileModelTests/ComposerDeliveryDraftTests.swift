@@ -236,7 +236,7 @@ final class ComposerDeliveryDraftTests: XCTestCase {
     let sending = Task { await phone.send() }
     let channel = try await world.transport.channel()
     created(channel, request: try await channel.nextRequest("axo.remote.session.create"), on: mac)
-    let filing = try await channel.nextRequest("axo.client.projects.v2")
+    let filing = try await channel.nextRequest("axo.client.projects.v4")
     XCTAssertEqual(phone.draft(for: draft), "")
     phone.setDraft("Next, not project instructions", for: draft)
     channel.reply(to: filing.id, result: #"{"revision":2,"projects":[{"id":"\#(project.id.uuidString.lowercased())","name":"Work","icon":"folder","instructions":"Read the README","pinned":true,"archived":false,"sessions":[{"hostId":"\#(mac.id.uuidString.lowercased())","sessionId":"\#(SessionID(integerLiteral: 99).rawValue)"}]}]}"#)

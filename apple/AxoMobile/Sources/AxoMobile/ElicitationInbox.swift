@@ -5,23 +5,37 @@ import SwiftUI
 struct RequestsBell: View {
   var phone: PhoneWorkbench
   var open: () -> Void
+  var showsLabel = false
 
   var body: some View {
     let count = phone.pendingQuestions.count
     Group {
       Button(action: open) {
-        Image(systemName: "bell")
-          .frame(width: 44, height: 44)
-          .foregroundStyle(count > 0 ? Color.orange : Color.secondary)
-          .overlay(alignment: .topTrailing) {
-            if count > 0 { Text("\(count)").font(.caption2.bold()).padding(4).background(.red, in: Capsule()).foregroundStyle(.white) }
+        HStack(spacing: 11) {
+          Image(systemName: "bell")
+            .foregroundStyle(count > 0 ? Color.orange : Color.secondary)
+            .frame(width: showsLabel ? 18 : 44, height: showsLabel ? 37 : 44)
+            .overlay(alignment: .topTrailing) {
+              if !showsLabel, count > 0 { badge(count) }
+            }
+          if showsLabel {
+            Text("Requests")
+            Spacer()
+            if count > 0 { badge(count) }
           }
+        }
+        .font(.callout)
+        .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .disabled(count == 0)
       .accessibilityLabel("Requests, \(count) pending")
       .accessibilityIdentifier("elicitation-bell")
     }
+  }
+  private func badge(_ count: Int) -> some View {
+    Text("\(count)").font(.caption2.bold()).padding(4)
+      .background(.red, in: Capsule()).foregroundStyle(.white)
   }
 }
 

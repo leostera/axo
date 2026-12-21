@@ -168,7 +168,7 @@ struct WorkbenchView: View {
             edgeNames: Layer.allCases.map(\.edgeName),
             layers: [
               AnyView(sidebar), AnyView(conversation),
-              AnyView(SessionInfoPanel(workbench: workbench.current, session: currentSession)
+              AnyView(SessionInfoPanel(workbench: workbench.current, session: currentSession, hosts: workbench.hosts.hosts)
                 .layerBar(edge: .top) {
                   HStack {
                     Spacer()
@@ -465,7 +465,7 @@ struct WorkbenchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         if detail == .conversation, showingInfo {
           Divider()
-          SessionInfoPanel(workbench: workbench.current, session: currentSession)
+          SessionInfoPanel(workbench: workbench.current, session: currentSession, hosts: workbench.hosts.hosts)
             .layerBar(edge: .top) {
               HStack {
                 Text("Chat info").font(.headline)
@@ -870,8 +870,8 @@ struct WorkbenchView: View {
         .accessibilityLabel("Search chats").keyboardShortcut("k", modifiers: .command)
       navRow("Projects", "folder") { directory = .projects }
       navRow("Sessions", "rectangle.stack") { directory = .sessions }
-      navRow("Requests", "tray", count: workbench.pendingQuestions.count) { showingRequests = true }
-        .accessibilityLabel("Requests")
+      RequestsBell(phone: workbench, open: { showingRequests = true }, showsLabel: true)
+        .padding(.horizontal, 20)
       navRow("Apps", "square.grid.2x2", action: openApps)
     }
   }

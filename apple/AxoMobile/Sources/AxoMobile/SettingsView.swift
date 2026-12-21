@@ -437,7 +437,7 @@ private struct ChatListSettingsSection: View {
     } header: {
       Text("Activity")
     } footer: {
-      Text("Active chats are working, waiting on you or recently active. Unread chats can remain in Earlier.")
+      Text("Working, waiting and recently active sessions stay at the top of Sessions.")
     }
 
     Section("Order and visibility") {
@@ -446,15 +446,10 @@ private struct ChatListSettingsSection: View {
       } label: {
         Label("Pinned", systemImage: "pin")
       }
-      Picker(selection: $preferences.settings.activeOrder) {
-        ForEach(ChatRowOrder.forGroups) { Text($0.title).tag($0) }
-      } label: {
-        Label("Active", systemImage: "bolt")
-      }
       Picker(selection: $preferences.settings.earlierOrder) {
         ForEach(ChatRowOrder.forGroups) { Text($0.title).tag($0) }
       } label: {
-        Label("Earlier", systemImage: "archivebox")
+        Label("Sessions", systemImage: "rectangle.stack")
       }
       Picker(selection: $preferences.settings.earlierCap) {
         let limits = ChatGroupingSettings.earlierLimitChoices.compactMap { $0 }
@@ -462,14 +457,14 @@ private struct ChatListSettingsSection: View {
           Text("Up to \(limit)").tag(limit)
         }
       } label: {
-        Label("Earlier chats shown", systemImage: "list.number")
+        Label("Sessions shown", systemImage: "list.number")
       }
-      .accessibilityIdentifier("chat-earlier-limit")
-      Toggle(isOn: $preferences.settings.earlierCollapsed) {
-        Label("Fold Earlier away", systemImage: "chevron.down")
+      .accessibilityIdentifier("chat-sessions-limit")
+      Toggle(isOn: $preferences.settings.sessionsCollapsed) {
+        Label("Fold Sessions away", systemImage: "chevron.down")
       }
       .disabled(!preferences.settings.showsGroupTitles)
-      .accessibilityIdentifier("chat-fold-earlier")
+      .accessibilityIdentifier("chat-fold-sessions")
     }
 
     Section {

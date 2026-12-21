@@ -13,7 +13,11 @@ struct NewSessionShelfView: View {
       HostPicker(phone: phone, voice: voice, showName: true)
       Button { showingProjects = true } label: {
         HStack(spacing: 6) {
-          Image(systemName: phone.selectedProject?.icon.symbol ?? "folder")
+          if let project = phone.selectedProject {
+            ProjectIcon(project: project)
+          } else {
+            Image(systemName: "folder")
+          }
           Text(phone.selectedProject?.name ?? "Choose project").lineLimit(1)
           Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
         }

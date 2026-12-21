@@ -349,6 +349,13 @@ public final class PhoneWorkbench {
     }
     self.reconnectDelays = reconnectDelays
     self.makeWorkbench = makeWorkbench
+    composer.projectDefaultModel = { project, coordinator in
+      guard let config = coordinator ? project.coordinatorModel : project.sessionModel else { return nil }
+      return DraftProjectModelDefault(agent: config.agent, choice: config.model.map {
+        DraftModelChoice(projectModel: PiModelRef(provider: $0.provider, id: $0.id, name: $0.id),
+          thinkingLevel: config.thinkingLevel)
+      })
+    }
   }
 
   deinit {
