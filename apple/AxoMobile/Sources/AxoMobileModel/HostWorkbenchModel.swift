@@ -23,13 +23,23 @@ public final class Chat {
   /// What the agent has said, from stored history plus what has happened since; nil until
   /// anything is known.
   public fileprivate(set) var transcript: ChatTranscript? {
-    didSet { feed.update(transcript: transcript ?? ChatTranscript(), pending: pending) }
+    didSet { updateDerivedState() }
   }
   public fileprivate(set) var history: HostWorkbenchModel.HistoryState?
   /// Messages the phone sent that the agent has not recorded yet, oldest first.
   public fileprivate(set) var pending: [HostWorkbenchModel.PendingPrompt] = [] {
-    didSet { feed.update(transcript: transcript ?? ChatTranscript(), pending: pending) }
+    didSet { updateDerivedState() }
   }
+  /// Local activity is observed independently of token-by-token transcript changes.
+  public private(set) var locallyWorking = false
+
+  private func updateDerivedState() {
+    feed.update(transcript: transcript ?? ChatTranscript(), pending: pending)
+    let working = transcript?.activity == .working || transcript?.hasLiveProgress == true
+      || pending.contains { $0.state != .uncertain }
+    if locallyWorking != working { locallyWorking = working }
+  }
+
   /// The conversation's rows, kept as the transcript changes: what the screen lists.
   @ObservationIgnored public let feed = ConversationFeed()
   /// The person asked to stop the reply, and Pi has not stopped yet.
@@ -121,9 +131,7 @@ public final class HostWorkbenchModel {
 
   /// Local work also counts while host status is catching up; an uncertain send is not proof of work.
   public func isWorking(in id: SessionID) -> Bool {
-    guard let chat = chatStore[id] else { return false }
-    if chat.transcript?.activity == .working || chat.transcript?.hasLiveProgress == true { return true }
-    return chat.pending.contains { $0.state != .uncertain }
+    chatStore[id]?.locallyWorking ?? false
   }
 
   public enum HistoryState: Equatable, Sendable {

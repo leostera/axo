@@ -69,7 +69,6 @@ struct WorkbenchView: View {
   /// Held, not observed: taking hold as the menu opens is what that redraw just showed, so it
   /// redraws nothing more (twice per swipe otherwise); pinning redraws anyway.
   @State private var held = HeldGroups()
-  @State private var activityFocus = ChatActivityFocus()
 
   private final class HeldGroups {
     var groups: [SidebarSection]?
@@ -238,9 +237,6 @@ struct WorkbenchView: View {
     // The open chat's messages are seen as they arrive.
     .onChange(of: currentSession.map { ChatMenu.activity($0) }, initial: true) {
       if let currentSession, conversationIsVisible { chatPrefs.markSeen(currentSession) }
-    }
-    .onChange(of: focusObservation, initial: true) { _, focus in
-      activityFocus.update(viewed: focus.key, isActive: focus.group == .active)
     }
     .onChange(of: currentSession?.sessionId) {
       if let currentSession, conversationIsVisible { chatPrefs.markSeen(currentSession) }
@@ -424,21 +420,6 @@ struct WorkbenchView: View {
 
   private var usesAppsPane: Bool {
     horizontalSizeClass == .regular || UIDevice.current.userInterfaceIdiom == .pad
-  }
-
-  private struct FocusObservation: Equatable {
-    let key: ChatMenuEntry.Key?
-    let group: ChatGroup?
-  }
-
-  private var focusObservation: FocusObservation {
-    guard scenePhase == .active, conversationIsVisible, settings == nil,
-      directory == nil, !showingSearch, !showingRequests, !showingPairing,
-      let selection = workbench.selection,
-      let session = selection.session,
-      let entry = workbench.hosts.directory.entry(ProjectSession(hostId: selection.host, sessionId: session)) else { return FocusObservation(key: nil, group: nil) }
-    return FocusObservation(key: entry.key, group: ChatGrouping.group(of: entry,
-      pins: chatPrefs.pins, seen: chatPrefs.seen, now: Int64(Date.now.timeIntervalSince1970), settings: chatPrefs.settings))
   }
 
   private var conversationIsVisible: Bool {

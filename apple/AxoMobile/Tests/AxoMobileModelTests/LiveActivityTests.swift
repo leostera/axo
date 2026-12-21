@@ -1,5 +1,6 @@
 import AxoClient
 import AxoProtocol
+import Observation
 import XCTest
 @testable import AxoMobileModel
 
@@ -14,6 +15,28 @@ final class LiveActivityTests: XCTestCase {
       world.model.adopt(listing: RemoteHost(hostId: world.host.hostId, hostGeneration: world.host.hostGeneration,
         label: "Studio", status: .online, sessions: [row]))
     } else { world.model.update([row]) }
+  }
+
+  private final class Changed: @unchecked Sendable { var value = false }
+
+  func testActivityObservationChangesAtTurnBoundariesNotOnStreamedTokens() async throws {
+    let world = HostWorld()
+    _ = try await world.open(1, answering: Wire.opened([]))
+    let started = Changed()
+    withObservationTracking { _ = world.model.isWorking(in: 1) } onChange: { started.value = true }
+    world.model.receive(progress: "message", snapshot: jsonValue(streaming), in: 1)
+    XCTAssertTrue(started.value)
+    XCTAssertTrue(world.model.isWorking(in: 1))
+
+    let token = Changed()
+    withObservationTracking { _ = world.model.isWorking(in: 1) } onChange: { token.value = true }
+    world.model.receive(progress: "message", snapshot: jsonValue(
+      #"{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"More words, same active turn"}]}}"#), in: 1)
+    XCTAssertFalse(token.value, "Streaming must not invalidate the sidebar or workbench")
+    XCTAssertTrue(world.model.isWorking(in: 1))
+    listed(.unavailable, in: world)
+    XCTAssertTrue(token.value, "Actual settlement must still update activity observers")
+    XCTAssertFalse(world.model.isWorking(in: 1))
   }
 
   func testLiveThinkingStaysWorkingAcrossReadyMetadataUpdatesAndRefreshUntilExplicitSettlement() async throws {
