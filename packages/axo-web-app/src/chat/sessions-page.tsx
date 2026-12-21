@@ -1,7 +1,7 @@
 import type { Project } from "@axo/protocol";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock, type ChatRowAction } from "./chat-list.tsx";
-import { BrandIcon } from "./brand-icon.tsx";
+import { BrandIcon, SessionIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { SessionDetails } from "./session-details.tsx";
@@ -266,9 +266,12 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                   onSelect(host.hostId, session.sessionId);
                 }}>
                 <span className="sessions-name">
-                  <span className={unread ? "unseen" : ""} title={title}>{title}</span>
-                  <SessionDetails session={session} wrap />
-                  {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
+                  <SessionIcon session={session} />
+                  <span className="sessions-name-copy">
+                    <span className={unread ? "unseen" : ""} title={title}>{title}</span>
+                    <SessionDetails session={session} wrap />
+                    {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
+                  </span>
                 </span>
                 <span className="sessions-host" title={host.label}>
                   <Icon name={hostIcon(host)} size={14} /><span>{host.label}</span>

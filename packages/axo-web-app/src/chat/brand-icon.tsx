@@ -1,4 +1,5 @@
-import { agentLabel, type CodingAgent } from "./workbench.ts";
+import { agentLabel, type CodingAgent, type Session } from "./workbench.ts";
+import { Icon } from "./icons.tsx";
 import pi from "@axo/assets/brands/BrandLogos.xcassets/agent-pi.imageset/agent-pi.svg";
 import codex from "@axo/assets/brands/BrandLogos.xcassets/agent-codex.imageset/agent-codex.svg";
 import opencode from "@axo/assets/brands/BrandLogos.xcassets/agent-opencode.imageset/agent-opencode.svg";
@@ -12,6 +13,14 @@ export function BrandIcon({ name, size = 16 }: { name: keyof typeof logos; size?
   if (name === "pi") return <img src={logos[name]} width={size} height={size} alt="" aria-hidden="true" data-brand={name} />;
   return <span aria-hidden="true" data-brand={name} style={{ width: size, height: size, display: "inline-block", flexShrink: 0,
     backgroundColor: "currentColor", maskImage: `url("${logos[name]}")`, maskSize: "contain", maskRepeat: "no-repeat", maskPosition: "center" }} />;
+}
+
+/** A decorative leading mark; the row's title remains its accessible name. */
+export function SessionIcon({ session }: { session: Pick<Session, "emoji" | "agent"> }) {
+  const emoji = session.emoji?.trim();
+  return <span className={emoji ? "session-icon session-icon-emoji" : "session-icon"} aria-hidden="true">
+    {emoji || (session.agent ? <BrandIcon name={session.agent} /> : <Icon name="chat" size={16} />)}
+  </span>;
 }
 
 /** In compact rows the mark stands alone. Beside a visible name use the decorative BrandIcon. */

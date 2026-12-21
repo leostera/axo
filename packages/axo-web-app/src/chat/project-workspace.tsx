@@ -3,6 +3,7 @@ import type { Project } from "@axo/protocol";
 import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
 import { SessionDetails } from "./session-details.tsx";
+import { SessionIcon } from "./brand-icon.tsx";
 import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import type { SessionsPageProps } from "./sessions-page.tsx";
@@ -217,6 +218,7 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
               onContextMenu={event => { event.preventDefault(); showMenu(entry, event.clientX, event.clientY); }}>
               <button className="project-member" title={title} aria-current={selected || undefined}
                 onClick={() => open(entry)}>
+                <SessionIcon session={session} />
                 <span className="project-member-copy">{title}<SessionDetails session={session} wrap /><small title={subtitle}>{subtitle}</small></span>
                 <span className="project-member-meta">
                   <time>{shortAge(lastActivity(session), now)}</time>

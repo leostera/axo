@@ -4,11 +4,13 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { chromePath, hostId, listed, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
-for (const width of [1200, 375]) test(`tweet-sized descriptions wrap in sidebar, directory and workspace at ${width}px`, {
+for (const width of [1200, 375]) test(`session icons and tweet-sized descriptions align in sidebar, directory and workspace at ${width}px`, {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {
   const id = sid(1), memberId = sid(2), blankId = sid(3), projectId = sid(74);
   const sessions = [listed(id, "Blob payload prototype", 1), listed(memberId, "Layout review", 1), listed(blankId, "No description", 1)];
+  Object.assign(sessions[0].metadata, { emoji: "👩🏽‍💻", agent: "pi" });
+  Object.assign(sessions[1].metadata, { emoji: "🚀", agent: "claude-code" });
   const cloud = await startCloud(new Map(sessions.map(row => [row.sessionId, [record(1, { role: "user", content: "Review the prototype" })]])), sessions, {
     projects: [{ id: projectId, name: "Web polish", icon: "cube", instructions: "", pinned: true, archived: false,
       sessions: [{ hostId, sessionId: memberId }] }],
@@ -45,6 +47,12 @@ for (const width of [1200, 375]) test(`tweet-sized descriptions wrap in sidebar,
     const row = sidebar.locator(".chat-row").filter({ hasText: "Blob payload prototype" });
     const blank = sidebar.locator(".chat-row").filter({ hasText: "No description" });
     await row.waitFor();
+    await row.locator(".session-icon-emoji").getByText("👩🏽‍💻", { exact: true }).waitFor();
+    await blank.locator(".session-icon > .icon").waitFor(); // Unknown agents keep a quiet generic mark.
+    for (const agent of ["pi", "codex", "opencode", "claude-code"]) {
+      cloud.metadata(blankId, { agent });
+      await blank.locator(`.session-icon [data-brand="${agent}"]`).waitFor();
+    }
     const emptyHeight = (await row.boundingBox()).height;
     const blankHeight = (await blank.boundingBox()).height;
     const headerHeight = (await header.boundingBox()).height;
@@ -57,7 +65,19 @@ for (const width of [1200, 375]) test(`tweet-sized descriptions wrap in sidebar,
       const copy = await row.locator(copySelector).boundingBox();
       assert.ok(Math.abs(marker.y - copy.y) < 4, "metadata stays on the title line");
     };
+    const checkLeadingIcon = async (row, copySelector) => {
+      await checkTopAligned(row, ".session-icon", copySelector);
+      const icon = row.locator(".session-icon");
+      const box = await icon.boundingBox();
+      const copy = await row.locator(copySelector).boundingBox();
+      assert.equal(box.width, 18);
+      assert.equal(box.height, 18);
+      assert.ok(box.x + box.width < copy.x, "session mark is to the left of the title");
+      assert.equal(await icon.getAttribute("aria-hidden"), "true", "decorative marks never change row names");
+    };
     await checkTopAligned(row, ".chat-row-marker", ".chat-row-name");
+    await checkLeadingIcon(row, ".chat-row-title");
+    const fallbackColor = await blank.locator(".session-icon").evaluate(el => getComputedStyle(el).color);
     const wrappedHeight = (await row.boundingBox()).height;
     await row.hover();
     assert.equal((await row.boundingBox()).height, wrappedHeight, "hover actions never reflow descriptions");
@@ -74,6 +94,11 @@ for (const width of [1200, 375]) test(`tweet-sized descriptions wrap in sidebar,
     const directory = page.locator(".sessions-row").filter({ hasText: "Blob payload prototype" });
     await checkDescription(directory);
     await checkTopAligned(directory, ".sessions-time", ".sessions-name");
+    await directory.locator(".session-icon-emoji").getByText("👩🏽‍💻", { exact: true }).waitFor();
+    await checkLeadingIcon(directory, ".sessions-name-copy");
+    const directoryFallback = page.locator(".sessions-row").filter({ hasText: "No description" }).locator(".session-icon");
+    await directoryFallback.locator('[data-brand="claude-code"]').waitFor();
+    assert.equal(await directoryFallback.evaluate(el => getComputedStyle(el).color), fallbackColor);
     await screenshot("directory");
 
     await page.goto(`${base}/${hostId}/${memberId}`, { waitUntil: "networkidle" });
@@ -81,12 +106,25 @@ for (const width of [1200, 375]) test(`tweet-sized descriptions wrap in sidebar,
     const workspace = page.getByRole("complementary", { name: "Workspace" });
     const member = workspace.locator(".project-member");
     await member.waitFor();
+    await member.locator(".session-icon-emoji").getByText("🚀", { exact: true }).waitFor();
+    await checkLeadingIcon(member, ".project-member-copy");
     const memberHeight = (await member.boundingBox()).height;
     cloud.metadata(memberId, { purpose, statusText });
     await checkDescription(member);
     await checkTopAligned(member, ".project-member-meta", ".project-member-copy");
+    await checkLeadingIcon(member, ".project-member-copy");
     assert.ok(await workspace.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.mouse.move(width - 1, 843);
     await screenshot("workspace");
+    const wrappedMemberHeight = (await member.boundingBox()).height;
+    cloud.metadata(memberId, { emoji: null });
+    await member.locator('.session-icon [data-brand="claude-code"]').waitFor();
+    assert.equal(await member.locator(".session-icon-emoji").count(), 0);
+    assert.equal(await member.locator(".session-icon").evaluate(el => getComputedStyle(el).color), fallbackColor);
+    assert.equal(await member.locator(".session-icon [data-brand]").evaluate(el => getComputedStyle(el).color), fallbackColor, "fallback branding uses the shared muted color");
+    await checkLeadingIcon(member, ".project-member-copy");
+    assert.equal((await member.boundingBox()).height, wrappedMemberHeight, "changing the mark does not reflow the description");
+    await screenshot("workspace-fallback");
     // Unbroken tokens must wrap too, not widen a rail.
     cloud.metadata(memberId, { purpose: "x".repeat(200), statusText: undefined });
     await member.getByText("x".repeat(200), { exact: true }).waitFor();

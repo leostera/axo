@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
 import { SessionDetails } from "./session-details.tsx";
+import { SessionIcon } from "./brand-icon.tsx";
 import { followInApp } from "./route.ts";
 import {
   adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, sessionLimitChoices, groupOrders, sidebarTitles, holdingSections, pinnedOrders,
@@ -391,6 +392,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
+        <SessionIcon session={session} />
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}><span className="chat-row-title">{chatTitle(session)}</span><SessionDetails session={session} wrap /></span>
         <span className="chat-row-marker">
           <SessionMarker activity={sessionActivity(entry, asking, working)} unread={dot}

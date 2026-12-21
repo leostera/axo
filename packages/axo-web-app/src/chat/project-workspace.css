@@ -68,9 +68,9 @@
 .project-member-copy, .project-member small {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
 }
-.project-member-copy { flex: 1; font-weight: 500; }
-.project-member:has(.session-details) { align-items: flex-start; }
-.project-member:has(.session-details) .project-member-meta { min-height: 18px; }
+.project-member-copy { flex: 1; font-weight: 500; line-height: 18px; }
+.project-member { align-items: flex-start; }
+.project-member-meta { min-height: 18px; }
 .project-member-row:has(.session-details) > .plain-icon-button { top: 3px; }
 .project-member-meta { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: none; min-width: 28px; }
 .project-member-marker { display: grid; place-items: center; flex: none; width: 14px; height: 14px; }
