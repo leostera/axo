@@ -3688,8 +3688,14 @@ test("stale openChat response from an older epoch completing after receiveReset 
   }
 });
 
-test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordinary drafts separate", async () => {
+function cloudAssistantAccount() {
   const account = new FakeAccount();
+  account.hello.hosts[0] = { ...account.hello.hosts[0]!, hostKind: "cloud", label: "Axo Cloud" };
+  return account;
+}
+
+test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordinary drafts separate", async () => {
+  const account = cloudAssistantAccount();
   const calls: string[] = [];
   let indexed = false;
   const ref = { hostId, sessionId: sid(7) };
@@ -3726,7 +3732,7 @@ test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordina
 });
 
 test("an assistant claim that resolves to an existing chat never auto-sends the losing draft", async () => {
-  const account = Object.assign(new FakeAccount(), {
+  const account = Object.assign(cloudAssistantAccount(), {
     assistant: async ({ op }: { op: string }) => ({
       session: op === "claim" ? { hostId, sessionId: sid(1) } : null, claimed: false,
     }),
@@ -3748,7 +3754,7 @@ test("an assistant claim that resolves to an existing chat never auto-sends the 
 test("an assistant lookup that finishes after navigation never hijacks another chat", async () => {
   let release!: () => void;
   const paused = new Promise<void>(resolve => { release = resolve; });
-  const account = Object.assign(new FakeAccount(), {
+  const account = Object.assign(cloudAssistantAccount(), {
     assistant: async () => {
       await paused;
       return { session: { hostId, sessionId: sid(1) }, claimed: false };
@@ -3768,6 +3774,117 @@ test("an assistant lookup that finishes after navigation never hijacks another c
   } finally {
     workbench.dispose();
   }
+});
+
+test("Ask Axo starts in Cloud with no physical hosts and never follows an editable Cloud label", async () => {
+  const cloudId = sid(99);
+  for (const physical of [false, true]) {
+    const account = cloudAssistantAccount();
+    const cloud = { ...account.hello.hosts[0]!, hostId: cloudId };
+    account.hello.hosts = physical
+      ? [{ ...cloud, hostId, hostKind: "macos", label: "Axo Cloud" }, cloud]
+      : [cloud];
+    account.hello.sessions = [];
+    const ref = { hostId: cloudId, sessionId: sid(7) };
+    Object.assign(account, { assistant: async ({ op }: { op: string }) => ({ session: op === "bind" ? ref : null, claimed: op === "claim" }) });
+    const { workbench } = await workbenchWith(account);
+    try {
+      const ordinaryHost = workbench.openHostId;
+      workbench.setDraft("My ordinary draft");
+      workbench.openAssistant();
+      await tick();
+      workbench.chooseAgent("codex");
+      workbench.chooseHost(hostId);
+      assert.equal(workbench.openHost?.hostId, cloudId);
+      assert.equal(workbench.newChatAgent, "pi");
+      workbench.setDraft("Check on my projects");
+      assert.equal(workbench.canSendToSelection, true);
+      assert.equal((await workbench.send()).kind, "sent");
+      assert.deepEqual(account.commands.map(call => call.method), ["axo.remote.session.create", "axo.remote.session.prompt"]);
+      assert.ok(account.commands.every(call => (call.params.target as { hostId: string }).hostId === cloudId));
+      assert.equal(workbench.isAssistant, true);
+      workbench.newChat();
+      assert.equal(workbench.openHostId, ordinaryHost);
+      assert.equal(workbench.draft(), "My ordinary draft");
+    } finally { workbench.dispose(); }
+  }
+});
+
+test("Ask Axo fails closed without a Cloud host instead of creating on an online Mac", async () => {
+  const account = Object.assign(new FakeAccount(), { assistant: async () => ({ session: null }) });
+  const { workbench } = await workbenchWith(account);
+  try {
+    workbench.openAssistant();
+    await tick();
+    assert.equal(workbench.openHost, null);
+    assert.equal(workbench.assistantReady, false);
+    assert.match(workbench.assistantError!, /Axo Cloud is unavailable/);
+    workbench.setDraft("Keep my question");
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.equal(workbench.draft(), "Keep my question");
+    assert.deepEqual(account.commands, []);
+  } finally { workbench.dispose(); }
+});
+
+test("server-side assistant migration leaves the old physical chat and history available", async () => {
+  const cloudId = sid(99);
+  const account = new FakeAccount();
+  account.records.set(sid(1), [said(1, "user", "Earlier on my Mac")]);
+  account.hello.hosts.push({ ...account.hello.hosts[0]!, hostId: cloudId, hostKind: "cloud", label: "Axo Cloud" });
+  let ref: { hostId: string; sessionId: string } | null = { hostId, sessionId: sid(1) };
+  Object.assign(account, { assistant: async () => ({ session: ref }) });
+  const { workbench } = await workbenchWith(account);
+  try {
+    workbench.openAssistant();
+    await tick();
+    assert.equal(workbench.selectedSession?.sessionId, sid(1));
+    ref = null; // The account migrates its binding, not the old session or records.
+    account.events.assistantChanged?.();
+    await tick();
+    assert.equal(workbench.isAssistant, true);
+    assert.equal(workbench.openHost?.hostId, cloudId);
+    assert.deepEqual(workbench.selection, { kind: "new", assistant: true });
+    assert.equal(workbench.recentChats.some(entry => entry.session.sessionId === sid(1)), true);
+    workbench.selectChat(hostId, sid(1));
+    await tick();
+    assert.equal(workbench.chat(sid(1)).transcript?.messages[0]?.text, "Earlier on my Mac");
+    assert.equal(workbench.isAssistant, false);
+    assert.deepEqual(account.commands, []);
+  } finally { workbench.dispose(); }
+});
+
+test("Cloud catalogs and model switching use the existing remote protocol and provider failures keep the draft", async () => {
+  const account = Object.assign(cloudAssistantAccount(), { assistant: async ({ op }: { op: string }) => ({ session: null, claimed: op === "claim" }) });
+  const { workbench } = await workbenchWith(account);
+  const models: PiModel[] = [{ provider: "openai", id: "gpt-5", name: "GPT-5", thinkingLevels: ["off", "high"] }];
+  try {
+    workbench.openAssistant();
+    await tick();
+    account.answers.set("axo.remote.agents.models", { models: [] });
+    await workbench.loadDraftModels();
+    assert.equal(workbench.assistantNeedsProvider, true);
+    workbench.setDraft("My question");
+    account.failNext = new AxoRpcError("provider missing", -32010);
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.equal(workbench.draft(), "My question");
+    assert.match(workbench.failure!, /Connect a cloud provider in Settings → Providers/);
+    account.answers.set("axo.remote.agents.models", { models });
+    await workbench.loadDraftModels();
+    assert.equal(workbench.assistantNeedsProvider, false);
+    assert.equal(workbench.chooseDraftModel(workbench.draftCatalogScope, models[0], "high"), true);
+    workbench.selectChat(hostId, sid(1));
+    account.answers.set("axo.remote.session.models", { models });
+    await workbench.loadModels(sid(1));
+    assert.deepEqual(workbench.chat(sid(1)).models, { kind: "loaded", items: models });
+    assert.equal(await workbench.setModel(sid(1), { model: { provider: "openai", id: "gpt-5" } }), true);
+    assert.deepEqual(account.commands.at(-1), { method: "axo.remote.session.model.set", params: {
+      target: { hostId, hostGeneration }, sessionId: sid(1), model: { provider: "openai", id: "gpt-5" },
+    } });
+    account.failNext = new AxoRpcError("provider disconnected", -32010);
+    assert.equal(await workbench.setModel(sid(1), { model: { provider: "openai", id: "gpt-5" } }), false);
+    assert.match(workbench.failure!, /Connect a cloud provider in Settings → Providers/);
+    assert.doesNotMatch(workbench.failure!, /your Mac/);
+  } finally { workbench.dispose(); }
 });
 
 test("a minute of voice audio round trips in the Mac bridge format, malformed recordings fail closed", async () => {

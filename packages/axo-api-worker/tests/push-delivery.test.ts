@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { cloudHostId } from "../src/cloud-host";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -102,7 +103,7 @@ test("a protocol 3 tab opens at the head with no read, and gets each committed r
   const { h, session, host, daemon, transcript } = await fixture(t);
   const before = reads(h);
   const { connection, heard } = await tab(t, h, session);
-  assert.deepEqual(connection.hello.hosts.map(({ hostId, online }) => ({ hostId, online })), [{ hostId: host.hostId, online: true }]);
+  assert.deepEqual(new Map(connection.hello.hosts.map(({ hostId, online }) => [hostId, online])), new Map([[host.hostId, true], [await cloudHostId(session.accountId), true]]));
   const listed = connection.hello.sessions.find((row) => row.sessionId === transcript.sessionId);
   assert.deepEqual(listed && { epoch: listed.epoch, head: listed.head }, { epoch: 1, head: 2 });
 
@@ -298,9 +299,9 @@ test("what a Mac asks reaches a host socket, after its hello too, and the answer
 test("a protocol 3 tab hears its Mac go offline from the Mac's host socket", async (t) => {
   const { h, session, host, daemon } = await fixture(t, 0);
   const { connection, heard } = await tab(t, h, session);
-  assert.equal(connection.hello.hosts[0]!.online, true);
+  assert.equal(connection.hello.hosts.find(row => row.hostId === host.hostId)?.online, true);
   daemon.close();
-  await heard.until(() => heard.hosts.some((hosts) => hosts[0]?.online === false), "the Mac going offline");
+  await heard.until(() => heard.hosts.some(hosts => hosts.find(row => row.hostId === host.hostId)?.online === false), "the Mac going offline");
 });
 
 test("the account socket in protocol 3 lists hosts and no Sessions, and refuses what the host sockets carry", async (t) => {
@@ -311,7 +312,8 @@ test("the account socket in protocol 3 lists hosts and no Sessions, and refuses 
   const hello = await account.call("axo.client.hello", { protocolVersion: 3, clientId });
   assert.ok("result" in hello, JSON.stringify(hello));
   const result = hello.result as { hosts: Array<{ hostId: string; online: boolean }>; sessions: unknown[] };
-  assert.deepEqual(result.hosts.map(({ hostId, online }) => ({ hostId, online })), [{ hostId: host.hostId, online: false }]);
+  // The account-only protocol 3 socket has not yet opened either host socket.
+  assert.deepEqual(new Map(result.hosts.map(({ hostId, online }) => [hostId, online])), new Map([[host.hostId, false], [await cloudHostId(session.accountId), false]]));
   assert.deepEqual(result.sessions, []);
   const open = await account.call("axo.client.session.open", { hostId: host.hostId, sessionId: crypto.randomUUID() });
   assert.ok("error" in open && open.error.code === -32601, JSON.stringify(open));

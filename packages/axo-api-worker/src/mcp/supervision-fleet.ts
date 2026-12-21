@@ -10,7 +10,7 @@
  */
 import { sessionIdSchema } from "@axo/protocol/v1";
 import type { AgentAccessLevel, AuthExports } from "../auth/account-access";
-import { hostDOName } from "../host-do";
+import { hostDOName } from "../host-do-name";
 import {
   CANONICAL_SUPERVISION_EVENTS,
   type AgentRef,

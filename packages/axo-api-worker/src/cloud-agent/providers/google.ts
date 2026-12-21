@@ -1,0 +1,111 @@
+import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
+import { appendText, argumentsObject, array, eventJSON, number, object, ProviderStreamError, sameModel, string, updateTotal } from "./transport";
+
+const NATIVE_PARTS = "axo_google_parts";
+function nativeParts(input: CloudCompletionInput, message: CloudAssistantMessage): Wire[] | undefined {
+  if (!sameModel(input, message)) return;
+  for (const part of message.content) {
+    if (part.type !== "thinking" || !part.thinkingSignature) continue;
+    try {
+      const signature = object(JSON.parse(part.thinkingSignature));
+      if (signature.type === NATIVE_PARTS) return array(signature.parts).map(object);
+    } catch { /* A different provider's signature is not a Gemini replay envelope. */ }
+  }
+}
+function replay(input: CloudCompletionInput): Wire[] {
+  const contents: Wire[] = [];
+  const nativeIds = new Set<string>();
+  for (const message of input.messages) {
+    if (message.role === "assistant") for (const part of nativeParts(input, message) ?? []) {
+      const id = object(part.functionCall).id;
+      if (typeof id === "string") nativeIds.add(id);
+    }
+  }
+  for (const message of input.messages) {
+    let role: string, parts: Wire[];
+    if (message.role === "user") { role = "user"; parts = [{ text: message.content }]; }
+    else if (message.role === "toolResult") {
+      role = "user";
+      parts = [{ functionResponse: {
+        name: message.toolName, ...(nativeIds.has(message.toolCallId) ? { id: message.toolCallId } : {}),
+        response: message.isError ? { error: message.content } : { result: message.content },
+      } }];
+    } else {
+      role = "model";
+      // Signatures can live on ANY native part, including tool calls. The public union
+      // only has thinkingSignature, so a serializable, empty thinking carrier retains
+      // the exact native parts for replay without widening the persisted message schema.
+      parts = nativeParts(input, message) ?? message.content.flatMap((part): Wire[] => {
+        if (part.type === "text") return part.text ? [{ text: part.text }] : [];
+        if (part.type === "toolCall") return [{ functionCall: { name: part.name, args: part.arguments } }];
+        return [];
+      });
+    }
+    if (!parts.length) continue;
+    const last = contents.at(-1);
+    if (last?.role === role) (last.parts as Wire[]).push(...parts);
+    else contents.push({ role, parts });
+  }
+  return contents;
+}
+
+export function googleAdapter(input: CloudCompletionInput, message: CloudAssistantMessage): Adapter {
+  const credential = input.resolved.credential;
+  if (credential.kind !== "apiKey") throw new ProviderStreamError("Gemini needs an API key");
+  const native: Wire[] = [];
+  const carrier: Extract<CloudContent, { type: "thinking" }> = { type: "thinking", thinking: "" };
+  let completed = false;
+  const enabled = input.thinking !== "off" && input.thinking !== "none";
+  const budget = enabled ? ({ minimal: 128, low: 1024, medium: 4096, high: 8192, xhigh: 16_384 } as Record<string, number>)[input.thinking] ?? 4096 : /2\.5-pro/.test(input.model) ? 128 : 0;
+  const thinkingConfig = /gemini-3/.test(input.model)
+    ? { includeThoughts: true, thinkingLevel: enabled ? input.thinking === "xhigh" ? "high" : input.thinking : "low" }
+    : { includeThoughts: true, thinkingBudget: budget };
+  return {
+    url: `${input.resolved.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(input.model.replace(/^models\//, ""))}:streamGenerateContent?alt=sse`,
+    headers: { "x-goog-api-key": credential.apiKey },
+    body: {
+      contents: replay(input), ...(input.system ? { systemInstruction: { parts: [{ text: input.system }] } } : {}),
+      generationConfig: { maxOutputTokens: 32_768, thinkingConfig },
+      ...(input.tools.length ? { tools: [{ functionDeclarations: input.tools.map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema })) }] } : {}),
+    },
+    event(event) {
+      const e = eventJSON(event);
+      if (e.error) throw new ProviderStreamError("Gemini stream reported an error");
+      if (object(e.promptFeedback).blockReason) throw new ProviderStreamError("Gemini blocked the prompt");
+      if (e.usageMetadata) {
+        const u = object(e.usageMetadata);
+        message.usage.cacheRead = number(u.cachedContentTokenCount);
+        message.usage.input = Math.max(0, number(u.promptTokenCount) - message.usage.cacheRead);
+        message.usage.output = number(u.candidatesTokenCount) + number(u.thoughtsTokenCount);
+        updateTotal(message);
+      }
+      if (message.content.at(-1) === carrier) message.content.pop();
+      for (const raw of array(e.candidates)) {
+        const candidate = object(raw);
+        if (number(candidate.index) !== 0) continue;
+        for (const rawPart of array(object(candidate.content).parts)) {
+          const part = object(rawPart);
+          const signatureOnly = part.thoughtSignature && part.text === undefined && part.functionCall === undefined;
+          if (signatureOnly && native.length) native[native.length - 1]!.thoughtSignature = part.thoughtSignature;
+          else native.push(part);
+          if (part.text !== undefined) appendText(message, part.thought ? "thinking" : "text", string(part.text));
+          if (part.functionCall) {
+            const fn = object(part.functionCall);
+            message.content.push({ type: "toolCall", id: string(fn.id) || `gemini_${crypto.randomUUID()}`, name: string(fn.name), arguments: argumentsObject(fn.args === undefined ? {} : fn.args) });
+          }
+        }
+        if (candidate.finishReason) {
+          const reason = string(candidate.finishReason);
+          message.stopReason = reason === "MAX_TOKENS" ? "length" : reason === "STOP" ? message.content.some(p => p.type === "toolCall") ? "toolUse" : "stop" : "error";
+          completed = true;
+        }
+      }
+      if (native.length) {
+        carrier.thinkingSignature = JSON.stringify({ type: NATIVE_PARTS, parts: native });
+        message.content.push(carrier);
+      }
+      return false;
+    },
+    finish() { if (!completed) throw new ProviderStreamError("Gemini stream ended before completion"); },
+  };
+}

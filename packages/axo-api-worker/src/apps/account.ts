@@ -1,8 +1,11 @@
 import { z } from "zod";
+import { serviceName } from "./service-name";
+export { serviceName } from "./service-name";
 import type { Keyring } from "../auth/keys";
 import { notifyInputSchema } from "../push/content";
 import {
   APPS_NAMESPACE,
+  DEFAULT_APPS_RUN_LIMITS,
   AI_NAMESPACE,
   AI_METHOD,
   AI_MAX_TIMEOUT_MS,
@@ -52,7 +55,7 @@ import { CallLog } from "./call-log";
 import { assetToolDefinitions, callAssetTool, isAssetTool } from "./assets-tools";
 import type { AccountAssets } from "../assets/store";
 import { LimitError, runScript, type Loader, type ScriptOutcome, type ToolCaller } from "./runner";
-import type { RunScope } from "./run-scope";
+import { RunScope } from "./run-scope";
 import { ThirdPartyApps, type OpenedFlow } from "./third-party";
 import { McpOutcomeUnknown } from "./mcp-client";
 import type { Client } from "./oauth";
@@ -332,6 +335,48 @@ export class AccountApps {
       inputSchema: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 48 },
         message: { type: "string", minLength: 1, maxLength: 140 }, idempotencyKey: { type: "string", format: "uuid" } },
         required: ["title", "message"], additionalProperties: false } }] : []), ...this.hostTools(), ...this.aiTools(), ...(this.deps.assets ? assetToolDefinitions() : []), ...this.thirdParty.tools(), ...this.apps.tools()];
+  }
+
+  /** Worker-internal cloud surface: no script execution, local bash, host filesystem or local AI. */
+  cloudTools(): ToolDefinition[] {
+    return this.tools().filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE
+      || BuiltinApps.appOf(tool.service) !== null || this.thirdParty.has(tool.service));
+  }
+
+  private readonly cloudCalls = new Map<string, RunScope>();
+
+  /** Uses exactly the script dispatcher, including grants, consent, call logs and account assets. */
+  async callCloudTool(from: Caller, callId: string, service: string, tool: string, input: unknown, timeoutMs: number, authorize?: () => Promise<boolean>): Promise<unknown> {
+    if (!this.deps.hosts().some(host => host.hostId === from.hostId)) throw new Error("Cloud tool source is no longer paired");
+    if (!this.cloudTools().some(definition => definition.service === service && definition.name === tool))
+      throw new Error("Unknown cloud app tool");
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 330_000) throw new Error("Invalid cloud tool timeout");
+    if (this.cloudCalls.has(callId)) throw new Error("Cloud tool call is already running");
+    const run = new RunScope({ ...DEFAULT_APPS_RUN_LIMITS, timeoutMs });
+    this.cloudCalls.set(callId, run);
+    let rejectAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      rejectAbort = () => reject(run.signal.reason ?? new Error("Cloud tool cancelled; outcome may be unknown"));
+      run.signal.addEventListener("abort", rejectAbort, { once: true });
+    });
+    const timer = setTimeout(() => run.abort(new Error("Cloud tool timed out; outcome may be unknown")), timeoutMs);
+    try {
+      const dispatch = async () => {
+        if (authorize && !await authorize()) throw new Error("Invalid cloud tool source");
+        run.check();
+        return this.caller(from)(service, tool, input, run);
+      };
+      return await Promise.race([dispatch(), aborted]);
+    } finally {
+      clearTimeout(timer);
+      run.signal.removeEventListener("abort", rejectAbort);
+      this.cloudCalls.delete(callId);
+      this.deps.waitUntil(run.close());
+    }
+  }
+
+  cancelCloudTool(callId: string): void {
+    this.cloudCalls.get(callId)?.abort(new Error("Cloud tool cancelled; outcome may be unknown"));
   }
 
   /** The Macs' namespaces: one definition each, the Mac an argument (RFD0028). */
@@ -826,13 +871,6 @@ export class AccountApps {
       throw new Error(`${service}.${tool}: ${message}`);
     }
   }
-}
-
-/** A label as a service name: lowercase letters, digits and `_`, not starting with a digit. */
-export function serviceName(label: string): string {
-  const name = label.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
-  if (!name) return "mac";
-  return /^[0-9]/.test(name) ? `mac_${name}` : name;
 }
 
 function failure(code: number, message: string): CallOutcome {

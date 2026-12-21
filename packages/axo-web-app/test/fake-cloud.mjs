@@ -59,6 +59,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const modelSets = [];
   const prompts = [];
   let skipPromptReply = false;
+  let missingProviderOnPrompt = false;
   let rejectNextModel = false;
   const sockets = new Set();
   let paused = false;
@@ -260,22 +261,27 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         modelSets.push(call.params);
         if (rejectNextModel) {
           rejectNextModel = false;
-          return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: -32007, message: "provider needs sign-in" } }));
+          const cloud = listedHosts.find(host => host.hostId === call.params.target.hostId)?.hostKind === "cloud";
+          return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: cloud ? -32010 : -32007, message: "provider needs sign-in" } }));
         }
         const index = sessions.findIndex(session => session.sessionId === call.params.sessionId);
-        const pi = sessions[index].metadata.pi;
+        const pi = sessions[index].metadata.pi ?? { thinkingLevel: "off" };
         const selected = call.params.model ? models.find(model => model.provider === call.params.model.provider && model.id === call.params.model.id) : null;
         const model = selected ? { provider: selected.provider, id: selected.id, name: selected.name } : pi.model;
         const levels = selected?.thinkingLevels ?? models.find(item => item.provider === model.provider && item.id === model.id)?.thinkingLevels ?? [];
         const thinkingLevel = call.params.thinkingLevel ?? (levels.includes(pi.thinkingLevel) ? pi.thinkingLevel : levels[0] ?? "off");
         sessions[index] = { ...sessions[index], metadata: { ...sessions[index].metadata, pi: { model, thinkingLevel } } };
         reply({ saved: true });
-        send("axo.client.sessions", { hostId, sessions: [sessions[index]] });
+        send("axo.client.sessions", { hostId: sessions[index].hostId, sessions: [sessions[index]] });
         return;
       }
       if (call.method === "axo.remote.session.create") {
         const sessionId = crypto.randomUUID();
         const row = { ...listed(sessionId, "New session", 0), hostId: call.params.target.hostId };
+        const model = models[0];
+        if (model) row.metadata.pi = { model: { provider: model.provider, id: model.id, name: model.name }, thinkingLevel: model.thinkingLevels[0] ?? "off" };
+        else if (listedHosts.find(host => host.hostId === row.hostId)?.hostKind === "cloud") row.metadata.pi = { model: null, thinkingLevel: "off" };
+        row.metadata.agent = call.params.agent ?? "pi";
         sessions.push(row);
         transcripts.set(sessionId, []);
         reply({ session: { hostId: row.hostId, sessionId, shells: [], layout: null, updatedAt: now } });
@@ -284,6 +290,10 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       }
       if (call.method === "axo.remote.session.prompt") {
         prompts.push(call.params);
+        if (missingProviderOnPrompt) {
+          missingProviderOnPrompt = false;
+          return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: { code: -32010, message: "Connect a cloud provider" } }));
+        }
         if (skipPromptReply) { skipPromptReply = false; return; }
         return reply({ accepted: true });
       }
@@ -299,6 +309,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   return {
     http, wss, modelSets, prompts, answers, uploads, projectState, assistant,
     skipNextPromptReply() { skipPromptReply = true; },
+    requireProviderOnNextPrompt() { missingProviderOnPrompt = true; },
     holdAnswers() { holdAnswers = true; },
     releaseAnswers() { holdAnswers = false; for (const reply of answerReplies.splice(0)) reply(); },
     ask, settle,
@@ -306,7 +317,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     activity(sessionId, lastMessageAt) {
       const index = sessions.findIndex(session => session.sessionId === sessionId);
       sessions[index] = { ...sessions[index], metadata: { ...sessions[index].metadata, lastMessageAt } };
-      send("axo.client.sessions", { hostId, sessions: [sessions[index]] });
+      send("axo.client.sessions", { hostId: sessions[index].hostId, sessions: [sessions[index]] });
     },
     metadata(sessionId, metadata) {
       const index = sessions.findIndex(session => session.sessionId === sessionId);
@@ -339,7 +350,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     status(sessionId, status) {
       const index = sessions.findIndex((session) => session.sessionId === sessionId);
       sessions[index] = { ...sessions[index], status };
-      send("axo.client.sessions", { hostId, sessions: [sessions[index]] });
+      send("axo.client.sessions", { hostId: sessions[index].hostId, sessions: [sessions[index]] });
       if (status === "ready") dispatchOne(sessions[index]);
     },
   };

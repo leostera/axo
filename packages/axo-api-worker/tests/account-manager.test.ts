@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomToken, hmac } from "../src/auth/crypto";
 import { Peer } from "../testing/client";
+import { cloudHostId } from "../src/cloud-host";
 import { hostListResultSchema, hostPairingCreateResultSchema, hostPairingRedeemResultSchema, remoteTerminalInputResultSchema } from "@axo/protocol/v1";
 import { harness, signIn, testSessionSecret } from "./harness";
 
@@ -12,6 +13,7 @@ test("the account owns pairing and hosts; each host's socket lives in its own Ho
   t.after(() => h.close());
   const session = await signIn(h);
   const { accountId, headers } = session;
+  const cloudId = await cloudHostId(accountId);
   const createPairing = async () => {
     const response = await fetch(new URL("api/v1/account/host-pairings", h.url), {
       method: "POST",
@@ -82,7 +84,10 @@ test("the account owns pairing and hosts; each host's socket lives in its own Ho
   const listResponse = await fetch(new URL("api/v1/account/hosts", h.url), { headers });
   assert.equal(listResponse.status, 200);
   const hosts = hostListResultSchema.parse(await listResponse.json()).hosts;
-  assert.equal(hosts.length, 2);
+  assert.equal(hosts.length, 3);
+  assert.equal(hosts.find(host => host.hostId === cloudId)?.hostKind, "cloud");
+  const initializedHosts = await managerStorage.exec<{ host_id: string }>("SELECT host_id FROM account_hosts");
+  assert.deepEqual(new Set(initializedHosts.map(row => row.host_id)), new Set([first.hostId, second.hostId, cloudId]));
   assert.equal(hosts.every((host) => host.status === "online" && !host.stale), true);
   assert.deepEqual(hosts.find((host) => host.hostId === first.hostId)?.capabilities, [
     { id: "agent.pi", version: 1 },
@@ -103,7 +108,7 @@ test("the account owns pairing and hosts; each host's socket lives in its own Ho
   const hello = await client.call("axo.client.hello", { protocolVersion: 2, clientId });
   assert.ok("result" in hello);
   const followed = (hello.result as { hosts: Array<{ hostId: string; online: boolean }> }).hosts;
-  assert.deepEqual(new Set(followed.map((host) => host.hostId)), new Set([first.hostId, second.hostId]));
+  assert.deepEqual(new Set(followed.map((host) => host.hostId)), new Set([first.hostId, second.hostId, cloudId]));
   assert.equal(followed.every((host) => host.online), true);
 
   const inputCall = client.call("axo.client.command", {
@@ -195,7 +200,10 @@ test("the account owns pairing and hosts; each host's socket lives in its own Ho
   const otherHostList = await fetch(new URL("api/v1/account/hosts", h.url), {
     headers: otherSession.headers,
   });
-  assert.deepEqual(hostListResultSchema.parse(await otherHostList.json()).hosts, []);
+  const otherHosts = hostListResultSchema.parse(await otherHostList.json()).hosts;
+  assert.equal(otherHosts.length, 1);
+  assert.equal(otherHosts[0]?.hostId, await cloudHostId(otherSession.accountId));
+  assert.equal(otherHosts[0]?.hostKind, "cloud");
 
   const revoked = await fetch(new URL(`api/v1/account/hosts/${first.hostId}/revoke`, h.url), {
     method: "POST",

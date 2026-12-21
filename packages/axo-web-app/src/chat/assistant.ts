@@ -3,6 +3,13 @@ import { ASSISTANT_CONFLICT, ASSISTANT_SESSION_PENDING, type AssistantRequest, t
 
 export type AssistantRef = NonNullable<AssistantSnapshot["session"]>;
 
+export const cloudProviderMessage = "Connect a cloud provider in Settings → Providers to use Axo Cloud.";
+
+// Cloud's no-provider response is distinct from a physical host's provider sign-in error.
+export function cloudProviderRequired(host: { hostKind: string }, error: unknown): boolean {
+  return host.hostKind === "cloud" && error instanceof AxoRpcError && error.code === -32010;
+}
+
 /** Claim before creating anything on a host. Only the bound session may receive a prompt. */
 export async function prepareAssistant(
   request: (params: AssistantRequest) => Promise<AssistantSnapshot>,

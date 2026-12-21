@@ -41,7 +41,8 @@ export function ModelPicker({ workbench, session, disabled, project }: {
   const draft = session || project ? undefined : workbench.draftModelChoice;
   const catalogOnly = !session && !project && workbench.newChatAgent === "claude-code";
   const current = session?.pi?.model ?? draft?.model ?? project?.value.model;
-  const label = project && current ? current.provider + "/" + current.id : draft?.model.name ?? session?.pi?.model?.name ?? (session ? "Model" : "Host default");
+  const cloud = workbench.openHost?.hostKind === "cloud";
+  const label = project && current ? current.provider + "/" + current.id : draft?.model.name ?? session?.pi?.model?.name ?? (cloud ? "Cloud default" : session ? "Model" : "Host default");
   const groups = useMemo(() => modelsByProvider(matchingModels(models, query)), [models, query]);
   const choices = groups.flatMap(group => group.models);
   const active = Math.min(highlighted, Math.max(0, choices.length - 1));
@@ -208,7 +209,7 @@ export function ModelPicker({ workbench, session, disabled, project }: {
               {!session && !catalogOnly ? <button type="button" className="model-setting-row" onClick={() => {
                 if (project) project.onChange({ agent: project.value.agent });
                 if (project || workbench.chooseDraftModel(scope)) setOpen(false);
-              }}>Use host default</button> : null}
+              }}>{cloud ? "Use cloud default" : "Use host default"}</button> : null}
               <div className="model-results" role="listbox" aria-label="Models" id={listId}>
                 {state?.kind === "loaded" ? groups.length ? groups.map(group => (
                   <div key={group.provider} role="group" aria-label={group.provider}>
@@ -226,7 +227,7 @@ export function ModelPicker({ workbench, session, disabled, project }: {
                       );
                     })}
                   </div>
-                )) : <p className="menu-note">No models match “{query}”.</p>
+                )) : <p className="menu-note">{cloud && !models.length ? "Connect a provider in Settings → Providers to see its models." : `No models match “${query}”.`}</p>
                   : <CatalogStatus state={state} retry={() => void loadModels()} />}
                 {project && thinking && <button type="button" className="model-setting-row" onClick={() => {
                   project.onChange({ agent: project.value.agent, model: project.value.model });

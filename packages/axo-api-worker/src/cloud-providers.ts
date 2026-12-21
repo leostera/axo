@@ -46,7 +46,8 @@ type Deps = {
   resolveChatGPT?: (account: string) => Promise<OpenAIGrant | null>;
 };
 /** Secrets only cross this boundary to trusted Worker code, never to HTTP or client RPC. */
-export type ResolvedCloudProvider = { provider: CloudProviderId; credential: Credential; baseUrl: string };
+export type { ResolvedCloudProvider } from "./cloud-contracts/types";
+import type { ResolvedCloudProvider } from "./cloud-contracts/types";
 
 export class CloudProviders {
   private readonly refreshing = new Map<string, Promise<Credential | null>>();

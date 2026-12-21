@@ -30,6 +30,7 @@ import { sessionMetadataSchema } from "@axo/protocol";
 import { sharedPrefixes, usageKey } from "../src/project-usage";
 import { withoutWorkspace } from "../src/stored-metadata";
 import { Peer } from "../testing/client";
+import { cloudHostId } from "../src/cloud-host";
 import { resolve } from "node:path";
 import { harness, root, signIn, type AccountSession, type Harness } from "./harness";
 import { objectRows } from "./storage";
@@ -132,7 +133,7 @@ test("a client opens a Session by window, gets live records one acknowledged bat
   const { h, session, daemon, transcript, host } = await fixture(t);
   const { client, hello } = await connectClient(h, session);
   t.after(() => client.close());
-  assert.deepEqual(hello.hosts.map(({ hostId, online }) => ({ hostId, online })), [{ hostId: host.hostId, online: true }]);
+  assert.deepEqual(new Map(hello.hosts.map(({ hostId, online }) => [hostId, online])), new Map([[host.hostId, true], [await cloudHostId(session.accountId), true]]));
   assert.deepEqual(hello.sessions.map(({ sessionId, head }) => ({ sessionId, head })), [{ sessionId: transcript.sessionId, head: 3 }]);
 
   const opened = await call<{ epoch: number; records: ClientRecord[]; cursor: number; older: number | null }>(client, "axo.client.session.open", { hostId: host.hostId, sessionId: transcript.sessionId, window: { last: 2 } });
@@ -211,7 +212,7 @@ test("a command reaches the host, and fails at once when the host is offline", a
 
   daemon.close();
   const presence = await until(client, "axo.client.hosts");
-  assert.equal((presence.hosts as Array<{ online: boolean }>)[0]!.online, false);
+  assert.equal((presence.hosts as Array<{ hostId: string; online: boolean }>).find(row => row.hostId === host.hostId)?.online, false);
   const offline = await client.call("axo.client.command", { hostId: host.hostId, method: "axo.remote.session.prompt", params });
   assert.ok("error" in offline);
   assert.equal(offline.error.code, -32005, "nothing is queued for an offline host");
@@ -522,7 +523,8 @@ test("progress goes only to the clients with the Session open (RFD0031)", async 
   await h.restart(async () => {
     for (const file of (await readdir(h.storagePath, { recursive: true })).filter((f) => f.endsWith(".sqlite"))) {
       const db = new DatabaseSync(join(h.storagePath, file));
-      if ((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'watchers'").get() as { n: number }).n)
+      if ((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'watchers'").get() as { n: number }).n
+          && (db.prepare("SELECT host_id FROM host_identity").get() as { host_id: string } | undefined)?.host_id === host.hostId)
         tables = {
           followers: (db.prepare("SELECT COUNT(*) AS n FROM followers").get() as { n: number }).n,
           watchers: (db.prepare("SELECT COUNT(*) AS n FROM watchers").get() as { n: number }).n,
@@ -539,10 +541,10 @@ test("a host paired after hello reaches connected clients without asking (RFD003
   const session = await signIn(h);
   const { client, hello } = await connectClient(h, session);
   t.after(() => client.close());
-  assert.deepEqual(hello.hosts, []);
+  assert.deepEqual(hello.hosts.map(host => host.hostId), [await cloudHostId(session.accountId)]);
   const host = await pairHost(h, session);
   const listed = await until(client, "axo.client.hosts");
-  assert.deepEqual((listed.hosts as Array<{ hostId: string }>).map((h) => h.hostId), [host.hostId]);
+  assert.deepEqual(new Set((listed.hosts as Array<{ hostId: string }>).map((h) => h.hostId)), new Set([await cloudHostId(session.accountId), host.hostId]));
 });
 
 test("a host paired after hello is listed when the client asks again", async (t) => {
@@ -551,10 +553,10 @@ test("a host paired after hello is listed when the client asks again", async (t)
   const session = await signIn(h);
   const { client, hello } = await connectClient(h, session);
   t.after(() => client.close());
-  assert.deepEqual(hello.hosts, []);
+  assert.deepEqual(hello.hosts.map(host => host.hostId), [await cloudHostId(session.accountId)]);
   const host = await pairHost(h, session);
   const refreshed = await call<{ hosts: Array<{ hostId: string }> }>(client, "axo.client.refresh", {});
-  assert.deepEqual(refreshed.hosts.map((listed) => listed.hostId), [host.hostId]);
+  assert.deepEqual(new Set(refreshed.hosts.map((listed) => listed.hostId)), new Set([await cloudHostId(session.accountId), host.hostId]));
 });
 
 test("a paired Mac follows the account's other Macs with its pairing credential, and only them (RFD0022)", async (t) => {
@@ -576,7 +578,7 @@ test("a paired Mac follows the account's other Macs with its pairing credential,
     id: crypto.randomUUID(), revision: 0, sessions: [{ hostId: studio.hostId, sessionId: transcript.sessionId }],
   }), "pairing cannot read usage");
   // The Studio's Session, not the laptop's own: it has those already.
-  assert.deepEqual(hello.hosts.map((listed) => listed.hostId), [studio.hostId]);
+  assert.deepEqual(new Set(hello.hosts.map((listed) => listed.hostId)), new Set([await cloudHostId(session.accountId), studio.hostId]));
   assert.deepEqual(hello.sessions.map((listed) => [listed.hostId, listed.sessionId, listed.head]), [[studio.hostId, transcript.sessionId, 3]]);
   // A copy from nothing gets Pi's header and every record, so it is the file Pi wrote.
   const opened = await call<{ records: ClientRecord[]; header?: string }>(peers, "axo.client.session.open", { hostId: studio.hostId, sessionId: transcript.sessionId, have: { epoch: 1, cursor: 0 } });
@@ -620,7 +622,7 @@ test("a Mac says what model it is; every client lists it, and a Mac too old to s
   const older = await connectHost(h, session, host);
   t.after(() => older.close());
   const listed = await fetch(new URL("api/v1/account/hosts", h.url), { headers: session.headers });
-  assert.deepEqual(((await listed.json()) as Listed).hosts.map((listedHost) => listedHost.model), [studio]);
+  assert.deepEqual(new Map(((await listed.json()) as Listed).hosts.map(listedHost => [listedHost.hostId, listedHost.model])), new Map<string, unknown>([[host.hostId, studio], [await cloudHostId(session.accountId), undefined]]));
 
   // What is not a model is refused.
   const refused = await Peer.connectHostDaemon(h.url, session.accountId, host.hostId, {
@@ -658,7 +660,7 @@ test("a Mac is named by its person, everywhere at once, and reconnecting never u
   const again = await connectHost(h, session, host);
   t.after(() => again.close());
   const listed = await fetch(new URL("api/v1/account/hosts", h.url), { headers: session.headers });
-  assert.deepEqual(((await listed.json()) as { hosts: Array<{ label: string }> }).hosts.map((listedHost) => listedHost.label), ["MacBook Pro"]);
+  assert.deepEqual(((await listed.json()) as { hosts: Array<{ label: string }> }).hosts.map((listedHost) => listedHost.label).sort(), ["Axo Cloud", "MacBook Pro"]);
   const { hello } = await connectClient(h, session);
   assert.equal(hello.hosts.find((listedHost) => listedHost.hostId === host.hostId)?.label, "MacBook Pro");
 
@@ -817,6 +819,19 @@ const newProject = (sessions: ProjectRef[], revision = 0, name = "Spock") => ({
 
 const assistant = (peer: Peer, request: unknown = { op: "get" }) => call(peer, ASSISTANT_METHOD, request, assistantSnapshotSchema);
 
+async function createCloudSession(peer: Peer, accountId: string): Promise<ProjectRef> {
+  const hostId = await cloudHostId(accountId);
+  const result = await call<{ session: { sessionId: string } }>(peer, "axo.client.command", {
+    hostId, method: "axo.remote.session.create", params: { target: { hostId, hostGeneration: hostId }, agent: "pi" },
+  });
+  return { hostId, sessionId: result.session.sessionId };
+}
+
+async function closeCloudSession(peer: Peer, ref: ProjectRef) {
+  await call(peer, "axo.client.command", { hostId: ref.hostId, method: "axo.remote.session.close",
+    params: { target: { hostId: ref.hostId, hostGeneration: ref.hostId }, sessionId: ref.sessionId } });
+}
+
 async function contextHop(daemon: Peer) {
   const { method, id, params } = await daemon.next() as { method: string; id: string; params: Record<string, unknown> };
   assert.equal(method, "axo.remote.session.context");
@@ -910,25 +925,23 @@ test("retrying a command across two assignments does not attribute the wrong ins
   assert.equal(state.supplied, null);
 });
 
-test("the account assistant never falls back to sending a prefixed user message", async t => {
-  const { web, daemon, scope, enqueue, status } = await queueFixture(t);
+test("a Mac cannot become the account assistant or receive a prefixed assistant prompt", async t => {
+  const { web, daemon, scope, enqueue, status, accept } = await queueFixture(t);
   const token = crypto.randomUUID();
   await assistant(web, { op: "claim", token });
-  await assistant(web, { op: "bind", token, ...scope });
+  assert.ok("error" in await web.call(ASSISTANT_METHOD, { op: "bind", token, ...scope }));
   const id = crypto.randomUUID();
   await enqueue(web, 0, id, "Hello");
   await status("ready");
-  const hop = await contextHop(daemon);
-  assert.equal(hop.params.role, "assistant");
-  assert.equal(hop.params.text, undefined);
-  daemon.send({ jsonrpc: "2.0", id: hop.id, error: { code: -32601, message: "Method not found" } });
+  // No assistant context hop and no system-instruction prefix reaches the Mac.
+  await accept(daemon.next(), id, "Hello");
   const state = await call(web, SESSION_CONTEXT_METHOD, scope, sessionContextSnapshotSchema);
-  assert.equal(state.supplied, null);
-  assert.equal(state.current.role, "assistant");
+  assert.equal(state.current.role, "none");
 });
 
-test("assistant reserves one session across both protocols and cannot be filed in a project", async t => {
-  const { h, session, web, scope } = await queueFixture(t);
+test("assistant reserves one cloud session across both protocols and cannot be filed in a project", async t => {
+  const { h, session, web, scope: mac } = await queueFixture(t);
+  const scope = await createCloudSession(web, session.accountId);
   const clientId = "tab-" + crypto.randomUUID();
   const other = await Peer.connectClient(h.url, clientId, session.headers);
   t.after(() => other.close());
@@ -949,6 +962,7 @@ test("assistant reserves one session across both protocols and cannot be filed i
   assert.deepEqual(await assistant(loser.peer, { op: "release", token: loser.token }), empty);
   assert.deepEqual(await assistant(peer, { op: "claim", token }), { ...empty, claimed: true });
   assert.ok("error" in await loser.peer.call(ASSISTANT_METHOD, { ...bind, token: loser.token }));
+  assert.ok("error" in await peer.call(ASSISTANT_METHOD, { ...bind, ...mac }), "even a synced Mac session cannot become the cloud assistant");
   assert.ok("error" in await peer.call(ASSISTANT_METHOD, { ...bind, hostId: crypto.randomUUID() }));
   const pending = await peer.call(ASSISTANT_METHOD, { ...bind, sessionId: crypto.randomUUID() });
   assert.ok("error" in pending && pending.error.code === ASSISTANT_SESSION_PENDING);
@@ -966,8 +980,9 @@ test("assistant reserves one session across both protocols and cannot be filed i
   assert.equal((await projects(web)).revision, 1);
 });
 
-test("assistant binding requires an unexpired reservation and survives offline restart until host revocation", async t => {
-  const { h, session, web, scope } = await queueFixture(t);
+test("assistant binding requires an unexpired reservation and survives restart until cloud session archive", async t => {
+  const { h, session, web } = await queueFixture(t);
+  const scope = await createCloudSession(web, session.accountId);
   const token = crypto.randomUUID();
   const bind = { op: "bind", token, ...scope };
   await assistant(web, { op: "claim", token });
@@ -982,16 +997,18 @@ test("assistant binding requires an unexpired reservation and survives offline r
   const { client: resumed } = await connectClient(h, session);
   t.after(() => resumed.close());
   assert.deepEqual((await assistant(resumed, { op: "claim", token })).session, scope);
-  const revoke = await fetch(new URL(`api/v1/account/hosts/${scope.hostId}/revoke`, h.url), { method: "POST", headers: session.headers });
-  assert.equal(revoke.status, 204);
+  await closeCloudSession(resumed, scope);
+  // Reading the binding retires the archived cloud assistant without revoking the virtual host.
+  assert.equal((await assistant(resumed)).session, null);
   assert.deepEqual(await until(resumed, ASSISTANT_CHANGED), {});
   assert.equal((await assistant(resumed)).session, null);
   assert.equal((await assistant(resumed, { op: "claim", token })).claimed, true);
   assert.ok("error" in await resumed.call(ASSISTANT_METHOD, bind));
 });
 
-test("assistant rejects a project member and lets another tab recover after release or archive", async t => {
-  const { web, phone, scope, daemon, transcript } = await queueFixture(t);
+test("assistant rejects a cloud project member and lets another tab recover after release or archive", async t => {
+  const { web, phone, session } = await queueFixture(t);
+  const scope = await createCloudSession(web, session.accountId);
   const token = crypto.randomUUID();
   await assistant(web, { op: "claim", token });
   await projects(web, newProject([scope]));
@@ -1001,22 +1018,19 @@ test("assistant rejects a project member and lets another tab recover after rele
   assert.equal((await assistant(phone, { op: "claim", token: other })).claimed, true);
   await projects(web, { op: "move", id: null, revision: 1, sessions: [scope] });
   await assistant(phone, { op: "bind", token: other, ...scope });
-  await call(daemon, "axo.host.session.meta", { sessionId: scope.sessionId, metadataVersion: 2,
-    metadata: transcript.manifestRow(2, { archived: true }).metadata });
+  await closeCloudSession(phone, scope);
   assert.equal((await assistant(web)).session, null);
   assert.equal((await assistant(web, { op: "claim", token })).claimed, true);
   assert.ok("error" in await web.call(ASSISTANT_METHOD, { op: "bind", token, ...scope }));
 });
 
-test("assistant accepts a host-confirmed create before sync and retains it while the host is offline", async t => {
-  const { h, session, host, daemon } = await fixture(t);
+test("assistant accepts a cloud create immediately and retains it when every physical host is offline", async t => {
+  const { h, session, daemon } = await fixture(t);
   const { client } = await connectClient(h, session);
-  const { hostId, hostGeneration } = host;
-  const ref = { hostId, sessionId: crypto.randomUUID() };
+  const ref = await createCloudSession(client, session.accountId);
   const token = crypto.randomUUID();
   await assistant(client, { op: "claim", token });
-  daemon.answer("axo.remote.session.create", () => ({ session: { ...ref, shells: [], layout: null, updatedAt: new Date().toISOString() } }));
-  await call(client, "axo.client.command", { hostId, method: "axo.remote.session.create", params: { target: { hostId, hostGeneration } } });
+  daemon.close();
   assert.deepEqual((await assistant(client, { op: "bind", token, ...ref })).session, ref);
   client.close();
   await h.restart();
@@ -1324,12 +1338,13 @@ async function branchReply(daemon: Peer, hostId: string, keep: number, sessionId
   return { params, sessionId };
 }
 
-test("assistant keeps its session on fork and follows a verified backtrack", async t => {
-  const { web, phone, scope, transcript, status, daemon } = await queueFixture(t);
+test("the cloud assistant remains bound while an unrelated Mac session forks and backtracks", async t => {
+  const { web, phone, scope, transcript, status, daemon, session } = await queueFixture(t);
+  const cloud = await createCloudSession(web, session.accountId);
   const token = crypto.randomUUID();
   await assistant(phone);
   await assistant(web, { op: "claim", token });
-  await assistant(web, { op: "bind", token, ...scope });
+  await assistant(web, { op: "bind", token, ...cloud });
   await until(phone, ASSISTANT_CHANGED);
   await status("ready", web);
   const at = { cursor: 2, hash: transcript.records(2)[0]!.hash };
@@ -1337,11 +1352,11 @@ test("assistant keeps its session on fork and follows a verified backtrack", asy
   const fork = call(web, branches, { ...point, op: "fork", revision: 0, requestId: crypto.randomUUID() }, branchSnapshotSchema);
   await branchReply(daemon, scope.hostId, 2);
   await fork;
-  assert.deepEqual((await assistant(phone)).session, scope);
+  assert.deepEqual((await assistant(phone)).session, cloud);
   const backtrack = call(web, branches, { ...point, op: "backtrack", revision: 1, requestId: crypto.randomUUID() }, branchSnapshotSchema);
   await branchReply(daemon, scope.hostId, 2);
-  assert.deepEqual(await until(phone, ASSISTANT_CHANGED), {});
-  assert.deepEqual((await assistant(phone)).session, (await backtrack).opened);
+  assert.notDeepEqual((await backtrack).opened, cloud);
+  assert.deepEqual((await assistant(phone)).session, cloud);
 });
 
 test("branch at a verified record, retry after a lost acknowledgement and follow the fork across hosts", async t => {

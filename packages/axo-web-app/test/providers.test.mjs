@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { chromePath, startApp, startCloud } from "./fake-cloud.mjs";
+import { chromePath, hostId, now, sleep, startApp, startCloud } from "./fake-cloud.mjs";
 
 const browserOptions = { skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000 };
 const base = "/__tests__/chat";
@@ -70,6 +70,27 @@ async function fixture(run, options = {}) {
     assert.deepEqual(errors, []);
   } finally { await app.close(); }
 }
+const cloudHost = { hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Axo Cloud", hostKind: "cloud", online: true, lastSeenAt: now };
+const cloudModels = [
+  { provider: "anthropic", id: "claude-sonnet", name: "Sonnet", thinkingLevels: ["off", "high"] },
+  { provider: "openai", id: "gpt-5", name: "GPT-5", thinkingLevels: ["off", "low", "high"] },
+];
+
+async function cloudAssistantFixture(run, models = structuredClone(cloudModels)) {
+  const sessions = [];
+  // Zero physical hosts: the account-owned Cloud entry is the only execution target.
+  const cloud = await startCloud(new Map(), sessions, { hosts: [cloudHost], models });
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1100, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const state = await mockProviders(page);
+    await run({ app, page, cloud, sessions, state, models });
+    assert.deepEqual(errors, []);
+  } finally { await app.close(); }
+}
+
 const card = (page, name) => page.getByRole("region", { name, exact: true });
 const connected = region => region.getByText("Connected", { exact: true }).waitFor();
 
@@ -264,4 +285,120 @@ test("Providers shows retryable load, key and test failures without reflecting c
     await page.goForward();
     await page.getByRole("region", { name: "Providers", exact: true }).waitFor({ state: "detached" });
   });
+});
+
+test("Ask Axo needs no physical hosts: first prompt, streaming tools, model switching and reload use Cloud", browserOptions, async () => {
+  await cloudAssistantFixture(async ({ app, page, cloud, sessions }) => {
+    await page.goto(app.appUrl + base + "/assistant", { waitUntil: "networkidle" });
+    await page.getByRole("heading", { name: "Ask Axo", exact: true }).waitFor();
+    await page.getByTestId("transcript").getByText("Axo Cloud", { exact: true }).waitFor();
+    const draft = page.getByRole("textbox", { name: "Message", exact: true });
+    await draft.fill("Which projects need me?");
+    await page.getByRole("button", { name: "Model: Cloud default", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: "Choose model", exact: true });
+    await picker.getByRole("option", { name: /GPT-5/ }).click();
+    await page.getByRole("button", { name: "Model: GPT-5", exact: true }).waitFor();
+    await draft.press("Enter");
+    for (let i = 0; i < 100 && !cloud.prompts.length; i++) await sleep(20);
+    assert.equal(cloud.prompts.length, 1);
+    assert.equal(sessions.length, 1);
+    const sessionId = sessions[0].sessionId;
+    assert.deepEqual(cloud.assistant.session, { hostId, sessionId });
+    assert.equal(cloud.prompts[0].target.hostId, hostId);
+    assert.equal(cloud.prompts[0].text, "Which projects need me?");
+    assert.deepEqual(cloud.modelSets[0].model, { provider: "openai", id: "gpt-5" });
+    assert.equal(new URL(page.url()).pathname, base + "/assistant");
+
+    cloud.custom(sessionId, "axo.command", { commandId: cloud.prompts[0].commandId });
+    cloud.write(sessionId, { role: "user", content: [{ type: "text", text: cloud.prompts[0].text }] });
+    cloud.status(sessionId, "working");
+    const timestamp = Date.now();
+    cloud.progress(sessionId, { message: { role: "assistant", timestamp, content: [{ type: "text", text: "Checking your projects now" }] } });
+    await page.getByText("Checking your projects now", { exact: true }).waitFor();
+    cloud.write(sessionId, { role: "assistant", timestamp, content: [
+      { type: "text", text: "Checking your projects now" },
+      { type: "toolCall", id: "cloud-projects", name: "projects_list", arguments: {} },
+    ] });
+    cloud.progress(sessionId, null);
+    await page.getByTestId("tool-card").waitFor();
+    cloud.toolProgress(sessionId, "cloud-projects", { partialResult: { content: [{ type: "text", text: "Found your project" }] } });
+    cloud.write(sessionId, { role: "toolResult", toolCallId: "cloud-projects", toolName: "projects_list", content: [{ type: "text", text: "Axo needs a review" }] });
+    cloud.toolProgress(sessionId, "cloud-projects", null);
+    cloud.write(sessionId, { role: "assistant", timestamp: timestamp + 1, content: [{ type: "text", text: "Axo is ready for your review." }], stopReason: "stop" });
+    cloud.status(sessionId, "ready");
+    await page.getByText("Axo is ready for your review.", { exact: true }).waitFor();
+    await page.getByTestId("tool-card").getByRole("button").first().click();
+    await page.getByTestId("tool-card").getByText("Axo needs a review", { exact: true }).waitFor();
+
+    await page.getByRole("button", { name: "Model: GPT-5", exact: true }).click();
+    await picker.getByRole("option", { name: /Sonnet/ }).click();
+    await page.getByRole("button", { name: "Model: Sonnet", exact: true }).waitFor();
+    await page.getByRole("button", { name: /^Thinking:/ }).click();
+    await page.getByRole("dialog", { name: "Thinking level", exact: true }).getByRole("radio", { name: "High", exact: true }).check();
+    await page.getByRole("button", { name: "Thinking: High", exact: true }).waitFor();
+    await page.getByRole("dialog", { name: "Thinking level", exact: true }).waitFor({ state: "detached" });
+    assert.deepEqual(cloud.modelSets.map(({ model, thinkingLevel }) => [model?.id, thinkingLevel]), [["gpt-5", undefined], ["claude-sonnet", undefined], [undefined, "high"]]);
+    await page.screenshot({ path: join(tmpdir(), "axo-cloud-assistant-tools.png") });
+    await page.reload({ waitUntil: "networkidle" });
+    await page.getByText("Axo is ready for your review.", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Model: Sonnet", exact: true }).waitFor();
+    assert.equal(sessions.length, 1, "opening and reloading Ask Axo never creates another session");
+    await draft.fill("Keep my draft while a provider is disconnected");
+    cloud.rejectNextModelChange();
+    await page.getByRole("button", { name: "Model: Sonnet", exact: true }).click();
+    await picker.getByRole("option", { name: /GPT-5/ }).click();
+    await picker.getByRole("alert").getByText("Connect a cloud provider in Settings → Providers to use Axo Cloud.", { exact: true }).waitFor();
+    await page.getByRole("status", { name: "Connect a provider", exact: true }).waitFor();
+    assert.equal(await draft.inputValue(), "Keep my draft while a provider is disconnected");
+    assert.equal(await page.getByRole("button", { name: "Model: Sonnet", exact: true }).count(), 1, "a refused model switch never changes the selection");
+    assert.equal(cloud.prompts.length, 1);
+  });
+});
+
+test("Ask Axo without a provider offers inline Settings → Providers and keeps its draft through setup", browserOptions, async () => {
+  await cloudAssistantFixture(async ({ app, page, cloud, models, sessions }) => {
+    await page.goto(app.appUrl + base + "/assistant", { waitUntil: "networkidle" });
+    const banner = page.getByRole("status", { name: "Connect a provider", exact: true });
+    await banner.waitFor();
+    const draft = page.getByRole("textbox", { name: "Message", exact: true });
+    await draft.fill("Keep my cloud question");
+    cloud.requireProviderOnNextPrompt();
+    await draft.press("Enter");
+    await page.getByRole("alert").getByText("Connect a cloud provider in Settings → Providers to use Axo Cloud.", { exact: true }).waitFor();
+    assert.equal(await draft.inputValue(), "Keep my cloud question");
+    assert.equal(sessions.length, 1, "Cloud can create a session before a provider is connected");
+    assert.equal(sessions[0].metadata.pi.model, null);
+    await page.screenshot({ path: join(tmpdir(), "axo-cloud-assistant-no-provider.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await sleep(300); // Let the existing sidebar and viewport-resize transitions settle before capturing.
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.screenshot({ path: join(tmpdir(), "axo-cloud-assistant-no-provider-phone.png") });
+    await page.setViewportSize({ width: 1100, height: 900 });
+    await banner.getByRole("link", { name: "Settings → Providers", exact: true }).click();
+    assert.equal(new URL(page.url()).pathname, providersPath);
+    await card(page, "OpenAI").getByRole("button", { name: "Use API Key", exact: true }).click();
+    await card(page, "OpenAI").getByLabel("API key", { exact: true }).fill("fake-cloud-key");
+    await card(page, "OpenAI").getByRole("button", { name: "Connect", exact: true }).click();
+    await connected(card(page, "OpenAI"));
+    models.push(structuredClone(cloudModels[1])); // The connected provider's catalog now appears through get_models.
+    await page.getByRole("button", { name: "Close settings", exact: true }).click();
+    await banner.waitFor({ state: "detached" });
+    assert.equal(await page.getByRole("alert").count(), 0, "successful provider refresh clears the setup error");
+    assert.equal(new URL(page.url()).pathname, base + "/assistant");
+    assert.equal(await draft.inputValue(), "Keep my cloud question");
+    assert.equal(cloud.assistant.session.sessionId, sessions[0].sessionId);
+    assert.equal(cloud.prompts.length, 1, "setup never automatically resends the refused prompt");
+    await page.getByRole("button", { name: "Model: Cloud default", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: "Choose model", exact: true });
+    await picker.getByRole("option", { name: /GPT-5/ }).waitFor();
+    assert.equal(await picker.getByRole("option", { name: /Sonnet/ }).count(), 0, "only connected-provider models are offered");
+    await picker.getByRole("option", { name: /GPT-5/ }).click();
+    await picker.waitFor({ state: "detached" });
+    await draft.press("Enter");
+    for (let i = 0; i < 100 && cloud.prompts.length < 2; i++) await sleep(20);
+    assert.equal(cloud.prompts.length, 2);
+    assert.equal(cloud.prompts[1].sessionId, sessions[0].sessionId);
+    assert.equal(cloud.prompts[1].text, "Keep my cloud question");
+    assert.equal(sessions.length, 1, "connecting a provider resumes the same Cloud conversation");
+  }, []);
 });

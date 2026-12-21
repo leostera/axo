@@ -1,0 +1,40 @@
+import type { ResolvedCloudProvider } from "../../cloud-contracts/types";
+
+export type CloudToolDefinition = { name: string; description: string; inputSchema: Record<string, unknown> };
+export type CloudContent =
+  | { type: "text"; text: string }
+  | { type: "thinking"; thinking: string; thinkingSignature?: string }
+  | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> };
+export type CloudAssistantMessage = {
+  role: "assistant";
+  content: CloudContent[];
+  usage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+  stopReason: "stop" | "toolUse" | "length" | "aborted" | "error";
+  errorMessage?: string;
+  provider: string;
+  model: string;
+  timestamp: number;
+};
+export type CloudMessage =
+  | { role: "user"; content: string }
+  | CloudAssistantMessage
+  | { role: "toolResult"; toolCallId: string; toolName: string; content: string; isError?: boolean };
+export type CloudCompletionInput = {
+  resolved: ResolvedCloudProvider;
+  model: string;
+  thinking: string;
+  messages: CloudMessage[];
+  tools: CloudToolDefinition[];
+  system: string;
+  signal: AbortSignal;
+  fetcher?: typeof fetch;
+  onDelta: (message: CloudAssistantMessage) => void | Promise<void>;
+};
+
+export type SSEEvent = { event: string; data: string };
+export type Wire = Record<string, unknown>;
+export type Adapter = {
+  url: string; headers: Record<string, string>; body: Wire;
+  event(event: SSEEvent): boolean;
+  finish(): void;
+};

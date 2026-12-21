@@ -3,6 +3,7 @@ import { SessionContexts } from "../session-context";
 import { CloudProviders, type ResolvedCloudProvider } from "../cloud-providers";
 import { cloudProviderIdSchema, type CloudProviderId, type CloudProviderRequest, type CloudProviderResult } from "@axo/protocol";
 import { AssistantStore, type AssistantOutcome } from "../assistant-store";
+import { cloudHostId, CLOUD_HOST_KIND, CLOUD_HOST_LABEL } from "../cloud-host";
 import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
 import { BranchStore, sameSession, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
 import { ProjectStore, type ProjectOutcome } from "../project-store";
@@ -25,7 +26,7 @@ import { AccountShares, type Publication } from "./account-shares";
 import { LIMITS, type SharedSnapshot, type SharePublishResult, type ClientHost } from "@axo/protocol";
 import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, type HostModel, type HostSnapshot } from "@axo/protocol/v1";
 import { constantTimeEqual } from "./crypto";
-import { hostDOName } from "../host-do";
+import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
 import type { DeviceSignIn } from "../apps/builtin";
 import { googleClient } from "../apps/builtin/google";
@@ -63,6 +64,7 @@ type AccountHostRow = {
 const MAX_SESSIONS = 20;
 const MAX_PENDING_LOGIN_CODES = 10;
 type HostStub = {
+  initializeCloud(accountId: string): Promise<void>;
   flushContexts(generation: string): Promise<void>;
   assistantSessionState(sessionId: string): Promise<"active" | "archived" | "unavailable" | "unknown">;
   hasProjectSessions(ids: string[], promoting: boolean): Promise<boolean>;
@@ -215,8 +217,10 @@ export class AxoAccountManager extends DurableObject<Env> {
     const invalid = { error: { code: -32602, message: "Choose an active session outside any project." } };
     const person = () => signIn.kind === "session" && this.verifySession([signIn.digest], Date.now())?.scope === null;
     if (!person()) return invalid;
+    const cloudId = await this.ensureCloudHost();
+    if (!person()) return invalid;
     if (request.op === "bind") {
-      if (!this.activeHost(request.hostId)) return invalid;
+      if (request.hostId !== cloudId || !this.activeHost(request.hostId)) return invalid;
       const state = await this.hostDO(request.hostId)!.assistantSessionState(request.sessionId);
       if (!person() || !this.activeHost(request.hostId) || this.projects.hasSession(request)) return invalid;
       // A lost bind reply may be retried after the host evicted its recent-create cache.
@@ -232,6 +236,12 @@ export class AxoAccountManager extends DurableObject<Env> {
         this.refreshContexts([request]);
       }
       return outcome;
+    }
+    const previous = this.assistant.current();
+    // Move the shortcut, not the conversation. The old host's transcript/index are untouched.
+    if (previous && previous.hostId !== cloudId && request.op !== "release" && this.assistant.forget(previous)) {
+      this.assistantChanged();
+      this.refreshContexts([previous]);
     }
     const current = this.assistant.current();
     if (current && request.op !== "release") {
@@ -252,8 +262,12 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   async projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome> {
+    return this.projectRequestAuthorized(request, () => signIn.kind === "session" && this.confirmSignIn(signIn, Date.now()));
+  }
+
+  private async projectRequestAuthorized(request: ProjectRequest, authorized: () => boolean): Promise<ProjectOutcome> {
     const invalid = { error: { code: -32602, message: "Invalid project request." } };
-    if (signIn.kind !== "session" || !this.confirmSignIn(signIn, Date.now())) return invalid;
+    if (!authorized()) return invalid;
     if (request.op === "list") return { result: this.projects.list() };
     if ("sessions" in request && request.sessions.length) {
       // Check each actual host index once, including offline hosts. A UUID alone is
@@ -267,7 +281,7 @@ export class AxoAccountManager extends DurableObject<Env> {
         groups.get(hostId)!.push(sessionId);
       }
       const indexed = await Promise.all(Array.from(groups, ([id, ids]) => this.hostDO(id)!.hasProjectSessions(ids, request.op === "promote")));
-      if (![...groups.keys()].every(id => this.activeHost(id)) || !this.confirmSignIn(signIn, Date.now())) return invalid;
+      if (![...groups.keys()].every(id => this.activeHost(id)) || !authorized()) return invalid;
       const assistant = this.assistant.current();
       if (assistant && request.sessions.some(ref => sameSession(ref, assistant)))
         return { error: { code: -32602, message: "The account assistant cannot join a project." } };
@@ -294,11 +308,15 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   /** Only the signed-in account can resolve project members to their transcript stores. */
   async projectUsage(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome> {
+    return this.projectUsageAuthorized(request, () => signIn.kind === "session" && this.confirmSignIn(signIn, Date.now()));
+  }
+
+  private async projectUsageAuthorized(request: ProjectUsageRequest, authorized: () => boolean): Promise<ProjectUsageOutcome> {
     const invalid = { error: { code: -32602, message: "Project usage unavailable." } };
     const changed = { error: { code: PROJECT_CONFLICT, message: "Project changed. Refresh usage." } };
     const accountId = this.accountId();
     const { id, revision, sessions } = request;
-    if (!accountId || signIn.kind !== "session" || !this.confirmSignIn(signIn, Date.now())) return invalid;
+    if (!accountId || !authorized()) return invalid;
     if (this.projects.revision() !== revision) return changed;
     const members = this.projects.membersWithin(id, sessions);
     if (!sessions.every(ref => this.activeHost(ref.hostId) && members.has(usageKey(ref)))) return invalid;
@@ -322,7 +340,7 @@ export class AxoAccountManager extends DurableObject<Env> {
       return { ...ref, inherited, usage };
     }));
     // A move, a removed host or a revoked sign-in can race the batch.
-    if (!this.confirmSignIn(signIn, Date.now()) || !sessions.every(ref => this.activeHost(ref.hostId))) return invalid;
+    if (!authorized() || !sessions.every(ref => this.activeHost(ref.hostId))) return invalid;
     if (this.projects.revision() !== revision) return changed;
     return { result: { revision, rows } };
   }
@@ -600,6 +618,7 @@ export class AxoAccountManager extends DurableObject<Env> {
         "SELECT * FROM account_hosts WHERE host_id = ?",
         input.hostId,
       ).toArray()[0];
+      if (sqlHost?.host_kind === CLOUD_HOST_KIND || input.hostKind === CLOUD_HOST_KIND) return { status: "invalid" } as const;
       const credentialOwner = sql.exec<{ host_id: string }>(
         "SELECT host_id FROM account_hosts WHERE credential_id = ?",
         input.credentialId,
@@ -650,6 +669,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   async listHosts(): Promise<{ hosts: HostSnapshot[] }> {
+    await this.ensureCloudHost();
     // A revoked host's row is kept, not listed: revoking takes the Mac off the list.
     const rows = this.ctx.storage.sql.exec<AccountHostRow>(
       "SELECT * FROM account_hosts WHERE revoked_at IS NULL ORDER BY host_id LIMIT ?", LIMITS.machines).toArray();
@@ -661,6 +681,7 @@ export class AxoAccountManager extends DurableObject<Env> {
    * HostDO. A ClientDO that names itself is told when that list changes, until it unfollows.
    */
   async clientHosts(clientDO?: string): Promise<Array<Omit<ClientHost, "online">>> {
+    await this.ensureCloudHost();
     if (clientDO) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO client_followers (client_do) VALUES (?)", clientDO);
     return this.ctx.storage.sql.exec<AccountHostRow>(
       "SELECT * FROM account_hosts WHERE revoked_at IS NULL ORDER BY host_id LIMIT ?", LIMITS.machines,
@@ -680,7 +701,7 @@ export class AxoAccountManager extends DurableObject<Env> {
    */
   async renameHost(hostId: string, name: string): Promise<string | null> {
     const host = this.activeHost(hostId);
-    if (!host) return null;
+    if (!host || host.host_kind === CLOUD_HOST_KIND) return null;
     const chosen = name.trim() || null;
     this.ctx.storage.sql.exec("UPDATE account_hosts SET name = ? WHERE host_id = ?", chosen, hostId);
     const label = chosen ?? host.label;
@@ -689,6 +710,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   revokeHost(hostId: string, now = Date.now()): void {
+    if (this.activeHost(hostId)?.host_kind === CLOUD_HOST_KIND) return;
     this.ctx.storage.sql.exec("UPDATE account_hosts SET revoked_at = ? WHERE host_id = ? AND revoked_at IS NULL", now, hostId);
     this.contexts.forgetHost(hostId);
     this.supervisions.revokeHost(hostId);
@@ -704,7 +726,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   async authorizeHost(hostId: string, credentialId: string, credential: string): Promise<boolean> {
     const host = this.activeHost(hostId);
     const keys = Keyring.parse(this.env as KeyEnvironment);
-    if (!host || !/^[A-Za-z0-9_-]{43}$/.test(credential) || credentialId !== host.credential_id || !keys)
+    if (!host || host.host_kind === CLOUD_HOST_KIND || !/^[A-Za-z0-9_-]{43}$/.test(credential) || credentialId !== host.credential_id || !keys)
       return false;
     const verified = await keys.verify("host-credential", credential, host.credential_verifier);
     // A Mac's credential made with the previous key is kept with the current one from its next
@@ -719,7 +741,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   async registerHost(registration: unknown, now: number): Promise<HostSnapshot> {
     const input = hostRegisterSchema.parse(registration);
     const host = this.activeHost(input.hostId);
-    if (!host) throw new Error("Host is not linked to this account");
+    if (!host || host.host_kind === CLOUD_HOST_KIND) throw new Error("Host is not linked to this account");
     // A Mac that does not say what it is (one too old to) keeps what it said before.
     const model = input.model === undefined ? host.model_json : JSON.stringify(input.model);
     this.ctx.storage.sql.exec(`UPDATE account_hosts SET host_generation = ?, label = ?, host_kind = ?, model_json = ?, capabilities_json = ?, last_seen_at = ?
@@ -799,6 +821,40 @@ export class AxoAccountManager extends DurableObject<Env> {
   async resolveCloudProvider(provider?: CloudProviderId): Promise<ResolvedCloudProvider | null> {
     if (provider !== undefined) cloudProviderIdSchema.parse(provider);
     return this.cloudProviders().resolve(provider);
+  }
+
+  /** Worker-internal cloud RPCs. Never expose through HTTP, client or app dispatch. */
+  listCloudAppTools() {
+    return this.requireApps().cloudTools();
+  }
+
+  async callCloudAppTool(input: {
+    hostId: string; sessionId: string; callId: string; service: string; tool: string;
+    args: Record<string, unknown>; timeoutMs: number;
+  }): Promise<unknown> {
+    return this.requireApps().callCloudTool(input, input.callId, input.service, input.tool, input.args, input.timeoutMs,
+      () => this.cloudToolSource(input));
+  }
+
+  async cloudProjectRequest(request: ProjectRequest, source: Reference): Promise<ProjectOutcome> {
+    if (!await this.cloudToolSource(source)) return { error: { code: -32602, message: "Invalid cloud tool source." } };
+    return this.projectRequestAuthorized(request, () => this.activeHost(source.hostId)?.host_kind === CLOUD_HOST_KIND);
+  }
+
+  async cloudProjectUsage(request: ProjectUsageRequest, source: Reference): Promise<ProjectUsageOutcome> {
+    if (!await this.cloudToolSource(source)) return { error: { code: -32602, message: "Invalid cloud tool source." } };
+    return this.projectUsageAuthorized(request, () => this.activeHost(source.hostId)?.host_kind === CLOUD_HOST_KIND);
+  }
+
+  private async cloudToolSource(source: Reference): Promise<boolean> {
+    const accountId = this.accountId();
+    if (!accountId || !source || typeof source.sessionId !== "string" || !source.sessionId) return false;
+    if (source.hostId !== await cloudHostId(accountId) || this.activeHost(source.hostId)?.host_kind !== CLOUD_HOST_KIND) return false;
+    return await this.hostDO(source.hostId)!.hasProjectSessions([source.sessionId], false).catch(() => false);
+  }
+
+  cancelCloudAppTool(callId: string): void {
+    this.requireApps().cancelCloudTool(callId);
   }
 
   // ─── Apps on the web (RFD0016, Apps page) ──────────────────────
@@ -901,6 +957,25 @@ export class AxoAccountManager extends DurableObject<Env> {
       assets: accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, accountId),
       notify: (from, input) => this.ctx.exports.AxoPushRegistry.getByName("sandbox-v1").notify({ accountId, ...from }, input),
     });
+  }
+
+  private cloudHostReady: Promise<string> | null = null;
+
+  private ensureCloudHost(): Promise<string> {
+    if (this.cloudHostReady) return this.cloudHostReady;
+    this.cloudHostReady = (async () => {
+      const accountId = this.accountId();
+      if (!accountId) throw new Error("Account identity is not established");
+      const hostId = await cloudHostId(accountId);
+      const now = Date.now();
+      // No usable daemon credential exists for this host; external relay admission also refuses it.
+      this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO account_hosts
+        (host_id, host_generation, credential_id, credential_verifier, label, host_kind, linked_at, last_seen_at)
+        VALUES (?, ?, ?, '', ?, ?, ?, ?)`, hostId, hostId, hostId, CLOUD_HOST_LABEL, CLOUD_HOST_KIND, now, now);
+      await this.hostDO(hostId)!.initializeCloud(accountId);
+      return hostId;
+    })().catch(error => { this.cloudHostReady = null; throw error; });
+    return this.cloudHostReady;
   }
 
   private activeHost(hostId: string): AccountHostRow | undefined {

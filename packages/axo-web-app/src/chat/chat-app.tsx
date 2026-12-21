@@ -203,6 +203,12 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     voiceBlocked.current = !!(directory || sheet || settings || action || (!wide && layer !== "conversation"));
   });
   const assistantOpen = workbench.isAssistant;
+  const assistantModelScope = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : workbench.draftCatalogScope;
+  useEffect(() => {
+    if (!assistantOpen || settings || workbench.link !== "connected" || !workbench.assistantReady) return;
+    if (workbench.selection?.kind === "chat") void workbench.loadModels(workbench.selection.sessionId);
+    else void workbench.loadDraftModels();
+  }, [workbench, assistantOpen, assistantModelScope, settings, workbench.link, workbench.assistantReady]);
   useEffect(() => {
     if (assistantOpen) return installAssistantVoice(workbench, basePath,
       () => voiceBlocked.current || !!dictation?.voice.isBusy);
@@ -416,7 +422,18 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           />
         </div>
         <InspectInstructions.Provider value={inspectInstructions}>
-        <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
+        <div className="layer layer-conversation" inert={!wide && layer !== "conversation"} style={{ display: "flex", flexDirection: "column" }}>
+          {!directory && workbench.assistantNeedsProvider ? (
+            <div className="chat-failure" role="status" aria-label="Connect a provider" style={{ margin: "8px 10px", flexShrink: 0 }}>
+              <span>Connect a provider to chat with Axo. No computer needs to be online.</span>
+              <a className="link" href={settingsPath(basePath, { kind: "providers" })}
+                onClick={event => {
+                  if (!providersUrl || !followInApp(event.nativeEvent)) return;
+                  event.preventDefault(); openSettings({ kind: "providers" });
+                }}>Settings → Providers</a>
+            </div>
+          ) : null}
+          <div style={{ flex: 1, minHeight: 0 }}>
           {directory?.kind === "projects" ? (
             <ProjectsPage {...pageProps} key={directory.id} route={directory}
               conversation={<Conversation {...chatProps} coordinator />}
@@ -428,6 +445,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
               <Conversation {...chatProps} />
             </ProjectWorkspace>
           )}
+          </div>
         </div>
         </InspectInstructions.Provider>
         {!wide && layer === "chats" ? (

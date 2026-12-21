@@ -14,11 +14,12 @@ async function capture(page, name) {
   });
 }
 
-async function fixture({ extraProject, sessionContext, projectUsage, extraSessions = [], models } = {}) {
+async function fixture({ extraProject, sessionContext, projectUsage, extraSessions = [], models, cloudAssistant = false } = {}) {
   const hosts = [
     { hostId, hostGeneration: sid(51), label: "Mac Studio", hostKind: "macos", online: true, lastSeenAt: now },
     { hostId: sid(52), hostGeneration: sid(53), label: "Starbase 2", hostKind: "linux", online: true, lastSeenAt: now },
   ];
+  if (cloudAssistant) hosts.push({ hostId: sid(98), hostGeneration: sid(99), label: "Axo Cloud", hostKind: "cloud", online: true, lastSeenAt: now });
   const sessions = [
     listed(sid(1), "Spock DST manager", 1),
     { ...listed(sid(2), "Spock replay", 1), hostId: sid(52), status: "working" },
@@ -751,7 +752,7 @@ test("project settings preserve a draft across an external rename and save instr
 });
 
 test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble", options, async () => {
-  const { app, cloud, page, base } = await fixture();
+  const { app, cloud, page, base } = await fixture({ cloudAssistant: true });
   try {
     await page.goto(base);
     const input = page.getByPlaceholder("Message Axo");
@@ -792,6 +793,7 @@ test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble
     const { sessionId } = cloud.assistant.session;
     assert.equal(cloud.prompts.length, 1);
     assert.equal(cloud.prompts[0].sessionId, sessionId);
+    assert.equal(cloud.prompts[0].target.hostId, sid(98), "Ask Axo targets Cloud even while both physical hosts are online");
     assert.equal(cloud.prompts[0].text, first);
     cloud.write(sessionId, { role: "user", content: cloud.prompts[0].text });
     cloud.write(sessionId, { role: "assistant", content: "Spock has two checks left." });

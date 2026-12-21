@@ -198,7 +198,7 @@ test("a rejected submission cannot replace the local answer returned by the MCP 
   const call = fetch(new URL("/mcp", h.url), {
     method: "POST", headers: { ...session.headers, "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "elicitation_create", arguments: { sessionId, mode: "form", requestedSchema, message: "Where?" },
+      name: "elicitation_create", arguments: { host: host.hostId, sessionId, mode: "form", requestedSchema, message: "Where?" },
     } }),
   });
   const forwarded = await daemon.next() as Message;

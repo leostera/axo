@@ -2,7 +2,7 @@ import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from
 import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectModel, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
 import type { AssistantRequest, AssistantSnapshot, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
-import { assistantFailure, prepareAssistant, type AssistantRef } from "./assistant.ts";
+import { assistantFailure, cloudProviderMessage, cloudProviderRequired, prepareAssistant, type AssistantRef } from "./assistant.ts";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -480,6 +480,7 @@ export class ChatWorkbench {
     return draft.coordinator ? project?.coordinatorModel : project?.sessionModel;
   }
   get newChatAgent(): CodingAgent {
+    if (this.selection?.kind === "new" && this.selection.assistant) return "pi";
     const settings = this.projectModel;
     if (settings) return settings.agent;
     // Switching roles on the same machine reuses its catalog. Its default may differ
@@ -1005,7 +1006,8 @@ export class ChatWorkbench {
       // Backends without an early account hello expose the directory only once connected.
       if (!this.listProjects && connection.projects) void this.refreshProjects();
       if (!this.openHost) {
-        const next = this.hosts.find(host => host.status === "online") ?? this.hosts[0];
+        const next = this.selection?.kind === "new" && this.selection.assistant ? this.assistantHost
+          : this.hosts.find(host => host.status === "online") ?? this.hosts[0];
         if (next) this.openMac(next.hostId);
       }
       if (connection.assistant) void this.refreshAssistant();
@@ -1093,6 +1095,26 @@ export class ChatWorkbench {
   assistantReady = false;
   assistantError: string | null = null;
   private assistantRead = 0;
+  private assistantReturnHostId: string | null = null;
+  private cloudNeedsProvider = false;
+
+  get assistantNeedsProvider(): boolean {
+    if (!this.isAssistant) return false;
+    const models = this.selection?.kind === "chat" ? this.peekChat(this.selection.sessionId)?.models : this.draftModels;
+    return this.cloudNeedsProvider || (models?.kind === "loaded" && models.items.length === 0);
+  }
+
+  private providerMissing(host: Host, error: unknown): boolean {
+    if (!cloudProviderRequired(host, error)) return false;
+    this.cloudNeedsProvider = true;
+    return true;
+  }
+
+  private receiveCloudModels(host: Host, models: readonly PiModel[]): void {
+    if (host.hostKind !== "cloud") return;
+    this.cloudNeedsProvider = models.length === 0;
+    if (models.length && this.failure === cloudProviderMessage) this.failure = null;
+  }
 
   get isAssistant(): boolean {
     const selection = this.selection;
@@ -1100,12 +1122,19 @@ export class ChatWorkbench {
       && this.assistantSession?.hostId === this.openHostId && this.assistantSession.sessionId === selection.sessionId;
   }
 
+  /** Cloud identity comes from the authenticated directory, never an editable host label. */
+  get assistantHost(): Host | null {
+    return this.hosts.find(host => host.hostKind === "cloud") ?? null;
+  }
+
   /** Even a first visit has a separate draft. Opening the assistant never starts an agent. */
   openAssistant(): void {
+    if (!this.isAssistant) this.assistantReturnHostId = this.openHostId;
     this.branchFocus = undefined;
     this.navigationRevision++;
     this.closeOpened();
     this.selection = { kind: "new", assistant: true };
+    this.openHostId = this.assistantHost?.hostId ?? null;
     this.failure = null;
     this.assistantReady = false;
     this.assistantError = null;
@@ -1132,9 +1161,15 @@ export class ChatWorkbench {
       this.refreshRecentChats();
       this.assistantError = null;
       this.assistantReady = true;
-      if (follow && !this.isAssistant) this.openAssistant();
-      else if (this.selection?.kind === "new" && this.selection.assistant && session) {
-        if (!this.showAssistant(session)) throw new Error("Waiting for the assistant’s machine to sync.");
+      if (follow && !this.isAssistant) {
+        // Keep the ordinary draft destination when an account-side migration changes the binding.
+        this.selection = { kind: "new", assistant: true };
+        this.openAssistant();
+      } else if (this.selection?.kind === "new" && this.selection.assistant && session) {
+        if (!this.showAssistant(session)) throw new Error("Waiting for your assistant to sync.");
+      } else if (this.selection?.kind === "new" && this.selection.assistant) {
+        this.openHostId = this.assistantHost?.hostId ?? null;
+        if (!this.openHost) throw new Error("Axo Cloud is unavailable. Try again in a moment.");
       }
     } catch (error) {
       if (!current()) return;
@@ -1477,6 +1512,7 @@ export class ChatWorkbench {
       sessions: [...(this.sessions.get(host.hostId)?.values() ?? [])].sort(bySessionOrder),
     }));
     this.refreshRecentChats();
+    if (this.selection?.kind === "new" && this.selection.assistant) this.openHostId = this.assistantHost?.hostId ?? null;
     if (this.openHostId && !this.hosts.some(host => host.hostId === this.openHostId)) {
       this.openHostId = null;
       this.selection = null;
@@ -1789,6 +1825,9 @@ export class ChatWorkbench {
 
   /** A new chat on `hostId` (the open Mac when not given). */
   newChat(hostId: string | null = null, projectId: string | null = null, coordinator = false): void {
+    if (!hostId && !projectId && this.isAssistant && this.hosts.some(host => host.hostId === this.assistantReturnHostId)) {
+      hostId = this.assistantReturnHostId;
+    }
     this.branchFocus = undefined;
     this.navigationRevision += 1;
     const next: Selection = projectId ? { kind: "new", projectId, ...(coordinator && { coordinator }) } : { kind: "new" };
@@ -1806,6 +1845,7 @@ export class ChatWorkbench {
 
   /** A new draft moves to the chosen host; an existing chat asks before forking. */
   chooseHost(hostId: string): void {
+    if (this.isAssistant) return;
     const selection = this.selection;
     const target = this.hosts.find(host => host.hostId === hostId);
     if (!selection || !target || hostId === this.openHostId || this.hostFork) return;
@@ -2100,6 +2140,7 @@ export class ChatWorkbench {
 
   /** The coding agent the new chat starts with. */
   chooseAgent(agent: CodingAgent): void {
+    if (this.isAssistant) return;
     if (this.isSending || this.projectModel || this.selection?.kind !== "new" || agent === this.newChatAgent || !CODING_AGENTS.some(choice => choice.agent === agent)
       || (this.availableCodingAgents !== null && !this.availableCodingAgents.includes(agent))) return;
     this.draftSkills.delete(this.draftKey(this.selection));
@@ -2304,6 +2345,7 @@ export class ChatWorkbench {
     return this.sending(async () => {
       const host = this.openHost;
       if (!host || !this.ready()) return { kind: "failed" };
+      if (draft.assistant && host.hostKind !== "cloud") return this.report("Ask Axo runs on Axo Cloud. Reopen your assistant and try again.");
       const target = this.reference(host);
       const revision = this.navigationRevision;
       const connection = this.connection!;
@@ -2357,7 +2399,7 @@ export class ChatWorkbench {
           created = { sessionId: session.sessionId };
         } catch (error) {
           if (!current()) return { kind: "failed" };
-          return this.report(assistantFailure(error));
+          return this.report(this.providerMissing(host, error) ? cloudProviderMessage : assistantFailure(error));
         } finally {
           this.creatingAssistant = false;
           if (!this.assistantSession || !this.assistantReady ||
@@ -2539,7 +2581,8 @@ export class ChatWorkbench {
         // Re-read the draft only after the exact Session acknowledged configuration.
         return this.prompt(selection, delivery, queue);
       } catch (error) {
-        return this.report(`Could not confirm the starting model: ${describe(error)}. Your message was not sent.`);
+        return this.report(this.providerMissing(host, error) ? cloudProviderMessage
+          : `Could not confirm the starting model: ${describe(error)}. Your message was not sent.`);
       }
     }
     const skill = this.draftSkill;
@@ -2719,7 +2762,7 @@ export class ChatWorkbench {
       const waking = agentWaking(error);
       const unknown = waking || deliveryUncertain(error) || (attempt > 0 && hostOffline(error));
       outcome = unknown ? { kind: "uncertain" } : { kind: "failed" };
-      this.failure = waking ? null : unknown
+      this.failure = this.providerMissing(host, error) ? cloudProviderMessage : waking ? null : unknown
         ? `${host.label} has not said whether it got your message; trying again.`
         : `Not sent: ${describe(error)}`;
       if (waking) {
@@ -2936,8 +2979,10 @@ export class ChatWorkbench {
     try {
       const { models } = await connection.command("axo.remote.agents.models", { target: this.reference(host), agent });
       if (this.connection !== connection) return offline;
+      this.receiveCloudModels(host, models);
       return { kind: "loaded", items: models };
     } catch (error) {
+      if (this.providerMissing(host, error)) return { kind: "loaded", items: [] };
       return { kind: "failed", message: (error as { code?: number }).code === -32601
         ? "Update Axo on this host to list models before starting a chat." : describe(error) };
     }
@@ -2976,9 +3021,11 @@ export class ChatWorkbench {
     this.changed();
     try {
       const items = await read(this.reference(host));
+      if (key === "models") this.receiveCloudModels(host, items as PiModel[]);
       chat[key] = { kind: "loaded", items } as Chat[K];
     } catch (error) {
-      chat[key] = { kind: "failed", message: describe(error) };
+      chat[key] = key === "models" && this.providerMissing(host, error)
+        ? { kind: "loaded", items: [] } : { kind: "failed", message: describe(error) };
     }
     this.changed();
   }
@@ -2999,7 +3046,8 @@ export class ChatWorkbench {
       return true;
     } catch (error) {
       const code = (error as { code?: unknown }).code;
-      this.failure = code === -32007 ? "Pi is not signed in to that model's provider on your Mac."
+      this.failure = this.providerMissing(host, error) ? cloudProviderMessage
+        : code === -32007 ? "Pi is not signed in to that model's provider on your Mac."
         : code === -32602 ? "Pi does not have that model." : `Could not switch the model: ${describe(error)}`;
       this.changed();
       return false;

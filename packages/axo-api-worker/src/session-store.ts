@@ -39,14 +39,15 @@ import {
  * line commits. Translating only adds: it never changes a line, a hash, the chain or a cut.
  */
 
-export type SessionBinding = { accountId: string; hostId: string; sessionId: string };
+export type { SessionBinding, SessionHead, ReadResult } from "./cloud-contracts/session";
+import type { SessionBinding, SessionHead, ReadResult } from "./cloud-contracts/session";
 
 export function sessionDOName(accountId: string, hostId: string, sessionId: string): string {
   return `${uuid.parse(accountId)}:${uuid.parse(hostId)}:${uuid.parse(sessionId)}`;
 }
 
 /** `stored`: records of this epoch R2 gave back (RFD0044); absent without a bucket. */
-export type SessionHead = { epoch: number; count: number; chain: string; heads: string[]; stored?: number };
+// SessionHead's shared shape lives in the dependency-free runtime contract.
 
 /**
  * Every write's answer says what this object then holds, and its fence (RFD0032, Host sync from
@@ -75,10 +76,7 @@ export type ReadRequest = {
   limit: number;
 };
 
-export type ReadResult =
-  | { kind: "records"; epoch: number | null; count: number; records: ClientRecord[]; older: number | null; header: string | null }
-  /** The reader's epoch is over: drop records past `keep`, the lowest cut since its epoch. */
-  | { kind: "reset"; epoch: number; keep: number };
+// ReadResult is shared with in-worker transcript writers without importing this DO.
 
 type Transcript = { header: string; header_hash: string; epoch: number };
 type Translation = { atxf_through: number; atxf_error: string | null };

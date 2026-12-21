@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { streamCloudCompletion, type CloudAssistantMessage, type CloudCompletionInput } from "../src/cloud-agent/providers";
+import type { ResolvedCloudProvider } from "../src/cloud-contracts/types";
+import { readSSE } from "../src/cloud-agent/providers/transport";
+
+const secret = "private-credential-do-not-reflect";
+const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] };
+const tools = [{ name: "weather", description: "Get weather", inputSchema: schema }];
+const variants: { name: string; resolved: ResolvedCloudProvider; model: string }[] = [
+  { name: "Anthropic API key", resolved: { provider: "anthropic", baseUrl: "https://api.anthropic.com", credential: { kind: "apiKey", apiKey: secret } }, model: "claude-sonnet-4-6" },
+  { name: "Anthropic OAuth", resolved: { provider: "anthropic", baseUrl: "https://api.anthropic.com", credential: { kind: "anthropic", accessToken: secret, refreshToken: "refresh", expiresAt: 9999999999999 } }, model: "claude-sonnet-4-6" },
+  { name: "OpenAI API key", resolved: { provider: "openai", baseUrl: "https://api.openai.com/v1", credential: { kind: "apiKey", apiKey: secret } }, model: "gpt-5.4" },
+  { name: "OpenAI Codex OAuth", resolved: { provider: "openai", baseUrl: "https://chatgpt.com/backend-api/codex/responses", credential: { kind: "openai", accessToken: secret, refreshToken: "refresh", expiresAt: null, email: null, chatgptAccountId: "acct-test", plan: null } }, model: "gpt-5.3-codex" },
+  { name: "xAI API key", resolved: { provider: "xai", baseUrl: "https://api.x.ai/v1", credential: { kind: "apiKey", apiKey: secret } }, model: "grok-3-mini" },
+  { name: "xAI device OAuth", resolved: { provider: "xai", baseUrl: "https://api.x.ai/v1", credential: { kind: "xai", accessToken: secret, refreshToken: "refresh", expiresAt: 9999999999999 } }, model: "grok-3-mini" },
+  { name: "Gemini API key", resolved: { provider: "google", baseUrl: "https://generativelanguage.googleapis.com/v1beta", credential: { kind: "apiKey", apiKey: secret } }, model: "gemini-2.5-flash" },
+];
+const frame = (value: unknown) => `data: ${JSON.stringify(value)}\r\n\r\n`;
+const e = (type: string, fields: Record<string, unknown> = {}) => ({ type, ...fields });
+const done = "data: [DONE]\r\n\r\n";
+function sse(source: string, chunkSize = 11, cancelled?: () => void) {
+  const bytes = new TextEncoder().encode(source);
+  let position = 0;
+  return new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (position >= bytes.length) { controller.close(); return; }
+      controller.enqueue(bytes.slice(position, position + chunkSize)); position += chunkSize;
+    },
+    cancel() { cancelled?.(); },
+  }), { headers: { "Content-Type": "text/event-stream" } });
+}
+const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "opaque-reasoning", summary: [{ type: "summary_text", text: "Plan" }] };
+const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "weather", arguments: '{"city":"Malmö"}' };
+function success(provider: string): string {
+  if (provider === "anthropic") return [
+    e("message_start", { message: { usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 3, cache_creation_input_tokens: 2 } } }),
+    e("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } }),
+    e("content_block_delta", { index: 0, delta: { type: "thinking_delta", thinking: "Plan" } }),
+    e("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "sig-" } }),
+    e("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "native" } }),
+    e("content_block_stop", { index: 0 }),
+    e("content_block_start", { index: 1, content_block: { type: "text", text: "" } }),
+    e("content_block_delta", { index: 1, delta: { type: "text_delta", text: "Hello " } }),
+    e("content_block_delta", { index: 1, delta: { type: "text_delta", text: "🌍" } }),
+    e("content_block_stop", { index: 1 }),
+    e("content_block_start", { index: 2, content_block: { type: "tool_use", id: "call_1", name: "weather", input: {} } }),
+    e("content_block_delta", { index: 2, delta: { type: "input_json_delta", partial_json: '{"city":' } }),
+    e("content_block_delta", { index: 2, delta: { type: "input_json_delta", partial_json: '"Malmö"}' } }),
+    e("content_block_stop", { index: 2 }),
+    e("message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }),
+    e("message_stop"),
+  ].map(frame).join("");
+  if (provider === "openai") return [
+    e("response.output_item.added", { output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [] } }),
+    e("response.reasoning_summary_text.delta", { output_index: 0, delta: "Plan" }),
+    e("response.output_item.done", { output_index: 0, item: reasoning }),
+    e("response.output_item.added", { output_index: 1, item: { type: "message", id: "msg_1", content: [] } }),
+    e("response.output_text.delta", { output_index: 1, content_index: 0, delta: "Hello " }),
+    e("response.output_text.delta", { output_index: 1, content_index: 0, delta: "🌍" }),
+    e("response.output_item.added", { output_index: 2, item: { ...call, arguments: "" } }),
+    e("response.function_call_arguments.delta", { output_index: 2, delta: '{"city":' }),
+    e("response.function_call_arguments.delta", { output_index: 2, delta: '"Malmö"}' }),
+    e("response.output_item.done", { output_index: 2, item: call }),
+    e("response.completed", { response: { status: "completed", usage: { input_tokens: 13, input_tokens_details: { cached_tokens: 3 }, output_tokens: 5 }, output: [reasoning, { type: "message", id: "msg_1", content: [{ type: "output_text", text: "Hello 🌍" }] }, call] } }),
+  ].map(frame).join("");
+  if (provider === "xai") return [
+    { choices: [{ index: 0, delta: { reasoning_content: "Plan" } }] },
+    { choices: [{ index: 0, delta: { content: "Hello " } }] },
+    { choices: [{ index: 0, delta: { content: "🌍", tool_calls: [{ index: 0, id: "call_1", function: { name: "weather", arguments: '{"city":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"Malmö"}' } }] }, finish_reason: "tool_calls" }] },
+    { choices: [], usage: { prompt_tokens: 13, prompt_tokens_details: { cached_tokens: 3 }, completion_tokens: 5 } },
+  ].map(frame).join("") + done;
+  return [
+    { candidates: [{ content: { parts: [{ text: "Plan", thought: true, thoughtSignature: "thought-sig" }] } }] },
+    { candidates: [{ content: { parts: [{ text: "Hello " }] } }] },
+    { candidates: [{ content: { parts: [{ text: "🌍" }, { functionCall: { id: "call_1", name: "weather", args: { city: "Malmö" } }, thoughtSignature: "tool-sig" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 13, cachedContentTokenCount: 3, candidatesTokenCount: 3, thoughtsTokenCount: 2 } },
+  ].map(frame).join("");
+}
+function minimal(provider: string, reason = "stop"): string {
+  if (provider === "anthropic") return [e("message_delta", { delta: { stop_reason: reason === "length" ? "max_tokens" : "end_turn" } }), e("message_stop")].map(frame).join("");
+  if (provider === "openai") return frame(e(reason === "length" ? "response.incomplete" : "response.completed", { response: { status: reason === "length" ? "incomplete" : "completed", ...(reason === "length" ? { incomplete_details: { reason: "max_output_tokens" } } : {}) } }));
+  if (provider === "xai") return frame({ choices: [{ index: 0, delta: {}, finish_reason: reason }] }) + done;
+  return frame({ candidates: [{ content: { parts: [] }, finishReason: reason === "length" ? "MAX_TOKENS" : "STOP" }] });
+}
+function fixture(variant = variants[0]!, source = success(variant.resolved.provider)) {
+  const snapshots: CloudAssistantMessage[] = [];
+  const requests: { url: string; headers: Headers; body: any; signal: AbortSignal | null | undefined; redirect: RequestRedirect | undefined }[] = [];
+  let response = () => sse(source);
+  const fetcher = (async (url, init) => {
+    requests.push({ url: String(url), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)), signal: init?.signal, redirect: init?.redirect });
+    return response();
+  }) as typeof fetch;
+  const controller = new AbortController();
+  const input: CloudCompletionInput = {
+    resolved: variant.resolved, model: variant.model, thinking: "high", system: "Be helpful", tools,
+    messages: [{ role: "user", content: "Weather?" }], signal: controller.signal, fetcher,
+    onDelta: async message => { snapshots.push(message); },
+  };
+  return { input, snapshots, requests, controller, response: (fn: () => Response) => { response = fn; }, run: () => streamCloudCompletion(input) };
+}
+
+for (const variant of variants) {
+  test(`${variant.name}: streams accumulated independent snapshots, tools, reasoning, usage and correct authenticated request`, async () => {
+    const f = fixture(variant);
+    const result = await f.run();
+    assert.equal(result.stopReason, "toolUse", result.errorMessage);
+    assert.equal(result.provider, variant.resolved.provider);
+    assert.equal(result.model, variant.model);
+    assert.ok(result.timestamp > 0);
+    assert.equal(result.content.filter(p => p.type === "text").map(p => p.text).join(""), "Hello 🌍");
+    assert.equal(result.content.filter(p => p.type === "thinking").map(p => p.thinking).join(""), "Plan");
+    assert.deepEqual(result.content.find(p => p.type === "toolCall"), { type: "toolCall", id: "call_1", name: "weather", arguments: { city: "Malmö" } });
+    assert.deepEqual(result.usage, { input: 10, output: 5, cacheRead: 3, cacheWrite: variant.resolved.provider === "anthropic" ? 2 : 0, totalTokens: variant.resolved.provider === "anthropic" ? 20 : 18 });
+    assert.ok(f.snapshots.length > 3);
+    assert.deepEqual(f.snapshots.at(-1), result);
+    const earlyText = f.snapshots.find(m => m.content.some(p => p.type === "text" && p.text === "Hello "));
+    assert.ok(earlyText, "progressive text, not just completed output");
+    assert.equal(earlyText.content.find(p => p.type === "text")?.text, "Hello ", "later deltas do not mutate prior snapshots");
+    f.snapshots.at(-1)!.content.length = 0;
+    assert.ok(result.content.length > 0, "return value does not alias callback data");
+    const request = f.requests[0]!;
+    assert.equal(request.signal, f.controller.signal);
+    assert.equal(request.redirect, "manual");
+    assert.equal(request.url.includes(secret), false);
+    assert.equal(JSON.stringify(request.body).includes(secret), false);
+    assert.equal(request.headers.get("accept"), "text/event-stream");
+    assert.equal(request.headers.get("content-type"), "application/json");
+    if (variant.resolved.provider === "anthropic") {
+      assert.equal(request.url, "https://api.anthropic.com/v1/messages");
+      assert.equal(request.headers.get("anthropic-version"), "2023-06-01");
+      assert.deepEqual(request.body.thinking, { type: "adaptive" });
+      assert.equal(request.body.tools[0].input_schema.type, "object");
+      if (variant.resolved.credential.kind === "apiKey") assert.equal(request.headers.get("x-api-key"), secret);
+      else { assert.equal(request.headers.get("authorization"), `Bearer ${secret}`); assert.match(request.headers.get("anthropic-beta")!, /oauth-2025-04-20/); assert.match(request.body.system[0].text, /Claude Code/); }
+    } else if (variant.resolved.provider === "openai") {
+      assert.equal(request.url, variant.resolved.credential.kind === "openai" ? variant.resolved.baseUrl : "https://api.openai.com/v1/responses");
+      assert.equal(request.headers.get("authorization"), `Bearer ${secret}`);
+      assert.equal(request.body.store, false);
+      assert.deepEqual(request.body.include, ["reasoning.encrypted_content"]);
+      assert.equal(request.body.tools[0].parameters.type, "object");
+      if (variant.resolved.credential.kind === "openai") { assert.equal(request.headers.get("chatgpt-account-id"), "acct-test"); assert.equal(request.body.max_output_tokens, undefined); }
+    } else if (variant.resolved.provider === "xai") {
+      assert.equal(request.url, "https://api.x.ai/v1/chat/completions");
+      assert.equal(request.headers.get("authorization"), `Bearer ${secret}`);
+      assert.equal(request.body.stream_options.include_usage, true);
+      assert.equal(request.body.reasoning_effort, "high");
+    } else {
+      assert.equal(request.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+      assert.equal(request.headers.get("x-goog-api-key"), secret);
+      assert.equal(request.body.tools[0].functionDeclarations[0].parameters.type, "object");
+    }
+  });
+
+  test(`${variant.name}: native reasoning and tool results survive serialized replay`, async () => {
+    const f = fixture(variant);
+    const assistant: CloudAssistantMessage = JSON.parse(JSON.stringify(await f.run()));
+    const next = fixture(variant, minimal(variant.resolved.provider));
+    next.input.messages = [{ role: "user", content: "Weather?" }, assistant, { role: "toolResult", toolCallId: "call_1", toolName: "weather", content: "sunny", isError: true }];
+    assert.equal((await next.run()).stopReason, "stop");
+    const body = next.requests[0]!.body;
+    if (variant.resolved.provider === "anthropic") {
+      const content = body.messages.find((m: any) => m.role === "assistant").content;
+      assert.deepEqual(content[0], { type: "thinking", thinking: "Plan", signature: "sig-native" });
+      assert.equal(body.messages.at(-1).content[0].tool_use_id, "call_1");
+      assert.equal(body.messages.at(-1).content[0].is_error, true);
+    } else if (variant.resolved.provider === "openai") {
+      assert.deepEqual(body.input.find((p: any) => p.type === "reasoning"), reasoning);
+      assert.equal(body.input.find((p: any) => p.type === "function_call").call_id, "call_1");
+      assert.deepEqual(body.input.at(-1), { type: "function_call_output", call_id: "call_1", output: "sunny" });
+    } else if (variant.resolved.provider === "xai") {
+      assert.equal(body.messages.find((p: any) => p.role === "assistant").reasoning_content, "Plan");
+      assert.equal(body.messages.at(-1).tool_call_id, "call_1");
+    } else {
+      const parts = body.contents.find((p: any) => p.role === "model").parts;
+      assert.equal(parts.find((p: any) => p.thought).thoughtSignature, "thought-sig");
+      assert.equal(parts.find((p: any) => p.functionCall).thoughtSignature, "tool-sig");
+      assert.deepEqual(body.contents.at(-1).parts[0].functionResponse, { name: "weather", id: "call_1", response: { error: "sunny" } });
+    }
+  });
+
+  test(`${variant.name}: abort after text preserves the partial accumulated message`, async () => {
+    const f = fixture(variant);
+    f.input.onDelta = message => {
+      if (message.content.some(p => p.type === "text" && p.text)) f.controller.abort();
+    };
+    const result = await f.run();
+    assert.equal(result.stopReason, "aborted");
+    assert.ok(result.content.some(p => p.type === "text" && p.text));
+  });
+
+  test(`${variant.name}: HTTP errors are terminal and redact upstream secrets`, async () => {
+    const f = fixture(variant);
+    f.response(() => new Response(secret, { status: 401 }));
+    const result = await f.run();
+    assert.equal(result.stopReason, "error");
+    assert.match(result.errorMessage!, /HTTP 401/);
+    assert.equal(JSON.stringify(f.snapshots).includes(secret), false);
+  });
+
+  test(`${variant.name}: malformed and truncated SSE fail closed`, async () => {
+    for (const source of ["data: {broken}\n\n", frame({ ignored: true }), ""]) {
+      const result = await fixture(variant, source).run();
+      assert.equal(result.stopReason, "error");
+    }
+  });
+
+  test(`${variant.name}: provider error events do not reflect bodies`, async () => {
+    const provider = variant.resolved.provider;
+    const source = frame(provider === "anthropic" || provider === "openai" ? { type: "error", error: { message: secret } } : { error: { message: secret } });
+    const result = await fixture(variant, source).run();
+    assert.equal(result.stopReason, "error");
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  });
+
+  test(`${variant.name}: length and normal stop map consistently`, async () => {
+    for (const reason of ["stop", "length"]) assert.equal((await fixture(variant, minimal(variant.resolved.provider, reason)).run()).stopReason, reason);
+  });
+
+  test(`${variant.name}: pre-abort performs no fetch and mid-read abort cancels promptly`, async () => {
+    const before = fixture(variant); before.controller.abort(secret);
+    assert.equal((await before.run()).stopReason, "aborted");
+    assert.equal(before.requests.length, 0);
+    const during = fixture(variant);
+    let cancelled = false;
+    during.response(() => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(": ready\n\n")); }, cancel() { cancelled = true; } })));
+    const running = during.run();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    during.controller.abort(secret);
+    const result = await running;
+    assert.equal(result.stopReason, "aborted");
+    assert.equal(cancelled, true);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  });
+}
+
+test("SSE handles UTF-8, split CRLF, comments, multiline data, lone CR and un-delimited final event", async () => {
+  const response = sse(': keepalive\r\nevent: token\r\ndata: {"text":\r\ndata: "🌍"}\r\n\r\ndata: last\r\rdata: eof', 1);
+  const events: unknown[] = [];
+  await readSSE(response.body!, new AbortController().signal, async event => { events.push(event); return false; });
+  assert.deepEqual(events, [{ event: "token", data: '{"text":\n"🌍"}' }, { event: "", data: "last" }, { event: "", data: "eof" }]);
+});
+
+test("terminal events cancel the stream instead of waiting for an upstream close", async () => {
+  let cancelled = false;
+  const f = fixture(variants[2]);
+  f.response(() => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(minimal("openai"))); }, cancel() { cancelled = true; } })));
+  assert.equal((await f.run()).stopReason, "stop");
+  assert.equal(cancelled, true);
+});
+
+test("abort during a stalled fetch returns promptly even if a fetch double ignores its signal", async () => {
+  const f = fixture();
+  f.input.fetcher = (() => new Promise<Response>(() => {})) as typeof fetch;
+  const result = f.run(); f.controller.abort();
+  assert.equal((await result).stopReason, "aborted");
+});
+
+test("network exceptions are redacted", async () => {
+  const f = fixture(); f.input.fetcher = (async () => { throw new Error(secret); }) as typeof fetch;
+  const result = await f.run();
+  assert.equal(result.stopReason, "error");
+  assert.equal(result.errorMessage, "Provider stream failed");
+});
+
+test("malformed final tool arguments cannot become an executable toolUse", async () => {
+  for (const variant of variants.filter(v => v.resolved.provider !== "google")) {
+    const source = success(variant.resolved.provider).replaceAll('\\"Malmö\\"}', '\\"Malmö\\"');
+    const result = await fixture(variant, source).run();
+    assert.equal(result.stopReason, "error", variant.name);
+  }
+});
+
+test("model changes omit provider-native reasoning signatures", async () => {
+  for (const variant of variants) {
+    const previous = await fixture(variant).run();
+    const f = fixture(variant, minimal(variant.resolved.provider));
+    f.input.model += "-other";
+    f.input.messages = [previous, { role: "toolResult", toolCallId: "call_1", toolName: "weather", content: "sunny" }];
+    await f.run();
+    const body = JSON.stringify(f.requests[0]!.body);
+    for (const signature of ["sig-native", "opaque-reasoning", "thought-sig", "tool-sig"]) assert.equal(body.includes(signature), false);
+  }
+});
+
+test("Anthropic redacted thinking is retained opaquely and replayed natively", async () => {
+  const source = [e("content_block_start", { index: 0, content_block: { type: "redacted_thinking", data: "opaque-redacted" } }), e("content_block_stop", { index: 0 }), e("message_stop")].map(frame).join("");
+  const first = await fixture(variants[0], source).run();
+  const second = fixture(variants[0], minimal("anthropic"));
+  second.input.messages = [first, { role: "user", content: "Continue" }];
+  await second.run();
+  assert.deepEqual(second.requests[0]!.body.messages[0].content, [{ type: "redacted_thinking", data: "opaque-redacted" }]);
+});
+
+test("multiple interleaved xAI tool calls maintain independent split argument buffers", async () => {
+  const source = [
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: "a", function: { name: "weather", arguments: '{"city":' } }, { index: 1, id: "b", function: { name: "weather", arguments: '{"city":' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 1, function: { arguments: '"B"}' } }, { index: 0, function: { arguments: '"A"}' } }] }, finish_reason: "tool_calls" }] },
+  ].map(frame).join("") + done;
+  const result = await fixture(variants[4], source).run();
+  assert.equal(result.stopReason, "toolUse");
+  assert.deepEqual(result.content.filter(p => p.type === "toolCall").map(p => [p.id, p.arguments]), [["a", { city: "A" }], ["b", { city: "B" }]]);
+});
+
+test("asynchronous onDelta is awaited and snapshots stay accumulated", async () => {
+  const f = fixture(variants[4]);
+  let pending = false, count = 0;
+  f.input.onDelta = async () => {
+    assert.equal(pending, false); pending = true;
+    await new Promise(resolve => setTimeout(resolve, 1));
+    count++; pending = false;
+  };
+  assert.equal((await f.run()).stopReason, "toolUse");
+  assert.ok(count >= 5);
+});
+
+test("non-object tool arguments and missing or duplicate identities fail closed", async () => {
+  for (const value of [null, [], "not an object", 42]) {
+    const nativeCall = { ...call, arguments: JSON.stringify(value) };
+    const source = frame(e("response.completed", { response: { status: "completed", output: [nativeCall] } }));
+    assert.equal((await fixture(variants[2], source).run()).stopReason, "error");
+    const google = frame({ candidates: [{ content: { parts: [{ functionCall: { name: "weather", args: value } }] }, finishReason: "STOP" }] });
+    assert.equal((await fixture(variants[6], google).run()).stopReason, "error");
+  }
+  for (const output of [[{ ...call, call_id: "" }], [{ ...call, name: "" }], [call, call]]) {
+    const source = frame(e("response.completed", { response: { status: "completed", output } }));
+    assert.equal((await fixture(variants[2], source).run()).stopReason, "error");
+  }
+});
+
+test("off thinking and tool-free prompts use supported provider settings", async () => {
+  for (const variant of variants) {
+    const f = fixture(variant, minimal(variant.resolved.provider));
+    f.input.thinking = "off"; f.input.tools = []; f.input.system = "";
+    assert.equal((await f.run()).stopReason, "stop");
+    const body = f.requests[0]!.body;
+    assert.equal(body.tools, undefined);
+    if (variant.resolved.provider === "anthropic") assert.equal(body.thinking, undefined);
+    if (variant.resolved.provider === "openai") assert.equal(body.reasoning.effort, variant.resolved.credential.kind === "openai" ? "low" : "none");
+    if (variant.resolved.provider === "xai") assert.equal(body.reasoning_effort, undefined);
+    if (variant.resolved.provider === "google") assert.equal(body.generationConfig.thinkingConfig.thinkingBudget, 0);
+  }
+});
+
+test("OpenAI non-reasoning models omit unsupported effort settings", async () => {
+  const f = fixture(variants[2], minimal("openai")); f.input.model = "gpt-4.1";
+  await f.run();
+  assert.equal(f.requests[0]!.body.reasoning, undefined);
+});
+
+test("Gemini signature-only chunks retain the signature on the preceding native tool part", async () => {
+  const source = [
+    { candidates: [{ content: { parts: [{ functionCall: { name: "weather", args: { city: "A" } } }] } }] },
+    { candidates: [{ content: { parts: [{ thoughtSignature: "late-signature" }] }, finishReason: "STOP" }] },
+  ].map(frame).join("");
+  const first = await fixture(variants[6], source).run();
+  assert.equal(first.stopReason, "toolUse");
+  const tool = first.content.find(p => p.type === "toolCall")!;
+  const next = fixture(variants[6], minimal("google"));
+  next.input.messages = [JSON.parse(JSON.stringify(first)), { role: "toolResult", toolCallId: tool.id, toolName: tool.name, content: "sunny" }];
+  await next.run();
+  const body = next.requests[0]!.body;
+  assert.equal(body.contents[0].parts[0].thoughtSignature, "late-signature");
+  assert.equal(body.contents[1].parts[0].functionResponse.id, undefined, "locally generated tool IDs are not sent as native Gemini IDs");
+});
+
+test("SSE rejects unbounded events and releases its reader", async () => {
+  let cancelled = false;
+  const source = "data: " + "x".repeat(4_194_305);
+  const response = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(source)); },
+    cancel() { cancelled = true; },
+  }));
+  await assert.rejects(readSSE(response.body!, new AbortController().signal, async () => false), /size limit/);
+  assert.equal(response.body!.locked, false);
+  assert.equal(cancelled, true);
+});
