@@ -66,8 +66,9 @@ final class AxoMobileLayerTests: XCTestCase {
     let start = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.35 : 0.65, dy: 0.45))
     let end = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.6 : 0.4, dy: 0.45))
     // Too short a way to settle there by distance; its momentum carries it on
-    // (`LayerStackGeometry.projected`).
-    start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(2400), thenHoldForDuration: 0)
+    // (`LayerStackGeometry.projected`). Give native event synthesis several touch samples
+    // rather than relying on a roughly two-frame 2400 pt/s gesture.
+    start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(1200), thenHoldForDuration: 0)
   }
 
   @MainActor
@@ -86,6 +87,7 @@ final class AxoMobileLayerTests: XCTestCase {
   @MainActor
   func testASwipeLeftPullsInTheChatInfoAndARightOneSendsItBack() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "2"])
+    XCTAssertTrue(waitFor(.conversation, in: app))
     flick(app, right: false)
     XCTAssertTrue(waitFor(.info, in: app), "the info comes in over the conversation")
     XCTAssertTrue(app.staticTexts["session-info-title"].label.hasSuffix("Fix the sidebar spacing"), "about the open chat")
