@@ -25,7 +25,7 @@ Base audited: `origin/main` at `5f63e8b1` (latest 30 commits), plus subsequent m
 
 ## Validation lanes
 
-- `swift test --package-path apple` (whole Apple package).
+- `swift test --package-path apple` (whole Apple package). Daemon interop requires `cargo build -p axod --bin axod --bin fake_pi` first, or explicit `AXOD_BINARY` / `AXO_TEST_FAKE_PI` paths to the unchanged fixture binaries. This suite uses isolated daemon state, never the running personal daemon.
 - `xcodegen generate --spec apple/project.yml --project apple`.
 - `xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`.
 - Exact clean integrated release commit: signed device graph via `tools/apple/build_mobile_app.py`; identity-preserving installation via `tools/apple/install_mobile.py` only after installed identity, provisioning and lock gates pass.

@@ -8,6 +8,14 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.131 (phone build 105; Mac app 399 and axod 143 unchanged)
+
+- Ask Axo on iPhone and iPad uses the account's always-online Axo Cloud host, even with no physical hosts online. Follow the same assistant across clients without removing older Mac conversations from history.
+- Connect OpenAI/ChatGPT, Anthropic/Claude, Grok/xAI or Gemini in native Settings → Providers, using device sign-in, browser-code sign-in or an API key as supported. Inspect redacted connection status, test/disconnect providers, and choose a default cloud model and thinking level.
+- Discover cloud models dynamically; missing provider setup has an inline Settings shortcut and refreshes automatically on return.
+- Show agent purpose and current progress in session rows, project lists and conversation headers. Keep active turns working through delayed Ready updates and stop superseded thinking animations from disturbing scroll-follow.
+- Scope this release to the mobile app and its bundled companion dependencies. Mac, daemon/CLI, Linux and Windows artifacts are not republished or restarted. These native changes need no Web/Worker deployment; device installation remains gated by identity, provisioning, locks and companion approvals.
+
 ## 0.130 (Mac app build 399, axod 143, phone build 104 unchanged)
 
 - Keep interactive RPC replies responsive while syncing large session catalogs: isolate replies from bounded bulk sync traffic, allow only one outstanding handshake, and discard unsent or partial messages when their request times out or is cancelled.
