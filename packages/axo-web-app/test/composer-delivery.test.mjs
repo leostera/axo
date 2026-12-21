@@ -107,6 +107,8 @@ test("initial session creation gates only Send and carries the next draft into t
   await page.getByRole("button", { name: "New chat", exact: true }).click();
   cloud.holdReplies(createMethod);
   await input.fill("create with this payload");
+  // The destination catalog loads asynchronously; submit only once Send is available.
+  await eventually(() => send.isEnabled());
   await input.press("Enter");
   await editableAndFocused(input, "");
   await page.keyboard.type("next draft during creation");
