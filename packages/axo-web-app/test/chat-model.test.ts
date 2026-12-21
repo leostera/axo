@@ -662,6 +662,7 @@ test("chat URLs name the open chat on its Mac, and unknown URLs start a new chat
 
 test("settings pages have their own URLs: Apps, each app, MCP servers and activity", () => {
   const pages: Array<[string, SettingsRoute]> = [
+    ["/app/settings/providers", { kind: "providers" }],
     ["/app/settings/apps", { kind: "apps" }],
     ["/app/settings/apps/gmail", { kind: "app", app: "gmail" }],
     ["/app/settings/apps/mcp", { kind: "servers" }],

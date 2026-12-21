@@ -1111,25 +1111,40 @@ export class BuiltinApps {
     };
   }
 
-  /**
-   * One account's current grant, renewed first if it is about to expire or `force`. One
-   * renewal runs per account; it names the generation it renews, and lands only if that is
-   * still current.
-   */
+  /** Worker-internal reuse: retain one refresh-token owner instead of copying rotating grants. */
+  async resolveChatGPT(account: string): Promise<OpenAIGrant | null> {
+    account = account.toLowerCase();
+    if (!await this.grant("chatgpt", account, false)) return null;
+    // A renewal changes the seal. Read its persisted result, not the pre-renewal snapshot.
+    const row = this.row("chatgpt", account);
+    if (!row?.grant_sealed) return null;
+    const grant = await this.unsealGrant(row.grant_sealed);
+    return grant && isOpenAI(grant) && this.sameGrant(row) ? grant : null;
+  }
+
+  /** Deleting and reconnecting an account can reuse its generation, but not its seal. */
+  private sameGrant(row: Row): boolean {
+    const current = this.row(row.app, row.account);
+    return current?.grant_generation === row.grant_generation && current.grant_sealed === row.grant_sealed;
+  }
+
+  /** One renewal per exact persisted revision; a replaced revision can never land or be dropped. */
   private async grant(app: AppName, account: string, force: boolean): Promise<Grant | null> {
     const row = this.row(app, account);
     if (!row?.grant_sealed) return null;
-    const grant = await this.unsealGrant(row.grant_sealed);
-    if (!grant) return null;
+    const expectedSeal = row.grant_sealed;
+    const grant = await this.unsealGrant(expectedSeal);
+    if (!grant || !this.sameGrant(row)) return null;
     const due = force || (grant.expiresAt !== null && grant.expiresAt - this.now() < EXPIRY_MARGIN_MS);
     if (!due) return grant;
     const client = isOpenAI(grant) ? null : await this.client(providerOf(grant));
+    if (!this.sameGrant(row)) return null;
     if (!grant.refreshToken || (!client && !isOpenAI(grant))) {
-      this.dropGrant(app, account, row.grant_generation, "the grant expired and cannot be renewed");
+      this.dropGrant(app, account, row.grant_generation, "the grant expired and cannot be renewed", expectedSeal);
       return null;
     }
     const generation = row.grant_generation;
-    const key = `${app}\0${account}#${generation}`;
+    const key = `${app}\0${account}#${generation}\0${expectedSeal}`;
     const running = this.refreshing.get(key);
     if (running) return running;
     const provider = isOpenAI(grant) ? null : OAUTH_PROVIDER_CONFIGS[providerOf(grant)];
@@ -1143,12 +1158,12 @@ export class BuiltinApps {
         const renewed = isOpenAI(grant)
           ? await refreshOpenAIGrant(grant, this.deps.fetcher, this.now())
           : await refreshGrant(provider!, client!, grant, this.deps.fetcher, this.now());
-        const landed = this.deps.sql.exec("UPDATE app_accounts SET grant_sealed = ? WHERE app = ? AND account = ? AND grant_generation = ?",
-          await this.seal(renewed), app, account, generation).rowsWritten > 0;
+        const landed = this.deps.sql.exec("UPDATE app_accounts SET grant_sealed = ? WHERE app = ? AND account = ? AND grant_generation = ? AND grant_sealed = ?",
+          await this.seal(renewed), app, account, generation, expectedSeal).rowsWritten > 0;
         return landed ? renewed : null;
       } catch (error) {
-        if (error instanceof GrantRefused) this.dropGrant(app, account, generation, provider ? `${title} refused to renew the grant` : "OpenAI refused to renew the sign-in");
-        else if (rotates) this.dropGrant(app, account, generation, "renewing the sign-in got no answer");
+        if (error instanceof GrantRefused) this.dropGrant(app, account, generation, provider ? `${title} refused to renew the grant` : "OpenAI refused to renew the sign-in", expectedSeal);
+        else if (rotates) this.dropGrant(app, account, generation, "renewing the sign-in got no answer", expectedSeal);
         else throw new Error("renewing the grant got no answer; try again");
         return null;
       } finally {
@@ -1160,7 +1175,11 @@ export class BuiltinApps {
   }
 
   /** The account stays listed, needing sign-in, so the person sees which one to sign in to again. */
-  private dropGrant(app: AppName, account: string, generation: number, reason: string): void {
+  private dropGrant(app: AppName, account: string, generation: number, reason: string, expectedSeal?: string): void {
+    if (expectedSeal !== undefined) {
+      this.deps.sql.exec("UPDATE app_accounts SET grant_sealed = NULL, last_error = ? WHERE app = ? AND account = ? AND grant_generation = ? AND grant_sealed = ?", reason, app, account, generation, expectedSeal);
+      return;
+    }
     this.deps.sql.exec("UPDATE app_accounts SET grant_sealed = NULL, last_error = ? WHERE app = ? AND account = ? AND grant_generation = ?", reason, app, account, generation);
   }
 

@@ -68,11 +68,12 @@ export function routePath(base: string, hostId: string | null, selection: Select
  * `<base>/settings/apps/mcp/<server>` a known MCP server (servers.ts), `<base>/settings/apps/activity` everything Sessions used. `<base>/apps`, where sign-ins
  * used to come back, is Apps.
  */
-export type SettingsRoute = { kind: "apps" } | { kind: "app"; app: string } | { kind: "servers" } | { kind: "server"; server: string } | { kind: "activity" };
+export type SettingsRoute = { kind: "providers" } | { kind: "apps" } | { kind: "app"; app: string } | { kind: "servers" } | { kind: "server"; server: string } | { kind: "activity" };
 
 export function parseSettingsRoute(base: string, pathname: string): SettingsRoute | null {
   if (!pathname.startsWith(`${base}/`)) return null;
   const rest = pathname.slice(base.length).replace(/\/+$/, "");
+  if (rest === "/settings/providers") return { kind: "providers" };
   if (rest === "/settings" || rest === "/settings/apps" || rest === "/apps") return { kind: "apps" };
   const server = /^\/settings\/apps\/mcp\/([a-z][a-z0-9-]{0,47})$/.exec(rest)?.[1];
   if (server) return { kind: "server", server };
@@ -86,6 +87,7 @@ export function parseSettingsRoute(base: string, pathname: string): SettingsRout
 export function settingsPath(base: string, route: SettingsRoute): string {
   const apps = `${base}/settings/apps`;
   switch (route.kind) {
+    case "providers": return `${base}/settings/providers`;
     case "apps": return apps;
     case "app": return `${apps}/${encodeURIComponent(route.app)}`;
     case "servers": return `${apps}/mcp`;

@@ -1,5 +1,7 @@
 import type { SessionContext, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
 import { SessionContexts } from "../session-context";
+import { CloudProviders, type ResolvedCloudProvider } from "../cloud-providers";
+import { cloudProviderIdSchema, type CloudProviderId, type CloudProviderRequest, type CloudProviderResult } from "@axo/protocol";
 import { AssistantStore, type AssistantOutcome } from "../assistant-store";
 import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
 import { BranchStore, sameSession, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
@@ -771,6 +773,32 @@ export class AxoAccountManager extends DurableObject<Env> {
     const apps = this.apps();
     if (!apps) return { error: { code: -32002, message: "Stale host" } };
     return apps.call(call);
+  }
+
+  // Cloud provider credentials belong to this account, not a host or a browser.
+  private cloudProvidersState: CloudProviders | null = null;
+  private cloudProviders(): CloudProviders {
+    if (this.cloudProvidersState) return this.cloudProvidersState;
+    const accountId = this.accountId();
+    const keys = Keyring.parse(this.env as KeyEnvironment);
+    if (!accountId || !keys) throw new Error("Cloud providers are unavailable");
+    return this.cloudProvidersState = new CloudProviders({
+      sql: this.ctx.storage.sql, keys, accountId,
+      fetcher: (input, init) => fetch(input, init),
+      waitUntil: promise => this.ctx.waitUntil(promise),
+      existingChatGPT: () => this.requireApps().apps.accounts("chatgpt").find(a => a.state === "ready")?.account ?? null,
+      resolveChatGPT: account => this.requireApps().apps.resolveChatGPT(account),
+    });
+  }
+
+  async cloudProviderRequest(request: CloudProviderRequest): Promise<CloudProviderResult> {
+    return this.cloudProviders().request(request);
+  }
+
+  /** Worker-internal only. Never add to ClientDO, HTTP, Apps or MCP dispatch. */
+  async resolveCloudProvider(provider?: CloudProviderId): Promise<ResolvedCloudProvider | null> {
+    if (provider !== undefined) cloudProviderIdSchema.parse(provider);
+    return this.cloudProviders().resolve(provider);
   }
 
   // ─── Apps on the web (RFD0016, Apps page) ──────────────────────

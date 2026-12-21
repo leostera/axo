@@ -13,6 +13,7 @@ import { readWidget } from "../assets/widgets";
 import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
+import { serveCloudProviders } from "./cloud-providers";
 import {
   exchangeOAuthToken,
   registerOAuthClient,
@@ -262,6 +263,10 @@ app.all("/api/v1/account/shares", context =>
 );
 app.all("/api/v1/account/shares/:share/delete", context =>
   deleteAccountShare(context.req.raw, context.env, authExports((context.executionCtx as ExecutionContext).exports), context.req.param("share")),
+);
+
+app.all("/api/v1/account/providers", context =>
+  serveCloudProviders(context.req.raw, context.env, authExports((context.executionCtx as ExecutionContext).exports), context.executionCtx as ExecutionContext),
 );
 
 // Apps (RFD0016): the Apps page, and the browser side of a third-party sign-in.
