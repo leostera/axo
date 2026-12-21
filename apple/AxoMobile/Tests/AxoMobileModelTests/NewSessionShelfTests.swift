@@ -195,6 +195,25 @@ final class NewSessionShelfTests: XCTestCase {
     XCTAssertEqual(phone.modelChoice(for: try XCTUnwrap(phone.selection))?.thinkingLevel, .off)
   }
 
+  func testProjectThinkingCanBeManuallyOverriddenUsingFreshHostCatalog() async throws {
+    let project = AccountProject(name: "Work")
+    let world = try await world([Mac("Studio", online: true)], projects: [project])
+    let phone = world.workbench!
+    defer { phone.stop() }
+    let intended = DraftModelChoice(projectModel: PiModelRef(provider: model.provider, id: model.id, name: model.name),
+      thinkingLevel: .high)
+    phone.composer.projectDefaultModel = { _, _ in .init(agent: .pi, choice: intended) }
+    phone.beginNewChat(in: project.id)
+    let loading = Task { await phone.current?.loadDraftModels() }
+    let channel = try await world.transport.channel()
+    let request = try await channel.nextRequest("axo.remote.agents.models")
+    channel.reply(to: request.id, result: #"{"models":[{"provider":"anthropic:personal","id":"reasoner","name":"Reasoner","thinkingLevels":["off","high"]}]}"#)
+    await loading.value
+    phone.chooseModel(intended.model, thinkingLevel: .off, for: try XCTUnwrap(phone.selection))
+    XCTAssertEqual(phone.modelChoice(for: try XCTUnwrap(phone.selection))?.thinkingLevel, .off)
+    XCTAssertEqual(phone.modelChoice(for: try XCTUnwrap(phone.selection))?.model.thinkingLevels, [.off, .high])
+  }
+
   func testCoordinatorDefaultsAreSelectedSeparatelyAndAssistantIgnoresProjectDefaults() async throws {
     let mac = Mac("Studio", online: true)
     let project = AccountProject(name: "Work")

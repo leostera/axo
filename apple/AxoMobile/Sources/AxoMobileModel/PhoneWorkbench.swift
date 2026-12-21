@@ -233,6 +233,12 @@ public final class PhoneWorkbench {
     guard !isSending, selection == destination, let current,
       destination.session != nil || agent == nil || agent == newChatAgent else { return }
     guard destination.session != nil || newChatAgent != .claudeCode || model == nil else { return }
+    // Project defaults contain identity, not the catalog's advertised thinking levels.
+    let models = destination.session.map { current.chat($0).models }
+      ?? (current.draftModelsAgent == newChatAgent ? current.draftModels : nil)
+    let model = model.map { intent in
+      models?.first { $0.provider == intent.provider && $0.id == intent.id } ?? intent
+    }
     let choice = model.flatMap { DraftModelChoice(model: $0, thinkingLevel: thinkingLevel) }
     guard model == nil || choice != nil else { return }
     if destination.session != nil {
