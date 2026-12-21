@@ -8,6 +8,12 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.129 (Mac app build 398, axod 142, phone build 104 unchanged)
+
+- Lazily spawn companion terminal PTYs in `axo-server` on first authorized attach/input instead of eagerly allocating OS PTYs for every restored or created session, preventing macOS 511-PTY exhaustion (`kern.tty.ptmx_max`), and safely reap unattached idle shells with no foreground command or child processes back to dormant.
+- Added MCP & WebSocket safety guards in `axo-api-worker`: reject archiving/erasing live project coordinators across MCP (`agents_delete`, `sessions_delete`) and HostDO RPC paths, add validated `projectId` filtering to fleet `agents_list` (and precondition to `agents_delete`), and strictly reject unknown tool arguments and invalid status/cursor values (already live on `axo.leostera.dev` at `1a649563`).
+- Mac app (build 398), `axod`/`axo` CLI (build 142), and headless Linux (`starbase_2`) are updated; iPhone/iPad/Watch (`phone` build 104), `axo.leostera.dev` web/API/relay (already live at `1a649563`), and Windows (`starbase_3`) are unchanged and not republished.
+
 ## 0.128 (Mac app build 397, phone build 104, axod 141 unchanged)
 
 - Added Erlang/OTP-style agent supervision across `axo-api-worker`, `mcp/managed-agents`, and mobile coordinator role prompts (`agents_supervise`, `agents_unsupervise`, `agents_supervisions`, and `supervisor` on `agents_create` with automatic `[Supervision: completed|blocked|failed]` follow-ups).
