@@ -1,7 +1,7 @@
 /**
  * Runs the transport-agnostic `dev.leostera.mcp/managed-agents` conformance suite against
  * the independent Cloudflare Worker / Web-Standards Streamable HTTP reference server
- * (`reference-worker/server.ts`), proving a second independent implementation passes 13/13.
+ * (`reference-worker/server.ts`), including draft metadata creation, updates, and clears.
  */
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -18,7 +18,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-test("independent Worker-hosted reference server passes all 13/13 conformance scenarios over HTTP", async () => {
+test("independent Worker-hosted reference server passes all draft conformance scenarios over HTTP", async () => {
   const worker = createWorkerServer();
 
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -83,7 +83,8 @@ test("independent Worker-hosted reference server passes all 13/13 conformance sc
       0,
       `unexpected skips:\n${JSON.stringify(result.results.filter((r) => r.status === "skipped"), null, 2)}`,
     );
-    assert.ok(result.passed >= 13, `expected >= 13 passed scenarios, got ${result.passed}`);
+    assert.ok(result.passed >= 14, `expected >= 14 passed scenarios, got ${result.passed}`);
+    assert.equal(result.results.find((r) => r.name === "agents-metadata-create-update-and-clear")?.status, "passed");
 
     // Also verify claude-code delivery enforcement on this second server.
     const created = (await primary.callToolOk("agents_create", {

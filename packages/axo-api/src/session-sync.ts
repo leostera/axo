@@ -82,10 +82,12 @@ export const workspaceStateSchema = z.object({
 }).strict();
 export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
 
-/** What a client lists a Session by. The host owns it and raises its version on every change. */
+/** What a client lists a Session by. The host versions its fields; purpose/statusText are cloud-owned overlays. */
 export const sessionMetadataSchema = z.object({
   name: z.string().min(1).max(80).nullable(),
   emoji: emoji.nullable(),
+  purpose: z.string().trim().min(1).max(200).optional(),
+  statusText: z.string().trim().min(1).max(200).optional(),
   /** The last component of the Session's folder (RFD0038). */
   folderName: z.string().min(1).max(255).nullable(),
   hasAgent: z.boolean(),

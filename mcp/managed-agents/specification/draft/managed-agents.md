@@ -6,7 +6,7 @@ Revision:   draft
 Status:     Draft. Unofficial: not an MCP project extension, not endorsed by MCP maintainers.
 Requires:   MCP 2026-07-28 or later
 Optional:   io.modelcontextprotocol/tasks
-Updated:    2026-12-10
+Updated:    2026-12-21
 ```
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 and RFC 8174 when, and only when, they appear in all capitals.
@@ -106,6 +106,8 @@ All times are RFC 3339 strings in UTC. All ids are opaque strings of 1 to 128 ch
 interface Agent {
   id: string;
   name: string;               // 1–80 characters
+  purpose?: string;           // why the agent exists; trimmed, 1–200 characters
+  statusText?: string;        // current activity; trimmed, 1–200 characters
   harness: string;            // a declared harness id
   model?: string;
   status: AgentStatus;
@@ -124,6 +126,8 @@ type AgentStatus =
   | "unavailable"      // cannot run turns now; may recover
   | "archived";        // stopped for good; history retained (§5.8)
 ```
+
+`purpose` describes the agent's enduring goal; `statusText` describes its current activity in human-readable text. Neither field replaces the machine-readable `status`, changes instructions, nor grants authority. Servers MUST trim leading and trailing whitespace before enforcing the 1–200 character limit, reject empty or whitespace-only values, and omit unset fields (not return `null`). Both fields are optional at creation and on older agents. Controllers MUST NOT infer lifecycle state from `statusText`.
 
 ### 4.2 Submission
 
@@ -209,6 +213,8 @@ Creates an agent and answers once it exists and can be addressed. The agent MAY 
 | `idempotencyKey` | string, REQUIRED | §7. 8 to 128 characters, at least 96 bits of randomness. |
 | `harness` | string, REQUIRED | A declared harness id. |
 | `name` | string | 1–80 characters. Default chosen by the server. |
+| `purpose` | string | Why the agent exists; trimmed, nonempty, at most 200 characters (§4.1). |
+| `statusText` | string | Current activity; trimmed, nonempty, at most 200 characters (§4.1). |
 | `model` | string | One of the harness's `models`, when it lists any. |
 | `instructions` | string | Added to the agent's system prompt, only for harnesses declaring `instructions: true`. At most 100,000 characters. |
 | `workspace` | string | Where the agent works. With `workspaces: "path"`, an absolute path on the server's machine; with `"named"`, a name the server defines. |
@@ -216,6 +222,21 @@ Creates an agent and answers once it exists and can be addressed. The agent MAY 
 Output: `{ "agent": Agent, "created": boolean }`. `created` is `false` when the `idempotencyKey` was already used for the same request (§7).
 
 A server MUST reject, rather than ignore, a `model`, `instructions` or `workspace` it does not support for that harness, with `unsupported`.
+
+### 5.3.1 `agents_update`
+
+Updates descriptive metadata without submitting work or changing the agent's lifecycle state, harness, model, workspace, instructions, history, or authority.
+
+| Input | Type | |
+| --- | --- | --- |
+| `agentId` | string, REQUIRED | An agent the principal may control (§10.1). |
+| `name` | string | 1–80 characters; cannot be cleared. |
+| `purpose` | string or `null` | Trimmed, nonempty, at most 200 characters; `null` clears it. |
+| `statusText` | string or `null` | Trimmed, nonempty, at most 200 characters; `null` clears it. |
+
+At least one of `name`, `purpose`, or `statusText` MUST be supplied. Unknown input fields MUST be rejected, not silently ignored. Omitted fields MUST remain unchanged. The server MUST validate the entire request before applying any change, persist the supplied changes atomically, and update `updatedAt` without changing `lastActivityAt`. Repeating the same update is safe. Metadata can be updated even when the agent is busy, unavailable, or archived; this MUST NOT resume or interrupt it.
+
+Output: `{ "agent": Agent }`, the resulting agent. An unknown agent or one outside the principal's authority is answered as `unknownAgent`.
 
 ### 5.4 `agents_prompt`
 
@@ -430,6 +451,7 @@ A failed tool call returns `isError: true` and `structuredContent`:
 | Limit | Value |
 | --- | --- |
 | `name` | 1–80 characters |
+| `purpose`, `statusText` | 1–200 characters after trimming; optional, nonempty when present |
 | `text` of a submission | 1–100,000 characters |
 | `instructions` | at most 100,000 characters |
 | Queued submissions per agent | a server holds at least 8 and MAY refuse more than 32 |

@@ -72,6 +72,8 @@ export interface Session {
   readonly sessionId: string;
   readonly name: string | null;
   readonly emoji: string | null;
+  readonly purpose?: string;
+  readonly statusText?: string;
   /** The last component of its folder on the Mac; never the path (RFD0038). */
   readonly folderName: string | null;
   readonly hasAgent: boolean;
@@ -1454,6 +1456,7 @@ export class ChatWorkbench {
     if (!previous) return true;
     const isSelected = this.selection?.kind === "chat" && this.selection.sessionId === next.sessionId;
     return previous.name !== next.name || previous.emoji !== next.emoji || previous.folderName !== next.folderName
+      || previous.purpose !== next.purpose || previous.statusText !== next.statusText
       || previous.hasAgent !== next.hasAgent || previous.agent !== next.agent
       || previous.createdAt !== next.createdAt || (isSelected && previous.lastMessageAt !== next.lastMessageAt)
       || previous.archived !== next.archived

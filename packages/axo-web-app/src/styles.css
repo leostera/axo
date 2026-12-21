@@ -556,6 +556,19 @@ button:disabled { cursor: default; }
   .chat-row-name { padding-right: 30px; }
 }
 .chat-row-name.unseen { font-weight: 600; }
+/* Human context stays quiet and one line tall, without taking the activity marker's slot. */
+.session-details {
+  display: flex; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%;
+  color: var(--secondary); font-size: 11px; line-height: 14px; font-weight: 400;
+}
+.session-details > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.session-details > span + span { border-left: 1px solid var(--separator); padding-left: 6px; }
+.conversation-title .session-details { justify-content: center; }
+.conversation-project + .conversation-title .session-details { justify-content: flex-start; }
+.chat-row-name:has(.session-details) { line-height: 16px; }
+@media (min-width: 900px) {
+  .conversation-title .session-details { justify-content: flex-start; }
+}
 .chat-show-more { display: flex; flex: none; align-items: center; gap: 4px; text-decoration: none; width: 100%; height: var(--chat-row-height); padding: 0 10px; border: 0; border-radius: 10px; background: none; color: var(--secondary); font-size: 13px; text-align: left; }
 .chat-show-more:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .context-menu { position: fixed; inset: auto; margin: 0; color: var(--text); max-height: calc(100dvh - 16px); min-width: 182px; padding: 5px; border: 0.5px solid var(--separator); border-radius: 12px;

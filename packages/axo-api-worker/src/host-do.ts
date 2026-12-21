@@ -83,6 +83,7 @@ import {
 import { addColumns, migrate, type SchemaStep } from "./schema";
 import { DIRECT_CLIENT_ROLE, HostClients, isDirectClient } from "./host-clients";
 import { withoutWorkspace } from "./stored-metadata";
+import { ManagedAgentMetadata } from "./mcp/agent-metadata";
 import { PI3_FORMAT, type ClientRecord } from "@axo/protocol";
 import { z } from "zod";
 
@@ -281,6 +282,7 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
     sql.exec(`CREATE TABLE IF NOT EXISTS supervision_dispatched (
       dedup_key TEXT PRIMARY KEY, dispatched_at INTEGER NOT NULL)`);
   },
+  ManagedAgentMetadata.migrate,
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -362,10 +364,14 @@ export class AxoHostDO extends AxoHostRelay {
   private readonly queues: SessionQueues;
   private readonly history: ElicitationHistoryStore;
   private readonly branches: SessionBranches;
+  private readonly agentMetadata: ManagedAgentMetadata;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     migrate(ctx.storage, HOST_SCHEMA);
+    this.agentMetadata = new ManagedAgentMetadata(ctx.storage.sql,
+      () => ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray().map(row => this.clientSession(row)),
+      sessionId => this.queueSession(sessionId));
     this.history = new ElicitationHistoryStore(ctx.storage.sql, resolved =>
       this.queue({ kind: "elicitationResolved", resolved }, true));
     this.loadActivity();
@@ -1180,6 +1186,19 @@ export class AxoHostDO extends AxoHostRelay {
    * with no retry: callers retry with their idempotency `requestId` when `retry: "unknown"`.
    */
   async mcpCall(input: {
+    accountId: string;
+    clientId: string;
+    frame: unknown;
+    deadlineMs: number;
+    access?: "all" | "owned";
+  }): Promise<HostCommandOutcome> {
+    const identity = this.identity();
+    if (!identity || identity.account_id !== input.accountId)
+      return { error: { code: -32005, message: "Host unavailable; nothing sent" } };
+    return this.agentMetadata.call(input, this.presence().online, forwarded => this.forwardMcpCall(forwarded));
+  }
+
+  private async forwardMcpCall(input: {
     accountId: string;
     clientId: string;
     frame: unknown;
@@ -2190,7 +2209,8 @@ export class AxoHostDO extends AxoHostRelay {
   // ─── Helpers ───────────────────────────────────────────────────────────────
 
   private clientSession(row: IndexRow): ClientSession {
-    const metadata = sessionMetadataSchema.parse(JSON.parse(row.metadata_json));
+    const { purpose: _purpose, statusText: _statusText, ...hostMetadata } = sessionMetadataSchema.parse(JSON.parse(row.metadata_json));
+    const metadata = { ...hostMetadata, ...this.agentMetadata.fields(row.session_id) };
     return {
       hostId: this.identity()!.host_id,
       sessionId: row.session_id,

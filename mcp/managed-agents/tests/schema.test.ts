@@ -4,7 +4,13 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  AgentSchema,
+  AgentsCreateInputSchema,
+  AgentsUpdateInputSchema,
+  AgentsUpdateOutputSchema,
   buildJsonSchema,
+  CORE_TOOL_NAMES,
+  LIMITS,
   ErrorResultSchema,
   ExtensionSettingsSchema,
   EXTENSION_ID,
@@ -43,6 +49,83 @@ test("JSON Schema bundle defines every reserved tool input and output", () => {
     "ErrorResult",
   ]) {
     assert.ok(bundle.$defs[core], `missing $defs["${core}"]`);
+  }
+});
+
+const AGENT = {
+  id: "agent-1",
+  name: "Builder",
+  harness: "pi",
+  status: "idle",
+  createdAt: "2026-12-21T00:00:00Z",
+  updatedAt: "2026-12-21T00:00:00Z",
+};
+const CREATE = { idempotencyKey: "create-metadata-1", harness: "pi" };
+
+for (const field of ["purpose", "statusText"] as const) {
+  test(`${field} is optional, trimmed, nonempty, and bounded on agents, creates, and updates`, () => {
+    assert.equal(LIMITS[`${field}MinLength`], 1);
+    assert.equal(LIMITS[`${field}MaxLength`], 200);
+    for (const [schema, base] of [
+      [AgentSchema, AGENT],
+      [AgentsCreateInputSchema, CREATE],
+      [AgentsUpdateInputSchema, { agentId: "agent-1", name: "Builder" }],
+    ] as const) {
+      assert.ok(schema.safeParse(base).success);
+      for (const value of ["x", "x".repeat(200), " \n\t  Keep building  \t", `  ${"x".repeat(200)}  `]) {
+        const parsed = schema.parse({ ...base, [field]: value }) as Record<string, unknown>;
+        assert.equal(parsed[field], value.trim());
+      }
+      for (const value of ["", "  \n\t\r ", "x".repeat(201), 1, true, {}, []]) {
+        assert.equal(schema.safeParse({ ...base, [field]: value }).success, false, `${field}: ${JSON.stringify(value)}`);
+      }
+    }
+    assert.equal(AgentSchema.safeParse({ ...AGENT, [field]: null }).success, false);
+    assert.equal(AgentsCreateInputSchema.safeParse({ ...CREATE, [field]: null }).success, false);
+    assert.deepEqual(AgentsUpdateInputSchema.parse({ agentId: "agent-1", [field]: null }), {
+      agentId: "agent-1", [field]: null,
+    });
+    assert.equal(AgentsUpdateInputSchema.safeParse({ agentId: "agent-1", [field]: undefined }).success, false);
+  });
+}
+
+test("agents_update requires a change, rejects unknown fields, and returns an Agent", () => {
+  assert.ok(CORE_TOOL_NAMES.includes("agents_update"));
+  assert.equal(TOOLS.agents_update.readOnly, false);
+  assert.equal(TOOLS.agents_update.destructive, false);
+  for (const input of [{}, { agentId: "agent-1" }, { agentId: "" }, { agentId: "bad/id", name: "Builder" }]) {
+    assert.equal(AgentsUpdateInputSchema.safeParse(input).success, false);
+  }
+  for (const name of [null, "", "x".repeat(81), 1]) {
+    assert.equal(AgentsUpdateInputSchema.safeParse({ agentId: "agent-1", name }).success, false);
+  }
+  for (const name of ["x", "x".repeat(80)]) {
+    assert.equal(AgentsUpdateInputSchema.parse({ agentId: "agent-1", name }).name, name);
+  }
+  for (const field of ["status", "harness", "model", "workspace", "instructions", "projectId", "emoji", "_meta", "typo"]) {
+    assert.equal(AgentsUpdateInputSchema.safeParse({ agentId: "agent-1", purpose: null, [field]: "no" }).success, false);
+  }
+  assert.deepEqual(AgentsUpdateInputSchema.parse({ agentId: "agent-1", name: "New", purpose: null, statusText: "  Testing  " }), {
+    agentId: "agent-1", name: "New", purpose: null, statusText: "Testing",
+  });
+  AgentsUpdateOutputSchema.parse({ agent: AGENT });
+  assert.equal(AgentsUpdateOutputSchema.safeParse({}).success, false);
+  assert.equal(AgentsUpdateOutputSchema.safeParse({ agent: { ...AGENT, statusText: null } }).success, false);
+});
+
+test("generated update JSON Schema preserves strictness, change requirement, nullable clears, and text bounds", () => {
+  const { $defs: defs } = buildJsonSchema() as { $defs: Record<string, any> };
+  const update = defs["agents_update.input"];
+  assert.equal(update.additionalProperties, false);
+  assert.deepEqual(update.required, ["agentId"]);
+  assert.deepEqual(update.anyOf, [{ required: ["name"] }, { required: ["purpose"] }, { required: ["statusText"] }]);
+  for (const field of ["purpose", "statusText"]) {
+    const text = { type: "string", minLength: 1, maxLength: 200, pattern: "\\S" };
+    assert.deepEqual(update.properties[field], { anyOf: [text, { type: "null" }] });
+    assert.deepEqual(defs.Agent.properties[field], text);
+    assert.deepEqual(defs["agents_create.input"].properties[field], text);
+    assert.ok(!defs.Agent.required.includes(field));
+    assert.ok(!defs["agents_create.input"].required.includes(field));
   }
 });
 

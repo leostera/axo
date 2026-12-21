@@ -1,4 +1,5 @@
 import type { ProjectModel } from "@axo/protocol";
+import { agentTextProperty } from "../mcp/agent-metadata";
 import { hostIdSchema } from "@axo/protocol/v1";
 import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
@@ -117,7 +118,8 @@ const VALID_AGENT_STATUSES = new Set([
 const PER_HOST_MANAGED_AGENT_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   agents_list: new Set(["status", "limit", "cursor"]),
   agents_get: new Set(["agentId"]),
-  agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "sessionId", "model", "instructions", "workspace"]),
+  agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "purpose", "statusText", "sessionId", "model", "instructions", "workspace"]),
+  agents_update: new Set(["agentId", "name", "emoji", "purpose", "statusText"]),
   agents_prompt: new Set(["agentId", "requestId", "text", "delivery"]),
   agents_submission: new Set(["agentId", "submissionId", "waitMs"]),
   agents_history: new Set(["agentId", "from", "cursor", "limit", "format"]),
@@ -213,7 +215,7 @@ type ResolvedHost = {
  * Mounts every machine on the authenticated Axo account behind a single
  * `dev.leostera.mcp/managed-agents` + `io.modelcontextprotocol/tasks` endpoint:
  * - `hosts_list` lists every machine on the account and its `file://<host>/` workspace prefix.
- * - `agents_list` & `tasks/list` fan out across all online machines.
+ * - `agents_list` includes cached offline agents; `tasks/list` fans out across online machines.
  * - `agents_create` routes via `workspace: "file://<host>/<path>"` (also accepts
  *   `file://<host>:/<path>` or `<host>:/<path>`), defaulting to the most recently active online
  *   managed-agents machine when no host is encoded in `workspace`.
@@ -310,12 +312,14 @@ export async function serveAccountManagedAgentsMcp(
           ? `Axo managed-agents MCP server. ${hostHint} ` +
             "Call hosts_list to see machines on this account. Pass workspace as file://<host>/<path> in agents_create to target a specific machine. " +
             "Pass supervisor: \"<host>:<sessionId>\" in agents_create (or call agents_supervise) to receive automatic [Supervision: completed|blocked|failed] signals without polling loops. " +
+            "Use agents_update to keep your name/emoji concise, purpose (what you are working on), and statusText (short current progress) fresh; null clears purpose/statusText. " +
             "Agent and submission IDs are formatted as <host>:<id> and route automatically."
           : `Axo account MCP server (managed-agents, sessions, projects, resources/uploads, timers, terminals, computer-use). ${hostHint} ` +
             "Call hosts_list to see all machines on this account and projects_list / projects_get to inspect projects. " +
             "Pass workspace as file://<host>/<path> in agents_create or sessions_create to target a specific machine (for example file://old_macbook_pro/tmp), " +
             "and pass projectId in agents_create (or call projects_move) to file sessions into a project. " +
             "Pass supervisor: \"<host>:<sessionId>\" in agents_create (or call agents_supervise) to receive automatic [Supervision: completed|blocked|failed] signals without polling loops. " +
+            "Use agents_update to keep your name/emoji concise, purpose (what you are working on), and statusText (short current progress) fresh; null clears purpose/statusText. " +
             "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.";
       return jsonRpcResult(body.id, {
         protocolVersion,
@@ -543,6 +547,20 @@ export async function serveHostManagedAgentsMcp(
 
   if (isRecord(outcome.result) && "response" in outcome.result) {
     const resp = outcome.result.response;
+    if (body.method === "tools/list" && isRecord(resp) && isRecord(resp.result) && Array.isArray(resp.result.tools)) {
+      // Old daemons know neither cloud-owned fields nor metadata-only updates. Advertise the
+      // Worker contract, which this endpoint executes, without upgrading the daemon.
+      const tools = resp.result.tools.filter(tool => !isRecord(tool) || tool.name !== "agents_update").map(tool => {
+        if (!isRecord(tool) || tool.name !== "agents_create" || !isRecord(tool.inputSchema)) return tool;
+        return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
+          ...(isRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {}),
+          purpose: agentTextProperty, statusText: agentTextProperty,
+        } } };
+      });
+      const update = fleetProtocolToolDefinitions().find(tool => tool.name === "agents_update");
+      if (update) tools.push(update);
+      resp.result.tools = tools;
+    }
     if (
       hasKeystone(env) &&
       (body.method === "initialize" || body.method === "server/discover") &&
@@ -881,8 +899,8 @@ async function handleFleetAgentsList(
     projectMembersByHost = resolved.membersByHost;
   }
 
-  const onlineHosts = hosts.filter((h) => {
-    if (!h.online || frontier[h.hostId] === "done") return false;
+  const queryHosts = hosts.filter((h) => {
+    if (frontier[h.hostId] === "done") return false;
     if (projectMembersByHost !== null) {
       const members = projectMembersByHost.get(h.hostId);
       if (!members || members.size === 0) return false;
@@ -891,7 +909,7 @@ async function handleFleetAgentsList(
   });
 
   const hostPages = await Promise.all(
-    onlineHosts.map(async (host): Promise<FleetHostPage> => {
+    queryHosts.map(async (host): Promise<FleetHostPage> => {
       const memberSet = projectMembersByHost?.get(host.hostId) ?? null;
       if (!memberSet) {
         const hostArgs: Record<string, unknown> = { limit };
@@ -1639,8 +1657,8 @@ async function executeManagedAgentToolOnHost(input: {
     }
   }
 
-  // 4. Default path: target must be online; forward and mirror ownership into KeystoneDB.
-  if (!target.online) {
+  // Reads and metadata-only updates can use the cloud index while the daemon is offline.
+  if (!target.online && toolName !== "agents_get" && toolName !== "agents_list" && toolName !== "agents_update") {
     return jsonRpcResult(
       rpcId,
       managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is currently offline.`, "safe"),
@@ -2165,8 +2183,8 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
       name: "agents_list",
       description:
         profile === "managed-agents"
-          ? "List managed agents across all online machines on this Axo account."
-          : "List managed agents across all online machines on this Axo account. Pass projectId (project UUID from projects_list/projects_get) to filter strictly to members of that project.",
+          ? "List managed agents across this account, including cached unavailable agents on offline hosts."
+          : "List managed agents across this account, including cached unavailable agents on offline hosts. Pass projectId (project UUID from projects_list/projects_get) to filter strictly to members of that project.",
       inputSchema: {
         type: "object",
         properties: {
@@ -2223,6 +2241,8 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
           },
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },
+          purpose: agentTextProperty,
+          statusText: agentTextProperty,
           sessionId: idSchema,
           model: { type: "string", minLength: 1 },
           instructions: { type: "string", maxLength: 100_000 },

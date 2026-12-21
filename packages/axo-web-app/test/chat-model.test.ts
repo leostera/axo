@@ -898,6 +898,37 @@ async function workbenchWith(account = new FakeAccount(), retryDelay = 60_000, u
   return { workbench, account, connects: () => connects };
 }
 
+test("session purpose and status text survive listing, live replacement and the display cache", async t => {
+  const account = new FakeAccount();
+  const initial = clientSession(1);
+  account.hello.sessions = [{ ...initial, metadata: { ...initial.metadata, purpose: "Ship the web UI", statusText: "Reviewing layouts" } }];
+  const cache = new ChatCache("purpose-status", cacheStorage());
+  const { workbench } = await workbenchWith(account, undefined, undefined, cache);
+  t.after(() => workbench.dispose());
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+
+  const check = (purpose: string | undefined, statusText: string | undefined) => {
+    for (const session of [workbench.selectedSession, workbench.recentChats[0]?.session, workbench.hosts[0]?.sessions[0]]) {
+      assert.equal(session?.purpose, purpose);
+      assert.equal(session?.statusText, statusText);
+      assert.equal(session?.name, initial.metadata.name, "human context never replaces the name");
+      assert.equal(session?.status, initial.status, "human context never replaces activity");
+    }
+    workbench.flushCache();
+    const metadata = cache.read()?.listing.sessions[0]?.metadata;
+    assert.equal(metadata?.purpose, purpose);
+    assert.equal(metadata?.statusText, statusText);
+  };
+  check("Ship the web UI", "Reviewing layouts");
+  account.events.sessions?.(hostId, [{ ...initial, metadata: { ...initial.metadata, purpose: "Ship the web UI", statusText: "Running tests" } }]);
+  check("Ship the web UI", "Running tests");
+  account.events.sessions?.(hostId, [{ ...initial, metadata: { ...initial.metadata, purpose: "Verify delivery" } }]);
+  check("Verify delivery", undefined);
+  account.events.sessions?.(hostId, [initial]);
+  check(undefined, undefined);
+});
+
 const forkPlanMethod = "axo.remote.session.fork.plan";
 const planFor = (decision: object) => ({ sourceAgent: "pi", historyFormat: "pi/3", decision });
 const keepPi = planFor({ kind: "keep", agent: "pi" });

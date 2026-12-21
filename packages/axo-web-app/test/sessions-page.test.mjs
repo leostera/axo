@@ -4,6 +4,88 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { chromePath, hostId, listed, now, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
+test("optional purpose and status text render live without replacing names or activity", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const id = sid(1), memberId = sid(2), projectId = sid(74);
+  const member = listed(memberId, "Layout review", 1);
+  member.metadata.purpose = "Review compact session layouts";
+  member.metadata.statusText = "Checking the workspace";
+  member.status = "working";
+  const cloud = await startCloud(new Map([
+    [id, [record(1, { role: "user", content: "Ship the web UI" })]],
+    [memberId, [record(1, { role: "user", content: "Review the layouts" })]],
+  ]), [listed(id, "Release", 1), member], { projects: [{
+    id: projectId, name: "Web polish", icon: "cube", instructions: "", pinned: true, archived: false,
+    sessions: [{ hostId, sessionId: memberId }],
+  }] });
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1200, height: 800 } });
+    const base = `${app.appUrl}/__tests__/chat`;
+    await page.goto(`${base}/${hostId}/${id}`, { waitUntil: "networkidle" });
+    const row = page.locator(".chat-row").filter({ hasText: "Release" });
+    const header = page.locator(".conversation-header");
+    await row.waitFor();
+    assert.equal(await row.locator(".session-details").count(), 0);
+    assert.equal(await header.locator(".session-details").count(), 0);
+    const rowHeight = (await row.boundingBox()).height;
+    const headerHeight = (await header.boundingBox()).height;
+    const purpose = "Ship a compact session overview with readable context across every workspace and narrow screen";
+    const statusText = "Running <checks> & reviewing layouts";
+    cloud.metadata(id, { purpose, statusText });
+    for (const surface of [row, header]) {
+      await surface.getByText(statusText, { exact: true }).waitFor();
+      assert.equal(await surface.locator(".session-purpose").textContent(), purpose);
+      assert.equal(await surface.locator(".session-purpose").getAttribute("title"), `Purpose: ${purpose}`);
+      assert.equal(await surface.locator(".session-status-text").getAttribute("title"), `Status: ${statusText}`);
+      assert.equal(await surface.locator("checks").count(), 0, "context renders as text, never markup");
+    }
+    assert.equal((await row.boundingBox()).height, rowHeight);
+    assert.equal((await header.boundingBox()).height, headerHeight);
+    await page.getByRole("heading", { name: "Release", exact: true }).waitFor();
+    assert.equal(await row.locator(".chat-row-marker").count(), 1);
+    assert.ok(await row.locator(".session-purpose").evaluate(el => el.scrollWidth > el.clientWidth
+      && getComputedStyle(el).textOverflow === "ellipsis"));
+
+    cloud.metadata(id, { statusText: "Ready for review" });
+    await header.getByText("Ready for review", { exact: true }).waitFor();
+    await page.getByRole("navigation", { name: "Chats" }).getByRole("link", { name: "Sessions", exact: true }).click();
+    const directoryRow = page.locator(".sessions-row").filter({ hasText: "Release" });
+    await directoryRow.getByText("Ready for review", { exact: true }).waitFor();
+    assert.equal(await directoryRow.locator(".session-purpose").textContent(), purpose);
+    assert.equal(await directoryRow.locator(".sessions-state").textContent(), "Ready");
+    cloud.metadata(id, { statusText: undefined });
+    await directoryRow.locator(".session-status-text").waitFor({ state: "hidden" });
+    assert.equal(await directoryRow.locator(".session-purpose").textContent(), purpose);
+    cloud.metadata(id, { purpose: undefined, statusText: undefined });
+    await directoryRow.locator(".session-details").waitFor({ state: "hidden" });
+    await row.locator(".session-details").waitFor({ state: "hidden" });
+    await directoryRow.getByRole("link").click();
+    await header.locator(".session-details").waitFor({ state: "hidden" });
+    assert.equal((await header.boundingBox()).height, headerHeight);
+
+    await page.goto(`${base}/projects/${projectId}/`, { waitUntil: "networkidle" });
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    const memberRow = workspace.locator(".project-member").filter({ hasText: "Layout review" });
+    await memberRow.getByText("Checking the workspace", { exact: true }).waitFor();
+    assert.equal(await memberRow.locator(".session-purpose").textContent(), member.metadata.purpose);
+    assert.equal(await memberRow.getByRole("img", { name: "Working", exact: true }).count(), 1);
+    await memberRow.click();
+    await header.getByText("Checking the workspace", { exact: true }).waitFor();
+    cloud.metadata(memberId, { purpose: undefined, statusText: "Final checks" });
+    await memberRow.getByText("Final checks", { exact: true }).waitFor();
+    assert.equal(await memberRow.locator(".session-purpose").count(), 0);
+    await header.getByText("Final checks", { exact: true }).waitFor();
+    await workspace.getByRole("button", { name: "Close workspace", exact: true }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await header.locator(".session-status-text").waitFor();
+    assert.ok(await header.evaluate(el => el.scrollWidth <= el.clientWidth), "context never widens the header");
+    cloud.metadata(memberId, { statusText: undefined });
+    await header.locator(".session-details").waitFor({ state: "hidden" });
+  } finally { await app.close(); }
+});
+
 test("Sessions fit the sidebar and both links open the complete filterable list", {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {

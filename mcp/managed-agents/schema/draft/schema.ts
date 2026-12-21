@@ -18,6 +18,10 @@ export const LIMITS = {
   keyMaxLength: 128,
   nameMinLength: 1,
   nameMaxLength: 80,
+  purposeMinLength: 1,
+  purposeMaxLength: 200,
+  statusTextMinLength: 1,
+  statusTextMaxLength: 200,
   textMinLength: 1,
   textMaxLength: 100_000,
   instructionsMaxLength: 100_000,
@@ -50,6 +54,20 @@ export const AgentNameSchema = z
   .string()
   .min(LIMITS.nameMinLength)
   .max(LIMITS.nameMaxLength);
+
+export const AgentPurposeSchema = z
+  .string()
+  .trim()
+  .min(LIMITS.purposeMinLength)
+  .max(LIMITS.purposeMaxLength)
+  .regex(/\S/, "must contain non-whitespace text");
+
+export const AgentStatusTextSchema = z
+  .string()
+  .trim()
+  .min(LIMITS.statusTextMinLength)
+  .max(LIMITS.statusTextMaxLength)
+  .regex(/\S/, "must contain non-whitespace text");
 
 export const TimestampSchema = z.iso.datetime();
 
@@ -108,6 +126,8 @@ export type AgentStatus = z.infer<typeof AgentStatusSchema>;
 export const AgentSchema = z.object({
   id: IdSchema,
   name: AgentNameSchema,
+  purpose: AgentPurposeSchema.optional(),
+  statusText: AgentStatusTextSchema.optional(),
   harness: IdSchema,
   model: z.string().min(1).optional(),
   status: AgentStatusSchema,
@@ -290,6 +310,8 @@ export const AgentsCreateInputSchema = z.object({
   idempotencyKey: KeySchema,
   harness: IdSchema,
   name: AgentNameSchema.optional(),
+  purpose: AgentPurposeSchema.optional(),
+  statusText: AgentStatusTextSchema.optional(),
   model: z.string().min(1).optional(),
   instructions: z.string().max(LIMITS.instructionsMaxLength).optional(),
   workspace: z.string().min(1).optional(),
@@ -302,6 +324,32 @@ export const AgentsCreateOutputSchema = z.object({
   agent: AgentSchema,
   created: z.boolean(),
   supervision: SupervisionSchema.optional(),
+});
+
+export const AgentsUpdateInputSchema = z
+  .strictObject({
+    agentId: IdSchema,
+    name: AgentNameSchema.optional(),
+    purpose: AgentPurposeSchema.nullable().optional(),
+    statusText: AgentStatusTextSchema.nullable().optional(),
+  })
+  .refine(
+    (input) =>
+      input.name !== undefined ||
+      input.purpose !== undefined ||
+      input.statusText !== undefined,
+    { message: "provide at least one of name, purpose, or statusText" },
+  )
+  .meta({
+    // Zod refinements do not otherwise appear in JSON Schema / tools/list.
+    anyOf: [
+      { required: ["name"] },
+      { required: ["purpose"] },
+      { required: ["statusText"] },
+    ],
+  });
+export const AgentsUpdateOutputSchema = z.object({
+  agent: AgentSchema,
 });
 
 export const AgentsPromptInputSchema = z.object({
@@ -420,6 +468,13 @@ export const TOOLS = {
     readOnly: false,
     destructive: false,
   },
+  agents_update: {
+    name: "agents_update",
+    input: AgentsUpdateInputSchema,
+    output: AgentsUpdateOutputSchema,
+    readOnly: false,
+    destructive: false,
+  },
   agents_prompt: {
     name: "agents_prompt",
     input: AgentsPromptInputSchema,
@@ -482,6 +537,7 @@ export const CORE_TOOL_NAMES = [
   "agents_list",
   "agents_get",
   "agents_create",
+  "agents_update",
   "agents_prompt",
   "agents_submission",
   "agents_history",
@@ -512,7 +568,7 @@ function toDef(schema: z.ZodType): Record<string, unknown> {
 
 /**
  * Generates the deterministic JSON Schema 2020-12 document describing
- * capabilities, core objects, errors, and all 8 tool input/output schemas.
+ * capabilities, core objects, errors, and all tool input/output schemas.
  */
 export function buildJsonSchema(): Record<string, unknown> {
   const defs: Record<string, unknown> = {
@@ -558,6 +614,8 @@ export function buildJsonSchema(): Record<string, unknown> {
         },
       },
     },
+    AgentPurpose: toDef(AgentPurposeSchema),
+    AgentStatusText: toDef(AgentStatusTextSchema),
     AgentStatus: toDef(AgentStatusSchema),
     Agent: toDef(AgentSchema),
     SubmissionState: toDef(SubmissionStateSchema),

@@ -80,7 +80,7 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 17;
+const HOST_STEPS = 18;
 const SESSION_STEPS = 7;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
@@ -108,6 +108,21 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.ok(hasTable(h, "AxoHostDO", "session_queues"));
   assert.ok(hasTable(h, "AxoHostDO", "elicitation_history"));
   assert.ok(hasTable(h, "AxoHostDO", "supervision_dispatched"));
+  assert.ok(hasTable(h, "AxoHostDO", "managed_agent_metadata"));
+  assert.ok(hasTable(h, "AxoHostDO", "managed_agent_visibility"));
+  assert.ok(hasTable(h, "AxoHostDO", "managed_agent_creations"));
+
+  // Existing hosts gain cloud-owned agent metadata without a new daemon or lost index rows.
+  await h.restart(() => {
+    objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=17; DROP TABLE managed_agent_metadata; DROP TABLE managed_agent_visibility; DROP TABLE managed_agent_creations", true);
+  });
+  daemon = await connectHost(h, session, host);
+  assert.deepEqual(version(h, "AxoHostDO"), [HOST_STEPS]);
+  assert.ok(hasTable(h, "AxoHostDO", "managed_agent_metadata"));
+  assert.ok(hasTable(h, "AxoHostDO", "managed_agent_visibility"));
+  assert.ok(hasTable(h, "AxoHostDO", "managed_agent_creations"));
+  assert.equal((await sync(daemon, host, transcript, 2)).sessions.length, 1);
+  daemon.close();
 
   await h.restart(() => {
     objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=16; DROP TABLE supervision_dispatched", true);

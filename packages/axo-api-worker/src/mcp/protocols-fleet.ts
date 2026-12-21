@@ -11,6 +11,7 @@
  * and zero-secret HPKE input side channels.
  */
 import type { HostCommandOutcome } from "../host-do";
+import { agentTextUpdateProperty } from "./agent-metadata";
 
 export const TIMERS_PROTOCOL_ID = "dev.leostera.mcp/timers" as const;
 export const TERMINALS_PROTOCOL_ID = "dev.leostera.mcp/terminals" as const;
@@ -712,7 +713,7 @@ async function handleAgentExtTool(
     return protocolError("unknownAgent", "No such agent.");
   }
   const host = ctx.findHostByRef(decoded.hostName);
-  if (!host || !host.online) {
+  if (!host || (!host.online && toolName !== "agents_update")) {
     return protocolError("unknownAgent", "No such agent.");
   }
 
@@ -1184,7 +1185,7 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
   const agentExtTools = [
     {
       name: "agents_update",
-      description: "Update a managed agent's title (name) and/or emoji (<host>:<agentId>).",
+      description: "Keep an agent’s name/emoji concise and its purpose (what it is working on) and statusText (short current progress) fresh. Requires at least one field. Text is trimmed, non-empty, max 200 characters; null clears purpose/statusText. Lifecycle status is unchanged. Metadata-only updates also work offline.",
       inputSchema: {
         type: "object",
         required: ["agentId"],
@@ -1192,7 +1193,10 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
           agentId: idSchema,
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },
+          purpose: agentTextUpdateProperty,
+          statusText: agentTextUpdateProperty,
         },
+        anyOf: ["name", "emoji", "purpose", "statusText"].map(field => ({ required: [field] })),
         additionalProperties: false,
       },
     },

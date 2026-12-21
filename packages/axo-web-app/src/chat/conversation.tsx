@@ -5,6 +5,7 @@ import { AxoMascot } from "../axo-mascot.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
+import { SessionDetails } from "./session-details.tsx";
 import { ElicitationCard, ElicitationHistoryRow, MessageView, PendingView, QuestionCard } from "./message-views.tsx";
 import { isVoiceMessage, RecordingPlayer } from "./voice-playback.tsx";
 import { dictationUnavailable } from "./browser-dictation.ts";
@@ -459,7 +460,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           <button className="circle-button" onClick={onShowChats} aria-label="Chats menu"><Icon name="menu" /></button>
         )}
         {project && <ProjectLink className="conversation-project" project={project} />}
-        <h1 className="conversation-title" title={title}>{title}</h1>
+        <h1 className="conversation-title" title={title} aria-label={title}>{title}<SessionDetails session={session} /></h1>
         {trouble ? <span className="host-trouble" role="status">{trouble}</span> : null}
         <BranchPicker key={sessionKey} />
         <button className="circle-button" onClick={onToggleInfo} aria-label="Chat info"><Icon name="info" /></button>

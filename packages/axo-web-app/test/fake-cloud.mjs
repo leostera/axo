@@ -308,6 +308,11 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       sessions[index] = { ...sessions[index], metadata: { ...sessions[index].metadata, lastMessageAt } };
       send("axo.client.sessions", { hostId, sessions: [sessions[index]] });
     },
+    metadata(sessionId, metadata) {
+      const index = sessions.findIndex(session => session.sessionId === sessionId);
+      sessions[index] = { ...sessions[index], metadata: { ...sessions[index].metadata, ...metadata } };
+      send("axo.client.sessions", { hostId: sessions[index].hostId, sessions: [sessions[index]] });
+    },
     holdHistory() { historyPaused = true; },
     releaseHistory() { historyPaused = false; for (const reply of pendingHistory.splice(0)) reply(); },
     pause() { paused = true; },

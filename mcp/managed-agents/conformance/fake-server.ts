@@ -22,6 +22,7 @@ import {
   LIMITS,
   TOOLS,
   type Agent,
+  type AgentsUpdateInputSchema,
   type Delivery,
   type ErrorCode,
   type ExtensionSettings,
@@ -30,6 +31,7 @@ import {
   type SubmissionState,
   isTerminalSubmissionState,
 } from "../schema/draft/schema.ts";
+import type { z } from "zod";
 import { TASKS_EXTENSION_ID } from "./client.ts";
 
 export interface Principal {
@@ -382,6 +384,8 @@ export class FakeManagedAgentsServer {
         return this.callGet(principal, parsed.data as { agentId: string });
       case "agents_create":
         return this.callCreate(principal, parsed.data as Parameters<typeof this.callCreate>[1]);
+      case "agents_update":
+        return this.callUpdate(principal, parsed.data as z.infer<typeof AgentsUpdateInputSchema>);
       case "agents_prompt":
         return this.callPrompt(
           principal,
@@ -440,12 +444,27 @@ export class FakeManagedAgentsServer {
     return toolOk({ agent: { ...stored.agent } });
   }
 
+  private callUpdate(principal: Principal, input: z.infer<typeof AgentsUpdateInputSchema>) {
+    const stored = this.findVisible(principal, input.agentId);
+    if (!stored) return toolError("unknownAgent", "No such agent.");
+
+    if (input.name !== undefined) stored.agent.name = input.name;
+    for (const field of ["purpose", "statusText"] as const) {
+      if (input[field] === null) delete stored.agent[field];
+      else if (input[field] !== undefined) stored.agent[field] = input[field];
+    }
+    stored.agent.updatedAt = this.tick();
+    return toolOk({ agent: { ...stored.agent } });
+  }
+
   private callCreate(
     principal: Principal,
     input: {
       idempotencyKey: string;
       harness: string;
       name?: string;
+      purpose?: string;
+      statusText?: string;
       model?: string;
       instructions?: string;
       workspace?: string;
@@ -484,6 +503,8 @@ export class FakeManagedAgentsServer {
     const fingerprint = stableHash({
       harness: input.harness,
       name: input.name ?? null,
+      purpose: input.purpose ?? null,
+      statusText: input.statusText ?? null,
       model: input.model ?? null,
       instructions: input.instructions ?? null,
       workspace: input.workspace ?? null,
@@ -505,6 +526,8 @@ export class FakeManagedAgentsServer {
     const agent: Agent = {
       id,
       name: input.name ?? id,
+      ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+      ...(input.statusText !== undefined ? { statusText: input.statusText } : {}),
       harness: input.harness,
       ...(input.model !== undefined ? { model: input.model } : {}),
       status: "idle",

@@ -1,7 +1,7 @@
 /**
  * Pure K-way distributed keyset pagination for account-wide `agents_list`.
  *
- * Each online host is queried for at most `limit` agents using its native `axod` `ListCursor`
+ * Each host (live or cached offline) is queried for at most `limit` agents using the native `axod` `ListCursor`
  * (`l1:<sort_ts>:<raw_id>`). Results are merged globally by `(sortTs DESC, rawId DESC, hostName ASC)`
  * and the opaque fleet cursor (`f1:<base64url>`) records the exact per-host frontier for the next
  * page, marking exhausted hosts `"done"` so subsequent pages skip them entirely.

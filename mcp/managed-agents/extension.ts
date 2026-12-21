@@ -53,6 +53,12 @@ export const MANAGED_AGENTS_TOOL_SPECS = {
     description: "Create a durable managed agent (idempotent on idempotencyKey).",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
+  agents_update: {
+    input: TOOLS.agents_update.input,
+    output: TOOLS.agents_update.output,
+    description: "Update an agent's name, purpose, or human-readable status text; null clears purpose or statusText.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
   agents_prompt: {
     input: TOOLS.agents_prompt.input,
     output: TOOLS.agents_prompt.output,
@@ -144,6 +150,8 @@ export function createManagedAgentsClient(client: Client) {
       base.call("agents_get", input),
     create: (input: Parameters<typeof base.call<"agents_create">>[1]) =>
       base.call("agents_create", input),
+    update: (input: Parameters<typeof base.call<"agents_update">>[1]) =>
+      base.call("agents_update", input),
     prompt: (input: Parameters<typeof base.call<"agents_prompt">>[1]) =>
       base.call("agents_prompt", input),
     submission: (input: Parameters<typeof base.call<"agents_submission">>[1]) =>

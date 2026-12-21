@@ -74,6 +74,8 @@ export const sessionSnapshotSchema = z.object({
   folderName: z.string().min(1).max(255).nullable().optional(),
   name: z.string().min(1).max(80).optional(),
   emoji: z.string().min(1).max(16).refine(value => value.trim() === value && !/[\p{Cc}\p{White_Space}]/u.test(value)).nullable().optional(),
+  purpose: z.string().trim().min(1).max(200).optional(),
+  statusText: z.string().trim().min(1).max(200).optional(),
   status: z.enum(["starting", "ready", "working", "needsAttention", "unavailable"]).optional(),
   hasAgent: z.boolean().optional(),
   shells: z.array(z.object({ shellId: shellIdSchema }).strict()).max(256),

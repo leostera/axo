@@ -115,6 +115,8 @@
         "folderName": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 255 }, { "type": "null" }] },
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "emoji": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 16 }, { "type": "null" }] },
+        "purpose": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "\\S" },
+        "statusText": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "\\S" },
         "status": { "type": "string", "enum": ["starting", "ready", "working", "needsAttention", "unavailable"] },
         "hasAgent": { "type": "boolean" },
         "shells": {

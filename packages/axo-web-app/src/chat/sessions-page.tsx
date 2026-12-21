@@ -4,6 +4,7 @@ import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, use
 import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
+import { SessionDetails } from "./session-details.tsx";
 import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath, routePath, sessionsPath } from "./route.ts";
@@ -264,6 +265,7 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                 }}>
                 <span className="sessions-name">
                   <span className={unread ? "unseen" : ""} title={title}>{title}</span>
+                  <SessionDetails session={session} />
                   {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
                 </span>
                 <span className="sessions-host" title={host.label}>
