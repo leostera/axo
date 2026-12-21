@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
 import { SessionDetails } from "./session-details.tsx";
-import { SessionIcon } from "./brand-icon.tsx";
+import { SessionIcon } from "./session-icon.tsx";
 import { followInApp } from "./route.ts";
 import {
   adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, sessionLimitChoices, groupOrders, sidebarTitles, holdingSections, pinnedOrders,

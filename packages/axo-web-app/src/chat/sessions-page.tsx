@@ -1,7 +1,8 @@
 import type { Project } from "@axo/protocol";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock, type ChatRowAction } from "./chat-list.tsx";
-import { BrandIcon, SessionIcon } from "./brand-icon.tsx";
+import { BrandIcon } from "./brand-icon.tsx";
+import { SessionIcon } from "./session-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { SessionDetails } from "./session-details.tsx";

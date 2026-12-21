@@ -3,7 +3,7 @@ import type { Project } from "@axo/protocol";
 import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
 import { SessionDetails } from "./session-details.tsx";
-import { SessionIcon } from "./brand-icon.tsx";
+import { SessionIcon } from "./session-icon.tsx";
 import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import type { SessionsPageProps } from "./sessions-page.tsx";
