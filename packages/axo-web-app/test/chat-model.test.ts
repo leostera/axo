@@ -5,6 +5,7 @@ import { AxoRpcError, type AccountEvents, type ClientRecord, type ClientSession,
 import { inlineSpans, parseMarkdown } from "../src/chat/markdown.ts";
 import { attachmentsIn, canAnswerQuestionHere, ChatTranscript, toolInput, type ToolActivity } from "../src/chat/transcript.ts";
 import { toolGroupTitle } from "../src/chat/tool-groups.ts";
+import { toolLabel, toolSummary } from "../src/chat/tool-labels.ts";
 import { hostFamily, hostIcon } from "../src/chat/host-model.ts";
 import { ConversationFeed } from "../src/chat/feed.ts";
 import { canLeaveEndOnTouch, canLeaveEndOnWheel, followsAfterScroll, isAtScrollEnd } from "../src/chat/scroll-follow.ts";
@@ -3070,13 +3071,52 @@ test("a tool shows what it was given: a command, a script, an edit's change, a f
   assert.equal(transcript.messages[0]!.tool!.subtitle, "a.ts · lines 5–14");
 });
 
+test("tool labels hide wire names while preserving useful acronyms and MCP server context", () => {
+  const labels = {
+    hosts_list: "List hosts", projects_list: "List projects", projects_get: "Get project",
+    agents_list: "List agents", agents_get: "Check agent", agents_create: "Start agent",
+    agents_prompt: "Message agent", agents_history: "Read agent history", agents_update: "Update agent",
+    agents_supervise: "Supervise agent", agents_sessions: "List agent sessions",
+    sessions_read: "Read session", sessions_search: "Search sessions", elicitation_create: "Ask user",
+    apps_tools_search: "Search app tools", apps_tools_call: "Run app tool",
+    mcp__github__list_prs: "GitHub · List PRs", mcp__axo__hosts_list: "List hosts",
+    custom_snake_case: "Custom snake case", "functions.agents_get": "Check agent",
+    mcp__my_server__get_api_url: "My server · Get API URL",
+    constructor: "Constructor", toString: "To string",
+  };
+  for (const [name, label] of Object.entries(labels)) assert.equal(toolLabel(name), label, name);
+  assert.equal(toolSummary("hosts_list", "completed"), "Listed hosts");
+  assert.equal(toolSummary("hosts_list", "running"), "Listing hosts…");
+  assert.equal(toolSummary("projects_get", "completed"), "Checked project");
+  assert.equal(toolSummary("agents_prompt", "completed"), "Messaged agent");
+  assert.equal(toolSummary("hosts_list", "failed"), "Failed · List hosts");
+});
+
+test("fleet tool summaries share verbs, cap large groups, and never leak raw identifiers", () => {
+  const tool = (name: string, status: ToolActivity["status"] = "completed"): ToolActivity => ({
+    callId: name, name, kind: "generic", subtitle: null, command: null, status, output: "", outputTruncated: false,
+  });
+  assert.equal(toolGroupTitle(["hosts_list", "projects_list", "agents_list"].map(name => tool(name))),
+    "Listed hosts, projects, and agents");
+  assert.equal(toolGroupTitle([tool("hosts_list", "running")]), "Listing hosts");
+  assert.equal(toolGroupTitle([tool("agents_get", "failed")]), "Failed · Check agent");
+  assert.equal(toolGroupTitle([tool("hosts_list"), tool("hosts_list")]), "Listed hosts 2 times");
+  const many = Array.from({ length: 30 }, (_, n) => tool(`mcp__github__list_prs_${n}_${"long_name_".repeat(30)}`));
+  const title = toolGroupTitle(many);
+  assert.ok(title.length < 200, title);
+  assert.ok(title.endsWith(" · +27 more"), title);
+  assert.ok(!title.includes("_") && !title.includes("used"), title);
+  assert.equal(many[0]!.name.startsWith("mcp__github__"), true, "display copy never changes wire names");
+  assert.equal(toolGroupTitle([]), "");
+});
+
 test("tools used one after another are a block, headed by what they did", () => {
   const tool = (name: string, subtitle: string | null = null): ToolActivity => ({
     callId: name, name, kind: "generic", subtitle, command: null, status: "completed", output: "", outputTruncated: false,
   });
   assert.equal(toolGroupTitle([tool("read", "a.ts"), tool("read", "b.ts"), tool("bash")]), "Read 2 files, ran a command");
   assert.equal(toolGroupTitle([tool("edit", "a.ts"), tool("edit", "a.ts"), tool("codemode"), tool("codemode")]), "Edited a file, ran 2 scripts");
-  assert.equal(toolGroupTitle([tool("mcp"), tool("mcp"), tool("mcp")]), "Used mcp 3 times");
+  assert.equal(toolGroupTitle([tool("mcp"), tool("mcp"), tool("mcp")]), "Ran MCP 3 times");
 
   const transcript = transcriptOf([
     said(1, "user", "go"),

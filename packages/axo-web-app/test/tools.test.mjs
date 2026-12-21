@@ -61,8 +61,8 @@ test("tools are rows in a block: a running one shows what it runs, and any opens
     // The four tools used one after another are one block, headed by what they did together.
     const cards = page.getByTestId("tool-card");
     assert.equal(await cards.count(), 4);
-    assert.equal(await page.getByTestId("tool-group-title").innerText(), "Read a file, ran a script, edited a file, ran a command");
-    const row = (name) => page.getByRole("button", { name: new RegExp(`^${name}\\b`) });
+    assert.equal(await page.getByTestId("tool-group-title").innerText(), "Read a file, ran a script, edited a file · +1 more");
+    const row = (name) => page.locator(`.tool-row[title="${name}"]`);
     // Each row says what it works on.
     await row("read").getByText("src/login.ts · lines 10–59").waitFor();
     await row("codemode").locator('svg[data-icon="code"]').waitFor();

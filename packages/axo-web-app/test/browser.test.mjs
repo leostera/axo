@@ -668,7 +668,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await expect(tool.getByLabel("Completed"));
     // Output stays folded until asked for.
     assert.equal(await tool.getByText("On branch main").count(), 0);
-    await tool.getByRole("button", { name: /^bash git status/ }).click();
+    await tool.getByRole("button", { name: /^Ran command git status/ }).click();
     await expect(tool.getByLabel("Input").getByText("$ git status"));
     await expect(tool.getByText("On branch main"));
     await shot("history");

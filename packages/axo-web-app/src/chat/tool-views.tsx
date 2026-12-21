@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import type { ChatImage, ToolActivity, ToolInput } from "./transcript.ts";
 import type { ToolGroupPlace } from "./tool-groups.ts";
 import { toolPreview } from "./tool-groups.ts";
+import { toolLabel, toolSummary } from "./tool-labels.ts";
 import { highlight } from "./highlight.ts";
 import { Icon, toolIcon } from "./icons.tsx";
 
@@ -39,6 +40,8 @@ export function ToolCard({ tool, working, enter, group }: {
     setOpen(!open);
   };
   const running = tool.status === "running" && working;
+  const label = !group || (group.first && group.last)
+    ? toolSummary(tool.name, tool.status) : toolLabel(tool.name);
   const preview = toolPreview(tool);
   const input = tool.input ?? null;
   const place = !group ? " tool-alone" : `${group.first ? " tool-first" : ""}${group.last ? " tool-last" : ""}`;
@@ -49,11 +52,11 @@ export function ToolCard({ tool, working, enter, group }: {
   return (
     <div ref={card} className={`tool-card tool-${tool.status} tool-kind-${tool.kind}${place}${open ? " tool-open" : ""}${enter ? " message-enter" : ""}`}
       data-testid="tool-card">
-      {group?.title ? <div className="tool-group-title" data-testid="tool-group-title">{group.title}</div> : null}
-      <button className="tool-row" aria-expanded={open} onClick={toggle}
-        aria-label={`${tool.name}${preview ? ` ${preview}` : ""}${running ? ", running" : ""}`}>
+      {group?.title ? <div className="tool-group-heading"><span className="tool-group-title" data-testid="tool-group-title" title={group.title}>{group.title}</span></div> : null}
+      <button className="tool-row" aria-expanded={open} onClick={toggle} title={tool.name}
+        aria-label={`${label}${preview ? ` ${preview}` : ""}${running ? ", running" : ""}`}>
         <Icon name={toolIcon(tool)} size={16} />
-        <span className="tool-name">{tool.name}</span>
+        <span className="tool-name" title={tool.name}>{label}</span>
         <span className="tool-preview">{preview}</span>
         <span className="tool-status">
           {tool.status === "completed" ? <span className="tool-badge done" aria-label="Completed"><Icon name="check" size={16} /></span>
@@ -65,6 +68,7 @@ export function ToolCard({ tool, working, enter, group }: {
       {tool.images?.length ? <ToolImages tool={tool} /> : null}
       {open ? (
         <div className="tool-body">
+          <code className="tool-identifier" aria-label="Tool identifier">{tool.name}</code>
           {input ? <ToolInputView input={input} subtitle={tool.subtitle} /> : null}
           {tool.output ? <ToolOutput tool={tool} running={running} /> : running ? <p className="tool-note">Nothing printed yet.</p> : null}
           <div className="tool-actions">

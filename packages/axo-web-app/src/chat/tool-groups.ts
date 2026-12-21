@@ -1,4 +1,5 @@
 import type { ToolActivity } from "./transcript.ts";
+import { toolSummary } from "./tool-labels.ts";
 
 /**
  * Where a tool's row sits among the tools the agent used one after another, with nothing said in
@@ -50,14 +51,21 @@ export function toolGroupTitle(tools: readonly ToolActivity[]): string {
     if (tool.subtitle && many === "files") entry.things.add(tool.subtitle.split(" · ")[0]!);
     actions.set(key, entry);
   }
-  const phrases = [...actions.values()].map(({ verb, one, many, things, count }) => {
+  // Bound the copy as well as its layout: no transcript can turn this into a wall of text.
+  const entries = [...actions.values()];
+  const visible = entries.slice(0, 3);
+  const phrases: { verb: string; objects: string[]; named: boolean }[] = [];
+  for (const { verb, one, many, things, count } of visible) {
     const n = things.size || count;
-    if (n === 1) return `${verb} ${one}`;
-    // "used mcp 3 times": a tool with no better words is counted after its name.
-    return many === "" ? `${verb} ${one} ${n} times` : `${verb} ${n} ${many}`;
-  });
-  const sentence = phrases.join(", ");
-  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+    const short = one.length > 48 ? `${one.slice(0, 47)}…` : one;
+    const object = n === 1 ? short : many === "" ? `${short} ${n} times` : `${n} ${many}`;
+    const previous = phrases.at(-1);
+    if (many === "" && previous?.named && previous.verb === verb) previous.objects.push(object);
+    else phrases.push({ verb, objects: [object], named: many === "" });
+  }
+  const sentence = phrases.map(({ verb, objects }) => `${verb} ${englishList(objects)}`).join(", ");
+  const hidden = entries.slice(3).reduce((count, entry) => count + entry.count, 0);
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1) + (hidden ? ` · +${hidden} more` : "");
 }
 
 /** How a tool's work reads: its verb, and what it acts on, one and many. */
@@ -69,8 +77,19 @@ function action(tool: ToolActivity): [string, string, string] {
     case "read": return ["read", "a file", "files"];
     case "codemode": case "mcpScript": return ["ran", "a script", "scripts"];
     case "grep": case "find": case "ls": case "search": return ["searched", "once", "times"];
-    default: return ["used", tool.name, ""];
+    default: {
+      const summary = toolSummary(tool.name, tool.status).replace(/…$/, "");
+      const space = summary.indexOf(" ");
+      const verb = summary.slice(0, space).toLowerCase();
+      return [verb, summary.slice(space + 1), ""];
+    }
   }
+}
+
+function englishList(items: readonly string[]): string {
+  if (items.length < 2) return items[0] ?? "";
+  if (items.length === 2) return items.join(" and ");
+  return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
 }
 
 /** The tool's input in a line, for its row: the path it works on, or the first line it was given. */
