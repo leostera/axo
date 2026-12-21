@@ -21,7 +21,7 @@ export function installAssistantVoice(workbench: ChatWorkbench, base: string, bl
     const previous = attempts.get(id);
     if (previous) return previous;
     const selection = workbench.selection;
-    if (!selection || workbench.isSending || workbench.hostFork || workbench.readOnly || blocked()
+    if (!selection || !workbench.canSubmit || workbench.hostFork || workbench.readOnly || blocked()
       || workbench.draft() || workbench.attachments().length || workbench.draftSkill) return "busy";
     const fresh = selection.kind === "new";
     if (fresh && workbench.assistantSession) return "waiting";

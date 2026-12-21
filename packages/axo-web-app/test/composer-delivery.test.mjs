@@ -163,6 +163,30 @@ test("offline and reconnecting hosts gate only Send, never typing", options, asy
   assert.equal(await input.inputValue(), "before offline + offline typing + reconnect typing");
 });
 
+test("the assistant voice bridge queues behind a slow send without blocking the next typed draft", options, async t => {
+  const hosts = [{ hostId, hostGeneration: sid(98), label: "Axo Cloud", hostKind: "cloud", online: true, lastSeenAt: new Date().toISOString() }];
+  const { cloud, app } = await fixture(t, { hosts });
+  const page = await app.browser.newPage({ viewport: { width: 540, height: 660 } });
+  await page.goto(`${app.appUrl}/__tests__/chat/assistant?surface=bubble`, { waitUntil: "networkidle" });
+  const input = page.getByRole("textbox", { name: "Message", exact: true });
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await page.waitForFunction(() => typeof window.axoAssistantVoice === "function");
+  await input.fill("first question");
+  await eventually(() => send.isEnabled());
+  cloud.holdReplies(promptMethod);
+  await input.press("Enter");
+  await eventually(() => cloud.repliesHeld(promptMethod) === 1);
+  await editableAndFocused(input, "");
+  const spoken = page.evaluate(() => window.axoAssistantVoice("voice-during-delivery", "spoken follow-up"));
+  await page.getByTestId("pending-prompt").filter({ hasText: "spoken follow-up" }).waitFor();
+  await page.keyboard.type("next typed question");
+  cloud.releaseReplies(promptMethod);
+  assert.equal(await spoken, "sent");
+  await eventually(() => cloud.prompts.length === 2);
+  assert.deepEqual(cloud.prompts.map(p => p.text), ["first question", "spoken follow-up"]);
+  await editableAndFocused(input, "next typed question");
+});
+
 test("Ask Axo remains editable during lookup, creation and delivery", options, async t => {
   const hosts = [{ hostId, hostGeneration: sid(98), label: "Axo Cloud", hostKind: "cloud", online: true, lastSeenAt: new Date().toISOString() }];
   const { cloud, app, page, input, send } = await fixture(t, { hosts });
