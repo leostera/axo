@@ -391,7 +391,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
-        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}<SessionDetails session={session} /></span>
+        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}><span className="chat-row-title">{chatTitle(session)}</span><SessionDetails session={session} wrap /></span>
         <span className="chat-row-marker">
           <SessionMarker activity={sessionActivity(entry, asking, working)} unread={dot}
             fallback={<span className="chat-row-age">{age}</span>} />

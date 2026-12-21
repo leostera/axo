@@ -21,7 +21,7 @@ test("directory defaults stabilize Working and Active rows but explicit sort cho
     const page = await app.browser.newPage();
     await page.goto(`${app.appUrl}/__tests__/chat/sessions/`, { waitUntil: "networkidle" });
     const list = page.getByRole("region", { name: "All sessions" });
-    const rows = list.locator(".sessions-name > span[title]");
+    const rows = list.locator(".sessions-name > span[title]:not(.session-details)");
     const names = async () => (await rows.allTextContents()).map(name => name.trim());
     const alphabetical = ["alpha", "build 2", "Build 10", "Zulu"];
     await rows.nth(5).waitFor();
@@ -38,7 +38,7 @@ test("directory defaults stabilize Working and Active rows but explicit sort cho
     await sort.selectOption("activity");
     assert.deepEqual(await names(), ["Build 10", "Zulu", "alpha", "build 2"]);
     cloud.activity(sid(1), seconds + 200);
-    await page.waitForFunction(() => document.querySelector(".sessions-name > span[title]")?.textContent === "Zulu");
+    await page.waitForFunction(() => document.querySelector(".sessions-name > span[title]:not(.session-details)")?.textContent === "Zulu");
     assert.deepEqual(await names(), ["Zulu", "Build 10", "alpha", "build 2"]);
     await sort.selectOption("created");
     assert.deepEqual(await names(), ["Zulu", "alpha", "Build 10", "build 2"]);
@@ -84,33 +84,33 @@ test("optional purpose and status text render live without replacing names or ac
     const purpose = "Ship a compact session overview with readable context across every workspace and narrow screen";
     const statusText = "Running <checks> & reviewing layouts";
     cloud.metadata(id, { purpose, statusText });
-    for (const surface of [row, header]) {
+    for (const surface of [header]) {
       await surface.getByText(statusText, { exact: true }).waitFor();
       assert.equal(await surface.locator(".session-purpose").textContent(), purpose);
       assert.equal(await surface.locator(".session-purpose").getAttribute("title"), `Purpose: ${purpose}`);
       assert.equal(await surface.locator(".session-status-text").getAttribute("title"), `Status: ${statusText}`);
       assert.equal(await surface.locator("checks").count(), 0, "context renders as text, never markup");
     }
-    assert.equal((await row.boundingBox()).height, rowHeight);
+    await row.getByText(`${purpose} · ${statusText}`, { exact: true }).waitFor();
+    assert.ok((await row.boundingBox()).height > rowHeight);
     assert.equal((await header.boundingBox()).height, headerHeight);
     await page.getByRole("heading", { name: "Release", exact: true }).waitFor();
     assert.equal(await row.locator(".chat-row-marker").count(), 1);
-    assert.ok(await row.locator(".session-purpose").evaluate(el => el.scrollWidth > el.clientWidth
-      && getComputedStyle(el).textOverflow === "ellipsis"));
+    assert.ok(await row.locator(".session-details").evaluate(el => el.clientHeight > 14
+      && getComputedStyle(el).whiteSpace === "normal" && el.scrollWidth <= el.clientWidth));
 
     cloud.metadata(id, { statusText: "Ready for review" });
     await header.getByText("Ready for review", { exact: true }).waitFor();
     await page.getByRole("navigation", { name: "Chats" }).getByRole("link", { name: "Sessions", exact: true }).click();
     const directoryRow = page.locator(".sessions-row").filter({ hasText: "Release" });
-    await directoryRow.getByText("Ready for review", { exact: true }).waitFor();
-    assert.equal(await directoryRow.locator(".session-purpose").textContent(), purpose);
+    await directoryRow.getByText(`${purpose} · Ready for review`, { exact: true }).waitFor();
     assert.equal(await directoryRow.locator(".sessions-state").textContent(), "Ready");
     cloud.metadata(id, { statusText: undefined });
-    await directoryRow.locator(".session-status-text").waitFor({ state: "hidden" });
-    assert.equal(await directoryRow.locator(".session-purpose").textContent(), purpose);
+    await directoryRow.getByText(purpose, { exact: true }).waitFor();
     cloud.metadata(id, { purpose: undefined, statusText: undefined });
     await directoryRow.locator(".session-details").waitFor({ state: "hidden" });
     await row.locator(".session-details").waitFor({ state: "hidden" });
+    assert.equal((await row.boundingBox()).height, rowHeight);
     await directoryRow.getByRole("link").click();
     await header.locator(".session-details").waitFor({ state: "hidden" });
     assert.equal((await header.boundingBox()).height, headerHeight);
@@ -118,14 +118,13 @@ test("optional purpose and status text render live without replacing names or ac
     await page.goto(`${base}/projects/${projectId}/`, { waitUntil: "networkidle" });
     const workspace = page.getByRole("complementary", { name: "Workspace" });
     const memberRow = workspace.locator(".project-member").filter({ hasText: "Layout review" });
-    await memberRow.getByText("Checking the workspace", { exact: true }).waitFor();
-    assert.equal(await memberRow.locator(".session-purpose").textContent(), member.metadata.purpose);
+    await memberRow.getByText(`${member.metadata.purpose} · Checking the workspace`, { exact: true }).waitFor();
     assert.equal(await memberRow.getByRole("img", { name: "Working", exact: true }).count(), 1);
     await memberRow.click();
     await header.getByText("Checking the workspace", { exact: true }).waitFor();
     cloud.metadata(memberId, { purpose: undefined, statusText: "Final checks" });
     await memberRow.getByText("Final checks", { exact: true }).waitFor();
-    assert.equal(await memberRow.locator(".session-purpose").count(), 0);
+    assert.equal(await memberRow.locator(".session-details").textContent(), "Final checks");
     await header.getByText("Final checks", { exact: true }).waitFor();
     await workspace.getByRole("button", { name: "Close workspace", exact: true }).click();
     await page.setViewportSize({ width: 390, height: 844 });

@@ -14,8 +14,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:model": "node --test test/chat-model.test.ts test/providers-model.test.ts",
-    "test:browser": "node --test --test-concurrency=1 test/browser.test.mjs test/tools.test.mjs test/tool-group-ui.test.mjs test/chat-menu.test.mjs test/queued-messages.test.mjs test/branches.test.mjs test/sessions-page.test.mjs test/projects.test.mjs test/new-session-picker.test.mjs test/dictation-navigation.test.mjs test/dictation-prewarm.test.mjs test/dictation-preview.test.mjs test/shared-session.test.mjs test/providers.test.mjs",
+    "test:model": "node --test test/chat-model.test.ts test/providers-model.test.ts test/session-description.test.ts",
+    "test:browser": "node --test --test-concurrency=1 test/browser.test.mjs test/tools.test.mjs test/tool-group-ui.test.mjs test/chat-menu.test.mjs test/queued-messages.test.mjs test/branches.test.mjs test/sessions-page.test.mjs test/session-description.test.mjs test/projects.test.mjs test/new-session-picker.test.mjs test/dictation-navigation.test.mjs test/dictation-prewarm.test.mjs test/dictation-preview.test.mjs test/shared-session.test.mjs test/providers.test.mjs",
     "test:parakeet": "node --test test/parakeet.test.mjs",
     "test": "npm run typecheck && npm run test:model && npm run test:browser"
   },

@@ -217,7 +217,7 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
               onContextMenu={event => { event.preventDefault(); showMenu(entry, event.clientX, event.clientY); }}>
               <button className="project-member" title={title} aria-current={selected || undefined}
                 onClick={() => open(entry)}>
-                <span className="project-member-copy">{title}<SessionDetails session={session} /><small title={subtitle}>{subtitle}</small></span>
+                <span className="project-member-copy">{title}<SessionDetails session={session} wrap /><small title={subtitle}>{subtitle}</small></span>
                 <span className="project-member-meta">
                   <time>{shortAge(lastActivity(session), now)}</time>
                   <span className="project-member-marker">{marker(entry)}</span>

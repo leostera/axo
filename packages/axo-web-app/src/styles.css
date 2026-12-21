@@ -550,15 +550,15 @@ button:disabled { cursor: default; }
 @media (hover: hover) {
   .chat-row-wrap:hover > .plain-icon-button { opacity: 1; }
   .chat-row-wrap:hover .chat-row-marker { opacity: 0; }
-  .chat-row-wrap:hover .chat-row-name { padding-right: 30px; }
+  .chat-row-wrap:hover .chat-row-name:not(:has(.session-details)) { padding-right: 30px; }
 }
 .chat-row-wrap:has(> .plain-icon-button:focus-visible) {
   > .plain-icon-button { opacity: 1; pointer-events: auto; }
   .chat-row-marker { opacity: 0; }
-  .chat-row-name { padding-right: 30px; }
+  .chat-row-name:not(:has(.session-details)) { padding-right: 30px; }
 }
 .chat-row-name.unseen { font-weight: 600; }
-/* Human context stays quiet and one line tall, without taking the activity marker's slot. */
+/* Headers stay compact; list descriptions use a tweet-sized, naturally wrapped preview. */
 .session-details {
   display: flex; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%;
   color: var(--secondary); font-size: 11px; line-height: 14px; font-weight: 400;
@@ -567,7 +567,14 @@ button:disabled { cursor: default; }
 .session-details > span + span { border-left: 1px solid var(--separator); padding-left: 6px; }
 .conversation-title .session-details { justify-content: center; }
 .conversation-project + .conversation-title .session-details { justify-content: flex-start; }
+.session-details.session-details-wrapped {
+  display: block; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip;
+}
+.chat-row:has(.session-details) { height: auto; min-height: var(--chat-row-height); align-items: start; padding-block: 8px; }
 .chat-row-name:has(.session-details) { line-height: 16px; }
+.chat-row-name:has(.session-details) > .chat-row-title { display: block; overflow: hidden; text-overflow: ellipsis; padding-right: 24px; }
+.chat-row:has(.session-details) .chat-row-marker { height: 16px; }
+.chat-row-wrap:has(.session-details) > .plain-icon-button { align-self: start; margin-top: 4px; }
 @media (min-width: 900px) {
   .conversation-title .session-details { justify-content: flex-start; }
 }

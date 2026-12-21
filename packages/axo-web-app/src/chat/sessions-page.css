@@ -56,6 +56,8 @@
 .sessions-row a { min-height: 48px; padding-block: 6px; text-decoration: none; color: inherit; outline-offset: -2px; }
 .sessions-row .plain-icon-button { width: 26px; height: 26px; }
 .sessions-columns > span, .sessions-name > *, .sessions-host > span, .sessions-agent > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sessions-row:has(.session-details) .sessions-columns { align-items: start; }
+.sessions-row:has(.session-details) > .plain-icon-button { align-self: flex-start; margin-top: 3px; }
 .sessions-name { display: grid; gap: 2px; min-width: 0; font-size: 13.5px; line-height: 18px; }
 .sessions-time { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .sessions-columns > .sessions-time { overflow: visible; }

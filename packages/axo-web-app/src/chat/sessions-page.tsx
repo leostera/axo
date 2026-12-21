@@ -267,7 +267,7 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                 }}>
                 <span className="sessions-name">
                   <span className={unread ? "unseen" : ""} title={title}>{title}</span>
-                  <SessionDetails session={session} />
+                  <SessionDetails session={session} wrap />
                   {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
                 </span>
                 <span className="sessions-host" title={host.label}>
