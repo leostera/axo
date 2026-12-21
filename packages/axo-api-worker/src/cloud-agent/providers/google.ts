@@ -66,7 +66,7 @@ export function googleAdapter(input: CloudCompletionInput, message: CloudAssista
     body: {
       contents: replay(input), ...(input.system ? { systemInstruction: { parts: [{ text: input.system }] } } : {}),
       generationConfig: { maxOutputTokens: 32_768, thinkingConfig },
-      ...(input.tools.length ? { tools: [{ functionDeclarations: input.tools.map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema })) }] } : {}),
+      ...(input.tools.length ? { tools: [{ functionDeclarations: input.tools.map(t => ({ name: t.name, description: t.description, parametersJsonSchema: t.inputSchema })) }] } : {}),
     },
     event(event) {
       const e = eventJSON(event);

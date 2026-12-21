@@ -5,7 +5,8 @@ import type { ResolvedCloudProvider } from "../src/cloud-contracts/types";
 import { readSSE } from "../src/cloud-agent/providers/transport";
 
 const secret = "private-credential-do-not-reflect";
-const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] };
+const schema = { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object",
+  properties: { city: { type: "string" } }, required: ["city"], additionalProperties: false };
 const tools = [{ name: "weather", description: "Get weather", inputSchema: schema }];
 const variants: { name: string; resolved: ResolvedCloudProvider; model: string }[] = [
   { name: "Anthropic API key", resolved: { provider: "anthropic", baseUrl: "https://api.anthropic.com", credential: { kind: "apiKey", apiKey: secret } }, model: "claude-sonnet-4-6" },
@@ -148,7 +149,10 @@ for (const variant of variants) {
     } else {
       assert.equal(request.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
       assert.equal(request.headers.get("x-goog-api-key"), secret);
-      assert.equal(request.body.tools[0].functionDeclarations[0].parameters.type, "object");
+      // Gemini's OpenAPI Schema rejects $schema/additionalProperties. Its JSON Schema field
+      // preserves the account's actual tool schemas instead of weakening or dropping keywords.
+      assert.deepEqual(request.body.tools[0].functionDeclarations[0].parametersJsonSchema, schema);
+      assert.equal(request.body.tools[0].functionDeclarations[0].parameters, undefined);
     }
   });
 
