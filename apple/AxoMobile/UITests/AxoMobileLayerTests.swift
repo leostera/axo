@@ -66,9 +66,8 @@ final class AxoMobileLayerTests: XCTestCase {
     let start = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.35 : 0.65, dy: 0.45))
     let end = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.6 : 0.4, dy: 0.45))
     // Too short a way to settle there by distance; its momentum carries it on
-    // (`LayerStackGeometry.projected`). Give native event synthesis several touch samples
-    // rather than relying on a roughly two-frame 2400 pt/s gesture.
-    start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(1200), thenHoldForDuration: 0)
+    // (`LayerStackGeometry.projected`).
+    start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(2400), thenHoldForDuration: 0)
   }
 
   @MainActor
@@ -84,18 +83,27 @@ final class AxoMobileLayerTests: XCTestCase {
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Fix the sidebar spacing", "the same chat, still open")
   }
 
+  /// Test info routing with a distance-based swipe on the non-scrolling header. Short-flick
+  /// momentum is covered separately above and by AxoMobileMotionTests/LayerStackGeometryTests.
+  @MainActor
+  private func swipeHeader(_ app: XCUIApplication, right: Bool) {
+    let start = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.25 : 0.75, dy: 0.1))
+    let end = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.85 : 0.15, dy: 0.1))
+    start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
+  }
+
   @MainActor
   func testASwipeLeftPullsInTheChatInfoAndARightOneSendsItBack() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "2"])
     XCTAssertTrue(waitFor(.conversation, in: app))
-    flick(app, right: false)
+    swipeHeader(app, right: false)
     XCTAssertTrue(waitFor(.info, in: app), "the info comes in over the conversation")
     XCTAssertTrue(app.staticTexts["session-info-title"].label.hasSuffix("Fix the sidebar spacing"), "about the open chat")
-    flick(app, right: false)
+    swipeHeader(app, right: false)
     XCTAssertTrue(waitFor(.info, in: app), "nothing above the info")
-    flick(app, right: true)
+    swipeHeader(app, right: true)
     XCTAssertTrue(waitFor(.conversation, in: app))
-    flick(app, right: false)
+    swipeHeader(app, right: false)
     XCTAssertTrue(waitFor(.info, in: app))
     app.buttons["Back to conversation"].tapWhereItIs()
     XCTAssertTrue(waitFor(.conversation, in: app), "the conversation's strip brings it back")
