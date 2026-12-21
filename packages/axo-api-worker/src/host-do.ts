@@ -1278,6 +1278,11 @@ export class AxoHostDO extends AxoHostRelay {
       return { error: { code: -32005, message: "Host unavailable; nothing sent" } };
     const outcome = await this.agentMetadata.call(input, this.presence().online, forwarded => this.forwardMcpCall(forwarded));
     await this.indexMcpFork(input.frame, outcome);
+    // Durable logs created before attaching compute belong to the creating principal too.
+    if (this.isCloud() && "result" in outcome) {
+      const createdId = extractMcpCreatedSessionId(input.frame, outcome.result);
+      if (createdId) this.agentMetadata.authorizeCreation(input.clientId, createdId);
+    }
     return outcome;
   }
 

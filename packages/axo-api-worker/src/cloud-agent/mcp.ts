@@ -71,6 +71,7 @@ async function tool(runtime: CloudAgentRuntime, name: string, args: Record<strin
       const selected = input.model ? (await runtime.models()).find(model => `${model.provider}/${model.id}` === input.model || model.id === input.model) : undefined;
       if (input.model && !selected) throw new CloudAgentError("Unknown connected cloud model");
       const prior = runtime.creation(input.idempotencyKey);
+      if (prior && !visible(prior)) throw new CloudAgentError("This creation key belongs to another principal");
       const session = await runtime.create(input.name, input.instructions, input.idempotencyKey,
         JSON.stringify({ model: input.model, emoji: input.emoji, harness: input.harness ?? "pi" }));
       if (!prior) {

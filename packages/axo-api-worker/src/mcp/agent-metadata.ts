@@ -54,6 +54,10 @@ export class ManagedAgentMetadata {
   constructor(private readonly sql: SqlStorage, private readonly sessions: () => ClientSession[],
     private readonly changed: (sessionId: string) => void) {}
 
+  authorizeCreation(clientId: string, sessionId: string): void {
+    this.sql.exec("INSERT OR IGNORE INTO managed_agent_visibility (client_id, session_id) VALUES (?, ?)", clientId, sessionId);
+  }
+
   visible(clientId: string, sessionId: string): boolean {
     return this.sql.exec("SELECT 1 FROM managed_agent_visibility WHERE client_id = ? AND session_id = ?", clientId, sessionId).toArray().length > 0;
   }
@@ -90,7 +94,7 @@ export class ManagedAgentMetadata {
     if (typeof agent.id !== "string") return;
     this.sql.exec(`INSERT INTO managed_agent_metadata (session_id, agent_json) VALUES (?, ?)
       ON CONFLICT(session_id) DO UPDATE SET agent_json = excluded.agent_json`, agent.id, JSON.stringify(agent));
-    this.sql.exec("INSERT OR IGNORE INTO managed_agent_visibility (client_id, session_id) VALUES (?, ?)", clientId, agent.id);
+    this.authorizeCreation(clientId, agent.id);
   }
 
   private cachedAgents(input: McpInput): Record<string, unknown>[] {

@@ -564,7 +564,8 @@ for (const path of ["/mcp", "/api/v1/account/hosts/axo_cloud/mcp"]) {
     const a = await ownedToken(h, owner.headers.Cookie!);
     const b = await ownedToken(h, owner.headers.Cookie!);
     expectError(await callTool(h, a, route, "agents_sessions", { agentId: created.id }), "unknownAgent");
-    const own = agentOf(await callTool(h, a, route, "agents_create", { idempotencyKey: crypto.randomUUID(), harness: "pi",
+    const ownKey = crypto.randomUUID();
+    const own = agentOf(await callTool(h, a, route, "agents_create", { idempotencyKey: ownKey, harness: "pi",
       ...(path === "/mcp" ? { workspace: "file://axo_cloud/tmp" } : {}) }));
     const ownPage = pageOf(await callTool(h, a, route, "agents_sessions", { agentId: own.id }));
     assert.equal(ownPage.currentSessionId, own.sessionId);
@@ -575,7 +576,10 @@ for (const path of ["/mcp", "/api/v1/account/hosts/axo_cloud/mcp"]) {
     expectError(await callTool(h, b, route, "agents_create", {
       idempotencyKey: crypto.randomUUID(), harness: "pi", sessionId: ownPage.currentSessionId,
     }), "unknownSession");
-    assert.deepEqual(success(await callTool(h, b, route, "agents_list")).agents, [], "denied discovery/read/attach never primes visibility");
+    expectError(await rpc<ToolResult>(h, b, route, "tools/call", { name: "agents_create", arguments: {
+      idempotencyKey: ownKey, harness: "pi", ...(path === "/mcp" ? { workspace: "file://axo_cloud/tmp" } : {}),
+    } }));
+    assert.deepEqual(success(await callTool(h, b, route, "agents_list")).agents, [], "denied discovery/read/attach/replay never primes visibility");
     assert.deepEqual(success(await callTool(h, a, route, "agents_list")).agents?.map(agent => agent.id), [own.id]);
     const otherOwn = agentOf(await callTool(h, b, route, "agents_create", { idempotencyKey: crypto.randomUUID(), harness: "pi",
       ...(path === "/mcp" ? { workspace: "file://axo_cloud/tmp" } : {}) }));
@@ -584,5 +588,15 @@ for (const path of ["/mcp", "/api/v1/account/hosts/axo_cloud/mcp"]) {
     assert.deepEqual(success(await callTool(h, b, route, "agents_list")).agents?.map(agent => agent.id), [otherOwn.id]);
     assert.deepEqual(success(await callTool(h, a, route, "agents_list")).agents?.map(agent => agent.id), [own.id]);
     assert.equal(pageOf(await call("agents_sessions", { agentId: own.id })).currentSessionId, own.sessionId, "owner access does not depend on OAuth principal visibility");
+    const durable = success(await callTool(h, a, route, "sessions_create", { idempotencyKey: crypto.randomUUID(),
+      ...(path === "/mcp" ? { workspace: "file://axo_cloud/tmp" } : {}) })).session;
+    assert.ok(durable);
+    const durableId = durable.id.startsWith("axo_cloud:") ? durable.id : `axo_cloud:${durable.id}`;
+    const attachedDurable = agentOf(await callTool(h, a, route, "agents_create", {
+      idempotencyKey: crypto.randomUUID(), harness: "pi", sessionId: durableId,
+    }));
+    assert.equal(pageOf(await callTool(h, a, route, "agents_sessions", { agentId: attachedDurable.id })).currentSessionId, durableId);
+    success(await callTool(h, a, route, "sessions_read", { sessionId: durableId }));
+    expectError(await callTool(h, b, route, "agents_sessions", { agentId: attachedDurable.id }), "unknownAgent");
   });
 }
