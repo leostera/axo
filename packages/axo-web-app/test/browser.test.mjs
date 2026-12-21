@@ -639,10 +639,10 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(new URL(page.url()).pathname, "/__tests__/chat");
     await shot("new-chat");
 
-    // Even with two Macs, the sidebar only shows the title and one activity slot.
+    // Even with two Macs, rows have one leading session icon, a title and one activity slot.
     for (const row of await recent.locator(".chat-row").all()) {
       assert.deepEqual(await row.evaluate(el => Array.from(el.children, child => child.classList[0])),
-        ["chat-row-name", "chat-row-marker"]);
+        ["session-icon", "chat-row-name", "chat-row-marker"]);
     }
     // A new chat selects its destination on the shelf above the message card.
     const composer = page.locator(".conversation-footer .composer");

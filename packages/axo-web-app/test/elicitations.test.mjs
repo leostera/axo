@@ -7,7 +7,7 @@ import { mockDictation } from "./dictation-fixture.mjs";
 
 test("global inbox reaches both devices and Yes followed by voice Send never interrupts", {
   skip: !existsSync(chromePath) && "Chrome/Chromium required", timeout: 60_000,
-}, async () => {
+}, async t => {
   const cloud = await startCloud(new Map([
     [sid(1), [record(1, { role: "user", content: "Original chat", timestamp: 1000 }), record(2, { role: "user", content: "One more", timestamp: 2000 })]],
     [sid(2), [record(1, { role: "user", content: "A different chat" })]],
@@ -134,12 +134,13 @@ test("global inbox reaches both devices and Yes followed by voice Send never int
     assert.equal(await phone.getByTestId("elicitation-bell").isDisabled(), true);
     await desktop.getByRole("group", { name: "Listening", exact: true }).waitFor();
     await desktop.getByRole("button", { name: "Send", exact: true }).click();
-    await desktop.waitForFunction(() => document.querySelector("textarea")?.disabled);
+    const draft = desktop.getByRole("textbox", { name: "Message", exact: true });
+    await draft.waitFor();
+    assert.equal(await draft.isDisabled(), false, "waiting for Yes never blocks the next draft");
     assert.equal(cloud.answers.length, 1);
     assert.equal(cloud.prompts.length, 1, "the voice Send waits for acknowledgment of Yes");
     cloud.releaseAnswers();
-    await desktop.waitForFunction(() => !document.querySelector("textarea")?.disabled);
-    assert.equal(cloud.prompts.length, 2);
+    await t.waitFor(() => assert.equal(cloud.prompts.length, 2));
     assert.equal(cloud.prompts[1].text, "These are my recorded words.");
     assert.notEqual(cloud.prompts[1].delivery, "interrupt");
     for (const page of pages) {
