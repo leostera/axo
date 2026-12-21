@@ -16,12 +16,13 @@ public enum HostPresentation {
     switch host.hostKind {
     case "linux": return "host-linux"
     case "windows": return "host-windows"
-    case "cloud": return "host-cloud"
+    case "cloud": return nil
     default: return nil
     }
   }
 
   public static func symbol(_ host: RemoteHost) -> String {
+    if host.isCloud { return "cloud" }
     guard isKnownMac(host) else {
       return host.hostKind == "windows" ? "desktopcomputer" : "server.rack"
     }

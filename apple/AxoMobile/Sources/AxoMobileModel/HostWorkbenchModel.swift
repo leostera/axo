@@ -34,6 +34,8 @@ public final class Chat {
   @ObservationIgnored public let feed = ConversationFeed()
   /// The person asked to stop the reply, and Pi has not stopped yet.
   public fileprivate(set) var isStopping = false
+  /// Live work arrived before the host's working status; duplicate ready metadata is not settlement.
+  @ObservationIgnored fileprivate var inferredWorking = false
   /// Where a restart of the chat's Pi asked for here is (RFD0033); nil when none is.
   public fileprivate(set) var restart: HostWorkbenchModel.Restart?
   /// The slash commands its Pi takes, as last read; nil until they are.
@@ -63,6 +65,8 @@ public final class HostWorkbenchModel {
   /// The Mac's name, as the account lists it now (a person may rename it while it is open).
   public private(set) var hostLabel: String
   public let reference: RemoteHostRef
+  public let isCloud: Bool
+  public private(set) var cloudNeedsProvider = false
   public private(set) var status: RemoteHostStatus
   public private(set) var sessions: [RemoteSession]
   /// A read-only catalog reported by a Pi on this exact host generation; not another chat's settings.
@@ -89,6 +93,13 @@ public final class HostWorkbenchModel {
     chatStore.compactMapValues { $0.pending.isEmpty ? nil : $0.pending }
   }
   public var stopping: Set<SessionID> { Set(chatStore.filter(\.value.isStopping).keys) }
+
+  /// Local work also counts while host status is catching up; an uncertain send is not proof of work.
+  public func isWorking(in id: SessionID) -> Bool {
+    guard let chat = chatStore[id] else { return false }
+    if chat.transcript?.activity == .working || chat.transcript?.hasLiveProgress == true { return true }
+    return chat.pending.contains { $0.state != .uncertain }
+  }
 
   public enum HistoryState: Equatable, Sendable {
     case loading
@@ -201,6 +212,7 @@ public final class HostWorkbenchModel {
 
   public init(host: RemoteHost, connection: HostConnection, feed: any ChatFeed, account: AccountSession) {
     hostLabel = host.label
+    isCloud = host.isCloud
     reference = host.reference
     status = host.status
     sessions = host.sessions.sorted(by: RemoteSession.isCreatedBefore)
@@ -232,6 +244,7 @@ public final class HostWorkbenchModel {
   /// The account's listing of this Mac: its Sessions as listed replace what was known.
   public func adopt(listing host: RemoteHost) {
     guard host.reference == reference else { return }
+    let previousStatuses = sessionStatuses
     status = host.status
     if hostLabel != host.label { hostLabel = host.label }
     for listed in host.sessions {
@@ -239,7 +252,7 @@ public final class HostWorkbenchModel {
       if sessions.first(where: { $0.sessionId == listed.sessionId })?.pi != listed.pi { chatStore[listed.sessionId]?.chosen = nil }
     }
     sessions = (host.sessions + created.values).sorted(by: RemoteSession.isCreatedBefore)
-    settleChats()
+    settleChats(previousStatuses: previousStatuses)
     if let selected = selectedSessionID, !sessions.contains(where: { $0.sessionId == selected }),
       chatStore[selected]?.pending.isEmpty ?? true
     {
@@ -249,6 +262,7 @@ public final class HostWorkbenchModel {
 
   /// Sessions of this Mac that changed (listed, renamed, moved on, archived).
   func update(_ changed: [RemoteSession]) {
+    let previousStatuses = sessionStatuses
     for session in changed where session.hostId == reference.hostId {
       if let index = sessions.firstIndex(where: { $0.sessionId == session.sessionId }) {
         // What Pi runs is now as the Mac says, whatever was picked here.
@@ -259,11 +273,17 @@ public final class HostWorkbenchModel {
         sessions.sort(by: RemoteSession.isCreatedBefore)
       }
     }
-    settleChats()
+    settleChats(previousStatuses: previousStatuses)
   }
 
-  /// Whether the agent is working comes from the host's listing of each Session.
-  private func settleChats() {
+  private var sessionStatuses: [SessionID: RemoteSessionStatus] {
+    Dictionary(uniqueKeysWithValues: sessions.compactMap { session in
+      session.status.map { (session.sessionId, $0) }
+    })
+  }
+
+  /// An explicit working → ready transition settles live work; a metadata-only ready echo does not.
+  private func settleChats(previousStatuses: [SessionID: RemoteSessionStatus] = [:]) {
     for session in sessions {
       if let chat = chatStore[session.sessionId], let restart = chat.restart, let status = session.status {
         switch (restart, status) {
@@ -273,8 +293,14 @@ public final class HostWorkbenchModel {
         }
       }
       guard let status = session.status, let chat = chatStore[session.sessionId], chat.transcript != nil else { continue }
+      if status == .working { chat.inferredWorking = false }
+      else if status == .unavailable || (status == .ready && previousStatuses[session.sessionId] == .working) {
+        chat.inferredWorking = false
+      } else if chat.inferredWorking { continue }
       let working = status == .working
-      if (chat.transcript?.activity == .working) != working { chat.transcript?.settle(working: working) }
+      if (chat.transcript?.activity == .working) != working || status == .unavailable {
+        chat.transcript?.settle(working: working)
+      }
       if !working, chat.isStopping { chat.isStopping = false }
     }
   }
@@ -306,6 +332,7 @@ public final class HostWorkbenchModel {
       return
     }
     changeChat(id) { $0.append(records) }
+    inferWorking(in: id, fromRecords: true)
     showHistoryState(of: id)
   }
 
@@ -316,6 +343,24 @@ public final class HostWorkbenchModel {
     }
     guard chatStore[id]?.transcript != nil else { return }
     changeChat(id) { $0.progress(slot: slot, snapshot: snapshot) }
+    if slot != "question" { inferWorking(in: id) }
+  }
+
+  /// Live progress and new durable turn records bridge delayed host status, without treating old history as active.
+  private func inferWorking(in id: SessionID, fromRecords: Bool = false) {
+    guard let chat = chatStore[id], let transcript = chat.transcript else { return }
+    let status = sessions.first { $0.sessionId == id }?.status
+    guard status != .unavailable else { return }
+    if transcript.hasLiveProgress || (fromRecords && transcript.hasUnsettledTurn) {
+      if transcript.activity != .working {
+        chat.inferredWorking = true
+        chat.transcript?.settle(working: true)
+      }
+    } else if chat.inferredWorking && !transcript.hasUnsettledTurn && status != .working {
+      chat.inferredWorking = false
+      chat.transcript?.settle(working: false)
+      chat.isStopping = false
+    }
   }
 
   /// The cloud copy was cut back: what came after `keep` goes.
@@ -399,6 +444,9 @@ public final class HostWorkbenchModel {
       changeChat(id) { transcript in
         for progress in result.progress { transcript.progress(slot: progress.slot, snapshot: progress.snapshot) }
       }
+      // Re-read current listing after the await. Historical unfinished turns alone are not live work.
+      let unknownWithTools = sessions.first { $0.sessionId == id }?.status == nil && chat.transcript?.hasRunningTools == true
+      inferWorking(in: id, fromRecords: unknownWithTools)
       // Replaying now is safe: the initial transcript exists, and clearing the request fence
       // makes receive apply/ack these records rather than buffer them again.
       chat.historyRequest = nil
@@ -573,6 +621,7 @@ public final class HostWorkbenchModel {
       outcome = .uncertain
     } catch {
       account.noteFailure(error)
+      noteCloudFailure(error)
       // A refusal after an unknown outcome proves nothing: the first try may still land.
       let unknown = Self.deliveryUncertain(error) || (attempt > 0 && Self.isHostOffline(error))
       outcome = unknown ? .uncertain : .notSent
@@ -744,11 +793,13 @@ public final class HostWorkbenchModel {
       let models = try await connection.availableModels(for: agent)
       guard draftModelsRequest == request, status == .online, link == .connected else { return }
       draftModels = models
-      if models.isEmpty { draftModelsFailure = "This agent reported no available models." }
+      receiveCloudModels(models)
+      if models.isEmpty { draftModelsFailure = isCloud ? CloudAssistant.setupMessage : "This agent reported no available models." }
     } catch is CancellationError {
     } catch {
       guard draftModelsRequest == request else { return }
       account.noteFailure(error)
+      noteCloudFailure(error)
       if case AxoClientError.serverRejected(let code, let message) = error {
         draftModelsFailure = code == -32601
           ? "Update Axo on this host to list models before starting a chat." : message
@@ -768,6 +819,7 @@ public final class HostWorkbenchModel {
     do {
       let models = try await connection.piModels(in: id)
       chat(id).models = models
+      receiveCloudModels(models)
       guard let available = models.first(where: { $0.isModel(choice.runtime.model) }),
         choice.thinkingLevel.map(available.thinkingLevels.contains) ?? true
       else {
@@ -783,6 +835,7 @@ public final class HostWorkbenchModel {
       return false
     } catch {
       account.noteFailure(error)
+      noteCloudFailure(error)
       failure = Self.controlFailure(error)
       return false
     }
@@ -794,9 +847,11 @@ public final class HostWorkbenchModel {
     do {
       let models = try await connection.piModels(in: id)
       chat(id).models = models
+      receiveCloudModels(models)
     } catch is CancellationError {
     } catch {
       account.noteFailure(error)
+      noteCloudFailure(error)
       failure = Self.controlFailure(error)
     }
     return chatStore[id]?.models
@@ -826,6 +881,7 @@ public final class HostWorkbenchModel {
     } catch {
       account.noteFailure(error)
       chat.chosen = nil
+      noteCloudFailure(error)
       failure = Self.controlFailure(error)
     }
   }
@@ -889,9 +945,20 @@ public final class HostWorkbenchModel {
     }
   }
 
+  private func receiveCloudModels(_ models: [PiModel]) {
+    guard isCloud else { return }
+    cloudNeedsProvider = models.isEmpty
+    if !models.isEmpty, failure == CloudAssistant.setupMessage { failure = nil }
+  }
+
+  private func noteCloudFailure(_ error: Error) {
+    if CloudAssistant.providerRequired(error, isCloud: isCloud) { cloudNeedsProvider = true }
+  }
+
   private func fail(_ error: Error) {
     account.noteFailure(error)
-    failure = error.localizedDescription
+    noteCloudFailure(error)
+    failure = cloudNeedsProvider ? CloudAssistant.setupMessage : error.localizedDescription
   }
 }
 

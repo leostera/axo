@@ -101,6 +101,33 @@ final class ConversationRevealTests: XCTestCase {
     XCTAssertEqual(shown.map(\.presentation), [.plain, .plain])
   }
 
+  func testSupersededThinkingDoesNotHoldToolsOrFinalReplyBehindSequentialReveals() {
+    let reveal = ConversationReveal()
+    let user = message("1", .user)
+    _ = reveal.shown(sessionId: "a", messages: [user], live: [])
+    let thinking = (0..<20).map { message("2#\($0)", .thinking, "Long thinking block", reply: 100, piece: $0) }
+    var shown = reveal.shown(sessionId: "a", messages: [user], live: [thinking[0]])
+    XCTAssertEqual(shown.last?.presentation, .reveal(final: false, hurry: false))
+    reveal.reveal(thinking[0].key, upTo: 2)
+    let tool = message("2#20", .tool, "Run tests", reply: 100, piece: 20)
+    let reply = message("2#21", .assistant, "All passed", reply: 100, piece: 21)
+    shown = reveal.shown(sessionId: "a", messages: [user] + thinking + [tool, reply], live: [])
+    XCTAssertEqual(shown.count, 23)
+    XCTAssertTrue(shown.filter { $0.message.role == .thinking }.allSatisfy { $0.presentation == .plain })
+    XCTAssertEqual(shown.last?.message, reply)
+    XCTAssertEqual(shown.last?.presentation, .reveal(final: true, hurry: false))
+    XCTAssertEqual(reveal.revealed(thinking[0].key), 0)
+  }
+
+  func testOnlyTheLatestLiveThinkingBlockReveals() {
+    let reveal = ConversationReveal()
+    let user = message("1", .user)
+    _ = reveal.shown(sessionId: "a", messages: [user], live: [])
+    let blocks = [message("live#0", .thinking, reply: 20), message("live#1", .thinking, reply: 20, piece: 1)]
+    let shown = reveal.shown(sessionId: "a", messages: [user], live: blocks)
+    XCTAssertEqual(shown.map(\.presentation), [.plain, .plain, .reveal(final: false, hurry: false)])
+  }
+
   // MARK: - Pace
 
   func testWordsComeOutWholeAtAnEvenPace() {

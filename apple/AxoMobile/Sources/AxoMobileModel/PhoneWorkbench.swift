@@ -14,6 +14,7 @@ public protocol AccountFeed: ChatFeed {
   func disconnect() async
   func refresh() async throws -> ClientHello
   func projects(_ request: ProjectRequest) async throws -> ProjectSnapshot
+  func assistant(_ request: AssistantRequest) async throws -> AssistantSnapshot
   func projectUsage(_ request: ProjectUsageRequest) async throws -> ProjectUsageResult
   func queue(_ request: AccountQueueRequest) async throws -> AccountQueueSnapshot
   func branches(_ request: BranchRequest) async throws -> BranchSnapshot
@@ -47,6 +48,12 @@ public struct MobileSessionActivity: Equatable, Sendable {
   }
 }
 
+extension AccountFeed {
+  public func assistant(_ request: AssistantRequest) async throws -> AssistantSnapshot {
+    throw AxoClientError.serverRejected(code: -32601, message: "This server does not support Ask Axo.")
+  }
+}
+
 extension AccountConnection: AccountFeed {}
 
 /// Everything the phone shows: the account's Macs, and the one open Session on one of them.
@@ -63,8 +70,10 @@ public final class PhoneWorkbench {
 
     public let projectID: UUID?
     public let coordinator: Bool?
+    public let assistant: Bool?
 
-    public init(host: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false) {
+    public init(host: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false, assistant: Bool = false) {
+      self.assistant = session == nil && assistant ? true : nil
       self.coordinator = session == nil && coordinator && projectID != nil ? true : nil
       self.projectID = session == nil ? projectID : nil
       self.host = host
@@ -75,6 +84,11 @@ public final class PhoneWorkbench {
   public let hosts: HostsModel
   public let projects = MobileProjects()
   public let branches = MobileBranches()
+  public private(set) var assistantSession: AssistantSession?
+  public private(set) var assistantReady = false
+  public private(set) var assistantFailure: String?
+  @ObservationIgnored private var assistantRead = UUID()
+  @ObservationIgnored private var creatingAssistant = false
   public let composer: MobileComposer
   public private(set) var selection: Selection?
   /// The open Mac, if any.
@@ -190,7 +204,7 @@ public final class PhoneWorkbench {
     }
   }
   public func chooseAgent(_ agent: CodingAgent, voice: VoicePrompt? = nil) {
-    guard isDrafting, !isSending, newChatAgent != agent else { return }
+    guard !isAssistant, isDrafting, !isSending, newChatAgent != agent else { return }
     voice?.destinationOptionsChanged()
     newChatAgent = agent
   }
@@ -244,8 +258,7 @@ public final class PhoneWorkbench {
 
   public func activity(of entry: ChatMenuEntry) -> MobileSessionActivity {
     let id = entry.session.sessionId
-    let running = selection?.host == entry.host.hostId && selection?.session == id &&
-      current?.chat(id).transcript?.activity == .working
+    let running = current?.reference.hostId == entry.host.hostId && current?.isWorking(in: id) == true
     return MobileSessionActivity(entry: entry, pending: !pending(in: id, on: entry.host.hostId).isEmpty, running: running)
   }
   @ObservationIgnored private var settledQuestions: [String: Int64] = [:]
@@ -283,6 +296,7 @@ public final class PhoneWorkbench {
 
   let feed: any AccountFeed
   private let account: AccountSession
+  private let startsWithAssistant: Bool
   private let makeWorkbench: @MainActor (RemoteHost) -> HostWorkbenchModel
   /// Pauses between reconnection attempts; tests make them short.
   private let reconnectDelays: [Duration]
@@ -296,6 +310,7 @@ public final class PhoneWorkbench {
   public init(
     hosts: HostsModel, feed: any AccountFeed, account: AccountSession,
     draftStore: DraftTextStore? = nil,
+    startsWithAssistant: Bool = false,
     reconnectDelays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(5), .seconds(15)],
     uploadAsset: @escaping @Sendable (ProtectedDraftFile, String, String) async throws -> Attachment = { _, _, _ in
       throw AxoClientError.invalidResponse("attachments are unavailable here")
@@ -306,6 +321,7 @@ public final class PhoneWorkbench {
     self.hosts = hosts
     self.feed = feed
     self.account = account
+    self.startsWithAssistant = startsWithAssistant
     self.composer = MobileComposer(accountID: account.accountID)
     self.draftStore = draftStore
     self.draftAccountID = account.accountID
@@ -387,9 +403,15 @@ public final class PhoneWorkbench {
       reconnectTask = nil
       hosts.adopt(listing)
       listingChanged()
-      if selection == nil { beginNewChat() }
+      if selection == nil {
+        if startsWithAssistant, assistantHost != nil { openAssistant() } else { beginNewChat() }
+      } else if (startsWithAssistant || isAssistant), assistantHost != nil {
+        readWhileConnected { await $0.refreshAssistant() }
+      }
       readWhileConnected { await $0.refreshProjects() }
       await current?.reconnected()
+    case .assistantChanged:
+      if startsWithAssistant || isAssistant { readWhileConnected { await $0.refreshAssistant() } }
     case .projectsChanged(let revision):
       if revision > (projects.revision ?? -1) {
         readWhileConnected { await $0.refreshProjects() }
@@ -529,7 +551,7 @@ public final class PhoneWorkbench {
       // The Mac restarted: its commands must name the new run. Open it again, on the same chat.
       current.stop()
       self.current = nil
-      select(host: selection.host, session: selection.session, projectID: selection.projectID, coordinator: selection.coordinator == true)
+      select(host: selection.host, session: selection.session, projectID: selection.projectID, coordinator: selection.coordinator == true, assistant: selection.assistant == true)
     }
   }
 
@@ -611,6 +633,145 @@ public final class PhoneWorkbench {
     }
   }
 
+  // MARK: - The account assistant
+
+  public var assistantHost: RemoteHost? { CloudAssistant.host(in: hosts.hosts) }
+  public var isAssistant: Bool {
+    guard let selection else { return false }
+    if selection.assistant == true { return true }
+    guard let session = selection.session else { return false }
+    return assistantSession == AssistantSession(hostId: selection.host, sessionId: session)
+  }
+
+  public var assistantNeedsProvider: Bool {
+    guard isAssistant, let current, current.isCloud else { return false }
+    let models = selection?.session.map { current.chat($0).models } ?? current.draftModels
+    return current.cloudNeedsProvider || models?.isEmpty == true
+  }
+
+  /// Opening is navigation only. Only an explicit Send can claim/create the shared assistant.
+  public func openAssistant() {
+    guard let host = assistantHost else {
+      assistantFailure = "Axo Cloud is unavailable. Reconnect and try again."
+      return
+    }
+    newChatAgent = .pi
+    assistantReady = false
+    assistantFailure = nil
+    select(host: host.hostId, session: nil, assistant: true)
+    readWhileConnected { await $0.refreshAssistant() }
+  }
+
+  public func refreshAssistant() async {
+    guard link == .connected, !creatingAssistant else { return }
+    let read = UUID(), credential = account.credentialRevision
+    assistantRead = read
+    do {
+      let snapshot = try await feed.assistant(.get)
+      guard assistantRead == read, account.credentialRevision == credential, link == .connected else { return }
+      let follow = isAssistant
+      let destination = selection
+      if let ref = snapshot.session, !hasAssistant(ref) {
+        hosts.adopt(try await feed.refresh())
+        listingChanged()
+      }
+      guard assistantRead == read, account.credentialRevision == credential, link == .connected else { return }
+      assistantSession = snapshot.session
+      assistantReady = true
+      assistantFailure = nil
+      guard follow, selection == destination else { return }
+      if let ref = snapshot.session {
+        try showAssistant(ref)
+      } else if let host = assistantHost, selection?.assistant != true {
+        // The server migrated the binding. The old physical conversation stays in history.
+        select(host: host.hostId, session: nil, assistant: true)
+      }
+      await refreshCloudModels()
+    } catch is CancellationError {
+    } catch {
+      guard assistantRead == read, account.credentialRevision == credential else { return }
+      account.noteFailure(error)
+      assistantReady = false
+      assistantFailure = error.localizedDescription
+    }
+  }
+
+  private func hasAssistant(_ ref: AssistantSession) -> Bool {
+    hosts.hosts.first(where: { $0.hostId == ref.hostId }).map {
+      sessions(of: $0).contains { $0.sessionId == ref.sessionId }
+    } ?? false
+  }
+
+  private func showAssistant(_ ref: AssistantSession) throws {
+    guard hasAssistant(ref) else { throw CloudAssistant.Failure.syncing }
+    let destination = Selection(host: ref.hostId, session: ref.sessionId)
+    if let source = selection, source.assistant == true, source != destination {
+      // Never replace another device's/local unsent work while following a new binding.
+      if !draft(for: source).isEmpty || !attachments(for: source).isEmpty {
+        guard draft(for: destination).isEmpty, attachments(for: destination).isEmpty else {
+          throw CloudAssistant.Failure.bindingChanged
+        }
+        setDraft(draft(for: source), for: destination)
+        setDraft("", for: source)
+        draftFiles[destination] = draftFiles[source]
+        draftFiles[source] = nil
+        composer.choose(composer.skill(for: source), for: destination, text: draft(for: destination))
+      }
+    }
+    select(host: ref.hostId, session: ref.sessionId)
+  }
+
+  /// Settings dismissal and foreground return both reload the dynamic cloud catalog.
+  public func refreshCloudModels() async {
+    guard let current, current.isCloud, link == .connected else { return }
+    if let session = selection?.session { await current.loadModels(in: session) }
+    else { await current.loadDraftModels(for: .pi) }
+  }
+
+  private func startAssistant(from draft: Selection) async -> SendOutcome {
+    guard let workbench = current, workbench.isCloud, draft.assistant == true,
+      assistantReady, link == .connected else { return .failed }
+    let revision = navigationRevision, credential = account.credentialRevision
+    let choice = modelChoice(for: draft)
+    creatingAssistant = true
+    assistantRead = UUID()
+    defer { creatingAssistant = false }
+    do {
+      let ref = try await CloudAssistant.prepare(request: { try await self.feed.assistant($0) }, create: {
+        guard let id = await workbench.createChat(in: .home, agent: .pi) else {
+          throw CloudAssistant.Failure.createFailed
+        }
+        return AssistantSession(hostId: draft.host, sessionId: id)
+      }, checkCurrent: {
+        guard self.navigationRevision == revision, self.selection == draft,
+          self.account.credentialRevision == credential, self.link == .connected else { throw CancellationError() }
+      })
+      guard account.credentialRevision == credential else { return .failed }
+      assistantSession = ref
+      assistantReady = true
+      guard navigationRevision == revision, selection == draft, current === workbench else { return .failed }
+      if !hasAssistant(ref) {
+        hosts.adopt(try await feed.refresh())
+        listingChanged()
+      }
+      guard navigationRevision == revision, selection == draft, ref.hostId == assistantHost?.hostId else {
+        throw CloudAssistant.Failure.bindingChanged
+      }
+      try showAssistant(ref)
+      let destination = Selection(host: ref.hostId, session: ref.sessionId)
+      initialModels[destination] = choice
+      return await prompt(from: destination)
+    } catch is CancellationError {
+      return .failed
+    } catch {
+      account.noteFailure(error)
+      let message = workbench.cloudNeedsProvider ? CloudAssistant.setupMessage : error.localizedDescription
+      assistantFailure = message
+      workbench.report(message)
+      return .failed
+    }
+  }
+
   /// Whether the screen is on a new chat that does not exist yet.
   public var isDrafting: Bool { selection != nil && selection?.session == nil }
 
@@ -642,7 +803,7 @@ public final class PhoneWorkbench {
     return true
   }
 
-  public func select(host hostID: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false) {
+  public func select(host hostID: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false, assistant: Bool = false) {
     if session != nil || selection?.host != hostID { cancelAgentDiscovery() }
     guard let remote = hosts.hosts.first(where: { $0.hostId == hostID }) else { return }
     if current?.reference.hostId != hostID {
@@ -652,7 +813,7 @@ public final class PhoneWorkbench {
       current = workbench
     }
     navigationRevision += 1
-    selection = Selection(host: hostID, session: session, projectID: projectID, coordinator: coordinator)
+    selection = Selection(host: hostID, session: session, projectID: projectID, coordinator: coordinator, assistant: assistant)
     guard let workbench = current else { return }
     workbench.selectedSessionID = session
     if let session { Task { await workbench.follow(session) } } else { workbench.stop() }
@@ -660,13 +821,13 @@ public final class PhoneWorkbench {
 
   /// Whether the person can choose the Mac the open chat starts on: it is a new chat, and there is
   /// more than one Mac to choose from.
-  public var canChooseHost: Bool { isDrafting && hosts.hosts.count > 1 }
+  public var canChooseHost: Bool { isDrafting && !isAssistant && hosts.hosts.count > 1 }
 
   /// The Mac a new chat starts on, chosen by the message box: what is typed comes along, and the
   /// chat starts in that Mac's home folder. Only a new chat
   /// can move, and only to another Mac of the account that is online.
   public func chooseHost(_ hostID: UUID, voice: VoicePrompt? = nil) {
-    guard let draft = selection, draft.session == nil, draft.host != hostID,
+    guard !isAssistant, let draft = selection, draft.session == nil, draft.host != hostID,
       hosts.hosts.contains(where: { $0.hostId == hostID && $0.status == .online })
     else { return }
     let destination = Selection(host: hostID, session: nil, projectID: draft.projectID, coordinator: draft.coordinator == true)
@@ -984,6 +1145,7 @@ public final class PhoneWorkbench {
 
   /// Whether the open chat's box can go: words or files, and every file uploaded.
   public var canSendDraft: Bool {
+    if isAssistant && (!assistantReady || assistantNeedsProvider) { return false }
     if isDrafting, let agents = availableCodingAgents, !agents.contains(newChatAgent) { return false }
     guard let selection else { return false }
     let files = attachments(for: selection)
@@ -1010,7 +1172,10 @@ public final class PhoneWorkbench {
     guard !isSending, let selection, canSendDraft else { return .failed }
     isSending = true
     defer { isSending = false }
-    guard selection.session != nil else { return await startChat(in: .home, from: selection) }
+    guard selection.session != nil else {
+      if selection.assistant == true { return await startAssistant(from: selection) }
+      return await startChat(in: .home, from: selection)
+    }
     let answers = answersInFlight.values.filter { $0.destination == selection }.map(\.result)
     for answer in answers {
       guard await answer.value else { return .failed }
@@ -1029,6 +1194,7 @@ public final class PhoneWorkbench {
     guard !isSending, let selection, selection.session == nil, canSendDraft else { return .failed }
     isSending = true
     defer { isSending = false }
+    if selection.assistant == true { return await startAssistant(from: selection) }
     return await startChat(in: place, from: selection)
   }
 

@@ -1,3 +1,4 @@
+import AxoClient
 import AxoMobileModel
 import AxoProtocol
 import SwiftUI
@@ -13,6 +14,7 @@ struct SettingsView: View {
   let pair: () -> Void
   let startChat: (UUID) -> Void
   var opening: Opening = .settings
+  var providerEndpoint: RelayEndpoint = .production
   var openAppsInWorkbench: (() -> Void)? = nil
   let signOut: () -> Void
   @Environment(\.dismiss) private var dismiss
@@ -25,18 +27,19 @@ struct SettingsView: View {
   @State private var confirmingSignOut = false
 
   enum Opening: String, Identifiable {
-    case settings, apps, machines
+    case settings, apps, machines, providers
     var id: String { rawValue }
   }
 
   private enum Page: String, CaseIterable {
-    case account, machines, apps, appearance, chats, notifications
+    case account, machines, apps, providers, appearance, chats, notifications
 
     var title: String {
       switch self {
       case .account: "Profile"
       case .machines: "Machines"
       case .apps: "Apps"
+      case .providers: "Providers"
       case .appearance: "Appearance"
       case .chats: "Chats"
       case .notifications: "Notifications"
@@ -48,6 +51,7 @@ struct SettingsView: View {
       case .account: "person.crop.circle"
       case .machines: "desktopcomputer"
       case .apps: "powerplug"
+      case .providers: "key.horizontal"
       case .appearance: "paintpalette"
       case .chats: "bubble.left.and.bubble.right"
       case .notifications: "bell"
@@ -70,7 +74,7 @@ struct SettingsView: View {
       let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
       return "\(count) connected"
     case .appearance: return appearance.title
-    case .chats, .notifications: return ""
+    case .chats, .notifications, .providers: return ""
     }
   }
 
@@ -108,6 +112,7 @@ struct SettingsView: View {
       switch opening {
       case .machines: select(.machines)
       case .apps: select(.apps)
+      case .providers: select(.providers)
       case .settings: break
       }
     }
@@ -149,6 +154,9 @@ struct SettingsView: View {
       MachinesSettings(workbench: workbench,
         pair: pair, startChat: startChat)
     case .apps: AppsView(model: apps)
+    case .providers:
+      ProvidersSettingsView(account: account, endpoint: providerEndpoint)
+        .id(account.credentialRevision)
     case .appearance: appearancePage
     case .chats: chatsPage
     case .notifications: NotificationPreferencesView()
@@ -347,14 +355,16 @@ private struct MachinesSettings: View {
       .accessibilityLabel(host.label)
       .accessibilityValue("\(status), \(sessions)")
       .accessibilityHint(online ? "Starts a new chat on this machine" : "")
-      Button {
-        newName = host.label
-        renaming = host
-      } label: {
-        Image(systemName: "pencil").foregroundStyle(.secondary)
-          .frame(width: 44, height: 44).contentShape(Rectangle())
+      if !host.isCloud {
+        Button {
+          newName = host.label
+          renaming = host
+        } label: {
+          Image(systemName: "pencil").foregroundStyle(.secondary)
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel("Rename \(host.label)")
       }
-      .accessibilityLabel("Rename \(host.label)")
     }
     .buttonStyle(.plain)
   }

@@ -81,6 +81,11 @@ public final class ConversationReveal {
     var shown: [Shown] = []
     for (index, (message, isLive)) in all.enumerated() {
       let key = message.key
+      // Thinking already superseded by another block must not hold the reply behind its animation.
+      if message.role == .thinking, index < all.count - 1 {
+        done.insert(key)
+        progress[key] = nil
+      }
       let presentation: Presentation
       if revealing.contains(key), !done.contains(key) {
         let more = index < all.count - 1

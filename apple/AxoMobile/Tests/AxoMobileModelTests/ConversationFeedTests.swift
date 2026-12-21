@@ -54,6 +54,23 @@ final class ConversationFeedTests: XCTestCase {
     for _ in 0..<300 where feed.items.contains(where: { $0.revealed != nil }) { feed.tick(after: 0.032) }
   }
 
+  func testSupersededThinkingReleasesTheActualFeedBeforeItsRevealClockFinishes() {
+    var (feed, transcript) = opened([user(1, "Go")])
+    transcript.progress(slot: "message", snapshot: jsonValue(
+      #"{"message":{"role":"assistant","timestamp":100,"content":[{"type":"thinking","thinking":"A long analysis still being revealed"}]}}"#))
+    feed.update(transcript: transcript, pending: [])
+    let thinking = feed.items.last
+    XCTAssertNotNil(thinking?.revealed)
+    transcript.append([piRecord(2, message:
+      #"{"role":"assistant","timestamp":100,"content":[{"type":"thinking","thinking":"A long analysis still being revealed"},{"type":"toolCall","id":"t1","name":"bash","arguments":{}},{"type":"text","text":"The result"}]}"#)])
+    feed.update(transcript: transcript, pending: [])
+    XCTAssertEqual(feed.items.count, 4, "Thinking must not hide the tool or answer")
+    XCTAssertTrue(feed.items[1] === thinking, "The streamed thinking row retains its identity")
+    XCTAssertNil(thinking?.revealed, "Superseded thinking immediately shows all its words")
+    guard case .message(let shown) = feed.items.last?.row else { return XCTFail("The answer is visible") }
+    XCTAssertEqual(shown.message.text, "The result")
+  }
+
   func testAStreamedReplyChangesItsOwnRowAndNotTheList() {
     var (feed, transcript) = opened([user(1, "hi"), reply(2, "Hello")])
     transcript.settle(working: true)

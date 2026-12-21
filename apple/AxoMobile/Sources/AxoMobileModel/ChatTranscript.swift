@@ -280,7 +280,7 @@ public struct ChatTranscript: Equatable, Sendable {
   }
 
   public private(set) var messages: [ChatMessage] = []
-  /// Whether the agent is working, as the host last said.
+  /// Whether the agent is working, from host status or live turn evidence reconciled by the workbench.
   public private(set) var activity: Activity = .idle
   /// The reply the agent is writing, as far as it has got; gone once the reply is whole.
   public private(set) var live: [ChatMessage] = []
@@ -295,6 +295,12 @@ public struct ChatTranscript: Equatable, Sendable {
   private var recordedReplies: Set<Int64> = []
   /// Running tools' output so far, by call id.
   private var toolOutput: [String: String] = [:]
+  private var activeTurnTools: Set<String> = []
+  private var unidentifiedOpenTool = false
+  /// The latest durable turn is waiting for an assistant reply, tools, or a reply after tools.
+  public private(set) var hasUnsettledTurn = false
+  public var hasRunningTools: Bool { !activeTurnTools.isEmpty || unidentifiedOpenTool }
+  public var hasLiveProgress: Bool { !live.isEmpty || !toolOutput.isEmpty }
   /// The clients' prompts whose user message the log holds, by commandId (RFD0024).
   public private(set) var delivered: Set<String> = []
   /// The entry id of the newest user message: the turn a stop names while the agent works.
@@ -391,6 +397,9 @@ public struct ChatTranscript: Equatable, Sendable {
     receipt = nil
     queued = []
     firstReplyEnd = nil
+    activeTurnTools = []
+    unidentifiedOpenTool = false
+    hasUnsettledTurn = false
     append(kept)
   }
 
@@ -441,6 +450,7 @@ public struct ChatTranscript: Equatable, Sendable {
     if !working {
       live = []
       question = nil
+      toolOutput = [:]
     }
   }
 
@@ -481,6 +491,9 @@ public struct ChatTranscript: Equatable, Sendable {
     let promptKey = role == "user" ? receipt.map { HostWorkbenchModel.PendingPrompt.key(commandId: $0) } : nil
     if role == "user" {
       lastUserEntry = id
+      activeTurnTools = []
+      unidentifiedOpenTool = false
+      hasUnsettledTurn = true
       if let receipt {
         delivered.insert(receipt)
         queued.removeAll { $0.commandId == receipt }
@@ -508,8 +521,15 @@ public struct ChatTranscript: Equatable, Sendable {
       recorded.append(Piece(role: .warning, text: warning, tool: nil))
     }
     let editable = role == "user" && Self.editableContent(message["content"])
+    var startedTools = false
     for (index, piece) in recorded.enumerated() {
       var tool = piece.tool
+      if role == "assistant", let tool {
+        startedTools = true
+        if let callID = tool.callID {
+          if results[callID] == nil { activeTurnTools.insert(callID) }
+        } else { unidentifiedOpenTool = true }
+      }
       if let callID = tool?.callID {
         if let result = results[callID] { tool?.fill(result) } else if let output = toolOutput[callID] { tool?.output = output }
       }
@@ -522,6 +542,14 @@ public struct ChatTranscript: Equatable, Sendable {
             ? ChatMessage.replyKey(timestamp: timestamp, index: index) : index == 0 ? promptKey : promptKey.map { "\($0)#\(index)" },
           checkpoint: BranchPoint(cursor: record.cursor, hash: record.hash), endsRecord: index == recorded.count - 1,
           canEdit: editable, skill: piece.skill))
+    }
+    if role == "assistant" {
+      let reason = message["stopReason"]?.stringValue
+      hasUnsettledTurn = reason != "aborted" && reason != "error" && (startedTools || reason == "toolUse")
+      if !hasUnsettledTurn {
+        activeTurnTools = []
+        unidentifiedOpenTool = false
+      }
     }
   }
 
@@ -591,6 +619,7 @@ public struct ChatTranscript: Equatable, Sendable {
       page: AgentPage.parse(message["details"]))
     results[callID] = result
     toolOutput[callID] = nil
+    activeTurnTools.remove(callID)
     if let index = messages.firstIndex(where: { $0.tool?.callID == callID }) {
       messages[index].tool?.fill(result)
     }

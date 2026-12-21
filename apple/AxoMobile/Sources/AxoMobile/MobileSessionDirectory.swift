@@ -9,7 +9,8 @@ struct DirectorySessionTitle: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      Text(entry.session.displayName).font(.callout.weight(unread ? .semibold : .regular)).lineLimit(2)
+      Text(entry.session.displayName).font(.callout.weight(unread ? .semibold : .regular)).lineLimit(1)
+      SessionDetails(session: entry.session)
       let role = project?.coordinator == entry.projectRef ? "Coordinator" : nil
       Text([role, project?.name, entry.session.folderName, entry.host.label].compactMap { $0 }.joined(separator: " · "))
         .font(.caption).foregroundStyle(.secondary).lineLimit(1)

@@ -11,7 +11,9 @@ struct SessionInfoPanel: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
-        OwnMascotView(loading: session?.status == .working)
+        OwnMascotView(loading: session.map {
+          $0.status != .unavailable && ($0.status == .working || $0.status == .starting || workbench?.isWorking(in: $0.sessionId) == true)
+        } ?? false)
           .frame(width: 132)
           .frame(maxWidth: .infinity)
           .padding(.top, 12)
@@ -76,6 +78,8 @@ private struct SessionFacts: View {
     let chat = workbench.chat(session.sessionId)
     VStack(spacing: 0) {
       Fact(label: "Status", value: status)
+      if let purpose = session.purpose { Fact(label: "Purpose", value: purpose) }
+      if let progress = session.statusText { Fact(label: "Progress", value: progress) }
       Fact(label: "Mac", value: workbench.status == .online ? "\(workbench.hostLabel), online" : "\(workbench.hostLabel), offline")
       if let folder = session.folderName { Fact(label: "Folder", value: folder) }
       Fact(label: "Messages", value: messages(chat))
@@ -92,6 +96,7 @@ private struct SessionFacts: View {
 
   private var status: String {
     if workbench.chat(session.sessionId).restart != nil { return "Restarting…" }
+    if session.status != .unavailable, workbench.isWorking(in: session.sessionId) { return "Working" }
     return switch session.status {
     case .starting: "Starting"
     case .ready: "Ready"

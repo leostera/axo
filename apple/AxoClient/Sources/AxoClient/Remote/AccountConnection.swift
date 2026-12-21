@@ -169,6 +169,11 @@ public final class AccountConnection: Sendable {
     return try await rpc.call("axo.client.projects.v2", params: request, timeout: .seconds(20))
   }
 
+  public func assistant(_ request: AssistantRequest) async throws -> AssistantSnapshot {
+    try await connect()
+    return try await rpc.call("axo.client.assistant", params: request, timeout: .seconds(20))
+  }
+
   public func projectUsage(_ request: ProjectUsageRequest) async throws -> ProjectUsageResult {
     try await connect()
     return try await rpc.call("axo.client.projects.usage", params: request, timeout: .seconds(30))
@@ -390,6 +395,9 @@ private actor Router {
   /// A notice from the account's socket (`host` nil) or a host's.
   func receive(_ notification: JSONRPCNotification, from host: UUID?) async {
     switch notification.method {
+    case "axo.client.assistant.changed":
+      guard host == nil else { return }
+      sink.yield(.assistantChanged)
     case "axo.client.projects.changed":
       struct Revision: Decodable { let revision: Int }
       guard host == nil, let change = try? notification.params(as: Revision.self) else { return }

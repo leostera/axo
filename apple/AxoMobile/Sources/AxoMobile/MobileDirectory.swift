@@ -257,7 +257,10 @@ private struct ProjectListView: View {
               }
             }
             if let latest = summary.latest {
-              Text(latest.session.displayName).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(latest.session.displayName).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                SessionDetails(session: latest.session)
+              }
             }
             HStack(spacing: 10) {
               Text("\(summary.count) \(summary.count == 1 ? "session" : "sessions")")

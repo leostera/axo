@@ -118,6 +118,7 @@ struct SessionSearchView: View {
         }.frame(width: 18, height: 18)
         VStack(alignment: .leading, spacing: 3) {
           Text(match.session.displayName).font(.callout.weight(unread && marker.showsBold ? .semibold : .regular))
+          SessionDetails(session: match.session)
           Text(detail).font(.caption).foregroundStyle(.secondary)
         }.lineLimit(1)
         Spacer(minLength: 0)

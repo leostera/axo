@@ -120,6 +120,7 @@ struct WorkbenchView: View {
     _workbench = State(initialValue: PhoneWorkbench(
       hosts: HostsModel(profile: client), feed: feed, account: account,
       draftStore: account.accountID.map { DraftTextStore(url: DraftTextStore.location(accountID: $0)) },
+      startsWithAssistant: true,
       uploadAsset: { file, name, mimeType in try await assets.upload(file.upload, name: name, mimeType: mimeType) },
       makeWorkbench: { host in
         HostWorkbenchModel(
@@ -303,13 +304,14 @@ struct WorkbenchView: View {
     }
     .sheet(item: $settings, onDismiss: {
       if pendingPairing { pendingPairing = false; showingPairing = true }
+      Task { await workbench.refreshCloudModels() }
     }) { opening in
       SettingsView(account: environment.account, hosts: workbench.hosts, apps: apps, chatList: chatPrefs,
         workbench: workbench, pair: { pendingPairing = true; settings = nil }, startChat: { host in
           settings = nil
           workbench.select(host: host, session: nil)
           show(.conversation)
-        }, opening: opening,
+        }, opening: opening, providerEndpoint: environment.endpoint,
         openAppsInWorkbench: usesAppsPane ? { openApps() } : nil) {
         let revision = environment.account.credentialRevision
         Task {
@@ -407,7 +409,10 @@ struct WorkbenchView: View {
         workbench.suspend()
       // From the background the scene passes through inactive first; the model knows whether
       // it let go and has anything to resume.
-      case .active: Task { await workbench.resume() }
+      case .active: Task {
+        await workbench.resume()
+        await workbench.refreshCloudModels()
+      }
       default: break
       }
     }
@@ -528,6 +533,7 @@ struct WorkbenchView: View {
       },
       voice: voice,
       showApps: openApps,
+      showProviders: { settings = .providers },
       showRequests: detail == .conversation && (horizontalSizeClass == .regular || layer == .conversation)
         ? { showingRequests = true } : nil,
       showInfo: horizontalSizeClass == .regular ? { toggleInfo() } : nil,
@@ -781,8 +787,17 @@ struct WorkbenchView: View {
 
   private var menuHeader: some View {
     HStack(spacing: 8) {
-      OwnMascotView(loading: workbench.hosts.phase == .loading).frame(width: 34, height: 32)
-      Text("Axo").font(.headline)
+      Button {
+        workbench.openAssistant()
+        show(.conversation)
+      } label: {
+        HStack(spacing: 8) {
+          OwnMascotView(loading: workbench.hosts.phase == .loading).frame(width: 34, height: 32)
+          Text("Axo").font(.headline)
+        }
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Ask Axo")
       Spacer()
       markAllRead
     }
@@ -807,6 +822,7 @@ struct WorkbenchView: View {
 
   private var navigationRows: some View {
     Group {
+      navRow("Ask Axo", "cloud") { workbench.openAssistant(); show(.conversation) }
       navRow("New chat", "square.and.pencil") { workbench.beginNewChat(); show(.conversation) }
         .keyboardShortcut("n", modifiers: .command)
       navRow("Search", "magnifyingglass") { showingSearch = true }
@@ -975,10 +991,13 @@ private struct SessionRow: View {
   private var isSelected: Bool { workbench.selection == selection }
   var body: some View {
     HStack(spacing: 8) {
-      Text(name)
-        .font(.callout.weight(unseen?.showsBold == true ? .semibold : .regular))
-        .lineLimit(1)
-        .layoutPriority(1)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(name)
+          .font(.callout.weight(unseen?.showsBold == true ? .semibold : .regular))
+          .lineLimit(1)
+        SessionDetails(session: entry.session)
+      }
+      .layoutPriority(1)
       Spacer(minLength: 0)
       let activity = workbench.activity(of: entry)
       if hovering {
@@ -993,7 +1012,8 @@ private struct SessionRow: View {
     }
       .padding(.horizontal, MenuLayout.rowTextInset)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .frame(height: MenuLayout.rowHeight)
+      .padding(.vertical, entry.session.purpose != nil || entry.session.statusText != nil ? 6 : 0)
+      .frame(minHeight: MenuLayout.rowHeight)
       .background {
         if isSelected {
           // A tint of the text colour, so it shows on the light menu as well as the dark one.
@@ -1014,7 +1034,8 @@ private struct SessionRow: View {
     let activity = workbench.activity(of: entry)
     return [isSelected ? "Selected" : "", pinned ? "Pinned" : "", unseen != nil ? "Unseen" : "", host ?? "",
             activity.working ? "Working" : "", activity.needsAttention ? "Needs your attention" : "",
-            activity.stopped ? "Stopped" : "", age ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
+            activity.stopped ? "Stopped" : "", entry.session.purpose.map { "Purpose: \($0)" } ?? "",
+            entry.session.statusText.map { "Progress: \($0)" } ?? "", age ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
   }
 }
 

@@ -56,6 +56,17 @@ final class ScrollFollowTests: XCTestCase {
     }
   }
 
+  func testLayoutShrinkThenStreamedGrowthDoesNotDetachOrRaiseJumpWithoutAReaderGesture() {
+    var follow = ScrollFollow()
+    for _ in 0..<20 {
+      // A tool collapses, then a thinking block grows before layout catches up. Neither is a reader gesture.
+      XCTAssertEqual(follow.scrollingChanged(to: .idle, atEnd: false), .stay)
+      XCTAssertEqual(follow.contentChangedAtEnd(), .keepAtEnd)
+      XCTAssertTrue(follow.isFollowing)
+      XCTAssertFalse(follow.hasNew)
+    }
+  }
+
   func testSendingGoesToTheEndFromAnywhere() {
     var follow = ScrollFollow()
     _ = follow.scrollingChanged(to: .byReader, atEnd: true)

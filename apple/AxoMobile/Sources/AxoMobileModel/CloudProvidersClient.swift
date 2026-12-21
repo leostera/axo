@@ -1,0 +1,109 @@
+import AxoClient
+import Foundation
+
+public protocol CloudProvidersService: Sendable {
+  func get() async throws -> CloudProvidersSnapshot
+  func start(provider: CloudProviderID) async throws -> CloudProviderLogin
+  func poll(provider: CloudProviderID, flowId: UUID) async throws -> CloudProviderPoll
+  func complete(provider: CloudProviderID, flowId: UUID, code: String) async throws -> CloudProvidersSnapshot
+  func connectAPIKey(provider: CloudProviderID, apiKey: String) async throws -> CloudProvidersSnapshot
+  func disconnect(provider: CloudProviderID) async throws -> CloudProvidersSnapshot
+  func test(provider: CloudProviderID) async throws
+  func setDefault(_ model: CloudDefaultModel?) async throws -> CloudProvidersSnapshot
+}
+
+/// Only talks to the owner-only account API. Never sends credentials through chat or URLs.
+public struct CloudProvidersClient: CloudProvidersService, Sendable {
+  private let endpoint: RelayEndpoint
+  private let tokens: any SessionTokenProvider
+  private let loader: any HTTPDataLoading
+
+  public init(endpoint: RelayEndpoint = .production, tokens: any SessionTokenProvider,
+    loader: any HTTPDataLoading = RelayCredentials.makeURLSession()
+  ) {
+    self.endpoint = endpoint; self.tokens = tokens; self.loader = loader
+  }
+
+  public func get() async throws -> CloudProvidersSnapshot { try await request(nil) }
+  public func start(provider: CloudProviderID) async throws -> CloudProviderLogin {
+    try await request(Body(op: "startLogin", provider: provider))
+  }
+  public func poll(provider: CloudProviderID, flowId: UUID) async throws -> CloudProviderPoll {
+    try await request(Body(op: "pollLogin", provider: provider, flowId: flowId))
+  }
+  public func complete(provider: CloudProviderID, flowId: UUID, code: String) async throws -> CloudProvidersSnapshot {
+    let code = try Self.credential(code, key: false)
+    return try await request(Body(op: "completeLogin", provider: provider, flowId: flowId, code: code))
+  }
+  public func connectAPIKey(provider: CloudProviderID, apiKey: String) async throws -> CloudProvidersSnapshot {
+    let key = try Self.credential(apiKey, key: true)
+    return try await request(Body(op: "connectApiKey", provider: provider, apiKey: key))
+  }
+  public func disconnect(provider: CloudProviderID) async throws -> CloudProvidersSnapshot {
+    try await request(Body(op: "disconnect", provider: provider))
+  }
+  public func test(provider: CloudProviderID) async throws {
+    struct Confirmation: Decodable { let ok: Bool }
+    let result: Confirmation = try await request(Body(op: "test", provider: provider))
+    guard result.ok else { throw CloudProviderError.unexpectedResponse }
+  }
+  public func setDefault(_ model: CloudDefaultModel?) async throws -> CloudProvidersSnapshot {
+    try await request(Body(op: "setDefault", defaultModel: model))
+  }
+
+  public static func credential(_ text: String, key: Bool) throws -> String {
+    let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard (1...8192).contains(value.utf16.count), !key || !value.contains(where: \.isWhitespace) else {
+      throw CloudProviderError.invalidCredential
+    }
+    return value
+  }
+
+  private struct Body: Encodable {
+    let op: String
+    var provider: CloudProviderID? = nil
+    var flowId: UUID? = nil
+    var code: String? = nil
+    var apiKey: String? = nil
+    var defaultModel: CloudDefaultModel? = nil
+    private enum CodingKeys: String, CodingKey { case op, provider, flowId, code, apiKey, defaultModel }
+    func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: CodingKeys.self)
+      try c.encode(op, forKey: .op)
+      try c.encodeIfPresent(provider, forKey: .provider)
+      try c.encodeIfPresent(flowId?.uuidString.lowercased(), forKey: .flowId)
+      try c.encodeIfPresent(code, forKey: .code)
+      try c.encodeIfPresent(apiKey, forKey: .apiKey)
+      // Clearing is explicit JSON null, not an omitted field.
+      if op == "setDefault" { try c.encode(defaultModel, forKey: .defaultModel) }
+    }
+  }
+
+  private func request<Value: Decodable>(_ body: Body?) async throws -> Value {
+    var request = URLRequest(url: endpoint.webURL("/api/v1/account/providers"))
+    request.httpMethod = body == nil ? "GET" : "POST"
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let body {
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.httpBody = try JSONEncoder().encode(body)
+    }
+    request = try await RelayCredentials.authorize(request, with: tokens)
+    try Task.checkCancellation()
+    let data: Data
+    let response: HTTPURLResponse
+    do { (data, response) = try await loader.load(request, maximumBytes: 1_048_576) }
+    catch is CancellationError { throw CancellationError() }
+    catch let error as URLError where error.code == .cancelled { throw CancellationError() }
+    catch { throw CloudProviderError.unreachable }
+    try Task.checkCancellation()
+    guard (200..<300).contains(response.statusCode) else {
+      if response.statusCode == 401 { throw RelayError.signInRequired }
+      // Neither upstream bodies nor transport diagnostics are safe to show: either may echo a key.
+      throw CloudProviderError.refused(response.statusCode)
+    }
+    do { return try JSONDecoder().decode(Value.self, from: data) }
+    catch { throw CloudProviderError.unexpectedResponse }
+  }
+}

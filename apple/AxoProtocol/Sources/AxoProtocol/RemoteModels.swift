@@ -47,6 +47,9 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
   public let folderName: String?
   public let name: String?
   public let emoji: String?
+  /// Cloud-owned agent metadata; absent on older servers or after being cleared.
+  public let purpose: String?
+  public let statusText: String?
   public let status: RemoteSessionStatus?
   public let hasAgent: Bool?
   public let agent: CodingAgent?
@@ -71,7 +74,8 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
 
   public init(
     hostId: UUID, sessionId: SessionID, folderName: String? = nil,
-    name: String? = nil, emoji: String? = nil, status: RemoteSessionStatus? = nil, hasAgent: Bool? = nil, agent: CodingAgent? = nil,
+    name: String? = nil, emoji: String? = nil, purpose: String? = nil, statusText: String? = nil,
+    status: RemoteSessionStatus? = nil, hasAgent: Bool? = nil, agent: CodingAgent? = nil,
     shells: [RemoteShell] = [], layout: SessionLayout? = nil, updatedAt: String = "",
     lastMessageAt: Int64? = nil, createdAt: Int64? = nil, workspaceState: WorkspaceState? = nil,
     pi: PiRuntime? = nil, epoch: Int64? = nil, head: Int64? = nil
@@ -81,6 +85,8 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
     self.folderName = folderName
     self.name = name
     self.emoji = emoji
+    self.purpose = purpose
+    self.statusText = statusText
     self.status = status
     self.hasAgent = hasAgent
     self.agent = agent
@@ -101,6 +107,7 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
     self.init(
       hostId: listed.hostId, sessionId: listed.sessionId, folderName: listed.metadata.folderName,
       name: listed.metadata.name, emoji: listed.metadata.emoji,
+      purpose: listed.metadata.purpose, statusText: listed.metadata.statusText,
       status: listed.status, hasAgent: listed.metadata.hasAgent, agent: listed.metadata.agent,
       lastMessageAt: listed.metadata.lastMessageAt, createdAt: listed.metadata.createdAt,
       workspaceState: listed.metadata.workspaceState, pi: listed.metadata.pi, epoch: listed.epoch, head: listed.head)
@@ -119,6 +126,7 @@ public struct RemoteHost: Equatable, Sendable {
   public let lastSeenAt: String
   public let sessions: [RemoteSession]
 
+  public var isCloud: Bool { hostKind == "cloud" }
   public var reference: RemoteHostRef { RemoteHostRef(hostId: hostId, hostGeneration: hostGeneration) }
 
   public init(
@@ -130,8 +138,8 @@ public struct RemoteHost: Equatable, Sendable {
     self.label = label
     self.hostKind = hostKind
     self.model = model
-    self.status = status
-    self.stale = stale
+    self.status = hostKind == "cloud" ? .online : status
+    self.stale = hostKind == "cloud" ? false : stale
     self.lastSeenAt = lastSeenAt
     self.sessions = sessions
   }
@@ -147,10 +155,12 @@ public struct RemoteHost: Equatable, Sendable {
 
 // MARK: - The account's client (RFD0018)
 
-/// What a client lists a Session by. The host owns it and raises its version on every change.
+/// What a client lists a Session by. The host versions its fields; purpose/statusText are cloud-owned overlays.
 public struct SessionMetadata: Decodable, Equatable, Sendable {
   public let name: String?
   public let emoji: String?
+  public let purpose: String?
+  public let statusText: String?
   public let folderName: String?
   public let hasAgent: Bool
   public let agent: CodingAgent?
@@ -166,12 +176,14 @@ public struct SessionMetadata: Decodable, Equatable, Sendable {
   public let pi: PiRuntime?
 
   public init(
-    name: String? = nil, emoji: String? = nil, folderName: String? = nil,
+    name: String? = nil, emoji: String? = nil, purpose: String? = nil, statusText: String? = nil, folderName: String? = nil,
     hasAgent: Bool = true, agent: CodingAgent? = nil, createdAt: Int64? = nil, lastMessageAt: Int64? = nil, archived: Bool = false,
     workspaceState: WorkspaceState? = nil, pi: PiRuntime? = nil
   ) {
     self.name = name
     self.emoji = emoji
+    self.purpose = purpose
+    self.statusText = statusText
     self.folderName = folderName
     self.hasAgent = hasAgent
     self.agent = agent
@@ -379,6 +391,7 @@ public struct ClientOlderPage: Decodable, Equatable, Sendable {
 public enum AccountEvent: Equatable, Sendable {
   /// A new connection said hello: every host and Session, as they are now.
   case hello(ClientHello)
+  case assistantChanged
   case projectsChanged(revision: Int)
   case queueChanged(hostID: UUID, sessionID: SessionID, revision: Int)
   case branchesChanged(hostID: UUID, sessionID: SessionID)

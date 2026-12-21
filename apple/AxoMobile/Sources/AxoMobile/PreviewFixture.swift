@@ -158,7 +158,9 @@ enum PreviewFixture {
         let state = folder == "axo"
           ? #"{"path":"\#(path)","repoRoot":"\#(path)","remote":"https://github.com/leostera/axo","branch":"main","head":"e71752e0c1d2b3a4f5e6d7c8b9a0f1e2d3c4b5a6","upstreamHead":"c22a4480c1d2b3a4f5e6d7c8b9a0f1e2d3c4b5a6","dirty":["apple/AxoMobile/BUILD.bazel","README.md"],"dirtyMore":0,"at":\#(active)}"#
           : #"{"path":"\#(path)","repoRoot":null,"remote":null,"branch":null,"head":null,"upstreamHead":null,"dirty":[],"dirtyMore":0,"at":\#(active)}"#
-        let json = #"{"hostId":"\#(host)","sessionId":"\#(sessionID(id))","epoch":1,"head":\#(records(for: sessionID(id)).count),"status":"\#(status)","metadata":{"name":"\#(name)","emoji":"\#(emoji)","folderName":"\#(folder)","hasAgent":true,"createdAt":null,"lastMessageAt":\#(active),"archived":false,"workspaceState":\#(state)\#(pi)}}"#
+        let metadata = id == 2 && ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_METADATA"] == "1"
+          ? #","purpose":"Bring iOS up to date","statusText":"Checking compact layouts""# : ""
+        let json = #"{"hostId":"\#(host)","sessionId":"\#(sessionID(id))","epoch":1,"head":\#(records(for: sessionID(id)).count),"status":"\#(status)","metadata":{"name":"\#(name)","emoji":"\#(emoji)","folderName":"\#(folder)","hasAgent":true,"createdAt":null,"lastMessageAt":\#(active),"archived":false,"workspaceState":\#(state)\#(pi)\#(metadata)}}"#
         return (id, hostID, json)
       }
       return [

@@ -20,6 +20,7 @@ struct ConversationView: View {
   let voice: VoicePrompt?
   /// Settings › Apps, from the box's + menu.
   var showApps: (() -> Void)?
+  var showProviders: (() -> Void)?
   /// Pull-to-refresh, played by Axo: the empty chat's Axo, or a small one at the top.
   @State private var pull: ConversationPull
   /// When to follow what is new and when to leave the reader be; the list scrolls by it.
@@ -46,7 +47,7 @@ struct ConversationView: View {
 
   init(
     phone: PhoneWorkbench, workbench: HostWorkbenchModel?, session: RemoteSession?, showSidebar: @escaping () -> Void,
-    voice: VoicePrompt?, showApps: (() -> Void)? = nil,
+    voice: VoicePrompt?, showApps: (() -> Void)? = nil, showProviders: (() -> Void)? = nil,
     showRequests: (() -> Void)? = nil, showInfo: (() -> Void)? = nil, presented: Bool = true
   ) {
     self.phone = phone
@@ -58,6 +59,7 @@ struct ConversationView: View {
     self.presented = presented
     self.voice = voice
     self.showApps = showApps
+    self.showProviders = showProviders
     let pull = ConversationPull()
     _pull = State(initialValue: pull)
     _scroll = State(initialValue: ConversationScroll(pull: pull))
@@ -159,12 +161,15 @@ struct ConversationView: View {
         }
         .accessibilityLabel(horizontalSizeClass == .regular ? "Toggle sidebar" : "Chats menu")
         .keyboardShortcut("\\", modifiers: .command)
-        Text(session?.displayName ?? "New chat")
-          .font(.callout.weight(.semibold))
-          .lineLimit(1)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .accessibilityAddTraits(.isHeader)
-          .accessibilityIdentifier("conversation-title")
+        VStack(alignment: .leading, spacing: 2) {
+          Text(phone.isAssistant ? "Ask Axo" : session?.displayName ?? "New chat")
+            .font(.callout.weight(.semibold))
+            .lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("conversation-title")
+          if let session { SessionDetails(session: session) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         if session != nil { BranchControls(phone: phone, actions: actions) }
         if let showInfo {
           Button(action: showInfo) {
@@ -223,7 +228,23 @@ struct ConversationView: View {
 
   private var bottomBar: some View {
     VStack(spacing: 10) {
-      if let failure = workbench?.failure {
+      if phone.assistantNeedsProvider {
+        VStack(alignment: .leading, spacing: 8) {
+          Label(CloudAssistant.setupMessage, systemImage: "cloud")
+            .font(.subheadline)
+          Button("Connect a provider", action: { showProviders?() })
+            .font(.subheadline.weight(.semibold))
+            .accessibilityIdentifier("cloud-provider-setup")
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatColors.inset, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 20)
+      } else if phone.isAssistant, let failure = phone.assistantFailure {
+        HStack {
+          Text(failure).font(.caption).foregroundStyle(.secondary)
+          Button("Retry") { Task { await phone.refreshAssistant() } }
+        }.padding(.horizontal, 20)
+      } else if let failure = workbench?.failure {
         Text(failure).font(.caption).foregroundStyle(.orange).padding(.horizontal, 24)
           .accessibilityIdentifier("chat-failure")
       }
