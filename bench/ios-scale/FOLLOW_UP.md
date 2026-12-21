@@ -25,10 +25,11 @@ Keep the scale dimensions separate: S = account sessions; P = projects; M = rows
 
 `DraftTextStore.swift` still reads/decodes its archive synchronously and encodes/atomically writes the complete account archive. `PhoneWorkbench.saveDraftTexts` maps all drafts on actual edits/voice checkpoints. Cost depends on D and B, not automatically on S.
 
-- Skip equal edits and avoid repeated directory/backup-metadata setup where safe.
+- Skip equal persistence snapshots only when they match the **last successfully written** archive, including destination mapping and voice state independent of dictionary iteration order. Failed writes must remain retryable; never skip `setDraft` composer side effects.
+- Avoid repeated directory/backup-metadata setup only with first-failure and directory-recreation retry handling. These small changes do not eliminate full-archive work on real edits.
 - A serialized versioned writer or destination-keyed storage needs explicit completion/error semantics: an old write must never overtake a newer snapshot.
 - Keep base text and voice checkpoint atomic together. Preserve protection flags, unreadable-file non-overwrite behavior, account/sign-out fences, failure reporting and a final lifecycle flush.
-- Do not debounce away existing write-before-return/crash guarantees without an explicit replacement contract.
+- Do not debounce away existing write-before-return/process-crash guarantees without an explicit replacement contract. A lifecycle flush cannot save an immediately killed process. The current `.atomic` option establishes replacement atomicity; it is not evidence of fsync or power-loss durability.
 - Vary draft count and byte size independently; measure UI-thread time and actual serialization/write bytes for typing, voice checkpoints, background and restore. Device filesystem stall magnitude is not established by the source audit.
 
 ### 3. Separate structural list changes from content/size changes
