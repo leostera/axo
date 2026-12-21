@@ -11,11 +11,12 @@ final class CrossSliceIntegrationTests: XCTestCase {
     return try String(contentsOf: mobile.appendingPathComponent("Sources/AxoMobile/\(name).swift"), encoding: .utf8)
   }
 
-  func testBothChatInfoPresentationsReceiveTheAccountHostInventory() throws {
+  func testBothChatInfoPresentationsReceiveMetadataWithoutMaterializingSessions() throws {
     let source = try viewSource("WorkbenchView")
     let callsites = source.components(separatedBy: "\n").filter { $0.contains("SessionInfoPanel(") }
     XCTAssertEqual(callsites.count, 2)
-    XCTAssertTrue(callsites.allSatisfy { $0.contains("hosts: workbench.hosts.hosts") })
+    XCTAssertTrue(callsites.allSatisfy { $0.contains("hosts: workbench.hosts.metadata") })
+    XCTAssertFalse(callsites.contains { $0.contains("hosts: workbench.hosts.hosts") })
   }
 
   func testShelfAndPickerUseTheSharedCustomProjectIcon() throws {

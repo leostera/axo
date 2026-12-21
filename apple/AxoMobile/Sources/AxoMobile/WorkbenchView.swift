@@ -167,7 +167,7 @@ struct WorkbenchView: View {
             edgeNames: Layer.allCases.map(\.edgeName),
             layers: [
               AnyView(sidebar), AnyView(conversation),
-              AnyView(SessionInfoPanel(workbench: workbench.current, session: currentSession, hosts: workbench.hosts.hosts)
+              AnyView(SessionInfoPanel(workbench: workbench.current, session: currentSession, hosts: workbench.hosts.metadata)
                 .layerBar(edge: .top) {
                   HStack {
                     Spacer()
@@ -445,7 +445,7 @@ struct WorkbenchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         if detail == .conversation, showingInfo {
           Divider()
-          SessionInfoPanel(workbench: workbench.current, session: currentSession, hosts: workbench.hosts.hosts)
+          SessionInfoPanel(workbench: workbench.current, session: currentSession, hosts: workbench.hosts.metadata)
             .layerBar(edge: .top) {
               HStack {
                 Text("Chat info").font(.headline)
