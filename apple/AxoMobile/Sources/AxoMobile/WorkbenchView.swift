@@ -746,7 +746,7 @@ struct WorkbenchView: View {
     }
     .buttonStyle(.layerRow)
     .disabled(!foldable)
-    .accessibilityLabel(section.group.title)
+    .accessibilityLabel(section.group.title + " group")
     .accessibilityValue(foldable ? (folded ? "Collapsed" : "Expanded") : "")
     .accessibilityAddTraits(.isHeader)
     .accessibilityIdentifier("chat-group-\(section.group.title.lowercased())")

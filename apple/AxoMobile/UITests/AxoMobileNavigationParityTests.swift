@@ -11,6 +11,7 @@ final class AxoMobileNavigationParityTests: XCTestCase {
     XCTAssertTrue(app.buttons["Ask Axo"].waitForExistence(timeout: 20))
     XCTAssertEqual(app.buttons.matching(identifier: "Ask Axo").count, 1)
     XCTAssertTrue(app.buttons["chat-group-sessions"].exists)
+    XCTAssertEqual(app.buttons.matching(identifier: "Sessions").count, 1, "The directory action must not collide with its foldable group")
     XCTAssertFalse(app.buttons["chat-group-active"].exists)
     XCTAssertFalse(app.buttons["chat-group-earlier"].exists)
     XCTAssertFalse(app.buttons["Cloud session"].exists)
