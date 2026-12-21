@@ -424,8 +424,17 @@ test("a Session the host stops listing is archived, never deleted, and metadata 
 
   const synced = await call(daemon, "axo.host.sync", { hostId: host.hostId, hostGeneration: host.hostGeneration, round: 2, sessions: [] }, hostSyncResultSchema);
   assert.deepEqual(synced.serverOnly, [transcript.sessionId]);
-  const archived = await until(client, "axo.client.sessions");
-  assert.equal((archived.sessions as Array<{ metadata: { archived: boolean } }>)[0]!.metadata.archived, true);
+  // Hello may already have queued the initial active snapshot. Observe the target's archive
+  // transition, not whichever valid sessions notice happens to reach this slower client first.
+  let archived: { metadata: { archived: boolean } } | undefined;
+  const deadline = Date.now() + 8_000;
+  while (!archived?.metadata.archived) {
+    assert.ok(Date.now() < deadline, "the archived snapshot must reach this client");
+    const notice = await until(client, "axo.client.sessions");
+    const sessions = notice.sessions as Array<{ hostId: string; sessionId: string; metadata: { archived: boolean } }>;
+    archived = sessions.find(row => row.hostId === host.hostId && row.sessionId === transcript.sessionId);
+  }
+  assert.equal(archived.metadata.archived, true);
 
   const renamed = await call<{ applied: boolean }>(daemon, "axo.host.session.meta", { sessionId: transcript.sessionId, metadataVersion: 2, metadata: transcript.manifestRow(2, { name: "Renamed" }).metadata });
   assert.equal(renamed.applied, true);
