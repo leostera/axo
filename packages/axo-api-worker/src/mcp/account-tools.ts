@@ -1,4 +1,7 @@
 import type { ProjectModel } from "@axo/protocol";
+import { agentSessions, agentSessionsTool } from "./agent-sessions";
+import { IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
+import { CLOUD_HOST_KIND } from "../cloud-host";
 import { agentTextProperty } from "../mcp/agent-metadata";
 import { hostIdSchema } from "@axo/protocol/v1";
 import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
@@ -119,6 +122,7 @@ const VALID_AGENT_STATUSES = new Set([
 const PER_HOST_MANAGED_AGENT_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   agents_list: new Set(["status", "limit", "cursor"]),
   agents_get: new Set(["agentId"]),
+  agents_sessions: new Set(["agentId", "limit", "cursor"]),
   agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "purpose", "statusText", "sessionId", "model", "instructions", "workspace"]),
   agents_update: new Set(["agentId", "name", "emoji", "purpose", "statusText"]),
   agents_prompt: new Set(["agentId", "requestId", "text", "delivery"]),
@@ -279,6 +283,7 @@ export async function serveAccountManagedAgentsMcp(
         ...(await discoverFleetCapabilities(caller.accountId, clientId, access, hosts, ctx)),
         ...(hasKeystone(env) ? { offlineQueue: true } : {}),
         supervision: true,
+        sessions: true,
       };
       const onlineNames = hosts.filter((h) => h.online).map((h) => h.name);
       const hostHint = onlineNames.length
@@ -461,6 +466,18 @@ export async function serveHostManagedAgentsMcp(
   const clientId = sanitizeClientId(caller.sessionDigest);
   const access = caller.agentAccess;
 
+  if ((!target.online || target.kind === CLOUD_HOST_KIND) && body.method === "tools/list") {
+    const tools = fleetToolDefinitions().filter(tool => typeof tool.name === "string" && Object.hasOwn(PER_HOST_MANAGED_AGENT_ALLOWED_KEYS, tool.name));
+    return jsonRpcResult(body.id, { tools });
+  }
+  if ((!target.online || target.kind === CLOUD_HOST_KIND) && (body.method === "initialize" || body.method === "server/discover")) {
+    const settings = { ...DEFAULT_MANAGED_AGENTS_CAPABILITIES, sessions: true,
+      ...(hasKeystone(env) ? { offlineQueue: true } : {}) };
+    const extensions = { [EXTENSION_ID]: settings };
+    return jsonRpcResult(body.id, { protocolVersion: SUPPORTED_PROTOCOL_VERSIONS[0],
+      serverInfo: { name: "axo-host", version: BUILD }, capabilities: { tools: {}, extensions, experimental: extensions } });
+  }
+
   if (
     body.method === "tools/call" &&
     isRecord(body.params) &&
@@ -471,6 +488,13 @@ export async function serveHostManagedAgentsMcp(
     }
     const toolName = body.params.name;
     const rawArgs = isRecord(body.params.arguments) ? body.params.arguments : {};
+    // Bridge IDs are fleet-qualified even on a per-host endpoint. Preserve legacy raw session IDs,
+    // but route qualified ones through the account bridge so cross-host forks remain directly usable.
+    if (SESSION_TOOL_NAMES.has(toolName) && ["sessionId", "sourceSessionId", "parentSessionId"].some(key =>
+      typeof rawArgs[key] === "string" && decodeFleetId(rawArgs[key] as string))) {
+      return handleAccountToolCall(request.url, env, exports, body, caller.accountId, caller.sessionDigest,
+        clientId, access, hosts, ctx, "all");
+    }
     const perHostAllowed = PER_HOST_MANAGED_AGENT_ALLOWED_KEYS[toolName];
     if (perHostAllowed) {
       const unknown = findUnknownKeys(rawArgs, perHostAllowed);
@@ -479,6 +503,9 @@ export async function serveHostManagedAgentsMcp(
           body.id ?? null,
           managedAgentsErrorResult("unsupported", unknownArgsMessage(toolName, unknown, perHostAllowed), "never"),
         );
+      }
+      if (toolName === "agents_sessions") {
+        return respondAgentSessions(body.id ?? null, rawArgs, target, hosts, caller.accountId, clientId, access, exports, ctx, false);
       }
       if (toolName === "agents_delete") {
         if (rawArgs.mode !== "archive" && rawArgs.mode !== "erase") {
@@ -551,25 +578,26 @@ export async function serveHostManagedAgentsMcp(
     if (body.method === "tools/list" && isRecord(resp) && isRecord(resp.result) && Array.isArray(resp.result.tools)) {
       // Old daemons know neither cloud-owned fields nor metadata-only updates. Advertise the
       // Worker contract, which this endpoint executes, without upgrading the daemon.
-      const tools = resp.result.tools.filter(tool => !isRecord(tool) || tool.name !== "agents_update").map(tool => {
+      const tools = resp.result.tools.filter(tool => !isRecord(tool) || (tool.name !== "agents_update" && tool.name !== "agents_sessions")).map(tool => {
         if (!isRecord(tool) || tool.name !== "agents_create" || !isRecord(tool.inputSchema)) return tool;
         return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
           ...(isRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {}),
           purpose: agentTextProperty, statusText: agentTextProperty,
+          sessionId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" },
         } } };
       });
       const update = fleetProtocolToolDefinitions().find(tool => tool.name === "agents_update");
       if (update) tools.push(update);
+      tools.push(agentSessionsTool);
       resp.result.tools = tools;
     }
     if (
-      hasKeystone(env) &&
       (body.method === "initialize" || body.method === "server/discover") &&
       isRecord(resp) &&
       isRecord(resp.result) &&
       isRecord(resp.result.capabilities)
     ) {
-      injectOfflineQueueCapability(resp.result.capabilities);
+      injectManagedAgentsBridgeCapabilities(resp.result.capabilities, hasKeystone(env));
     }
     return jsonResponse(resp, 200);
   }
@@ -778,6 +806,15 @@ async function handleAccountToolCall(
     return jsonRpcResult(body.id ?? null, toolSuccessResult(payload));
   }
 
+  if (toolName === "agents_sessions") {
+    if (profile !== "all" && profile !== "managed-agents") return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    const decoded = typeof rawArgs.agentId === "string" ? decodeFleetId(rawArgs.agentId) : null;
+    const target = decoded && findHostByRef(hosts, decoded.hostName);
+    if (!decoded || !target) return jsonRpcResult(body.id ?? null, managedAgentsErrorResult("unknownAgent", "Unknown agent.", "never"));
+    return respondAgentSessions(body.id ?? null, { ...rawArgs, agentId: decoded.rawId }, target, hosts,
+      accountId, clientId, access, exports, ctx, true);
+  }
+
   if (toolName === "agents_list") {
     if (profile !== "all" && profile !== "managed-agents") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
@@ -842,6 +879,25 @@ async function handleAccountToolCall(
   }
 
   return jsonRpcError(body.id ?? null, -32602, `Unknown tool: ${toolName}`);
+}
+
+async function respondAgentSessions(
+  rpcId: JsonRpcId, args: Record<string, unknown>, target: ResolvedHost, hosts: ResolvedHost[],
+  accountId: string, clientId: string, access: AgentAccessLevel, exports: AuthExports, ctx: ExecutionContext, fleet: boolean,
+): Promise<Response> {
+  const manager = exports.AxoAccountManager?.getByName(accountId);
+  if (!manager?.branchList) return jsonRpcResult(rpcId, managedAgentsErrorResult("internal", "Session directory unavailable.", "safe"));
+  const result = await agentSessions({
+    host: target, hosts, access,
+    branchList: ref => manager.branchList!(ref),
+    callHost: (hostId, name, arguments_) => callHostMcp(accountId, hostId, clientId, access,
+      { jsonrpc: "2.0", id: rpcId, method: "tools/call", params: { name, arguments: arguments_ } }, 8_000, ctx),
+  }, args);
+  if (fleet && isRecord(result.structuredContent) && typeof result.structuredContent.agentId === "string") {
+    const data = { ...result.structuredContent, agentId: encodeFleetId(target.name, result.structuredContent.agentId) };
+    return jsonRpcResult(rpcId, { ...result, structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] });
+  }
+  return jsonRpcResult(rpcId, result);
 }
 
 async function handleFleetAgentsList(
@@ -1416,6 +1472,27 @@ async function executeManagedAgentToolOnHost(input: {
     });
   };
 
+  if (toolName === "agents_create" && rawArgs.sessionId !== undefined) {
+    const parsed = IdSchema.safeParse(rawArgs.sessionId);
+    if (!parsed.success) return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported", "sessionId must be a valid session ID.", "never"));
+    const qualified = decodeFleetId(parsed.data);
+    if (qualified) {
+      if (qualified.hostName !== target.name && qualified.hostName !== target.hostId)
+        return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported", "sessionId must belong to the selected host.", "never"));
+      rawArgs.sessionId = qualified.rawId;
+    }
+    if (target.kind !== CLOUD_HOST_KIND) {
+      const probe = await callHostMcp(accountId, target.hostId, clientId, access,
+        { jsonrpc: "2.0", id: rpcId, method: "tools/list", params: {} }, 4_000, ctx);
+      const response = "result" in probe && isRecord(probe.result) && isRecord(probe.result.response) ? probe.result.response.result : null;
+      const supported = isRecord(response) && Array.isArray(response.tools) && response.tools.some(tool =>
+        isRecord(tool) && tool.name === "agents_create" && isRecord(tool.inputSchema)
+        && isRecord(tool.inputSchema.properties) && Object.hasOwn(tool.inputSchema.properties, "sessionId"));
+      if (!supported) return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported",
+        "This host does not support agents_create({ sessionId }); update its daemon to attach an existing session.", "never"));
+    }
+  }
+
   // 1. Offline durable inbox + read receipts for `agents_prompt`.
   if (toolName === "agents_prompt" && keystoneEnabled) {
     const agentId = typeof rawArgs.agentId === "string" ? rawArgs.agentId : "";
@@ -1740,6 +1817,16 @@ async function executeManagedAgentToolOnHost(input: {
     }
   }
 
+  if (!fleetHostName) {
+    const payload = extractHostToolPayload(outcome);
+    if (payload && !payload.isError && isRecord(payload.data)) {
+      const qualify = (agent: Record<string, unknown>) => ({ ...agent,
+        sessionId: encodeFleetId(target.name, typeof agent.sessionId === "string" ? agent.sessionId : String(agent.id)) });
+      if (isRecord(payload.data.agent)) payload.data.agent = qualify(payload.data.agent);
+      if (Array.isArray(payload.data.agents)) payload.data.agents = payload.data.agents.map(item => isRecord(item) ? qualify(item) : item);
+      return respondToolData(payload.data);
+    }
+  }
   return relayToolOutcomeForTarget(rpcId, fleetHostName, outcome);
 }
 
@@ -1760,11 +1847,11 @@ function relayToolOutcomeForTarget(
   return jsonResponse(outcome.result.response, 200);
 }
 
-function injectOfflineQueueCapability(capabilities: Record<string, unknown>): void {
+function injectManagedAgentsBridgeCapabilities(capabilities: Record<string, unknown>, offlineQueue: boolean): void {
   for (const field of ["extensions", "experimental"] as const) {
     const bucket = capabilities[field];
     if (isRecord(bucket) && isRecord(bucket[EXTENSION_ID])) {
-      bucket[EXTENSION_ID] = { ...bucket[EXTENSION_ID], offlineQueue: true };
+      bucket[EXTENSION_ID] = { ...bucket[EXTENSION_ID], sessions: true, ...(offlineQueue ? { offlineQueue: true } : {}) };
     }
   }
 }
@@ -1994,6 +2081,7 @@ function rewriteAgentForFleet(hostName: string, agent: Record<string, unknown>):
   const out: Record<string, unknown> = { ...agent };
   if (typeof out.id === "string") out.id = encodeFleetId(hostName, out.id);
   if (typeof out.sessionId === "string") out.sessionId = encodeFleetId(hostName, out.sessionId);
+  else if (typeof agent.id === "string") out.sessionId = encodeFleetId(hostName, agent.id);
   if (typeof out.workspace === "string") out.workspace = formatFleetWorkspace(hostName, out.workspace);
   return out;
 }
@@ -2234,6 +2322,9 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
         },
         additionalProperties: false,
       },
+    },
+    {
+      ...agentSessionsTool,
     },
     {
       name: "agents_get",

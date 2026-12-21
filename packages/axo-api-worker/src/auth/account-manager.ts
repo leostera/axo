@@ -1,5 +1,6 @@
 import type { SessionContext, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
 import { SessionContexts } from "../session-context";
+import type { BranchEntry } from "@axo/protocol";
 import { CloudProviders, type ResolvedCloudProvider } from "../cloud-providers";
 import { cloudProviderIdSchema, type CloudProviderId, type CloudProviderRequest, type CloudProviderResult } from "@axo/protocol";
 import { AssistantStore, type AssistantOutcome } from "../assistant-store";
@@ -362,6 +363,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   async branchList(target: Reference) { return this.branches.list(target); }
+  async branchRecordFork(source: BranchEntry, child: BranchEntry, keep: number) { this.branches.recordFork(source, child, keep); }
   async branchClaim(intent: BranchIntent) { return this.branches.claim(intent); }
   async branchCommit(change: BranchCommit) {
     let revision: number | undefined;

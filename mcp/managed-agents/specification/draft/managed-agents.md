@@ -49,7 +49,8 @@ Managing agents is something models do: an orchestrating agent creates helpers, 
 - **Principal:** the identity the server authenticates for a request, for example an OAuth subject and client, or a local process.
 - **Person:** the human on whose behalf the server's agents act. The server decides who that is and how to reach them.
 - **Harness:** the agent program a server runs, such as `pi`, `codex` or `claude-code`.
-- **Agent:** one durable conversation with one harness, hosted by the server.
+- **Agent:** one durable execution identity with one harness, hosted by the server.
+- **Session:** a conversation record that an agent currently uses or has used. Session ids are opaque; an agent id and its session ids are distinct identities even when a server chooses equal string values.
 - **Turn:** one run of the agent from a user message until it stops on its own, is stopped, or fails.
 - **Submission:** one message given to an agent through `agents_prompt`, and the record of what became of it.
 
@@ -75,7 +76,8 @@ A server that implements this extension MUST declare it in `server/discover`, un
         "isolation": "none",
         "workspaces": "path",
         "delete": ["archive"],
-        "history": ["messages"]
+        "history": ["messages"],
+        "sessions": true
       }
     }
   }
@@ -89,12 +91,14 @@ A server that implements this extension MUST declare it in `server/discover`, un
 | `workspaces` | `"none"`, `"path"` or `"named"`, default `"none"` | Whether `agents_create` takes a `workspace`, and what it names (§5.3). |
 | `delete` | array of `"archive"`, `"erase"`, REQUIRED, non-empty | The modes `agents_delete` supports (§5.8). |
 | `history` | array, REQUIRED, contains `"messages"` | The history formats `agents_history` serves (§9). |
+| `sessions` | boolean, default `false` | Whether `agents_sessions` is exposed (§20). Inspection does not promise support for attaching an existing session at creation. |
+| `supervision` | boolean, default `false` | Whether the supervision tools are exposed (§19). |
 
-A server that declares the extension MUST list all tools of §5 in `tools/list` under exactly those names. A client MUST NOT assume a tool with one of these names follows this specification unless the server declared the extension.
+A server that declares the extension MUST list all tools of §5 in `tools/list` under exactly those names. It MUST expose `agents_sessions` only when `sessions` is explicitly `true`, and the supervision tools only when `supervision` is explicitly `true`; merely implementing an optional handler does not enable its capability. A client MUST NOT assume a tool with one of these names follows this specification unless the server declared the extension.
 
 A server MAY offer other tools beside these. It MUST NOT change the input or output schema of a reserved tool except by adding optional input fields and output fields under `_meta`.
 
-Extension data in objects defined here goes under `_meta`, keyed by a prefix the extending party owns, for example `"_meta": { "dev.leostera.axo/sessionId": "…" }`.
+Extension data in objects defined here goes under `_meta`, keyed by a prefix the extending party owns, for example `"_meta": { "dev.example/traceId": "…" }`. The standard optional `Agent.sessionId` field does not belong in `_meta`.
 
 ## 4. Objects
 
@@ -105,6 +109,7 @@ All times are RFC 3339 strings in UTC. All ids are opaque strings of 1 to 128 ch
 ```ts
 interface Agent {
   id: string;
+  sessionId?: string;         // current conversation session id (§20), not an agent id
   name: string;               // 1–80 characters
   purpose?: string;           // why the agent exists; trimmed, 1–200 characters
   statusText?: string;        // current activity; trimmed, 1–200 characters
@@ -212,6 +217,7 @@ Creates an agent and answers once it exists and can be addressed. The agent MAY 
 | --- | --- | --- |
 | `idempotencyKey` | string, REQUIRED | §7. 8 to 128 characters, at least 96 bits of randomness. |
 | `harness` | string, REQUIRED | A declared harness id. |
+| `sessionId` | opaque id | Attach the new agent to an existing conversation session, if supported (§20). |
 | `name` | string | 1–80 characters. Default chosen by the server. |
 | `purpose` | string | Why the agent exists; trimmed, nonempty, at most 200 characters (§4.1). |
 | `statusText` | string | Current activity; trimmed, nonempty, at most 200 characters (§4.1). |
@@ -221,7 +227,7 @@ Creates an agent and answers once it exists and can be addressed. The agent MAY 
 
 Output: `{ "agent": Agent, "created": boolean }`. `created` is `false` when the `idempotencyKey` was already used for the same request (§7).
 
-A server MUST reject, rather than ignore, a `model`, `instructions` or `workspace` it does not support for that harness, with `unsupported`.
+A server MUST reject, rather than ignore, a `model`, `instructions`, `workspace` or `sessionId` it does not support for that harness, with `unsupported`. An unsupported attachment MUST NOT create an agent or consume the `idempotencyKey`. When attachment succeeds, the returned `agent.sessionId` MUST equal the requested id. `sessionId` participates in the create idempotency fingerprint; changing it under the same key MUST produce `idempotencyConflict` after a successful creation.
 
 ### 5.3.1 `agents_update`
 
@@ -496,7 +502,7 @@ History holds whatever people and agents wrote, including file contents, command
 
 A conforming server:
 
-1. declares the extension with valid settings (§3) and lists every tool of §5 with conforming schemas;
+1. declares the extension with valid settings (§3), lists every tool of §5 with conforming schemas, and gates optional sessions (§20) and supervision (§19) tools on their explicit capabilities;
 2. passes the scenarios for §5 to §10 and §12, including: a resent `requestId` delivered once; a conflicting resend refused; a cancel naming a finished submission stopping nothing; an unseen agent answered as `unknownAgent`; a child agent refused anything its creator lacks; a submission never accepted as an answer to the person.
 
 Scenarios and a machine-checked model of §6 to §8 accompany this document.
@@ -511,7 +517,8 @@ Scenarios and a machine-checked model of §6 to §8 accompany this document.
 
 ## 19. Supervision (optional)
 
-When a server advertises `"supervision": true` in its `dev.leostera.mcp/managed-agents` extension capabilities, it exposes Erlang/OTP-style agent-to-agent monitoring without polling loops:
+When a server advertises `"supervision": true` in its `dev.leostera.mcp/managed-agents` extension capabilities, it exposes Erlang/OTP-style agent-to-agent monitoring without polling loops. If the setting is false or absent, the three supervision tools MUST NOT be listed or registered:
+
 
 - **`agents_supervise`** (`erlang:monitor/2`): Registers or updates a durable supervision link `{ supervisor, worker, on?, delivery?, once? }` (`on` defaults to `["completed", "blocked", "failed"]`, `delivery` defaults to `"followUp"`, `once` defaults to `false`). Self-supervision (`supervisor === worker`) MUST be rejected.
 - **`agents_unsupervise`** (`erlang:demonitor/1`): Removes a supervision link by `supervisionId` or `{ supervisor, worker }`.
@@ -519,3 +526,42 @@ When a server advertises `"supervision": true` in its `dev.leostera.mcp/managed-
 - **`agents_create({ supervisor, superviseOn?, superviseDelivery?, superviseOnce? })`** (`spawn_monitor`): Atomically registers a supervision link from `supervisor` to the newly created worker immediately upon creation, eliminating any race between creation and monitoring.
 
 On genuine live worker transitions (`completed`, `blocked`, `failed`), the server delivers a concise signal prompt to each subscribed supervisor using the link's `delivery` mode (`followUp` or `steer`) and a deterministic `requestId`. Links with `once: true` are automatically removed on first delivery. Supervision is purely agent-to-agent and carries no dependency on any higher-level grouping or workspace model.
+
+## 20. Agent session links (optional)
+
+`Agent.sessionId`, when known, identifies the agent's current conversation record. It is optional on older agents and servers, and uses the opaque id syntax of §4. Controllers MUST NOT parse it as an agent id, host address, path, or URL. An agent can outlive, switch, or branch its conversation record; metadata updates MUST NOT change these links.
+
+### 20.1 `agents_sessions`
+
+A server advertising `sessions: true` MUST expose this read-only, non-destructive, idempotent tool. False or absent means the tool MUST NOT be listed or registered, even if a handler exists.
+
+| Input | Type | |
+| --- | --- | --- |
+| `agentId` | opaque id, REQUIRED | An agent visible to the principal (§10.1). |
+| `limit` | integer 1–100 | Default 50; maximum links in this page. |
+| `cursor` | nonempty string | Opaque `nextCursor` from the previous page for this agent. |
+
+The input is strict: unknown fields MUST be rejected, not ignored. In particular, this tool has no session mutation or grouping inputs.
+
+```ts
+type AgentSessionRole = "current" | "branch" | "previous" | "archived";
+interface AgentSessionLink {
+  id: string;                // session id, not agent id
+  role: AgentSessionRole;
+  parentSessionId?: string;   // known parent conversation, e.g. for a branch
+  createdAt?: string;         // RFC 3339 UTC when known
+  updatedAt?: string;         // RFC 3339 UTC when known
+}
+interface AgentsSessionsOutput {
+  agentId: string;
+  currentSessionId?: string;
+  sessions: AgentSessionLink[];
+  nextCursor?: string;
+}
+```
+
+`current` marks the conversation the agent currently uses; `branch` marks a related branch, `previous` a formerly current conversation, and `archived` an archived conversation record. These roles describe links, not agent lifecycle states. Archiving an agent does not require changing a current session link's role. A page MAY be empty. Unset optional fields MUST be omitted, not returned as `null`.
+
+The returned `agentId` MUST identify the requested agent. When known, `currentSessionId` MUST match `Agent.sessionId` and the single `current` link across the full pagination traversal. That link need not occur on every page. For unchanged links, pagination MUST terminate without duplicate ids; a server MUST reject invalid or foreign cursors. An unknown or unseen agent MUST produce `unknownAgent`, including for archived agents whose links remain readable under the same authority rules.
+
+This bridge does not require or import a separate sessions extension, prescribe a transcript format, grant transcript access, or depend on any higher-level grouping model. Inspecting links does not grant permission to attach to or read a session; attachment MUST apply the server's session authority checks. Servers that cannot attach existing conversations MUST explicitly reject `agents_create({ sessionId })` with `unsupported`, rather than silently create a fresh conversation. The fake and standalone reference servers deliberately support link inspection only, with one distinct current session per agent.

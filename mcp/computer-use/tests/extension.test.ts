@@ -83,6 +83,7 @@ test("computerUseExtension composes cleanly with all 4 other dev.leostera.mcp ex
             agents_list: () => ({ agents: [] }),
             agents_get: noop,
             agents_create: noop,
+            agents_update: noop,
             agents_prompt: noop,
             agents_submission: noop,
             agents_history: noop,
@@ -165,8 +166,8 @@ test("computerUseExtension composes cleanly with all 4 other dev.leostera.mcp ex
     }
 
     const { tools } = await client.listTools();
-    // 8 managed-agents + 6 core sessions + 5 timers + 7 terminals + 8 computer-use = 34 tools
-    assert.equal(tools.length, 34);
+    // 9 managed-agents + 6 core sessions + 5 timers + 7 terminals + 8 computer-use = 35 tools
+    assert.equal(tools.length, 35);
 
     const cu = createComputerUseClient(client);
     assert.equal(cu.isSupported(), true);

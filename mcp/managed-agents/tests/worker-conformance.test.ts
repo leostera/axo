@@ -83,7 +83,8 @@ test("independent Worker-hosted reference server passes all draft conformance sc
       0,
       `unexpected skips:\n${JSON.stringify(result.results.filter((r) => r.status === "skipped"), null, 2)}`,
     );
-    assert.ok(result.passed >= 14, `expected >= 14 passed scenarios, got ${result.passed}`);
+    assert.ok(result.passed >= 15, `expected >= 15 passed scenarios, got ${result.passed}`);
+    assert.equal(result.results.find((r) => r.name === "agents-sessions-links-and-validation")?.status, "passed");
     assert.equal(result.results.find((r) => r.name === "agents-metadata-create-update-and-clear")?.status, "passed");
 
     // Also verify claude-code delivery enforcement on this second server.

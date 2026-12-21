@@ -16,7 +16,8 @@ const success = (value: Record<string, unknown>) => ({ content: [{ type: "text",
 
 /** The virtual daemon side of the existing fleet MCP bridge; account-wide routing stays shared. */
 export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
-  elicit?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>): Promise<HostCommandOutcome> {
+  elicit?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  visible: (sessionId: string) => boolean = () => true): Promise<HostCommandOutcome> {
   const parsed = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number(), z.null()]).optional(), method: z.string(), params: object.optional() }).safeParse(frame);
   if (!parsed.success) return { error: { code: -32602, message: "Invalid MCP frame" } };
   const call = parsed.data;
@@ -29,18 +30,24 @@ export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
   if (call.method !== "tools/call") return { error: { code: -32601, message: "Cloud MCP method not found" } };
   try {
     const { name, arguments: args } = z.object({ name: z.string(), arguments: object.default({}) }).parse(call.params);
+    for (const key of ["agentId", "sessionId", "sourceSessionId"]) {
+      if (typeof args[key] === "string" && !visible(args[key])) {
+        const data = { error: { code: key === "agentId" ? "unknownAgent" : "unknownSession", message: "No such session.", retry: "never" } };
+        return reply({ isError: true, structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] });
+      }
+    }
     if (name === "elicitation_create" && elicit) return reply(success(await elicit(args)));
-    return reply(success(await tool(runtime, name, args)));
+    return reply(success(await tool(runtime, name, args, visible)));
   } catch (error) { return reply(errorResult(error)); }
 }
 
-async function tool(runtime: CloudAgentRuntime, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function tool(runtime: CloudAgentRuntime, name: string, args: Record<string, unknown>, visible: (sessionId: string) => boolean): Promise<Record<string, unknown>> {
   switch (name) {
     case "agents_list":
     case "sessions_list": {
       const { limit, cursor } = pageArgs.parse(args);
       const statuses = args.status === undefined ? undefined : z.array(z.string()).min(1).parse(args.status);
-      const all = runtime.list().filter(row => !statuses || statuses.includes(String(row.status)));
+      const all = runtime.list().filter(row => visible(String(row.id)) && (!statuses || statuses.includes(String(row.status))));
       const offset = cursor ? Number(cursor.replace(/^cloud:/, "")) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new CloudAgentError("Invalid cloud cursor");
       const rows = all.slice(offset, offset + limit);
@@ -140,7 +147,7 @@ async function tool(runtime: CloudAgentRuntime, name: string, args: Record<strin
     case "sessions_search": {
       const { query } = z.object({ query: z.string().min(1).max(1024) }).parse(args);
       const matches = [];
-      for (const agent of runtime.list()) {
+      for (const agent of runtime.list().filter(row => visible(String(row.id)))) {
         const records = await runtime.transcripts.records(String(agent.id), 512);
         for (const record of records) {
           const entry = JSON.parse(record.line);

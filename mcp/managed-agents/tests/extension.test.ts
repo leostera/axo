@@ -22,6 +22,7 @@ function stubBackend(): ManagedAgentsBackend {
       "agent-1",
       {
         id: "agent-1",
+        sessionId: "session-1",
         name: "Builder",
         harness: "pi",
         status: "idle" as const,
@@ -43,9 +44,15 @@ function stubBackend(): ManagedAgentsBackend {
       }
       return { agent };
     },
-    agents_create: ({ harness, name, purpose, statusText }) => {
+    agents_sessions: ({ agentId }) => {
+      const agent = agents.get(agentId);
+      if (!agent) throw new ManagedAgentsError({ code: "unknownAgent", message: "No such agent.", retry: "never" });
+      return { agentId, currentSessionId: agent.sessionId, sessions: agent.sessionId ? [{ id: agent.sessionId, role: "current" }] : [] };
+    },
+    agents_create: ({ harness, name, purpose, statusText, sessionId }) => {
       const agent = {
         id: "agent-2",
+        ...(sessionId !== undefined ? { sessionId } : {}),
         name: name ?? "New Agent",
         ...(purpose !== undefined ? { purpose } : {}),
         ...(statusText !== undefined ? { statusText } : {}),
@@ -140,6 +147,7 @@ const VALID_CAPS = {
   delete: ["archive" as const, "erase" as const],
   history: ["messages"],
   supervision: true,
+  sessions: true,
 };
 
 test("managedAgentsExtension wires into McpServer, advertises capabilities, and round-trips typed calls & errors", async () => {
@@ -178,6 +186,15 @@ test("managedAgentsExtension wires into McpServer, advertises capabilities, and 
     assert.equal(updateTool.inputSchema.additionalProperties, false);
     assert.deepEqual(updateTool.inputSchema.anyOf, [{ required: ["name"] }, { required: ["purpose"] }, { required: ["statusText"] }]);
 
+    const sessionsTool = tools.find((t) => t.name === "agents_sessions");
+    assert.ok(sessionsTool);
+    assert.deepEqual(sessionsTool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true });
+    assert.equal(sessionsTool.inputSchema.additionalProperties, false);
+    assert.deepEqual(await api.sessions({ agentId: "agent-1" }), {
+      agentId: "agent-1", currentSessionId: "session-1", sessions: [{ id: "session-1", role: "current" }],
+    });
+    assert.equal((await api.get({ agentId: "agent-1" })).agent.sessionId, "session-1");
+
     const listed = await api.list();
     assert.equal(listed.agents.length, 1);
     assert.equal(listed.agents[0].id, "agent-1");
@@ -186,11 +203,14 @@ test("managedAgentsExtension wires into McpServer, advertises capabilities, and 
       harness: "pi",
       name: "Axo Web",
       idempotencyKey: "key-12345678",
+      sessionId: "session-existing",
       supervisor: "agent-1",
       purpose: "  Build the frontend  ",
       statusText: "  Reading code  ",
     });
     assert.equal(created.agent.id, "agent-2");
+    assert.equal(created.agent.sessionId, "session-existing");
+    assert.equal((await api.sessions({ agentId: created.agent.id })).currentSessionId, "session-existing");
     assert.equal(created.agent.purpose, "Build the frontend");
     assert.equal(created.agent.statusText, "Reading code");
 
@@ -199,6 +219,7 @@ test("managedAgentsExtension wires into McpServer, advertises capabilities, and 
     assert.equal(updated.agent.purpose, created.agent.purpose);
     assert.equal(updated.agent.statusText, "Running tests");
     assert.equal(updated.agent.status, "idle");
+    assert.equal(updated.agent.sessionId, "session-existing");
     assert.equal(updated.agent.createdAt, NOW);
     assert.equal(updated.agent.updatedAt, "2026-12-21T00:00:00Z");
     assert.deepEqual((await api.get({ agentId: created.agent.id })).agent, updated.agent);
@@ -235,6 +256,132 @@ test("managedAgentsExtension wires into McpServer, advertises capabilities, and 
         err.retry === "never" &&
         err.message.includes("missing"),
     );
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+});
+
+for (const sessions of [undefined, false, true]) {
+  for (const supervision of [undefined, false, true]) {
+    test(`optional handlers require explicit true capabilities: sessions=${sessions}, supervision=${supervision}`, async () => {
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const server = new McpServer({ name: "gated", version: "1" }, {
+        extensions: [managedAgentsExtension({ capabilities: {
+          harnesses: VALID_CAPS.harnesses, isolation: VALID_CAPS.isolation, delete: VALID_CAPS.delete, history: VALID_CAPS.history,
+          ...(sessions !== undefined ? { sessions } : {}),
+          ...(supervision !== undefined ? { supervision } : {}),
+        }, backend: stubBackend() })],
+      });
+      const client = new Client({ name: "gated", version: "1" }, { extensions: [managedAgentsClientExtension()] });
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      try {
+        const { tools } = await client.listTools();
+        const names = new Set(tools.map(({ name }) => name));
+        assert.equal(names.has("agents_sessions"), sessions === true);
+        for (const name of ["agents_supervise", "agents_unsupervise", "agents_supervisions"]) {
+          assert.equal(names.has(name), supervision === true);
+        }
+        assert.ok(names.has("agents_update"));
+        const api = createManagedAgentsClient(client);
+        if (sessions !== true) {
+          await assert.rejects(() => api.sessions({ agentId: "agent-1" }));
+          await assert.rejects(() => api.create({ harness: "pi", idempotencyKey: "unsupported-session-1", sessionId: "existing" }),
+            (err: unknown) => err instanceof McpExtensionError && err.code === "unsupported");
+          assert.equal((await api.list()).agents.length, 1, "unsupported attachment cannot create compute");
+        } else {
+          assert.equal((await api.sessions({ agentId: "agent-1" })).currentSessionId, "session-1");
+        }
+        if (supervision !== true) await assert.rejects(() => api.supervisions());
+      } finally {
+        await Promise.all([client.close(), server.close()]);
+      }
+    });
+  }
+}
+
+test("sessions client preserves pagination, roles and parent links; strict validation precedes the backend", async () => {
+  const backend = stubBackend();
+  const received: Array<Parameters<NonNullable<ManagedAgentsBackend["agents_sessions"]>>[0]> = [];
+  const links = [
+    { id: "session-1", role: "current" as const, createdAt: NOW, updatedAt: NOW },
+    { id: "session-branch", role: "branch" as const, parentSessionId: "session-1" },
+    { id: "session-previous", role: "previous" as const },
+    { id: "session-archived", role: "archived" as const },
+  ];
+  backend.agents_sessions = (input) => {
+    received.push(input);
+    if (input.agentId !== "agent-1") throw new ManagedAgentsError({ code: "unknownAgent", message: "No such agent.", retry: "never" });
+    const offset = input.cursor === undefined ? 0 : Number(input.cursor);
+    const end = offset + (input.limit ?? 50);
+    return { agentId: input.agentId, currentSessionId: "session-1", sessions: links.slice(offset, end),
+      ...(end < links.length ? { nextCursor: String(end) } : {}) };
+  };
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = new McpServer({ name: "sessions", version: "1" }, {
+    extensions: [managedAgentsExtension({ capabilities: VALID_CAPS, backend })],
+  });
+  const client = new Client({ name: "sessions", version: "1" }, { extensions: [managedAgentsClientExtension()] });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const api = createManagedAgentsClient(client);
+    for (const patch of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: "1" }, { cursor: "" },
+      { cursor: null }, { sessionId: "unexpected" }, { projectId: "unexpected" }]) {
+      const input = { agentId: "agent-1", ...patch };
+      await assert.rejects(() => api.sessions(input as Parameters<typeof api.sessions>[0]));
+      const result = await client.callTool({ name: "agents_sessions", arguments: input }).catch(() => null);
+      assert.ok(result === null || result.isError === true);
+      assert.equal(received.length, 0);
+    }
+    const all = [];
+    let cursor: string | undefined;
+    do {
+      const page = await api.sessions({ agentId: "agent-1", limit: 1, ...(cursor ? { cursor } : {}) });
+      assert.equal(page.agentId, "agent-1");
+      assert.equal(page.currentSessionId, "session-1");
+      all.push(...page.sessions);
+      cursor = page.nextCursor;
+    } while (cursor);
+    assert.deepEqual(all, links);
+    assert.deepEqual(received.map(({ cursor }) => cursor), [undefined, "1", "2", "3"]);
+    await assert.rejects(() => api.sessions({ agentId: "missing" }),
+      (err: unknown) => err instanceof McpExtensionError && err.code === "unknownAgent" && err.retry === "never");
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+});
+
+test("named backend sessions hook registers the same typed tool", async () => {
+  const backend = stubBackend();
+  backend.sessions = backend.agents_sessions;
+  delete backend.agents_sessions;
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = new McpServer({ name: "named-sessions", version: "1" }, {
+    extensions: [managedAgentsExtension({ capabilities: VALID_CAPS, backend })],
+  });
+  const client = new Client({ name: "named-sessions", version: "1" }, { extensions: [managedAgentsClientExtension()] });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const page = await createManagedAgentsClient(client).sessions({ agentId: "agent-1" });
+    assert.equal(page.currentSessionId, "session-1");
+    assert.deepEqual(page.sessions, [{ id: "session-1", role: "current" }]);
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+});
+
+test("session handler remains optional for a backend that does not advertise sessions", async () => {
+  const backend = stubBackend();
+  delete backend.agents_sessions;
+  const { sessions: _sessions, ...capabilities } = VALID_CAPS;
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = new McpServer({ name: "without-sessions", version: "1" }, {
+    extensions: [managedAgentsExtension({ capabilities, backend })],
+  });
+  const client = new Client({ name: "without-sessions", version: "1" }, { extensions: [managedAgentsClientExtension()] });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    assert.ok(!(await client.listTools()).tools.some(({ name }) => name === "agents_sessions"));
+    assert.equal((await createManagedAgentsClient(client).list()).agents.length, 1);
   } finally {
     await Promise.all([client.close(), server.close()]);
   }

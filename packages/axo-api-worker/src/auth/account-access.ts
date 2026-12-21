@@ -3,7 +3,7 @@ import { cookieValue, parseSessionToken, sessionDigests, SESSION_COOKIE, type Se
 import type { SignIn } from "./sign-in-lease";
 import type { ProjectOutcome } from "../project-store";
 import type { ProjectUsageOutcome } from "../project-usage";
-import type { ProjectRequest, ProjectUsageRequest } from "@axo/protocol";
+import type { BranchSnapshot, ProjectRequest, ProjectUsageRequest } from "@axo/protocol";
 import type {
   StoredSupervision,
   SupervisionListFilter,
@@ -59,6 +59,7 @@ type AccountStub = {
     lastSeenAt?: string;
   }>>;
   revokeHost?(hostId: string, now?: number): Promise<void>;
+  branchList?(ref: { hostId: string; sessionId: string }): Promise<BranchSnapshot>;
   listShares?(): Promise<unknown>;
   deleteShare?(shareId: string): Promise<boolean>;
   coordinatorProject?(ref: { hostId: string; sessionId: string }): Promise<{ projectId: string; projectName: string } | null>;

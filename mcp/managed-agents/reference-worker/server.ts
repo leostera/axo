@@ -15,6 +15,7 @@ const MAX_WAIT_MS = 30_000;
 const MAX_QUEUE_CAPACITY = 16;
 const MAX_TEXT_LEN = 100_000;
 const MAX_METADATA_LEN = 200;
+const ID_SCHEMA = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
 const METADATA_TEXT_SCHEMA = { type: "string", minLength: 1, maxLength: MAX_METADATA_LEN, pattern: "\\S" };
 
 export type AgentStatus =
@@ -45,6 +46,7 @@ export interface CallerIdentity {
 
 export interface AgentWire {
   id: string;
+  sessionId?: string;
   name: string;
   purpose?: string;
   statusText?: string;
@@ -84,6 +86,7 @@ export interface HistoryItemWire {
 
 interface InternalAgent {
   id: string;
+  sessionId: string;
   owner: string;
   name: string;
   purpose?: string;
@@ -169,6 +172,44 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "agents_sessions",
+    description: "List the current and related conversation sessions for an agent.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: "object",
+      required: ["agentId"],
+      properties: {
+        agentId: ID_SCHEMA,
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        cursor: { type: "string", minLength: 1 },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      required: ["agentId", "sessions"],
+      properties: {
+        agentId: ID_SCHEMA,
+        currentSessionId: ID_SCHEMA,
+        sessions: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id", "role"],
+            properties: {
+              id: ID_SCHEMA,
+              role: { type: "string", enum: ["current", "branch", "previous", "archived"] },
+              parentSessionId: ID_SCHEMA,
+              createdAt: { type: "string", format: "date-time" },
+              updatedAt: { type: "string", format: "date-time" },
+            },
+          },
+        },
+        nextCursor: { type: "string", minLength: 1 },
+      },
+    },
+  },
+  {
     name: "agents_create",
     description: "Create a durable managed agent with at-most-once idempotencyKey.",
     inputSchema: {
@@ -177,6 +218,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         idempotencyKey: { type: "string", minLength: 1 },
         harness: { type: "string", minLength: 1 },
+        sessionId: ID_SCHEMA,
         name: { type: "string" },
         purpose: METADATA_TEXT_SCHEMA,
         statusText: METADATA_TEXT_SCHEMA,
@@ -389,6 +431,7 @@ export class WorkerManagedAgentsServer {
         workspaces: "path",
         delete: ["archive"],
         history: ["messages", "tools"],
+        sessions: true,
       },
       [TASKS_EXTENSION_ID]: {},
     };
@@ -410,6 +453,9 @@ export class WorkerManagedAgentsServer {
           break;
         case "agents_get":
           result = this.opGet(caller, args);
+          break;
+        case "agents_sessions":
+          result = this.opSessions(caller, args);
           break;
         case "agents_create":
           result = await this.opCreate(caller, args);
@@ -523,6 +569,26 @@ export class WorkerManagedAgentsServer {
     return { agent: agentToWire(this.visibleAgent(caller, agentId)) };
   }
 
+  private opSessions(caller: CallerIdentity, args: Record<string, unknown>) {
+    const allowed = new Set(["agentId", "limit", "cursor"]);
+    if (Object.keys(args).some((key) => !allowed.has(key)) ||
+        typeof args.agentId !== "string" || args.agentId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(args.agentId) ||
+        (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)) ||
+        (args.cursor !== undefined && (typeof args.cursor !== "string" || args.cursor.length === 0))) {
+      throw new ManagedOpError({ code: "unsupported", message: "Invalid sessions input.", retry: "never" });
+    }
+    const agent = this.visibleAgent(caller, args.agentId);
+    // A reference agent owns one transcript. No continuation cursor is issued.
+    if (args.cursor !== undefined) {
+      throw new ManagedOpError({ code: "unsupported", message: "Invalid sessions cursor.", retry: "never" });
+    }
+    return {
+      agentId: agent.id,
+      currentSessionId: agent.sessionId,
+      sessions: [{ id: agent.sessionId, role: "current", createdAt: agent.createdAt, updatedAt: agent.history.at(-1)?.at ?? agent.createdAt }],
+    };
+  }
+
   private opUpdate(caller: CallerIdentity, args: Record<string, unknown>) {
     const allowed = new Set(["agentId", "name", "purpose", "statusText"]);
     if (Object.keys(args).some((key) => !allowed.has(key))) {
@@ -550,6 +616,9 @@ export class WorkerManagedAgentsServer {
   }
 
   private async opCreate(caller: CallerIdentity, args: Record<string, unknown>) {
+    if (args.sessionId !== undefined) {
+      throw new ManagedOpError({ code: "unsupported", message: "Attaching an existing session is not supported.", retry: "never" });
+    }
     const purpose = parseMetadataText(args.purpose);
     const statusText = parseMetadataText(args.statusText);
     const idempotencyKey = requireNonEmptyString(args.idempotencyKey, "unsupported", "idempotencyKey required");
@@ -615,6 +684,7 @@ export class WorkerManagedAgentsServer {
     const id = `agt_${crypto.randomUUID()}`;
     const agent: InternalAgent = {
       id,
+      sessionId: `ses_${crypto.randomUUID()}`,
       owner: caller.principal,
       name: name ?? id,
       purpose,
@@ -996,6 +1066,7 @@ function isTerminal(state: SubmissionState): boolean {
 function agentToWire(a: InternalAgent): AgentWire {
   return {
     id: a.id,
+    sessionId: a.sessionId,
     name: a.name,
     ...(a.purpose !== undefined ? { purpose: a.purpose } : {}),
     ...(a.statusText !== undefined ? { statusText: a.statusText } : {}),

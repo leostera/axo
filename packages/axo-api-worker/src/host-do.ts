@@ -1276,7 +1276,28 @@ export class AxoHostDO extends AxoHostRelay {
     const identity = this.identity();
     if (!identity || identity.account_id !== input.accountId)
       return { error: { code: -32005, message: "Host unavailable; nothing sent" } };
-    return this.agentMetadata.call(input, this.presence().online, forwarded => this.forwardMcpCall(forwarded));
+    const outcome = await this.agentMetadata.call(input, this.presence().online, forwarded => this.forwardMcpCall(forwarded));
+    await this.indexMcpFork(input.frame, outcome);
+    return outcome;
+  }
+
+  /** Both the virtual daemon and physical daemons contribute forks to the same account index. */
+  private async indexMcpFork(frame: unknown, outcome: HostCommandOutcome): Promise<void> {
+    if (!isPlainObject(frame) || frame.method !== "tools/call" || !isPlainObject(frame.params)
+      || frame.params.name !== "sessions_fork" || !isPlainObject(frame.params.arguments)
+      || !("result" in outcome)) return;
+    const sourceId = sessionIdSchema.safeParse(frame.params.arguments.sourceSessionId);
+    const childId = extractMcpCreatedSessionId(frame, outcome.result);
+    const identity = this.identity();
+    if (!sourceId.success || !childId || !identity) return;
+    const entry = (id: string): BranchEntry => {
+      const row = this.indexRow(id);
+      const metadata = row && this.clientSession(row).metadata;
+      return { hostId: identity.host_id, sessionId: id, branchId: id,
+        name: metadata?.name ?? "Session", createdAt: metadata?.createdAt ?? 0 };
+    };
+    await this.account().branchRecordFork(entry(sourceId.data), entry(childId),
+      typeof frame.params.arguments.atSeq === "number" ? frame.params.arguments.atSeq : 0);
   }
 
   private async forwardMcpCall(input: {
@@ -1298,7 +1319,8 @@ export class AxoHostDO extends AxoHostRelay {
         if (typeof id === "string" && await this.account().coordinatorProject({ hostId: identity.host_id, sessionId: id }))
           return { error: { code: -32602, message: "Choose another coordinator in Projects before archiving this session." } };
       }
-      return cloudMcpCall(runtime, frame, args => this.cloudElicitation(args));
+      return cloudMcpCall(runtime, frame, args => this.cloudElicitation(args),
+        id => input.access === "all" || this.agentMetadata.visible(input.clientId, id));
     }
     const active = identity ? this.active(identity.host_id) : undefined;
     if (!identity || !active || !active.route.ready || !active.route.generation) {

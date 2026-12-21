@@ -357,6 +357,9 @@ test("agents_create({ projectId }) validates project before creation, strips pro
     const params = rawParams as { frame: Record<string, unknown> };
     const frame = params.frame;
     receivedFrames.push(frame);
+    if (frame.method === "tools/list") return { response: { jsonrpc: "2.0", id: frame.id, result: {
+      tools: [{ name: "agents_create", inputSchema: { type: "object", properties: { sessionId: { type: "string" } } } }],
+    } } };
     const toolParams = frame.params as { name?: string; arguments?: Record<string, unknown> } | undefined;
     if (frame.method === "tools/call" && toolParams?.name === "agents_create") {
       const agent = {

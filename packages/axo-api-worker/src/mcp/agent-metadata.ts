@@ -54,6 +54,10 @@ export class ManagedAgentMetadata {
   constructor(private readonly sql: SqlStorage, private readonly sessions: () => ClientSession[],
     private readonly changed: (sessionId: string) => void) {}
 
+  visible(clientId: string, sessionId: string): boolean {
+    return this.sql.exec("SELECT 1 FROM managed_agent_visibility WHERE client_id = ? AND session_id = ?", clientId, sessionId).toArray().length > 0;
+  }
+
   fields(sessionId: string): { purpose?: string; statusText?: string } {
     const row = this.row(sessionId);
     return { ...(row?.purpose ? { purpose: row.purpose } : {}), ...(row?.status_text ? { statusText: row.status_text } : {}) };
@@ -78,7 +82,7 @@ export class ManagedAgentMetadata {
     const id = typeof agent.id === "string" ? agent.id : "";
     const row = this.row(id);
     const { purpose: _purpose, statusText: _status, ...rest } = agent;
-    return { ...rest, ...this.fields(id), ...(row?.updated_at && (!agent.updatedAt || Date.parse(row.updated_at) > Date.parse(String(agent.updatedAt)))
+    return { ...rest, sessionId: typeof agent.sessionId === "string" ? agent.sessionId : id, ...this.fields(id), ...(row?.updated_at && (!agent.updatedAt || Date.parse(row.updated_at) > Date.parse(String(agent.updatedAt)))
       ? { updatedAt: row.updated_at } : {}) };
   }
 

@@ -14,6 +14,7 @@ export type BranchCommit = BranchIntent & {
 type Claim = { kind: "busy" } | { kind: "conflict" } | { kind: "granted" | "replay"; snapshot: BranchSnapshot };
 export type BranchDirectory = {
   branchList(target: Reference): Promise<BranchSnapshot>;
+  branchRecordFork(source: BranchEntry, child: BranchEntry, keep: number): Promise<void>;
   branchClaim(intent: BranchIntent): Promise<Claim>;
   branchCommit(change: BranchCommit): Promise<BranchSnapshot>;
   branchRelease(requestId: string, digest: string): Promise<void>;
@@ -76,6 +77,22 @@ export class BranchStore {
       .toArray().map(row => JSON.parse(row.entry) as BranchEntry);
     // Each successful operation adds exactly one member. A solo session has revision zero.
     return { entries, revision: Math.max(0, entries.length - 1) };
+  }
+
+  /** Index successful MCP forks too, not only interactive history mutations. Replays are harmless. */
+  recordFork(source: BranchEntry, child: BranchEntry, keep: number): void {
+    this.storage.transactionSync(() => {
+      if (sameSession(source, child)) throw new Error("Invalid fork destination");
+      const family = this.family(source);
+      const existing = this.sql.exec<{ family: string }>("SELECT family FROM branch_members WHERE id=?", key(child)).toArray()[0];
+      if (existing) {
+        if (existing.family !== family) throw new Error("Fork destination belongs to another family");
+        return;
+      }
+      this.sql.exec("INSERT OR IGNORE INTO branch_members VALUES (?, ?, ?)", key(source), family, JSON.stringify(source));
+      this.sql.exec("INSERT INTO branch_members VALUES (?, ?, ?)", key(child), family,
+        JSON.stringify({ ...child, parent: { hostId: source.hostId, sessionId: source.sessionId, cursor: keep } }));
+    });
   }
 
   private receipt(requestId: string) {

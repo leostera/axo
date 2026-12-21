@@ -5,6 +5,11 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   AgentSchema,
+  AgentSessionRoleSchema,
+  AgentSessionLinkSchema,
+  AgentsSessionsInputSchema,
+  AgentsSessionsOutputSchema,
+  SESSION_TOOL_NAMES,
   AgentsCreateInputSchema,
   AgentsUpdateInputSchema,
   AgentsUpdateOutputSchema,
@@ -40,6 +45,8 @@ test("JSON Schema bundle defines every reserved tool input and output", () => {
   for (const core of [
     "ExtensionSettings",
     "Agent",
+    "AgentSessionRole",
+    "AgentSessionLink",
     "Submission",
     "HistoryItem",
     "SupervisionEvent",
@@ -127,6 +134,73 @@ test("generated update JSON Schema preserves strictness, change requirement, nul
     assert.ok(!defs.Agent.required.includes(field));
     assert.ok(!defs["agents_create.input"].required.includes(field));
   }
+});
+
+test("session identity fields are optional opaque ids, not agent addresses or paths", () => {
+  for (const [schema, base] of [[AgentSchema, AGENT], [AgentsCreateInputSchema, CREATE]] as const) {
+    assert.ok(schema.safeParse(base).success);
+    for (const sessionId of ["session-1", "host:opaque.record_v1", "x".repeat(128)]) {
+      assert.equal(schema.parse({ ...base, sessionId }).sessionId, sessionId);
+    }
+    for (const sessionId of ["", null, 1, "x".repeat(129), "with spaces", "file:///session", "a/b", "a?b"]) {
+      assert.equal(schema.safeParse({ ...base, sessionId }).success, false);
+    }
+  }
+  assert.equal(AgentsUpdateInputSchema.safeParse({ agentId: "agent-1", name: "No", sessionId: "session-2" }).success, false);
+});
+
+test("agents_sessions has strict bounded inputs and typed optional links", () => {
+  assert.deepEqual(SESSION_TOOL_NAMES, ["agents_sessions"]);
+  assert.ok(!(CORE_TOOL_NAMES as readonly string[]).includes("agents_sessions"));
+  assert.equal(TOOLS.agents_sessions.readOnly, true);
+  assert.equal(TOOLS.agents_sessions.destructive, false);
+  for (const limit of [undefined, 1, 50, 100]) {
+    assert.ok(AgentsSessionsInputSchema.safeParse({ agentId: "agent-1", limit }).success);
+  }
+  assert.deepEqual(AgentsSessionsInputSchema.parse({ agentId: "opaque", cursor: "opaque cursor /?=" }), { agentId: "opaque", cursor: "opaque cursor /?=" });
+  for (const input of [{}, { agentId: "" }, { agentId: "a/b" },
+    ...[0, 101, -1, 1.5, "1", null, NaN, Infinity].map((limit) => ({ agentId: "a", limit })),
+    ...["", null, 1].map((cursor) => ({ agentId: "a", cursor })),
+    ...["sessionId", "projectId", "role", "from", "unknown"].map((field) => ({ agentId: "a", [field]: "no" }))]) {
+    assert.equal(AgentsSessionsInputSchema.safeParse(input).success, false, JSON.stringify(input));
+  }
+  for (const role of ["current", "branch", "previous", "archived"]) {
+    assert.equal(AgentSessionRoleSchema.parse(role), role);
+    const link = { id: "session-1", role, parentSessionId: "session-parent", createdAt: AGENT.createdAt, updatedAt: AGENT.updatedAt };
+    assert.deepEqual(AgentSessionLinkSchema.parse(link), link);
+    AgentsSessionsOutputSchema.parse({ agentId: "agent-1", currentSessionId: "session-1", sessions: [link], nextCursor: "opaque" });
+  }
+  assert.deepEqual(AgentsSessionsOutputSchema.parse({ agentId: "a", sessions: [] }), { agentId: "a", sessions: [] });
+  assert.deepEqual(AgentSessionLinkSchema.parse({ id: "s", role: "branch" }), { id: "s", role: "branch" });
+  for (const patch of [{ id: "" }, { id: null }, { role: "idle" }, { role: null }, { parentSessionId: "a/b" },
+    { parentSessionId: null }, { createdAt: "yesterday" }, { updatedAt: null }]) {
+    assert.equal(AgentSessionLinkSchema.safeParse({ id: "s", role: "current", ...patch }).success, false);
+  }
+  for (const patch of [{ agentId: "" }, { sessions: null }, { sessions: [{}] }, { currentSessionId: null },
+    { currentSessionId: "a/b" }, { nextCursor: "" }, { nextCursor: null }]) {
+    assert.equal(AgentsSessionsOutputSchema.safeParse({ agentId: "a", sessions: [], ...patch }).success, false);
+  }
+});
+
+test("sessions capability is optional boolean and generated schemas preserve wire constraints", () => {
+  const caps = { harnesses: [{ id: "pi", deliveries: ["followUp"] }], isolation: "none", delete: ["archive"], history: ["messages"] };
+  for (const sessions of [undefined, false, true]) assert.ok(ExtensionSettingsSchema.safeParse({ ...caps, sessions }).success);
+  for (const sessions of [null, "true", 1, {}]) assert.equal(ExtensionSettingsSchema.safeParse({ ...caps, sessions }).success, false);
+  const { $defs: defs } = buildJsonSchema() as { $defs: Record<string, any> };
+  assert.deepEqual(defs.ExtensionSettings.properties.sessions, { type: "boolean" });
+  assert.ok(!defs.ExtensionSettings.required.includes("sessions"));
+  for (const name of ["Agent", "agents_create.input"]) {
+    assert.deepEqual(defs[name].properties.sessionId, defs.Id);
+    assert.ok(!defs[name].required.includes("sessionId"));
+  }
+  const input = defs["agents_sessions.input"];
+  assert.equal(input.additionalProperties, false);
+  assert.deepEqual(input.required, ["agentId"]);
+  assert.deepEqual(input.properties.limit, { type: "integer", minimum: 1, maximum: 100 });
+  assert.deepEqual(input.properties.cursor, { type: "string", minLength: 1 });
+  assert.deepEqual(defs.AgentSessionRole.enum, ["current", "branch", "previous", "archived"]);
+  assert.deepEqual(defs.AgentSessionLink.required, ["id", "role"]);
+  assert.deepEqual(defs["agents_sessions.output"].required, ["agentId", "sessions"]);
 });
 
 test("supervision schemas validate supervise, unsupervise, supervisions, and spawn_monitor", () => {
