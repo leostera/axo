@@ -1115,7 +1115,9 @@ test("offline destinations keep an editable draft and refuse only Send", async t
   t.after(() => wb.dispose());
   wb.selectChat(hostId, sid(1));
   await tick();
-  account.events.hosts?.([{ ...account.hello.hosts[0]!, online: false }]);
+  const host = account.hello.hosts[0];
+  assert.ok(host);
+  account.events.hosts?.([{ ...host, online: false }]);
   wb.setDraft("write while offline");
   assert.equal((await wb.send()).kind, "failed");
   wb.setDraft(wb.draft() + " and keep writing");
