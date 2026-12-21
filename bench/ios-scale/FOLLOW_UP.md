@@ -35,6 +35,8 @@ Keep the scale dimensions separate: S = account sessions; P = projects; M = rows
 
 `ConversationList.swift` still walks feed rows and IDs before its early return, including content-only reveal callbacks. Reusable cells do not eliminate this bookkeeping.
 
+Verified ranges (the file is unchanged between the audited baseline and build 106): `apply` 188–209; full `feed.items.compactMap` 192; snapshot 193; full ID extraction 194; early equality return 195; `rowsChanged` 214–219. The preserved `layoutSubviews` anchoring/gesture handling is 410–450, and visible-cell sizing is 457–464. These replace the earlier report's inaccurate line references; the findings and complexity analysis are unchanged.
+
 - Introduce a rendered-membership/order change signal distinct from content-only sizing.
 - A queued shelf row becoming a visible message under the **same ID** must count as a structural change; unchanged IDs/counts or an empty touched set are insufficient.
 - Preserve visible-only sizing, gesture gates and reader anchoring.
