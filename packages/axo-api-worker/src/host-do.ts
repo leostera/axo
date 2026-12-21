@@ -1265,7 +1265,6 @@ export class AxoHostDO extends AxoHostRelay {
     access?: "all" | "owned";
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
-<<<<<<< HEAD
     if (!identity || identity.account_id !== input.accountId)
       return { error: { code: -32005, message: "Host unavailable; nothing sent" } };
     return this.agentMetadata.call(input, this.presence().online, forwarded => this.forwardMcpCall(forwarded));
@@ -1279,7 +1278,6 @@ export class AxoHostDO extends AxoHostRelay {
     access?: "all" | "owned";
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
-=======
     if (identity && this.isCloud()) {
       if (input.accountId !== identity.account_id) return { error: { code: -32602, message: "Account identity conflict" } };
       const runtime = this.cloud();
@@ -1293,7 +1291,6 @@ export class AxoHostDO extends AxoHostRelay {
       }
       return cloudMcpCall(runtime, frame, args => this.cloudElicitation(args));
     }
->>>>>>> c481c1fb (feat: run Ask Axo on an always-online account cloud host)
     const active = identity ? this.active(identity.host_id) : undefined;
     if (!identity || !active || !active.route.ready || !active.route.generation) {
       recordApiEvent({ event: "host_call", outcome: "offline" });

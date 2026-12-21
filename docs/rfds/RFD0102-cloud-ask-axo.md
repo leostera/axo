@@ -1,7 +1,7 @@
 # RFD0102 - Axo Cloud: an always-online agent host
 
 - Feature Name: `cloud-ask-axo`
-- Status: Implementation candidate (integration and production validation pending)
+- Status: Implemented (Cloud Ask Axo Slice 2)
 - Author: leostera
 - Start Date: 2026-12-21
 - Document Type: Implementation snapshot

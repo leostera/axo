@@ -80,7 +80,7 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 18;
+const HOST_STEPS = 19;
 const SESSION_STEPS = 7;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
@@ -111,6 +111,16 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.ok(hasTable(h, "AxoHostDO", "managed_agent_metadata"));
   assert.ok(hasTable(h, "AxoHostDO", "managed_agent_visibility"));
   assert.ok(hasTable(h, "AxoHostDO", "managed_agent_creations"));
+
+  // Existing physical hosts gain the cloud marker table without becoming virtual hosts.
+  await h.restart(() => {
+    objectRows(h, "AxoHostDO", "UPDATE schema_version SET version=18; DROP TABLE cloud_host", true);
+  });
+  daemon = await connectHost(h, session, host);
+  assert.deepEqual(version(h, "AxoHostDO"), [HOST_STEPS]);
+  assert.ok(hasTable(h, "AxoHostDO", "cloud_host"));
+  assert.deepEqual(objectRows(h, "AxoHostDO", "SELECT * FROM cloud_host"), []);
+  daemon.close();
 
   // Existing hosts gain cloud-owned agent metadata without a new daemon or lost index rows.
   await h.restart(() => {
