@@ -1054,7 +1054,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await machines.getByRole("button", { name: /^Leo's Studio/ }).click();
     await preferences.waitFor({ state: "hidden" });
     await expect(page.getByRole("heading", { name: "New chat", exact: true }));
-    await expect(composer.getByRole("button", { name: "Host: Leo's Studio" }));
+    await expect(destination.getByRole("button", { name: "Host: Leo's Studio" }));
     await expect(chats.getByRole("button", { name: /^Browser Agent/ }));
 
     // On a phone-sized screen the layers stack: the conversation first, the chats a swipe or a tap away.
