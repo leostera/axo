@@ -1,3 +1,4 @@
+import AxoProtocol
 import Foundation
 
 /// The conversation's rows, top to bottom, as one list: what is recorded, the person's messages on
@@ -67,5 +68,47 @@ public enum ConversationRow: Identifiable, Equatable, Sendable {
     return rows
       + queued.filter { $0.at == nil }.map(Self.queued)
       + waiting.filter(\.behindReply).map(Self.pending)
+  }
+}
+
+
+/// Full-detail Chat info copy, deliberately separate from single-line navigation previews.
+public enum ConversationInfo {
+  public struct ContextRow: Equatable, Sendable {
+    public let label: String
+    public let text: String
+  }
+
+  public static func context(_ session: RemoteSession) -> [ContextRow] {
+    [("Purpose", session.purpose), ("Current status", session.statusText)].compactMap { label, value in
+      guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+      return ContextRow(label: label, text: text)
+    }
+  }
+
+  public static func hostLabel(_ host: RemoteHost?) -> String {
+    host.map(HostPresentation.isKnownMac) == true ? "Mac" : "Host"
+  }
+
+  /// Match Web/fleet's service names, including normalization, reserved names and collisions.
+  /// A host UUID is a valid qualifier when the directory has not supplied its name.
+  public static func agentID(hostID: UUID, sessionID: SessionID, hosts: [RemoteHost]) -> String {
+    var taken: Set<String> = ["self"]
+    for host in hosts.sorted(by: { $0.hostId.uuidString < $1.hostId.uuidString }) {
+      let slug = host.label.decomposedStringWithCompatibilityMapping.lowercased()
+        .replacingOccurrences(of: "[^a-z0-9]+", with: "_", options: .regularExpression)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+      let short = String(slug.prefix(48))
+      let base = short.isEmpty ? "mac" : short.first?.isNumber == true ? "mac_" + short : short
+      var name = base
+      var suffix = 2
+      while taken.contains(name) {
+        name = "\(base)_\(suffix)"
+        suffix += 1
+      }
+      taken.insert(name)
+      if host.hostId == hostID { return "\(name):\(sessionID.rawValue)" }
+    }
+    return "\(hostID.uuidString.lowercased()):\(sessionID.rawValue)"
   }
 }

@@ -2,6 +2,22 @@ import XCTest
 
 final class AxoMobileMetadataTests: XCTestCase {
   @MainActor
+  private func openChatInfo(_ app: XCUIApplication) {
+    XCTAssertTrue(app.staticTexts["conversation-title"].waitForExistence(timeout: 10))
+    if app.buttons["Chat info"].exists {
+      app.buttons["Chat info"].tapWhereItIs()
+    } else {
+      let readiness = app.descendants(matching: .any)["layer-readiness"].firstMatch
+      for _ in 0..<3 where readiness.value as? String != "2:ready" {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.45)).press(
+          forDuration: 0.02, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.45)),
+          withVelocity: XCUIGestureVelocity(1200), thenHoldForDuration: 0)
+      }
+      XCTAssertEqual(readiness.value as? String, "2:ready")
+    }
+  }
+
+  @MainActor
   func testCompactHeaderAndSidebarExposePurposeAndProgressWithoutReplacingTitle() {
     continueAfterFailure = false
     let app = XCUIApplication()
@@ -28,6 +44,49 @@ final class AxoMobileMetadataTests: XCTestCase {
     XCTAssertLessThan(row.frame.height, 100, "Metadata stays compact")
     row.tapWhereItIs()
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Fix the sidebar spacing")
+  }
+
+  @MainActor
+  func testChatInfoShowsFullContextAndCopyableAgentIdentity() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
+      "AXO_PHONE_PREVIEW_METADATA": "1"]
+    app.launch()
+    openChatInfo(app)
+    let purpose = app.descendants(matching: .any)["session-info-purpose"].firstMatch
+    let progress = app.descendants(matching: .any)["session-info-current-status"].firstMatch
+    XCTAssertTrue(purpose.waitForExistence(timeout: 8))
+    XCTAssertTrue(purpose.label.contains("Purpose"))
+    XCTAssertTrue(purpose.label.contains("Bring iOS up to date"))
+    XCTAssertTrue(progress.label.contains("Current status"))
+    XCTAssertTrue(progress.label.contains("Checking compact layouts"))
+    let panel = app.scrollViews["session-info"]
+    let copy = app.buttons["copy-agent-id"]
+    for _ in 0..<5 where !copy.isHittable { panel.swipeUp() }
+    XCTAssertTrue(copy.isHittable)
+    let identity = app.staticTexts["session-info-agent-id"]
+    XCTAssertTrue(identity.label.contains(":"))
+    XCTAssertTrue(identity.label.hasSuffix("00000002-0000-4000-8000-000000000002"))
+    XCTAssertEqual(copy.label, "Copy Agent ID")
+    copy.tapWhereItIs()
+    XCTAssertEqual(copy.label, "Copied Agent ID")
+    let screenshot = XCTAttachment(screenshot: app.screenshot())
+    screenshot.name = "chat-info-agent-metadata"
+    screenshot.lifetime = .keepAlways
+    add(screenshot)
+  }
+
+  @MainActor
+  func testChatInfoHidesAbsentPurposeAndCurrentStatus() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "1"]
+    app.launch()
+    openChatInfo(app)
+    XCTAssertTrue(app.scrollViews["session-info"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.descendants(matching: .any)["session-info-purpose"].firstMatch.exists)
+    XCTAssertFalse(app.descendants(matching: .any)["session-info-current-status"].firstMatch.exists)
   }
 
   @MainActor

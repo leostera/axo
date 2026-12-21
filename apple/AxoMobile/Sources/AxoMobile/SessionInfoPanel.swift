@@ -1,12 +1,14 @@
 import AxoMobileModel
 import AxoProtocol
 import SwiftUI
+import UIKit
 
 /// The layer over the conversation, pulled in from the right: what the phone knows about the
 /// open chat. A first version, with what the listing and the transcript already carry.
 struct SessionInfoPanel: View {
   let workbench: HostWorkbenchModel?
   let session: RemoteSession?
+  var hosts: [RemoteHost] = []
 
   var body: some View {
     ScrollView {
@@ -31,7 +33,7 @@ struct SessionInfoPanel: View {
           .padding(.top, 4)
           .padding(.bottom, 24)
         if let session, let workbench {
-          SessionFacts(workbench: workbench, session: session)
+          SessionFacts(workbench: workbench, session: session, hosts: hosts)
           if session.hasAgent != false {
             RestartPi(workbench: workbench, session: session)
               .padding(.top, 20)
@@ -41,7 +43,7 @@ struct SessionInfoPanel: View {
               .padding(.top, 20)
           }
         } else {
-          Text("Nothing here yet. Send a message and this chat starts on your Mac.")
+          Text("Nothing here yet. Send a message and this chat starts on your host.")
             .font(.callout)
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
@@ -63,7 +65,7 @@ struct SessionInfoPanel: View {
   }
 
   private var subtitle: String {
-    guard let workbench else { return "No Mac" }
+    guard let workbench else { return "No host" }
     return [session?.folderName, workbench.hostLabel].compactMap { $0 }.joined(separator: " · ")
   }
 }
@@ -73,14 +75,18 @@ struct SessionInfoPanel: View {
 private struct SessionFacts: View {
   let workbench: HostWorkbenchModel
   let session: RemoteSession
+  let hosts: [RemoteHost]
 
   var body: some View {
     let chat = workbench.chat(session.sessionId)
     VStack(spacing: 0) {
+      ForEach(ConversationInfo.context(session), id: \.label) { row in
+        InfoSummary(label: row.label, text: row.text)
+          .accessibilityIdentifier(row.label == "Purpose" ? "session-info-purpose" : "session-info-current-status")
+      }
       Fact(label: "Status", value: status)
-      if let purpose = session.purpose { Fact(label: "Purpose", value: purpose) }
-      if let progress = session.statusText { Fact(label: "Progress", value: progress) }
-      Fact(label: "Mac", value: workbench.status == .online ? "\(workbench.hostLabel), online" : "\(workbench.hostLabel), offline")
+      Fact(label: ConversationInfo.hostLabel(hosts.first { $0.hostId == session.hostId }),
+        value: "\(workbench.hostLabel), \(workbench.status == .online ? "online" : "offline")")
       if let folder = session.folderName { Fact(label: "Folder", value: folder) }
       Fact(label: "Messages", value: messages(chat))
       Fact(label: "Terminals", value: session.shells.count.formatted())
@@ -89,7 +95,7 @@ private struct SessionFacts: View {
       if active != .distantPast {
         Fact(label: "Last active", value: active.formatted(.relative(presentation: .named)))
       }
-      Fact(label: "Chat", value: session.sessionId.rawValue, monospaced: true)
+      AgentIdentityFact(value: ConversationInfo.agentID(hostID: session.hostId, sessionID: session.sessionId, hosts: hosts))
     }
     .background(ChatColors.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
   }
@@ -205,6 +211,55 @@ private struct WorkspaceFacts: View {
     guard parts.count >= 3, parts[0].isEmpty, parts[1] == "Users" else { return path }
     let rest = parts.dropFirst(3).joined(separator: "/")
     return rest.isEmpty ? "~" : "~/" + rest
+  }
+}
+
+/// Like Web's info-summary: a quiet label over full, left-aligned text.
+private struct InfoSummary: View {
+  let label: String
+  let text: String
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(label).font(.caption).foregroundStyle(.secondary)
+      Text(text).font(.body).lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 16).padding(.vertical, 11)
+    .accessibilityElement(children: .combine)
+  }
+}
+
+private struct AgentIdentityFact: View {
+  let value: String
+  @State private var copied = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack {
+        Text("Agent ID").font(.caption).foregroundStyle(.secondary)
+        Spacer(minLength: 8)
+        Button {
+          UIPasteboard.general.string = value
+          copied = true
+        } label: {
+          Image(systemName: copied ? "checkmark" : "doc.on.doc")
+            .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "Copied Agent ID" : "Copy Agent ID")
+        .accessibilityIdentifier("copy-agent-id")
+      }
+      Text(value).font(.footnote.monospaced()).lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+        .accessibilityIdentifier("session-info-agent-id")
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 16).padding(.bottom, 11)
+    .onChange(of: value) { _, _ in copied = false }
   }
 }
 
