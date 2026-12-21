@@ -444,26 +444,44 @@ struct AgentActivityView: View {
 /// What a Mac's agent asks the person (RFD0029). Only the person answers: the agent waits for Yes
 /// or No, and an answer from any of their devices settles it everywhere.
 struct ElicitationCard: View {
-  private var copy: ApprovalCopy { ApprovalCopy(question.elicitation.message) }
+  private var copy: ApprovalCopy { ApprovalCopy(question.elicitation.message, title: question.elicitation.title) }
   let question: AskedQuestion
   let canAnswer: Bool
   /// Why the last answer did not go.
   var failure: String?
+  var inline = true
   let answer: (ElicitationAnswer) -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack {
-        Text(question.elicitation.askedBy == .computerUse ? "Mac action · approval required" : "Approval required")
-          .font(.caption).foregroundStyle(.secondary)
-        Spacer(minLength: 0)
-        if question.answering != nil { ProgressView().controlSize(.small) }
+    Group {
+      if inline {
+        content
+          .padding(.vertical, 24)
+          .overlay(alignment: .bottom) { Divider() }
+      } else {
+        content.askedCard()
       }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("elicitationCard")
+  }
+
+  private var content: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      AskedHeader(
+        title: RequestPresentation.heading(for: question.elicitation, inline: inline),
+        symbol: inline ? "" : question.elicitation.askedBy == .computerUse ? "laptopcomputer" : "questionmark.circle",
+        answering: question.answering != nil)
       VStack(alignment: .leading, spacing: 4) {
-        Text(question.elicitation.title ?? copy.headline).font(.subheadline.weight(.semibold))
-          .fixedSize(horizontal: false, vertical: true)
-        if let detail = question.elicitation.title == nil ? copy.detail : question.elicitation.message {
-          Text(detail).font(.subheadline).foregroundStyle(.secondary)
+        if inline {
+          Text(copy.headline).font(.subheadline.weight(.semibold))
+            .fixedSize(horizontal: false, vertical: true)
+          if let detail = copy.detail {
+            Text(detail).font(.subheadline).foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        } else {
+          Text(question.elicitation.message).font(.subheadline)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
@@ -482,11 +500,7 @@ struct ElicitationCard: View {
         Text(failure).font(.caption).foregroundStyle(.secondary)
       }
     }
-    .padding(.vertical, 24)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .overlay(alignment: .bottom) { Divider() }
-    .accessibilityElement(children: .contain)
-    .accessibilityIdentifier("elicitationCard")
   }
 }
 
@@ -498,7 +512,7 @@ private struct AskedHeader: View {
 
   var body: some View {
     HStack(spacing: 8) {
-      Image(systemName: symbol).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+      if !symbol.isEmpty { Image(systemName: symbol).font(.caption.weight(.medium)).foregroundStyle(.secondary) }
       Text(title).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
       Spacer(minLength: 0)
       if answering { ProgressView().controlSize(.small) }
@@ -559,7 +573,7 @@ struct InputCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      AskedHeader(title: "Axo asks you to sign in on your Mac", symbol: "key.fill", answering: question.answering != nil)
+      AskedHeader(title: RequestPresentation.heading(for: question.elicitation), symbol: "laptopcomputer", answering: question.answering != nil)
       VStack(alignment: .leading, spacing: 2) {
         Text(input.origin ?? input.window).font(.body.weight(.semibold)).textSelection(.enabled)
         Text("in \(input.app)\(input.submit.map { ", then “\($0)”" } ?? "")").font(.footnote).foregroundStyle(.secondary)
@@ -684,8 +698,8 @@ struct FormElicitationCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       AskedHeader(
-        title: question.elicitation.title ?? "Form requested",
-        symbol: "list.clipboard",
+        title: RequestPresentation.heading(for: question.elicitation),
+        symbol: "questionmark.circle",
         answering: question.answering != nil)
       Text(question.elicitation.message)
         .font(.subheadline)
@@ -700,7 +714,7 @@ struct FormElicitationCard: View {
         AnswerButton(title: "Decline", prominent: false, fill: false) { answer(.decline, nil) }
           .disabled(disabled)
           .accessibilityIdentifier("formDecline")
-        AnswerButton(title: "Submit", prominent: true, fill: false) { submit() }
+        AnswerButton(title: question.answering == .accept ? "Submitting…" : "Submit", prominent: true, fill: false) { submit() }
           .disabled(disabled || content == nil)
           .accessibilityIdentifier("formSubmit")
       }
@@ -850,8 +864,8 @@ struct UrlElicitationCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       AskedHeader(
-        title: question.elicitation.title ?? "Open link",
-        symbol: "safari",
+        title: RequestPresentation.heading(for: question.elicitation),
+        symbol: "questionmark.circle",
         answering: question.answering != nil)
       Text(question.elicitation.message)
         .font(.subheadline)
@@ -859,28 +873,26 @@ struct UrlElicitationCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .textSelection(.enabled)
       if let safeURL = urlRequest.httpsURL {
-        HStack(spacing: 8) {
-          Text(urlRequest.url)
-            .font(.caption.monospaced())
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          Button("Open") { openURL(safeURL) }
-            .font(.subheadline.weight(.semibold))
-            .buttonStyle(.bordered)
-            .accessibilityIdentifier("urlOpen")
+        Button { openURL(safeURL) } label: {
+          HStack(spacing: 8) {
+            Text(RequestPresentation.urlOrigin(safeURL))
+              .font(.subheadline.weight(.medium))
+              .lineLimit(1).truncationMode(.tail)
+              .frame(maxWidth: .infinity, alignment: .leading)
+            Label("Open", systemImage: "arrow.up.right").font(.subheadline.weight(.semibold))
+          }
+          .padding(.horizontal, 10).padding(.vertical, 8)
+          .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("urlOpen")
       }
       HStack(spacing: 10) {
         Spacer(minLength: 0)
         AnswerButton(title: "Decline", prominent: false, fill: false) { answer(.decline) }
           .disabled(disabled)
           .accessibilityIdentifier("urlDecline")
-        AnswerButton(title: "Done", prominent: true, fill: false) { answer(.accept) }
+        AnswerButton(title: question.answering == .accept ? "Confirming…" : "Done", prominent: true, fill: false) { answer(.accept) }
           .disabled(disabled)
           .accessibilityIdentifier("urlDone")
       }
