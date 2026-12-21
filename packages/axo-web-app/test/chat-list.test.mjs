@@ -5,6 +5,35 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { chromePath, hostId, listed, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
+test("working sidebar rows stay alphabetical through activity updates while idle history stays recent-first", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const sessions = ["Zulu", "  alpha", "Build 10", "build 2", "Idle newer", "Idle older"].map((name, index) => {
+    const row = listed(sid(index + 1), name, 1);
+    row.status = index < 3 ? "working" : index === 3 ? "starting" : "ready";
+    row.metadata.lastMessageAt = 1000 + index;
+    return row;
+  });
+  const cloud = await startCloud(new Map(sessions.map(row => [row.sessionId, [record(1, { role: "user", content: "hi" })]])), sessions);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1200, height: 1000 } });
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${sid(5)}`, { waitUntil: "networkidle" });
+    const rows = page.getByRole("navigation", { name: "Chats" }).locator(".chat-row-name");
+    const expected = ["alpha", "build 2", "Build 10", "Zulu", "Idle older", "Idle newer"];
+    await rows.nth(5).waitFor();
+    const names = () => rows.evaluateAll(rows => rows.map(row => row.title.trim()));
+    assert.deepEqual(await names(), expected);
+    for (const id of [sid(3), sid(1), sid(2)]) {
+      cloud.metadata(id, { lastMessageAt: Math.floor(Date.now() / 1000), statusText: "Activity tick" });
+      await page.locator(".chat-row").filter({ has: page.getByText("Activity tick", { exact: true }) }).waitFor();
+      assert.deepEqual(await names(), expected);
+      cloud.metadata(id, { statusText: undefined });
+      await page.getByText("Activity tick", { exact: true }).waitFor({ state: "hidden" });
+    }
+  } finally { await app.close(); }
+});
+
 test("mark all read marks every chat seen, and it stays so", {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to a Chrome/Chromium executable to run this browser test",
   timeout: 120_000,

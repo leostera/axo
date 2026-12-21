@@ -241,8 +241,29 @@ export function groupOf(entry: ChatMenuEntry, state: GroupingState): ChatGroup {
   return "earlier";
 }
 
-/** The workbench supplies recent-first entries. Status is a marker, never a sidebar group. */
-export function chatSections(entries: readonly ChatMenuEntry[], { pins, settings }: Pick<GroupingState, "pins" | "settings">): ChatSection[] {
+/** Working rows lead alphabetically; the remaining history keeps the workbench's recent-first order. */
+export function workingFirst(
+  entries: readonly ChatMenuEntry[],
+  asking?: ReadonlySet<string>,
+  working?: ReadonlySet<string>,
+): ChatMenuEntry[] {
+  const running: ChatMenuEntry[] = [];
+  const history: ChatMenuEntry[] = [];
+  for (const entry of entries) {
+    (sessionActivity(entry, asking, working).working ? running : history).push(entry);
+  }
+  return [...running.sort(compareChatTitles), ...history];
+}
+
+/** Display-title order must not depend on live activity timestamps, even when titles compare equal. */
+export function compareChatTitles(a: ChatMenuEntry, b: ChatMenuEntry): number {
+  return chatTitle(a.session).trimStart().localeCompare(chatTitle(b.session).trimStart(), undefined, { sensitivity: "base", numeric: true })
+    || a.host.hostId.localeCompare(b.host.hostId)
+    || a.session.sessionId.localeCompare(b.session.sessionId);
+}
+
+/** Status stays a marker, not a separate sidebar group. Pins retain their chosen order. */
+export function chatSections(entries: readonly ChatMenuEntry[], { pins, settings, asking, working }: Pick<GroupingState, "pins" | "settings" | "asking" | "working">): ChatSection[] {
   const pinned: ChatMenuEntry[] = [];
   const sessions: ChatMenuEntry[] = [];
   for (const entry of entries) {
@@ -253,7 +274,7 @@ export function chatSections(entries: readonly ChatMenuEntry[], { pins, settings
   if (pinned.length) sections.push({ group: "pinned", entries: ordered(pinned, settings.pinnedOrder, pins) });
   if (sessions.length) sections.push({
     group: "sessions",
-    entries: settings.sessionsOrder === "activity" ? sessions : ordered(sessions, settings.sessionsOrder, pins),
+    entries: settings.sessionsOrder === "activity" ? workingFirst(sessions, asking, working) : ordered(sessions, settings.sessionsOrder, pins),
   });
   return sections;
 }
@@ -266,7 +287,7 @@ export function ordered(entries: readonly ChatMenuEntry[], order: RowOrder, pins
       return [...entries].sort((a, b) => (rank.get(a.session.sessionId) ?? Infinity) - (rank.get(b.session.sessionId) ?? Infinity));
     }
     case "name":
-      return [...entries].sort((a, b) => chatTitle(a.session).localeCompare(chatTitle(b.session), undefined, { numeric: true, sensitivity: "base" }) || byId(a, b));
+      return [...entries].sort(compareChatTitles);
     case "created":
       return [...entries].sort((a, b) => (b.session.createdAt ?? 0) - (a.session.createdAt ?? 0) || byId(b, a));
     case "activity":

@@ -152,7 +152,7 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
   // Project sessions contribute to the marker above. Only explicit pins also get their own row.
   const visible = useMemo(() => entries.filter(entry => pins.has(entry.session.sessionId)
     || (projects.filed ? !projects.filed.has(chatKey(entry)) : !!projects.error)), [entries, pins, projects.filed, projects.error]);
-  const live = useMemo(() => chatSections(visible, { pins, settings }), [visible, pins, settings]);
+  const live = useMemo(() => chatSections(visible, { pins, settings, asking, working }), [visible, pins, settings, asking, working]);
   const [held, setHeld] = useState<ChatSection[] | null>(null);
   // Keep the displayed order fixed during keyboard navigation even as new activity arrives.
   const [keyboardHeld, setKeyboardHeld] = useState<ChatSection[] | null>(null);

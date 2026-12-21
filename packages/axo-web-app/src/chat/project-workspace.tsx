@@ -6,7 +6,7 @@ import { SessionDetails } from "./session-details.tsx";
 import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import type { SessionsPageProps } from "./sessions-page.tsx";
-import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
+import { compareChatTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { agentLabel, chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry } from "./workbench.ts";
 import "./project-workspace.css";
 
@@ -162,6 +162,7 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
       }
       result.get(group)!.push(entry);
     }
+    result.get("Working")!.sort(compareChatTitles);
     return result;
   }, [members, lead, project, asking, working, query]);
   const matchCount = [...grouped.values()].reduce((count, rows) => count + rows.length, 0);
@@ -198,7 +199,11 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
         if (!all.length) return null;
         const rows = all.slice(0, 50);
         const current = all.find(entry => chatKey(entry) === active);
-        if (current && !rows.includes(current)) { rows.pop(); rows.unshift(current); }
+        if (current && !rows.includes(current)) {
+          rows.pop();
+          rows.unshift(current);
+          if (group === "Working") rows.sort(compareChatTitles);
+        }
         return <details open key={group + (query ? "-matched" : "")}>
           <summary>{group} · {all.length} <Icon name="chevronDown" size={13} /></summary>
           {rows.map(entry => {

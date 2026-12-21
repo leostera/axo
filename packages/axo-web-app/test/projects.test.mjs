@@ -321,6 +321,38 @@ const spock = {
   sessions: [coordinator, replay, timer], coordinator,
 };
 
+test("workspace Working rows stay alphabetical after live updates; Idle keeps recency", options, async () => {
+  const names = ["Zulu", "  alpha", "Build 10", "build 2", "Idle older", "Idle newer"];
+  const extraSessions = names.map((name, index) => {
+    const row = listed(sid(100 + index), name, 1);
+    row.status = index < 3 ? "working" : index === 3 ? "starting" : "ready";
+    row.metadata.lastMessageAt = 1000 + index;
+    return row;
+  });
+  const project = { ...spock, coordinator: undefined, sessions: extraSessions.map(row => ({ hostId, sessionId: row.sessionId })) };
+  const { app, cloud, page, base } = await fixture({ extraProject: project, extraSessions });
+  try {
+    await page.goto(`${base}/${hostId}/${sid(100)}`, { waitUntil: "networkidle" });
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    const working = workspace.locator("details").filter({ has: page.locator("summary", { hasText: "Working" }) });
+    const idle = workspace.locator("details").filter({ has: page.locator("summary", { hasText: "Idle" }) });
+    const titles = scope => scope.locator(".project-member").evaluateAll(rows => rows.map(row => row.title.trim()));
+    await working.locator(".project-member").nth(3).waitFor();
+    const expected = ["alpha", "build 2", "Build 10", "Zulu"];
+    assert.deepEqual(await titles(working), expected);
+    assert.deepEqual(await titles(idle), ["Idle newer", "Idle older"]);
+    cloud.metadata(sid(100), { lastMessageAt: Math.floor(Date.now() / 1000), statusText: "Activity tick" });
+    await working.getByText("Activity tick", { exact: true }).waitFor();
+    assert.deepEqual(await titles(working), expected);
+    cloud.metadata(sid(102), { lastMessageAt: Math.floor(Date.now() / 1000) + 1, statusText: "Another tick" });
+    await working.getByText("Another tick", { exact: true }).waitFor();
+    assert.deepEqual(await titles(working), expected);
+    assert.deepEqual(await titles(idle), ["Idle newer", "Idle older"]);
+    await workspace.getByLabel("Search workspace sessions").fill("build");
+    assert.deepEqual(await titles(working), ["build 2", "Build 10"]);
+  } finally { await app.close(); }
+});
+
 test("the project workspace follows member links, settings and scoped drafts without an extra navbar", options, async () => {
   const { app, cloud, page, base } = await fixture({ extraProject: spock });
   const workspace = page.getByRole("complementary", { name: "Workspace" });

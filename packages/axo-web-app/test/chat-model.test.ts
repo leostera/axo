@@ -19,7 +19,7 @@ import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, routePath, s
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
-import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
+import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, ordered, parseGrouping, sessionActivity, SessionPins, SessionSeen, compareChatTitles, workingFirst } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
@@ -498,7 +498,7 @@ test("a pending request and a silent agent can both be active", () => {
   assert.deepEqual(sessionActivity({ ...online, host: host([busy], "offline") }), { status: "offline", working: false });
 });
 
-test("sidebar has one recent-first list after pins and the directory keeps activity filters", () => {
+test("sidebar keeps working rows before recent history after pins and the directory keeps activity filters", () => {
   const now = Date.parse("2026-10-27T12:00:00Z");
   const seconds = (minutesAgo: number) => Math.floor((now - minutesAgo * 60_000) / 1000);
   const mac = host([
@@ -518,7 +518,7 @@ test("sidebar has one recent-first list after pins and the directory keeps activ
   const sections = chatSections(entries, state);
   assert.deepEqual(sections.map(section => [section.group, section.entries.map(entry => entry.session.name)]), [
     ["pinned", ["Pinned old"]],
-    ["sessions", ["Zeta", "Alpha", "Quiet", "Busy", "Older", "Asking"]],
+    ["sessions", ["Busy", "Zeta", "Alpha", "Quiet", "Older", "Asking"]],
   ]);
   assert.deepEqual(entries.filter(entry => groupOf(entry, state) === "active").map(entry => entry.session.name),
     ["Zeta", "Alpha", "Busy", "Asking"]);
@@ -530,6 +530,51 @@ test("sidebar has one recent-first list after pins and the directory keeps activ
   assert.equal(unseen.isUnseen(older), true);
   assert.equal(groupOf(older, { ...state, seen: unseen }), "earlier");
   assert.equal(groupOf(older, { ...state, seen: unseen.marked(older, now) }), "earlier");
+});
+
+test("working title order ignores case, leading whitespace, accents and activity; equal titles use host/session identity", () => {
+  const entries = recentChatList([host([
+    session(1, "Axo", { name: "Zebra", status: "working", lastMessageAt: 500 }),
+    session(2, "Axo", { name: "  build 10", status: "working", lastMessageAt: 400 }),
+    session(3, "Axo", { name: "Build 2", status: "working", lastMessageAt: 300 }),
+    session(4, "Axo", { name: "álpha", status: "working", lastMessageAt: 200 }),
+    session(5, "Axo", { name: "ALPHA", status: "working", lastMessageAt: 100 }),
+    session(6, "Axo", { name: null, status: "working", lastMessageAt: 50 }),
+  ])]);
+  const sameTitleOtherHost = { ...entries[4]!, host: { ...entries[4]!.host, hostId: sid(99) } };
+  const input = [...entries, sameTitleOtherHost];
+  const keys = (rows: typeof input) => rows.map(entry => `${entry.host.hostId}/${entry.session.sessionId}`);
+  const expected = [sameTitleOtherHost, entries[3]!, entries[4]!, entries[2]!, entries[1]!, entries[5]!, entries[0]!];
+  assert.deepEqual(keys([...input].sort(compareChatTitles)), keys(expected));
+  const updated = [...input].reverse().map((entry, index) => ({
+    ...entry, session: { ...entry.session, updatedAt: index + 1000, lastMessageAt: index + 1000, createdAt: index + 1000 },
+  }));
+  assert.deepEqual(keys(workingFirst(updated)), keys(expected));
+  assert.deepEqual(keys(ordered(updated, "name", new SessionPins())), keys(expected));
+  assert.deepEqual(keys(input), keys([...entries, sameTitleOtherHost]), "sorting never mutates the source");
+});
+
+test("working-first defaults include starting, local runs and working questions, preserve pins and recent idle history", () => {
+  const entries = recentChatList([host([
+    session(1, "Axo", { name: "Idle newest", lastMessageAt: 900 }),
+    session(2, "Axo", { name: "Zulu", status: "working", lastMessageAt: 800 }),
+    session(3, "Axo", { name: "beta", status: "starting", lastMessageAt: 700 }),
+    session(4, "Axo", { name: "Alpha local", lastMessageAt: 600 }),
+    session(5, "Axo", { name: "Idle older", lastMessageAt: 500 }),
+    session(6, "Axo", { name: "Pinned", status: "working", lastMessageAt: 400 }),
+  ])]);
+  const state = { pins: new SessionPins([sid(6)]), settings: defaultGrouping, asking: new Set([sid(2)]), working: new Set([sid(4)]) };
+  const names = (rows: readonly typeof entries[number][]) => rows.map(entry => entry.session.name);
+  const sections = chatSections(entries, state);
+  assert.deepEqual(sections.map(section => [section.group, names(section.entries)]), [
+    ["pinned", ["Pinned"]], ["sessions", ["Alpha local", "beta", "Zulu", "Idle newest", "Idle older"]],
+  ]);
+  const updated = recentChatList([host(entries.map((entry, index) => ({ ...entry.session, lastMessageAt: 1000 + index })))]);
+  const rows = chatSections(updated, state).find(section => section.group === "sessions")!.entries;
+  assert.deepEqual(names(rows), ["Alpha local", "beta", "Zulu", "Idle older", "Idle newest"]);
+  const offline = { ...entries[1]!, host: { ...entries[1]!.host, status: "offline" as const } };
+  const unavailable = { ...entries[1]!, session: { ...entries[1]!.session, status: "unavailable" as const } };
+  assert.deepEqual(workingFirst([offline, unavailable, entries[2]!]), [entries[2]!, offline, unavailable]);
 });
 
 test("the session sort preference applies across active and older sessions", () => {

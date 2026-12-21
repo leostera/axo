@@ -4,6 +4,56 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { chromePath, hostId, listed, now, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
+test("directory defaults stabilize Working and Active rows but explicit sort choices win", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
+}, async () => {
+  const seconds = Math.floor(Date.now() / 1000);
+  const sessions = ["Zulu", "  alpha", "Build 10", "build 2", "Idle newer", "Idle older"].map((name, index) => {
+    const row = listed(sid(index + 1), name, 1);
+    row.status = index < 3 ? "working" : index === 3 ? "starting" : "ready";
+    row.metadata.createdAt = seconds - index;
+    row.metadata.lastMessageAt = seconds - index;
+    return row;
+  });
+  const cloud = await startCloud(new Map(sessions.map(row => [row.sessionId, [record(1, { role: "user", content: "hi" })]])), sessions);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    await page.goto(`${app.appUrl}/__tests__/chat/sessions/`, { waitUntil: "networkidle" });
+    const list = page.getByRole("region", { name: "All sessions" });
+    const rows = list.locator(".sessions-name > span[title]");
+    const names = async () => (await rows.allTextContents()).map(name => name.trim());
+    const alphabetical = ["alpha", "build 2", "Build 10", "Zulu"];
+    await rows.nth(5).waitFor();
+    assert.deepEqual(await names(), [...alphabetical, "Idle newer", "Idle older"]);
+    await list.getByRole("button", { name: /^Active/ }).click();
+    assert.deepEqual(await names(), [...alphabetical, "Idle newer", "Idle older"]);
+    const status = list.getByRole("combobox", { name: "Status" });
+    await status.selectOption("working");
+    assert.deepEqual(await names(), alphabetical);
+    cloud.metadata(sid(3), { lastMessageAt: seconds + 100, statusText: "Activity tick" });
+    await list.getByText("Activity tick", { exact: true }).waitFor();
+    assert.deepEqual(await names(), alphabetical);
+    const sort = list.getByRole("combobox", { name: "Sort sessions" });
+    await sort.selectOption("activity");
+    assert.deepEqual(await names(), ["Build 10", "Zulu", "alpha", "build 2"]);
+    cloud.activity(sid(1), seconds + 200);
+    await page.waitForFunction(() => document.querySelector(".sessions-name > span[title]")?.textContent === "Zulu");
+    assert.deepEqual(await names(), ["Zulu", "Build 10", "alpha", "build 2"]);
+    await sort.selectOption("created");
+    assert.deepEqual(await names(), ["Zulu", "alpha", "Build 10", "build 2"]);
+    await sort.selectOption("name");
+    assert.deepEqual(await names(), alphabetical);
+    await page.reload({ waitUntil: "networkidle" });
+    await rows.nth(3).waitFor();
+    assert.equal(await sort.inputValue(), "name");
+    assert.deepEqual(await names(), alphabetical);
+    await sort.selectOption("default");
+    assert.equal(new URL(page.url()).searchParams.has("sort"), false);
+    assert.deepEqual(await names(), alphabetical);
+  } finally { await app.close(); }
+});
+
 test("optional purpose and status text render live without replacing names or activity", {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {
