@@ -169,6 +169,35 @@ final class CloudAssistantTests: XCTestCase {
     XCTAssertNotNil(world.phone.hosts.session(2, on: world.cloud), "Assistant navigation retains its underlying session")
   }
 
+  func testTypingDuringAssistantCreationDoesNotJoinItsFirstPrompt() async throws {
+    let world = CloudWorld()
+    defer { world.phone.stop() }
+    world.state.hasModels = true
+    await world.phone.start()
+    try await eventually { world.phone.assistantReady && world.phone.current?.draftModels?.isEmpty == false }
+    let prior = world.transport.responder
+    world.transport.responder = { request in
+      if request.method == "axo.remote.session.create" || request.method == "axo.remote.session.prompt" { return nil }
+      return prior?(request)
+    }
+    let source = try XCTUnwrap(world.phone.selection)
+    world.phone.setDraft("First assistant request", for: source)
+    let sending = Task { await world.phone.send() }
+    let channel = try await world.transport.channel()
+    let create = try await channel.nextRequest("axo.remote.session.create")
+    XCTAssertEqual(world.phone.draft(for: source), "")
+    world.phone.setDraft("Next assistant request", for: source)
+    world.state.record("create")
+    channel.reply(to: create.id, result: #"{"session":\#(sessionJSON(host: world.cloud, id: 3, name: "Ask Axo", shells: []))}"#)
+    let prompt = try await channel.nextRequest("axo.remote.session.prompt")
+    XCTAssertEqual(prompt.params["text"] as? String, "First assistant request")
+    XCTAssertEqual(world.phone.draft(for: try XCTUnwrap(world.phone.selection)), "Next assistant request")
+    channel.reply(to: prompt.id, result: #"{"accepted":true}"#)
+    let outcome = await sending.value
+    XCTAssertEqual(outcome, .sent)
+    XCTAssertEqual(world.phone.draft(for: try XCTUnwrap(world.phone.selection)), "Next assistant request")
+  }
+
   func testExplicitSendCreatesAndBindsOnCloudBeforePrompting() async throws {
     let world = CloudWorld()
     defer { world.phone.stop() }

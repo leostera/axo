@@ -166,8 +166,8 @@ struct ChatComposer: View {
     ComposerIslandLayout(expanded: isExpanded) {
       addButton
       // One persistent UIKit editor: changing the layout must not replace focus or marked text.
-      ComposerTextView(text: $draft, placeholder: placeholder, enabled: canSend,
-        focusChanged: { editorFocused = $0 }, focusRequest: focusRequest,
+      ComposerTextView(text: $draft, placeholder: placeholder, enabled: true,
+        focusChanged: focusChanged, focusRequest: focusRequest,
         selectionChanged: { selection = $0 }, requestedCaret: requestedCaret) { items in
           attach(AttachmentImport.pasted(items))
         }
@@ -193,9 +193,10 @@ struct ChatComposer: View {
       }
     }
     .composerCard(compact: !isExpanded)
+    .onAppear { if phone?.composer.editorFocused == true { focusRequest += 1 } }
     // Empty card space starts typing; buttons inside the card keep their own taps.
     .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-    .onTapGesture { if canSend { requestedCaret = nil; focusRequest += 1 } }
+    .onTapGesture { requestedCaret = nil; focusRequest += 1 }
     .background {
       GeometryReader { proxy in
         Color.clear.preference(key: ComposerBounds.self, value: [proxy.frame(in: .global)])
@@ -219,6 +220,12 @@ struct ChatComposer: View {
       CameraPicker { image in attach([AttachmentImport.camera(image)]) }
         .ignoresSafeArea()
     }
+  }
+
+  private func focusChanged(_ focused: Bool) {
+    editorFocused = focused
+    // A disappearing provisional editor must not cancel the new session editor's focus.
+    if let phone, phone.selection == voiceDestination { phone.composer.editorFocused = focused }
   }
 
   /// What can go with a message, in a frosted menu above the +.

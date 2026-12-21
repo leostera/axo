@@ -35,8 +35,11 @@ struct DraftComposer: View {
     let destination = phone.selection
     ChatComposer(
       draft: Binding(
-        get: { destination.map(phone.draft(for:)) ?? "" },
-        set: { text in if let destination { phone.setDraft(text, for: destination) } }),
+        get: { destination.map(phone.draft(for:)) ?? phone.composer.unaddressedDraft },
+        set: { text in
+          if let destination { phone.setDraft(text, for: destination) }
+          else { phone.composer.unaddressedDraft = text }
+        }),
       placeholder: placeholder,
       canSend: canSend && !phone.isSending,
       ready: phone.canSendDraft,
@@ -50,7 +53,7 @@ struct DraftComposer: View {
       phone: phone,
       agent: agent,
       pi: pi,
-      send: send)
+      send: submit)
     .task(id: QueueWatch(destination: destination, connected: phone.link == .connected, active: scenePhase == .active)) {
       if scenePhase == .active { await phone.refreshQueue() }
     }
@@ -59,17 +62,25 @@ struct DraftComposer: View {
       guard phone.isDrafting, phone.link == .connected else { return }
       await phone.current?.loadDraftModels(for: phone.newChatAgent)
     }
-    .onChange(of: phone.selection, initial: true) { _, _ in phone.applyDraftProjectAgent(voice: voice) }
+    .onChange(of: phone.selection, initial: true) { _, _ in
+      phone.adoptUnaddressedDraft()
+      phone.applyDraftProjectAgent(voice: voice)
+    }
     .onChange(of: phone.projects.revision) { _, _ in phone.applyDraftProjectAgent(voice: voice) }
     .onChange(of: voice?.transcript, initial: true) { _, transcript in
       if let transcript { take(transcript) }
     }
   }
 
+  private func submit(_ delivery: PromptDelivery) {
+    guard canSend, phone.stageDraftForSend() else { return }
+    send(delivery)
+  }
+
   private func take(_ transcript: VoiceTranscript) {
     guard let destination = transcript.destination, voice?.consume(transcript) == true else { return }
     phone.keepVoiceTranscript(transcript)
-    if transcript.delivery == .send, phone.selection == destination, canSend, !phone.isSending { send(phone.defaultDelivery) }
+    if transcript.delivery == .send, phone.selection == destination, canSend, !phone.isSending { submit(phone.defaultDelivery) }
   }
 
   /// The open chat's Pi, read here so only the box redraws as it changes.

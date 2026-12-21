@@ -746,11 +746,12 @@ public final class PhoneWorkbench {
     if !assistantNeedsProvider, assistantFailure == CloudAssistant.setupMessage { assistantFailure = nil }
   }
 
-  private func startAssistant(from draft: Selection) async -> SendOutcome {
+  private func startAssistant(_ submission: ComposerSubmission) async -> SendOutcome {
+    let draft = submission.source
     guard let workbench = current, workbench.isCloud, draft.assistant == true,
-      assistantReady, link == .connected else { return .failed }
-    let revision = navigationRevision, credential = account.credentialRevision
-    let choice = modelChoice(for: draft)
+      assistantReady, link == .connected, submissionIsCurrent(submission) else { return .failed }
+    let revision = submission.navigation, credential = submission.credential
+    let choice = submission.model
     creatingAssistant = true
     assistantRead = UUID()
     defer { creatingAssistant = false }
@@ -778,7 +779,8 @@ public final class PhoneWorkbench {
       try showAssistant(ref)
       let destination = Selection(host: ref.hostId, session: ref.sessionId)
       initialModels[destination] = choice
-      return await prompt(from: destination)
+      submission.destination = destination
+      return await prompt(submission)
     } catch is CancellationError {
       return .failed
     } catch {
@@ -1177,7 +1179,7 @@ public final class PhoneWorkbench {
   public enum SendOutcome: Equatable, Sendable {
     /// The Mac took the message (for a new chat: the chat exists, is open, and took it).
     case sent
-    /// Nothing was sent; the reason is in `current?.failure` and the words are back in the box.
+    /// Nothing was sent. The words return only if no new draft has taken their place.
     case failed
     /// The connection dropped while sending: the message may have arrived. It shows as
     /// uncertain in the chat and its words do not come back, so it is not sent twice by mistake.
@@ -1189,52 +1191,94 @@ public final class PhoneWorkbench {
   /// Mac refuses them. `delivery` says when a working Pi takes it (RFD0033): by default it
   /// interrupts, so the agent answers it now.
   public func send(delivery: PromptDelivery = .interrupt) async -> SendOutcome {
-    guard !isSending, let selection, canSendDraft else { return .failed }
-    isSending = true
-    defer { isSending = false }
-    guard selection.session != nil else {
-      if selection.assistant == true { return await startAssistant(from: selection) }
-      return await startChat(in: .home, from: selection)
-    }
-    let answers = answersInFlight.values.filter { $0.destination == selection }.map(\.result)
-    for answer in answers {
-      guard await answer.value else { return .failed }
-    }
-    // The box remains owned by its original chat while the answer is acknowledged.
-    guard self.selection == selection else { return .failed }
-    let protected = protectedInteractions.contains(selection)
-      || questions.contains { $0.hostID == selection.host && $0.elicitation.sessionId == selection.session }
-    let effective: PromptDelivery = delivery == .interrupt && protected ? .followUp : delivery
-    return await prompt(from: selection, delivery: effective)
+    await sendSubmission(in: .home, delivery: delivery)
   }
 
   /// Starts the new chat in `place` with what is typed in it: how a chat starts somewhere other
   /// than the home folder.
   public func send(in place: NewChatPlace) async -> SendOutcome {
-    guard !isSending, let selection, selection.session == nil, canSendDraft else { return .failed }
+    guard let destination = composer.stagedSubmission?.source ?? selection,
+      destination.session == nil else { return .failed }
+    return await sendSubmission(in: place, delivery: .interrupt)
+  }
+
+  /// Called synchronously by the composer at the tap, before its async Send task can yield.
+  /// Programmatic callers of send() take the same snapshot at admission.
+  @discardableResult
+  public func stageDraftForSend() -> Bool {
+    guard !isSending, composer.stagedSubmission == nil, let selection, let current, canSendDraft else { return false }
+    applyDraftProjectAgent()
+    composer.stagedSubmission = ComposerSubmission(source: selection, host: current.reference,
+      navigation: navigationRevision, credential: account.credentialRevision, accountID: account.accountID,
+      text: text(of: selection), files: attachments(for: selection), skill: composer.skill(for: selection),
+      model: modelChoice(for: selection), agent: newChatAgent, project: projects.draftProject(for: selection))
+    isSending = true
+    setDraft("", for: selection)
+    draftFiles[selection] = nil
+    return true
+  }
+
+  private func sendSubmission(in place: NewChatPlace, delivery: PromptDelivery) async -> SendOutcome {
+    guard !isSending || composer.stagedSubmission != nil else { return .failed }
+    if composer.stagedSubmission == nil, !stageDraftForSend() { return .failed }
+    guard let submission = composer.stagedSubmission else { return .failed }
+    composer.stagedSubmission = nil
     isSending = true
     defer { isSending = false }
-    if selection.assistant == true { return await startAssistant(from: selection) }
-    return await startChat(in: place, from: selection)
+    let outcome = await deliverSubmission(submission, in: place, delivery: delivery)
+    if outcome == .failed { restoreSubmission(submission) }
+    return outcome
+  }
+
+  private func submissionIsCurrent(_ submission: ComposerSubmission) -> Bool {
+    !Task.isCancelled && selection == submission.source && navigationRevision == submission.navigation
+      && current?.reference == submission.host && account.credentialRevision == submission.credential
+  }
+
+  private func restoreSubmission(_ submission: ComposerSubmission) {
+    guard !account.hasEndedSession, account.accountID == submission.accountID else { return }
+    let destination = submission.destination
+    // A rejected first message never replaces or mixes into a newly composed message.
+    guard draft(for: destination).isEmpty, attachments(for: destination).isEmpty else { return }
+    setDraft(submission.recoveryText, for: destination)
+    composer.choose(submission.skill, for: destination, text: submission.recoveryText)
+    if !submission.files.isEmpty { draftFiles[destination] = submission.files }
+  }
+
+  private func deliverSubmission(_ submission: ComposerSubmission, in place: NewChatPlace,
+    delivery: PromptDelivery) async -> SendOutcome {
+    guard submissionIsCurrent(submission) else { return .failed }
+    let destination = submission.source
+    if destination.session == nil {
+      if destination.assistant == true { return await startAssistant(submission) }
+      return await startChat(in: place, submission: submission)
+    }
+    let answers = answersInFlight.values.filter { $0.destination == destination }.map(\.result)
+    for answer in answers {
+      guard await answer.value else { return .failed }
+    }
+    guard submissionIsCurrent(submission) else { return .failed }
+    let protected = protectedInteractions.contains(destination)
+      || questions.contains { $0.hostID == destination.host && $0.elicitation.sessionId == destination.session }
+    let effective: PromptDelivery = delivery == .interrupt && protected ? .followUp : delivery
+    return await prompt(submission, delivery: effective)
   }
 
   private func text(of selection: Selection) -> String {
     draft(for: selection).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private func startChat(in place: NewChatPlace, from draft: Selection) async -> SendOutcome {
-    if let defaults = draftProjectModel(for: draft) { newChatAgent = defaults.agent }
-    guard let workbench = await openNewChatHost(for: draft) else { return .failed }
-    let revision = navigationRevision
-    let agent = newChatAgent
+  private func startChat(in place: NewChatPlace, submission: ComposerSubmission) async -> SendOutcome {
+    let draft = submission.source
+    guard let workbench = await openNewChatHost(for: draft), submissionIsCurrent(submission) else { return .failed }
+    let agent = submission.agent
     if let agents = availableCodingAgents, !agents.contains(agent) {
       workbench.report("This project's coding agent is unavailable on this computer. Choose another agent or computer.")
       return .failed
     }
     let target = DraftTarget(host: workbench.reference, place: place, projectID: draft.projectID, coordinator: draft.coordinator == true, agent: agent)
-    let original = self.draft(for: draft)
-    let selectedSkill = composer.skill(for: draft)
-    let project = projects.draftProject(for: draft)
+    let original = submission.text
+    let project = submission.project
     if target.coordinator && project?.coordinator != nil {
       workbench.report("A coordinator is already active. Open it from Projects.")
       return .failed
@@ -1243,7 +1287,7 @@ public final class PhoneWorkbench {
       workbench.report("The project is unavailable. Check Projects before sending again.")
       return .failed
     }
-    let choice = modelChoice(for: draft)
+    let choice = submission.model
     let id: SessionID
     if let prepared = preparedChats[target] {
       id = prepared.sessionId
@@ -1254,62 +1298,49 @@ public final class PhoneWorkbench {
       id = created
     }
     // Navigation, including A/B/A, retires this Send; keep any prepared chat for an explicit retry.
-    guard navigationRevision == revision, selection == draft, current === workbench else { return .failed }
+    guard submissionIsCurrent(submission), current === workbench else { return .failed }
     if let project {
-      guard original == self.draft(for: draft), selectedSkill == composer.skill(for: draft) else {
-        workbench.report("Your draft changed. Review it and send again.")
-        return .failed
-      }
       let ref = ProjectSession(hostId: draft.host, sessionId: id)
       guard await projects.fileNew(ref, in: project, using: feed, coordinator: target.coordinator) else {
         workbench.report(projects.error ?? "Check the project before sending again.")
         return .failed
       }
-      guard navigationRevision == revision, selection == draft, current === workbench else { return .failed }
-      guard original == self.draft(for: draft), selectedSkill == composer.skill(for: draft) else {
-        workbench.report("Your draft changed. Review it and send again.")
-        return .failed
-      }
+      guard submissionIsCurrent(submission), current === workbench else { return .failed }
     }
-    preparedChats[target] = nil
-    // The words move to the chat they started; a refusal leaves them in its box.
     let chat = Selection(host: draft.host, session: id)
-    let message = project?.firstMessage(original, coordinator: target.coordinator) ?? self.draft(for: draft)
-    setDraft(message, for: chat)
-    if agent == .pi { composer.choose(composer.skill(for: draft), for: chat, text: self.draft(for: chat)) }
-    setDraft("", for: draft)
-    draftFiles[chat] = draftFiles[draft]
-    draftFiles[draft] = nil
+    // A second message may already be in the editor. Move that draft, never the outgoing payload.
+    if (!self.draft(for: draft).isEmpty || !attachments(for: draft).isEmpty)
+      && (!self.draft(for: chat).isEmpty || !attachments(for: chat).isEmpty) {
+      workbench.report("This session already has a draft. Your new message is still in the new-chat editor.")
+      return .failed
+    }
+    transferBranchDraft(from: draft, to: chat)
+    preparedChats[target] = nil
     initialModels[chat] = choice
+    submission.destination = chat
+    submission.recoveryText = project?.firstMessage(original, coordinator: target.coordinator) ?? original
     select(host: draft.host, session: id)
-    return await prompt(from: chat)
+    return await prompt(submission, text: submission.recoveryText)
   }
 
-  private func prompt(from selection: Selection, delivery: PromptDelivery = .interrupt) async -> SendOutcome {
-    guard let workbench = current, workbench.reference.hostId == selection.host, let session = selection.session else { return .failed }
+  private func prompt(_ submission: ComposerSubmission, text: String? = nil,
+    delivery: PromptDelivery = .interrupt) async -> SendOutcome {
+    let destination = submission.destination
+    guard let workbench = current, workbench.reference == submission.host, let session = destination.session,
+      selection == destination, account.credentialRevision == submission.credential else { return .failed }
     let revision = navigationRevision
-    if let choice = initialModels[selection] {
+    if let choice = submission.model {
       guard await workbench.applyInitialModel(choice, in: session) else { return .failed }
-      guard navigationRevision == revision, self.selection == selection, current === workbench else { return .failed }
-      initialModels[selection] = nil
+      guard navigationRevision == revision, selection == destination, current === workbench,
+        account.credentialRevision == submission.credential else { return .failed }
+      initialModels[destination] = nil
     }
-    let text = text(of: selection)
-    let files = attachments(for: selection)
-    let skill = composer.skill(for: selection)
-    setDraft("", for: selection)
-    draftFiles[selection] = nil
-    let ready = files.compactMap { if case .ready(let a) = $0.state { a } else { nil } }
-    switch await deliverDraft(text, attachments: ready, delivery: delivery, to: selection, skill: skill, with: workbench) {
+    let ready = submission.files.compactMap { if case .ready(let attachment) = $0.state { attachment } else { nil } }
+    switch await deliverDraft(text ?? submission.text, attachments: ready, delivery: delivery, to: destination,
+      skill: submission.skill, with: workbench) {
     case .accepted: return .sent
     case .uncertain: return .uncertain
-    case .notSent:
-      // Refused on its first try: the words and the files come back to the box.
-      if draft(for: selection).isEmpty {
-        setDraft(text, for: selection)
-        composer.choose(skill, for: selection, text: text)
-      }
-      if attachments(for: selection).isEmpty, !files.isEmpty { draftFiles[selection] = files }
-      return .failed
+    case .notSent: return .failed
     }
   }
 

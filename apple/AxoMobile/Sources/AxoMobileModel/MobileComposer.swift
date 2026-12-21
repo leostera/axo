@@ -14,6 +14,11 @@ extension AccountFeed {
 @Observable
 public final class MobileComposer {
   private var skills: [PhoneWorkbench.Selection: String] = [:]
+  /// A destination may not exist yet during the first account/host listing.
+  public var unaddressedDraft = ""
+  /// Carry first-responder intent when a provisional conversation binds its real session.
+  public var editorFocused = false
+  var stagedSubmission: ComposerSubmission?
   /// Project schema adaptation belongs to the workspace; composer precedence is independently testable.
   public var projectDefaultModel: (AccountProject, Bool) -> DraftProjectModelDefault? = { _, _ in nil }
   private struct ModelScope: Hashable {
@@ -194,7 +199,50 @@ public final class FollowUpQueue {
   }
 }
 
+/// User content and execution choices are frozen at the tap. Only the recovery address and
+/// project-wrapped first-message text are established when creation binds a real session.
+@MainActor
+final class ComposerSubmission {
+  let source: PhoneWorkbench.Selection
+  let host: RemoteHostRef
+  let navigation: Int
+  let credential: UUID
+  let accountID: UUID?
+  let text: String
+  let files: [PhoneWorkbench.DraftAttachment]
+  let skill: String?
+  let model: DraftModelChoice?
+  let agent: CodingAgent
+  let project: AccountProject?
+  var destination: PhoneWorkbench.Selection
+  var recoveryText: String
+
+  init(source: PhoneWorkbench.Selection, host: RemoteHostRef, navigation: Int, credential: UUID, accountID: UUID?,
+    text: String, files: [PhoneWorkbench.DraftAttachment], skill: String?, model: DraftModelChoice?,
+    agent: CodingAgent, project: AccountProject?) {
+    self.source = source
+    self.host = host
+    self.navigation = navigation
+    self.credential = credential
+    self.accountID = accountID
+    self.text = text
+    self.files = files
+    self.skill = skill
+    self.model = model
+    self.agent = agent
+    self.project = project
+    destination = source
+    recoveryText = text
+  }
+}
+
 extension PhoneWorkbench {
+  public func adoptUnaddressedDraft() {
+    guard let selection, draft(for: selection).isEmpty, !composer.unaddressedDraft.isEmpty else { return }
+    setDraft(composer.unaddressedDraft, for: selection)
+    composer.unaddressedDraft = ""
+  }
+
   public var showsNewSessionShelf: Bool { isDrafting && !isAssistant }
 
   /// Filing changes intent, never creates or sends. Preserve text, uploads, skills and dictation.
@@ -270,10 +318,11 @@ extension PhoneWorkbench {
     _ text: String, attachments: [Attachment], delivery: PromptDelivery,
     to selection: Selection, skill: String?, with workbench: HostWorkbenchModel
   ) async -> HostWorkbenchModel.PromptOutcome {
-    let visit = navigationRevision
+    let visit = navigationRevision, credential = agentDiscoveryRevision
     guard let session = selection.session else { return .notSent }
     func onDestination() -> Bool {
-      !Task.isCancelled && navigationRevision == visit && self.selection == selection && current === workbench
+      !Task.isCancelled && navigationRevision == visit && agentDiscoveryRevision == credential
+        && self.selection == selection && current === workbench
         && workbench.selectedSessionID == session && workbench.reference.hostId == selection.host
     }
     guard onDestination() else { return .notSent }
