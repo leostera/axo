@@ -304,23 +304,22 @@ final class AxoMobileUITests: XCTestCase {
   }
 
   @MainActor
-  func testTheMenuListsChatsAsTheMacDoesPinnedThenActiveThenEarlier() {
+  func testTheMenuListsPinnedThenWorkingAndRecentSessions() {
     var app = launch()
     app.buttons["Chats menu"].tapWhereItIs()
     XCTAssertFalse(app.buttons["chat-list-mode"].exists)
     XCTAssertFalse(app.buttons["axo · Studio"].exists, "no folder titles")
-    // Active: working (or waiting on the person), or active in the last 3 minutes. Then
-    // Earlier, by last message, offline Macs and quiet chats too.
-    let active = app.buttons["chat-group-active"]
-    let earlier = app.buttons["chat-group-earlier"]
-    XCTAssertTrue(active.waitForExistence(timeout: 5))
+    // Working leads alphabetically inside Sessions; idle/offline history remains recent-first.
+    let sessions = app.buttons["chat-group-sessions"]
+    XCTAssertTrue(sessions.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["chat-group-active"].exists)
+    XCTAssertFalse(app.buttons["chat-group-earlier"].exists)
     let order = ["Ship the remote Workbench", "Plan the week", "Fix the sidebar spacing", "Explain the relay",
       "Draft the release notes", "Photo library cleanup"]
     let rows = order.map { app.buttons[$0] }
     XCTAssertTrue(rows.last!.waitForExistence(timeout: 5))
-    XCTAssertLessThan(active.frame.minY, rows[0].frame.minY)
-    XCTAssertLessThan(rows[0].frame.minY, earlier.frame.minY, "the working chat is Active")
-    XCTAssertLessThan(earlier.frame.minY, rows[1].frame.minY, "ten minutes quiet: Earlier")
+    XCTAssertLessThan(sessions.frame.minY, rows[0].frame.minY)
+    XCTAssertLessThan(rows[0].frame.minY, rows[1].frame.minY, "Working leads recent history")
     for (above, below) in zip(rows, rows.dropFirst()) {
       XCTAssertLessThan(above.frame.minY, below.frame.minY, "\(above.label) above \(below.label)")
     }
@@ -329,12 +328,12 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertEqual(rows[0].value as? String, "on Studio, Working, 20 minutes ago", "with two Macs, each row says which")
     XCTAssertTrue((rows[5].value as? String)?.hasPrefix("on Old iMac, ") == true, "\(rows[5].value ?? "")")
 
-    // Earlier folds away, and says how many chats it holds.
-    XCTAssertEqual(earlier.value as? String, "Expanded")
-    earlier.tapWhereItIs()
+    // Sessions folds away as one list and reports its complete count.
+    XCTAssertEqual(sessions.value as? String, "Expanded")
+    sessions.tapWhereItIs()
     XCTAssertTrue(waitUntil(5) { !app.buttons["Photo library cleanup"].exists }, "folded")
-    XCTAssertTrue(app.staticTexts["5"].exists)
-    earlier.tapWhereItIs()
+    XCTAssertTrue(app.staticTexts["6"].exists)
+    sessions.tapWhereItIs()
     XCTAssertTrue(app.buttons["Photo library cleanup"].waitForExistence(timeout: 5))
 
     // A long press pins a chat to the top, with a pin at the end of its row.
@@ -344,7 +343,7 @@ final class AxoMobileUITests: XCTestCase {
     pin.tap()
     let pinned = app.buttons["chat-group-pinned"]
     XCTAssertTrue(pinned.waitForExistence(timeout: 5))
-    XCTAssertTrue(waitUntil(5) { rows[4].frame.minY < active.frame.minY }, "pinned above Active")
+    XCTAssertTrue(waitUntil(5) { rows[4].frame.minY < sessions.frame.minY }, "pinned above Sessions")
     capture(app, named: "menu-grouped-light")
     XCTAssertTrue(
       waitUntil(5) { (rows[4].value as? String)?.hasPrefix("Pinned, on Studio") == true }, "\(rows[4].value ?? "")")
@@ -353,13 +352,14 @@ final class AxoMobileUITests: XCTestCase {
     rows[4].press(forDuration: 0.8)
     XCTAssertTrue(app.buttons["Unpin"].waitForExistence(timeout: 5))
     app.buttons["Unpin"].tap()
-    XCTAssertTrue(waitUntil(5) { !pinned.exists }, "unpinning returns the chat to Earlier")
+    XCTAssertTrue(waitUntil(5) { !pinned.exists }, "unpinning returns the chat to Sessions")
 
     app.terminate()
     app = launch()
     app.buttons["Chats menu"].tapWhereItIs()
-    XCTAssertTrue(app.buttons["chat-group-active"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["chat-group-earlier"].exists)
+    XCTAssertTrue(app.buttons["chat-group-sessions"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["chat-group-active"].exists)
+    XCTAssertFalse(app.buttons["chat-group-earlier"].exists)
     XCTAssertFalse(app.buttons["chat-list-mode"].exists)
   }
 

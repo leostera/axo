@@ -30,12 +30,12 @@ final class AxoMobileChromeTests: XCTestCase {
   }
 
   @MainActor
-  func testCollapsedEarlierKeepsTheSelectedChatVisibleAndNamed() {
+  func testCollapsedSessionsKeepsTheSelectedChatVisibleAndNamed() {
     let app = launch()
     let title = app.staticTexts["conversation-title"]
     XCTAssertGreaterThan(title.frame.width, 40, "The title must be visible, not a one-point AX-only label")
     app.buttons["Chats menu"].tapWhereItIs()
-    let earlier = app.buttons["chat-group-earlier"]
+    let earlier = app.buttons["chat-group-sessions"]
     XCTAssertTrue(earlier.waitForExistence(timeout: 5))
     let expanded = NSPredicate(format: "value == %@", "Expanded")
     XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: expanded, object: earlier)], timeout: 5), .completed)
@@ -52,7 +52,7 @@ final class AxoMobileChromeTests: XCTestCase {
     XCTAssertTrue(search.isHittable)
     XCTAssertTrue(requests.isHittable)
     XCTAssertFalse(search.frame.intersects(requests.frame))
-    capture(app, "phone-selected-earlier-folded")
+    capture(app, "phone-selected-sessions-folded")
     selected.tapWhereItIs()
     XCTAssertTrue(title.isHittable)
   }
@@ -66,11 +66,12 @@ final class AxoMobileChromeTests: XCTestCase {
     app.launch()
     XCTAssertTrue(app.staticTexts["conversation-title"].waitForExistence(timeout: 15))
     app.buttons["Chats menu"].tapWhereItIs()
-    XCTAssertTrue(app.buttons["chat-group-active"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["chat-group-earlier"].exists)
+    XCTAssertTrue(app.buttons["chat-group-sessions"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["chat-group-active"].exists)
+    XCTAssertFalse(app.buttons["chat-group-earlier"].exists)
     XCTAssertFalse(app.buttons["chat-list-mode"].exists)
     XCTAssertFalse(app.buttons["folder-section"].exists)
-    capture(app, "phone-active-earlier-only")
+    capture(app, "phone-sessions-only")
   }
 
   @MainActor
