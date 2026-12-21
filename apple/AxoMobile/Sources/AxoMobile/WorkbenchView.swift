@@ -912,10 +912,7 @@ struct WorkbenchView: View {
           Button("Sessions", systemImage: "rectangle.stack") { directory = .project(project.id) }
           Button("Usage", systemImage: "chart.bar") { directory = .usage(project.id) }
           Button("Unpin", systemImage: "pin.slash") {
-            guard let revision = workbench.projects.revision else { return }
-            var updated = project
-            updated.pinned = false
-            Task { _ = await workbench.updateProjects(.update(updated, revision: revision)) }
+            workbench.updateProject(project) { $0.pinned = false }
           }
           ProjectArchiveButton(workbench: workbench, project: project)
         }
