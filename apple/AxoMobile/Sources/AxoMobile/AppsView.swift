@@ -10,13 +10,7 @@ struct AppsView: View {
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
-    Group {
-      if UIDevice.current.userInterfaceIdiom == .pad {
-        AppsGridView(model: model, tiles: allTiles, query: $query)
-      } else {
-        phoneList
-      }
-    }
+    AppsGridView(model: model, tiles: allTiles, query: $query)
     .background(ChatColors.background)
     .navigationTitle("Apps")
     .navigationBarTitleDisplayMode(.inline)
@@ -34,27 +28,6 @@ struct AppsView: View {
     .appsNotice(model)
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("apps")
-  }
-
-  private var phoneList: some View {
-    List {
-      switch model.phase {
-      case .idle, .loading:
-        Section { LoadingRow(label: "Loading apps") }
-      case .failed(let message):
-        Section {
-          Text(message).foregroundStyle(.secondary)
-          Button("Try again") { Task { await model.refresh() } }
-        }
-      case .loaded:
-        tiles
-        if query.isEmpty { activity }
-      }
-    }
-    .listStyle(.insetGrouped)
-    .scrollContentBackground(.hidden)
-    .background(ChatColors.background)
-    .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search apps")
   }
 
   // MARK: - Tiles
@@ -78,74 +51,6 @@ struct AppsView: View {
         category: "mcp", provider: "MCP", connected: server.state == .ready, logo: .server(server.icon), route: .servers)
     }
     return apps + known + byURL
-  }
-
-  private var shownTiles: [AppCatalogTile] {
-    let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-    guard !needle.isEmpty else { return allTiles }
-    return allTiles.filter { "\($0.title) \($0.subtitle)".lowercased().contains(needle) }
-  }
-
-  @ViewBuilder private var tiles: some View {
-    let shown = shownTiles
-    let connected = shown.filter(\.connected)
-    if !connected.isEmpty {
-      Section("Connected") { ForEach(connected) { tileRow($0) } }
-    }
-    let rest = shown.filter { !$0.connected }
-    let categories = rest.map(\.category).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-    ForEach(categories, id: \.self) { category in
-      Section(AppsCatalog.categoryTitle(category)) {
-        ForEach(rest.filter { $0.category == category }) { tileRow($0) }
-      }
-    }
-    if query.isEmpty {
-      Section {
-        NavigationLink(value: AppsRoute.servers) {
-          Label {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("MCP servers")
-              Text("Add any server with a URL").font(.caption).foregroundStyle(.secondary)
-            }
-          } icon: {
-            AppLogo(source: .server(nil), size: 30)
-          }
-        }
-      }
-    } else if shown.isEmpty {
-      Section { Text("No app matches “\(query)”.").foregroundStyle(.secondary) }
-    }
-  }
-
-  private func tileRow(_ tile: AppCatalogTile) -> some View {
-    NavigationLink(value: tile.route) {
-      HStack(spacing: 12) {
-        AppLogo(source: tile.logo, size: 30)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(tile.title).lineLimit(1)
-          HStack(spacing: 5) {
-            if tile.connected { Circle().fill(Color.green).frame(width: 6, height: 6) }
-            Text(tile.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-          }
-        }
-      }
-    }
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(tile.title)
-    .accessibilityValue(tile.connected ? "Connected, \(tile.detail)" : tile.detail)
-    .accessibilityAddTraits(.isButton)
-  }
-
-  // MARK: - Activity
-
-  @ViewBuilder private var activity: some View {
-    Section {
-      IntegrityRow(model: model)
-      CallsList(model: model, service: nil, limit: 5)
-      NavigationLink("See all activity", value: AppsRoute.activity)
-    } header: {
-      Text("Recent activity")
-    }
   }
 
   static func host(_ url: String) -> String { URL(string: url)?.host() ?? url }

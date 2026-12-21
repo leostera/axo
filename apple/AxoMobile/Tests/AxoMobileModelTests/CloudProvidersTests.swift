@@ -32,20 +32,22 @@ final class CloudProvidersTransportTests: XCTestCase {
     _ = try await client.poll(provider: .openai, flowId: flow.flowId)
     _ = try await client.complete(provider: .anthropic, flowId: flow.flowId, code: " code#state ")
     _ = try await client.connectAPIKey(provider: .google, apiKey: " secret-key ")
-    _ = try await client.disconnect(provider: .xai)
-    try await client.test(provider: .google)
-    _ = try await client.setDefault(CloudDefaultModel(provider: .openai, model: "gpt-test", thinking: .xhigh))
-    _ = try await client.setDefault(nil)
+    _ = try await client.disconnect(provider: .xai, accountId: providerAccountID)
+    try await client.test(provider: .google, accountId: providerAccountID)
+    _ = try await client.setDefaultSelection(.pinned(CloudProviderTarget(provider: .openai, accountId: providerAccountID, model: "gpt-test", thinking: .xhigh)!))
+    _ = try await client.setDefaultSelection(nil)
     let requests = await loader.requests()
     let bodies = try requests.map { try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap($0.httpBody)) as? [String: Any]) }
     XCTAssertEqual(bodies.compactMap { $0["op"] as? String },
-      ["startLogin", "pollLogin", "completeLogin", "connectApiKey", "disconnect", "test", "setDefault", "setDefault"])
+      ["startLogin", "pollLogin", "completeLogin", "connectApiKey", "disconnect", "test", "setDefaultSelection", "setDefaultSelection"])
     XCTAssertEqual(Set(bodies[0].keys), ["op", "provider"])
     XCTAssertEqual(Set(bodies[1].keys), ["op", "provider", "flowId"])
     XCTAssertEqual(bodies[2]["code"] as? String, "code#state")
     XCTAssertEqual(bodies[3]["apiKey"] as? String, "secret-key")
-    XCTAssertEqual((bodies[6]["defaultModel"] as? [String: String])?["thinking"], "xhigh")
-    XCTAssertTrue(bodies[7]["defaultModel"] is NSNull)
+    XCTAssertEqual(bodies[4]["accountId"] as? String, providerAccountID.uuidString.lowercased())
+    XCTAssertEqual(bodies[5]["accountId"] as? String, providerAccountID.uuidString.lowercased())
+    XCTAssertEqual((bodies[6]["defaultSelection"] as? [String: String])?["thinking"], "xhigh")
+    XCTAssertTrue(bodies[7]["defaultSelection"] is NSNull)
     for request in requests {
       XCTAssertEqual(request.httpMethod, "POST")
       XCTAssertNil(request.url?.query)
@@ -90,12 +92,8 @@ final class CloudProvidersTransportTests: XCTestCase {
   func testSnapshotAdditionsAreIgnoredWithoutRetainingUnknownValues() throws {
     let sentinel = "unknown-secret-must-not-be-retained"
     var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(providerSnapshotJSON.utf8)) as? [String: Any])
-    payload["defaultSelection"] = ["provider": "openai", "accountId": "future-account"]
-    payload["fallbackPolicy"] = ["enabled": true]
-    payload["cooldowns"] = ["future-account": 12345]
     payload["secret"] = sentinel
     var providers = try XCTUnwrap(payload["providers"] as? [[String: Any]])
-    providers[1]["accounts"] = [["id": "future-account", "secret": sentinel]]
     providers[1]["apiKey"] = sentinel
     var models = try XCTUnwrap(providers[1]["models"] as? [[String: Any]])
     models[0]["futureField"] = sentinel
@@ -232,7 +230,7 @@ final class CloudProvidersStateTests: XCTestCase {
     XCTAssertEqual(model.snapshot, original)
     XCTAssertFalse(model.isLoading)
     XCTAssertNil(model.notice)
-    await model.saveDefault(CloudDefaultModel(provider: .openai, model: "gpt-test", thinking: .high))
+    await model.saveDefault(.auto)
     XCTAssertEqual(model.snapshot, original)
     XCTAssertFalse(model.isSaving)
     XCTAssertNil(model.notice)
@@ -257,15 +255,15 @@ final class CloudProvidersStateTests: XCTestCase {
     await model.refresh()
     XCTAssertEqual(model.snapshot?.providers.count, 4)
     let connection = CloudProviderConnection(provider: .openai, service: service, onSnapshot: { model.adopt($0) })
-    await connection.test()
+    await connection.test(accountId: providerAccountID)
     XCTAssertEqual(connection.notice, "Connection works.")
     connection.showAPIKey()
     await connection.connectAPIKey("secret")
     XCTAssertEqual(connection.form, .none)
-    await connection.disconnect()
-    await model.saveDefault(CloudDefaultModel(provider: .openai, model: "gpt-test", thinking: .high))
+    await connection.disconnect(accountId: providerAccountID)
+    await model.saveDefault(.auto)
     let saved = await service.savedDefault
-    XCTAssertEqual(saved?.thinking, .high)
+    XCTAssertEqual(saved, .auto)
     await model.saveDefault(nil)
     let cleared = await service.savedDefault
     XCTAssertNil(cleared)
@@ -320,7 +318,7 @@ private actor ProviderPause {
 private actor ProviderService: CloudProvidersService {
   var pollCount = 0
   var lastCode: String?
-  var savedDefault: CloudDefaultModel?
+  var savedDefault: CloudDefaultSelection?
   let oauth: Bool
   let holdStart: Bool
   let cancelRequests: Bool
@@ -333,7 +331,7 @@ private actor ProviderService: CloudProvidersService {
     if cancelRequests { throw CancellationError() }
     return try JSONDecoder().decode(CloudProvidersSnapshot.self, from: Data(providerSnapshotJSON.utf8))
   }
-  func start(provider: CloudProviderID) async throws -> CloudProviderLogin {
+  func start(provider: CloudProviderID, label: String?) async throws -> CloudProviderLogin {
     if cancelRequests { throw CancellationError() }
     if holdStart { await withCheckedContinuation { startWait = $0 } }
     return try JSONDecoder().decode(CloudProviderLogin.self, from: Data((oauth ? providerOAuthJSON : providerDeviceJSON).utf8))
@@ -344,12 +342,17 @@ private actor ProviderService: CloudProvidersService {
     return pollCount == 1 ? .pending(intervalMs: 3456) : .connected
   }
   func complete(provider: CloudProviderID, flowId: UUID, code: String) async throws -> CloudProvidersSnapshot { lastCode = code; return try await get() }
-  func connectAPIKey(provider: CloudProviderID, apiKey: String) async throws -> CloudProvidersSnapshot { try await get() }
-  func disconnect(provider: CloudProviderID) async throws -> CloudProvidersSnapshot { try await get() }
-  func test(provider: CloudProviderID) async throws {}
-  func setDefault(_ model: CloudDefaultModel?) async throws -> CloudProvidersSnapshot { savedDefault = model; return try await get() }
+  func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String?) async throws -> CloudProvidersSnapshot { try await get() }
+  func disconnect(provider: CloudProviderID, accountId: UUID) async throws -> CloudProvidersSnapshot { try await get() }
+  func test(provider: CloudProviderID, accountId: UUID) async throws {}
+  func rename(provider: CloudProviderID, accountId: UUID, label: String) async throws -> CloudProvidersSnapshot { try await get() }
+  func setAccountDefault(provider: CloudProviderID, accountId: UUID, model: CloudAccountDefault?) async throws -> CloudProvidersSnapshot { try await get() }
+  func setDefaultSelection(_ selection: CloudDefaultSelection?) async throws -> CloudProvidersSnapshot { savedDefault = selection; return try await get() }
+  func setFallbackPolicy(_ policy: CloudFallbackPolicy) async throws -> CloudProvidersSnapshot { try await get() }
+  func clearCooldowns(target: CloudProviderTarget?) async throws -> CloudProvidersSnapshot { try await get() }
 }
 
+private let providerAccountID = UUID(uuidString: "12345678-1234-4234-8234-123456789abc")!
 private let providerDeviceJSON = #"{"kind":"deviceCode","flowId":"00000000-0000-4000-8000-000000000001","userCode":"ABCD-EFGH","verificationUrl":"https://example.test/device","expiresAt":60000,"intervalMs":1000}"#
 private let providerOAuthJSON = #"{"kind":"oauthCode","flowId":"00000000-0000-4000-8000-000000000002","authorizeUrl":"https://example.test/authorize?code_challenge=server-owned","expiresAt":60000}"#
 private let providerSnapshotJSON = #"{"providers":[{"id":"anthropic","label":"Anthropic","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":true,"supportsApiKey":true,"models":[{"id":"claude-test","label":"Claude"}]},{"id":"openai","label":"OpenAI","connected":true,"authKind":"appOAuth","accountLabel":"person@example.test","supportsDeviceLogin":true,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[{"id":"gpt-test","label":"GPT"}]},{"id":"xai","label":"xAI","connected":false,"supportsDeviceLogin":true,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]},{"id":"google","label":"Google","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]}],"defaultModel":null}"#

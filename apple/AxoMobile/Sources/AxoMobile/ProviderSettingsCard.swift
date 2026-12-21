@@ -7,34 +7,60 @@ struct ProviderSettingsCard: View {
   @State private var connection: CloudProviderConnection
   @State private var apiKey = ""
   @State private var code = ""
-  @State private var confirmingDisconnect = false
+  let model: CloudProvidersModel
+  @State private var adding = false
+  @State private var label = ""
   @State private var copiedCode = false
 
   init(provider: CloudProvider, model: CloudProvidersModel) {
-    self.provider = provider
+    self.provider = provider; self.model = model
     _connection = State(initialValue: CloudProviderConnection(provider: provider.id, service: model.service,
       onSnapshot: { model.adopt($0) }, onFailure: { model.report($0) }))
   }
 
   var body: some View {
-    Section {
-      ProviderAccountStatus(provider: provider)
-      form
-      if let notice = connection.notice {
-        Text(notice).foregroundStyle(connection.hasError ? .orange : .secondary)
-          .accessibilityIdentifier("provider-\(provider.id.rawValue)-notice")
+    Form {
+      Section {
+        Label(provider.label, systemImage: "powerplug").font(.title2.bold())
+        Text("Use your \(provider.label) accounts in Cloud Ask Axo. Each account has its own models and default thinking.")
+          .foregroundStyle(.secondary)
+        Text("\(provider.accounts.count) accounts").font(.caption).foregroundStyle(.secondary)
       }
-    } header: {
-      Text(provider.label)
+      Section("Accounts") {
+        ForEach(provider.accounts) { account in
+          ProviderAccountStatus(account: account, model: model)
+        }
+        if !adding {
+          Button("Add account", systemImage: "plus") { adding = true }
+        }
+      }
+      if adding {
+        Section("Add account") {
+          if case .login = connection.form {} else {
+            TextField("Account name (Personal, Work…)", text: $label)
+              .disabled(connection.isBusy)
+          }
+          form
+          if let notice = connection.notice {
+            Text(notice).foregroundStyle(connection.hasError ? .orange : .secondary)
+              .accessibilityIdentifier("provider-\(provider.id.rawValue)-notice")
+          }
+          Button("Cancel adding account", role: .cancel) { connection.cancel(); adding = false; label = "" }
+        }
+      }
+      if let snapshot = model.snapshot {
+        Section { ProviderCooldowns(snapshot: snapshot, model: model, provider: provider.id) }
+      }
+      Section {
+        Text("Credentials stay with your Axo account, never in a chat or device storage. Accounts on your computers are managed separately.")
+          .font(.footnote).foregroundStyle(.secondary)
+      }
     }
-    .accessibilityIdentifier("provider-\(provider.id.rawValue)")
-    .confirmationDialog("Disconnect \(provider.label)?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
-      Button("Disconnect", role: .destructive) { Task { await connection.disconnect() } }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      Text(provider.authKind == .appOAuth
-        ? "This only removes Cloud Ask Axo access and any cloud default using this provider. Your ChatGPT App stays connected in Settings → Apps."
-        : "Its saved credential and any cloud default using this provider will be removed. Existing chats stay unchanged.")
+    .scrollContentBackground(.hidden).background(ChatColors.background)
+    .navigationTitle(provider.label).navigationBarTitleDisplayMode(.inline)
+    .accessibilityIdentifier("provider-page-\(provider.id.rawValue)")
+    .onChange(of: provider.accounts.map(\.accountId)) { _, _ in
+      if connection.form == .none { adding = false; label = "" }
     }
     .onChange(of: connection.form) { _, _ in apiKey = ""; code = ""; copiedCode = false }
     .onDisappear { apiKey = ""; code = ""; connection.cancel() }
@@ -49,17 +75,13 @@ struct ProviderSettingsCard: View {
   }
 
   @ViewBuilder private var connectionActions: some View {
-    if provider.connected {
-      Button("Test connection") { Task { await connection.test() } }.disabled(connection.isBusy)
-      Button("Disconnect", role: .destructive) { confirmingDisconnect = true }.disabled(connection.isBusy)
-    } else {
-      if provider.supportsDeviceLogin || provider.supportsOAuthCodeLogin {
-        Button(connection.isBusy ? "Starting…" : "Sign in") { Task { await connection.start() } }
-          .disabled(connection.isBusy)
-      }
-      if provider.supportsApiKey {
-        Button("Use API key") { connection.showAPIKey() }.disabled(connection.isBusy)
-      }
+    if provider.supportsDeviceLogin || provider.supportsOAuthCodeLogin {
+      Button(connection.isBusy ? "Starting…" : provider.supportsDeviceLogin ? "Sign in with device code" : "Sign in with OAuth") {
+        Task { await connection.start(label: label) }
+      }.disabled(connection.isBusy)
+    }
+    if provider.supportsApiKey {
+      Button("Use API key") { connection.showAPIKey() }.disabled(connection.isBusy)
     }
   }
 
@@ -72,7 +94,7 @@ struct ProviderSettingsCard: View {
         .font(.footnote).foregroundStyle(.secondary)
       Button(connection.isBusy ? "Connecting…" : "Connect") {
         let credential = apiKey; apiKey = ""
-        Task { await connection.connectAPIKey(credential) }
+        Task { await connection.connectAPIKey(credential, label: label) }
       }.disabled(connection.isBusy || (try? CloudProvidersClient.credential(apiKey, key: true)) == nil)
       Button("Cancel", role: .cancel) { apiKey = ""; connection.cancel() }
     }
