@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { ASSISTANT_METHOD, ELICITATION_HISTORY_METHOD, PROJECTS_METHOD, type ClientRecord } from "@axo/protocol";
+import { ASSISTANT_METHOD, ELICITATION_HISTORY_METHOD, PROJECTS_METHOD, cloudProvidersSnapshotSchema, type CloudProvidersSnapshot, type ClientRecord } from "@axo/protocol";
 import { cloudHostId } from "../src/cloud-host";
 import type { Peer } from "../testing/client";
 import { connectClient, connectHost, FakeTranscript, pairHost, userMessage } from "./account-support";
@@ -105,7 +105,12 @@ async function connectProvider(h: Harness, session: AccountSession, apiKey = API
     body: JSON.stringify({ op: "connectApiKey", provider: "anthropic", apiKey }),
   });
   assert.equal(response.status, 200, await response.clone().text());
-  return await response.json() as Wire;
+  return cloudProvidersSnapshotSchema.parse(await response.json());
+}
+function connectedAnthropicAccount(snapshot: CloudProvidersSnapshot) {
+  const accounts = snapshot.providers.find(provider => provider.id === "anthropic")?.accounts.filter(account => account.connected) ?? [];
+  assert.equal(accounts.length, 1, "test setup must identify one explicit connected Anthropic account");
+  return accounts[0]!;
 }
 async function fixture(t: TestContext, connected = true) {
   const provider = new Anthropic();
@@ -115,12 +120,13 @@ async function fixture(t: TestContext, connected = true) {
   const { client, hello } = await connectClient(h, session);
   t.after(() => client.close());
   const hostId = await cloudHostId(session.accountId);
-  if (connected) await connectProvider(h, session);
+  const providerAccount = connected ? connectedAnthropicAccount(await connectProvider(h, session)) : null;
+  const providerIdentity = providerAccount ? `anthropic:${providerAccount.accountId}` : null;
   const create = async (name = "Ask Axo") => {
     const result = await remote(client, hostId, "session.create", { name, agent: "pi" });
     return { hostId, sessionId: result.session.sessionId };
   };
-  return { h, session, client, hello, hostId, provider, create };
+  return { h, session, client, hello, hostId, provider, providerAccount, providerIdentity, create };
 }
 async function records(client: Peer, ref: Ref): Promise<ClientRecord[]> {
   const page = await call(client, "axo.client.session.open", { ...ref, window: { last: 64 } });
@@ -141,7 +147,7 @@ async function bind(client: Peer, ref: Ref) {
   assert.deepEqual(await call(client, ASSISTANT_METHOD, { op: "bind", token, ...ref }), { session: ref, claimed: false });
 }
 
-test("zero physical hosts: stable online cloud UUIDv8, provider-free create/bind, explicit setup error and unchanged model protocol", async t => {
+test("zero physical hosts: stable online cloud UUIDv8, provider-free create/bind, explicit setup error and account-qualified model protocol", async t => {
   const f = await fixture(t, false);
   assert.equal(f.hello.hosts.length, 1);
   const { lastSeenAt, ...cloud } = f.hello.hosts[0] as Wire;
@@ -157,15 +163,21 @@ test("zero physical hosts: stable online cloud UUIDv8, provider-free create/bind
   await bind(f.client, ref);
   const indexed = await call(f.client, "axo.client.refresh", {});
   assert.equal(indexed.sessions.find((row: Wire) => row.sessionId === ref.sessionId).metadata.pi.model, null);
-  assert.deepEqual(await remote(f.client, f.hostId, "session.models", { sessionId: ref.sessionId }), { models: [] });
+  assert.deepEqual(await remote(f.client, f.hostId, "session.models", { sessionId: ref.sessionId }), { models: [{
+    provider: "axo-auto", id: "automodel", name: "Auto", providerLabel: "Auto · Fallback Policy",
+    thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh"],
+  }] });
   error(await command(f.client, f.hostId, "session.prompt", { sessionId: ref.sessionId, text: "Hello", commandId: crypto.randomUUID() }), -32010);
   assert.equal((await messages(f.client, ref)).length, 0, "missing provider does not consume the prompt");
   assert.equal(f.provider.requests.length, 0);
   error(await command(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: "anthropic", id: "claude-sonnet-4-6" } }), -32010);
-  await connectProvider(f.h, f.session);
+  const account = connectedAnthropicAccount(await connectProvider(f.h, f.session));
+  const providerIdentity = `anthropic:${account.accountId}`;
   const models = await remote(f.client, f.hostId, "session.models", { sessionId: ref.sessionId });
-  assert.ok(models.models.some((model: Wire) => model.provider === "anthropic" && model.id === "claude-sonnet-4-6"));
-  assert.deepEqual(await remote(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: "anthropic", id: "claude-sonnet-4-6" }, thinkingLevel: "high" }), { saved: true });
+  assert.equal(models.models[0].provider, "axo-auto");
+  assert.ok(models.models.some((model: Wire) => model.provider === providerIdentity && model.id === "claude-sonnet-4-6"));
+  assert.ok(!models.models.some((model: Wire) => model.provider === "anthropic"));
+  assert.deepEqual(await remote(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: providerIdentity, id: "claude-sonnet-4-6" }, thinkingLevel: "high" }), { saved: true });
   f.client.close();
   await f.h.restart();
   const { client, hello } = await connectClient(f.h, f.session); t.after(() => client.close());
@@ -173,11 +185,11 @@ test("zero physical hosts: stable online cloud UUIDv8, provider-free create/bind
   assert.deepEqual(await call(client, ASSISTANT_METHOD, { op: "get" }), { session: ref, claimed: false });
 });
 
-test("real Worker SSE streams thinking/text/account tools, persists native records, and retries a command at most once across restart", async t => {
+test("real Worker SSE buffers until physical completion, publishes thinking/text/account tools, persists native records, and deduplicates across restart", async t => {
   const f = await fixture(t);
   const ref = await f.create();
   await bind(f.client, ref);
-  await remote(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: "anthropic", id: "claude-sonnet-4-6" }, thinkingLevel: "high" });
+  await remote(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: f.providerIdentity!, id: "claude-sonnet-4-6" }, thinkingLevel: "high" });
   const firstStream = f.provider.stream(start() + block(0, "thinking", "Inspect the account") + block(1, "text", "Checking your hosts"));
   const finalStream = f.provider.stream(start() + block(0, "text", "Axo Cloud is online; no Macs are connected."));
   t.after(() => { firstStream.finish(end(true)); finalStream.finish(); });
@@ -189,21 +201,32 @@ test("real Worker SSE streams thinking/text/account tools, persists native recor
       for (const frame of (Array.isArray(received) ? received : [received]) as Wire[]) {
         notifications.push(frame);
         if (frame.method === "axo.client.session.records") f.client.send({ jsonrpc: "2.0", method: "axo.client.session.ack", params: { sessionId: ref.sessionId, cursor: frame.params.records.at(-1).cursor } });
-        if (frame.method === "axo.client.session.progress" && frame.params.slot === "message" && frame.params.snapshot === null && notifications.some(n => n.params?.snapshot?.message?.content?.some((b: Wire) => b.text?.includes("Axo Cloud is online")))) return;
+        const finalRecord = notifications.some(n => n.method === "axo.client.session.records" && n.params.records.some((record: Wire) =>
+          JSON.parse(record.line).message?.content?.some((part: Wire) => part.text?.includes("Axo Cloud is online"))));
+        const cleared = notifications.some(n => n.method === "axo.client.session.progress" && n.params.slot === "message" && n.params.snapshot === null);
+        if (finalRecord && cleared) return;
       }
     }
   })();
   void listen.catch(() => {}); // The normal await below reports failures; cleanup may close the peer first.
-  const saw = (matches: (part: Wire) => boolean) => notifications.some(n => n.params?.snapshot?.message?.content?.some(matches));
+  // Committing a buffered completion clears its progress slot before the notice timer
+  // may flush. Observe the actual publication in either progress or pushed durable records.
+  const saw = (matches: (part: Wire) => boolean) => notifications.some(n =>
+    n.params?.snapshot?.message?.content?.some(matches) || n.method === "axo.client.session.records"
+      && n.params.records.some((record: Wire) => JSON.parse(record.line).message?.content?.some(matches)));
   // Duplicate requests race provider discovery and transcript acceptance on the same DO.
   const commandId = crypto.randomUUID();
   await Promise.all([1, 2].map(() => prompt(f.client, ref, "Which hosts and projects are available?", commandId)));
-  await eventually(async () => saw(part => part.type === "thinking"), Boolean);
+  await eventually(async () => f.provider.requests.length, count => count === 1);
+  assert.equal(saw(part => part.type === "thinking"), false, "incomplete physical responses stay buffered");
   firstStream.send(tool(2, "hosts_list") + tool(3, "projects_list"));
-  await eventually(async () => saw(part => part.type === "toolCall" && part.name === "projects_list"), Boolean);
   firstStream.finish(end(true));
-  await eventually(async () => saw(part => part.text?.includes("Axo Cloud is online")), Boolean);
+  await eventually(async () => saw(part => part.type === "thinking"), Boolean);
+  await eventually(async () => saw(part => part.type === "toolCall" && part.name === "projects_list"), Boolean);
+  await eventually(async () => f.provider.requests.length, count => count === 2);
+  assert.equal(saw(part => part.text?.includes("Axo Cloud is online")), false, "the tool follow-up also stays buffered until completion");
   finalStream.finish();
+  await eventually(async () => saw(part => part.text?.includes("Axo Cloud is online")), Boolean);
   await listen;
   const saved = await finished(f.client, ref);
   assert.deepEqual(saved.map(message => message.role), ["user", "assistant", "toolResult", "toolResult", "assistant"]);
@@ -213,9 +236,15 @@ test("real Worker SSE streams thinking/text/account tools, persists native recor
   assert.match(saved[2].content[0].text, /Axo Cloud/);
   assert.equal(saved[4].stopReason, "stop");
   assert.equal(saved[4].api, "axo-cloud");
+  for (const message of [saved[1], saved[4]]) {
+    assert.equal(message.provider, "anthropic", "transcripts retain the physical provider, not the selection encoding");
+    assert.equal(message.accountId, f.providerAccount!.accountId);
+    assert.equal(message.model, "claude-sonnet-4-6");
+  }
   assert.equal(saved[4].usage.input, 12);
   const live = notifications.filter(n => n.method === "axo.client.session.progress");
-  assert.ok(live.some(n => n.params.snapshot?.message?.content?.some((part: Wire) => part.type === "thinking")));
+  assert.ok(live.some(n => n.params.slot === "message" && n.params.snapshot === null));
+  assert.deepEqual((await call(f.client, "axo.client.session.open", ref)).progress, [], "durable completions leave no stale progress preview");
   assert.ok(saw(part => part.type === "toolCall" && part.name === "hosts_list"));
   assert.ok(saw(part => part.type === "toolCall" && part.name === "projects_list"));
   assert.equal(f.provider.requests.length, 2);
@@ -246,7 +275,7 @@ test("followUp waits, steer joins the current turn, and model changes are reject
   f.provider.replies.push(answer("Steering incorporated"), answer("Follow-up answered"), answer("Switched model"));
   await prompt(f.client, ref, "Start");
   await eventually(async () => f.provider.requests.length, count => count === 1);
-  error(await command(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: "anthropic", id: "claude-haiku-4-5" } }), -32009);
+  error(await command(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: f.providerIdentity!, id: "claude-haiku-4-5" } }), -32009);
   await prompt(f.client, ref, "Later", crypto.randomUUID(), "followUp");
   await prompt(f.client, ref, "Change direction", crypto.randomUUID(), "steer");
   assert.equal(f.provider.requests.length, 1);
@@ -256,7 +285,7 @@ test("followUp waits, steer joins the current turn, and model changes are reject
   assert.equal(f.provider.requests.length, 3);
   assert.ok(JSON.stringify(f.provider.requests[1]!.body.messages).includes("Change direction"));
   assert.ok(!JSON.stringify(f.provider.requests[1]!.body.messages).includes("Later"));
-  const changed = await eventually(() => command(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: "anthropic", id: "claude-haiku-4-5" }, thinkingLevel: "off" }), reply => "result" in reply);
+  const changed = await eventually(() => command(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId, model: { provider: f.providerIdentity!, id: "claude-haiku-4-5" }, thinkingLevel: "off" }), reply => "result" in reply);
   assert.ok("result" in changed);
   await prompt(f.client, ref, "Use the new model");
   await finished(f.client, ref, 4);
@@ -383,26 +412,41 @@ test("cloud elicitation tool shows a needsAttention card, accepts a human form a
   assert.equal(objectRows<{ id: string }>(f.h, "AxoHostDO", "SELECT id FROM pending_elicitations").length, 0, "no stale approval card remains");
 });
 
-test("provider failures are saved without secrets, disconnect rejects before acceptance, and reconnect reuses the unconsumed command", async t => {
+test("provider failures redact secrets, disconnect rejects before acceptance, and explicit account reselection reuses the unconsumed command", async t => {
   const f = await fixture(t);
   const ref = await f.create();
   f.provider.replies.push(new Response(JSON.stringify({ error: { message: API_KEY } }), { status: 401 }));
   await prompt(f.client, ref, "Provider will reject");
   const failed = await finished(f.client, ref);
   assert.equal(failed.at(-1)!.stopReason, "error");
+  assert.equal(failed.at(-1)!.accountId, f.providerAccount!.accountId);
+  assert.match(failed.at(-1)!.errorMessage, /HTTP 401/);
   assert.ok(!JSON.stringify(failed).includes(API_KEY));
-  const disconnect = await fetch(new URL("api/v1/account/providers", f.h.url), { method: "POST", headers: { ...f.session.headers, "Content-Type": "application/json" }, body: JSON.stringify({ op: "disconnect", provider: "anthropic" }) });
+  const disconnect = await fetch(new URL("api/v1/account/providers", f.h.url), { method: "POST", headers: { ...f.session.headers, "Content-Type": "application/json" }, body: JSON.stringify({ op: "disconnect", provider: "anthropic", accountId: f.providerAccount!.accountId }) });
   assert.equal(disconnect.status, 200);
+  const disconnected = cloudProvidersSnapshotSchema.parse(await disconnect.json());
+  assert.ok(!disconnected.providers.flatMap(provider => provider.accounts).some(account => account.accountId === f.providerAccount!.accountId && account.connected));
   const commandId = crypto.randomUUID();
   error(await command(f.client, f.hostId, "session.prompt", { sessionId: ref.sessionId, commandId, text: "After reconnect" }), -32010);
-  assert.equal(f.provider.requests.length, 1);
-  assert.ok(!(await entries(f.client, ref)).some(entry => entry.data?.commandId === commandId));
-  await connectProvider(f.h, f.session);
+  assert.ok(!(await entries(f.client, ref)).some(entry => entry.data?.commandId === commandId), "rejection must not consume the command");
+  assert.deepEqual(await messages(f.client, ref), failed);
+  assert.equal(f.provider.requests.length, 1, "a disconnected target cannot use old credentials");
+  const reconnected = connectedAnthropicAccount(await connectProvider(f.h, f.session));
+  assert.notEqual(reconnected.accountId, f.providerAccount!.accountId, "a new connection does not replace a removed account identity");
+  const indexed = await call(f.client, "axo.client.refresh", {});
+  assert.equal(indexed.sessions.find((row: Wire) => row.sessionId === ref.sessionId).metadata.pi.model.provider, f.providerIdentity);
+  await remote(f.client, f.hostId, "session.model.set", { sessionId: ref.sessionId,
+    model: { provider: `anthropic:${reconnected.accountId}`, id: "claude-opus-4-6" } });
   f.provider.replies.push(answer("Reconnected"));
   await prompt(f.client, ref, "After reconnect", commandId);
   const saved = await finished(f.client, ref, 2);
   assert.equal(saved.at(-1)!.content[0].text, "Reconnected");
+  assert.equal(saved.at(-1)!.accountId, reconnected.accountId);
   assert.equal(f.provider.requests.length, 2);
+  await prompt(f.client, ref, "After reconnect", commandId);
+  assert.deepEqual(await messages(f.client, ref), saved, "only the accepted command is deduplicated");
+  assert.equal(f.provider.requests.length, 2);
+  assert.ok(!JSON.stringify(saved).includes(API_KEY));
 });
 
 test("restart marks an ambiguous running turn failed without replaying provider/tool work, and the conversation continues", async t => {
@@ -494,8 +538,8 @@ test("account Fleet MCP uses cloud modelId, normalized history and terminal subm
   AgentsCreateOutputSchema.parse(created);
   const agentId = created.agent.id;
   const ref = { hostId: f.hostId, sessionId: agentId.split(":").at(-1) };
-  const configured = await fleet("agents_configure", { agentId, provider: "anthropic", modelId: "claude-haiku-4-5", thinkingLevel: "low" });
-  assert.equal(configured.agent.model, "anthropic/claude-haiku-4-5");
+  const configured = await fleet("agents_configure", { agentId, provider: f.providerIdentity!, modelId: "claude-haiku-4-5", thinkingLevel: "low" });
+  assert.equal(configured.agent.model, `${f.providerIdentity}/claude-haiku-4-5`);
   f.provider.replies.push(answer("Fleet cloud is online."));
   const accepted = await fleet("agents_prompt", { agentId, requestId: crypto.randomUUID(), text: "Check Fleet", delivery: "turn" });
   AgentsPromptOutputSchema.parse(accepted);

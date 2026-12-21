@@ -135,14 +135,41 @@ test("legacy sessions bind once to an unambiguous account and never substitute a
   await f.runtime.prompt(session.sessionId, "A sibling is now connected");
   await f.flush();
   f.snapshot.providers[0]!.accounts = [accounts[1]!];
-  await f.runtime.prompt(session.sessionId, "The original account was removed");
-  await f.flush();
+  const commandId = crypto.randomUUID();
+  await assert.rejects(f.runtime.prompt(session.sessionId, "The original account was removed", commandId), (error: unknown) => {
+    assert.ok(error instanceof CloudAgentError);
+    assert.equal(error.code, CLOUD_PROVIDER_REQUIRED);
+    return true;
+  });
+  assert.equal(f.sql.exec("SELECT id FROM cloud_prompts WHERE id=?", commandId).toArray().length, 0);
+  assert.equal(f.runtime.hasWork(), false);
   assert.deepEqual(requests, [`Bearer ${primary.accountId}`, `Bearer ${primary.accountId}`]);
   assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.provider, qualifiedProvider(primary));
   const changes = f.records.get(session.sessionId)!.map(record => JSON.parse(record.line)).filter(entry => entry.type === "model_change");
   assert.equal(changes.length, 1);
   assert.equal(changes[0].provider, qualifiedProvider(primary));
-  assert.match(assistants(f, session.sessionId).at(-1).errorMessage, /account disconnected or missing/);
+  f.snapshot.providers[0]!.accounts = accounts;
+  await f.runtime.prompt(session.sessionId, "The original account was removed", commandId);
+  await f.flush();
+  assert.deepEqual(requests, [primary, primary, primary].map(target => `Bearer ${target.accountId}`), "rejected commands remain reusable after the same account returns");
+  assert.deepEqual(f.snapshot.cooldowns, []);
+});
+
+test("a connected configured fallback admits a missing pinned account without using its credentials", async t => {
+  const f = fixture();
+  f.snapshot.defaultSelection = { mode: "pinned", ...primary };
+  const session = await f.runtime.create();
+  f.snapshot.providers[0]!.accounts = f.snapshot.providers[0]!.accounts.slice(1);
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(new Headers(init.headers).get("authorization")!);
+    return sse(text("Fallback answer", true) + done);
+  });
+  await f.runtime.prompt(session.sessionId, "Use only the configured connected fallback");
+  await f.flush();
+  assert.deepEqual(requests, [`Bearer ${backup.accountId}`]);
+  assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.provider, qualifiedProvider(primary));
+  assert.equal(assistants(f, session.sessionId).at(-1).accountId, backup.accountId);
   assert.deepEqual(f.snapshot.cooldowns, []);
 });
 

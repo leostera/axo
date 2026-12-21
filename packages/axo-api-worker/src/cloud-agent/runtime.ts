@@ -244,12 +244,18 @@ export class CloudAgentRuntime {
     const target = legacy ? selectedTarget(snapshot, pi.model!, pi.thinkingLevel) : null;
     if (legacy && !target) throw new CloudAgentError("Choose a specific cloud provider account in Settings → Providers.", CLOUD_PROVIDER_REQUIRED);
     const selected = target ? modelReference(qualifiedProvider(target), target.model) : pi.model!;
-    if (!cloudRouteChain(snapshot, selected, pi.thinkingLevel).length) {
+    const chain = cloudRouteChain(snapshot, selected, pi.thinkingLevel);
+    if (!chain.length) {
       const auto = selected.provider === AUTO_MODEL.provider && selected.id === AUTO_MODEL.id;
       if (auto && snapshot.providers.some(provider => provider.accounts.some(account => account.connected)))
         throw new CloudAgentError("Choose a primary model for Auto in Settings → Providers.");
       throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
     }
+    // Reject without consuming a command when no configured account can run it. A
+    // connected fallback still admits a missing pinned route; model/cooldown checks stay run-level.
+    if (!chain.some(candidate => snapshot.providers.find(provider => provider.id === candidate.provider)?.accounts
+      .some(account => account.accountId === candidate.accountId && account.connected)))
+      throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
     // Concurrent duplicate prompts may have completed provider refresh together.
     if (this.deps.sql.exec("SELECT id FROM cloud_prompts WHERE id=?", commandId).toArray().length) return this.prompt(id, text, commandId, delivery);
     const count = this.deps.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM cloud_prompts WHERE session_id=? AND state IN ('queued','accepting')", id).one().n;
