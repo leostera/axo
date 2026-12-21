@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { CloudProvidersSnapshot } from "@axo/protocol";
-import { CloudProvidersClient, cloudDefault, cloudProviderOrder, providerError } from "../src/chat/providers.ts";
+import type { CloudProvidersSnapshot, PiModel } from "@axo/protocol";
+import { CloudProvidersClient, cloudDefault, cloudTarget, cloudProviderOrder, cloudProviderName, hasConnectedCloudModels, isAutoModel, orderedCloudModels, providerError } from "../src/chat/providers.ts";
 import { parseSettingsRoute, settingsPath } from "../src/chat/route.ts";
 
+const accountId = "00000010-0000-4000-8000-000000000010";
+const secondAccountId = "00000020-0000-4000-8000-000000000020";
 const snapshot: CloudProvidersSnapshot = {
   providers: cloudProviderOrder.map(id => ({
     id, label: id, connected: id !== "google", supportsApiKey: true,
     supportsDeviceLogin: id === "openai" || id === "xai", supportsOAuthCodeLogin: id === "anthropic",
     models: [{ id: "test-model", label: "Test model" }],
-  })), defaultModel: null,
+    accounts: [accountId, secondAccountId].map((accountId, index) => ({
+      accountId, provider: id, label: index ? "Work" : "Personal", connected: id !== "google" && index === 0,
+      authKind: "apiKey", defaultModel: null, generation: 1, createdAt: 1, updatedAt: 1,
+      models: [{ id: "test-model", label: "Test model" }],
+    })),
+  })), defaultModel: null, defaultSelection: null, fallbackPolicy: { enabled: false, primary: null, fallbacks: [] }, cooldowns: [],
 };
 const flowId = "00000001-0000-4000-8000-000000000001";
 
@@ -39,10 +46,10 @@ test("provider API sends credential operations only in uncached authenticated PO
     return Response.json(snapshot);
   });
   assert.deepEqual(await client.get(), snapshot);
-  await client.change({ op: "connectApiKey", provider: "google", apiKey: "fake-secret-key" });
+  await client.change({ op: "connectApiKey", provider: "google", apiKey: "fake-secret-key", label: "Work" });
   await client.change({ op: "completeLogin", provider: "anthropic", flowId, code: "fake-auth-code" });
   await client.change({ op: "setDefault", defaultModel: { provider: "openai", model: "custom", thinking: "off" } });
-  await client.change({ op: "disconnect", provider: "google" });
+  await client.change({ op: "disconnect", provider: "google", accountId });
   await client.change({ op: "setDefault", defaultModel: null });
   assert.equal(calls[0].init.method, "GET");
   assert.equal(calls[0].init.body, undefined);
@@ -53,7 +60,7 @@ test("provider API sends credential operations only in uncached authenticated PO
     assert.equal(url.includes("fake-"), false);
   }
   for (const call of calls.slice(1)) assert.equal(call.init.method, "POST");
-  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { op: "connectApiKey", provider: "google", apiKey: "fake-secret-key" });
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { op: "connectApiKey", provider: "google", apiKey: "fake-secret-key", label: "Work" });
   assert.deepEqual(JSON.parse(String(calls[2].init.body)), { op: "completeLogin", provider: "anthropic", flowId, code: "fake-auth-code" });
 });
 
@@ -75,9 +82,9 @@ test("provider API parses login and polling responses and refuses unsafe sign-in
   payload = { status: "pending", intervalMs: 0 };
   await assert.rejects(client.poll("openai", flowId));
   payload = { ok: true };
-  await client.test("openai");
+  await client.test("openai", accountId);
   payload = { ok: false };
-  await assert.rejects(client.test("openai"));
+  await assert.rejects(client.test("openai", accountId));
 });
 
 test("provider errors never reflect secret-bearing HTTP responses or parser details", async () => {
@@ -101,4 +108,58 @@ test("aborted provider responses cannot publish late snapshots", async () => {
     return Response.json(snapshot);
   });
   await assert.rejects(client.get(controller.signal), { name: "AbortError" });
+});
+
+test("cloud targets require the exact connected account, not a provider-wide connected flag", () => {
+  assert.deepEqual(cloudTarget(snapshot, "openai", accountId, " custom:model ", "high"), { provider: "openai", accountId, model: "custom:model", thinking: "high" });
+  for (const [provider, account, model, thinking] of [
+    ["openai", secondAccountId, "test-model", ""], ["google", accountId, "test-model", ""],
+    ["openai", "not-an-account", "test-model", ""], ["xai", accountId, "bad model", ""],
+    ["openai", accountId, "test-model", "max"],
+  ]) assert.equal(cloudTarget(snapshot, provider, account, model, thinking), null);
+});
+
+test("account and routing operations keep account identity and explicit thinking in their POST bodies", async () => {
+  const calls: unknown[] = [];
+  const client = new CloudProvidersClient("/providers", async (_url, init) => {
+    const body = JSON.parse(String(init?.body)); calls.push(body);
+    return Response.json(body.op === "test" ? { ok: true } : snapshot);
+  });
+  const target = { provider: "openai" as const, accountId, model: "test-model", thinking: "off" as const };
+  const changes = [
+    { op: "rename" as const, provider: "openai" as const, accountId, label: "Work" },
+    { op: "setAccountDefault" as const, ...target },
+    { op: "setAccountDefault" as const, provider: "openai" as const, accountId, model: null },
+    { op: "setDefaultSelection" as const, defaultSelection: { mode: "auto" as const } },
+    { op: "setDefaultSelection" as const, defaultSelection: { mode: "pinned" as const, ...target } },
+    { op: "setDefaultSelection" as const, defaultSelection: null },
+    { op: "setFallbackPolicy" as const, fallbackPolicy: { enabled: true, thinking: "high" as const, primary: target, fallbacks: [{ ...target, accountId: secondAccountId }], cooldownMs: 30_000 } },
+    { op: "clearCooldowns" as const, target }, { op: "clearCooldowns" as const },
+    { op: "disconnect" as const, provider: "openai" as const, accountId: secondAccountId },
+  ];
+  for (const change of changes) await client.change(change);
+  await client.test("openai", secondAccountId);
+  assert.deepEqual(calls, [...changes, { op: "test", provider: "openai", accountId: secondAccountId }]);
+});
+
+test("login includes a trimmed optional account label, not a credential in the URL", async () => {
+  let sent: unknown;
+  const login = { kind: "oauthCode", flowId, authorizeUrl: "https://provider.example/authorize", expiresAt: Date.now() + 60_000 };
+  const client = new CloudProvidersClient("/providers", async (_url, init) => { sent = JSON.parse(String(init?.body)); return Response.json(login); });
+  await client.start("anthropic", undefined, " Work ");
+  assert.deepEqual(sent, { op: "startLogin", provider: "anthropic", label: "Work" });
+});
+
+test("Auto leads cloud catalogs without making a disconnected account look connected", () => {
+  const auto: PiModel = { provider: "axo-auto", id: "automodel", name: "Auto", thinkingLevels: ["off", "high"] };
+  const personal: PiModel = { provider: `openai:${accountId}`, id: "gpt", name: "GPT · Personal", thinkingLevels: ["off"] };
+  const work: PiModel = { ...personal, provider: `openai:${secondAccountId}`, name: "GPT · Work" };
+  assert.deepEqual(orderedCloudModels([personal, work, auto]), [auto, personal, work]);
+  assert.deepEqual(orderedCloudModels([personal, work]), [personal, work], "do not fabricate Auto for an old server");
+  assert.equal(hasConnectedCloudModels([auto]), false);
+  assert.equal(hasConnectedCloudModels([]), false);
+  assert.equal(hasConnectedCloudModels([auto, work]), true);
+  assert.equal(isAutoModel({ provider: "axo-auto", id: "other" }), false);
+  assert.equal(cloudProviderName(work.provider), "OpenAI");
+  assert.equal(cloudProviderName(auto.provider), "Auto");
 });

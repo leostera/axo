@@ -1,5 +1,5 @@
 import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
-import { array, argumentsJSON, eventJSON, number, object, previewArguments, ProviderStreamError, sameModel, string, updateTotal } from "./transport";
+import { array, argumentsJSON, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
 
 function replay(input: CloudCompletionInput): Wire[] {
   return input.messages.flatMap((message): Wire[] => {
@@ -76,7 +76,7 @@ export function openaiAdapter(input: CloudCompletionInput, message: CloudAssista
     url: base.endsWith("/responses") ? base : `${base}/responses`, headers, body,
     event(event) {
       const e = eventJSON(event), type = e.type ?? event.event;
-      if (type === "error" || type === "response.failed") throw new ProviderStreamError("OpenAI stream reported an error");
+      if (type === "error" || type === "response.failed") throw new ProviderStreamError("OpenAI stream reported an error", providerErrorStatus(e.error) ?? providerErrorStatus(object(e.response).error) ?? providerErrorStatus(e));
       if (type === "response.output_item.added") {
         const native = object(e.item), index = number(e.output_index);
         // Incomplete arguments are allowed only while streaming, never on the final result.
@@ -108,7 +108,7 @@ export function openaiAdapter(input: CloudCompletionInput, message: CloudAssista
         if (part?.type === "toolCall") part.arguments = argumentsJSON(slot.args);
       } else if (type === "response.completed" || type === "response.incomplete" || type === "response.done") {
         const response = object(e.response);
-        if (response.status === "failed" || response.error) throw new ProviderStreamError("OpenAI response failed");
+        if (response.status === "failed" || response.error) throw new ProviderStreamError("OpenAI response failed", providerErrorStatus(response.error));
         if (response.output !== undefined) array(response.output).forEach((item, index) => finalize(index, object(item)));
         const u = object(response.usage), details = object(u.input_tokens_details);
         message.usage.cacheRead = number(details.cached_tokens);

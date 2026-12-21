@@ -1,0 +1,275 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { cloudProvidersSnapshotSchema, piRuntimeSchema, piModelSchema, type CloudProviderTarget } from "@axo/protocol";
+import { cloudRuntimeFixture } from "./cloud-runtime-fixture";
+import { cloudTargetKey, qualifiedProvider } from "../src/cloud-agent/routing";
+import { CloudAgentError } from "../src/cloud-agent/runtime";
+import { CLOUD_PROVIDER_REQUIRED, CLOUD_PROVIDER_SETUP } from "../src/cloud-contracts/host";
+
+const primary: CloudProviderTarget = { provider: "xai", accountId: "00000000-0000-4000-8000-000000000001", model: "grok-test" };
+const backup: CloudProviderTarget = { ...primary, accountId: "00000000-0000-4000-8000-000000000002" };
+function fixture() {
+  const f = cloudRuntimeFixture();
+  const snapshot = cloudProvidersSnapshotSchema.parse({ providers: [{ id: "xai", label: "xAI", connected: true,
+    models: [{ id: primary.model, label: "Grok" }], supportsDeviceLogin: false, supportsOAuthCodeLogin: false, supportsApiKey: true,
+    accounts: [primary, backup].map(target => ({ provider: target.provider, accountId: target.accountId, label: target.accountId,
+      connected: true, authKind: "apiKey", generation: 1, createdAt: 1, updatedAt: 1, defaultModel: null,
+      models: [{ id: target.model, label: "Grok" }] })),
+  }], defaultModel: null, defaultSelection: { mode: "auto" }, fallbackPolicy: { enabled: true, primary, fallbacks: [backup] }, cooldowns: [] });
+  f.deps.account.cloudProviderRequest = async () => structuredClone(snapshot);
+  f.deps.account.resolveCloudProvider = async (provider, accountId) => ({ provider: provider!, accountId: accountId!,
+    baseUrl: "https://api.x.ai/v1", credential: { kind: "apiKey", apiKey: accountId! } });
+  f.deps.account.recordCloudProviderCooldown = async (target, failure) => {
+    snapshot.cooldowns.push({ targetKey: cloudTargetKey(target), ...failure, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  };
+  const progress: unknown[] = [];
+  f.deps.progress = (_id, _slot, value) => { if (value) progress.push(structuredClone(value)); };
+  return { ...f, snapshot, progress };
+}
+const frame = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+const text = (value: string, finish = false) => frame({ choices: [{ index: 0, delta: { content: value }, ...(finish ? { finish_reason: "stop" } : {}) }] });
+const tool = (id: string, finish = false) => frame({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id, function: { name: "side_effect", arguments: "{}" } }] }, ...(finish ? { finish_reason: "tool_calls" } : {}) }] });
+const sse = (source: string) => new Response(source, { headers: { "Content-Type": "text/event-stream" } });
+const done = "data: [DONE]\n\n";
+
+function assistants(f: ReturnType<typeof fixture>, id: string) {
+  return f.records.get(id)!.map(r => JSON.parse(r.line).message).filter(m => m?.role === "assistant");
+}
+
+test("Auto appears first; explicit session defaults and legacy defaults select account-qualified identities", async () => {
+  const f = fixture();
+  const models = await f.runtime.models();
+  assert.equal(models[0]!.provider, "axo-auto");
+  assert.equal(models[0]!.providerLabel, "Auto · Fallback Policy");
+  assert.equal(models[1]!.providerLabel, `xAI · ${primary.accountId}`);
+  assert.deepEqual(models.slice(1).map(m => m.provider), [qualifiedProvider(primary), qualifiedProvider(backup)]);
+  const auto = await f.runtime.create();
+  assert.equal(auto.pi!.model!.provider, "axo-auto");
+  f.snapshot.defaultSelection = { mode: "pinned", ...backup, thinking: "high" };
+  const pinned = await f.runtime.create();
+  assert.equal(pinned.pi!.model!.provider, qualifiedProvider(backup));
+  assert.equal(pinned.pi!.thinkingLevel, "high");
+  f.snapshot.defaultSelection = null;
+  f.snapshot.defaultModel = { provider: primary.provider, model: primary.model, thinking: "low" };
+  assert.equal((await f.runtime.create()).pi!.model, null, "ambiguous provider-only legacy defaults require an account choice");
+  f.snapshot.providers[0]!.accounts = f.snapshot.providers[0]!.accounts.slice(0, 1);
+  assert.equal((await f.runtime.create()).pi!.model!.provider, qualifiedProvider(primary));
+});
+
+for (const connection of ["connected", "disconnected", "missing"] as const)
+  test(`unconfigured Auto distinguishes policy setup from ${connection} provider accounts without dispatch`, async () => {
+    const f = fixture();
+    f.snapshot.fallbackPolicy = { enabled: true, primary: null, fallbacks: [] };
+    if (connection === "missing") f.snapshot.providers[0]!.accounts = [];
+    if (connection === "disconnected") for (const account of f.snapshot.providers[0]!.accounts) account.connected = false;
+    let resolutions = 0;
+    f.deps.account.resolveCloudProvider = async () => { resolutions++; throw new Error("must not resolve or enumerate targets"); };
+    const session = await f.runtime.create();
+    await assert.rejects(f.runtime.prompt(session.sessionId, "Hello"), (error: unknown) => {
+      assert.ok(error instanceof CloudAgentError);
+      if (connection === "connected") {
+        assert.equal(error.message, "Choose a primary model for Auto in Settings → Providers.");
+        assert.notEqual(error.code, CLOUD_PROVIDER_REQUIRED, "do not show the missing-credentials banner");
+      } else {
+        assert.equal(error.message, CLOUD_PROVIDER_SETUP);
+        assert.equal(error.code, CLOUD_PROVIDER_REQUIRED);
+      }
+      return true;
+    });
+    assert.equal(resolutions, 0);
+    assert.equal(f.runtime.hasWork(), false);
+    assert.deepEqual(f.snapshot.cooldowns, []);
+    assert.equal(f.background.length, 0);
+  });
+
+test("remote model catalog and long labels remain within shared bounds; configured targets beyond display cap remain selectable", async () => {
+  const f = fixture();
+  const account = f.snapshot.providers[0]!.accounts[0]!;
+  account.label = "A".repeat(128);
+  account.models = Array.from({ length: 350 }, (_, i) => ({ id: `model-${i}`, label: "M".repeat(256) }));
+  const models = await f.runtime.models();
+  assert.equal(models.length, 300);
+  for (const model of models) piModelSchema.parse(model);
+  const session = await f.runtime.create();
+  await f.runtime.setModel(session.sessionId, { provider: qualifiedProvider(primary), id: "model-349" });
+  assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.id, "model-349");
+  const longId = "m".repeat(256);
+  account.models.push({ id: longId, label: longId });
+  await f.runtime.setModel(session.sessionId, { provider: qualifiedProvider(primary), id: longId });
+  const pi = f.runtime.snapshot(session.sessionId).pi!;
+  assert.equal(pi.model!.provider, qualifiedProvider(primary));
+  assert.equal(pi.model!.name.length, 128);
+  assert.equal(pi.model!.id.length, 256);
+});
+
+test("ambiguous legacy provider-only sessions refuse prompts and model changes without cooling or choosing fallbacks", async () => {
+  const f = fixture();
+  const session = await f.runtime.create();
+  const metadata = f.deps.metadata(session.sessionId)!;
+  f.deps.update(session.sessionId, { ...metadata, pi: { ...metadata.pi!, model: { provider: "xai", id: primary.model, name: "Legacy Grok" } } });
+  await assert.rejects(f.runtime.prompt(session.sessionId, "Do not choose my account"), /Choose a specific cloud provider account/);
+  await assert.rejects(f.runtime.setModel(session.sessionId, { provider: "xai", id: primary.model }));
+  assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.provider, "xai");
+  assert.equal(f.runtime.hasWork(), false);
+  assert.deepEqual(f.snapshot.cooldowns, []);
+  assert.equal(f.background.length, 0);
+});
+
+test("legacy sessions bind once to an unambiguous account and never substitute a newly added sibling after removal", async t => {
+  const f = fixture();
+  f.snapshot.fallbackPolicy.enabled = false;
+  const accounts = f.snapshot.providers[0]!.accounts;
+  f.snapshot.providers[0]!.accounts = [accounts[0]!];
+  const session = await f.runtime.create();
+  const metadata = f.deps.metadata(session.sessionId)!;
+  f.deps.update(session.sessionId, { ...metadata, pi: { ...metadata.pi!, model: { provider: "xai", id: primary.model, name: "Legacy Grok" } } });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(new Headers(init.headers).get("authorization")!);
+    return sse(text("Answer", true) + done);
+  });
+  await f.runtime.prompt(session.sessionId, "First legacy prompt");
+  assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.provider, qualifiedProvider(primary));
+  await f.flush();
+  f.snapshot.providers[0]!.accounts = accounts;
+  await f.runtime.prompt(session.sessionId, "A sibling is now connected");
+  await f.flush();
+  f.snapshot.providers[0]!.accounts = [accounts[1]!];
+  await f.runtime.prompt(session.sessionId, "The original account was removed");
+  await f.flush();
+  assert.deepEqual(requests, [`Bearer ${primary.accountId}`, `Bearer ${primary.accountId}`]);
+  assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.provider, qualifiedProvider(primary));
+  const changes = f.records.get(session.sessionId)!.map(record => JSON.parse(record.line)).filter(entry => entry.type === "model_change");
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].provider, qualifiedProvider(primary));
+  assert.match(assistants(f, session.sessionId).at(-1).errorMessage, /account disconnected or missing/);
+  assert.deepEqual(f.snapshot.cooldowns, []);
+});
+
+test("matching migrated pinned default disambiguates and persists a legacy session identity", async t => {
+  const f = fixture();
+  f.snapshot.fallbackPolicy.enabled = false;
+  f.snapshot.defaultSelection = { mode: "pinned", ...backup };
+  const session = await f.runtime.create();
+  const metadata = f.deps.metadata(session.sessionId)!;
+  f.deps.update(session.sessionId, { ...metadata, pi: { ...metadata.pi!, model: { provider: "xai", id: backup.model, name: "Legacy Grok" } } });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(new Headers(init.headers).get("authorization")!);
+    return sse(text("Answer", true) + done);
+  });
+  await f.runtime.prompt(session.sessionId, "Use the migrated explicit default account");
+  await f.flush();
+  assert.equal(f.runtime.snapshot(session.sessionId).pi!.model!.provider, qualifiedProvider(backup));
+  assert.deepEqual(requests, [`Bearer ${backup.accountId}`]);
+  assert.deepEqual(f.snapshot.cooldowns, []);
+});
+
+test("legacy identity persistence errors are not provider failures and cannot queue work or cool an account", async () => {
+  const f = fixture();
+  f.snapshot.providers[0]!.accounts = f.snapshot.providers[0]!.accounts.slice(0, 1);
+  const session = await f.runtime.create();
+  const metadata = f.deps.metadata(session.sessionId)!;
+  f.deps.update(session.sessionId, { ...metadata, pi: { ...metadata.pi!, model: { provider: "xai", id: primary.model, name: "Legacy Grok" } } });
+  f.deps.update = () => { throw new Error("metadata persistence failed"); };
+  await assert.rejects(f.runtime.prompt(session.sessionId, "Do not dispatch"), /metadata persistence failed/);
+  assert.equal(f.runtime.hasWork(), false);
+  assert.deepEqual(f.snapshot.cooldowns, []);
+  assert.equal(f.background.length, 0);
+});
+
+test("actual cloud model metadata is strict and cannot overwrite the Auto selection", () => {
+  const pi = { model: { provider: "axo-auto", id: "automodel", name: "Auto" }, thinkingLevel: "high", actualModel: {
+    provider: primary.provider, accountId: primary.accountId, id: primary.model, accountLabel: "Work", thinking: "high",
+  } };
+  assert.equal(piRuntimeSchema.parse(pi).model!.provider, "axo-auto");
+  for (const extra of [{ credential: "secret" }, { apiKey: "secret" }, { statusCode: 429 }])
+    assert.equal(piRuntimeSchema.safeParse({ ...pi, actualModel: { ...pi.actualModel, ...extra } }).success, false);
+  assert.equal(piRuntimeSchema.safeParse({ ...pi, actualModel: { ...pi.actualModel, accountId: "not-a-uuid" } }).success, false);
+  assert.equal(piRuntimeSchema.safeParse({ ...pi, actualModel: { ...pi.actualModel, provider: "axo-auto" } }).success, false);
+  const model = { ...pi.model, thinkingLevels: ["off"], providerLabel: "Auto · Fallback Policy" };
+  assert.equal(piModelSchema.parse(model).providerLabel, "Auto · Fallback Policy");
+  assert.equal(piModelSchema.safeParse({ ...model, providerLabel: "x".repeat(257) }).success, false);
+});
+
+test("failed partial text and tool calls never surface or execute; physical metadata retains Auto selection", async t => {
+  const f = fixture();
+  const requests: string[] = [];
+  let tools = 0;
+  f.deps.tools = async () => ({ definitions: [{ name: "side_effect", description: "Write", inputSchema: { type: "object" } }], call: async () => { tools++; return "done"; } });
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(new Headers(init.headers).get("authorization")!);
+    return requests.length === 1 ? sse(text("discard me") + tool("discard-tool")) : sse(text("Backup answer", true) + done);
+  });
+  const session = await f.runtime.create();
+  await f.runtime.prompt(session.sessionId, "Hello");
+  await f.flush();
+  assert.deepEqual(requests, [`Bearer ${primary.accountId}`, `Bearer ${backup.accountId}`]);
+  assert.equal(tools, 0);
+  assert.doesNotMatch(JSON.stringify(f.progress), /discard me|discard-tool/);
+  const messages = assistants(f, session.sessionId);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].accountId, backup.accountId);
+  assert.equal(messages[0].provider, "xai");
+  assert.equal(messages[0].model, backup.model);
+  const pi = f.runtime.snapshot(session.sessionId).pi!;
+  assert.equal(pi.model!.provider, "axo-auto");
+  assert.equal(pi.actualModel!.accountId, backup.accountId);
+  assert.equal(f.snapshot.cooldowns[0]!.targetKey, cloudTargetKey(primary));
+});
+
+test("completed tool side effects survive failover without replay, and fallback stays sticky", async t => {
+  const f = fixture();
+  let tools = 0, calls = 0;
+  const bodies: any[] = [], accounts: string[] = [];
+  f.deps.tools = async () => ({ definitions: [{ name: "side_effect", description: "Write", inputSchema: { type: "object" } }], call: async () => { tools++; return "saved once"; } });
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    accounts.push(new Headers(init.headers).get("authorization")!);
+    bodies.push(JSON.parse(init.body as string));
+    switch (++calls) {
+      case 1: return sse(tool("first", true) + done);
+      case 2: return new Response("private upstream token/body", { status: 503 });
+      case 3: return sse(tool("second", true) + done);
+      default: return sse(text("Finished", true) + done);
+    }
+  });
+  const session = await f.runtime.create();
+  await f.runtime.prompt(session.sessionId, "Do work");
+  await f.flush();
+  assert.equal(tools, 2, "each successfully committed tool call executes once");
+  assert.deepEqual(accounts, [primary, primary, backup, backup].map(target => `Bearer ${target.accountId}`));
+  assert.ok(bodies[2].messages.some((m: any) => m.role === "tool" && m.tool_call_id === "first" && m.content === "saved once"));
+  assert.equal(f.snapshot.cooldowns[0]!.statusCode, 503);
+  assert.deepEqual(assistants(f, session.sessionId).map(m => m.accountId), [primary.accountId, backup.accountId, backup.accountId]);
+});
+
+test("exhaustion produces one safe error with tried-target summary and last physical identity", async t => {
+  const f = fixture();
+  t.mock.method(globalThis, "fetch", async () => new Response("secret upstream token/body", { status: 429 }));
+  const session = await f.runtime.create();
+  await f.runtime.prompt(session.sessionId, "Hello");
+  await f.flush();
+  const messages = assistants(f, session.sessionId);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].stopReason, "error");
+  assert.equal(messages[0].accountId, backup.accountId);
+  assert.match(messages[0].errorMessage, /routes exhausted.*Tried.*429.*Tried.*429/);
+  assert.doesNotMatch(JSON.stringify(messages), /secret upstream|token\/body/);
+});
+
+test("stopping a live stream does not cool or try another account", async t => {
+  const f = fixture();
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => { calls++; started(); return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(text("partial"))); } })); });
+  const session = await f.runtime.create();
+  await f.runtime.prompt(session.sessionId, "Hello");
+  await ready;
+  await f.runtime.stop(session.sessionId, {}, true);
+  await f.flush();
+  assert.equal(calls, 1);
+  assert.deepEqual(f.snapshot.cooldowns, []);
+  assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "aborted");
+  assert.doesNotMatch(JSON.stringify(f.progress), /partial/);
+});

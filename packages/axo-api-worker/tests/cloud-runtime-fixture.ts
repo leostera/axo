@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { sessionMetadataSchema, type ClientRecord, type SessionMetadata } from "@axo/protocol";
+import { cloudProvidersSnapshotSchema, sessionMetadataSchema, type ClientRecord, type SessionMetadata } from "@axo/protocol";
 import { CloudAgentRuntime, type CloudRuntimeDeps } from "../src/cloud-agent/runtime";
 import { sqlStorage } from "./sql-storage";
 
@@ -15,8 +15,9 @@ export function cloudRuntimeFixture() {
   const deps: CloudRuntimeDeps = {
     sql, accountId, hostId, env: {} as Env, exports: {} as Cloudflare.Exports,
     account: {
-      cloudProviderRequest: async () => ({ providers: [], defaultModel: null }),
+      cloudProviderRequest: async () => cloudProvidersSnapshotSchema.parse({ providers: [], defaultModel: null }),
       resolveCloudProvider: async () => null,
+      recordCloudProviderCooldown: async () => {},
     },
     metadata: id => metadata.get(id), update: (id, value) => { metadata.set(id, sessionMetadataSchema.parse(value)); },
     progress() {}, status() {}, currentStatus: () => null, workChanged() {}, context: async () => ({ role: "none", revision: 0 }),

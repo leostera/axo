@@ -1,27 +1,48 @@
-.providers-settings { max-width: 960px; }
-.provider-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.provider-card, .provider-default { padding: 16px; border: 1px solid var(--separator); border-radius: 12px; background: var(--surface); min-width: 0; }
-.provider-card > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.provider-card h2, .provider-default h2 { margin: 0; font-size: 17px; font-weight: 600; }
-.provider-status { color: var(--secondary); font-size: 12px; white-space: nowrap; }
-.provider-status.connected { color: var(--green); }
+.providers-settings { width: 100%; }
+.provider-cards { margin-bottom: 24px; }
+.provider-card { font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.provider-layout { grid-template-columns: minmax(180px, 240px) minmax(0, 680px); }
+.provider-layout .app-info h1:focus { outline: none; }
+.provider-account { min-width: 0; border-bottom: 1px solid var(--separator); }
+.provider-account:last-child { border-bottom: 0; }
+.provider-account > .connection-row { border-bottom: 0; flex-wrap: wrap; }
+.provider-account .connection-copy { min-width: 100px; }
+.provider-account > .sheet-note, .provider-account > .provider-notice { margin: 0 12px 10px; }
+.provider-auth { display: inline-block; padding: 1px 5px; border: 1px solid var(--separator); border-radius: 4px; font-size: 11px; font-weight: 500; color: var(--secondary); }
 .provider-detail { margin: 8px 0 12px; color: var(--secondary); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .provider-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.provider-form { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 12px; }
+.provider-form { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; width: 100%; min-width: 0; margin-top: 12px; }
 .provider-form label { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; font-size: 13px; color: var(--secondary); }
 .provider-form input, .provider-form select { width: 100%; min-width: 0; min-height: 36px; padding: 7px 10px; border: 1px solid var(--separator); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; font-size: 16px; }
 .provider-form input:focus-visible, .provider-form select:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-.provider-form .provider-detail { margin: 0; }
+.provider-form .provider-detail, .provider-form .sheet-note, .provider-form h3 { margin: 0; }
+.provider-form h3 { font-size: 14px; font-weight: 600; }
+.provider-inline, .provider-account-default { padding: 0 12px 12px; }
+.provider-account-default summary { cursor: pointer; color: var(--secondary); font-size: 12px; overflow-wrap: anywhere; }
+.provider-account-default[open] summary { color: var(--text); }
+.provider-add { margin-top: 16px; }
+.provider-methods { width: 100%; }
 .provider-device-code { display: flex; width: 100%; flex-wrap: wrap; align-items: center; gap: 8px; }
 .provider-device-code .provider-code { width: min(100%, 200px); min-width: 0; padding: 4px 0; border: 0; background: transparent; color: var(--text); font-family: ui-monospace, monospace; font-size: 22px; font-weight: 600; letter-spacing: .12em; user-select: all; }
 .provider-device-code .provider-detail { width: 100%; }
 .provider-notice { margin: 12px 0 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.provider-default { margin-top: 20px; }
-.provider-default-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; gap: 12px; }
-@media (min-width: 900px) {
-  .provider-form input, .provider-form select { font-size: 13px; }
+.provider-routing, .provider-cooldowns { max-width: 680px; margin-top: 24px; }
+.provider-routing h2, .provider-cooldowns h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.provider-routing > .provider-form { padding-bottom: 20px; border-bottom: 1px solid var(--separator); }
+.provider-default-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; gap: 12px; }
+.provider-form .provider-toggle { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+.provider-toggle input { width: 16px; min-height: 16px; margin: 0; }
+.provider-route { margin: 4px 0 0; padding: 10px 12px 12px; border: 1px solid var(--separator); border-radius: 10px; width: 100%; min-width: 0; }
+.provider-route legend { color: var(--secondary); padding: 0 4px; font-size: 12px; }
+.provider-target { margin-top: 0; }
+.provider-route > .provider-actions, .provider-route > .link { margin-top: 10px; }
+.provider-fallbacks { list-style: none; padding: 0; margin: 0; width: 100%; display: grid; gap: 10px; }
+.provider-cooldowns > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.provider-cooldowns small { overflow-wrap: anywhere; }
+@media (min-width: 900px) { .provider-form input, .provider-form select { font-size: 13px; } }
+@media (max-width: 700px) {
+  .provider-layout { display: block; }
+  .provider-layout .app-info { margin-bottom: 20px; }
+  .provider-account .connection-row { gap: 8px; }
 }
-@media (max-width: 600px) {
-  .providers-settings { padding: 16px 12px max(32px, env(safe-area-inset-bottom)); }
-  .provider-cards, .provider-default-fields { grid-template-columns: minmax(0, 1fr); }
-}
+@media (max-width: 400px) { .provider-default-fields { grid-template-columns: minmax(0, 1fr); } }

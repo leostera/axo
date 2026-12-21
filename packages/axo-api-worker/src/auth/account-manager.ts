@@ -2,7 +2,7 @@ import type { SessionContext, SessionContextRequest, SessionContextSnapshot } fr
 import { SessionContexts } from "../session-context";
 import type { BranchEntry } from "@axo/protocol";
 import { CloudProviders, type ResolvedCloudProvider } from "../cloud-providers";
-import { cloudProviderIdSchema, type CloudProviderId, type CloudProviderRequest, type CloudProviderResult } from "@axo/protocol";
+import { cloudProviderIdSchema, type CloudProviderId, type CloudProviderRequest, type CloudProviderResult, type CloudProviderTarget } from "@axo/protocol";
 import { AssistantStore, type AssistantOutcome } from "../assistant-store";
 import { cloudHostId, CLOUD_HOST_KIND, CLOUD_HOST_LABEL } from "../cloud-host";
 import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
@@ -810,7 +810,8 @@ export class AxoAccountManager extends DurableObject<Env> {
       sql: this.ctx.storage.sql, keys, accountId,
       fetcher: (input, init) => fetch(input, init),
       waitUntil: promise => this.ctx.waitUntil(promise),
-      existingChatGPT: () => this.requireApps().apps.accounts("chatgpt").find(a => a.state === "ready")?.account ?? null,
+      transaction: work => this.ctx.storage.transactionSync(work),
+      existingChatGPT: () => this.requireApps().apps.accounts("chatgpt").filter(a => a.state === "ready").map(a => a.account),
       resolveChatGPT: account => this.requireApps().apps.resolveChatGPT(account),
     });
   }
@@ -820,9 +821,14 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   /** Worker-internal only. Never add to ClientDO, HTTP, Apps or MCP dispatch. */
-  async resolveCloudProvider(provider?: CloudProviderId): Promise<ResolvedCloudProvider | null> {
+  async resolveCloudProvider(provider?: CloudProviderId, accountId?: string): Promise<ResolvedCloudProvider | null> {
     if (provider !== undefined) cloudProviderIdSchema.parse(provider);
-    return this.cloudProviders().resolve(provider);
+    return this.cloudProviders().resolve(provider, accountId);
+  }
+
+  /** Worker-internal routing feedback; duration is owned by the persisted fallback policy. */
+  async recordCloudProviderCooldown(target: CloudProviderTarget, failure: { reason: string; statusCode?: number }): Promise<void> {
+    await this.cloudProviders().recordCooldown(target, failure);
   }
 
   /** Worker-internal cloud RPCs. Never expose through HTTP, client or app dispatch. */

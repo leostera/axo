@@ -1,0 +1,130 @@
+// RFD0103: three explicitly configured physical targets, one turn, bounded
+// tool continuations. Expiry/clear are explicit events, not wall-clock assumptions.
+const COOL_CANCEL: Bool;
+const SWITCH_ON_TOOL: Bool;
+const IGNORE_COOLDOWN: Bool;
+
+type Phase = | Choosing | Running | Complete | Cancelled | Exhausted
+
+struct State {
+    phase: Phase,
+    route: 0..=3,
+    next_route: 0..=3,
+    tool_rounds: 0..=2,
+    cooling0: Bool,
+    cooling1: Bool,
+    cooling2: Bool,
+    cancel_cooled: Bool,
+    dispatched_cooling: Bool,
+    tool_switched: Bool,
+    attempted: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Choosing, route: 0, next_route: 0, tool_rounds: 0,
+            cooling0: false, cooling1: false, cooling2: false,
+            cancel_cooled: false, dispatched_cooling: false,
+            tool_switched: false, attempted: 0 }
+    }
+
+    fn cooling(self, target: 0..=3) -> Bool {
+        (target == 0 && self.cooling0) ||
+        (target == 1 && self.cooling1) ||
+        (target == 2 && self.cooling2)
+    }
+
+    action prior_cooldown(self) -> State {
+        require self.phase == Choosing && self.attempted == 0;
+        require !self.cooling(self.next_route) && self.next_route < 3;
+        Self { ..self,
+            cooling0: self.cooling0 || self.next_route == 0,
+            cooling1: self.cooling1 || self.next_route == 1,
+            cooling2: self.cooling2 || self.next_route == 2 }
+    }
+
+    action dispatch(self) -> State {
+        require self.phase == Choosing && self.next_route < 3;
+        let skip = self.cooling(self.next_route) && !IGNORE_COOLDOWN;
+        Self { ..self, phase: if skip { Choosing } else { Running },
+            route: if skip { self.route } else { self.next_route },
+            next_route: self.next_route + 1,
+            attempted: if skip { self.attempted } else { self.attempted + 1 },
+            dispatched_cooling: self.dispatched_cooling || (!skip && self.cooling(self.next_route)) }
+    }
+
+    action tool(self) -> State {
+        require self.phase == Running && self.tool_rounds < 2;
+        Self { ..self, tool_rounds: self.tool_rounds + 1,
+            route: if SWITCH_ON_TOOL && self.route < 2 { self.route + 1 } else { self.route },
+            tool_switched: self.tool_switched || SWITCH_ON_TOOL }
+    }
+
+    action fail(self) -> State {
+        require self.phase == Running;
+        Self { ..self, phase: Choosing,
+            cooling0: self.cooling0 || self.route == 0,
+            cooling1: self.cooling1 || self.route == 1,
+            cooling2: self.cooling2 || self.route == 2 }
+    }
+
+    action complete(self) -> State {
+        require self.phase == Running;
+        Self { ..self, phase: Complete }
+    }
+
+    action cancel(self) -> State {
+        require self.phase == Running || self.phase == Choosing;
+        Self { ..self, phase: Cancelled, cancel_cooled: COOL_CANCEL }
+    }
+
+    action exhaust(self) -> State {
+        require self.phase == Choosing && self.next_route == 3;
+        Self { ..self, phase: Exhausted }
+    }
+
+    action clear(self) -> State {
+        require self.cooling0 || self.cooling1 || self.cooling2;
+        Self { ..self, cooling0: false, cooling1: false, cooling2: false }
+    }
+
+    action next(self) -> State {
+        any { self.prior_cooldown(), self.dispatch(), self.tool(), self.fail(),
+            self.complete(), self.cancel(), self.exhaust(), self.clear() }
+    }
+    fn cancel_is_not_failure(self) -> Bool { !self.cancel_cooled }
+    fn continuations_are_sticky(self) -> Bool { !self.tool_switched }
+    fn cooled_routes_are_skipped(self) -> Bool { !self.dispatched_cooling }
+    fn ordered_once(self) -> Bool {
+        self.attempted <= self.next_route && (self.phase != Running || self.route < self.next_route)
+    }
+    fn terminal(self) -> Bool {
+        self.phase == Complete || self.phase == Cancelled || self.phase == Exhausted
+    }
+}
+
+model routing {
+    const COOL_CANCEL = false;
+    const SWITCH_ON_TOOL = false;
+    const IGNORE_COOLDOWN = false;
+    init = State::init;
+    next = State::next;
+    terminal = State::terminal;
+    invariants = [State::cancel_is_not_failure, State::continuations_are_sticky,
+        State::cooled_routes_are_skipped, State::ordered_once];
+}
+model cancellation_as_error {
+    ..routing;
+    const COOL_CANCEL = true;
+    expect = invariant(State::cancel_is_not_failure);
+}
+model reroute_after_tools {
+    ..routing;
+    const SWITCH_ON_TOOL = true;
+    expect = invariant(State::continuations_are_sticky);
+}
+model ignoring_cooldowns {
+    ..routing;
+    const IGNORE_COOLDOWN = true;
+    expect = invariant(State::cooled_routes_are_skipped);
+}

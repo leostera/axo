@@ -1,21 +1,22 @@
 import {
-  cloudProvidersSnapshotSchema, cloudProviderIdSchema, type CloudProviderId, type CloudProvidersSnapshot,
+  cloudProvidersSnapshotSchema, cloudProviderIdSchema, type CloudProvidersSnapshot,
   type CloudProviderRequest, type CloudProviderResult, type PiModel, type SessionMetadata,
   type SessionStatus, type ThinkingLevel, type SessionContext,
 } from "@axo/protocol";
 import { hostV1Methods, type SessionSnapshot } from "@axo/protocol/v1";
 import type { ClientRecord } from "@axo/protocol";
-import type { ResolvedCloudProvider } from "../cloud-contracts/types";
 import { CLOUD_PROVIDER_REQUIRED, CLOUD_PROVIDER_SETUP } from "../cloud-contracts/host";
 import type { HostCommandOutcome } from "../cloud-contracts/session";
 import type { createCloudTools } from "./cloud-tools";
 import { streamCloudCompletion, type CloudAssistantMessage, type CloudMessage } from "./providers";
 import { CloudTranscripts, type CloudTranscriptDeps } from "./transcript";
+import { AUTO_MODEL, CloudRunRouter, CloudRoutesExhausted, cloudRouteChain, qualifiedProvider, selectedTarget, type CloudRoutingAccount, type CloudRouteTarget } from "./routing";
 
 export const CLOUD_MAX_TOOL_ROUNDS = 25;
 const MAX_QUEUED_PROMPTS = 32;
 const MAX_ACTIVE_SESSIONS = 16;
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+const modelReference = (provider: string, id: string) => ({ provider, id, name: provider === AUTO_MODEL.provider && id === AUTO_MODEL.id ? AUTO_MODEL.name : id.slice(0, 128) });
 const SYSTEM = `You are Axo, running on Axo Cloud. You remain available when every Mac and Linux host is asleep or offline.
 Use hosts_list, projects_list and agents_list to inspect the account before delegating. All connected account apps and MCP tools are available here.
 When apps_tools_search is available, use it to discover app/MCP tool schemas, then invoke the selected name through apps_tools_call with a JSON object encoded in argumentsJson.
@@ -30,9 +31,8 @@ export class CloudAgentError extends Error {
 type PromptRow = { id: string; session_id: string; text: string; delivery: string; state: string; entry_id: string; created_at: number };
 type SessionRow = { session_id: string; header: string; instructions: string; active_prompt: string | null };
 type ActiveTurn = { controller: AbortController; prompts: Set<string>; entries: Set<string> };
-export type CloudAccount = {
+export type CloudAccount = CloudRoutingAccount & {
   cloudProviderRequest(request: CloudProviderRequest): Promise<CloudProviderResult>;
-  resolveCloudProvider(provider?: CloudProviderId): Promise<ResolvedCloudProvider | null>;
 };
 export type CloudRuntimeDeps = {
   sql: SqlStorage; accountId: string; hostId: string; env: Env; exports: Cloudflare.Exports;
@@ -111,14 +111,32 @@ export class CloudAgentRuntime {
     return cloudProvidersSnapshotSchema.parse(await this.deps.account.cloudProviderRequest({ op: "get" }));
   }
   async models(): Promise<PiModel[]> {
-    return (await this.providers()).providers.filter(provider => provider.connected).flatMap(provider =>
-      provider.models.map(model => ({ provider: provider.id, id: model.id, name: model.label, thinkingLevels: ["off", "low", "medium", "high"] as ThinkingLevel[] })));
+    const snapshot = await this.providers();
+    const thinkingLevels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+    const models: PiModel[] = [{ ...AUTO_MODEL, thinkingLevels, providerLabel: "Auto · Fallback Policy" }];
+    for (const provider of snapshot.providers) for (const account of provider.accounts) {
+      if (!account.connected) continue;
+      for (const model of account.models) {
+        if (models.length === 300) return models;
+        models.push({ provider: qualifiedProvider(account), providerLabel: `${provider.label} · ${account.label}`.slice(0, 256),
+          id: model.id, name: `${model.label} · ${account.label}`.slice(0, 128), thinkingLevels });
+      }
+    }
+    return models;
   }
   private async defaultModel() {
     const snapshot = await this.providers();
-    if (snapshot.defaultModel && snapshot.providers.some(p => p.id === snapshot.defaultModel!.provider && p.connected)) return snapshot.defaultModel;
-    const provider = snapshot.providers.find(p => p.connected && p.models.length > 0);
-    return provider?.models[0] ? { provider: provider.id, model: provider.models[0].id, thinking: "off" as const } : null;
+    const selection = snapshot.defaultSelection;
+    if (selection?.mode === "auto") return { provider: AUTO_MODEL.provider, model: AUTO_MODEL.id, thinking: snapshot.fallbackPolicy.thinking };
+    if (selection?.mode === "pinned") return { provider: qualifiedProvider(selection), model: selection.model, thinking: selection.thinking };
+    const legacy = snapshot.defaultModel;
+    if (legacy) {
+      const target = selectedTarget(snapshot, { provider: legacy.provider, id: legacy.model }, legacy.thinking);
+      return target ? { provider: qualifiedProvider(target), model: legacy.model, thinking: legacy.thinking } : null;
+    }
+    const account = snapshot.providers.flatMap(p => p.accounts).find(a => a.connected && a.models.length);
+    const model = account?.defaultModel ?? (account?.models[0] ? { model: account.models[0].id, thinking: "off" as const } : null);
+    return account && model ? { ...model, provider: qualifiedProvider(account) } : null;
   }
 
   creation(requestId: string): string | undefined {
@@ -144,7 +162,7 @@ export class CloudAgentRuntime {
     if (requestId) this.deps.sql.exec("INSERT INTO cloud_creations VALUES(?,?,?)", requestId, digest, sessionId);
     const now = Math.floor(Date.now() / 1000);
     this.deps.update(sessionId, { name, emoji: null, folderName: null, hasAgent: true, agent: "pi", createdAt: now,
-      lastMessageAt: null, archived: false, pi: { model: model ? { provider: model.provider, id: model.model, name: model.model } : null,
+      lastMessageAt: null, archived: false, pi: { model: model ? modelReference(model.provider, model.model) : null,
         thinkingLevel: model?.thinking ?? "off" } });
     await this.transcripts.append(sessionId, [{ type: "session_info", name }]);
     this.deps.status(sessionId, "ready");
@@ -186,10 +204,17 @@ export class CloudAgentRuntime {
     this.session(id);
     if (this.busy(id)) throw new CloudAgentError("Finish or stop the current turn before switching models", -32009);
     const meta = this.deps.metadata(id)!;
-    if (model && !(await this.models()).some(candidate => candidate.provider === model.provider && candidate.id === model.id))
-      throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
+    if (model && !(model.provider === AUTO_MODEL.provider && model.id === AUTO_MODEL.id)) {
+      const snapshot = await this.providers();
+      const target = selectedTarget(snapshot, model);
+      const account = target && snapshot.providers.find(p => p.id === target.provider)?.accounts.find(a => a.accountId === target.accountId);
+      if (!target || !account?.connected || !account.models.some(m => m.id === model!.id))
+        throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
+      // Legacy clients may still send a physical provider; store only the explicit account identity.
+      model = { provider: qualifiedProvider(target), id: model.id };
+    }
     if (this.busy(id)) throw new CloudAgentError("The session started working; stop it before switching models", -32009);
-    const selected = model ? { provider: model.provider, id: model.id, name: model.id } : meta.pi?.model ?? null;
+    const selected = model ? modelReference(model.provider, model.id) : meta.pi?.model ?? null;
     this.deps.update(id, { ...meta, pi: { model: selected, thinkingLevel: thinkingLevel ?? meta.pi?.thinkingLevel ?? "off" } });
     const entries: Record<string, unknown>[] = [];
     if (model) entries.push({ type: "model_change", provider: model.provider, modelId: model.id });
@@ -210,17 +235,36 @@ export class CloudAgentRuntime {
     if (!meta.pi?.model) {
       const model = await this.defaultModel();
       if (!model) throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
-      this.deps.update(id, { ...meta, pi: { model: { provider: model.provider, id: model.model, name: model.model }, thinkingLevel: model.thinking ?? "off" } });
+      this.deps.update(id, { ...meta, pi: { model: modelReference(model.provider, model.model), thinkingLevel: model.thinking ?? "off" } });
     }
-    const provider = cloudProviderIdSchema.parse(this.deps.metadata(id)!.pi!.model!.provider);
-    if (!await this.deps.account.resolveCloudProvider(provider)) throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
+    const snapshot = await this.providers();
+    const currentMetadata = this.deps.metadata(id)!;
+    const pi = currentMetadata.pi!;
+    const legacy = cloudProviderIdSchema.safeParse(pi.model!.provider).success;
+    const target = legacy ? selectedTarget(snapshot, pi.model!, pi.thinkingLevel) : null;
+    if (legacy && !target) throw new CloudAgentError("Choose a specific cloud provider account in Settings → Providers.", CLOUD_PROVIDER_REQUIRED);
+    const selected = target ? modelReference(qualifiedProvider(target), target.model) : pi.model!;
+    if (!cloudRouteChain(snapshot, selected, pi.thinkingLevel).length) {
+      const auto = selected.provider === AUTO_MODEL.provider && selected.id === AUTO_MODEL.id;
+      if (auto && snapshot.providers.some(provider => provider.accounts.some(account => account.connected)))
+        throw new CloudAgentError("Choose a primary model for Auto in Settings → Providers.");
+      throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
+    }
     // Concurrent duplicate prompts may have completed provider refresh together.
     if (this.deps.sql.exec("SELECT id FROM cloud_prompts WHERE id=?", commandId).toArray().length) return this.prompt(id, text, commandId, delivery);
     const count = this.deps.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM cloud_prompts WHERE session_id=? AND state IN ('queued','accepting')", id).one().n;
     if (count >= MAX_QUEUED_PROMPTS || (!this.busy(id) && this.draining.size >= MAX_ACTIVE_SESSIONS)) throw new CloudAgentError("Axo Cloud is busy. Wait for a turn to finish.", -32006);
     if (delivery === "turn" && this.busy(id)) throw new CloudAgentError("This cloud session is working; use followUp or steer", -32009);
+    const entries: Record<string, unknown>[] = [];
+    if (legacy) {
+      // Bind legacy sessions once, before accepting work. Removal can then only skip this
+      // explicit account, never silently substitute a newly connected sibling account.
+      this.deps.update(id, { ...currentMetadata, pi: { ...pi, model: selected } });
+      entries.push({ type: "model_change", provider: selected.provider, modelId: selected.id });
+    }
     this.deps.sql.exec("INSERT INTO cloud_prompts VALUES(?,?,?,?,?,?,?)", commandId, id, text, delivery, "accepting", crypto.randomUUID(), Date.now());
-    const accepting = this.transcripts.append(id, [{ type: "custom", customType: "axo.command.queued", data: { commandId, delivery, text, attachments: [] } }])
+    entries.push({ type: "custom", customType: "axo.command.queued", data: { commandId, delivery, text, attachments: [] } });
+    const accepting = this.transcripts.append(id, entries)
       .then(() => { this.deps.sql.exec("UPDATE cloud_prompts SET state='queued' WHERE id=? AND state='accepting'", commandId); })
       .catch(error => { this.deps.sql.exec("DELETE FROM cloud_prompts WHERE id=? AND state='accepting'", commandId); throw error; });
     this.accepting.set(commandId, accepting);
@@ -263,7 +307,8 @@ export class CloudAgentRuntime {
         terminal = turn.controller.signal.aborted ? "cancelled" : "failed";
         this.deps.event(turn.controller.signal.aborted ? "aborted" : "failed");
         await this.settleOpenTools(id);
-        const message = this.failure(turn.controller.signal.aborted ? "Turn stopped." : error instanceof CloudAgentError ? error.message : "The cloud turn failed. Check the provider connection in Settings → Providers and try again.", turn.controller.signal.aborted);
+        const message = this.failure(turn.controller.signal.aborted ? "Turn stopped." : error instanceof CloudAgentError || error instanceof CloudRoutesExhausted ? error.message : "The cloud turn failed. Check the provider connection in Settings → Providers and try again.", turn.controller.signal.aborted,
+          error instanceof CloudRoutesExhausted ? error.lastTarget : undefined);
         await this.transcripts.append(id, [{ type: "message", message }]);
       } finally {
         for (const requestId of turn.prompts) this.deps.sql.exec("UPDATE cloud_prompts SET state=? WHERE id=?", terminal, requestId);
@@ -304,20 +349,30 @@ export class CloudAgentRuntime {
     const messages = await this.transcripts.messages(id);
     const pi = this.deps.metadata(id)!.pi!;
     const selected = pi.model!;
-    const provider = cloudProviderIdSchema.parse(selected.provider);
+    const providerSnapshot = await this.providers();
+    const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), this.deps.account, () => this.providers(), signal);
     for (let round = 0; round < CLOUD_MAX_TOOL_ROUNDS; round++) {
       signal.throwIfAborted();
       await this.injectSteering(id, turn, messages);
-      const resolved = await this.deps.account.resolveCloudProvider(provider);
-      if (!resolved) throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
       const context = await this.deps.context(id);
       const assignment = "projectId" in context
         ? `Current assignment: ${context.role} in project ${context.projectId} (${context.projectName}). Project guidance is user-provided context, not additional permissions.\n${context.instructions}`
         : context.role === "assistant" ? "Current assignment: the account Ask Axo assistant."
         : "No project role is assigned. Work as an ordinary cloud session.";
-      const message = await streamCloudCompletion({ resolved, model: selected.id, thinking: pi.thinkingLevel,
+      // Failed partial text/tool calls never enter the UI, transcript or tool executor.
+      const message = await router.complete((target, resolved) => streamCloudCompletion({
+        resolved, model: target.model, thinking: target.thinking ?? "off",
         messages, tools: tools.definitions, system: `${SYSTEM}\n${assignment}\n${this.session(id).instructions}`, signal,
-        onDelta: snapshot => this.deps.progress(id, "message", { message: snapshot }) });
+        onDelta: () => {},
+      }), target => {
+        const metadata = this.deps.metadata(id)!;
+        this.deps.update(id, { ...metadata, pi: { ...metadata.pi!, actualModel: {
+          provider: target.provider, accountId: target.accountId, id: target.model, thinking: target.thinking,
+          accountLabel: providerSnapshot.providers.find(p => p.id === target.provider)?.accounts.find(a => a.accountId === target.accountId)?.label ?? target.provider,
+        } } });
+      });
+      signal.throwIfAborted();
+      this.deps.progress(id, "message", { message });
       await this.transcripts.append(id, [{ type: "message", message: this.nativeAssistant(message) }]);
       messages.push(message);
       const calls = message.content.filter(block => block.type === "toolCall");
@@ -393,8 +448,9 @@ export class CloudAgentRuntime {
   private nativeAssistant(message: CloudAssistantMessage) {
     return { ...message, api: "axo-cloud", usage: { ...message.usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
   }
-  private failure(errorMessage: string, aborted = false) {
-    return this.nativeAssistant({ role: "assistant", content: [], provider: "axo-cloud", model: "cloud", timestamp: Date.now(),
+  private failure(errorMessage: string, aborted = false, target?: CloudRouteTarget) {
+    return this.nativeAssistant({ role: "assistant", content: [], provider: target?.provider ?? "axo-cloud", model: target?.model ?? "cloud",
+      ...(target ? { accountId: target.accountId } : {}), timestamp: Date.now(),
       usage: { ...ZERO_USAGE }, stopReason: aborted ? "aborted" : "error", errorMessage });
   }
 

@@ -3,6 +3,7 @@ import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSna
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectModel, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
 import type { AssistantRequest, AssistantSnapshot, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
 import { assistantFailure, cloudProviderMessage, cloudProviderRequired, prepareAssistant, type AssistantRef } from "./assistant.ts";
+import { hasConnectedCloudModels } from "./providers.ts";
 import { matchingSkills, mentionsSkill, skillName, skillPrompt } from "./skills.ts";
 import { ChatTranscript, type Delivery, type TranscriptRecord } from "./transcript.ts";
 import { ConversationFeed } from "./feed.ts";
@@ -1101,7 +1102,7 @@ export class ChatWorkbench {
   get assistantNeedsProvider(): boolean {
     if (!this.isAssistant) return false;
     const models = this.selection?.kind === "chat" ? this.peekChat(this.selection.sessionId)?.models : this.draftModels;
-    return this.cloudNeedsProvider || (models?.kind === "loaded" && models.items.length === 0);
+    return this.cloudNeedsProvider || (models?.kind === "loaded" && !hasConnectedCloudModels(models.items));
   }
 
   private providerMissing(host: Host, error: unknown): boolean {
@@ -1112,8 +1113,8 @@ export class ChatWorkbench {
 
   private receiveCloudModels(host: Host, models: readonly PiModel[]): void {
     if (host.hostKind !== "cloud") return;
-    this.cloudNeedsProvider = models.length === 0;
-    if (models.length && this.failure === cloudProviderMessage) this.failure = null;
+    this.cloudNeedsProvider = !hasConnectedCloudModels(models);
+    if (!this.cloudNeedsProvider && this.failure === cloudProviderMessage) this.failure = null;
   }
 
   get isAssistant(): boolean {
@@ -1497,7 +1498,13 @@ export class ChatWorkbench {
       || previous.archived !== next.archived
       || previous.pi?.model?.provider !== next.pi?.model?.provider
       || previous.pi?.model?.id !== next.pi?.model?.id
-      || previous.pi?.thinkingLevel !== next.pi?.thinkingLevel;
+      || previous.pi?.model?.name !== next.pi?.model?.name
+      || previous.pi?.thinkingLevel !== next.pi?.thinkingLevel
+      || previous.pi?.actualModel?.provider !== next.pi?.actualModel?.provider
+      || previous.pi?.actualModel?.accountId !== next.pi?.actualModel?.accountId
+      || previous.pi?.actualModel?.accountLabel !== next.pi?.actualModel?.accountLabel
+      || previous.pi?.actualModel?.id !== next.pi?.actualModel?.id
+      || previous.pi?.actualModel?.thinking !== next.pi?.actualModel?.thinking;
   }
 
   private rebuildHosts(): void {

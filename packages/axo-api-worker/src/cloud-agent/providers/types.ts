@@ -11,6 +11,9 @@ export type CloudAssistantMessage = {
   usage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
   stopReason: "stop" | "toolUse" | "length" | "aborted" | "error";
   errorMessage?: string;
+  /** Safe machine status only; upstream bodies and credentials must never be retained. */
+  statusCode?: number;
+  accountId?: string;
   provider: string;
   model: string;
   timestamp: number;

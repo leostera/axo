@@ -1,5 +1,5 @@
 import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
-import { appendText, argumentsObject, array, eventJSON, number, object, ProviderStreamError, sameModel, string, updateTotal } from "./transport";
+import { appendText, argumentsObject, array, eventJSON, number, object, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
 
 const NATIVE_PARTS = "axo_google_parts";
 function nativeParts(input: CloudCompletionInput, message: CloudAssistantMessage): Wire[] | undefined {
@@ -70,7 +70,7 @@ export function googleAdapter(input: CloudCompletionInput, message: CloudAssista
     },
     event(event) {
       const e = eventJSON(event);
-      if (e.error) throw new ProviderStreamError("Gemini stream reported an error");
+      if (e.error) throw new ProviderStreamError("Gemini stream reported an error", providerErrorStatus(e.error));
       if (object(e.promptFeedback).blockReason) throw new ProviderStreamError("Gemini blocked the prompt");
       if (e.usageMetadata) {
         const u = object(e.usageMetadata);

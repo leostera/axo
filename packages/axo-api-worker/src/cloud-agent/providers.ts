@@ -4,7 +4,7 @@ import { anthropicAdapter } from "./providers/anthropic";
 import { openaiAdapter } from "./providers/openai";
 import { xaiAdapter } from "./providers/xai";
 import { googleAdapter } from "./providers/google";
-import { abortable, readSSE, ProviderStreamError } from "./providers/transport";
+import { abortable, readSSE, ProviderStreamError, providerErrorStatus } from "./providers/transport";
 
 /** Classify only known machine codes. Never reflect upstream messages, prompts or credentials. */
 async function providerFailure(response: Response, signal: AbortSignal): Promise<string> {
@@ -44,7 +44,7 @@ async function providerFailure(response: Response, signal: AbortSignal): Promise
 export async function streamCloudCompletion(input: CloudCompletionInput): Promise<CloudAssistantMessage> {
   const message: CloudAssistantMessage = {
     role: "assistant", content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
-    stopReason: "stop", provider: input.resolved.provider, model: input.model, timestamp: Date.now(),
+    stopReason: "stop", provider: input.resolved.provider, accountId: input.resolved.accountId, model: input.model, timestamp: Date.now(),
   };
   const emit = () => input.onDelta(structuredClone(message));
   try {
@@ -56,7 +56,7 @@ export async function streamCloudCompletion(input: CloudCompletionInput): Promis
       body: JSON.stringify(adapter.body), signal: input.signal, redirect: "manual",
     }), input.signal);
     if (!response.ok) {
-      throw new ProviderStreamError(await providerFailure(response, input.signal));
+      throw new ProviderStreamError(await providerFailure(response, input.signal), response.status);
     }
     if (!response.body) throw new ProviderStreamError("Provider returned no stream");
     await readSSE(response.body, input.signal, async (event) => {
@@ -78,6 +78,8 @@ export async function streamCloudCompletion(input: CloudCompletionInput): Promis
   } catch (error) {
     message.stopReason = input.signal.aborted ? "aborted" : "error";
     message.errorMessage = input.signal.aborted ? "Request aborted" : error instanceof ProviderStreamError ? error.message : "Provider stream failed";
+    const statusCode = providerErrorStatus(error);
+    if (!input.signal.aborted && statusCode !== undefined) message.statusCode = statusCode;
   }
   await emit();
   return structuredClone(message);

@@ -269,7 +269,7 @@ export const hostV1Methods = {
   "axo.remote.session.commands": sessionTargetSchema,
   "axo.remote.session.models": sessionTargetSchema,
   "axo.remote.session.model.set": sessionTargetSchema.extend({
-    model: z.object({ provider: z.string().min(1).max(128), id: z.string().min(1).max(128) }).strict().optional(),
+    model: z.object({ provider: z.string().min(1).max(128), id: z.string().min(1).max(256) }).strict().optional(),
     thinkingLevel: thinkingLevelSchema.optional(),
   }).strict().refine((change) => change.model !== undefined || change.thinkingLevel !== undefined, "a model, a thinking level, or both"),
   "axo.remote.terminal.resize": shellTargetSchema.extend({

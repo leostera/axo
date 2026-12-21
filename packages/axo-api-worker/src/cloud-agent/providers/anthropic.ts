@@ -1,5 +1,5 @@
 import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
-import { argumentsJSON, argumentsObject, eventJSON, number, object, previewArguments, ProviderStreamError, sameModel, string, updateTotal } from "./transport";
+import { argumentsJSON, argumentsObject, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
 
 function replay(input: CloudCompletionInput): Wire[] {
   const messages: Wire[] = [];
@@ -79,7 +79,7 @@ export function anthropicAdapter(input: CloudCompletionInput, message: CloudAssi
     event(event) {
       const e = eventJSON(event);
       switch (e.type ?? event.event) {
-        case "error": throw new ProviderStreamError("Anthropic stream reported an error");
+        case "error": throw new ProviderStreamError("Anthropic stream reported an error", providerErrorStatus(e.error));
         case "message_start": usage(object(e.message).usage); break;
         case "content_block_start": {
           const index = number(e.index), native = object(e.content_block);

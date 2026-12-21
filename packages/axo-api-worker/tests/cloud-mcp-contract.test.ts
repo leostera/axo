@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { cloudProvidersSnapshotSchema } from "@axo/protocol";
 import { AgentsCreateOutputSchema, AgentsListOutputSchema, AgentsSubmissionOutputSchema,
   AgentsCancelOutputSchema, AgentsHistoryOutputSchema } from "../../../mcp/managed-agents/schema/draft/schema";
 import { cloudMcpCall } from "../src/cloud-agent/mcp";
@@ -36,11 +37,14 @@ test("cloud creation/listing obey the managed-agents schemas, status arrays and 
 test("cloud model configuration uses modelId, and every submission lifecycle state satisfies the shared schema", async () => {
   const f = cloudRuntimeFixture();
   const session = await f.runtime.create();
-  f.deps.account.cloudProviderRequest = async () => ({ providers: [{ id: "openai", label: "OpenAI", connected: true,
+  const accountId = crypto.randomUUID();
+  f.deps.account.cloudProviderRequest = async () => cloudProvidersSnapshotSchema.parse({ providers: [{ id: "openai", label: "OpenAI", connected: true,
     supportsDeviceLogin: true, supportsOAuthCodeLogin: false, supportsApiKey: true,
-    models: [{ id: "live-model", label: "Live model" }] }], defaultModel: null });
-  const configured = await call(f, "agents_configure", { agentId: session.sessionId, provider: "openai", modelId: "live-model", thinkingLevel: "low" });
-  assert.equal(configured.agent.model, "openai/live-model");
+    models: [{ id: "live-model", label: "Live model" }], accounts: [{ provider: "openai", accountId, label: "Personal",
+      connected: true, authKind: "apiKey", generation: 1, createdAt: 1, updatedAt: 1, defaultModel: null,
+      models: [{ id: "live-model", label: "Live model" }] }], }], defaultModel: null });
+  const configured = await call(f, "agents_configure", { agentId: session.sessionId, provider: `openai:${accountId}`, modelId: "live-model", thinkingLevel: "low" });
+  assert.equal(configured.agent.model, `openai:${accountId}/live-model`);
   assert.equal(configured.agent.thinkingLevel, "low");
   for (const state of ["queued", "running", "completed", "failed", "cancelled"]) {
     const requestId = crypto.randomUUID();

@@ -1,6 +1,20 @@
 import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, SSEEvent, Wire } from "./types";
 
-export class ProviderStreamError extends Error {}
+export class ProviderStreamError extends Error {
+  constructor(message: string, readonly statusCode?: number) { super(message); }
+}
+/** Read numeric machine status fields only; never retain upstream messages or bodies. */
+export function providerErrorStatus(error: unknown): number | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  for (const key of ["statusCode", "status", "code"] as const) {
+    try {
+      const value = (error as Record<string, unknown>)[key];
+      if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) return value;
+    } catch { /* Opaque SDK errors can have throwing accessors. */ }
+  }
+  return undefined;
+}
+
 export function object(value: unknown): Wire {
   if (value === undefined || value === null) return {};
   if (typeof value !== "object" || Array.isArray(value)) throw new ProviderStreamError("Invalid provider event object");
@@ -38,7 +52,7 @@ export function previewArguments(json: string): Record<string, unknown> {
   try { return argumentsJSON(json); } catch { return {}; }
 }
 export function sameModel(input: CloudCompletionInput, message: CloudAssistantMessage) {
-  return input.resolved.provider === message.provider && input.model === message.model;
+  return input.resolved.provider === message.provider && input.resolved.accountId === message.accountId && input.model === message.model;
 }
 export function appendText(message: CloudAssistantMessage, type: "text" | "thinking", delta: string) {
   const last = message.content.at(-1);

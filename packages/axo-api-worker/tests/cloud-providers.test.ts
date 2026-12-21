@@ -26,7 +26,7 @@ function fixture() {
   const deps = { sql, keys, accountId, fetcher, now: () => now, waitUntil: (p: Promise<unknown>) => { background.push(p); } };
   const apps = new BuiltinApps(deps);
   const providers = new CloudProviders({ ...deps,
-    existingChatGPT: () => apps.accounts("chatgpt").find(a => a.state === "ready")?.account ?? null,
+    existingChatGPT: () => apps.accounts("chatgpt").filter(a => a.state === "ready").map(a => a.account),
     resolveChatGPT: account => apps.resolveChatGPT(account),
   });
   const tick = (ms: number) => { now += ms; };
@@ -61,7 +61,8 @@ test("API key persists encrypted, is redacted, resolves internally and tests wit
     const snapshot = await f.providers.request({ op: "connectApiKey", provider, apiKey }) as CloudProvidersSnapshot;
     assert.equal(entry(snapshot, provider).keyHint, "••••1234");
     assert.equal(JSON.stringify(snapshot).includes(apiKey), false);
-    const row = f.sql.exec<{ sealed: string }>("SELECT sealed FROM cloud_providers WHERE id = ?", provider).one();
+    const accountId = entry(snapshot, provider).accounts[0]!.accountId;
+    const row = f.sql.exec<{ sealed: string }>("SELECT sealed FROM cloud_provider_accounts WHERE id = ? AND provider = ?", accountId, provider).one();
     assert.equal(row.sealed.includes(apiKey), false);
     assert.equal((await f.providers.resolve(provider))?.credential.kind, "apiKey");
     f.handle(async request => {
@@ -91,7 +92,8 @@ test("provider storage depends only on seal/unseal capabilities, not the account
   });
   await store.request({ op: "connectApiKey", provider: "google", apiKey: "storage-capability-key" });
   assert.equal(purposes.length, 1);
-  assert.equal(purposes[0], `axo-cloud-provider-v1\0${f.accountId}\0google`);
+  const accountId = entry(await store.snapshot(), "google").accounts[0]!.accountId;
+  assert.equal(purposes[0], `axo-cloud-provider-v2\0${f.accountId}\0google\0${accountId}`);
   assert.equal(entry(await store.snapshot(), "google").connected, true);
   assert.deepEqual((await store.resolve("google"))?.credential, { kind: "apiKey", apiKey: "storage-capability-key" });
 });
@@ -165,6 +167,7 @@ test("an in-flight refresh cannot overwrite disconnect or a replacement key", as
   for (const replace of [false, true]) {
     const f = fixture();
     await f.login();
+    const oldAccountId = entry(await f.providers.snapshot()).accounts[0]!.accountId;
     f.tick(59 * 60_000);
     let entered!: () => void;
     const started = new Promise<void>(resolve => { entered = resolve; });
@@ -175,13 +178,20 @@ test("an in-flight refresh cannot overwrite disconnect or a replacement key", as
       entered(); await waiting;
       return json({ access_token: "old-renewed-access", refresh_token: "old-renewed-refresh", expires_in: 3600 });
     });
-    const pending = f.providers.resolve("openai");
+    const pending = f.providers.resolve("openai", oldAccountId);
     await started;
+    // Replacement is explicitly remove + add; linking a sibling must never overwrite an account.
+    await f.providers.request({ op: "disconnect", provider: "openai", accountId: oldAccountId });
     if (replace) await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "new-private-api-key" });
-    else await f.providers.request({ op: "disconnect", provider: "openai" });
     finish();
     assert.equal(await pending, null);
-    assert.equal((await f.providers.resolve("openai"))?.credential.kind ?? null, replace ? "apiKey" : null);
+    assert.equal(await f.providers.resolve("openai", oldAccountId), null);
+    const current = await f.providers.resolve("openai");
+    assert.equal(current?.credential.kind ?? null, replace ? "apiKey" : null);
+    if (replace) {
+      assert.notEqual(current?.accountId, oldAccountId);
+      assert.deepEqual(current?.credential, { kind: "apiKey", apiKey: "new-private-api-key" });
+    }
   }
 });
 
@@ -303,9 +313,10 @@ test("overlapping polls preserve the latest slow_down interval and recheck expir
   assert.equal(polls, 2, "expired flow never reaches the provider");
 });
 
-test("default write rechecks connection after an overlapping snapshot/disconnect", async () => {
+test("default write rechecks the selected account after an overlapping unseal/disconnect", { timeout: 10_000 }, async () => {
   const f = fixture();
   for (const provider of ["openai", "google"] as const) await f.providers.request({ op: "connectApiKey", provider, apiKey: `key-${provider}` });
+  const accountId = entry(await f.providers.snapshot()).accounts[0]!.accountId;
   const original = f.keys.unseal.bind(f.keys);
   let entered!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; });
@@ -313,14 +324,15 @@ test("default write rechecks connection after an overlapping snapshot/disconnect
   const waiting = new Promise<void>(resolve => { release = resolve; });
   let hold = true;
   f.keys.unseal = async (...args) => {
-    if (hold && args[0].endsWith("\u0000google")) { hold = false; entered(); await waiting; }
+    if (hold && args[0].endsWith(accountId)) { hold = false; entered(); await waiting; }
     return original(...args);
   };
   const pending = f.providers.request({ op: "setDefault", defaultModel: { provider: "openai", model: "gpt-5.4" } });
+  const rejected = assert.rejects(pending, /Connect/);
   await started;
-  await f.providers.request({ op: "disconnect", provider: "openai" });
+  await f.providers.request({ op: "disconnect", provider: "openai", accountId });
   release();
-  await assert.rejects(pending, /Connect/);
+  await rejected;
   assert.equal((await f.providers.snapshot()).defaultModel, null);
 });
 
@@ -416,8 +428,10 @@ test("OAuth Anthropic and xAI catalogs use their own bearer grants and wire form
     const saved = { kind: provider, accessToken: `${provider}-access`, refreshToken: "refresh", expiresAt: Date.now() + 3_600_000 };
     const sealed = await f.keys.seal(`axo-cloud-provider-v1\0${f.accountId}\0${provider}`, saved);
     f.sql.exec("INSERT INTO cloud_providers (id, generation, sealed, updated_at) VALUES (?, 1, ?, ?)", provider, sealed, Date.now());
+    // Migration runs once when the store starts, not on every account resolution.
+    const providers = new CloudProviders(f.deps);
     f.handle(async () => json({ data: [{ id: `${provider}-live`, display_name: "Current subscription model" }] }));
-    assert.deepEqual(entry(await f.providers.snapshot(), provider).models, [{ id: `${provider}-live`, label: "Current subscription model" }]);
+    assert.deepEqual(entry(await providers.snapshot(), provider).models, [{ id: `${provider}-live`, label: "Current subscription model" }]);
     const request = f.calls[0]!;
     assert.equal(request.headers.get("Authorization"), `Bearer ${provider}-access`);
     if (provider === "anthropic") {

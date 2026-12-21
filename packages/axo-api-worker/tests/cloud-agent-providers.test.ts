@@ -9,13 +9,13 @@ const schema = { $schema: "https://json-schema.org/draft/2020-12/schema", type: 
   properties: { city: { type: "string" } }, required: ["city"], additionalProperties: false };
 const tools = [{ name: "weather", description: "Get weather", inputSchema: schema }];
 const variants: { name: string; resolved: ResolvedCloudProvider; model: string }[] = [
-  { name: "Anthropic API key", resolved: { provider: "anthropic", baseUrl: "https://api.anthropic.com", credential: { kind: "apiKey", apiKey: secret } }, model: "claude-sonnet-4-6" },
-  { name: "Anthropic OAuth", resolved: { provider: "anthropic", baseUrl: "https://api.anthropic.com", credential: { kind: "anthropic", accessToken: secret, refreshToken: "refresh", expiresAt: 9999999999999 } }, model: "claude-sonnet-4-6" },
-  { name: "OpenAI API key", resolved: { provider: "openai", baseUrl: "https://api.openai.com/v1", credential: { kind: "apiKey", apiKey: secret } }, model: "gpt-5.4" },
-  { name: "OpenAI Codex OAuth", resolved: { provider: "openai", baseUrl: "https://chatgpt.com/backend-api/codex/responses", credential: { kind: "openai", accessToken: secret, refreshToken: "refresh", expiresAt: null, email: null, chatgptAccountId: "acct-test", plan: null } }, model: "gpt-5.3-codex" },
-  { name: "xAI API key", resolved: { provider: "xai", baseUrl: "https://api.x.ai/v1", credential: { kind: "apiKey", apiKey: secret } }, model: "grok-3-mini" },
-  { name: "xAI device OAuth", resolved: { provider: "xai", baseUrl: "https://api.x.ai/v1", credential: { kind: "xai", accessToken: secret, refreshToken: "refresh", expiresAt: 9999999999999 } }, model: "grok-3-mini" },
-  { name: "Gemini API key", resolved: { provider: "google", baseUrl: "https://generativelanguage.googleapis.com/v1beta", credential: { kind: "apiKey", apiKey: secret } }, model: "gemini-2.5-flash" },
+  { name: "Anthropic API key", resolved: { provider: "anthropic", accountId: "00000000-0000-4000-8000-000000000000", baseUrl: "https://api.anthropic.com", credential: { kind: "apiKey", apiKey: secret } }, model: "claude-sonnet-4-6" },
+  { name: "Anthropic OAuth", resolved: { provider: "anthropic", accountId: "00000000-0000-4000-8000-000000000001", baseUrl: "https://api.anthropic.com", credential: { kind: "anthropic", accessToken: secret, refreshToken: "refresh", expiresAt: 9999999999999 } }, model: "claude-sonnet-4-6" },
+  { name: "OpenAI API key", resolved: { provider: "openai", accountId: "00000000-0000-4000-8000-000000000002", baseUrl: "https://api.openai.com/v1", credential: { kind: "apiKey", apiKey: secret } }, model: "gpt-5.4" },
+  { name: "OpenAI Codex OAuth", resolved: { provider: "openai", accountId: "00000000-0000-4000-8000-000000000003", baseUrl: "https://chatgpt.com/backend-api/codex/responses", credential: { kind: "openai", accessToken: secret, refreshToken: "refresh", expiresAt: null, email: null, chatgptAccountId: "acct-test", plan: null } }, model: "gpt-5.3-codex" },
+  { name: "xAI API key", resolved: { provider: "xai", accountId: "00000000-0000-4000-8000-000000000004", baseUrl: "https://api.x.ai/v1", credential: { kind: "apiKey", apiKey: secret } }, model: "grok-3-mini" },
+  { name: "xAI device OAuth", resolved: { provider: "xai", accountId: "00000000-0000-4000-8000-000000000005", baseUrl: "https://api.x.ai/v1", credential: { kind: "xai", accessToken: secret, refreshToken: "refresh", expiresAt: 9999999999999 } }, model: "grok-3-mini" },
+  { name: "Gemini API key", resolved: { provider: "google", accountId: "00000000-0000-4000-8000-000000000006", baseUrl: "https://generativelanguage.googleapis.com/v1beta", credential: { kind: "apiKey", apiKey: secret } }, model: "gemini-2.5-flash" },
 ];
 const frame = (value: unknown) => `data: ${JSON.stringify(value)}\r\n\r\n`;
 const e = (type: string, fields: Record<string, unknown> = {}) => ({ type, ...fields });
@@ -220,6 +220,7 @@ for (const variant of variants) {
     const result = await f.run();
     assert.equal(result.stopReason, "error");
     assert.match(result.errorMessage!, /HTTP 401/);
+    assert.equal(result.statusCode, 401);
     assert.equal(JSON.stringify(f.snapshots).includes(secret), false);
   });
 
@@ -232,7 +233,7 @@ for (const variant of variants) {
 
   test(`${variant.name}: provider error events do not reflect bodies`, async () => {
     const provider = variant.resolved.provider;
-    const source = frame(provider === "anthropic" || provider === "openai" ? { type: "error", error: { message: secret } } : { error: { message: secret } });
+    const source = frame(provider === "anthropic" || provider === "openai" ? { type: "error", error: { code: 503, message: secret } } : { error: { code: 503, message: secret } });
     const result = await fixture(variant, source).run();
     assert.equal(result.stopReason, "error");
     assert.equal(JSON.stringify(result).includes(secret), false);
@@ -288,6 +289,15 @@ test("network exceptions are redacted", async () => {
   assert.equal(result.errorMessage, "Provider stream failed");
 });
 
+test("opaque SDK machine status is retained without its message or body", async () => {
+  const f = fixture();
+  f.input.fetcher = (async () => { throw { status: 503, message: secret, body: secret }; }) as typeof fetch;
+  const result = await f.run();
+  assert.equal(result.statusCode, 503);
+  assert.equal(result.stopReason, "error");
+  assert.equal(JSON.stringify(result).includes(secret), false);
+});
+
 test("malformed final tool arguments cannot become an executable toolUse", async () => {
   for (const variant of variants.filter(v => v.resolved.provider !== "google")) {
     const source = success(variant.resolved.provider).replaceAll('\\"Malmö\\"}', '\\"Malmö\\"');
@@ -303,6 +313,18 @@ test("model changes omit provider-native reasoning signatures", async () => {
     f.input.model += "-other";
     f.input.messages = [previous, { role: "toolResult", toolCallId: "call_1", toolName: "weather", content: "sunny" }];
     await f.run();
+    const body = JSON.stringify(f.requests[0]!.body);
+    for (const signature of ["sig-native", "opaque-reasoning", "thought-sig", "tool-sig"]) assert.equal(body.includes(signature), false);
+  }
+});
+
+test("account changes omit provider-native reasoning signatures even for the same physical model", async () => {
+  for (const variant of variants) {
+    const previous = await fixture(variant).run();
+    const f = fixture({ ...variant, resolved: { ...variant.resolved, accountId: crypto.randomUUID() } }, minimal(variant.resolved.provider));
+    f.input.messages = [previous, { role: "toolResult", toolCallId: "call_1", toolName: "weather", content: "sunny" }];
+    const result = await f.run();
+    assert.equal(result.accountId, f.input.resolved.accountId);
     const body = JSON.stringify(f.requests[0]!.body);
     for (const signature of ["sig-native", "opaque-reasoning", "thought-sig", "tool-sig"]) assert.equal(body.includes(signature), false);
   }

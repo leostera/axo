@@ -1,5 +1,5 @@
 import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
-import { appendText, array, argumentsJSON, eventJSON, number, object, previewArguments, ProviderStreamError, sameModel, string, updateTotal } from "./transport";
+import { appendText, array, argumentsJSON, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
 
 function replay(input: CloudCompletionInput): Wire[] {
   return [
@@ -33,7 +33,7 @@ export function xaiAdapter(input: CloudCompletionInput, message: CloudAssistantM
     },
     event(event) {
       const e = eventJSON(event);
-      if (e.error) throw new ProviderStreamError("xAI stream reported an error");
+      if (e.error) throw new ProviderStreamError("xAI stream reported an error", providerErrorStatus(e.error));
       if (e.usage) {
         const u = object(e.usage);
         message.usage.cacheRead = number(object(u.prompt_tokens_details).cached_tokens);
