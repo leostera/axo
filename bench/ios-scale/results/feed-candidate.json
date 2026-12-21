@@ -1,0 +1,129 @@
+{
+  "clock" : "ContinuousClock monotonic wall time",
+  "configuration" : "SwiftPM release",
+  "generatedAt" : "2026-12-21T17:32:38Z",
+  "notes" : [
+    "Baseline feed implementation is exactly 160878daf17f805683c6c9648c3b50f79fa40b9a, git blob ec685eccb4d83925e00f53ce0cd9c415a4b129b7.",
+    "Shared perf-ios-scale worktree includes other agents' uncommitted directory\/index\/UI changes; HEAD alone does not identify the tested tree. Feed and harness blobs identify this comparison.",
+    "Candidate is an uncommitted draft changing only the kept-row removal decision in ConversationFeed.keep; this benchmark is not a release-commit test.",
+    "DraftTextStore scheduling, atomic archive format, write-before-return behavior and credentials are unchanged and unmeasured.",
+    "Each point has exactly heldRows items: heldRows-1 recorded user messages and one live reply; this is NOT 10k account sessions or 1k projects.",
+    "Fixture creation, transcript parsing\/progress, initial feed population\/open, two warmups, assertions and JSON output are outside the timed region.",
+    "Each raw sample times one on-screen feed.update with ticks disabled and no UIKit callback, using ContinuousClock. Full feed rebuild is included, not only keep.",
+    "Release SwiftPM host-Mac microbenchmark; not iPhone frame latency, UI diffing, persistence durability or end-to-end throughput. Seven samples cannot establish production tail latency."
+  ],
+  "points" : [
+    {
+      "errors" : 0,
+      "heldRows" : 50,
+      "identityOrderAndLookupPreserved" : true,
+      "operation" : "unchangedUpdate",
+      "samplesMS" : [
+        0.16550000000000001,
+        0.16483300000000001,
+        0.16304099999999999,
+        0.16445899999999999,
+        0.16262499999999999,
+        0.16312499999999999,
+        0.16220899999999999
+      ],
+      "validatedUpdates" : 9
+    },
+    {
+      "errors" : 0,
+      "heldRows" : 50,
+      "identityOrderAndLookupPreserved" : true,
+      "operation" : "singleReplyUpdate",
+      "samplesMS" : [
+        0.16300000000000001,
+        0.16279099999999999,
+        0.15895799999999999,
+        0.15787499999999999,
+        0.15812499999999999,
+        0.157667,
+        0.158083
+      ],
+      "validatedUpdates" : 9
+    },
+    {
+      "errors" : 0,
+      "heldRows" : 1000,
+      "identityOrderAndLookupPreserved" : true,
+      "operation" : "unchangedUpdate",
+      "samplesMS" : [
+        3.2553339999999999,
+        3.3035000000000001,
+        3.6523750000000001,
+        3.2945000000000002,
+        3.3970419999999999,
+        3.512041,
+        3.3627919999999998
+      ],
+      "validatedUpdates" : 9
+    },
+    {
+      "errors" : 0,
+      "heldRows" : 1000,
+      "identityOrderAndLookupPreserved" : true,
+      "operation" : "singleReplyUpdate",
+      "samplesMS" : [
+        3.1724999999999999,
+        3.676542,
+        3.2570000000000001,
+        3.164167,
+        3.6245419999999999,
+        3.5339580000000002,
+        3.2039170000000001
+      ],
+      "validatedUpdates" : 9
+    },
+    {
+      "errors" : 0,
+      "heldRows" : 10000,
+      "identityOrderAndLookupPreserved" : true,
+      "operation" : "unchangedUpdate",
+      "samplesMS" : [
+        35.339416999999997,
+        35.286917000000003,
+        36.211125000000003,
+        37.090083,
+        35.218333999999999,
+        36.647500000000001,
+        34.517207999999997
+      ],
+      "validatedUpdates" : 9
+    },
+    {
+      "errors" : 0,
+      "heldRows" : 10000,
+      "identityOrderAndLookupPreserved" : true,
+      "operation" : "singleReplyUpdate",
+      "samplesMS" : [
+        35.705582999999997,
+        36.214624999999998,
+        36.575875000000003,
+        36.462249999999997,
+        36.322833000000003,
+        35.509334000000003,
+        35.411957999999998
+      ],
+      "validatedUpdates" : 9
+    }
+  ],
+  "provenance" : {
+    "activeProcessorCount" : 20,
+    "benchmarkSourceGitBlob" : "4c0389253ff2093cff4a0ccc6204b1c280b08d4f",
+    "dirty" : true,
+    "feedSourceGitBlob" : "44bd4de1a950a0311260e9c8105ecd719a34da05",
+    "headCommit" : "4e39a5ac4cde20894c507611829951d2c8e95004",
+    "loadBeforeRun" : "17:30  up 10 days,  2:25, 4 users, load averages: 84.08 38.42 33.06",
+    "machine" : "Mac13,2 \/ Apple M1 Ultra \/ arm64",
+    "operatingSystem" : "Version 26.5 (Build 25F71)",
+    "toolchain" : "swift-driver version: 1.148.6 Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)\nTarget: arm64-apple-macosx26.0"
+  },
+  "question" : "Does eliminating kept.contains identity scans reduce a 10k-held-row feed update without changing row identity, order or lookup?",
+  "repetitionsPerPoint" : 7,
+  "schemaVersion" : 1,
+  "variant" : "candidate",
+  "warmupsPerPoint" : 2
+}

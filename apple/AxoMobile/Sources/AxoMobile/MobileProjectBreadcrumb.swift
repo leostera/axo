@@ -58,7 +58,7 @@ struct MobileProjectBreadcrumb: View {
             Button("Coordinator", systemImage: "person.badge.key") { workbench.openCoordinator(project) }
               .disabled(lead || !workbench.canOpenCoordinator(project))
             Button("New session", systemImage: "square.and.pencil") { workbench.beginNewChat(in: project.id) }
-              .disabled(workbench.hosts.hosts.isEmpty)
+              .disabled(workbench.hosts.metadata.isEmpty)
             Button("Add sessions", systemImage: "plus") { editor = .add(project) }
           }
           ProjectSwitches(workbench: workbench, project: project)
@@ -83,9 +83,8 @@ private struct ProjectSwitches: View {
   let project: AccountProject
 
   var body: some View {
-    let recent = workbench.directoryEntries.lazy.filter {
-      $0.projectRef != project.coordinator && workbench.projects.project(of: $0.projectRef)?.id == project.id
-    }.prefix(12)
+    let recent = workbench.hosts.directory.entries(in: project.id, limit: 13)
+      .filter { $0.projectRef != project.coordinator }.prefix(12)
     if !recent.isEmpty {
       Section("Recent sessions") {
         ForEach(Array(recent), id: \.key) { entry in

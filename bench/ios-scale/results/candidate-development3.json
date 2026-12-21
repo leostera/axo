@@ -1,0 +1,81 @@
+{
+  "configuration" : "SwiftPM release; Swift 6.3.3; macOS 26",
+  "generatedAt" : "2026-12-21T17:42:20Z",
+  "hosts" : 4,
+  "implementationCommit" : "4e39a5ac4cde20894c507611829951d2c8e95004+working-tree",
+  "machine" : "Mac13,2 arm64",
+  "notes" : "Release SwiftPM model timings on host Mac, not iOS frame timings. Fixture generation excluded. UI virtualization requires simulator\/device profiling.",
+  "projects" : 1000,
+  "samplesMS" : {
+    "first_search_with_corpus_ingestion" : [
+      110.326375
+    ],
+    "hydration" : [
+      160.73958400000001
+    ],
+    "mark_seen_persistence" : [
+      1.234334,
+      1.084625,
+      1.0879589999999999,
+      1.0669169999999999,
+      0.96812500000000001
+    ],
+    "project_snapshot_ingestion" : [
+      60.215083
+    ],
+    "project_snapshot_update" : [
+      8.3552499999999998,
+      8.5557090000000002,
+      8.0677079999999997,
+      8.2752920000000003,
+      7.631958
+    ],
+    "project_workspace_50" : [
+      0.053207999999999998,
+      0.052415999999999997,
+      0.044916999999999999,
+      0.053166999999999999,
+      0.045707999999999999
+    ],
+    "row_snapshot_equality" : [
+      16.224665999999999,
+      16.129750000000001,
+      15.91375,
+      15.32925,
+      15.784209000000001
+    ],
+    "search" : [
+      19.690666,
+      21.587333000000001,
+      19.62275,
+      21.150292,
+      22.415292000000001
+    ],
+    "session_snapshot_ingestion" : [
+      100.48566700000001
+    ],
+    "sidebar_badges" : [
+      0.58999999999999997,
+      0.30045899999999998,
+      0.34958299999999998,
+      0.29062500000000002,
+      0.28787499999999999
+    ],
+    "single_project_index_update" : [
+      0.129083,
+      0.105417,
+      0.125833,
+      0.105042,
+      0.103875
+    ],
+    "single_session_tick" : [
+      0.21712500000000001,
+      0.055166,
+      0.059666999999999998,
+      0.058749999999999997,
+      0.057750000000000003
+    ]
+  },
+  "schemaVersion" : 1,
+  "sessions" : 10000
+}

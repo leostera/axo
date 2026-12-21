@@ -96,10 +96,6 @@ struct DirectoryStatus: View {
 }
 
 extension PhoneWorkbench {
-  var directoryEntries: [ChatMenuEntry] {
-    ChatMenu.recent(hosts: hosts.hosts, sessionsOf: sessions(of:))
-  }
-
   func updateProject(_ project: AccountProject, change: (inout AccountProject) -> Void) {
     guard let revision = projects.revision, var updated = projects.project(project.id) else { return }
     change(&updated)
@@ -141,14 +137,6 @@ struct ProjectMenu: View {
   }
 }
 
-private struct ProjectSummary {
-  var latest: ChatMenuEntry?
-  var count = 0
-  var working = 0
-  var waiting = 0
-  var activity: Date { latest.map { ChatMenu.activity($0.session) } ?? .distantPast }
-}
-
 private struct ProjectListView: View {
   enum Filter: String, CaseIterable { case active = "Active", pinned = "Pinned", archived = "Archived" }
   let workbench: PhoneWorkbench
@@ -157,45 +145,34 @@ private struct ProjectListView: View {
   @State private var query = ""
   @State private var filter = Filter.active
   @State private var byName = false
+  @State private var results = DirectorySearch.ProjectResults()
+  @State private var limit = 200
+  @State private var requestedQuery: String?
+  private struct SearchKey: Equatable {
+    let query: String
+    let revision: Int?
+    let activity: Int
+    let filter: Filter
+    let byName: Bool
+    let limit: Int
+  }
   @State private var editor: ProjectEdit?
 
-  private var summaries: [UUID: ProjectSummary] {
-    var result: [UUID: ProjectSummary] = [:]
-    for entry in workbench.directoryEntries {
-      guard let id = workbench.projects.project(of: entry.projectRef)?.id else { continue }
-      var value = result[id] ?? ProjectSummary()
-      if value.latest == nil { value.latest = entry }
-      value.count += 1
-      let state = workbench.activity(of: entry)
-      if state.working { value.working += 1 }
-      if state.needsAttention { value.waiting += 1 }
-      result[id] = value
-    }
-    return result
-  }
-
-  private func includes(_ project: AccountProject, in group: Filter) -> Bool {
+  private func count(_ group: Filter) -> Int {
     switch group {
-    case .active: !project.archived
-    case .pinned: project.pinned && !project.archived
-    case .archived: project.archived
+    case .active: results.active
+    case .pinned: results.pinned
+    case .archived: results.archived
     }
   }
 
   var body: some View {
-    let stats = summaries
-    let matches = SessionQuery(query).projects(in: workbench.projects.projects)
-    let rows = matches.filter { includes($0, in: filter) }.sorted { left, right in
-      let lhs = stats[left.id]?.activity ?? .distantPast
-      let rhs = stats[right.id]?.activity ?? .distantPast
-      if !byName && lhs != rhs { return lhs > rhs }
-      return left.name.localizedStandardCompare(right.name) == .orderedAscending
-    }
+    let rows = results.projects
     List {
       DirectoryStatus(workbench: workbench)
       Picker("Projects", selection: $filter) {
         ForEach(Filter.allCases, id: \.self) { group in
-          Text("\(group.rawValue) \(matches.count { includes($0, in: group) })").tag(group)
+          Text("\(group.rawValue) \(count(group))").tag(group)
         }
       }
       .pickerStyle(.segmented).listRowSeparator(.hidden)
@@ -207,8 +184,10 @@ private struct ProjectListView: View {
         }
       }
       ForEach(rows) { project in
-        projectRow(project, summary: stats[project.id] ?? ProjectSummary())
+        ProjectDirectoryRow(workbench: workbench, project: project, summary: workbench.hosts.directory.summary(project.id),
+                            inspect: inspect, open: open, edit: { editor = $0 })
       }
+      if results.total > rows.count { Button("Load more projects") { limit += 200 } }
     }
     .listStyle(.plain)
     .navigationTitle("Projects")
@@ -216,6 +195,21 @@ private struct ProjectListView: View {
     .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search projects")
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     .refreshable { await workbench.refreshProjects() }
+    .onChange(of: query) { limit = 200 }
+    .onChange(of: filter) { limit = 200 }
+    .task(id: SearchKey(query: query, revision: workbench.projects.revision,
+                       activity: byName ? 0 : workbench.hosts.directory.projectActivityRevision,
+                       filter: filter, byName: byName, limit: limit)) {
+      let debounce = requestedQuery != query
+      requestedQuery = query
+      do {
+        if debounce && !query.isEmpty { try await Task.sleep(for: .milliseconds(120)) }
+        let found = try await workbench.hosts.directory.projectSearchResults(query,
+          archived: filter == .archived, pinned: filter == .pinned, byName: byName, limit: limit)
+        try Task.checkCancellation()
+        results = found
+      } catch is CancellationError { return } catch { results = .init() }
+    }
     .toolbar {
       ToolbarItem(placement: .topBarLeading) {
         Menu {
@@ -239,56 +233,5 @@ private struct ProjectListView: View {
     }
   }
 
-  private func projectRow(_ project: AccountProject, summary: ProjectSummary) -> some View {
-    HStack(spacing: 12) {
-      Button {
-        if !workbench.canOpenCoordinator(project) { inspect(project.id) }
-        else { workbench.openCoordinator(project); open() }
-      } label: {
-        HStack(alignment: .top, spacing: 12) {
-          Image(systemName: project.icon.symbol).foregroundStyle(project.icon.color).frame(width: 20)
-          VStack(alignment: .leading, spacing: 4) {
-            HStack {
-              Text(project.name).font(.body.weight(.medium)).lineLimit(1)
-              if project.pinned && !project.archived { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
-              Spacer(minLength: 0)
-              if summary.latest != nil {
-                Text(ChatMenu.age(of: summary.activity, now: .now)).font(.caption).foregroundStyle(.secondary)
-              }
-            }
-            if let latest = summary.latest {
-              VStack(alignment: .leading, spacing: 2) {
-                Text(latest.session.displayName).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                SessionDetails(session: latest.session)
-              }
-            }
-            HStack(spacing: 10) {
-              Text("\(summary.count) \(summary.count == 1 ? "session" : "sessions")")
-              if summary.working > 0 { Text("\(summary.working) working").foregroundStyle(.blue) }
-              if summary.waiting > 0 { Text("\(summary.waiting) waiting").foregroundStyle(.red) }
-            }.font(.caption).foregroundStyle(.secondary)
-          }
-        }.contentShape(Rectangle())
-      }
-      .accessibilityHint(workbench.canOpenCoordinator(project) ? "Open coordinator" : "Show sessions")
-      .accessibilityIdentifier("project-row")
-      Button { inspect(project.id) } label: {
-        Image(systemName: "list.bullet").frame(width: 44, height: 44).contentShape(Rectangle())
-      }
-      .accessibilityLabel("Sessions in \(project.name)")
-    }
-    .buttonStyle(.plain)
-    .contextMenu {
-      Button("View sessions", systemImage: "list.bullet") { inspect(project.id) }
-      ProjectMenu(workbench: workbench, project: project) { editor = $0 }
-    }
-    .swipeActions(allowsFullSwipe: false) {
-      Button("Sessions", systemImage: "list.bullet") { inspect(project.id) }.tint(.blue)
-      if !project.archived {
-        Button(project.pinned ? "Unpin" : "Pin", systemImage: project.pinned ? "pin.slash" : "pin") {
-          workbench.updateProject(project) { $0.pinned.toggle() }
-        }.tint(.orange)
-      }
-    }
-  }
+
 }

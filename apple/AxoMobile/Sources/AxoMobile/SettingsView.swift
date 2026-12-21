@@ -67,8 +67,8 @@ struct SettingsView: View {
     switch page {
     case .account: return accountName
     case .machines:
-      let online = hosts.hosts.filter { $0.status == .online }.count
-      return hosts.hosts.isEmpty ? "" : "\(online) of \(hosts.hosts.count) online"
+      let online = hosts.metadata.filter { $0.status == .online }.count
+      return hosts.metadata.isEmpty ? "" : "\(online) of \(hosts.metadata.count) online"
     case .apps:
       guard apps.phase == .loaded else { return "" }
       let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
@@ -285,19 +285,19 @@ private struct MachinesSettings: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
-        if workbench.hosts.hosts.isEmpty {
+        if workbench.hosts.metadata.isEmpty {
           switch workbench.hosts.phase {
           case .idle, .loading: ProgressView("Loading machines…")
           case .failed(let reason): Text(reason).foregroundStyle(.secondary)
           case .loaded: Text("Pair a machine to start a session.").foregroundStyle(.secondary)
           }
         }
-        ForEach(workbench.hosts.hosts, id: \.hostId) { host in
+        ForEach(workbench.hosts.metadata, id: \.hostId) { host in
           machineRow(host)
         }
         Divider()
         Button(action: pair) {
-          Label(HostPresentation.collectionName(workbench.hosts.hosts) == "Macs" ? "Pair a Mac" : "Pair a host",
+          Label(HostPresentation.collectionName(workbench.hosts.metadata) == "Macs" ? "Pair a Mac" : "Pair a host",
             systemImage: "plus")
             .font(.body.weight(.medium))
             .frame(minHeight: 44)
@@ -332,7 +332,7 @@ private struct MachinesSettings: View {
   private func machineRow(_ host: RemoteHost) -> some View {
     let online = host.status == .online
     let current = workbench.selection?.host == host.hostId
-    let count = workbench.sessions(of: host).filter { $0.hasAgent != false }.count
+    let count = workbench.hosts.directory.sessionCount(on: host.hostId)
     let sessions = count == 1 ? "1 session" : "\(count) sessions"
     let seen = (try? Date(host.lastSeenAt, strategy: .iso8601)).map {
       "Last seen " + $0.formatted(.relative(presentation: .named))

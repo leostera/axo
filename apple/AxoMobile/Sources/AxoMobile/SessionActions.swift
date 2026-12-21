@@ -66,7 +66,7 @@ struct SessionActionSheet: View {
               Text(entry.host.label).font(.subheadline).foregroundStyle(.secondary)
             }
             if action.kind == .fork {
-              let choices = workbench.hosts.hosts.filter { $0.hostId != entry.host.hostId && $0.status == .online }
+              let choices = workbench.hosts.metadata.filter { $0.hostId != entry.host.hostId && $0.status == .online }
               Section("Fork on another machine") {
                 ForEach(choices, id: \.hostId) { host in
                   Button(host.label) {

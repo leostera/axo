@@ -6,6 +6,15 @@ public struct ChatMenuEntry: Equatable, Sendable {
   public let host: RemoteHost
   public let session: RemoteSession
 
+  public init(host: RemoteHost, session: RemoteSession) {
+    // A row carries host metadata, never the full directory. Synthesized equality must be
+    // O(row size), not O(sessions on host) for every row SwiftUI diffs.
+    self.host = RemoteHost(hostId: host.hostId, hostGeneration: host.hostGeneration, label: host.label,
+      hostKind: host.hostKind, model: host.model, status: host.status, stale: host.stale,
+      lastSeenAt: host.lastSeenAt, sessions: [])
+    self.session = session
+  }
+
   /// A chat's identity in the menu: a session id is only unique on its Mac.
   public struct Key: Hashable, Sendable {
     public let host: UUID
@@ -50,10 +59,11 @@ public enum ChatMenu {
   /// Every chat on every Mac, the most recently active first: the menu's recent list. Bare
   /// terminals have no chat in them and are not listed.
   public static func recent(hosts: [RemoteHost], sessionsOf: (RemoteHost) -> [RemoteSession]) -> [ChatMenuEntry] {
+    // Parse legacy ISO timestamps once per ingestion, never inside a sort comparator.
     hosts.flatMap { host in
       sessionsOf(host).filter { $0.hasAgent != false }.map { ChatMenuEntry(host: host, session: $0) }
-    }
-    .sorted(by: isMoreRecent)
+    }.map { (entry: $0, order: SessionDirectory.Order($0)) }
+      .sorted { $0.order < $1.order }.map(\.entry)
   }
 
   /// `live` in the order `held` remembers, so rows don't move while the person is looking at the

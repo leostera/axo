@@ -39,19 +39,45 @@ extension AccountProject {
 @Observable @MainActor
 public final class MobileProjects {
   public private(set) var projects: [AccountProject] = []
+  public private(set) var pinnedProjects: [AccountProject] = []
+  @ObservationIgnored weak var directory: SessionDirectory?
   public private(set) var revision: Int?
   public private(set) var saving = false
   public private(set) var error: String?
-  private var membership: [ProjectSession: UUID] = [:]
-  private var byID: [UUID: AccountProject] = [:]
+  @ObservationIgnored private var membership: [ProjectSession: UUID] = [:]
+  @ObservationIgnored private var byID: [UUID: AccountProject] = [:]
+  @ObservationIgnored private var byName: [String: Set<UUID>] = [:]
+  @ObservationIgnored private let snapshotIndex = ProjectSnapshotIndex()
+  @ObservationIgnored private var snapshotWarmup: Task<Void, Never>?
+  @ObservationIgnored private let pinnedIndex = DirectoryOrder<ProjectNameOrder>()
+  @ObservationIgnored private(set) var lastSnapshotApplyDuration: Duration = .zero
+  private struct ProjectNameOrder: Comparable {
+    let name: String
+    let id: UUID
+    init(_ project: AccountProject) { name = project.name; id = project.id }
+    static func < (a: Self, b: Self) -> Bool {
+      let order = a.name.localizedStandardCompare(b.name)
+      return order == .orderedSame ? a.id.uuidString < b.id.uuidString : order == .orderedAscending
+    }
+  }
   private var latestRead = UUID()
   // Filing may complete before the account's host listing includes the new chat.
   fileprivate var latestCoordinator: (ref: ProjectSession, created: ContinuousClock.Instant)?
 
   public init() {}
-  public func project(_ id: UUID) -> AccountProject? { byID[id] }
-  public func project(of ref: ProjectSession) -> AccountProject? { membership[ref].flatMap { byID[$0] } }
+  public func project(_ id: UUID) -> AccountProject? { _ = revision; return byID[id] }
+  public func nameIsTaken(_ name: String, except id: UUID) -> Bool {
+    _ = revision
+    guard let ids = byName[name.lowercased()] else { return false }
+    return ids.count > 1 || !ids.contains(id)
+  }
+  public func movable(_ selection: Set<ProjectSession>, directory: SessionDirectory) -> [ProjectSession] {
+    guard revision != nil else { return [] }
+    return selection.filter { directory.entry($0) != nil && project(of: $0)?.coordinator != $0 }
+  }
+  public func project(of ref: ProjectSession) -> AccountProject? { _ = revision; return membership[ref].flatMap { byID[$0] } }
   public func draftProject(for selection: PhoneWorkbench.Selection) -> AccountProject? {
+    _ = revision
     guard let id = selection.projectID, let project = byID[id], !project.archived else { return nil }
     return project
   }
@@ -73,17 +99,52 @@ public final class MobileProjects {
     }
   }
 
+  /// Synchronous cold ingestion for previews/tests. Network responses use the actor below.
   func receive(_ snapshot: ProjectSnapshot) {
     guard snapshot.revision > (revision ?? -1) else { return }
-    var index = [ProjectSession: UUID]()
-    var records = [UUID: AccountProject]()
-    for project in snapshot.projects {
-      records[project.id] = project
-      for ref in project.sessions { index[ref] = project.id }
+    apply(ProjectSnapshotChanges(snapshot, previous: byID, baseRevision: revision))
+    let index = snapshotIndex
+    snapshotWarmup = Task { _ = await index.prepare(snapshot) }
+  }
+
+  func receiveInBackground(_ snapshot: ProjectSnapshot) async {
+    await snapshotWarmup?.value
+    guard let changes = await snapshotIndex.prepare(snapshot) else { return }
+    let start = ContinuousClock.now
+    apply(changes)
+    lastSnapshotApplyDuration = start.duration(to: .now)
+  }
+
+  func apply(_ changes: ProjectSnapshotChanges) {
+    let snapshot = changes.snapshot
+    guard snapshot.revision > (revision ?? -1) else { return }
+    // Concurrent refreshes can resume out of order. A delta whose base was never installed
+    // must be reconciled against the actually installed state, never applied blindly.
+    guard changes.baseRevision == revision else { receive(snapshot); return }
+    let initial = revision == nil
+    let affected = changes.removed + changes.changed.map(\.id)
+    for id in affected {
+      guard let old = byID[id] else { continue }
+      for ref in old.sessions where membership[ref] == id { membership[ref] = nil }
+      let name = old.name.lowercased()
+      byName[name]?.remove(id)
+      if byName[name]?.isEmpty == true { byName[name] = nil }
+      if old.pinned && !old.archived { pinnedIndex.remove(ProjectNameOrder(old)) }
+      byID[id] = nil
     }
-    membership = index
-    byID = records
-    projects = snapshot.projects
+    for project in changes.changed {
+      byID[project.id] = project
+      for ref in project.sessions { membership[ref] = project.id }
+      byName[project.name.lowercased(), default: []].insert(project.id)
+      if project.pinned && !project.archived { pinnedIndex.insert(ProjectNameOrder(project)) }
+    }
+    if initial || !affected.isEmpty {
+      projects = snapshot.projects
+      // The sidebar is a projection, not the complete project directory.
+      pinnedProjects = pinnedIndex.window(limit: 200).compactMap { byID[$0.id] }
+      if initial { directory?.setProjects(snapshot.projects) }
+      else { directory?.applyProjects(changed: changes.changed, removed: changes.removed) }
+    }
     revision = snapshot.revision
   }
 
@@ -94,7 +155,7 @@ public final class MobileProjects {
       let snapshot = try await feed.projects(.list)
       guard !Task.isCancelled else { return }
       let initial = revision == nil
-      receive(snapshot)
+      await receiveInBackground(snapshot)
       if !saving, initial || read == latestRead { error = nil }
     } catch {
       // An overlapping pull may have been dismissed. Never hide the standalone
@@ -113,7 +174,7 @@ public final class MobileProjects {
     var retries = 0
     while true {
       do {
-        receive(try await feed.projects(request))
+        await receiveInBackground(try await feed.projects(request))
         return true
       } catch AxoClientError.serverRejected(let code, let message) {
         if code == -32010 && filing && retries < 4 {
@@ -157,9 +218,9 @@ public final class MobileProjects {
 extension PhoneWorkbench {
   public func canOpenCoordinator(_ project: AccountProject) -> Bool {
     guard let actual = projects.project(project.id), !actual.archived else { return false }
-    guard let ref = actual.coordinator else { return !hosts.hosts.isEmpty }
-    guard let host = hosts.hosts.first(where: { $0.hostId == ref.hostId }) else { return false }
-    if let session = sessions(of: host).first(where: { $0.sessionId == ref.sessionId }) { return session.hasAgent != false }
+    guard let ref = actual.coordinator else { return !hosts.metadata.isEmpty }
+    guard hosts.host(ref.hostId) != nil else { return false }
+    if let session = session(ref.sessionId, on: ref.hostId) { return session.hasAgent != false }
     guard let latest = projects.latestCoordinator, latest.ref == ref else { return false }
     return latest.created.duration(to: .now) < .seconds(30)
   }
@@ -168,7 +229,7 @@ extension PhoneWorkbench {
     guard let actual = projects.project(project.id), canOpenCoordinator(actual) else { return }
     if let ref = actual.coordinator {
       select(host: ref.hostId, session: ref.sessionId)
-    } else if let host = newChatHost ?? hosts.hosts.first {
+    } else if let host = newChatHost ?? hosts.metadata.first {
       select(host: host.hostId, session: nil, projectID: actual.id, coordinator: true)
     }
   }

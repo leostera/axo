@@ -2,17 +2,25 @@ import AxoMobileModel
 import AxoProtocol
 import SwiftUI
 
-struct DirectorySessionTitle: View {
+struct DirectorySessionTitle: View, Equatable {
   let entry: ChatMenuEntry
-  let project: AccountProject?
-  var unread = false
+  let projectName: String?
+  let coordinator: Bool
+  let unread: Bool
+
+  init(entry: ChatMenuEntry, project: AccountProject?, unread: Bool = false) {
+    self.entry = entry
+    projectName = project?.name
+    coordinator = project?.coordinator == entry.projectRef
+    self.unread = unread
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(entry.session.displayName).font(.callout.weight(unread ? .semibold : .regular)).lineLimit(1)
       SessionDetails(session: entry.session)
-      let role = project?.coordinator == entry.projectRef ? "Coordinator" : nil
-      Text([role, project?.name, entry.session.folderName, entry.host.label].compactMap { $0 }.joined(separator: " · "))
+      let role = coordinator ? "Coordinator" : nil
+      Text([role, projectName, entry.session.folderName, entry.host.label].compactMap { $0 }.joined(separator: " · "))
         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -56,6 +64,9 @@ struct MobileSessionDirectory: View {
   @Environment(\.openProjectUsage) private var usage
   @State private var filters = SessionFilters()
   @State private var query = ""
+  @State private var matches: [ChatMenuEntry] = []
+  @State private var limit = 200
+  @State private var requestedQuery: String?
   private enum Mode { case browse, move, chooseCoordinator }
   @State private var mode = Mode.browse
   private var selecting: Bool { mode == .move }
@@ -69,52 +80,63 @@ struct MobileSessionDirectory: View {
       workbench.selection != PhoneWorkbench.Selection(host: entry.host.hostId, session: entry.session.sessionId)
   }
 
-  private func includes(_ entry: ChatMenuEntry) -> Bool {
-    if let host = filters.host, host != entry.host.hostId { return false }
-    switch filters.harness {
-    case .all: break
-    case .unknown: if entry.session.agent != nil { return false }
-    case .agent(let agent): if entry.session.agent != agent { return false }
-    }
-    if let id = project?.id ?? filters.projectID, workbench.projects.project(of: entry.projectRef)?.id != id { return false }
-    if filters.scope == .all && filters.state == .all { return true }
-    let state = workbench.activity(of: entry)
-    switch filters.scope {
-    case .all: break
-    case .pinned: if !prefs.pins.contains(entry.session.sessionId) { return false }
-    case .unread: if !unseen(entry) { return false }
-    case .active, .earlier:
-      let group = ChatGrouping.group(of: entry, pins: prefs.pins, seen: prefs.seen,
-        now: Int64(Date.now.timeIntervalSince1970), settings: prefs.settings,
-        asking: state.needsAttention ? [entry.key] : [], keepingActive: state.working ? entry.key : nil)
-      if group != (filters.scope == .active ? .active : .earlier) { return false }
-    }
-    switch filters.state {
-    case .all: return true
-    case .working: return state.working
-    case .waiting: return state.needsAttention
-    case .ready: return entry.host.status == .online && entry.session.status == .ready && !state.working && !state.needsAttention
-    case .starting: return entry.host.status == .online && entry.session.status == .starting
-    case .stopped: return state.stopped
-    case .offline: return entry.host.status == .offline
-    case .unknown: return entry.session.status == nil && !state.working && !state.needsAttention
-    }
-  }
-
   private var showStandalone: Bool {
     project == nil && filters.membership == .standalone
       && (workbench.projects.revision != nil || workbench.projects.error == nil)
   }
 
-  private var matches: [ChatMenuEntry] {
-    let matches = SessionQuery(query).matches(
-      in: workbench.directoryEntries.filter(includes), projectsLoaded: workbench.projects.revision != nil,
-      standalone: showStandalone, project: workbench.projects.project(of:))
-    switch filters.order {
-    case .activity: return matches
-    case .created: return matches.sorted { ($0.session.createdAt ?? 0) > ($1.session.createdAt ?? 0) }
-    case .name: return matches.sorted { $0.session.displayName.localizedStandardCompare($1.session.displayName) == .orderedAscending }
+  private struct SearchKey: Equatable {
+    let query: String
+    let filters: SessionFilters
+    let project: UUID?
+    let revision: Int
+    let projects: Int?
+    let limit: Int
+    let seen: ChatSeen
+    let pins: ChatPins
+  }
+
+  private var searchKey: SearchKey {
+    let id = project?.id ?? filters.projectID
+    return SearchKey(query: query, filters: filters, project: id,
+      revision: id.map { workbench.hosts.directory.summary($0).revision } ?? workbench.hosts.directory.revision,
+      projects: workbench.projects.revision, limit: limit, seen: prefs.seen, pins: prefs.pins)
+  }
+
+  private var searchOptions: DirectorySearch.Options {
+    var options = DirectorySearch.Options()
+    options.host = filters.host
+    switch filters.harness {
+    case .all: break
+    case .unknown: options.unknownAgent = true
+    case .agent(let agent): options.agent = agent
     }
+    switch filters.state {
+    case .all: options.state = .all
+    case .working: options.state = .working
+    case .waiting: options.state = .waiting
+    case .ready: options.state = .ready
+    case .starting: options.state = .starting
+    case .stopped: options.state = .stopped
+    case .offline: options.state = .offline
+    case .unknown: options.state = .unknown
+    }
+    switch filters.scope {
+    case .all: options.scope = .all
+    case .pinned: options.scope = .pinned
+    case .active: options.scope = .active
+    case .earlier: options.scope = .earlier
+    case .unread: options.scope = .unread
+    }
+    switch filters.order {
+    case .activity: options.order = .activity
+    case .created: options.order = .created
+    case .name: options.order = .name
+    }
+    options.pins = prefs.pins; options.seen = prefs.seen
+    options.now = Int64(Date.now.timeIntervalSince1970)
+    options.activeWindow = prefs.settings.activeWindow
+    return options
   }
 
   var body: some View {
@@ -135,6 +157,7 @@ struct MobileSessionDirectory: View {
         ForEach(rows, id: \.key) { entry in
           row(entry)
         }
+        if rows.count == limit { Button("Load more sessions") { limit += 200 } }
       } header: { listHeader(rows) }
     }
     .listStyle(.plain)
@@ -142,6 +165,26 @@ struct MobileSessionDirectory: View {
     .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions or project:spock")
     .autocorrectionDisabled().textInputAutocapitalization(.never)
     .refreshable { await workbench.refresh() }
+    .onChange(of: query) { limit = 200 }
+    .onChange(of: filters) { limit = 200 }
+    .task(id: searchKey) {
+      let debounce = requestedQuery != query
+      requestedQuery = query
+      let id = project?.id ?? filters.projectID
+      if workbench.projects.revision == nil && (showStandalone || SessionQuery(query).hasProjectFilter) { matches = []; return }
+      if query.isEmpty && filters.scope == .all && filters.state == .all && filters.harness == .all
+        && filters.host == nil && filters.order == .activity {
+        matches = workbench.hosts.directory.entries(in: id, limit: limit, standaloneOnly: showStandalone)
+        return
+      }
+      do {
+        if debounce && !query.isEmpty { try await Task.sleep(for: .milliseconds(120)) }
+        let found = try await workbench.hosts.directory.searchResults(query, limit: limit, project: id,
+          standalone: showStandalone, options: searchOptions)
+        try Task.checkCancellation()
+        matches = found
+      } catch is CancellationError { return } catch { matches = [] }
+    }
     .toolbar {
       if let project {
         ToolbarItem(placement: .topBarTrailing) {
@@ -189,7 +232,7 @@ struct MobileSessionDirectory: View {
     }
     Picker("Computer", selection: $filters.host) {
       Text("All computers").tag(nil as UUID?)
-      ForEach(workbench.hosts.hosts, id: \.hostId) { host in Text(host.label).tag(Optional(host.hostId)) }
+      ForEach(workbench.hosts.metadata, id: \.hostId) { host in Text(host.label).tag(Optional(host.hostId)) }
     }
     Picker("Harness", selection: $filters.harness) {
       Text("All harnesses").tag(DirectoryHarness.all)
@@ -228,7 +271,7 @@ struct MobileSessionDirectory: View {
         Button("New session", systemImage: "square.and.pencil") {
           workbench.beginNewChat(in: project.id)
           open()
-        }.labelStyle(.iconOnly).disabled(workbench.hosts.hosts.isEmpty)
+        }.labelStyle(.iconOnly).disabled(workbench.hosts.metadata.isEmpty)
         Button("Add sessions", systemImage: "plus") { editor = .add(project) }.labelStyle(.iconOnly)
         Menu {
           ProjectMenu(workbench: workbench, project: project) { editor = $0 }
@@ -326,7 +369,7 @@ struct MobileSessionDirectory: View {
           Image(systemName: checked ? "checkmark.circle.fill" : "circle")
             .foregroundStyle(checked ? Color.blue : .secondary)
         }
-        DirectorySessionTitle(entry: entry, project: owner, unread: unread)
+        DirectorySessionTitle(entry: entry, project: owner, unread: unread).equatable()
         if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
         if state.working || unread || state.needsAttention || state.stopped {
           SessionMarker(busy: state.working, needs: state.needsAttention, unread: unread, stopped: state.stopped)
@@ -367,7 +410,7 @@ struct MobileSessionDirectory: View {
       owner.coordinator != entry.projectRef, !workbench.projects.saving else { return }
     var message = "Use “\(entry.session.displayName)” on \(entry.host.label) to coordinate \(owner.name)?"
     if let current = owner.coordinator {
-      let name = workbench.directoryEntries.first { $0.projectRef == current }?.session.displayName
+      let name = workbench.hosts.directory.entry(current)?.session.displayName
       let previous = name.map { "“\($0)”" } ?? "The previous coordinator"
       message += " \(previous) stays in the project. Both sessions keep their history."
     }

@@ -118,7 +118,7 @@ let package = Package(
     ),
     .target(
       name: "AxoMobileModel",
-      dependencies: ["AxoSearch", "AxoClient", "AxoProtocol"],
+      dependencies: ["AxoSearch", "AxoClient", "AxoProtocol", .product(name: "FuzzyMatch", package: "FuzzyMatch")],
       path: "AxoMobile/Sources/AxoMobileModel",
       swiftSettings: swift5
     ),

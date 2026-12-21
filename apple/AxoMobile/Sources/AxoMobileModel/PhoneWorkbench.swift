@@ -214,7 +214,7 @@ public final class PhoneWorkbench {
 
   public func modelChoice(for destination: Selection) -> DraftModelChoice? {
     if destination.session != nil { return initialModels[destination] }
-    guard let host = hosts.hosts.first(where: { $0.hostId == destination.host }) else { return nil }
+    guard let host = hosts.host(destination.host) else { return nil }
     return draftModels[CatalogScope(host: host.reference, agent: newChatAgent)]
   }
 
@@ -245,6 +245,7 @@ public final class PhoneWorkbench {
     nextExpiry?.cancel()
     let now = Date().timeIntervalSince1970 * 1_000
     pendingQuestions = questions.filter { Double($0.elicitation.expiresAt) > now }
+    hosts.directory.setAsking(Set(pendingQuestions.map { ProjectSession(hostId: $0.hostID, sessionId: $0.elicitation.sessionId) }))
     guard let end = pendingQuestions.map({ $0.elicitation.expiresAt }).min() else { return }
     nextExpiry = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(max(1, Double(end) - now))) } catch { return }
@@ -319,6 +320,7 @@ public final class PhoneWorkbench {
   ) {
     self.uploadAsset = uploadAsset
     self.hosts = hosts
+    projects.directory = hosts.directory
     self.feed = feed
     self.account = account
     self.startsWithAssistant = startsWithAssistant
@@ -432,8 +434,8 @@ public final class PhoneWorkbench {
           protectedInteractions.remove(destination)
         }
       }
+      if current?.reference.hostId == host { current?.sessionsChanged(changed) }
       hosts.update(sessions: changed, of: host)
-      listingChanged()
     case .records(let id, let epoch, let records, let cursor):
       if let current, current.holds(id) {
         current.receive(records: records, epoch: epoch, cursor: cursor, in: id)
@@ -541,7 +543,7 @@ public final class PhoneWorkbench {
   /// afresh, and a Mac that left the account closes.
   private func listingChanged() {
     guard let current, let selection else { return }
-    guard let listed = hosts.hosts.first(where: { $0.hostId == current.reference.hostId }) else {
+    guard let listed = hosts.host(current.reference.hostId) else {
       if hosts.phase == .loaded { close() }
       return
     }
@@ -778,7 +780,7 @@ public final class PhoneWorkbench {
 
   /// Goes to a blank new chat on the open Mac (or the first online one). Nothing is created.
   public func beginNewChat(in projectID: UUID? = nil) {
-    guard let host = newChatHost ?? hosts.hosts.first else { return }
+    guard let host = newChatHost ?? hosts.metadata.first else { return }
     select(host: host.hostId, session: nil, projectID: projectID)
   }
 
@@ -795,8 +797,8 @@ public final class PhoneWorkbench {
     guard let token = try? await account.tokens.sessionToken(), token.accountID == route.accountID,
       let session = SessionID(rawValue: route.sessionID.uuidString.lowercased()) else { return false }
     func destinationExists() -> Bool {
-      guard let host = hosts.hosts.first(where: { $0.hostId == route.hostID }) else { return false }
-      return sessions(of: host).contains { $0.sessionId == session }
+      guard let host = hosts.host(route.hostID) else { return false }
+      return self.session(session, on: host.hostId) != nil
     }
     if !destinationExists() { await refresh() }
     guard account.credentialRevision == revision, destinationExists() else { return false }
@@ -806,10 +808,11 @@ public final class PhoneWorkbench {
 
   public func select(host hostID: UUID, session: SessionID?, projectID: UUID? = nil, coordinator: Bool = false, assistant: Bool = false) {
     if session != nil || selection?.host != hostID { cancelAgentDiscovery() }
-    guard let remote = hosts.hosts.first(where: { $0.hostId == hostID }) else { return }
+    guard let remote = hosts.host(hostID) else { return }
     if current?.reference.hostId != hostID {
       current?.stop()
       let workbench = makeWorkbench(remote)
+      workbench.bind(to: hosts)
       workbench.link = link
       current = workbench
     }
@@ -822,14 +825,14 @@ public final class PhoneWorkbench {
 
   /// Whether the person can choose the Mac the open chat starts on: it is a new chat, and there is
   /// more than one Mac to choose from.
-  public var canChooseHost: Bool { isDrafting && !isAssistant && hosts.hosts.count > 1 }
+  public var canChooseHost: Bool { isDrafting && !isAssistant && hosts.metadata.count > 1 }
 
   /// The Mac a new chat starts on, chosen by the message box: what is typed comes along, and the
   /// chat starts in that Mac's home folder. Only a new chat
   /// can move, and only to another Mac of the account that is online.
   public func chooseHost(_ hostID: UUID, voice: VoicePrompt? = nil) {
     guard !isAssistant, let draft = selection, draft.session == nil, draft.host != hostID,
-      hosts.hosts.contains(where: { $0.hostId == hostID && $0.status == .online })
+      hosts.host(hostID)?.status == .online
     else { return }
     let destination = Selection(host: hostID, session: nil, projectID: draft.projectID, coordinator: draft.coordinator == true)
     voice?.retargetNewChat(from: draft, to: destination)
@@ -847,11 +850,12 @@ public final class PhoneWorkbench {
 
   /// Freeze the cloud listing the person is about to confirm, not any subsequently arriving turn.
   public func performSessionAction(_ entry: ChatMenuEntry, archive: Bool) async -> String? {
-    guard link == .connected, let host = hosts.hosts.first(where: { $0.reference == entry.host.reference }),
-      host.status == .online, sessions(of: host).contains(where: { $0.sessionId == entry.session.sessionId }) else {
+    guard link == .connected, let host = hosts.host(entry.host.hostId), host.reference == entry.host.reference,
+      host.status == .online, session(entry.session.sessionId, on: host.hostId) != nil else {
       return "This session is no longer available."
     }
     let target = current.flatMap { $0.reference == host.reference ? $0 : nil } ?? makeWorkbench(host)
+    target.bind(to: hosts)
     target.link = link
     if archive {
       guard projects.project(of: entry.projectRef)?.coordinator != entry.projectRef else {
@@ -870,7 +874,7 @@ public final class PhoneWorkbench {
 
   public func forkSnapshot() throws -> SessionForkSnapshot {
     guard let selection, let id = selection.session,
-      let source = hosts.hosts.first(where: { $0.hostId == selection.host })?.sessions.first(where: { $0.sessionId == id })
+      let source = session(id, on: selection.host)
     else { throw SessionForkError.selectionChanged }
     return try SessionForkSnapshot(source)
   }
@@ -897,7 +901,7 @@ public final class PhoneWorkbench {
     guard selection == Selection(host: snapshot.hostID, session: snapshot.sessionID) else {
       throw SessionForkError.selectionChanged
     }
-    guard target.hostId != snapshot.hostID, hosts.hosts.contains(where: { $0.reference == target && $0.status == .online }) else {
+    guard target.hostId != snapshot.hostID, hosts.host(target.hostId).map({ $0.reference == target && $0.status == .online }) == true else {
       throw SessionForkError.destinationUnavailable
     }
   }
@@ -948,11 +952,11 @@ public final class PhoneWorkbench {
   /// The Mac a new chat goes to: the open one if it is online, else the first Mac that is.
   public var newChatHost: RemoteHost? {
     if let current, current.status == .online,
-      let open = hosts.hosts.first(where: { $0.hostId == current.reference.hostId })
+      let open = hosts.host(current.reference.hostId)
     {
       return open
     }
-    return hosts.hosts.first { $0.status == .online }
+    return hosts.metadata.first { $0.status == .online }
   }
 
   // MARK: - Drafts and sending
@@ -1223,10 +1227,10 @@ public final class PhoneWorkbench {
     let id: SessionID
     if let prepared = preparedChats[target] {
       id = prepared.sessionId
-      if !workbench.sessions.contains(where: { $0.sessionId == id }) { workbench.update([prepared]) }
+      if workbench.session(id) == nil { workbench.update([prepared]) }
     } else {
       guard let created = await workbench.createChat(in: place, agent: agent) else { return .failed }
-      preparedChats[target] = workbench.sessions.first { $0.sessionId == created }
+      preparedChats[target] = workbench.session(created)
       id = created
     }
     // Navigation, including A/B/A, retires this Send; keep any prepared chat for an explicit retry.
@@ -1295,7 +1299,12 @@ public final class PhoneWorkbench {
   /// there that the listing does not have yet.
   public func sessions(of host: RemoteHost) -> [RemoteSession] {
     if let current, current.reference.hostId == host.hostId { return current.sessions }
-    return host.sessions
+    return hosts.sessions(on: host.hostId)
+  }
+
+  public func session(_ id: SessionID, on host: UUID) -> RemoteSession? {
+    if let current, current.reference.hostId == host { return current.session(id) }
+    return hosts.session(id, on: host)
   }
 
   /// The Mac a new chat drafted on `draft.host` starts on: that one, which must be online.

@@ -44,9 +44,8 @@ struct ProjectUsageView: View {
 
   private var members: [Member] {
     let snapshot = rows
-    let entries = Dictionary(workbench.directoryEntries.map { ($0.projectRef, $0) }, uniquingKeysWith: { first, _ in first })
     let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-    return project.sessions.map { Member(id: $0, entry: entries[$0], row: snapshot[$0]) }
+    return project.sessions.map { Member(id: $0, entry: workbench.hosts.directory.entry($0), row: snapshot[$0]) }
       .filter { member in
         guard !terms.isEmpty else { return true }
         let text = [member.title, member.entry?.host.label, member.entry?.session.agent?.displayName,

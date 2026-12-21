@@ -10,13 +10,18 @@ struct SessionSearchView: View {
   @FocusState private var searchFocused: Bool
   @State private var query = ""
   @State private var highlighted: ChatMenuEntry.Key?
+  @State private var matches: [ChatMenuEntry] = []
+  @State private var limit = 200
+  @State private var searching = false
+  @State private var requestedQuery: String?
 
   private var recent: Bool { query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-  private var matches: [ChatMenuEntry] {
-    let rows = ChatSearch.matches(query, hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:),
-                                  projectsLoaded: workbench.projects.revision != nil, project: workbench.projects.project(of:))
-    return recent ? Array(rows.prefix(8)) : rows
+  private struct SearchKey: Equatable {
+    let query: String
+    let revision: Int
+    let projects: Int?
+    let limit: Int
   }
 
   private func open(_ entry: ChatMenuEntry) {
@@ -63,7 +68,8 @@ struct SessionSearchView: View {
             } else { ProgressView("Loading projects…").padding() }
             Spacer()
           } else if results.isEmpty {
-            if recent {
+            if searching { ProgressView("Searching…"); Spacer() }
+            else if recent {
               ContentUnavailableView("No recent chats", systemImage: "magnifyingglass")
             } else {
               ContentUnavailableView.search(text: query)
@@ -79,6 +85,9 @@ struct SessionSearchView: View {
                 ForEach(results, id: \.key) { match in
                   row(match, focused: match.key == selectedKey && (highlighted != nil || !recent))
                 }
+                if !recent && results.count == limit {
+                  Button("Load more results") { limit += 200 }
+                }
               }.padding(.horizontal, 8)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -86,6 +95,7 @@ struct SessionSearchView: View {
         }
         .onChange(of: query) {
           highlighted = nil
+          limit = 200
           if let first = results.first { scroll.scrollTo(first.key, anchor: .top) }
         }
       }
@@ -99,6 +109,21 @@ struct SessionSearchView: View {
     }
     .presentationDetents([.large])
     .task { searchFocused = true }
+    .task(id: SearchKey(query: query, revision: workbench.hosts.directory.revision,
+                        projects: workbench.projects.revision, limit: limit)) {
+      let debounce = requestedQuery != query
+      requestedQuery = query
+      searching = true
+      defer { if !Task.isCancelled { searching = false } }
+      do {
+        if recent { matches = workbench.hosts.directory.entries(limit: 8); return }
+        if debounce { try await Task.sleep(for: .milliseconds(120)) }
+        if SessionQuery(query).hasProjectFilter && workbench.projects.revision == nil { matches = []; return }
+        let found = try await workbench.hosts.directory.searchResults(query, limit: limit)
+        try Task.checkCancellation()
+        matches = found
+      } catch is CancellationError { return } catch { matches = [] }
+    }
   }
 
   private func row(_ match: ChatMenuEntry, focused: Bool) -> some View {

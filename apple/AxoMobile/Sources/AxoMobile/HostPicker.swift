@@ -47,7 +47,7 @@ struct HostPicker: View {
   @ViewBuilder
   private var picker: some View {
     if let host = openHost {
-      let candidates = phone.hosts.hosts.filter { phone.isDrafting || $0.hostId != host.hostId }
+      let candidates = phone.hosts.metadata.filter { phone.isDrafting || $0.hostId != host.hostId }
       if phone.isDrafting || !candidates.isEmpty {
         Menu {
           ForEach(candidates, id: \.hostId) { candidate in
@@ -105,7 +105,7 @@ struct HostPicker: View {
 
   private var openHost: RemoteHost? {
     guard let id = phone.selection?.host else { return nil }
-    return phone.hosts.hosts.first { $0.hostId == id }
+    return phone.hosts.metadata.first { $0.hostId == id }
   }
 }
 

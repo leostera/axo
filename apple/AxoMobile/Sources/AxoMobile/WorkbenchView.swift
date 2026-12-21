@@ -326,6 +326,7 @@ struct WorkbenchView: View {
       }
     }
     .task {
+      workbench.hosts.directory.bind(chatPrefs)
       await workbench.start()
       if PreviewFixture.appsOpen { openApps() }
       if PreviewFixture.chatOpen != nil {
@@ -368,7 +369,7 @@ struct WorkbenchView: View {
       #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["AXO_MOBILE_PREVIEW_NOTIFICATION"] == "1",
           let token = try? await environment.account.tokens.sessionToken(),
-          let host = workbench.hosts.hosts.first(where: { host in workbench.sessions(of: host).contains { $0.displayName == "Explain the relay" } }),
+          let host = workbench.hosts.metadata.first(where: { host in workbench.sessions(of: host).contains { $0.displayName == "Explain the relay" } }),
           let session = workbench.sessions(of: host).first(where: { $0.displayName == "Explain the relay" }),
           let route = RequestNotificationRoute(userInfo: ["axo": ["version": 1,
             "accountId": token.accountID.uuidString, "hostId": host.hostId.uuidString,
@@ -431,9 +432,8 @@ struct WorkbenchView: View {
     guard scenePhase == .active, conversationIsVisible, settings == nil,
       directory == nil, !showingSearch, !showingRequests, !showingPairing,
       let selection = workbench.selection,
-      let entry = ChatMenu.recent(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:)).first(where: {
-        $0.host.hostId == selection.host && $0.session.sessionId == selection.session
-      }) else { return FocusObservation(key: nil, group: nil) }
+      let session = selection.session,
+      let entry = workbench.hosts.directory.entry(ProjectSession(hostId: selection.host, sessionId: session)) else { return FocusObservation(key: nil, group: nil) }
     return FocusObservation(key: entry.key, group: ChatGrouping.group(of: entry,
       pins: chatPrefs.pins, seen: chatPrefs.seen, now: Int64(Date.now.timeIntervalSince1970), settings: chatPrefs.settings))
   }
@@ -571,7 +571,7 @@ struct WorkbenchView: View {
         }
         if !menuEntries.isEmpty { groupedChats }
         if menuEntries.isEmpty && pinned.isEmpty {
-          if workbench.hosts.hosts.isEmpty, workbench.hosts.phase == .loaded {
+          if workbench.hosts.metadata.isEmpty, workbench.hosts.phase == .loaded {
             ContentUnavailableView(
               "No Macs yet", systemImage: "laptopcomputer",
               description: Text("On a Mac, open Axo → Settings → Remote Access and link it with a pairing code."))
@@ -681,11 +681,10 @@ struct WorkbenchView: View {
   /// "Mark all read": every chat seen on this phone at once. Shown only while one has activity
   /// nobody here looked at.
   @ViewBuilder private var markAllRead: some View {
-    let all = ChatMenu.recent(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:))
-    let unseen = all.filter { chatPrefs.seen.isUnseen($0.session) }.count
+    let unseen = workbench.hosts.directory.unreadCount
     if unseen > 0 {
       Button {
-        chatPrefs.markAllSeen(all.map(\.session))
+        chatPrefs.markAllSeen(workbench.hosts.directory.entries(limit: .max).map(\.session))
       } label: {
         Image(systemName: "checkmark")
           .font(.system(size: 17, weight: .semibold))
@@ -771,7 +770,17 @@ struct WorkbenchView: View {
   }
 
   private var menuEntries: [ChatMenuEntry] {
-    ChatMenu.recent(hosts: workbench.hosts.hosts, sessionsOf: workbench.sessions(of:))
+    // The sidebar is a window, not the account directory. Pins and the selected chat remain
+    // reachable even when older than the window; Show all opens the paged directory.
+    let directory = workbench.hosts.directory
+    var entries = directory.entries(limit: 200, standaloneOnly: true)
+    var keys = Set(entries.map(\.key))
+    for entry in directory.pinned(chatPrefs.pins) where keys.insert(entry.key).inserted { entries.append(entry) }
+    if let selection = workbench.selection, let id = selection.session,
+      let entry = directory.entry(ProjectSession(hostId: selection.host, sessionId: id)), keys.insert(entry.key).inserted {
+      entries.append(entry)
+    }
+    return entries
   }
 
   /// Moves the stack to `layer`, as a swipe would.
@@ -836,21 +845,22 @@ struct WorkbenchView: View {
   }
 
   private var pinned: [AccountProject] {
-    workbench.projects.projects.filter { $0.pinned && !$0.archived }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    var result = workbench.projects.pinnedProjects
+    if let selected = workbench.selectedProject, selected.pinned, !selected.archived,
+       !result.contains(where: { $0.id == selected.id }) { result.append(selected) }
+    return result
   }
 
   @ViewBuilder private var pinnedProjects: some View {
     if !pinned.isEmpty {
-      let grouped = Dictionary(grouping: menuEntries) { workbench.projects.project(of: $0.projectRef)?.id }
       if chatPrefs.settings.showsGroupTitles {
         Text("Pinned").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
           .padding(.leading, 20).padding(.top, 16).padding(.bottom, 3)
       }
       ForEach(pinned) { project in
-        let rows = grouped[project.id] ?? []
-        let activities = rows.map(workbench.activity(of:))
-        let needs = activities.filter { $0.needsAttention }.count
-        let busy = activities.filter { $0.working }.count
+        let summary = workbench.hosts.directory.summary(project.id)
+        let needs = summary.waiting
+        let busy = summary.working
         Button {
           guard workbench.canOpenCoordinator(project) else { directory = .project(project.id); return }
           workbench.openCoordinator(project)
@@ -860,8 +870,8 @@ struct WorkbenchView: View {
             Image(systemName: project.icon.symbol).frame(width: 18).foregroundStyle(project.icon.color)
             Text(project.name).lineLimit(1)
             Spacer()
-            SessionMarker(busy: busy > 0, needs: needs > 0, unread: chatPrefs.settings.unseenMarker.showsDot && rows.contains { chatPrefs.seen.isUnseen($0.session) })
-            Text("\(needs > 0 ? needs : busy > 0 ? busy : rows.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            SessionMarker(busy: busy > 0, needs: needs > 0, unread: chatPrefs.settings.unseenMarker.showsDot && summary.unread > 0)
+            Text("\(needs > 0 ? needs : busy > 0 ? busy : summary.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
           }
           .font(.callout).padding(.horizontal, 10).frame(minHeight: 35).contentShape(Rectangle())
           .background(workbench.selectedProject?.id == project.id ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 9))
@@ -945,7 +955,7 @@ private struct SidebarChat: View {
         name: entry.session.displayName,
         entry: entry,
         lastActive: ChatMenu.activity(entry.session),
-        hostLabel: workbench.hosts.hosts.count > 1 ? entry.host.label : nil,
+        hostLabel: workbench.hosts.metadata.count > 1 ? entry.host.label : nil,
         pinned: pinned, unseen: unseen, hovering: hovering)
         .contentShape(Rectangle())
     }

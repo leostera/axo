@@ -1,0 +1,88 @@
+{
+  "configuration" : "SwiftPM release; Swift 6.3.3; macOS 26",
+  "generatedAt" : "2026-12-21T17:52:24Z",
+  "hosts" : 4,
+  "implementationCommit" : "4e39a5ac4cde20894c507611829951d2c8e95004+working-tree",
+  "machine" : "Mac13,2 arm64",
+  "notes" : "Release SwiftPM model timings on host Mac, not iOS frame timings. Fixture generation excluded. UI virtualization requires simulator\/device profiling.",
+  "projects" : 1000,
+  "samplesMS" : {
+    "first_search_with_corpus_ingestion" : [
+      108.949375
+    ],
+    "hydration" : [
+      114.370583
+    ],
+    "mark_seen_persistence" : [
+      0.92466700000000002,
+      0.90358300000000003,
+      1.106833,
+      0.95391700000000001,
+      0.89358400000000004
+    ],
+    "project_snapshot_ingestion" : [
+      44.688459000000002
+    ],
+    "project_snapshot_main_apply" : [
+      0.0057910000000000001,
+      0.005084,
+      0.0062919999999999998,
+      0.0052500000000000003,
+      0.0055420000000000001
+    ],
+    "project_snapshot_update" : [
+      0.83687500000000004,
+      0.81366700000000003,
+      0.81545900000000004,
+      0.84083399999999997,
+      0.87654100000000001
+    ],
+    "project_workspace_50" : [
+      0.053541999999999999,
+      0.059583999999999998,
+      0.063792000000000001,
+      0.047833000000000001,
+      0.061165999999999998
+    ],
+    "row_snapshot_equality" : [
+      15.611041999999999,
+      16.243625000000002,
+      15.374874999999999,
+      16.397583999999998,
+      15.695874999999999
+    ],
+    "search" : [
+      18.800625,
+      16.663542,
+      19.908957999999998,
+      17.491,
+      18.189457999999998
+    ],
+    "session_snapshot_ingestion" : [
+      69.649541999999997
+    ],
+    "sidebar_badges" : [
+      0.56974999999999998,
+      0.31195800000000001,
+      0.37937500000000002,
+      0.26941700000000002,
+      0.26579199999999997
+    ],
+    "single_project_index_update" : [
+      0.28425,
+      0.142958,
+      0.152917,
+      0.14887500000000001,
+      0.140458
+    ],
+    "single_session_tick" : [
+      0.230041,
+      0.050375000000000003,
+      0.067584000000000005,
+      0.053082999999999998,
+      0.054790999999999999
+    ]
+  },
+  "schemaVersion" : 1,
+  "sessions" : 10000
+}

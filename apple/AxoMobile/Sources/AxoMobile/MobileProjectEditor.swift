@@ -23,6 +23,9 @@ struct MobileProjectEditor: View {
   @Environment(\.dismiss) private var dismiss
   @State private var draft: AccountProject
   @State private var query = ""
+  @State private var candidates: [ChatMenuEntry] = []
+  @State private var requestedQuery: String?
+  @State private var limit = 200
   @State private var browse = false
   @State private var review = false
   @State private var selected: Set<ProjectSession>
@@ -47,7 +50,7 @@ struct MobileProjectEditor: View {
   private var instructions: String { draft.instructions.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var validation: String? {
     if selected.count > 4_096 { return "Select at most 4,096 sessions at once." }
-    if !selected.isEmpty && workbench.projects.movable(selected, in: workbench.directoryEntries).count != selected.count {
+    if !selected.isEmpty && workbench.projects.movable(selected, directory: workbench.hosts.directory).count != selected.count {
       return "Some selected sessions are no longer available. Clear the selection and try again."
     }
     switch edit {
@@ -60,7 +63,7 @@ struct MobileProjectEditor: View {
     case .create: break
     }
     if name.utf16.count > 80 { return "Keep the project name under 81 characters." }
-    if workbench.projects.projects.contains(where: { $0.id != draft.id && $0.name.lowercased() == name.lowercased() }) {
+    if workbench.projects.nameIsTaken(name, except: draft.id) {
       return "A project already has this name."
     }
     if instructions.utf8.count > 15_000 { return "Instructions must fit in 15,000 bytes." }
@@ -111,7 +114,31 @@ struct MobileProjectEditor: View {
           Button("Save", action: save).disabled(!canSave).accessibilityIdentifier("save-project")
         }
       }
-    }.interactiveDismissDisabled(workbench.projects.saving)
+    }
+    .interactiveDismissDisabled(workbench.projects.saving)
+    .task(id: SearchKey(query: browse ? query : name, revision: workbench.hosts.directory.revision,
+                        projectRevision: workbench.projects.revision, limit: limit)) {
+      guard workbench.projects.revision != nil else { candidates = []; return }
+      do {
+        let text = browse ? query : name
+        let debounce = requestedQuery != text
+        requestedQuery = text
+        if debounce && !text.isEmpty { try await Task.sleep(for: .milliseconds(120)) }
+        var options = DirectorySearch.Options()
+        options.excludingProject = draft.id
+        options.excludeCoordinators = true
+        let found = try await workbench.hosts.directory.searchResults(text, limit: limit, options: options)
+        try Task.checkCancellation()
+        candidates = found
+      } catch is CancellationError { return } catch { candidates = [] }
+    }
+  }
+
+  private struct SearchKey: Equatable {
+    let query: String
+    let revision: Int
+    let projectRevision: Int?
+    let limit: Int
   }
 
   @ViewBuilder private var projectFields: some View {
@@ -139,14 +166,7 @@ struct MobileProjectEditor: View {
   }
 
   @ViewBuilder private var sessionPicker: some View {
-    let candidates = workbench.directoryEntries.filter { entry in
-      let owner = workbench.projects.project(of: entry.projectRef)
-      return owner?.id != draft.id && owner?.coordinator != entry.projectRef
-    }
-    let term = browse ? query : name
-    let entries = review ? candidates.filter { selected.contains($0.projectRef) }
-      : SessionQuery(term).matches(in: candidates, projectsLoaded: workbench.projects.revision != nil,
-                                   project: workbench.projects.project(of:))
+    let entries = review ? selected.compactMap(workbench.hosts.directory.entry) : candidates
     let moved = selected.count { workbench.projects.project(of: $0) != nil }
     Section {
       HStack {
@@ -180,12 +200,13 @@ struct MobileProjectEditor: View {
             HStack {
               Image(systemName: selected.contains(ref) ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(selected.contains(ref) ? Color.blue : .secondary)
-              DirectorySessionTitle(entry: entry, project: workbench.projects.project(of: ref))
+              DirectorySessionTitle(entry: entry, project: workbench.projects.project(of: ref)).equatable()
             }.contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityAddTraits(selected.contains(ref) ? .isSelected : [])
         }
+        if !review && entries.count == limit { Button("Load more sessions") { limit += 200 } }
       }
     } header: {
       Text("Existing sessions · \(selected.count) selected")
@@ -200,6 +221,9 @@ struct ProjectDestination: View {
   @Environment(\.dismiss) private var dismiss
   @State private var query = ""
   @State private var editor: ProjectEdit?
+  @State private var results = DirectorySearch.ProjectResults()
+  @State private var limit = 200
+  private struct SearchKey: Equatable { let query: String; let revision: Int?; let limit: Int }
 
   private func move(to destination: UUID?) {
     guard let revision = workbench.projects.revision else { return }
@@ -209,8 +233,8 @@ struct ProjectDestination: View {
   }
 
   var body: some View {
-    let items = SessionQuery(query).projects(in: workbench.projects.projects.filter { !$0.archived })
-    let valid = workbench.projects.movable(Set(sessions), in: workbench.directoryEntries).count == sessions.count
+    let items = results.projects
+    let valid = workbench.projects.movable(Set(sessions), directory: workbench.hosts.directory).count == sessions.count
     let assigned = Set(sessions.map { workbench.projects.project(of: $0)?.id })
     NavigationStack {
       List {
@@ -227,7 +251,7 @@ struct ProjectDestination: View {
           Text("\(sessions.count) \(sessions.count == 1 ? "session" : "sessions") selected")
         }
         Section("Projects") {
-          ForEach(items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { project in
+          ForEach(items) { project in
             let current = assigned == [project.id]
             Button { move(to: project.id) } label: {
               HStack {
@@ -238,12 +262,22 @@ struct ProjectDestination: View {
               }.contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(current)
           }
+          if results.total > items.count { Button("Load more projects") { limit += 200 } }
           if items.isEmpty && workbench.projects.revision != nil { Text("No matching projects.").foregroundStyle(.secondary) }
         }
       }
       .disabled(workbench.projects.saving || !valid)
       .navigationTitle("Move to project").navigationBarTitleDisplayMode(.inline)
       .searchable(text: $query, prompt: "Find a project")
+      .onChange(of: query) { limit = 200 }
+      .task(id: SearchKey(query: query, revision: workbench.projects.revision, limit: limit)) {
+        do {
+          if !query.isEmpty { try await Task.sleep(for: .milliseconds(120)) }
+          let found = try await workbench.hosts.directory.projectSearchResults(query, byName: true, limit: limit)
+          try Task.checkCancellation()
+          results = found
+        } catch is CancellationError { return } catch { results = .init() }
+      }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(workbench.projects.saving) }
       }

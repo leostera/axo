@@ -392,6 +392,8 @@ public final class ChatListPreferences {
     didSet { defaults.set(settings.storedValue, forKey: Key.grouping) }
   }
   @ObservationIgnored private let defaults: UserDefaults
+  /// Directory counters follow a single read mark without rescanning every session.
+  @ObservationIgnored var seenChanged: ((ChatSeen, SessionID?) -> Void)?
 
   public init(defaults: UserDefaults = .standard, now: Date = .now) {
     self.defaults = defaults
@@ -422,6 +424,7 @@ public final class ChatListPreferences {
   public func markSeen(_ session: RemoteSession, now: Date = .now) {
     guard seen.markSeen(session, now: Int64(now.timeIntervalSince1970)) else { return }
     defaults.set(seen.storedValue, forKey: Key.seen)
+    seenChanged?(seen, session.sessionId)
   }
 
   /// Marks every chat seen ("Mark all read"); `sessions` are the chats listed now.
@@ -429,5 +432,6 @@ public final class ChatListPreferences {
     guard seen.markAllSeen(sessions, now: Int64(now.timeIntervalSince1970)) else { return }
     defaults.set(seen.baseline, forKey: Key.seenBaseline)
     defaults.set(seen.storedValue, forKey: Key.seen)
+    seenChanged?(seen, nil)
   }
 }

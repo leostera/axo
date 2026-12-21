@@ -7,6 +7,7 @@ import Foundation
 public struct SessionQuery: Sendable {
   private let projectNames: Set<String?>
   private let words: SearchQuery
+  let searchWords: [String]
 
   public init(_ text: String) {
     var names = Set<String?>()
@@ -21,10 +22,11 @@ public struct SessionQuery: Sendable {
       }
     projectNames = names
     words = SearchQuery(text)
+    searchWords = text.split(whereSeparator: \.isWhitespace).map(String.init)
   }
 
   public var hasProjectFilter: Bool { !projectNames.isEmpty }
-  private func includes(_ name: String?) -> Bool {
+  func includes(_ name: String?) -> Bool {
     !hasProjectFilter || projectNames.contains(name?.lowercased())
   }
 

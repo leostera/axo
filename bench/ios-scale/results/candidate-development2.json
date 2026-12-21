@@ -1,0 +1,78 @@
+{
+  "configuration" : "SwiftPM release; Swift 6.3.3; macOS 26",
+  "generatedAt" : "2026-12-21T17:38:33Z",
+  "hosts" : 4,
+  "implementationCommit" : "4e39a5ac4cde20894c507611829951d2c8e95004+working-tree",
+  "machine" : "Mac13,2 arm64",
+  "notes" : "Release SwiftPM model timings on host Mac, not iOS frame timings. Fixture generation excluded. UI virtualization requires simulator\/device profiling.",
+  "projects" : 1000,
+  "samplesMS" : {
+    "hydration" : [
+      176.59254200000001
+    ],
+    "mark_seen_persistence" : [
+      0.99620799999999998,
+      0.99533400000000005,
+      0.91087499999999999,
+      0.86899999999999999,
+      0.84945899999999996
+    ],
+    "project_snapshot_ingestion" : [
+      87.146917000000002
+    ],
+    "project_snapshot_update" : [
+      8.8996250000000003,
+      8.3633330000000008,
+      7.5786249999999997,
+      8.0982079999999996,
+      8.3472080000000002
+    ],
+    "project_workspace_50" : [
+      0.062709000000000001,
+      0.050583000000000003,
+      0.050125000000000003,
+      0.057417000000000003,
+      0.044624999999999998
+    ],
+    "row_snapshot_equality" : [
+      16.590333999999999,
+      16.618209,
+      16.718292000000002,
+      15.042916999999999,
+      15.446042
+    ],
+    "search" : [
+      21.670916999999999,
+      18.765291999999999,
+      19.155249999999999,
+      19.662917,
+      18.952708999999999
+    ],
+    "session_snapshot_ingestion" : [
+      89.412334000000001
+    ],
+    "sidebar_badges" : [
+      0.59066700000000005,
+      0.280416,
+      0.27716600000000002,
+      0.29025000000000001,
+      0.27470800000000001
+    ],
+    "single_project_index_update" : [
+      0.128083,
+      0.100041,
+      0.097584000000000004,
+      0.105333,
+      0.10116600000000001
+    ],
+    "single_session_tick" : [
+      0.17974999999999999,
+      0.061667,
+      0.048917000000000002,
+      0.055417000000000001,
+      0.055791
+    ]
+  },
+  "schemaVersion" : 1,
+  "sessions" : 10000
+}

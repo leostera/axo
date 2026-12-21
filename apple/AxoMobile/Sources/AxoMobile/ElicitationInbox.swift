@@ -31,9 +31,9 @@ struct RequestsInbox: View {
   @State private var showingSettings = false
 
   private func request(_ question: AskedQuestion) -> some View {
-    let host = phone.hosts.hosts.first { $0.hostId == question.hostID }
+    let host = phone.hosts.host(question.hostID)
     let id = question.elicitation.sessionId
-    let session = host.flatMap { phone.sessions(of: $0).first { $0.sessionId == id } }
+    let session = phone.session(id, on: question.hostID)
     let project = phone.projects.project(of: ProjectSession(hostId: question.hostID, sessionId: id))
     let online = phone.link == .connected && host?.status == .online
     return VStack(alignment: .leading, spacing: 0) {

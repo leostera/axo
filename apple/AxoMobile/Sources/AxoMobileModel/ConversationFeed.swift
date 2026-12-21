@@ -259,10 +259,12 @@ public final class ConversationFeed {
     }
     let recorded = Set(transcript.messages.map(\.key))
     let queued = Set(transcript.queued.map(\.key))
+    // Clear removed lookups here; searching kept for every item would be quadratic.
     let kept = items.filter { item in
-      wantedIDs.contains(item.id) || stays(item, recorded: recorded, queued: queued)
+      let keep = wantedIDs.contains(item.id) || stays(item, recorded: recorded, queued: queued)
+      if !keep { byID[item.id] = nil }
+      return keep
     }
-    for item in items where !kept.contains(where: { $0 === item }) { byID[item.id] = nil }
     let next = top + kept + bottom
     let accepted = next.compactMap { $0.row.queuedPrompt }
     if accepted != queuedPrompts { queuedPrompts = accepted }

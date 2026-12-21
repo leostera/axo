@@ -36,7 +36,7 @@ struct BranchControls: View {
           Button { actions.follow(entry, history: history) } label: {
             if history.target == entry.id { Label(entry.name, systemImage: "checkmark") }
             else { Text(history.title(entry)) }
-            if let host = phone.hosts.hosts.first(where: { $0.hostId == entry.hostId }) { Text(host.label) }
+            if let host = phone.hosts.metadata.first(where: { $0.hostId == entry.hostId }) { Text(host.label) }
           }
         }
       }
@@ -151,7 +151,7 @@ private struct BranchEditor: View {
     }
   }
 
-  private var choice: RemoteHost? { phone.hosts.hosts.first { $0.hostId == destination } }
+  private var choice: RemoteHost? { phone.hosts.metadata.first { $0.hostId == destination } }
   private var windows: Bool { choice?.hostKind == "windows" }
   private var name: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var skill: String? { message.skill.flatMap { SkillMentions.mentions($0, in: name) ? $0 : nil } }
@@ -195,7 +195,7 @@ private struct BranchEditor: View {
         Section {
           TextField("Session name", text: $text).focused($focused)
           Picker("Machine", selection: $destination) {
-            ForEach(phone.hosts.hosts, id: \.hostId) { host in
+            ForEach(phone.hosts.metadata, id: \.hostId) { host in
               Text(host.label + (host.status == .online ? "" : " (offline)")).tag(host.hostId)
             }
           }

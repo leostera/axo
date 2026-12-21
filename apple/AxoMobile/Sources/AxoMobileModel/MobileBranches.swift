@@ -125,8 +125,8 @@ public extension PhoneWorkbench {
   }
 
   func followBranch(_ entry: BranchEntry, at cursor: Int64? = nil) {
-    guard entry.version == nil, let host = hosts.hosts.first(where: { $0.hostId == entry.hostId }),
-      sessions(of: host).contains(where: { $0.sessionId == entry.sessionId }) else {
+    guard entry.version == nil, hosts.host(entry.hostId) != nil,
+      session(entry.sessionId, on: entry.hostId) != nil else {
       current?.report("This branch is unavailable. Refresh the session and try again.")
       return
     }
@@ -191,13 +191,13 @@ public extension PhoneWorkbench {
     }
     guard credential == agentDiscoveryRevision else { return }
     guard let target = result.opened, let opened = result.entries.first(where: { $0.id == target && $0.version == nil }),
-      let host = hosts.hosts.first(where: { $0.hostId == target.hostId }) else {
+      let host = hosts.host(target.hostId) else {
       throw AxoClientError.invalidResponse(result.warning ?? "Could not open the new session.")
     }
     hosts.registerFork(RemoteSession(
       hostId: target.hostId, sessionId: target.sessionId, name: opened.name, status: .starting, hasAgent: true,
       agent: host.hostKind == "windows" ? .codex : .pi, createdAt: opened.createdAt))
-    if current?.reference.hostId == target.hostId, let listed = hosts.hosts.first(where: { $0.hostId == target.hostId }) {
+    if current?.reference.hostId == target.hostId, let listed = hosts.host(target.hostId) {
       current?.adopt(listing: listed)
     }
     if replacing {
