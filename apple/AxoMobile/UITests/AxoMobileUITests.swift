@@ -382,9 +382,8 @@ final class AxoMobileUITests: XCTestCase {
   @MainActor
   func testRequestsInboxStaysGlobalAfterSwitchingChats() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1", "AXO_PHONE_PREVIEW_LIVE": "elicitation"])
-    let bell = app.buttons["elicitation-bell"]
-    let pending = NSPredicate(format: "label == %@", "Requests, 1 pending")
-    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: pending, object: bell)], timeout: 15), .completed)
+    XCTAssertTrue(app.buttons["elicitationYes"].waitForExistence(timeout: 15))
+    let requests = app.buttons["Requests"]
     app.buttons["Chats menu"].tapWhereItIs()
     XCTAssertTrue(hittable(app.buttons["Search chats"]))
     app.buttons["Search chats"].tapWhereItIs()
@@ -399,40 +398,42 @@ final class AxoMobileUITests: XCTestCase {
     relay.tapWhereItIs()
     XCTAssertTrue(menuClosed(app))
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Explain the relay")
-    bell.tapWhereItIs()
-    XCTAssertTrue(app.navigationBars["Requests"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui?"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.staticTexts["It has 3 unmerged commits."].exists)
+    app.buttons["Chats menu"].tapWhereItIs()
+    XCTAssertTrue(hittable(requests))
+    requests.tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Requests (1)"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["The agent asks you"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui? It has 3 unmerged commits."].exists)
     capture(app, named: "phone-global-requests")
     app.buttons["notification-settings"].tapWhereItIs()
     XCTAssertTrue(app.switches["notification-rich-previews"].waitForExistence(timeout: 5))
     capture(app, named: "phone-notification-settings")
     app.buttons["notification-settings-done"].tapWhereItIs()
-    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui?"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.staticTexts["It has 3 unmerged commits."].exists)
+    XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui? It has 3 unmerged commits."].waitForExistence(timeout: 5))
     app.buttons["Done"].tap()
+    app.buttons["Explain the relay"].firstMatch.tapWhereItIs()
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Explain the relay")
-    XCTAssertEqual(bell.label, "Requests, 1 pending")
+    XCTAssertFalse(app.buttons["elicitation-bell"].isHittable, "Requests remain global, not floating over the conversation")
   }
 
   @MainActor
   func testAnswerFromRequestsKeepsTheCurrentConversation() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1", "AXO_PHONE_PREVIEW_LIVE": "elicitation"])
-    let bell = app.buttons["elicitation-bell"]
-    let waiting = NSPredicate(format: "label == %@", "Requests, 1 pending")
-    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: waiting, object: bell)], timeout: 18), .completed)
+    XCTAssertTrue(app.buttons["elicitationYes"].waitForExistence(timeout: 18))
     let title = app.staticTexts["conversation-title"].label
-    bell.tapWhereItIs()
+    app.buttons["Chats menu"].tapWhereItIs()
+    let requests = app.buttons["Requests"]
+    XCTAssertTrue(hittable(requests))
+    requests.tapWhereItIs()
     XCTAssertTrue(app.buttons["request-conversation"].waitForExistence(timeout: 8))
     let decline = app.scrollViews["requests-list"].buttons["elicitationNo"].firstMatch
     XCTAssertTrue(decline.waitForExistence(timeout: 5))
     capture(app, named: "requests-answer")
     decline.tapWhereItIs()
-    XCTAssertTrue(app.descendants(matching: .any)["requests-empty"].firstMatch.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.navigationBars["Requests (1)"].waitForNonExistence(timeout: 8))
     XCTAssertFalse(app.buttons["request-conversation"].exists)
-    app.buttons["Done"].tapWhereItIs()
+    app.buttons[title].firstMatch.tapWhereItIs()
     XCTAssertEqual(app.staticTexts["conversation-title"].label, title)
-    XCTAssertEqual(bell.label, "Requests, 0 pending")
   }
 
   @MainActor
@@ -625,6 +626,7 @@ final class AxoMobileUITests: XCTestCase {
     let title = app.staticTexts["toolGroupTitle"].firstMatch
     XCTAssertTrue(title.waitForExistence(timeout: 10))
     XCTAssertEqual(title.label, "Ran 2 commands, read a file")
+    XCTAssertLessThan(title.frame.height, 25, "Group summaries stay one line")
     // A finished tool's output stays folded until its row is tapped.
     let status = app.buttons.matching(NSPredicate(format: "label == %@", "Run command git status --short --branch")).firstMatch
     XCTAssertTrue(status.exists)
@@ -635,9 +637,10 @@ final class AxoMobileUITests: XCTestCase {
     status.tap()
     XCTAssertTrue(app.staticTexts["toolOutput"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["toolOutput"].label.hasPrefix("On branch main"))
+    XCTAssertEqual(app.staticTexts["toolRawName"].firstMatch.label, "bash", "Expanded details retain the raw tool name")
     XCTAssertEqual(status.frame.minY, before, accuracy: 1, "the opened row stays where it was")
     let output = app.staticTexts["toolOutput"].frame
-    let next = app.buttons.matching(NSPredicate(format: "label == %@", "read apple/AxoMobile/README.md")).firstMatch.frame
+    let next = app.buttons.matching(NSPredicate(format: "label == %@", "Read file apple/AxoMobile/README.md")).firstMatch.frame
     XCTAssertGreaterThanOrEqual(next.minY, output.maxY, "the row below moved out of its way")
   }
 

@@ -44,6 +44,8 @@ struct ToolTranscriptView: View {
       if let title = group?.title {
         Text(title)
           .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+          .lineLimit(1).truncationMode(.tail)
+          .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.horizontal, 14).padding(.top, 10)
           .accessibilityIdentifier("toolGroupTitle")
       }
@@ -87,6 +89,7 @@ struct ToolTranscriptView: View {
       HStack(spacing: 8) {
         Image(systemName: symbol).font(.footnote).foregroundStyle(.secondary).frame(width: 18)
         Text(tool.displayName).font(.subheadline.weight(.semibold))
+          .lineLimit(1).truncationMode(.tail)
           .foregroundStyle(tool.status == .failed ? Color.red : Color.primary)
         Text(tool.preview)
           .font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -135,6 +138,9 @@ struct ToolTranscriptView: View {
   /// Open: what it was given, and what it printed so far (its end, while more comes).
   private var openedContent: some View {
     VStack(alignment: .leading, spacing: 8) {
+      Text(tool.name).font(.caption.monospaced()).foregroundStyle(.secondary)
+        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("toolRawName")
       if let input = tool.input {
         ToolText(text: input.kind == .command ? "$ " + input.text : input.text, diff: input.kind == .diff, lines: Self.openLines, end: false)
           .accessibilityIdentifier("toolInput")
