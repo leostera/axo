@@ -14,7 +14,7 @@ import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
 import { Alert } from "./alert.tsx";
-import { runtimeLabel } from "./pi-controls.ts";
+import { sessionAgentId, sessionInfoContext, sessionInfoModel } from "./session-info.ts";
 import { InspectInstructions, relativeTime } from "./message-views.tsx";
 import { SessionInstructions, type InstructionTarget } from "./session-instructions.tsx";
 import { ProjectLink, ProjectsProvider, projectRef, useProjects } from "./projects.tsx";
@@ -748,7 +748,7 @@ function InfoPanel({ workbench, asking, working, inspected, onClose }: {
   const host = workbench.openHost;
   const session = workbench.selectedSession;
   const chat = session ? workbench.peekChat(session.sessionId) : null;
-  const subtitle = [session?.folderName, host?.label].filter(Boolean).join(" · ") || "No Mac";
+  const subtitle = [session?.folderName, host?.label].filter(Boolean).join(" · ") || "No host";
   const messages = chat?.transcript
     ? `${chat.transcript.messages.length}${chat.history.kind === "loadingOlder" || (chat.history.kind === "loaded" && chat.history.hasOlder) ? "+" : ""}`
     : "Not loaded";
@@ -756,7 +756,8 @@ function InfoPanel({ workbench, asking, working, inspected, onClose }: {
   const [confirmingRestart, setConfirmingRestart] = useState(false);
   const restarting = Boolean(chat?.restarting);
   const activity = host && session ? sessionActivity({ host, session }, asking, working) : null;
-  const runs = runtimeLabel(session?.pi);
+  const runs = host ? sessionInfoModel(host, session?.pi) : null;
+  const agentId = host && session ? sessionAgentId(host, session.sessionId, workbench.hosts) : null;
   const projects = useProjects();
   const target = session && host ? { hostId: host.hostId, sessionId: session.sessionId } : null;
   const project = target && projects.of(target);
@@ -775,6 +776,9 @@ function InfoPanel({ workbench, asking, working, inspected, onClose }: {
           inspected={inspected && inspected.hostId === target?.hostId && inspected.sessionId === target.sessionId ? inspected : null} />
         {session && host && activity ? (
           <dl className="facts">
+            {sessionInfoContext(session).map(row => <div className="info-summary" key={row.label}>
+              <dt>{row.label}</dt><dd>{row.text}</dd>
+            </div>)}
             {target && !workbench.isAssistant && <div><dt>Project</dt><dd className="info-project">
               {project && <ProjectLink project={project} />}
               <button className="plain-icon-button" onClick={() => projects.move([target])} aria-label="Move to project" title="Move to project">
@@ -788,14 +792,14 @@ function InfoPanel({ workbench, asking, working, inspected, onClose }: {
               <BrandIcon name={session.agent} />{agentLabel(session.agent)}
             </dd></div> : null}
             {runs ? <div><dt>Model</dt><dd>{runs}</dd></div> : null}
-            <div><dt>Mac</dt><dd>{host.label}, {host.status === "online" ? "online" : "offline"}</dd></div>
+            <div><dt>Host</dt><dd>{host.label}, {host.status === "online" ? "online" : "offline"}</dd></div>
             {session.folderName ? <div><dt>Folder</dt><dd>{session.folderName}</dd></div> : null}
             <div><dt>Messages</dt><dd>{messages}</dd></div>
             {Number.isNaN(updated) ? null : <div><dt>Last active</dt><dd>{relativeTime(updated)}</dd></div>}
-            <div><dt>Chat</dt><dd className="mono">{session.sessionId}</dd></div>
+            {agentId && <AgentId key={agentId} value={agentId} />}
           </dl>
         ) : (
-          <p className="panel-note centered">Nothing here yet. Send a message and this chat starts on your Mac.</p>
+          <p className="panel-note centered">Nothing here yet. Send a message and this chat starts on your host.</p>
         )}
         {session && host && !workbench.readOnly ? (
           <div className="grouped info-actions">
@@ -824,6 +828,23 @@ function InfoPanel({ workbench, asking, working, inspected, onClose }: {
       ) : null}
     </aside>
   );
+}
+
+function AgentId({ value }: { value: string }) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyState("copied");
+    } catch { setCopyState("failed"); }
+  }
+  return <div className="info-summary info-agent-id">
+    <dt>Agent ID<button className="plain-icon-button" onClick={() => void copy()} aria-label="Copy Agent ID" title="Copy Agent ID">
+      <Icon name={copyState === "copied" ? "check" : "copy"} size={14} />
+    </button></dt>
+    <dd className="mono">{value}</dd>
+    {copyState !== "idle" && <dd role="status">{copyState === "copied" ? "Copied" : "Copy unavailable. Select the ID to copy it."}</dd>}
+  </div>;
 }
 
 // MARK: - Sheets

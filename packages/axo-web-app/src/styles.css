@@ -218,9 +218,13 @@ button:disabled { cursor: default; }
 .facts { margin: 0 10px; border-radius: 16px; background: var(--surface); }
 .facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 11px 16px; }
 .facts > div + div { border-top: 0.5px solid var(--separator); }
-.facts dt { color: var(--secondary); }
+.facts dt { flex-shrink: 0; color: var(--secondary); }
 .facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; text-align: right; }
 .facts dd.mono { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.facts > .info-summary { flex-direction: column; align-items: stretch; gap: 5px; }
+.facts > .info-summary dd { white-space: pre-wrap; text-align: left; }
+.info-agent-id dt { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.info-agent-id dd[role="status"] { color: var(--secondary); font-size: 12px; }
 
 .session-instructions {
   margin: 0 10px 14px; padding: 10px 12px 4px; border-radius: 12px; background: var(--surface);
