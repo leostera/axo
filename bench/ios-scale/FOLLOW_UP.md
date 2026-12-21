@@ -81,4 +81,4 @@ Preserve the existing reusable UICollectionView cells, UIHostingConfiguration, p
 
 Keep S/P fixed while varying M independently for unchanged feed updates, tool results, reply ticks, paging and cut. Separately vary D/B for persistence. On a Release iPhone collect Time Profiler, SwiftUI body counts, Allocations/COW stacks, File Activity, hitches and retained memory. Analytical counts and static ownership findings must not be presented as measured device latency.
 
-This follow-up document lives on the receipt branch. It does not advance primary main, alter the signed build, trigger a new release or authorize another installation attempt.
+This follow-up document is archived under tag `bench-ios-scale-results-106`. It does not advance primary main, alter the signed build, trigger a new release or authorize another installation attempt.
