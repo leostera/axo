@@ -383,7 +383,7 @@ final class AxoMobileUITests: XCTestCase {
   func testRequestsInboxStaysGlobalAfterSwitchingChats() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1", "AXO_PHONE_PREVIEW_LIVE": "elicitation"])
     XCTAssertTrue(app.buttons["elicitationYes"].waitForExistence(timeout: 15))
-    let requests = app.buttons["Requests"]
+    let requests = app.buttons["elicitation-bell"]
     app.buttons["Chats menu"].tapWhereItIs()
     XCTAssertTrue(hittable(app.buttons["Search chats"]))
     app.buttons["Search chats"].tapWhereItIs()
@@ -422,8 +422,10 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertTrue(app.buttons["elicitationYes"].waitForExistence(timeout: 18))
     let title = app.staticTexts["conversation-title"].label
     app.buttons["Chats menu"].tapWhereItIs()
-    let requests = app.buttons["Requests"]
+    let requests = app.buttons["elicitation-bell"]
     XCTAssertTrue(hittable(requests))
+    XCTAssertEqual(requests.label, "Requests, 1 pending")
+    XCTAssertTrue(requests.isEnabled)
     requests.tapWhereItIs()
     XCTAssertTrue(app.buttons["request-conversation"].waitForExistence(timeout: 8))
     let decline = app.scrollViews["requests-list"].buttons["elicitationNo"].firstMatch
