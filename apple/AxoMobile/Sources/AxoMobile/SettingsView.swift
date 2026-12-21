@@ -50,9 +50,9 @@ struct SettingsView: View {
       switch self {
       case .account: "person.crop.circle"
       case .machines: "desktopcomputer"
-      case .apps: "powerplug"
-      case .providers: "key.horizontal"
-      case .appearance: "paintpalette"
+      case .apps: "square.grid.2x2"
+      case .providers: "cloud"
+      case .appearance: "circle.lefthalf.filled"
       case .chats: "bubble.left.and.bubble.right"
       case .notifications: "bell"
       }
@@ -171,7 +171,11 @@ struct SettingsView: View {
             .padding(.horizontal, 12).padding(.vertical, 18)
         }
         ForEach(Page.allCases, id: \.self) { page in
-          if page == .appearance { Divider().padding(.vertical, 8) }
+          if page == .machines || page == .appearance {
+            Text(page == .machines ? "Connections" : "Preferences")
+              .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+              .padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 6)
+          }
           let selected = sidebar && (selection ?? .account) == page
           Button {
             if page == .apps, let openAppsInWorkbench {
@@ -380,7 +384,7 @@ struct SettingsCard<Content: View>: View {
   }
 }
 
-private struct SettingsNavigationRow: View {
+struct SettingsNavigationRow: View {
   let title: String
   let icon: String
   var value = ""

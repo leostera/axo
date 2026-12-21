@@ -52,6 +52,8 @@ struct AppsGridView: View {
   var body: some View {
     GeometryReader { geometry in
       VStack(spacing: 16) {
+        Text("Connect the apps your Sessions can use. Add each work or personal account separately.")
+          .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
         searchField
         if geometry.size.width >= 720 {
           HStack(alignment: .top, spacing: 20) {
@@ -173,7 +175,7 @@ struct AppsGridView: View {
           if query.isEmpty, status == .all, category == nil {
             VStack(alignment: .leading, spacing: 12) {
               HStack {
-                Text("Recent activity").font(.headline)
+                Label("Recent activity", systemImage: "clock").font(.headline)
                 Spacer()
                 NavigationLink("See all", value: AppsRoute.activity)
               }

@@ -20,7 +20,7 @@ public final class CloudProviderConnection {
   @ObservationIgnored private var action: Task<Result, Error>?
   @ObservationIgnored private var pollTask: Task<Void, Never>?
   @ObservationIgnored private var expiryTask: Task<Void, Never>?
-  private enum Result: Sendable { case login(CloudProviderLogin), snapshot(CloudProvidersSnapshot), tested }
+  private enum Result: Sendable { case login(CloudProviderLogin), snapshot(CloudProvidersSnapshot), tested(CloudProvidersSnapshot) }
 
   public init(provider: CloudProviderID, service: any CloudProvidersService,
     onSnapshot: @escaping @MainActor (CloudProvidersSnapshot) -> Void,
@@ -43,12 +43,12 @@ public final class CloudProviderConnection {
     form = .none; isBusy = false; notice = nil; hasError = false
   }
 
-  public func start() async {
-    await act { [service, provider] in .login(try await service.start(provider: provider)) }
+  public func start(label: String? = nil) async {
+    await act { [service, provider] in .login(try await service.start(provider: provider, label: label)) }
   }
-  public func connectAPIKey(_ apiKey: String) async {
+  public func connectAPIKey(_ apiKey: String, label: String? = nil) async {
     await act { [service, provider] in
-      .snapshot(try await service.connectAPIKey(provider: provider, apiKey: apiKey))
+      .snapshot(try await service.connectAPIKey(provider: provider, apiKey: apiKey, label: label))
     }
   }
   public func complete(code: String) async {
@@ -58,11 +58,25 @@ public final class CloudProviderConnection {
       .snapshot(try await service.complete(provider: provider, flowId: login.flowId, code: code))
     }
   }
-  public func disconnect() async {
-    await act { [service, provider] in .snapshot(try await service.disconnect(provider: provider)) }
+  public func disconnect(accountId: UUID) async {
+    await act { [service, provider] in .snapshot(try await service.disconnect(provider: provider, accountId: accountId)) }
   }
-  public func test() async {
-    await act { [service, provider] in try await service.test(provider: provider); return .tested }
+  public func test(accountId: UUID) async {
+    await act { [service, provider] in
+      try await service.test(provider: provider, accountId: accountId)
+      // A successful test clears server cooldowns; refresh so badges agree immediately.
+      return .tested(try await service.get())
+    }
+  }
+  public func rename(accountId: UUID, label: String) async {
+    await act { [service, provider] in
+      .snapshot(try await service.rename(provider: provider, accountId: accountId, label: label))
+    }
+  }
+  public func setAccountDefault(accountId: UUID, model: CloudAccountDefault?) async {
+    await act { [service, provider] in
+      .snapshot(try await service.setAccountDefault(provider: provider, accountId: accountId, model: model))
+    }
   }
 
   private func act(_ work: @escaping @MainActor () async throws -> Result) async {
@@ -79,7 +93,7 @@ public final class CloudProviderConnection {
       switch result {
       case .snapshot(let snapshot):
         finish(snapshot, text: "Updated.")
-      case .tested: notice = "Connection works."
+      case .tested(let snapshot): finish(snapshot, text: "Connection works.")
       case .login(let login):
         guard now() < login.expiresAt else { expire(); return }
         form = .login(login)

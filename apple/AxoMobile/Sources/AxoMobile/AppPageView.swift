@@ -64,7 +64,11 @@ struct AppPageView: View {
         }
       }
 
-      Section("Recent activity") { CallsList(model: model, service: app.name, limit: 20) }
+      Section {
+        CallsList(model: model, service: app.name, limit: 20)
+      } header: {
+        Label("Recent activity", systemImage: "clock")
+      }
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
@@ -122,6 +126,11 @@ struct AppPageView: View {
               .disabled(model.isBusy || model.deviceFlow != nil)
           } else if account.state == .ready {
             Circle().fill(Color.green).frame(width: 7, height: 7).accessibilityLabel("Connected")
+          }
+          if !isMacApp(app) {
+            Button { removing = account } label: { Image(systemName: "xmark") }
+              .buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
+              .accessibilityLabel("Remove \(account.account)")
           }
         }
         .swipeActions {
