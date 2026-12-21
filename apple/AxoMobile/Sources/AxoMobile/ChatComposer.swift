@@ -182,7 +182,8 @@ struct ChatComposer: View {
             AgentPicker(phone: phone, voice: voice, currentAgent: agent).layoutPriority(1)
           }
           if let pi {
-            modelButton(pi, label: pi.runtime?.model?.name ?? (pi.useDefault != nil ? (pi.cloud ? "Cloud default" : "Host default") : "Model"))
+            modelButton(pi, label: DraftModelChoice.modelName(pi.runtime?.model, in: pi.models)
+              ?? (pi.useDefault != nil ? (pi.cloud ? "Cloud default" : "Host default") : "Model"))
             thinkingButton(pi).layoutPriority(1)
           }
         }

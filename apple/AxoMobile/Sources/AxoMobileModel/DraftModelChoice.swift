@@ -30,6 +30,13 @@ public struct DraftModelChoice: Equatable, Sendable {
     self.thinkingLevel = thinkingLevel
   }
 
+  /// A project stores only routing identity; its visible name comes from this host's catalog.
+  public static func modelName(_ selected: PiModelRef?, in models: [PiModel]?) -> String? {
+    guard let selected else { return nil }
+    if selected.provider == "axo-auto", selected.id == "automodel" { return "Auto" }
+    return models?.first { $0.isModel(selected) }?.name ?? selected.name
+  }
+
   public static func isAuto(_ model: PiModel) -> Bool {
     model.provider == "axo-auto" && model.id == "automodel"
   }

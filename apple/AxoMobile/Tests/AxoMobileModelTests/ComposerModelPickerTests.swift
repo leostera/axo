@@ -69,6 +69,18 @@ final class ComposerModelPickerTests: XCTestCase {
     XCTAssertNil(DraftModelChoice(model: auto, thinkingLevel: .medium))
   }
 
+  func testIdentityOnlyProjectModelUsesMatchingAccountCatalogName() {
+    let selected = PiModelRef(provider: "openai:work", id: "shared", name: "shared")
+    let other = PiModel(provider: "openai:personal", id: "shared", name: "Personal model", thinkingLevels: [])
+    let actual = PiModel(provider: "openai:work", id: "shared", name: "Work reasoner", thinkingLevels: [.high])
+    XCTAssertEqual(DraftModelChoice.modelName(selected, in: [other, actual]), "Work reasoner")
+    XCTAssertEqual(DraftModelChoice.modelName(selected, in: nil), "shared")
+    XCTAssertEqual(DraftModelChoice.modelName(selected, in: [other]), "shared")
+    XCTAssertNil(DraftModelChoice.modelName(nil, in: [actual]))
+    XCTAssertEqual(DraftModelChoice.modelName(
+      PiModelRef(provider: "axo-auto", id: "automodel", name: "automodel"), in: nil), "Auto")
+  }
+
   func testProjectIntentPreservesThinkingUntilFreshSessionCatalogAdmission() {
     let reference = PiModelRef(provider: "openai:work", id: "future-model", name: "Future model")
     let choice = DraftModelChoice(projectModel: reference, thinkingLevel: .high)
