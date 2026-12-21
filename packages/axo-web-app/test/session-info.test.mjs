@@ -65,8 +65,8 @@ for (const width of [1200, 375]) test(`Chat info shows full live agent metadata 
     await page.screenshot({ path: join(screenshots, `chat-info-${width}.png`) });
     await info.getByRole("button", { name: "Copy Agent ID", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: join(screenshots, `chat-info-identity-${width}.png`) });
-    cloud.metadata(id, { pi: { ...session.metadata.pi,
-      actualModel: { ...session.metadata.pi.actualModel, accountLabel: "Team", id: "gpt-5.1" } } });
+    cloud.metadata(id, { pi: { ...sessions[0].metadata.pi,
+      actualModel: { ...sessions[0].metadata.pi.actualModel, accountLabel: "Team", id: "gpt-5.1" } } });
     await fact("Model").getByText("Auto · High · OpenAI · Team · gpt-5.1", { exact: true }).waitFor();
     const nextStatus = "Deploying the verified web release and checking production assets.";
     cloud.metadata(id, { statusText: nextStatus });
