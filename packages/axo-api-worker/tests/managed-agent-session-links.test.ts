@@ -45,6 +45,7 @@ test("links include cross-host forks, previous versions, archived sessions and a
     { id: "studio:old", role: "previous", parentSessionId: undefined },
   ]);
   assert.ok(data.sessions.every(link => link.createdAt === "2026-12-01T00:00:00.000Z" && link.updatedAt === "2026-12-02T00:00:00.000Z"));
+  assert.ok(Array.isArray(result.content));
   assert.deepEqual(JSON.parse(result.content[0]!.text), data);
 });
 
