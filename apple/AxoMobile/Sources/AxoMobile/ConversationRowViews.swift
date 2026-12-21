@@ -145,7 +145,8 @@ struct WaitingQuestions: View {
   private static let shown = 2
 
   var body: some View {
-    let questions = phone.pending(in: session, on: phone.selection?.host)
+    let questions = RequestPresentation.pending(phone.pending(in: session, on: phone.selection?.host),
+      now: Int64(Date().timeIntervalSince1970 * 1_000))
     if !questions.isEmpty {
       VStack(alignment: .leading, spacing: 10) {
         ElicitationCards(phone: phone, questions: Array(questions.prefix(Self.shown)), canAnswer: canAnswer)
@@ -169,6 +170,7 @@ struct ElicitationCards: View {
   let phone: PhoneWorkbench
   let questions: [AskedQuestion]
   let canAnswer: Bool
+  var inline = true
 
   var body: some View {
     ForEach(questions) { question in
@@ -191,7 +193,7 @@ struct ElicitationCards: View {
           Task { await phone.answer(question.id, action) }
         }
       } else {
-        ElicitationCard(question: question, canAnswer: canAnswer, failure: phone.failure(for: question)) { action in
+        ElicitationCard(question: question, canAnswer: canAnswer, failure: phone.failure(for: question), inline: inline) { action in
           Task { await phone.answer(question.id, action) }
         }
       }

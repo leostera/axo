@@ -9,14 +9,15 @@ public struct ToolActivity: Equatable, Sendable {
   /// Pi's id for the call; the result names it.
   public let callID: String?
   public let name: String
-  public var displayName: String {
-    switch name {
-    case "exec", "functions.exec", "codemode": "Run code"
-    case "exec_command", "functions.exec_command", "shell_command", "bash": "Run command"
-    case "wait", "write_stdin": "Wait for running work"
-    case "apply_patch": "Edit files"
-    case "update_plan": "Update plan"
-    default: name
+  /// Display copy only; `name` always retains the wire identifier for expanded details.
+  public var displayName: String { ToolWording(name).label }
+
+  public var summary: String {
+    let wording = ToolWording(name)
+    switch status {
+    case .running: return wording.running + "…"
+    case .completed: return wording.past
+    case .failed: return "Failed · " + wording.label
     }
   }
   public let kind: Kind

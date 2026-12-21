@@ -167,7 +167,23 @@ struct ConversationView: View {
             .lineLimit(1)
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("conversation-title")
-          if let session { SessionDetails(session: session) }
+          if let session {
+            HStack(spacing: 6) {
+              if let purpose = session.purpose?.trimmingCharacters(in: .whitespacesAndNewlines), !purpose.isEmpty {
+                Text(purpose).accessibilityLabel("Purpose: \(purpose)")
+                  .accessibilityIdentifier("session-purpose")
+              }
+              if let status = session.statusText?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+                if session.purpose?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                  Text("·").accessibilityHidden(true)
+                }
+                Text(status).accessibilityLabel("Progress: \(status)")
+                  .accessibilityIdentifier("session-status-text")
+              }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.tail)
+          }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         if session != nil { BranchControls(phone: phone, actions: actions) }
@@ -178,7 +194,6 @@ struct ConversationView: View {
           .accessibilityLabel("Chat info")
           .disabled(session == nil)
         }
-        if let showRequests { RequestsBell(phone: phone, open: showRequests) }
       }
       MobileProjectBreadcrumb(workbench: phone)
       if horizontalSizeClass == .compact, session != nil, !phone.isDrafting {

@@ -12,8 +12,12 @@ final class AxoMobileMetadataTests: XCTestCase {
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Fix the sidebar spacing")
     XCTAssertEqual(app.staticTexts["session-purpose"].firstMatch.label, "Purpose: Bring iOS up to date")
     XCTAssertEqual(app.staticTexts["session-status-text"].firstMatch.label, "Progress: Checking compact layouts")
-    XCTAssertLessThan(app.staticTexts["session-status-text"].firstMatch.frame.maxY,
-      app.textViews["composer"].frame.minY)
+    let purpose = app.staticTexts["session-purpose"].firstMatch.frame
+    let progress = app.staticTexts["session-status-text"].firstMatch.frame
+    XCTAssertEqual(purpose.midY, progress.midY, accuracy: 1, "Purpose and progress share one compact line")
+    XCTAssertLessThan(purpose.height, 25)
+    XCTAssertLessThan(progress.height, 25)
+    XCTAssertLessThan(progress.maxY, app.textViews["composer"].frame.minY)
 
     let sidebar = app.buttons["Chats menu"]
     if sidebar.exists { sidebar.tapWhereItIs() }
