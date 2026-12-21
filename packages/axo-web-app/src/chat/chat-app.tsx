@@ -385,6 +385,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   };
   const chatProps = {
     workbench, basePath, dictation, wide, visible: !settings && !sheet && (wide || layer === "conversation"),
+    focusBlocked: !!action || infoVisible,
     onShowChats: pageProps.onShowChats, onToggleInfo: toggleInfo, onApps: appsUrl ? openApps : undefined,
   };
 

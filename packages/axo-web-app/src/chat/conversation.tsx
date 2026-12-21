@@ -39,12 +39,13 @@ const INITIAL_VISIBLE_ROWS = 20;
 const REVEAL_OLDER_STEP = 30;
 
 /** The current chat or draft. Narrow layouts reach the sidebar through the menu button. */
-export function Conversation({ coordinator, basePath, workbench, wide, visible, onShowChats, onToggleInfo, onApps, dictation }: {
+export function Conversation({ coordinator, basePath, workbench, wide, visible, focusBlocked = false, onShowChats, onToggleInfo, onApps, dictation }: {
   coordinator?: boolean;
   basePath: string;
   workbench: ChatWorkbench;
   wide: boolean;
   visible: boolean;
+  focusBlocked?: boolean;
   onShowChats: () => void;
   onToggleInfo: () => void;
   /** Settings › Apps: what the Session can use, from the box's + menu (Plugins). */
@@ -403,7 +404,6 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
       placed.current = focus;
       following.current = true;
       followEnd(element);
-      footer.current?.querySelector("textarea")?.focus({ preventScroll: true });
       return;
     }
     if (!scope || !transcript) return;
@@ -550,6 +550,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           dictation={dictation}
           placeholder={!host ? "Choose a Mac to start a draft" : "Message Axo"}
           canCompose={canCompose}
+          autoFocus={visible && !focusBlocked && !projects.dialogOpen && !workbench.hostFork}
+          projectId={project?.id ?? projects.activeId}
           canSend={online && workbench.canSubmit && (!workbench.newProjectId || (projects.loaded && !!project && !project.archived))}
           onSend={delivery => void send(delivery)}
           onEscape={stopReply}
@@ -588,11 +590,13 @@ const encoder = new TextEncoder();
  * the words. While listening the box becomes the listening bar. With a keyboard, Enter sends and
  * Shift-Enter starts a new line; on a touch screen Return starts a new line and Send sends.
  */
-function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSend, onEscape, onApps }: {
+function Composer({ workbench, dictation, placeholder, canCompose, autoFocus, projectId, canSend, onSend, onEscape, onApps }: {
   workbench: ChatWorkbench;
   dictation: DraftDictation | null;
   placeholder: string;
   canCompose: boolean;
+  autoFocus: boolean;
+  projectId: string | null;
   canSend: boolean;
   onSend: (delivery: Delivery) => void;
   /** Escape with nothing to cancel: stops the reply. */
@@ -650,20 +654,31 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   }, [draft, listening]);
 
   const draftKey = workbench.selectedDraftKey;
-  const previousDraft = useRef(draftKey);
+  const navigation = workbench.navigationRevision;
+  const previousNavigation = useRef(navigation);
   useEffect(() => {
-    const moved = previousDraft.current !== draftKey;
-    previousDraft.current = draftKey;
-    if (!canCompose || listening) return;
-    // Resolving the initial host can change the draft key after a keyboard toggle.
-    if (document.activeElement?.getAttribute("aria-controls") === "chat-sidebar") return;
-    // Bare `[`/`]` sidebar navigation keeps focus out of the composer so consecutive presses keep stepping.
+    const navigated = previousNavigation.current !== navigation;
+    previousNavigation.current = navigation;
+    if (!autoFocus || !canCompose || listening || workbench.readOnly) return;
+    // Touch navigation must not summon the OS keyboard. A keyboard/trackpad iPad reports fine.
+    if (window.matchMedia("(pointer: coarse)").matches) return;
+    const input = field.current;
+    if (!input || input.closest("[inert]")) return;
+    const dialogs = document.querySelectorAll<HTMLElement>('dialog[open], [role="dialog"], [aria-modal="true"]');
+    if ([...dialogs].some(dialog => dialog.getClientRects().length)) return;
+    // Keep inline edits and elicitation forms in control, even if their button has focus.
+    const editors = document.querySelectorAll<HTMLElement>(
+      '.branch-edit textarea, .queue-row textarea, .elicitation-card input, .elicitation-card textarea, .elicitation-card select, .question-input input',
+    );
+    if ([...editors].some(editor => editor.getClientRects().length && !editor.closest("[inert]"))) return;
+    const active = document.activeElement;
+    if (active !== input && active?.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+    // Resolving the initial host must not undo an explicit sidebar keyboard toggle.
+    if (!navigated && active?.getAttribute("aria-controls") === "chat-sidebar") return;
+    // Bare `[`/`]` navigation deliberately leaves focus in the sidebar for repeated presses.
     if (chatList.suppressComposerFocus) return;
-    // Focus a newly mounted composer without stealing focus from a dialog or search field.
-    if (moved || !document.activeElement || document.activeElement === document.body) {
-      field.current?.focus({ preventScroll: true });
-    }
-  }, [draftKey, canCompose, listening]);
+    field.current?.focus({ preventScroll: true });
+  }, [draftKey, navigation, projectId, autoFocus, canCompose, listening, workbench]);
 
   // Both menus use the agent's command list. A skill can appear anywhere the caret is typing.
   const session = workbench.selectedSession;

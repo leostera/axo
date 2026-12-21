@@ -25,6 +25,7 @@ interface Projects {
   filed?: ReadonlySet<string>;
   error: string | null;
   pending: boolean;
+  dialogOpen: boolean;
   activeId: string | null;
   href(id?: string | null): string;
   of(ref: ProjectRef): Project | undefined;
@@ -88,7 +89,7 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
   }, [items]);
 
   const value = useMemo<Projects>(() => ({
-    workbench, projects: items, loaded: !!snapshot, filed: workbench.filedSessions, error, pending, activeId, of,
+    workbench, projects: items, loaded: !!snapshot, filed: workbench.filedSessions, error, pending, dialogOpen: dialog !== null, activeId, of,
     href: id => projectPath(basePath, id), open, start,
     refresh: () => void workbench.refreshProjects(),
     create: onCreated => setDialog({ kind: "create", sessions: [], onCreated }),
@@ -107,7 +108,7 @@ export function ProjectsProvider({ workbench, basePath, activeId, open, start, c
       const ok = await workbench.updateProjects({ op: "update", id: project.id, pinned: !project.pinned, revision: snapshot.revision });
       setMutationError(!ok);
     },
-  }), [workbench, basePath, snapshot, items, pending, error, activeId, of, open, start]);
+  }), [workbench, basePath, snapshot, items, pending, error, dialog, activeId, of, open, start]);
 
   return <ProjectsContext.Provider value={value}>
     {children}
