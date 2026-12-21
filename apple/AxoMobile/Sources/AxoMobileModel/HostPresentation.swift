@@ -5,7 +5,7 @@ import AxoProtocol
 public enum HostPresentation {
   public static func isKnownMac(_ host: RemoteHost) -> Bool {
     guard host.hostKind == "macos", let identifier = host.model?.identifier else { return false }
-    return identifier.hasPrefix("Mac") || identifier.hasPrefix("iMac")
+    return host.model?.family != nil || identifier.hasPrefix("Mac") || identifier.hasPrefix("iMac")
   }
 
   public static func collectionName(_ hosts: [RemoteHost]) -> String {
@@ -24,7 +24,7 @@ public enum HostPresentation {
   public static func symbol(_ host: RemoteHost) -> String {
     if host.isCloud { return "cloud" }
     guard isKnownMac(host) else {
-      return host.hostKind == "windows" ? "desktopcomputer" : "server.rack"
+      return host.hostKind == "linux" ? "server.rack" : "desktopcomputer"
     }
     switch host.model?.family {
     case .laptop: return "laptopcomputer"

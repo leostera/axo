@@ -56,17 +56,22 @@ struct MobileProjectEditor: View {
     switch edit {
     case .edit(let original):
       guard let live = workbench.projects.project(original.id), live.name == original.name,
-        live.icon == original.icon, live.pinned == original.pinned, live.instructions == original.instructions,
+        live.icon == original.icon, live.symbol == original.symbol, live.pinned == original.pinned,
+        live.coordinatorModel == original.coordinatorModel, live.sessionModel == original.sessionModel,
+        live.instructions == original.instructions,
         !live.archived else { return "Project settings changed. Reopen the editor to review them." }
     case .add:
       return workbench.projects.project(draft.id)?.archived == false ? nil : "Restore this project before adding sessions."
     case .create: break
     }
+    if let symbol = draft.symbol, !ProjectPresentation.symbols.contains(symbol), !ProjectPresentation.isEmoji(symbol) {
+      return "Use a single emoji or a named project icon."
+    }
     if name.utf16.count > 80 { return "Keep the project name under 81 characters." }
     if workbench.projects.nameIsTaken(name, except: draft.id) {
       return "A project already has this name."
     }
-    if instructions.utf8.count > 15_000 { return "Instructions must fit in 15,000 bytes." }
+    if instructions.utf16.count > 32_768 { return "Keep project instructions within 32,768 characters." }
     return nil
   }
 
@@ -150,7 +155,26 @@ struct MobileProjectEditor: View {
           Image(systemName: icon.symbol).accessibilityLabel(icon.rawValue.capitalized).tag(icon)
         }
       }.pickerStyle(.segmented)
+      .onChange(of: draft.icon) { draft.symbol = nil }
+      Picker("More icons", selection: $draft.symbol) {
+        Text("Default icon").tag(nil as String?)
+        ForEach(ProjectPresentation.symbols, id: \.self) { symbol in
+          Label(symbol.capitalized, systemImage: ProjectPresentation.systemSymbol(symbol) ?? "folder")
+            .tag(Optional(symbol))
+        }
+        if let symbol = draft.symbol, !ProjectPresentation.symbols.contains(symbol) {
+          Text(symbol).tag(Optional(symbol))
+        }
+      }
+      .accessibilityIdentifier("project-symbol-picker")
+      TextField("Custom emoji", text: Binding(
+        get: { draft.symbol.flatMap { ProjectPresentation.symbols.contains($0) ? nil : $0 } ?? "" },
+        set: { draft.symbol = $0.isEmpty ? nil : $0 }))
+        .accessibilityIdentifier("project-emoji")
       Toggle("Pin to sidebar", isOn: $draft.pinned)
+    }
+    Section("Model defaults") {
+      ProjectModelDefaults(workbench: workbench, coordinator: $draft.coordinatorModel, session: $draft.sessionModel)
     }
     Section {
       TextField("How should agents work on this project?", text: $draft.instructions, axis: .vertical)
@@ -159,8 +183,8 @@ struct MobileProjectEditor: View {
       Text("Project instructions")
     } footer: {
       Text("Included in the first message of new sessions here. Existing sessions stay unchanged.")
-      if instructions.utf8.count > 12_000 {
-        Text("\(instructions.utf8.count) of 15,000 bytes. Your first message and instructions share a 16,000 byte limit.")
+      if instructions.utf16.count > 28_000 {
+        Text("\(instructions.utf16.count) of 32,768 characters.")
       }
     }
   }
@@ -214,6 +238,105 @@ struct MobileProjectEditor: View {
   }
 }
 
+private struct ProjectModelDefaults: View {
+  let workbench: PhoneWorkbench
+  @Binding var coordinator: AccountProject.ModelDefault?
+  @Binding var session: AccountProject.ModelDefault?
+  @State private var source: UUID?
+
+  private var online: [RemoteHost] { workbench.hosts.metadata.filter { $0.status == .online } }
+  private var host: RemoteHost? {
+    online.first { $0.hostId == (source ?? workbench.selection?.host) } ?? online.first
+  }
+
+  var body: some View {
+    if !online.isEmpty {
+      Picker("Models from", selection: Binding(get: { host?.hostId }, set: { source = $0 })) {
+        ForEach(online, id: \.hostId) { host in Text(host.label).tag(Optional(host.hostId)) }
+      }
+    } else {
+      Text("Connect a machine to browse its models.").foregroundStyle(.secondary)
+    }
+    ProjectRoleModel(workbench: workbench, title: "Coordinator", host: host, value: $coordinator)
+    ProjectRoleModel(workbench: workbench, title: "Project sessions", host: host, value: $session)
+    Text("Applies when starting a new session. Existing sessions keep their settings.")
+      .font(.footnote).foregroundStyle(.secondary)
+  }
+}
+
+private struct ProjectRoleModel: View {
+  let workbench: PhoneWorkbench
+  let title: String
+  let host: RemoteHost?
+  @Binding var value: AccountProject.ModelDefault?
+  @State private var models: [PiModel]?
+  @State private var failure: String?
+  @State private var retry = 0
+  private struct CatalogKey: Equatable {
+    let host: RemoteHostRef?
+    let agent: CodingAgent?
+    let retry: Int
+  }
+  private var selected: PiModel? {
+    models?.first { $0.provider == value?.model?.provider && $0.id == value?.model?.id }
+  }
+
+  var body: some View {
+    Picker(title + " harness", selection: Binding(
+      get: { value?.agent }, set: { value = $0.map { AccountProject.ModelDefault(agent: $0) } })) {
+      Text("Inherit").tag(nil as CodingAgent?)
+      ForEach(CodingAgent.allCases) { agent in Text(agent.displayName).tag(Optional(agent)) }
+    }
+      .accessibilityIdentifier(title == "Coordinator" ? "project-coordinator-harness" : "project-sessions-harness")
+      .task(id: CatalogKey(host: host?.reference, agent: value?.agent, retry: retry)) {
+        models = nil; failure = nil
+        guard let host, let agent = value?.agent, agent != .claudeCode else { return }
+        do {
+          let found = try await workbench.projectModels(on: host.reference, agent: agent)
+          try Task.checkCancellation()
+          models = found
+        } catch is CancellationError { return }
+        catch { failure = "Couldn’t read models from this host." }
+      }
+    if let choice = value {
+      if choice.agent != .claudeCode {
+        Picker(title + " model", selection: Binding(
+          get: { value?.model }, set: { model in
+            guard var choice = value else { return }
+            choice.model = model
+            choice.thinkingLevel = nil
+            value = choice
+          })) {
+          Text("Host default").tag(nil as AccountProject.ModelIdentity?)
+          ForEach(models ?? [], id: \.self) { model in
+            Text(model.name + " · " + model.provider)
+              .tag(Optional(AccountProject.ModelIdentity(provider: model.provider, id: model.id)))
+          }
+          if let model = choice.model, selected == nil {
+            Text(model.provider + "/" + model.id).tag(Optional(model))
+          }
+        }.disabled(host == nil || models == nil)
+        if let model = selected, !model.thinkingLevels.isEmpty {
+          Picker(title + " thinking", selection: Binding(
+            get: { value?.thinkingLevel }, set: { value?.thinkingLevel = $0 })) {
+            Text("Host default").tag(nil as ThinkingLevel?)
+            ForEach(model.thinkingLevels, id: \.self) { level in Text(level.title).tag(Optional(level)) }
+          }
+        }
+        if let failure {
+          Text(failure).font(.caption).foregroundStyle(.secondary)
+          Button("Retry \(title.lowercased()) models") { retry += 1 }
+        } else if host != nil && models == nil {
+          ProgressView("Loading \(title.lowercased()) models…")
+        }
+      } else {
+        Text("Host default").font(.caption).foregroundStyle(.secondary)
+      }
+    }
+
+  }
+}
+
 struct ProjectDestination: View {
   let workbench: PhoneWorkbench
   let sessions: [ProjectSession]
@@ -255,7 +378,7 @@ struct ProjectDestination: View {
             let current = assigned == [project.id]
             Button { move(to: project.id) } label: {
               HStack {
-                Image(systemName: project.icon.symbol).foregroundStyle(project.icon.color)
+                ProjectIcon(project: project)
                 Text(project.name)
                 Spacer()
                 if current { Image(systemName: "checkmark") }

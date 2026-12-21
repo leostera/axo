@@ -84,7 +84,13 @@ public final class PhoneWorkbench {
   public let hosts: HostsModel
   public let projects = MobileProjects()
   public let branches = MobileBranches()
-  public private(set) var assistantSession: AssistantSession?
+  public private(set) var assistantSession: AssistantSession? {
+    didSet {
+      hosts.directory.excludeAssistant(assistantSession.map {
+        ProjectSession(hostId: $0.hostId, sessionId: $0.sessionId)
+      })
+    }
+  }
   public private(set) var assistantReady = false
   public private(set) var assistantFailure: String?
   @ObservationIgnored private var assistantRead = UUID()

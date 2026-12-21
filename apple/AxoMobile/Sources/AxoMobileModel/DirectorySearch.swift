@@ -8,13 +8,14 @@ public actor DirectorySearch {
   public struct Options: Equatable, Sendable {
     public enum State: Sendable { case all, working, waiting, ready, starting, stopped, offline, unknown }
     public enum Scope: Sendable { case all, pinned, active, earlier, unread }
-    public enum Order: Sendable { case activity, created, name }
+    public enum Order: Sendable { case relevance, workingFirst, activity, created, name }
     public var host: UUID?
+    public var session: ProjectSession?
     public var agent: CodingAgent?
     public var unknownAgent = false
     public var state = State.all
     public var scope = Scope.all
-    public var order = Order.activity
+    public var order = Order.relevance
     public var pins = ChatPins()
     public var seen = ChatSeen(baseline: 0)
     public var now: Int64 = 0
@@ -23,27 +24,37 @@ public actor DirectorySearch {
     public var running: ProjectSession?
     public var excludingProject: UUID?
     public var excludeCoordinators = false
+    public var workspaceGroup: SessionDirectory.WorkspaceGroup?
     public init() {}
   }
   struct Record: Sendable {
     let entry: ChatMenuEntry
     var title: String
     var fields: [String]
+    let workspaceFields: [String]
     var projectName: String?
     let projectID: UUID?
     let activity: TimeInterval
     let pending: Bool
+    let running: Bool
     let coordinator: Bool
     var sortName = ""
+    let sortTitle: String
     var titleBytes: [UInt8] = []
     var fieldBytes: [[UInt8]] = []
-    init(_ entry: ChatMenuEntry, project: AccountProject?, pending: Bool = false) {
+    var workspaceBytes: [[UInt8]] = []
+    init(_ entry: ChatMenuEntry, project: AccountProject?, pending: Bool = false, running: Bool = false) {
       self.pending = pending
+      self.running = running
       coordinator = project?.coordinator == entry.projectRef
       self.entry = entry
       title = entry.session.displayName
+      sortTitle = String(entry.session.displayName.drop(while: { $0.isWhitespace }))
       fields = [entry.session.folderName, entry.host.label, entry.session.agent?.displayName,
                 entry.session.sessionId.rawValue, project?.name].compactMap { $0 }
+      let state = MobileSessionActivity(entry: entry, pending: pending, running: running)
+      workspaceFields = [state.needsAttention ? "Needs you" : state.working ? "Working" : "Idle",
+                         coordinator ? "Coordinator" : ""]
       projectName = project?.name
       projectID = project?.id
       activity = ChatMenu.activity(entry.session).timeIntervalSince1970
@@ -51,6 +62,11 @@ public actor DirectorySearch {
     static func normalize(_ text: String) -> String {
       text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
+  }
+  public struct SessionResults: Sendable {
+    public let entries: [ChatMenuEntry]
+    public let total: Int
+    public init(entries: [ChatMenuEntry] = [], total: Int = 0) { self.entries = entries; self.total = total }
   }
   public struct ProjectResults: Sendable {
     public var projects: [AccountProject] = []
@@ -110,6 +126,7 @@ public actor DirectorySearch {
         // Normalize only at ingestion, and on the search actor rather than the UI executor.
         record.titleBytes = Array(record.title.utf8)
         record.fieldBytes = record.fields.map { Array($0.utf8) }
+        record.workspaceBytes = record.workspaceFields.map { Array($0.utf8) }
         record.title = Record.normalize(record.title)
         record.projectName = record.projectName.map(Record.normalize)
         record.sortName = Self.numericKey(record.title)
@@ -126,15 +143,27 @@ public actor DirectorySearch {
     let record: Record
     let score: Double
     let order: Options.Order
+    let working: Bool
+    func titleBefore(_ other: Match) -> Bool {
+      let result = record.sortTitle.compare(other.record.sortTitle,
+        options: [.caseInsensitive, .diacriticInsensitive, .numeric], locale: .current)
+      if result != .orderedSame { return result == .orderedAscending }
+      let a = record.entry, b = other.record.entry
+      if a.host.hostId != b.host.hostId { return a.host.hostId.uuidString < b.host.hostId.uuidString }
+      return a.session.sessionId.rawValue < b.session.sessionId.rawValue
+    }
     func better(than other: Match) -> Bool {
       switch order {
-      case .activity:
+      case .relevance:
         if score != other.score { return score > other.score }
+      case .workingFirst:
+        if working != other.working { return working }
+        if working { return titleBefore(other) }
+      case .activity: break
       case .created:
         let lhs = record.entry.session.createdAt ?? 0, rhs = other.record.entry.session.createdAt ?? 0
         if lhs != rhs { return lhs > rhs }
-      case .name:
-        if record.sortName != other.record.sortName { return record.sortName < other.record.sortName }
+      case .name: return titleBefore(other)
       }
       if record.activity != other.record.activity { return record.activity > other.record.activity }
       let created = record.entry.session.createdAt ?? 0, otherCreated = other.record.entry.session.createdAt ?? 0
@@ -147,17 +176,23 @@ public actor DirectorySearch {
   }
   public func matches(_ text: String, limit: Int = 200, project: UUID? = nil, standalone: Bool = false,
                       options: Options = .init()) throws -> [ChatMenuEntry] {
+    try sessionRows(text, limit: limit, project: project, standalone: standalone, options: options).entries
+  }
+
+  public func sessionRows(_ text: String, limit: Int = 200, project: UUID? = nil, standalone: Bool = false,
+                          options: Options = .init()) throws -> SessionResults {
     let limit = max(0, min(limit, 10_000))
-    guard limit > 0 else { return [] }
+    guard limit > 0 else { return SessionResults() }
     let query = SessionQuery(Record.normalize(text))
     let needles = query.searchWords.map(matcher.prepare)
     var buffer = matcher.makeBuffer()
     var heap: [Match] = []
     heap.reserveCapacity(limit)
-    var visited = 0
+    var visited = 0, total = 0
     let pins = Set(options.pins.ids)
     let refs: AnySequence<ProjectSession>
-    if let project { refs = AnySequence(byProject[project] ?? []) }
+    if let session = options.session { refs = AnySequence(CollectionOfOne(session)) }
+    else if let project { refs = AnySequence(byProject[project] ?? []) }
     else if standalone && !query.hasProjectFilter { refs = AnySequence(standaloneRefs) }
     else { refs = AnySequence(records.keys) }
     for ref in refs {
@@ -170,11 +205,14 @@ public actor DirectorySearch {
       var score = 0.0
       var matched = true
       for needle in needles {
-        guard let termScore = Self.score(needle, in: record, matcher: matcher, buffer: &buffer) else { matched = false; break }
+        guard let termScore = Self.score(needle, in: record, workspace: options.workspaceGroup != nil, matcher: matcher, buffer: &buffer) else { matched = false; break }
         score += termScore
       }
       guard matched else { continue }
-      let next = Match(record: record, score: score, order: options.order)
+      total += 1
+      let working = MobileSessionActivity(entry: record.entry, pending: record.pending,
+        running: record.running || options.running == ref).working
+      let next = Match(record: record, score: score, order: options.order, working: working)
       if heap.count < limit {
         heap.append(next)
         var index = heap.count - 1
@@ -195,7 +233,7 @@ public actor DirectorySearch {
       }
     }
     try Task.checkCancellation()
-    return heap.sorted { $0.better(than: $1) }.map(\.record.entry)
+    return SessionResults(entries: heap.sorted { $0.better(than: $1) }.map(\.record.entry), total: total)
   }
   public func projectRows(_ text: String, archived: Bool = false, pinned: Bool = false,
                           byName: Bool = false, limit: Int = 200) throws -> ProjectResults {
@@ -227,10 +265,14 @@ public actor DirectorySearch {
     if options.unknownAgent && session.agent != nil { return false }
     if let excluded = options.excludingProject, excluded == record.projectID { return false }
     if options.excludeCoordinators && record.coordinator { return false }
-    if options.scope == .all && options.state == .all { return true }
+    if options.scope == .all && options.state == .all && options.workspaceGroup == nil { return true }
     let online = entry.host.status == .online
     let waiting = record.pending || online && session.status == .needsAttention
-    let working = online && session.status != .unavailable && (session.status == .working || session.status == .starting || options.running == ref)
+    let working = online && session.status != .unavailable && (session.status == .working || session.status == .starting || record.running || options.running == ref)
+    if let group = options.workspaceGroup {
+      let actual: SessionDirectory.WorkspaceGroup = waiting ? .needsYou : working ? .working : .idle
+      if actual != group { return false }
+    }
     let unread = record.activity > Double(options.seen.seenAt[session.sessionId] ?? options.seen.baseline)
     let active = waiting || working || online && options.keepingActive == ref || Double(options.now) - record.activity < Double(options.activeWindow)
     let pinned = pins.contains(session.sessionId)
@@ -254,7 +296,7 @@ public actor DirectorySearch {
   }
   /// Preserve the shared search engine's Smith-Waterman ranking, but reuse prepared query
   /// buffers and cached UTF-8. Highlights and complete result sorting are not needed here.
-  private static func score(_ needle: FuzzyQuery, in record: Record,
+  private static func score(_ needle: FuzzyQuery, in record: Record, workspace: Bool,
                             matcher: FuzzyMatcher, buffer: inout ScoringBuffer) -> Double? {
     var best = record.titleBytes.withUnsafeBufferPointer {
       matcher.score(utf8: $0, against: needle, buffer: &buffer)?.score ?? 0
@@ -264,6 +306,12 @@ public actor DirectorySearch {
         matcher.score(utf8: $0, against: needle, buffer: &buffer)?.score ?? 0
       }
       best = max(best, score * 0.5)
+    }
+    if workspace {
+      for field in record.workspaceBytes {
+        let score = field.withUnsafeBufferPointer { matcher.score(utf8: $0, against: needle, buffer: &buffer)?.score ?? 0 }
+        best = max(best, score * 0.5)
+      }
     }
     return best > 0 ? best : nil
   }

@@ -2,9 +2,9 @@ import AxoProtocol
 import Foundation
 import Observation
 
-/// The chat list's groups, as the Mac's sidebar has them (SessionNavigation.swift) and the web app
-/// lists them: Pinned, then Active, then Earlier. Pins, what was seen and how to group live on this
-/// phone alone, under the Mac's key names, and never reach the Mac, the cloud or another device.
+/// Active/Earlier are directory filters and the Watch's compact grouping. The iOS sidebar uses
+/// SidebarSection instead: status is a marker within Sessions, not a separate navigation group.
+/// Pins, seen marks and sorting preferences stay on this device.
 public enum ChatGroup: Int, CaseIterable, Comparable, Sendable {
   /// Pinned chats, in the order they were pinned.
   case pinned
@@ -28,6 +28,17 @@ public struct ChatGroupSection: Identifiable, Equatable, Sendable {
   public let group: ChatGroup
   public let chats: [ChatMenuEntry]
   public var id: ChatGroup { group }
+}
+
+/// Sidebar grouping is deliberately independent from Active/Earlier directory filters.
+public enum SidebarGroup: String, Sendable {
+  case pinned, sessions
+  public var title: String { self == .pinned ? "Pinned" : "Sessions" }
+}
+public struct SidebarSection: Identifiable, Equatable, Sendable {
+  public let group: SidebarGroup
+  public let chats: [ChatMenuEntry]
+  public var id: SidebarGroup { group }
 }
 
 // MARK: - Pins
@@ -193,6 +204,8 @@ public struct ChatGroupingSettings: Codable, Equatable, Sendable {
   public var showsGroupTitles = true
   /// Whether Earlier starts folded away under its title.
   public var earlierCollapsed = false
+  /// Old history folding must not hide current work after the sidebar cutover.
+  public var sessionsCollapsed = false
   /// Older settings stored nil for "All". Use the sidebar maximum for that setting.
   public var earlierLimit: Int?
 
@@ -216,6 +229,7 @@ public struct ChatGroupingSettings: Codable, Equatable, Sendable {
     earlierOrder = Self.groupOrderOrDefault(value(.earlierOrder, defaults.earlierOrder), defaults.earlierOrder)
     showsGroupTitles = value(.showsGroupTitles, defaults.showsGroupTitles)
     earlierCollapsed = value(.earlierCollapsed, defaults.earlierCollapsed)
+    sessionsCollapsed = value(.sessionsCollapsed, defaults.sessionsCollapsed)
     let limit: Int? = value(.earlierLimit, nil)
     earlierLimit = limit.flatMap { $0 > 0 ? min($0, Self.maxEarlier) : nil }
   }
@@ -267,6 +281,34 @@ public struct ChatActivityFocus: Equatable {
 }
 
 public enum ChatGrouping {
+  /// Input is the directory's bounded default-order window, not the complete account listing.
+  public static func sidebarSections(_ entries: [ChatMenuEntry], pins: ChatPins,
+    settings: ChatGroupingSettings = .init(),
+    activity: (ChatMenuEntry) -> MobileSessionActivity = { MobileSessionActivity(entry: $0, pending: false, running: false) }
+  ) -> [SidebarSection] {
+    let pinned = entries.filter { pins.contains($0.session.sessionId) }
+    let sessions = entries.filter { !pins.contains($0.session.sessionId) }
+    var result: [SidebarSection] = []
+    if !pinned.isEmpty {
+      result.append(SidebarSection(group: .pinned, chats: ordered(pinned, by: settings.pinnedOrder, pins: pins)))
+    }
+    if !sessions.isEmpty {
+      let sorted = settings.earlierOrder == .activity
+        ? ChatMenu.workingFirst(sessions, activity: activity)
+        : ordered(sessions, by: settings.earlierOrder, pins: pins)
+      result.append(SidebarSection(group: .sessions, chats: sorted))
+    }
+    return result
+  }
+
+  /// Hold only the sessions section; pin changes always take effect immediately.
+  public static func holdingSidebar(_ held: [SidebarSection]?, live: [SidebarSection]) -> [SidebarSection] {
+    guard let previous = held?.first(where: { $0.group == .sessions }),
+      let current = live.first(where: { $0.group == .sessions }) else { return live }
+    let chats = ChatMenu.holding(previous.chats.map(\.key), live: current.chats)
+    return live.map { $0.group == .sessions ? SidebarSection(group: .sessions, chats: chats) : $0 }
+  }
+
   /// Folding and limits hide other chats, never the selected destination. Preserve list order.
   public static func visible(
     _ entries: [ChatMenuEntry], folded: Bool = false, limit: Int? = nil, keeping selected: ChatMenuEntry.Key? = nil
@@ -359,13 +401,7 @@ public enum ChatGrouping {
       let rank = Dictionary(uniqueKeysWithValues: pins.ids.enumerated().map { ($1, $0) })
       return entries.sorted { (rank[$0.session.sessionId] ?? .max) < (rank[$1.session.sessionId] ?? .max) }
     case .name:
-      return entries.sorted { left, right in
-        switch left.session.displayName.localizedStandardCompare(right.session.displayName) {
-        case .orderedAscending: true
-        case .orderedDescending: false
-        case .orderedSame: left.session.sessionId.rawValue < right.session.sessionId.rawValue
-        }
-      }
+      return entries.sorted(by: ChatMenu.compareTitles)
     case .created:
       return entries.sorted { left, right in
         let (leftCreated, rightCreated) = (left.session.createdAt ?? 0, right.session.createdAt ?? 0)

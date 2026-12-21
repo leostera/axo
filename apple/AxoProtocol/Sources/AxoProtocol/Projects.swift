@@ -21,9 +21,31 @@ public struct AccountProject: Decodable, Identifiable, Equatable, Sendable {
     case folder, orbit, bolt, cube, layers, cloud
   }
 
+  /// Identities only: model labels and supported thinking levels belong to each host's catalog.
+  public struct ModelIdentity: Codable, Hashable, Sendable {
+    public let provider: String
+    public let id: String
+    public init(provider: String, id: String) { self.provider = provider; self.id = id }
+  }
+
+  public struct ModelDefault: Codable, Equatable, Sendable {
+    public var agent: CodingAgent
+    public var model: ModelIdentity?
+    public var thinkingLevel: ThinkingLevel?
+
+    public init(agent: CodingAgent, model: ModelIdentity? = nil, thinkingLevel: ThinkingLevel? = nil) {
+      self.agent = agent
+      self.model = agent == .claudeCode ? nil : model
+      self.thinkingLevel = self.model == nil ? nil : thinkingLevel
+    }
+  }
+
   public let id: UUID
   public var name: String
   public var icon: Icon
+  public var symbol: String?
+  public var coordinatorModel: ModelDefault?
+  public var sessionModel: ModelDefault?
   public var instructions: String
   public var pinned: Bool
   public var archived: Bool
@@ -31,10 +53,14 @@ public struct AccountProject: Decodable, Identifiable, Equatable, Sendable {
   public var coordinator: ProjectSession?
 
   public init(id: UUID = UUID(), name: String = "", icon: Icon = .folder, instructions: String = "",
-    pinned: Bool = true, archived: Bool = false, sessions: [ProjectSession] = []) {
+    pinned: Bool = true, archived: Bool = false, sessions: [ProjectSession] = [], symbol: String? = nil,
+    coordinatorModel: ModelDefault? = nil, sessionModel: ModelDefault? = nil) {
     self.id = id
     self.name = name
     self.icon = icon
+    self.symbol = symbol
+    self.coordinatorModel = coordinatorModel
+    self.sessionModel = sessionModel
     self.instructions = instructions
     self.pinned = pinned
     self.archived = archived
@@ -59,7 +85,7 @@ public enum ProjectRequest: Encodable, Sendable {
   case update(AccountProject, revision: Int)
   case move([ProjectSession], to: UUID?, revision: Int)
 
-  private enum Key: CodingKey { case op, id, revision, name, icon, instructions, pinned, archived, sessions }
+  private enum Key: CodingKey { case op, id, revision, name, icon, symbol, instructions, pinned, archived, sessions, coordinatorModel, sessionModel }
 
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: Key.self)
@@ -70,9 +96,16 @@ public enum ProjectRequest: Encodable, Sendable {
       if case .create = self {
         try c.encode("create", forKey: .op)
         try c.encode(project.sessions, forKey: .sessions)
+        try c.encodeIfPresent(project.symbol, forKey: .symbol)
+        try c.encodeIfPresent(project.coordinatorModel, forKey: .coordinatorModel)
+        try c.encodeIfPresent(project.sessionModel, forKey: .sessionModel)
       } else {
         try c.encode("update", forKey: .op)
         try c.encode(project.archived, forKey: .archived)
+        // Null explicitly clears an inherited default or extended icon on update.
+        try c.encode(project.symbol, forKey: .symbol)
+        try c.encode(project.coordinatorModel, forKey: .coordinatorModel)
+        try c.encode(project.sessionModel, forKey: .sessionModel)
       }
       try c.encode(revision, forKey: .revision)
       try c.encode(project.id.uuidString.lowercased(), forKey: .id)

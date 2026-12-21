@@ -3,6 +3,56 @@ import AxoProtocol
 import Foundation
 import Observation
 
+/// Matches Web's width breakpoint and adjustable rail bounds.
+public enum ProjectWorkspaceLayout {
+  public static let defaultFraction = 0.43
+  public static func fraction(_ value: Double) -> Double { min(0.60, max(0.32, value)) }
+  public static func canSplit(width: Double) -> Bool { width >= 766 }
+}
+
+/// Web's extended project symbols, kept separate from its six legacy wire icons.
+public enum ProjectPresentation {
+  public static let symbols = [
+    "terminal", "code", "branch", "database", "cpu", "network", "globe", "plug",
+    "wrench", "flask", "shield", "chart", "checklist", "book", "mail", "chat",
+    "waveform", "camera", "video", "pencil", "rocket", "star", "moon", "sparkles",
+  ]
+  public static func systemSymbol(_ symbol: String) -> String? {
+    switch symbol {
+    case "terminal": "terminal"
+    case "code": "chevron.left.forwardslash.chevron.right"
+    case "branch": "arrow.triangle.branch"
+    case "database": "externaldrive"
+    case "cpu": "cpu"
+    case "network": "network"
+    case "globe": "globe"
+    case "plug": "powerplug"
+    case "wrench": "wrench"
+    case "flask": "flask"
+    case "shield": "shield"
+    case "chart": "chart.bar"
+    case "checklist": "checklist"
+    case "book": "book"
+    case "mail": "envelope"
+    case "chat": "bubble.left"
+    case "waveform": "waveform"
+    case "camera": "camera"
+    case "video": "video"
+    case "pencil": "pencil"
+    case "rocket": "paperplane"
+    case "star": "star"
+    case "moon": "moon"
+    case "sparkles": "sparkles"
+    default: nil
+    }
+  }
+  public static func isEmoji(_ value: String) -> Bool {
+    value.utf16.count <= 64 && value.count == 1
+      && value.unicodeScalars.contains { $0.properties.isEmoji }
+      && (value.unicodeScalars.count > 1 || value.unicodeScalars.first!.value > 127)
+  }
+}
+
 extension AccountFeed {
   public func projects(_ request: ProjectRequest) async throws -> ProjectSnapshot {
     throw AxoClientError.invalidResponse("Projects are unavailable on this connection.")
@@ -261,6 +311,15 @@ extension PhoneWorkbench {
     guard let selection else { return nil }
     guard let session = selection.session else { return selection.projectID.flatMap { projects.project($0) } }
     return projects.project(of: ProjectSession(hostId: selection.host, sessionId: session))
+  }
+
+  /// Read catalogs without navigating, creating a session or changing the active composer's model.
+  public func projectModels(on target: RemoteHostRef, agent: CodingAgent) async throws -> [PiModel] {
+    guard let connection = feed as? AccountConnection, link == .connected,
+      hosts.host(target.hostId)?.reference == target else { throw CancellationError() }
+    let models = try await HostConnection(account: connection, host: target).availableModels(for: agent)
+    guard link == .connected, hosts.host(target.hostId)?.reference == target else { throw CancellationError() }
+    return models
   }
 
   public func refreshProjects() async {

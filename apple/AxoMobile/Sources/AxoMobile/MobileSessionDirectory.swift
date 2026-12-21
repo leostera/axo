@@ -18,7 +18,7 @@ struct DirectorySessionTitle: View, Equatable {
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(entry.session.displayName).font(.callout.weight(unread ? .semibold : .regular)).lineLimit(1)
-      SessionDetails(session: entry.session)
+      SessionDetails(session: entry.session, wrap: true)
       let role = coordinator ? "Coordinator" : nil
       Text([role, projectName, entry.session.folderName, entry.host.label].compactMap { $0 }.joined(separator: " · "))
         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -40,7 +40,7 @@ private enum DirectoryHarness: Hashable { case all, unknown, agent(CodingAgent) 
 private enum Membership: Hashable { case standalone, all, project(UUID) }
 
 private enum DirectoryOrder: String, CaseIterable {
-  case activity = "Latest activity", created = "Newest first", name = "Name"
+  case workingFirst = "Working A–Z, then latest", activity = "Latest activity", created = "Newest first", name = "Name (A to Z)"
 }
 
 private struct SessionFilters: Equatable {
@@ -53,7 +53,7 @@ private struct SessionFilters: Equatable {
     if case .project(let id) = membership { return id }
     return nil
   }
-  var order = DirectoryOrder.activity
+  var order = DirectoryOrder.workingFirst
 }
 
 struct MobileSessionDirectory: View {
@@ -129,6 +129,7 @@ struct MobileSessionDirectory: View {
     case .unread: options.scope = .unread
     }
     switch filters.order {
+    case .workingFirst: options.order = .workingFirst
     case .activity: options.order = .activity
     case .created: options.order = .created
     case .name: options.order = .name
@@ -173,8 +174,10 @@ struct MobileSessionDirectory: View {
       let id = project?.id ?? filters.projectID
       if workbench.projects.revision == nil && (showStandalone || SessionQuery(query).hasProjectFilter) { matches = []; return }
       if query.isEmpty && filters.scope == .all && filters.state == .all && filters.harness == .all
-        && filters.host == nil && filters.order == .activity {
-        matches = workbench.hosts.directory.entries(in: id, limit: limit, standaloneOnly: showStandalone)
+        && filters.host == nil && (filters.order == .workingFirst || filters.order == .activity) {
+        matches = filters.order == .workingFirst
+          ? workbench.hosts.directory.navigationEntries(in: id, limit: limit, standaloneOnly: showStandalone)
+          : workbench.hosts.directory.entries(in: id, limit: limit, standaloneOnly: showStandalone)
         return
       }
       do {
@@ -264,7 +267,7 @@ struct MobileSessionDirectory: View {
           workbench.openCoordinator(project)
           open()
         } label: {
-          Label("Coordinator", systemImage: project.icon.symbol)
+          HStack(spacing: 6) { ProjectIcon(project: project); Text("Coordinator") }
             .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
         }.disabled(!workbench.canOpenCoordinator(project))
         Spacer()
@@ -363,19 +366,19 @@ struct MobileSessionDirectory: View {
         open()
       }
     } label: {
-      HStack(spacing: 10) {
+      HStack(alignment: .top, spacing: 10) {
         if mode != .browse {
           let checked = selecting ? selection.contains(ref) : coordinator
           Image(systemName: checked ? "checkmark.circle.fill" : "circle")
             .foregroundStyle(checked ? Color.blue : .secondary)
         }
+        SessionIcon(session: entry.session)
         DirectorySessionTitle(entry: entry, project: owner, unread: unread).equatable()
         if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
-        if state.working || unread || state.needsAttention || state.stopped {
+        HStack(spacing: 8) {
+          Text(ChatMenu.age(of: ChatMenu.activity(entry.session), now: .now)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
           SessionMarker(busy: state.working, needs: state.needsAttention, unread: unread, stopped: state.stopped)
-        } else {
-          Text(ChatMenu.age(of: ChatMenu.activity(entry.session), now: .now)).font(.caption).foregroundStyle(.secondary)
-        }
+        }.frame(height: 18)
       }.frame(minHeight: 44).contentShape(Rectangle())
     }
     .buttonStyle(.plain).disabled(mode != .browse && coordinator)

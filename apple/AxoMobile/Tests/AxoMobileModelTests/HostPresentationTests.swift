@@ -28,7 +28,7 @@ final class HostPresentationTests: XCTestCase {
     let unknown = host(label: "MacBook Pro")
     XCTAssertFalse(HostPresentation.isKnownMac(unknown))
     XCTAssertEqual(HostPresentation.collectionName([unknown]), "Hosts")
-    XCTAssertEqual(HostPresentation.symbol(unknown), "server.rack")
+    XCTAssertEqual(HostPresentation.symbol(unknown), "desktopcomputer")
     XCTAssertFalse(HostPresentation.isKnownMac(host(kind: "linux",
       model: HostModel(identifier: "Mac13,2", name: "Mac Studio"))))
   }

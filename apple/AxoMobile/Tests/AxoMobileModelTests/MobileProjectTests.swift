@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class MobileProjectTests: XCTestCase {
-  private let method = "axo.client.projects.v2"
+  private let method = "axo.client.projects.v4"
 
   private func directory(_ project: AccountProject, revision: Int) throws -> String {
     func address(_ ref: ProjectSession) -> [String: String] {

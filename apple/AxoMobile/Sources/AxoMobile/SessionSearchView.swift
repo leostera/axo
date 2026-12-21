@@ -133,26 +133,19 @@ struct SessionSearchView: View {
     let detail = [workbench.projects.project(of: match.projectRef)?.name, match.session.folderName, match.host.label]
       .compactMap { $0 }.joined(separator: " · ")
     return Button { open(match) } label: {
-      HStack(spacing: 10) {
-        Group {
-          if let agent = match.session.agent {
-            Image(agent.logoName).resizable().scaledToFit().accessibilityLabel(agent.displayName)
-          } else {
-            Image(systemName: "bubble.left").foregroundStyle(.secondary)
-          }
-        }.frame(width: 18, height: 18)
+      HStack(alignment: .top, spacing: 10) {
+        SessionIcon(session: match.session)
         VStack(alignment: .leading, spacing: 3) {
-          Text(match.session.displayName).font(.callout.weight(unread && marker.showsBold ? .semibold : .regular))
-          SessionDetails(session: match.session)
-          Text(detail).font(.caption).foregroundStyle(.secondary)
-        }.lineLimit(1)
+          Text(match.session.displayName).font(.callout.weight(unread && marker.showsBold ? .semibold : .regular)).lineLimit(1)
+          SessionDetails(session: match.session, wrap: true)
+          Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
         Spacer(minLength: 0)
-        if activity.working || activity.needsAttention || activity.stopped || unread && marker.showsDot {
-          SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unread && marker.showsDot, stopped: activity.stopped)
-        } else {
+        HStack(spacing: 8) {
           Text(ChatMenu.age(of: ChatMenu.activity(match.session), now: .now))
             .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-        }
+          SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unread && marker.showsDot, stopped: activity.stopped)
+        }.frame(height: 18)
       }
       .padding(.horizontal, 12).padding(.vertical, 9)
       .background(focused ? Color.primary.opacity(0.075) : .clear, in: RoundedRectangle(cornerRadius: 10))

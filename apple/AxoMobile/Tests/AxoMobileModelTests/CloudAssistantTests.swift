@@ -164,6 +164,9 @@ final class CloudAssistantTests: XCTestCase {
     let old = try XCTUnwrap(world.phone.hosts.hosts.first { $0.hostId == world.mac })
     XCTAssertTrue(world.phone.sessions(of: old).contains { $0.sessionId == 1 })
     XCTAssertEqual(world.phone.assistantSession, cloudRef)
+    XCTAssertNil(world.phone.hosts.directory.entry(ProjectSession(hostId: world.cloud, sessionId: 2)))
+    XCTAssertNotNil(world.phone.hosts.directory.entry(ProjectSession(hostId: world.mac, sessionId: 1)))
+    XCTAssertNotNil(world.phone.hosts.session(2, on: world.cloud), "Assistant navigation retains its underlying session")
   }
 
   func testExplicitSendCreatesAndBindsOnCloudBeforePrompting() async throws {
@@ -179,6 +182,8 @@ final class CloudAssistantTests: XCTestCase {
     XCTAssertEqual(world.state.actions, ["create", "bind", "prompt"])
     XCTAssertEqual(world.phone.assistantSession?.hostId, world.cloud)
     XCTAssertEqual(world.phone.selection?.session, 3)
+    XCTAssertNil(world.phone.hosts.directory.entry(ProjectSession(hostId: world.cloud, sessionId: 3)))
+    XCTAssertNotNil(world.phone.hosts.session(3, on: world.cloud))
   }
 }
 
@@ -232,7 +237,7 @@ private final class CloudWorld {
     }
     transport.responder = { request in
       switch request.method {
-      case "axo.client.projects.v2": return .result(#"{"revision":0,"projects":[]}"#)
+      case "axo.client.projects.v4": return .result(#"{"revision":0,"projects":[]}"#)
       case "axo.client.assistant":
         switch request.params["op"] as? String {
         case "bind":

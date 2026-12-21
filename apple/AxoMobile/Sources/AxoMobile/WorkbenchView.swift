@@ -72,13 +72,15 @@ struct WorkbenchView: View {
   @State private var activityFocus = ChatActivityFocus()
 
   private final class HeldGroups {
-    var groups: [ChatGroupSection]?
+    var groups: [SidebarSection]?
   }
   /// Whether Earlier is folded away, and whether it shows past its limit. Not kept: each launch
   /// starts as Settings › Chats says.
   @State private var earlierFolded: Bool?
   @State private var sidebarHeight: CGFloat = 0
   @State private var regroupedAt = Date.now
+  @State private var sortedSidebarEntries: [ChatMenuEntry] = []
+  private struct SidebarSortKey: Equatable { let revision: Int; let order: ChatRowOrder; let pins: ChatPins }
   /// Voice prompting, one dictation at a time for the whole app.
   @State private var voice = Dictation.makeVoicePrompt()
   /// Downloads the pictures tools came back with that are kept in the account's assets.
@@ -217,12 +219,13 @@ struct WorkbenchView: View {
       }
     }
     .modifier(RequestNotificationsModifier(phone: workbench, openConversation: openNotification))
+    .background { DirectoryActivitySync(workbench: workbench) }
   }
 
   var body: some View {
     let _ = RenderCount.note("Workbench")
     workbenchContent
-    .onChange(of: chatPrefs.settings.earlierCollapsed) { _, _ in earlierFolded = nil }
+    .onChange(of: chatPrefs.settings.sessionsCollapsed) { _, _ in earlierFolded = nil }
     .onChange(of: layer) { _, layer in
       // The keyboard belongs to the conversation's box; it goes when the conversation does.
       if layer != .conversation {
@@ -520,6 +523,12 @@ struct WorkbenchView: View {
   }
 
   private var conversation: some View {
+    MobileProjectWorkspace(workbench: workbench, prefs: chatPrefs) {
+      conversationContent
+    }
+  }
+
+  private var conversationContent: some View {
     ConversationView(
       phone: workbench,
       workbench: workbench.current,
@@ -594,6 +603,18 @@ struct WorkbenchView: View {
     .refreshable { await Task { await workbench.refresh() }.value }
     .accessibilityIdentifier("workbench-menu")
     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sidebarHeight = $0 }
+    .task(id: SidebarSortKey(revision: workbench.hosts.directory.revision, order: chatPrefs.settings.earlierOrder, pins: chatPrefs.pins)) {
+      let order = chatPrefs.settings.earlierOrder
+      guard order == .name || order == .created else { return }
+      var options = DirectorySearch.Options()
+      options.order = order == .name ? .name : .created
+      do {
+        let limit = 200 + workbench.hosts.directory.pinned(chatPrefs.pins).count
+        let entries = try await workbench.hosts.directory.searchResults("", limit: limit, standalone: true, options: options)
+        try Task.checkCancellation()
+        sortedSidebarEntries = entries
+      } catch {}
+    }
     .task(id: chatPrefs.settings.regroupIntervalSeconds) {
       let interval = chatPrefs.settings.regroupIntervalSeconds
       while !Task.isCancelled {
@@ -613,18 +634,15 @@ struct WorkbenchView: View {
 
   /// Every chat on every Mac in its group, as the Mac's sidebar lists them: Pinned, Active, then
   /// Earlier (see `ChatGrouping`), each with how long ago it was active.
-  private func liveGroups(now: Date) -> [ChatGroupSection] {
-    ChatGrouping.sections(
-      workbench.projects.sidebar(menuEntries, pins: chatPrefs.pins),
-      pins: chatPrefs.pins, seen: chatPrefs.seen, now: Int64(now.timeIntervalSince1970),
-      settings: chatPrefs.settings, asking: Set(workbench.pendingQuestions.map { ChatMenuEntry.Key(host: $0.hostID, session: $0.elicitation.sessionId) }),
-      keepingActive: activityFocus.viewed == focusObservation.key ? activityFocus.keepingActive : nil)
+  private func liveGroups(now: Date) -> [SidebarSection] {
+    ChatGrouping.sidebarSections(workbench.projects.sidebar(menuEntries, pins: chatPrefs.pins),
+      pins: chatPrefs.pins, settings: chatPrefs.settings, activity: workbench.activity)
   }
 
   /// A line of the grouped list. One flat list rather than a ForEach per group: a lazy stack
   /// kept showing a moved row as it was in its old group (unpinned) with nested ones.
   private enum GroupedItem: Identifiable {
-    case header(ChatGroupSection, folded: Bool, first: Bool)
+    case header(SidebarSection, folded: Bool, first: Bool)
     case chat(ChatMenuEntry, pinned: Bool)
     case more(String, showAll: Bool)
 
@@ -644,16 +662,16 @@ struct WorkbenchView: View {
 
   private var groupedItems: [GroupedItem] {
     let settings = chatPrefs.settings
-    let groups = ChatGrouping.holding(held.groups, live: liveGroups(now: regroupedAt))
+    let groups = ChatGrouping.holdingSidebar(held.groups, live: liveGroups(now: regroupedAt))
     var items: [GroupedItem] = []
     for section in groups {
-      let folded = section.group == .earlier && settings.earlierFolded(override: earlierFolded)
+      let folded = section.group == .sessions && settings.showsGroupTitles && (earlierFolded ?? settings.sessionsCollapsed)
       if settings.showsGroupTitles && (section.group != .pinned || pinned.isEmpty) {
         items.append(.header(section, folded: folded, first: section.id == groups.first?.id))
       }
       // Keep a screenful of history within reach even when active sessions already fill the menu.
       let slots = sidebarHeight > 0 ? max(1, Int(sidebarHeight / MenuLayout.rowHeight)) : nil
-      let limit = section.group == .earlier ? settings.earlierRowLimit(slots: slots, count: section.chats.count) : nil
+      let limit = section.group == .sessions ? settings.earlierRowLimit(slots: slots, count: section.chats.count) : nil
       let visible = ChatGrouping.visible(section.chats, folded: folded, limit: limit, keeping: selectedChatKey)
       items += visible.map { .chat($0, pinned: section.group == .pinned) }
       if !folded, limit != nil, section.chats.count > visible.count {
@@ -681,10 +699,13 @@ struct WorkbenchView: View {
   /// "Mark all read": every chat seen on this phone at once. Shown only while one has activity
   /// nobody here looked at.
   @ViewBuilder private var markAllRead: some View {
-    let unseen = workbench.hosts.directory.unreadCount
+    let assistant = boundAssistantEntry
+    let unseen = workbench.hosts.directory.unreadCount + (assistant.map { chatPrefs.seen.isUnseen($0.session) ? 1 : 0 } ?? 0)
     if unseen > 0 {
       Button {
-        chatPrefs.markAllSeen(workbench.hosts.directory.entries(limit: .max).map(\.session))
+        var sessions = workbench.hosts.directory.entries(limit: .max).map(\.session)
+        if let assistant { sessions.append(assistant.session) }
+        chatPrefs.markAllSeen(sessions)
       } label: {
         Image(systemName: "checkmark")
           .font(.system(size: 17, weight: .semibold))
@@ -698,8 +719,8 @@ struct WorkbenchView: View {
   }
 
   /// A group's title; Earlier's folds it away, with how many chats it holds.
-  private func groupHeader(_ section: ChatGroupSection, folded: Bool, first: Bool) -> some View {
-    let foldable = section.group == .earlier
+  private func groupHeader(_ section: SidebarSection, folded: Bool, first: Bool) -> some View {
+    let foldable = section.group == .sessions
     return Button {
       guard foldable else { return }
       withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
@@ -773,9 +794,11 @@ struct WorkbenchView: View {
     // The sidebar is a window, not the account directory. Pins and the selected chat remain
     // reachable even when older than the window; Show all opens the paged directory.
     let directory = workbench.hosts.directory
-    var entries = directory.entries(limit: 200, standaloneOnly: true)
+    let pinned = directory.pinned(chatPrefs.pins)
+    var entries = chatPrefs.settings.earlierOrder == .activity
+      ? directory.navigationEntries(limit: 200 + pinned.count, standaloneOnly: true) : sortedSidebarEntries
     var keys = Set(entries.map(\.key))
-    for entry in directory.pinned(chatPrefs.pins) where keys.insert(entry.key).inserted { entries.append(entry) }
+    for entry in pinned where keys.insert(entry.key).inserted { entries.append(entry) }
     if let selection = workbench.selection, let id = selection.session,
       let entry = directory.entry(ProjectSession(hostId: selection.host, sessionId: id)), keys.insert(entry.key).inserted {
       entries.append(entry)
@@ -794,6 +817,12 @@ struct WorkbenchView: View {
     withAnimation(reduceMotion ? nil : .interpolatingSpring(duration: 0.42, bounce: 0.08)) { self.layer = layer }
   }
 
+  private var boundAssistantEntry: ChatMenuEntry? {
+    guard let ref = workbench.assistantSession, let host = workbench.hosts.host(ref.hostId),
+      let session = workbench.session(ref.sessionId, on: ref.hostId) else { return nil }
+    return ChatMenuEntry(host: host, session: session)
+  }
+
   private var menuHeader: some View {
     HStack(spacing: 8) {
       Button {
@@ -807,6 +836,10 @@ struct WorkbenchView: View {
       }
       .buttonStyle(.plain)
       .accessibilityLabel("Ask Axo")
+      .accessibilityAddTraits(workbench.isAssistant ? .isSelected : [])
+      if let entry = boundAssistantEntry {
+        AssistantSidebarMarker(workbench: workbench, entry: entry, seen: chatPrefs.seen)
+      }
       Spacer()
       markAllRead
     }
@@ -831,7 +864,6 @@ struct WorkbenchView: View {
 
   private var navigationRows: some View {
     Group {
-      navRow("Ask Axo", "cloud") { workbench.openAssistant(); show(.conversation) }
       navRow("New chat", "square.and.pencil") { workbench.beginNewChat(); show(.conversation) }
         .keyboardShortcut("n", modifiers: .command)
       navRow("Search", "magnifyingglass") { showingSearch = true }
@@ -867,7 +899,7 @@ struct WorkbenchView: View {
           show(.conversation)
         } label: {
           HStack(spacing: 10) {
-            Image(systemName: project.icon.symbol).frame(width: 18).foregroundStyle(project.icon.color)
+            ProjectIcon(project: project).frame(width: 18)
             Text(project.name).lineLimit(1)
             Spacer()
             SessionMarker(busy: busy > 0, needs: needs > 0, unread: chatPrefs.settings.unseenMarker.showsDot && summary.unread > 0)
@@ -916,6 +948,36 @@ struct WorkbenchView: View {
   }
 }
 
+/// Observe live work in a tiny child, never invalidating the whole workbench on streamed tokens.
+private struct DirectoryActivitySync: View {
+  let workbench: PhoneWorkbench
+  private struct Activity: Equatable { let ref: ProjectSession?; let working: Bool }
+  var body: some View {
+    let selection = workbench.selection
+    let ref = selection.flatMap { selection in
+      selection.session.map { ProjectSession(hostId: selection.host, sessionId: $0) }
+    }
+    let working = ref.map {
+      workbench.current?.reference.hostId == $0.hostId && workbench.current?.isWorking(in: $0.sessionId) == true
+    } ?? false
+    Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+      .onChange(of: Activity(ref: ref, working: working), initial: true) { _, next in
+        if let ref = next.ref { workbench.hosts.directory.setRunning(next.working, in: ref) }
+      }
+  }
+}
+
+private struct AssistantSidebarMarker: View {
+  let workbench: PhoneWorkbench
+  let entry: ChatMenuEntry
+  let seen: ChatSeen
+  var body: some View {
+    let state = workbench.activity(of: entry)
+    SessionMarker(busy: state.working, needs: state.needsAttention,
+      unread: seen.isUnseen(entry.session), stopped: state.stopped)
+  }
+}
+
 struct SessionMarker: View {
   let busy: Bool
   let needs: Bool
@@ -924,13 +986,13 @@ struct SessionMarker: View {
   var body: some View {
     if busy {
       ProgressView().controlSize(.mini).tint(needs ? .red : unread ? .blue : .secondary)
-        .accessibilityLabel(needs ? "Working, needs your attention" : "Working")
-    } else if needs || unread {
-      Circle().fill(needs ? Color.red : .blue).frame(width: 8, height: 8)
-        .accessibilityLabel(needs ? "Needs your attention" : "Unread")
-    } else if stopped {
+        .accessibilityLabel(needs ? "Working, needs your attention" : unread ? "Working, new activity" : "Working")
+    } else if stopped && !needs {
       Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(.secondary)
         .accessibilityLabel("Stopped")
+    } else if needs || unread {
+      Circle().fill(needs ? Color.red : .blue).frame(width: 8, height: 8)
+        .accessibilityLabel(needs ? "Needs your attention" : "New activity")
     }
   }
 }
@@ -1000,25 +1062,29 @@ private struct SessionRow: View {
   // stack does not re-run its rows for a change only the menu's body saw.
   private var isSelected: Bool { workbench.selection == selection }
   var body: some View {
-    HStack(spacing: 8) {
+    HStack(alignment: .top, spacing: 8) {
+      SessionIcon(session: entry.session)
       VStack(alignment: .leading, spacing: 2) {
         Text(name)
           .font(.callout.weight(unseen?.showsBold == true ? .semibold : .regular))
           .lineLimit(1)
-        SessionDetails(session: entry.session)
+        SessionDetails(session: entry.session, wrap: true)
       }
       .layoutPriority(1)
       Spacer(minLength: 0)
       let activity = workbench.activity(of: entry)
-      if hovering {
-        Color.clear.frame(width: 62)
-      } else if activity.working || activity.needsAttention || activity.stopped || unseen?.showsDot == true {
-        SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unseen?.showsDot == true, stopped: activity.stopped)
-      } else if let lastActive {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-          Text(ChatMenu.age(of: lastActive, now: context.date)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+      HStack(spacing: 8) {
+        if hovering {
+          Color.clear.frame(width: 62)
+        } else {
+          if let lastActive {
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+              Text(ChatMenu.age(of: lastActive, now: context.date)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+            }
+          }
+          SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unseen?.showsDot == true, stopped: activity.stopped)
         }
-      }
+      }.frame(height: 18)
     }
       .padding(.horizontal, MenuLayout.rowTextInset)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -1154,7 +1220,7 @@ extension ClientID {
           (params?["sessionId"] as? String).flatMap(SessionID.init(rawValue:)).map { id in
             lock.withLock { previewBranches.opened(id) } ?? PreviewFixture.opened(id)
           }
-        case "axo.client.projects.v2":
+        case "axo.client.projects.v4":
           lock.withLock { previewProjects.respond(params ?? [:]) }
         case "axo.client.projects.usage":
           lock.withLock { previewProjects.usage(params ?? [:]) }

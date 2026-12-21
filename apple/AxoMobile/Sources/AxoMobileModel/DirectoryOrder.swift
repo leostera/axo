@@ -24,8 +24,10 @@ final class DirectoryOrder<Key: Comparable> {
     return node?.key
   }
   /// Cold snapshots build an already-balanced tree directly, without N rotations.
-  func replace(with keys: [Key]) {
-    let sorted = keys.sorted()
+  func replace(with keys: [Key]) { replace(sorted: keys.sorted()) }
+
+  /// Reuse another maintained index's ordering during cold projection construction.
+  func replace(sorted: [Key]) {
     func build(_ lower: Int, _ upper: Int) -> Node? {
       guard lower < upper else { return nil }
       let middle = lower + (upper - lower) / 2

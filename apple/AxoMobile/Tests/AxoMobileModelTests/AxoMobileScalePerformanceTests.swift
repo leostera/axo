@@ -84,7 +84,7 @@ final class AxoMobileScalePerformanceTests: XCTestCase {
         hosts.update(sessions: [tick], of: tick.hostId)
       }
       sample("sidebar_badges") {
-        let window = hosts.directory.entries(limit: 200)
+        let window = hosts.directory.navigationEntries(limit: 200)
         let total = projects.projects.reduce(0) { $0 + hosts.directory.summary($1.id).count }
         XCTAssertEqual(window.count, 200)
         XCTAssertEqual(total, 10_000)
@@ -102,7 +102,9 @@ final class AxoMobileScalePerformanceTests: XCTestCase {
       }
       sample("project_workspace_50") {
         let target = fixture.snapshot.projects[0].id
-        let rows = hosts.directory.entries(in: target, limit: 100)
+        let rows = SessionDirectory.WorkspaceGroup.allCases.flatMap {
+          hosts.directory.workspaceEntries(in: target, group: $0, limit: 50)
+        }
         XCTAssertEqual(rows.count, 50)
       }
       let projectStart = ContinuousClock.now

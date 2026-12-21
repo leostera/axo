@@ -75,7 +75,7 @@ final class DirectAccountConnectionTests: XCTestCase {
 
   private func projectRequest(_ channel: FakeChannel, _ index: Int, op: String = "list") async throws -> Int {
     let call = try await request(channel, index)
-    XCTAssertEqual(call["method"] as? String, "axo.client.projects.v2")
+    XCTAssertEqual(call["method"] as? String, "axo.client.projects.v4")
     XCTAssertEqual((call["params"] as? [String: Any])?["op"] as? String, op)
     return try XCTUnwrap(call["id"] as? Int)
   }

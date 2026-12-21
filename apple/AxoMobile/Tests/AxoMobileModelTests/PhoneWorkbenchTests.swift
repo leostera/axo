@@ -123,7 +123,7 @@ final class PhoneWorld {
     if answerProjectLists {
       let responder = transport.responder
       transport.responder = { request in
-        if request.method == "axo.client.projects.v2", request.params["op"] as? String == "list" {
+        if request.method == "axo.client.projects.v4", request.params["op"] as? String == "list" {
           return .result(#"{"revision":0,"projects":[]}"#)
         }
         return responder?(request)
@@ -830,7 +830,7 @@ final class PhoneWorkbenchTests: XCTestCase {
     let workbench = world.workbench!
     defer { workbench.stop() }
     let first = try await world.transport.channel(number: 1)
-    _ = try await first.nextRequest("axo.client.projects.v2")
+    _ = try await first.nextRequest("axo.client.projects.v4")
 
     // One read is waiting for a reply and a second one is scheduled by the pull.
     await workbench.refresh()
@@ -841,7 +841,7 @@ final class PhoneWorkbenchTests: XCTestCase {
 
     await workbench.resume()
     let second = try await world.transport.channel(number: 2)
-    let read = try await second.nextRequest("axo.client.projects.v2")
+    let read = try await second.nextRequest("axo.client.projects.v4")
     second.reply(to: read.id, result: #"{"revision":1,"projects":[]}"#)
     try await eventually { workbench.projects.revision == 1 }
     XCTAssertEqual(world.transport.connects, 2)

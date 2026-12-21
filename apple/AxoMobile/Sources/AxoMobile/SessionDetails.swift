@@ -1,12 +1,23 @@
+import AxoMobileModel
 import AxoProtocol
 import SwiftUI
 
-/// Agent-provided context, not lifecycle status. Empty metadata takes no room in compact rows.
+/// Context is wrapped in navigation, while the compact conversation header keeps its own layout.
 struct SessionDetails: View {
   let session: RemoteSession
+  var wrap = false
 
   var body: some View {
-    if session.purpose != nil || session.statusText != nil {
+    if wrap {
+      let description = SessionDescription(purpose: session.purpose, statusText: session.statusText)
+      if !description.fullText.isEmpty {
+        Text(description.text)
+          .font(.caption).foregroundStyle(.secondary).lineLimit(nil)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityLabel(description.fullText)
+          .accessibilityIdentifier("session-description")
+      }
+    } else if session.purpose != nil || session.statusText != nil {
       VStack(alignment: .leading, spacing: 1) {
         if let purpose = session.purpose {
           Text(purpose).accessibilityLabel("Purpose: \(purpose)")

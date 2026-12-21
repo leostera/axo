@@ -18,7 +18,7 @@ struct ProjectDirectoryRow: View {
         else { workbench.openCoordinator(project); open() }
       } label: {
         HStack(alignment: .top, spacing: 12) {
-          Image(systemName: project.icon.symbol).foregroundStyle(project.icon.color).frame(width: 20)
+          ProjectIcon(project: project).frame(width: 20)
           VStack(alignment: .leading, spacing: 4) {
             HStack {
               Text(project.name).font(.body.weight(.medium)).lineLimit(1)
@@ -27,11 +27,12 @@ struct ProjectDirectoryRow: View {
               if summary.latest != nil {
                 Text(ChatMenu.age(of: summary.activity, now: .now)).font(.caption).foregroundStyle(.secondary)
               }
+              SessionMarker(busy: summary.working > 0, needs: summary.waiting > 0, unread: summary.unread > 0)
             }
             if let latest = summary.latest {
               VStack(alignment: .leading, spacing: 2) {
                 Text(latest.session.displayName).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                SessionDetails(session: latest.session)
+                SessionDetails(session: latest.session, wrap: true)
               }
             }
             HStack(spacing: 10) {
@@ -45,7 +46,7 @@ struct ProjectDirectoryRow: View {
       .accessibilityHint(workbench.canOpenCoordinator(project) ? "Open coordinator" : "Show sessions")
       .accessibilityIdentifier("project-row")
       Button { inspect(project.id) } label: {
-        Image(systemName: "list.bullet").frame(width: 44, height: 44).contentShape(Rectangle())
+        Image(systemName: "sidebar.right").frame(width: 44, height: 44).contentShape(Rectangle())
       }
       .accessibilityLabel("Sessions in \(project.name)")
     }

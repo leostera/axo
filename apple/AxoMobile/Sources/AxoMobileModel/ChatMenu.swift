@@ -29,10 +29,60 @@ public struct ChatMenuEntry: Equatable, Sendable {
   public var key: Key { Key(host: host.hostId, session: session.sessionId) }
 }
 
-/// Every host's chats, ordered by activity for the Pinned / Active / Earlier list.
+/// Session emoji takes precedence over harness branding on every navigation surface.
+public enum SessionNavigationIcon: Equatable, Sendable {
+  case emoji(String), agent(CodingAgent), fallback
+  public init(_ session: RemoteSession) {
+    if let emoji = session.emoji?.trimmingCharacters(in: .whitespacesAndNewlines), !emoji.isEmpty {
+      self = .emoji(emoji)
+    } else if let agent = session.agent {
+      self = .agent(agent)
+    } else {
+      self = .fallback
+    }
+  }
+}
+
+/// Display text mirrors Web's Unicode-code-point budget, including separator and ellipsis.
+public struct SessionDescription: Equatable, Sendable {
+  public let fullText: String
+  public let text: String
+
+  public init(purpose: String?, statusText: String?) {
+    fullText = [purpose, statusText].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }.joined(separator: " · ")
+    text = fullText.unicodeScalars.count > 256
+      ? String(String.UnicodeScalarView(fullText.unicodeScalars.prefix(255)))
+        .trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+      : fullText
+  }
+}
+
+/// Every host's chats, ordered for the sidebar and directory.
 public enum ChatMenu {
+  /// Web's locale/base/numeric title order, independent of activity even for equal titles.
+  public static func compareTitles(_ a: ChatMenuEntry, _ b: ChatMenuEntry) -> Bool {
+    let left = a.session.displayName.drop(while: { $0.isWhitespace })
+    let right = b.session.displayName.drop(while: { $0.isWhitespace })
+    let result = String(left).compare(String(right),
+      options: [.caseInsensitive, .diacriticInsensitive, .numeric], locale: .current)
+    if result != .orderedSame { return result == .orderedAscending }
+    if a.host.hostId != b.host.hostId { return a.host.hostId.uuidString < b.host.hostId.uuidString }
+    return a.session.sessionId.rawValue < b.session.sessionId.rawValue
+  }
+
+  public static func workingFirst(_ entries: [ChatMenuEntry],
+    activity: (ChatMenuEntry) -> MobileSessionActivity = { MobileSessionActivity(entry: $0, pending: false, running: false) }
+  ) -> [ChatMenuEntry] {
+    var working: [ChatMenuEntry] = [], history: [ChatMenuEntry] = []
+    for entry in entries {
+      if activity(entry).working { working.append(entry) } else { history.append(entry) }
+    }
+    return working.sorted(by: compareTitles) + history
+  }
+
   /// Last active first; among chats as recent, the newer one first. Stable as activity is equal.
-  static func isMoreRecent(_ a: ChatMenuEntry, than b: ChatMenuEntry) -> Bool {
+  public static func isMoreRecent(_ a: ChatMenuEntry, than b: ChatMenuEntry) -> Bool {
     let (left, right) = (activity(a.session), activity(b.session))
     if left != right { return left > right }
     if a.session.createdAt != b.session.createdAt {

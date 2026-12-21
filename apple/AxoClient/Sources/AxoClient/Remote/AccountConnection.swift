@@ -166,7 +166,7 @@ public final class AccountConnection: Sendable {
   public func projects(_ request: ProjectRequest) async throws -> ProjectSnapshot {
     try await connect()
     if let snapshot = try await router.prefetchedProjects(for: request) { return snapshot }
-    return try await rpc.call("axo.client.projects.v2", params: request, timeout: .seconds(20))
+    return try await rpc.call("axo.client.projects.v4", params: request, timeout: .seconds(20))
   }
 
   public func assistant(_ request: AssistantRequest) async throws -> AssistantSnapshot {
@@ -305,7 +305,7 @@ private actor Router {
       // Use this exact account link. A normal RPC here would wait on its own handshake.
       projectRead = Task {
         try Task.checkCancellation()
-        return try await connection.call("axo.client.projects.v2", params: ProjectRequest.list, timeout: .seconds(20))
+        return try await connection.call("axo.client.projects.v4", params: ProjectRequest.list, timeout: .seconds(20))
       }
     }
     let number = nextConnection()
