@@ -481,7 +481,7 @@ export class ChatWorkbench {
   navigationRevision = 0;
   openHostId: string | null = null;
   link: Link = "idle";
-  selection: Selection | null = null;
+  selection: Selection | null = { kind: "new" };
   /** The coding agent a new chat starts with (RFD0072); a Mac without it refuses the chat. */
   private preferredAgent: CodingAgent = "pi";
   get projectModel(): ProjectModel | undefined {
@@ -1562,6 +1562,20 @@ export class ChatWorkbench {
   /** Opens a Mac: new chats start on it. */
   openMac(hostId: string): void {
     if (hostId === this.openHostId) return;
+    // Typing may start before the first host listing arrives. Adopt that unassigned draft,
+    // but never replace a destination draft already saved for this host.
+    const draft = this.selection;
+    if (!this.openHostId && draft?.kind === "new" && !draft.assistant) {
+      const source = this.draftKey(draft), target = this.draftKey(draft, hostId);
+      if (this.hasDraft(source) && !this.hasDraft(target)) {
+        this.writeDraft(target, this.drafts.get(source) ?? "");
+        const skill = this.draftSkills.get(source), files = this.draftFiles.get(source);
+        if (skill) this.draftSkills.set(target, skill);
+        if (files) this.draftFiles.set(target, files);
+        this.writeDraft(source, "");
+        this.draftFiles.delete(source);
+      }
+    }
     this.openHostId = hostId;
     this.branchFocus = undefined;
     if (!this.newProjectId && !(this.selection?.kind === "new" && this.selection.assistant)) this.selection = { kind: "new" };
@@ -2240,7 +2254,11 @@ export class ChatWorkbench {
   }
 
   setDraft(text: string, selection: Selection | null = this.selection): void {
-    if (!selection) return;
+    if (!selection) {
+      if (!text || this.readOnly) return;
+      // A removed destination must not turn the still-editable composer into a keystroke sink.
+      this.selection = selection = { kind: "new" };
+    }
     this.writeDraft(this.draftKey(selection), text);
   }
 

@@ -121,6 +121,28 @@ test("initial session creation gates only Send and carries the next draft into t
   await editableAndFocused(input, "next draft during creation + after creation");
 });
 
+test("typing before the first host hello survives connection without losing keystrokes", options, async t => {
+  const cloud = await startCloud(new Map(), []);
+  cloud.holdReplies("axo.client.hello");
+  const app = await startApp(cloud);
+  t.after(() => app.close());
+  const page = await app.browser.newPage();
+  await page.goto(`${app.appUrl}/__tests__/chat/`, { waitUntil: "domcontentloaded" });
+  const input = page.getByRole("textbox", { name: "Message", exact: true });
+  await input.waitFor();
+  await input.focus();
+  await page.keyboard.type("draft before the first connection");
+  await editableAndFocused(input, "draft before the first connection");
+  await eventually(() => cloud.repliesHeld("axo.client.hello") >= 1).catch(async error => {
+    throw new Error(`${error.message}; held=${cloud.repliesHeld("axo.client.hello")}; body=${await page.locator("body").innerText()}`);
+  });
+  cloud.releaseReplies("axo.client.hello");
+  await eventually(async () => await page.getByText("Loading chats…", { exact: true }).count() === 0);
+  await editableAndFocused(input, "draft before the first connection");
+  await page.keyboard.type(" and after");
+  await editableAndFocused(input, "draft before the first connection and after");
+});
+
 test("offline and reconnecting hosts gate only Send, never typing", options, async t => {
   const { cloud, page, input, send } = await fixture(t);
   await input.fill("before offline");

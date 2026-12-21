@@ -1089,6 +1089,27 @@ test("failed creation restores the untouched first draft and permits a manual re
   assert.equal(wb.draft(), "");
 });
 
+test("typing before the first host connects is adopted without losing text, skills or files", async t => {
+  let release!: (account: AccountLink) => void;
+  const waiting = new Promise<AccountLink>(resolve => { release = resolve; });
+  const account = new FakeAccount();
+  const wb = new ChatWorkbench({ connect: async () => waiting },
+    { current: () => "client-test", renew: () => "client-next" }, [60_000], undefined, undefined,
+    async (file, name) => ({ asset: `sha256:${"ab".repeat(32)}`, name, mimeType: "text/plain", size: file.size }));
+  t.after(() => wb.dispose());
+  wb.start();
+  wb.setDraft("draft $mcpfs before connecting");
+  wb.chooseSkill("mcpfs");
+  await wb.attach([{ file: new Blob(["before connecting"]), name: "early.txt" }]);
+  assert.equal(wb.canSendToSelection, false);
+  release(account);
+  await tick();
+  assert.equal(wb.openHostId, hostId);
+  assert.equal(wb.draft(), "draft $mcpfs before connecting");
+  assert.equal(wb.draftSkill, "mcpfs");
+  assert.equal(wb.attachments()[0]?.name, "early.txt");
+});
+
 test("offline destinations keep an editable draft and refuse only Send", async t => {
   const { workbench: wb, account } = await workbenchWith();
   t.after(() => wb.dispose());
