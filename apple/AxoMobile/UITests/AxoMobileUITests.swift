@@ -462,7 +462,7 @@ final class AxoMobileUITests: XCTestCase {
     let composer = app.textViews["composer"]
     let add = app.buttons["attach"]
     XCTAssertTrue(add.waitForExistence(timeout: 5))
-    XCTAssertLessThan(abs(composer.frame.midY - add.frame.midY), 8, "an empty, unfocused composer is one row")
+    XCTAssertLessThan(composer.frame.maxY, add.frame.minY, "The persistent editor stays above its toolbar even while empty")
     capture(app, named: "composer-light")
     add.tapWhereItIs()
     let photos = app.buttons["add-photos"]
@@ -507,7 +507,7 @@ final class AxoMobileUITests: XCTestCase {
       RunLoop.current.run(until: Date().addingTimeInterval(0.25))
     }
     XCTAssertGreaterThan(shot.frame.height, shot.frame.width * 1.2, "\(shot.frame)")
-    let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "codemode")).firstMatch
+    let row = app.buttons.matching(identifier: "toolRow").firstMatch
     XCTAssertEqual(row.value as? String, "Folded", "shown without opening its row")
     XCTAssertGreaterThan(shot.frame.minY, row.frame.maxY - 1, "under its row")
     capture(app, named: "tool-pictures-light")

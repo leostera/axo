@@ -32,12 +32,17 @@ public final class Chat {
   }
   /// Local activity is observed independently of token-by-token transcript changes.
   public private(set) var locallyWorking = false
+  /// Installed log records only: live progress must not invalidate historical message actions.
+  public private(set) var recordedHead: Int64 = 0
 
   private func updateDerivedState() {
-    feed.update(transcript: transcript ?? ChatTranscript(), pending: pending)
     let working = transcript?.activity == .working || transcript?.hasLiveProgress == true
       || pending.contains { $0.state != .uncertain }
     if locallyWorking != working { locallyWorking = working }
+    let head = transcript?.lastCursor ?? 0
+    if recordedHead != head { recordedHead = head }
+    // Feed callbacks can read activity and head, so publish their coherent values first.
+    feed.update(transcript: transcript ?? ChatTranscript(), pending: pending)
   }
 
   /// The conversation's rows, kept as the transcript changes: what the screen lists.

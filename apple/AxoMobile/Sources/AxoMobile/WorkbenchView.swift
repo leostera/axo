@@ -231,7 +231,6 @@ struct WorkbenchView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
       }
       // The list holds still while the chats show, and catches up when they show again.
-      if layer == .chats { regroupedAt = .now }
       held.groups = layer == .chats ? liveGroups(now: .now) : nil
     }
     // The open chat's messages are seen as they arrive.

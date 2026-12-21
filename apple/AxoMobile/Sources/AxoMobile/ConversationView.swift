@@ -5,6 +5,15 @@ import SwiftUI
 /// One chat: the replies and what was asked, newest at the bottom. With no `session` it is a new
 /// chat that does not exist yet; it comes to exist, in the Mac's Home Workspace, when its first
 /// message is sent.
+private struct ConversationPullIndicator: View {
+  let feed: ConversationFeed
+  let pull: ConversationPull
+
+  var body: some View {
+    if !feed.items.isEmpty { SpinningPullMascotView(pull: pull) }
+  }
+}
+
 struct ConversationView: View {
   /// Sends, and keeps each chat's box. Passed whole, rather than as a binding and closures: a
   /// reference compares by identity, so a parent redrawing does not redraw this; and the box's
@@ -124,7 +133,7 @@ struct ConversationView: View {
       }
     }
     .overlay(alignment: .top) {
-      if !feed.items.isEmpty { SpinningPullMascotView(pull: pull) }
+      ConversationPullIndicator(feed: feed, pull: pull)
     }
   }
 

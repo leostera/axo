@@ -39,6 +39,25 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertFalse(world.model.isWorking(in: 1))
   }
 
+  func testRecordedHeadTracksRecordsNotStreamingAndFeedCallbacksSeeCoherentActivity() async throws {
+    let world = HostWorld()
+    _ = try await world.open(1, answering: Wire.opened([said(1, "Go")]))
+    let chat = world.model.chat(1)
+    XCTAssertEqual(chat.recordedHead, 1)
+    let changed = Changed()
+    withObservationTracking { _ = chat.recordedHead } onChange: { changed.value = true }
+    let callbackWorking = Changed()
+    chat.feed.changed = { [weak model = world.model] _ in callbackWorking.value = model?.isWorking(in: 1) == true }
+    world.model.receive(progress: "message", snapshot: jsonValue(streaming), in: 1)
+    XCTAssertTrue(callbackWorking.value, "Feed callbacks must see the already-published activity")
+    XCTAssertFalse(changed.value, "Streaming does not move the branch checkpoint")
+    chat.feed.changed = nil
+    world.model.receive(records: [said(2, "Done", role: "assistant")], epoch: 1, cursor: 2, in: 1)
+    XCTAssertTrue(changed.value)
+    XCTAssertEqual(chat.recordedHead, 2)
+    XCTAssertFalse(world.model.isWorking(in: 1))
+  }
+
   func testLiveThinkingStaysWorkingAcrossReadyMetadataUpdatesAndRefreshUntilExplicitSettlement() async throws {
     let world = HostWorld()
     _ = try await world.open(1, answering: Wire.opened([]))

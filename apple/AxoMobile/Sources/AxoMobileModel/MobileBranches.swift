@@ -115,11 +115,11 @@ public extension PhoneWorkbench {
     guard let history = branchHistory, history.current?.version == nil,
       let session = current?.selectedSession, session.hostId == history.target.hostId,
       session.sessionId == history.target.sessionId, session.agent == nil || session.agent == .pi,
-      let chat = current?.chat(history.target.sessionId), let epoch = chat.epoch, let transcript = chat.transcript,
-      transcript.lastCursor > 0 else { return nil }
+      let chat = current?.chat(history.target.sessionId), let epoch = chat.epoch,
+      chat.recordedHead > 0 else { return nil }
     switch chat.history {
     case .loaded, .loadingOlder:
-      return BranchSource(target: history.target, revision: history.snapshot.revision, epoch: epoch, head: transcript.lastCursor)
+      return BranchSource(target: history.target, revision: history.snapshot.revision, epoch: epoch, head: chat.recordedHead)
     default: return nil
     }
   }
