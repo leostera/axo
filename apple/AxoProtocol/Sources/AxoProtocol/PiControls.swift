@@ -69,21 +69,25 @@ public struct PiModel: Decodable, Hashable, Sendable, Identifiable {
   public let id: String
   public let name: String
   public let thinkingLevels: [ThinkingLevel]
+  /// Human-readable provider and account identity supplied by the authoritative catalog.
+  public let providerLabel: String?
 
-  public init(provider: String, id: String, name: String, thinkingLevels: [ThinkingLevel]) {
+  public init(provider: String, id: String, name: String, thinkingLevels: [ThinkingLevel], providerLabel: String? = nil) {
     self.provider = provider
     self.id = id
     self.name = name
     self.thinkingLevels = thinkingLevels
+    self.providerLabel = providerLabel
   }
 
-  private enum CodingKeys: String, CodingKey { case provider, id, name, thinkingLevels }
+  private enum CodingKeys: String, CodingKey { case provider, id, name, thinkingLevels, providerLabel }
 
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     provider = try container.decode(String.self, forKey: .provider)
     id = try container.decode(String.self, forKey: .id)
     name = try container.decode(String.self, forKey: .name)
+    providerLabel = try container.decodeIfPresent(String.self, forKey: .providerLabel)
     // Levels this app doesn't know yet aren't offered.
     let levels = try container.decodeIfPresent([String].self, forKey: .thinkingLevels) ?? []
     thinkingLevels = levels.compactMap(ThinkingLevel.init(rawValue:))

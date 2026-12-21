@@ -127,7 +127,10 @@ struct ChatComposer: View {
       if let voice, isListening {
         VoiceListeningBar(voice: voice, canSend: canSend)
       } else {
-        box
+        VStack(spacing: -12) {
+          if let phone, phone.showsNewSessionShelf { NewSessionShelfView(phone: phone, voice: voice) }
+          box
+        }
       }
     }
     .animation(.spring(response: 0.32, dampingFraction: 0.86), value: isListening)
@@ -175,11 +178,11 @@ struct ChatComposer: View {
         Spacer(minLength: 0)
         HStack(spacing: 4) {
           if let phone, phone.isDrafting || sizeClass == .regular {
-            HostPicker(phone: phone, voice: voice).layoutPriority(1)
+            if !phone.showsNewSessionShelf { HostPicker(phone: phone, voice: voice).layoutPriority(1) }
             AgentPicker(phone: phone, voice: voice, currentAgent: agent).layoutPriority(1)
           }
           if let pi {
-            modelButton(pi, label: pi.runtime?.model?.name ?? (pi.useDefault != nil ? "Host default" : "Model"))
+            modelButton(pi, label: pi.runtime?.model?.name ?? (pi.useDefault != nil ? (pi.cloud ? "Cloud default" : "Host default") : "Model"))
             thinkingButton(pi).layoutPriority(1)
           }
         }
@@ -423,6 +426,7 @@ struct ComposerPi {
   var modelsFailure: String? = nil
   var catalogOnly = false
   var supportsCommands = true
+  var cloud = false
 }
 
 /// The chat's Pi's commands that match what follows the `/`, over the box. Tapping one puts it in
@@ -514,7 +518,7 @@ private struct ModelMenu: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 2) {
           if !thinkingOnly, query.isEmpty, let useDefault = pi.useDefault {
-            row("Use host default", chosen: pi.runtime == nil, id: "model-host-default") {
+            row(pi.cloud ? "Use cloud default" : "Use host default", chosen: pi.runtime == nil, id: "model-host-default") {
               useDefault()
               done()
             }
@@ -530,18 +534,24 @@ private struct ModelMenu: View {
           }
           if let models = pi.models {
             if !thinkingOnly {
-              let matches = MobileComposer.matchingModels(models, query: query)
+              let matches = MobileComposer.matchingModels(DraftModelChoice.ordered(models, cloud: pi.cloud), query: query)
+              if pi.cloud, !models.contains(where: { !DraftModelChoice.isAuto($0) }) {
+                Text("Connect a provider in Settings → Providers to use Auto.")
+                  .font(.footnote).foregroundStyle(.secondary).padding(10)
+              }
               if matches.isEmpty, pi.modelsFailure == nil {
                 Text(models.isEmpty ? "No models available." : "No matching models.")
                   .font(.footnote).foregroundStyle(.secondary).padding(10)
               }
               ForEach(Self.providers(matches), id: \.provider) { group in
-                header(Self.providerName(group.provider))
-                ForEach(group.models) { model in
+                header(group.models.first.map(DraftModelChoice.providerLabel) ?? DraftModelChoice.providerName(group.provider))
+                ForEach(group.models, id: \.self) { model in
                   if pi.catalogOnly {
                     Text(model.name).font(.body).padding(10)
                   } else {
-                    row(model.name, detail: model.id == model.name ? nil : model.id, chosen: model.isModel(pi.runtime?.model), id: "model-\(model.id)") {
+                    row(DraftModelChoice.isAuto(model) ? "Auto" : model.name,
+                      detail: DraftModelChoice.isAuto(model) ? "Primary, then your fallback order" : model.id == model.name ? nil : model.id,
+                      chosen: model.isModel(pi.runtime?.model), id: "model-\(DraftModelChoice.identity(model))") {
                       pi.choose(model)
                       done()
                     }
@@ -620,16 +630,6 @@ private struct ModelMenu: View {
     return order.map { ($0, byProvider[$0] ?? []) }
   }
 
-  static func providerName(_ provider: String) -> String {
-    switch provider {
-    case "anthropic": "Anthropic"
-    case "openai", "openai-codex": "OpenAI"
-    case "google", "google-gemini-cli": "Google"
-    case "github-copilot": "GitHub Copilot"
-    case "xai": "xAI"
-    default: provider.prefix(1).uppercased() + provider.dropFirst()
-    }
-  }
 }
 
 /// The composer's measurements, shared by the text box and the voice bar that takes its place:

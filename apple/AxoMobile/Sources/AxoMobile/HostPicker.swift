@@ -47,7 +47,7 @@ struct HostPicker: View {
   @ViewBuilder
   private var picker: some View {
     if let host = openHost {
-      let candidates = phone.hosts.metadata.filter { phone.isDrafting || $0.hostId != host.hostId }
+      let candidates = MobileComposer.hostChoices(phone.hosts.metadata).filter { phone.isDrafting || $0.hostId != host.hostId }
       if phone.isDrafting || !candidates.isEmpty {
         Menu {
           ForEach(candidates, id: \.hostId) { candidate in
@@ -65,10 +65,13 @@ struct HostPicker: View {
               }
             } label: {
               let name = "\(candidate.label)\(candidate.status == .online ? "" : ", offline")"
-              if let logo = HostPresentation.logoName(candidate) {
-                Label(name, image: logo)
-              } else {
-                Label(name, systemImage: HostPresentation.symbol(candidate))
+              HStack {
+                if let logo = HostPresentation.logoName(candidate) {
+                  Label(name, image: logo)
+                } else {
+                  Label(name, systemImage: HostPresentation.symbol(candidate))
+                }
+                if phone.isDrafting && candidate.hostId == host.hostId { Image(systemName: "checkmark") }
               }
             }
             .disabled(candidate.status != .online || phone.isSending)
@@ -92,7 +95,7 @@ struct HostPicker: View {
     HStack(spacing: 4) {
       HostIcon(host: host).frame(width: 14, height: 14)
       if showName || sizeClass == .regular {
-        Text(host.label).lineLimit(1).composerLabelWidth(100)
+        Text(host.label).lineLimit(1).composerLabelWidth(showName ? 150 : 100)
         if selectable {
           Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
         }

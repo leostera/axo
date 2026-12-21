@@ -14,6 +14,21 @@ extension AccountFeed {
 @Observable
 public final class MobileComposer {
   private var skills: [PhoneWorkbench.Selection: String] = [:]
+  /// Project schema adaptation belongs to the workspace; composer precedence is independently testable.
+  public var projectDefaultModel: (AccountProject, Bool) -> DraftProjectModelDefault? = { _, _ in nil }
+  private struct ModelScope: Hashable {
+    let host: RemoteHostRef
+    let agent: CodingAgent
+  }
+  private var manualModels: Set<ModelScope> = []
+
+  func hasManualModel(on host: RemoteHostRef, agent: CodingAgent) -> Bool {
+    manualModels.contains(ModelScope(host: host, agent: agent))
+  }
+
+  func markManualModel(on host: RemoteHostRef, agent: CodingAgent) {
+    manualModels.insert(ModelScope(host: host, agent: agent))
+  }
   private var active: FollowUpQueue?
   private let preference: String?
   public var queueWhenBusy: Bool {
@@ -46,9 +61,28 @@ public final class MobileComposer {
     let words = query.lowercased().split(whereSeparator: \.isWhitespace)
     guard !words.isEmpty else { return models }
     return models.filter { model in
-      let text = [model.provider, model.name, model.id].joined(separator: " ").lowercased()
+      let text = [model.provider, model.providerLabel ?? DraftModelChoice.providerName(model.provider), model.name, model.id].joined(separator: " ").lowercased()
       return words.allSatisfy { text.contains($0) }
     }
+  }
+
+  /// Cloud first, then reachable computers. Offline destinations remain visible but disabled.
+  public static func hostChoices(_ hosts: [RemoteHost]) -> [RemoteHost] {
+    hosts.sorted {
+      if $0.isCloud != $1.isCloud { return $0.isCloud }
+      if $0.status != $1.status { return $0.status == .online }
+      return $0.label.localizedStandardCompare($1.label) == .orderedAscending
+    }
+  }
+
+  public static func projectChoices(_ projects: [AccountProject], query: String, activeID: UUID?) -> [AccountProject] {
+    projects.filter { !$0.archived && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+      .sorted {
+        let first = $0.pinned || $0.id == activeID
+        let second = $1.pinned || $1.id == activeID
+        if first != second { return first }
+        return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+      }
   }
 
   func open(_ destination: PhoneWorkbench.Selection, using feed: any AccountFeed) -> FollowUpQueue? {
@@ -161,6 +195,47 @@ public final class FollowUpQueue {
 }
 
 extension PhoneWorkbench {
+  public var showsNewSessionShelf: Bool { isDrafting && !isAssistant }
+
+  /// Filing changes intent, never creates or sends. Preserve text, uploads, skills and dictation.
+  @discardableResult
+  public func chooseDraftProject(_ id: UUID?, voice: VoicePrompt? = nil) -> Bool {
+    guard showsNewSessionShelf, !isSending, let source = selection, source.projectID != id else { return false }
+    if let id, projects.project(id)?.archived != false { return false }
+    let destination = Selection(host: source.host, session: nil, projectID: id)
+    // Do not overwrite another saved draft when switching back into its project.
+    guard draft(for: destination).isEmpty, attachments(for: destination).isEmpty else {
+      current?.report("This project already has a draft. Open it before moving this message.")
+      return false
+    }
+    voice?.retargetNewChat(from: source, to: destination)
+    transferBranchDraft(from: source, to: destination)
+    select(host: source.host, session: nil, projectID: id)
+    return true
+  }
+
+  public func draftProjectModel(for destination: Selection) -> DraftProjectModelDefault? {
+    guard destination.session == nil, destination.assistant != true,
+      let project = projects.draftProject(for: destination),
+      let host = hosts.host(destination.host),
+      !composer.hasManualModel(on: host.reference, agent: newChatAgent) else { return nil }
+    return composer.projectDefaultModel(project, destination.coordinator == true)
+  }
+
+  /// An explicit harness choice must not be silently replaced by a project's harness on Send.
+  public func chooseDraftAgent(_ agent: CodingAgent, voice: VoicePrompt? = nil) {
+    guard showsNewSessionShelf, !isSending, let current else { return }
+    chooseAgent(agent, voice: voice)
+    composer.markManualModel(on: current.reference, agent: agent)
+  }
+
+  /// Run before showing draft controls and again synchronously at Send admission.
+  public func applyDraftProjectAgent() {
+    guard !isSending, let destination = selection, let defaults = draftProjectModel(for: destination),
+      newChatAgent != defaults.agent else { return }
+    chooseAgent(defaults.agent)
+  }
+
   public var followUps: FollowUpQueue? { composer.queue(for: selection) }
 
   public func refreshQueue() async {

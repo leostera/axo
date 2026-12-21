@@ -24,6 +24,13 @@ struct DraftComposer: View {
     let active: Bool
   }
 
+  private struct CatalogWatch: Equatable {
+    let destination: PhoneWorkbench.Selection?
+    let host: RemoteHostRef?
+    let agent: CodingAgent
+    let connected: Bool
+  }
+
   var body: some View {
     let destination = phone.selection
     ChatComposer(
@@ -47,6 +54,13 @@ struct DraftComposer: View {
     .task(id: QueueWatch(destination: destination, connected: phone.link == .connected, active: scenePhase == .active)) {
       if scenePhase == .active { await phone.refreshQueue() }
     }
+    .task(id: CatalogWatch(destination: destination, host: phone.current?.reference,
+      agent: phone.newChatAgent, connected: phone.link == .connected)) {
+      guard phone.isDrafting, phone.link == .connected else { return }
+      await phone.current?.loadDraftModels(for: phone.newChatAgent)
+    }
+    .onChange(of: phone.selection, initial: true) { _, _ in phone.applyDraftProjectAgent() }
+    .onChange(of: phone.projects.revision) { _, _ in phone.applyDraftProjectAgent() }
     .onChange(of: voice?.transcript, initial: true) { _, transcript in
       if let transcript { take(transcript) }
     }
@@ -81,7 +95,8 @@ struct DraftComposer: View {
         useDefault: session == nil ? { phone.chooseModel(nil, for: destination, agent: draftAgent) } : nil,
         modelsFailure: session == nil ? (workbench.draftModelsAgent == draftAgent ? workbench.draftModelsFailure : nil) : workbench.failure,
         catalogOnly: session == nil && draftAgent == .claudeCode,
-        supportsCommands: false)
+        supportsCommands: false,
+        cloud: workbench.isCloud)
     }
     guard let session else { return nil }
     let chat = workbench.chat(session)
@@ -92,6 +107,7 @@ struct DraftComposer: View {
       loadModels: { await workbench.loadModels(in: session) },
       loadCommands: { await workbench.loadCommands(in: session) },
       choose: { model in Task { await workbench.setModel(model, in: session) } },
-      chooseLevel: { level in Task { await workbench.setModel(thinkingLevel: level, in: session) } })
+      chooseLevel: { level in Task { await workbench.setModel(thinkingLevel: level, in: session) } },
+      cloud: workbench.isCloud)
   }
 }

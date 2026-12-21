@@ -221,6 +221,9 @@ public final class PhoneWorkbench {
   public func modelChoice(for destination: Selection) -> DraftModelChoice? {
     if destination.session != nil { return initialModels[destination] }
     guard let host = hosts.host(destination.host) else { return nil }
+    if let defaults = draftProjectModel(for: destination), defaults.agent == newChatAgent {
+      return defaults.choice
+    }
     return draftModels[CatalogScope(host: host.reference, agent: newChatAgent)]
   }
 
@@ -235,6 +238,7 @@ public final class PhoneWorkbench {
     if destination.session != nil {
       initialModels[destination] = choice
     } else {
+      composer.markManualModel(on: current.reference, agent: newChatAgent)
       draftModels[CatalogScope(host: current.reference, agent: newChatAgent)] = choice
     }
   }
@@ -1213,9 +1217,14 @@ public final class PhoneWorkbench {
   }
 
   private func startChat(in place: NewChatPlace, from draft: Selection) async -> SendOutcome {
+    if let defaults = draftProjectModel(for: draft) { newChatAgent = defaults.agent }
     guard let workbench = await openNewChatHost(for: draft) else { return .failed }
     let revision = navigationRevision
     let agent = newChatAgent
+    if let agents = availableCodingAgents, !agents.contains(agent) {
+      workbench.report("This project's coding agent is unavailable on this computer. Choose another agent or computer.")
+      return .failed
+    }
     let target = DraftTarget(host: workbench.reference, place: place, projectID: draft.projectID, coordinator: draft.coordinator == true, agent: agent)
     let original = self.draft(for: draft)
     let selectedSkill = composer.skill(for: draft)
@@ -1228,7 +1237,7 @@ public final class PhoneWorkbench {
       workbench.report("The project is unavailable. Check Projects before sending again.")
       return .failed
     }
-    let choice = draftModels[CatalogScope(host: workbench.reference, agent: agent)]
+    let choice = modelChoice(for: draft)
     let id: SessionID
     if let prepared = preparedChats[target] {
       id = prepared.sessionId

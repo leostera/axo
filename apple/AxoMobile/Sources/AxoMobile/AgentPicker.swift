@@ -29,7 +29,7 @@ struct AgentPicker: View {
     Group {
       if let agents = phone.availableCodingAgents, !agents.isEmpty {
         Menu {
-          Picker("Agent", selection: Binding(get: { phone.newChatAgent }, set: { phone.chooseAgent($0, voice: voice) })) {
+          Picker("Agent", selection: Binding(get: { phone.newChatAgent }, set: { phone.chooseDraftAgent($0, voice: voice) })) {
             ForEach(agents) { agent in
               Label(agent.displayName, image: agent.logoName).tag(agent)
             }

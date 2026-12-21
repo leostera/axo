@@ -15,7 +15,7 @@ final class AxoMobileDraftModelTests: XCTestCase {
     XCTAssertTrue(picker.waitForExistence(timeout: 5))
     XCTAssertEqual(picker.label, "Model: Host default")
     picker.tapWhereItIs()
-    let model = app.buttons["model-gpt-5"]
+    let model = app.buttons["model-openai/gpt-5"]
     XCTAssertTrue(model.waitForExistence(timeout: 5))
     model.tapWhereItIs()
     XCTAssertEqual(picker.label, "Model: GPT-5")
