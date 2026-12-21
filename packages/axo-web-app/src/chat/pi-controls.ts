@@ -77,6 +77,7 @@ export function pendingLabel(prompt: Pick<WaitingPrompt, "state" | "delivery">):
     case "sent": return "Sent";
     case "waking": return "Waiting for the agent to start…";
     case "uncertain": return "Not confirmed yet · trying again";
+    case "failed": return "Not sent · your next draft is unchanged";
     case "queued":
       return prompt.delivery === "steer" ? "Steering · read at the agent's next step"
         : prompt.delivery === "interrupt" ? "Interrupting · answered next"

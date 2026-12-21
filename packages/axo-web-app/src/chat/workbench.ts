@@ -209,7 +209,17 @@ export type PendingState =
   /** The agent is still starting and could not take it yet: sent again, with its commandId, until it can. */
   | "waking"
   /** The Mac did not say whether it took it: it is sent again, with its commandId, until it does. */
-  | "uncertain";
+  | "uncertain"
+  /** Refused; retained when restoring it would overwrite the next draft. */
+  | "failed";
+
+interface Submission {
+  key: string;
+  selection: Selection;
+  readonly draft: string;
+  readonly files: readonly DraftAttachment[];
+  prompt: PendingPrompt;
+}
 
 export interface PendingPrompt {
   /** Its commandId: the Mac takes it at most once, and its receipt in the log retires it. */
@@ -520,8 +530,10 @@ export class ChatWorkbench {
     this.changed();
   }
   failure: string | null = null;
-  isSending = false;
-  private submittingSelection: Selection | null = null;
+  get isSending(): boolean { return this.submissions.size > 0; }
+  private readonly submissions = new Set<Submission>();
+  private readonly draftPending = new Map<string, PendingPrompt[]>();
+  private sendTail: Promise<unknown> = Promise.resolve();
   private fork: HostFork | null = null;
   /** Keep exact unresolved operations if the dialog is dismissed and reopened during this visit. */
   private readonly forkAttempts = new Map<string, { attempt: ForkAttempt; sending: boolean }>();
@@ -530,8 +542,23 @@ export class ChatWorkbench {
     const fork = this.fork;
     return fork && fork.selection === this.selection && fork.source.hostId === this.openHostId ? fork : null;
   }
-  get showingSubmittedDraft(): boolean {
-    return this.isSending && this.selection === this.submittingSelection && this.canSendDraft;
+  /** Creation needs one destination; established chats can accept ordered submissions immediately. */
+  get canSubmit(): boolean {
+    return !this.isSending || this.selection?.kind === "chat";
+  }
+
+  get startingPrompts(): readonly WaitingPrompt[] {
+    if (this.selection?.kind !== "new" || !this.selectedDraftKey) return [];
+    return (this.draftPending.get(this.selectedDraftKey) ?? []).map(prompt => ({
+      ...prompt, files: prompt.attachments.map(file => file.name), mine: true,
+    }));
+  }
+
+  dismissStartingPrompt(id: string): void {
+    const key = this.selectedDraftKey;
+    if (!key) return;
+    this.draftPending.set(key, (this.draftPending.get(key) ?? []).filter(prompt => prompt.id !== id));
+    this.changed();
   }
   /** Bumped on every change, for `useSyncExternalStore`. */
   version = 0;
@@ -2353,9 +2380,25 @@ export class ChatWorkbench {
    */
   async send(delivery: Delivery = this.defaultDelivery): Promise<SendOutcome> {
     const selection = this.selection;
-    if (this.isSending || this.readOnly || !selection || !this.canSendDraft) return { kind: "failed" };
-    if (selection.kind === "chat") return this.sending(async () => {
-      const hostId = this.openHostId;
+    if (!this.canSubmit || this.readOnly || !selection || !this.canSendDraft || !this.ready()) return { kind: "failed" };
+    const hostId = this.openHostId;
+    const wasBusy = this.queueBusy;
+    const skill = this.draftSkill;
+    const submission: Submission = {
+      key: this.draftKey(selection), selection, draft: this.draft(), files: [...this.attachments()],
+      prompt: { id: this.newId(), text: this.draft().trim(), ...(skill ? { skill } : {}),
+        attachments: this.attachments().flatMap(file => file.uploaded ? [file.uploaded] : []), delivery, state: "sending" },
+    };
+    if (selection.kind === "chat") this.chat(selection.sessionId).pending.push(submission.prompt);
+    else this.draftPending.set(submission.key, [...(this.draftPending.get(submission.key) ?? []), submission.prompt]);
+    this.submissions.add(submission);
+    // The live composer owns only the next message, before the first asynchronous boundary.
+    this.setDraft("");
+    this.setAttachments([]);
+    const work = async (): Promise<SendOutcome> => {
+      if (this.openHostId !== hostId || this.selection !== selection) return { kind: "failed" };
+      if (selection.kind === "new") return this.startChat(selection, submission);
+      if (!this.ready()) return { kind: "failed" };
       const answers = [...this.answersInFlight.values()].filter(answer => answer.hostId === hostId && answer.sessionId === selection.sessionId);
       const results = await Promise.all(answers.map(answer => answer.result));
       if (results.some(result => !result) || this.openHostId !== hostId
@@ -2366,125 +2409,126 @@ export class ChatWorkbench {
       const effective = delivery === "interrupt" && protectedTurn ? "followUp" : delivery;
       // A stale ready status must never bypass Axo's queue. Older links can still protect
       // unseen turns using the host's default delivery when no queue API exists.
-      const queue = effective === "followUp" && (!!this.connection?.queue || (delivery === "followUp" && this.queueBusy));
-      return this.prompt(selection, effective, queue);
-    });
-    return this.startChat(selection);
+      const queue = effective === "followUp" && (!!this.connection?.queue || (delivery === "followUp" && wasBusy));
+      return this.prompt(selection, submission, effective, queue);
+    };
+    // Serialize queue revisions and host RPCs, not keystrokes or submission capture.
+    const result = this.sendTail.then(work).catch(error => this.report(`Not sent: ${describe(error)}`));
+    this.sendTail = result;
+    try {
+      const outcome = await result;
+      if (outcome.kind === "failed") this.restoreSubmission(submission);
+      return outcome;
+    } finally {
+      this.submissions.delete(submission);
+      this.changed();
+    }
   }
 
-  private startChat(draft: Extract<Selection, { kind: "new" }>): Promise<SendOutcome> {
-    return this.sending(async () => {
-      const host = this.openHost;
-      if (!host || !this.ready()) return { kind: "failed" };
-      if (draft.assistant && host.hostKind !== "cloud") return this.report("Ask Axo runs on Axo Cloud. Reopen your assistant and try again.");
-      const target = this.reference(host);
-      const revision = this.navigationRevision;
-      const connection = this.connection!;
-      const scope = this.draftCatalogScope;
-      const choice = this.draftModelChoice;
-      const agent = this.newChatAgent;
-      const snapshot = this.projectSnapshot;
-      const project = snapshot?.projects.find(p => p.id === draft.projectId);
-      const text = this.draft(draft);
-      const skill = this.draftSkill;
-      if (draft.coordinator && project?.coordinator) return this.report("This project already has a coordinator. Open it from Projects.");
-      if (draft.projectId) {
-        if (!project || project.archived) return this.report("This project is unavailable or archived. Your draft is saved.");
-        if (this.projectPending) return this.report("Wait for the project change to finish, then send again.");
-      }
-      const current = () => this.navigationRevision === revision && this.selection === draft
-        && this.connection === connection && this.draftCatalogScope === scope && this.ready();
-      const create = async (): Promise<CreatedSession> => {
-        const prepared = this.preparedChats.get(scope);
-        if (prepared) return { sessionId: prepared };
-        // Pi is left unsaid, so that a Mac older than the picker still takes the chat.
-        const { session } = await connection.command("axo.remote.session.create",
-          agent === "pi" ? { target } : { target, agent });
-        this.preparedChats.set(scope, session.sessionId);
-        return session;
-      };
-      let created: CreatedSession;
-      if (draft.assistant) {
-        if (!connection.assistant) return this.report("This server does not support Ask Axo.");
-        this.creatingAssistant = true;
-        this.assistantRead++;
-        try {
-          const { session, created: ours } = await prepareAssistant(
-            request => connection.assistant!(request), this.newId(), async () => {
-              if (!current()) throw new Error("The destination changed.");
-              return { hostId: host.hostId, sessionId: (await create()).sessionId };
-            });
-          this.preparedChats.delete(scope);
-          if (this.connection !== connection) return { kind: "failed" };
-          this.assistantSession = session;
-          this.refreshRecentChats();
-          if (!ours) {
-            if (!this.sessions.get(session.hostId)?.has(session.sessionId)) await this.refreshHosts();
-            if (!current()) return { kind: "failed" };
-            if (!this.showAssistant(session)) {
-              this.assistantReady = false;
-              return this.report("The assistant is still syncing. Your draft is saved.");
-            }
-            return this.report("Another device started Axo. Review your draft and send it here.");
-          }
-          created = { sessionId: session.sessionId };
-        } catch (error) {
+  private async startChat(draft: Extract<Selection, { kind: "new" }>, submission: Submission): Promise<SendOutcome> {
+    const host = this.openHost;
+    if (!host || !this.ready()) return { kind: "failed" };
+    if (draft.assistant && host.hostKind !== "cloud") return this.report("Ask Axo runs on Axo Cloud. Reopen your assistant and try again.");
+    const target = this.reference(host);
+    const revision = this.navigationRevision;
+    const connection = this.connection!;
+    const scope = this.draftCatalogScope;
+    const choice = this.draftModelChoice;
+    const agent = this.newChatAgent;
+    const snapshot = this.projectSnapshot;
+    const project = snapshot?.projects.find(p => p.id === draft.projectId);
+    if (draft.coordinator && project?.coordinator) return this.report("This project already has a coordinator. Open it from Projects.");
+    if (draft.projectId) {
+      if (!project || project.archived) return this.report("This project is unavailable or archived. Your draft is saved.");
+      if (this.projectPending) return this.report("Wait for the project change to finish, then send again.");
+    }
+    const current = () => this.navigationRevision === revision && this.selection === draft
+      && this.connection === connection && this.draftCatalogScope === scope && this.ready();
+    const create = async (): Promise<CreatedSession> => {
+      const prepared = this.preparedChats.get(scope);
+      if (prepared) return { sessionId: prepared };
+      // Pi is left unsaid, so that a Mac older than the picker still takes the chat.
+      const { session } = await connection.command("axo.remote.session.create",
+        agent === "pi" ? { target } : { target, agent });
+      this.preparedChats.set(scope, session.sessionId);
+      return session;
+    };
+    let created: CreatedSession;
+    if (draft.assistant) {
+      if (!connection.assistant) return this.report("This server does not support Ask Axo.");
+      this.creatingAssistant = true;
+      this.assistantRead++;
+      try {
+        const { session, created: ours } = await prepareAssistant(
+          request => connection.assistant!(request), this.newId(), async () => {
+            if (!current()) throw new Error("The destination changed.");
+            return { hostId: host.hostId, sessionId: (await create()).sessionId };
+          });
+        this.preparedChats.delete(scope);
+        if (this.connection !== connection) return { kind: "failed" };
+        this.assistantSession = session;
+        this.refreshRecentChats();
+        if (!ours) {
+          if (!this.sessions.get(session.hostId)?.has(session.sessionId)) await this.refreshHosts();
           if (!current()) return { kind: "failed" };
-          return this.report(this.providerMissing(host, error) ? cloudProviderMessage : assistantFailure(error));
-        } finally {
-          this.creatingAssistant = false;
-          if (!this.assistantSession || !this.assistantReady ||
-              (this.selection?.kind === "new" && this.selection.assistant && !current())) void this.refreshAssistant();
+          if (!this.showAssistant(session)) {
+            this.assistantReady = false;
+            return this.report("The assistant is still syncing. Your draft is saved.");
+          }
+          this.moveSubmission(submission, { kind: "chat", sessionId: session.sessionId }, session.hostId);
+          return this.report("Another device started Axo. Review your draft and send it here.");
         }
-        if (current() && (text !== this.draft(draft) || skill !== this.draftSkill)) {
-          this.addCreatedSession(host, created, agent);
-          this.showAssistant(this.assistantSession);
-          return this.report("Your draft changed. Review it and send again.");
-        }
-      } else {
-        try {
-          created = await create();
-        } catch (error) {
-          return this.report(`Could not start the chat: ${describe(error)}`);
-        }
-      }
-      if (!current()) return { kind: "failed" };
-      if (project && snapshot) {
-        const ref = { hostId: host.hostId, sessionId: created.sessionId };
-        const owner = this.projectOf(ref);
-        if (owner && owner.id !== project.id) {
-          this.preparedChats.delete(scope);
-          return this.report("The prepared session moved to another project. Send again to start a new one.");
-        }
-        const filed = draft.coordinator
-          ? await this.updateProjects({ op: "coordinate", id: project.id, revision: snapshot.revision, sessions: [ref] })
-          : await this.fileNewSession(ref, project, snapshot.revision);
+        created = { sessionId: session.sessionId };
+      } catch (error) {
         if (!current()) return { kind: "failed" };
-        if (!filed) return this.report(this.projectError ?? "Project changed. Check the session’s project and try again.");
-        const latest = this.projectOf(ref);
-        if (!latest || latest.id !== project.id || latest.archived || latest.instructions !== project.instructions
-          || latest.name !== project.name || (draft.coordinator && (latest.coordinator?.hostId !== ref.hostId
-          || latest.coordinator.sessionId !== ref.sessionId))) {
-          return this.report("The project changed. Review its settings before sending.");
-        }
-        if (text !== this.draft(draft) || skill !== this.draftSkill) return this.report("Your draft changed. Review it and send again.");
+        return this.report(this.providerMissing(host, error) ? cloudProviderMessage : assistantFailure(error));
+      } finally {
+        this.creatingAssistant = false;
+        if (!this.assistantSession || !this.assistantReady ||
+            (this.selection?.kind === "new" && this.selection.assistant && !current())) void this.refreshAssistant();
       }
-      this.addCreatedSession(host, created, agent);
-      // The words move to the chat they started; a refusal leaves them in its box.
-      const chat: Selection = { kind: "chat", sessionId: created.sessionId };
-      this.preparedChats.delete(scope);
-      if (choice) this.initialModelChoices.set(`${this.agentHostKey}/${created.sessionId}`, choice);
-      const selectedSkill = this.draftSkill;
-      this.setDraft(this.draft(draft), chat);
-      if (selectedSkill && agent === "pi") this.draftSkills.set(this.draftKey(chat), selectedSkill);
-      this.setDraft("", draft);
-      this.setAttachments(this.attachments(draft), chat);
-      this.setAttachments([], draft);
-      this.submittingSelection = chat;
-      this.selection = chat;
-      void this.openChat(created.sessionId);
-      return this.prompt(chat);
-    });
+    } else {
+      try {
+        created = await create();
+      } catch (error) {
+        return this.report(`Could not start the chat: ${describe(error)}`);
+      }
+    }
+    if (!current()) return { kind: "failed" };
+    if (project && snapshot) {
+      const ref = { hostId: host.hostId, sessionId: created.sessionId };
+      const owner = this.projectOf(ref);
+      if (owner && owner.id !== project.id) {
+        this.preparedChats.delete(scope);
+        return this.report("The prepared session moved to another project. Send again to start a new one.");
+      }
+      const filed = draft.coordinator
+        ? await this.updateProjects({ op: "coordinate", id: project.id, revision: snapshot.revision, sessions: [ref] })
+        : await this.fileNewSession(ref, project, snapshot.revision);
+      if (!current()) return { kind: "failed" };
+      if (!filed) return this.report(this.projectError ?? "Project changed. Check the session’s project and try again.");
+      const latest = this.projectOf(ref);
+      if (!latest || latest.id !== project.id || latest.archived || latest.instructions !== project.instructions
+        || latest.name !== project.name || (draft.coordinator && (latest.coordinator?.hostId !== ref.hostId
+        || latest.coordinator.sessionId !== ref.sessionId))) {
+        return this.report("The project changed. Review its settings before sending.");
+      }
+    }
+    this.addCreatedSession(host, created, agent);
+    // Move the NEXT draft with its new chat, independently of the captured first message.
+    const chat: Selection = { kind: "chat", sessionId: created.sessionId };
+    this.preparedChats.delete(scope);
+    if (choice) this.initialModelChoices.set(`${this.agentHostKey}/${created.sessionId}`, choice);
+    const selectedSkill = this.draftSkill;
+    this.setDraft(this.draft(draft), chat);
+    if (selectedSkill && agent === "pi") this.draftSkills.set(this.draftKey(chat), selectedSkill);
+    this.setDraft("", draft);
+    this.setAttachments(this.attachments(draft), chat);
+    this.setAttachments([], draft);
+    this.moveSubmission(submission, chat, host.hostId);
+    this.selection = chat;
+    void this.openChat(created.sessionId);
+    return this.prompt(chat, submission);
   }
 
   private addCreatedSession(host: Host, created: CreatedSession, agent: CodingAgent): void {
@@ -2509,16 +2553,34 @@ export class ChatWorkbench {
     this.rebuildHosts();
   }
 
-  private async sending(work: () => Promise<SendOutcome>): Promise<SendOutcome> {
-    this.submittingSelection = this.selection;
-    this.isSending = true;
-    this.changed();
-    try {
-      return await work();
-    } finally {
-      this.submittingSelection = null;
-      this.isSending = false;
-      this.changed();
+  private moveSubmission(submission: Submission, selection: Selection & { kind: "chat" }, hostId: string): void {
+    const prompts = this.draftPending.get(submission.key) ?? [];
+    this.draftPending.delete(submission.key);
+    submission.key = this.draftKey(selection, hostId);
+    submission.selection = selection;
+    this.chat(selection.sessionId).pending.push(...prompts);
+  }
+
+  private removeSubmission(submission: Submission): void {
+    const { selection, key, prompt } = submission;
+    if (selection.kind === "chat") {
+      const chat = this.chat(selection.sessionId);
+      chat.pending = chat.pending.filter(candidate => candidate.id !== prompt.id);
+    } else {
+      this.draftPending.set(key, (this.draftPending.get(key) ?? []).filter(candidate => candidate.id !== prompt.id));
+    }
+  }
+
+  private restoreSubmission(submission: Submission): void {
+    const { key, draft, files, prompt } = submission;
+    // Restore all or nothing. A newer text, skill or attachment always belongs to the user.
+    if (!(this.drafts.get(key) ?? "").trim() && !this.draftFiles.get(key)?.length && !this.draftSkills.has(key)) {
+      this.writeDraft(key, draft);
+      if (prompt.skill) this.draftSkills.set(key, prompt.skill);
+      if (files.length) this.draftFiles.set(key, [...files]);
+      this.removeSubmission(submission);
+    } else {
+      prompt.state = "failed";
     }
   }
 
@@ -2585,12 +2647,16 @@ export class ChatWorkbench {
    * in the log; one whose fate is unknown is sent again with the same id, which the Mac takes at
    * most once.
    */
-  private async prompt(selection: Selection & { kind: "chat" }, delivery: Delivery = "interrupt", queue = false): Promise<SendOutcome> {
+  private async prompt(selection: Selection & { kind: "chat" }, submission: Submission, delivery: Delivery = submission.prompt.delivery, queue = false): Promise<SendOutcome> {
+    if (submission.prompt.delivery !== delivery) {
+      const previous = submission.prompt;
+      submission.prompt = { ...previous, delivery };
+      const chat = this.chat(selection.sessionId);
+      chat.pending = chat.pending.map(prompt => prompt === previous ? submission.prompt : prompt);
+    }
     const host = this.openHost;
-    const draft = this.draft(selection);
-    const text = draft.trim();
-    const files = this.attachments(selection);
-    if (!host || !this.canSendDraft || !this.ready()) return { kind: "failed" };
+    const { text, skill, attachments } = submission.prompt;
+    if (!host || !this.ready()) return { kind: "failed" };
     const initialKey = `${this.agentHostKey}/${selection.sessionId}`;
     const choice = this.initialModelChoices.get(initialKey);
     if (choice) {
@@ -2609,63 +2675,33 @@ export class ChatWorkbench {
         });
         if (!current()) return { kind: "failed" };
         this.initialModelChoices.delete(initialKey);
-        // Re-read the draft only after the exact Session acknowledged configuration.
-        return this.prompt(selection, delivery, queue);
+        return this.prompt(selection, submission, delivery, queue);
       } catch (error) {
         return this.report(this.providerMissing(host, error) ? cloudProviderMessage
           : `Could not confirm the starting model: ${describe(error)}. Your message was not sent.`);
       }
     }
-    const skill = this.draftSkill;
-    if (skill) {
-      if (new TextEncoder().encode(skillPrompt(skill, text)).length > maxMessageBytes)
-        return this.report("This message is too long with the selected skill. Shorten it and try again.");
-      if (!await this.confirmSkill(selection, host, skill) || !this.ready()) return { kind: "failed" };
-      const currentFiles = this.attachments(selection);
-      if (this.draftSkill !== skill || this.draft(selection).trim() !== text
-        || currentFiles.length !== files.length || files.some((file, index) => currentFiles[index] !== file))
-        return { kind: "failed" };
-    }
-    const attachments = files.flatMap(file => file.uploaded ? [file.uploaded] : []);
+    if (new TextEncoder().encode(skill ? skillPrompt(skill, text) : text).length > maxMessageBytes)
+      return this.report("This message is too long. Shorten it and try again.");
+    if (skill && (!await this.confirmSkill(selection, host, skill) || !this.ready())) return { kind: "failed" };
     if (queue) {
       const opened = this.opened;
       if (!opened || opened.hostId !== host.hostId || opened.sessionId !== selection.sessionId || !this.connection?.queue)
         return this.report("The message queue is unavailable. Your message stays in its draft.");
-      const key = this.draftKey(selection);
       if (!opened.queue || opened.queue.revision < opened.queueRevision) await this.refreshQueue(opened);
       if (opened !== this.opened) return { kind: "failed" };
       if (!opened.queue || opened.queue.revision < opened.queueRevision)
         return this.report("Could not confirm the latest queue. Your message stays in its draft.");
       const accepted = await this.updateQueue({
         hostId: opened.hostId, sessionId: opened.sessionId, revision: opened.queue.revision,
-        op: "enqueue", id: this.newId(), text, ...(skill ? { skill } : {}), attachments,
+        op: "enqueue", id: submission.prompt.id, text, ...(skill ? { skill } : {}), attachments: [...attachments],
       });
       if (!accepted) return { kind: "failed" };
-      // While Axo was accepting the message the user may have switched hosts or kept typing.
-      const remaining = this.draftFiles.get(key)?.filter(file => !files.includes(file));
-      if (remaining?.length) this.draftFiles.set(key, remaining);
-      else this.draftFiles.delete(key);
-      if (this.drafts.get(key) === draft && (this.draftSkills.get(key) ?? null) === skill) this.writeDraft(key, "");
+      this.removeSubmission(submission);
       return { kind: "sent" };
     }
-    const chat = this.chat(selection.sessionId);
-    const pending: PendingPrompt = { id: this.newId(), text,
-      ...(skill ? { skill } : {}), attachments, delivery, state: "sending" };
-    const key = this.draftKey(selection);
-    chat.pending = [...chat.pending, pending];
-    this.setDraft("", selection);
-    this.setAttachments([], selection);
+    const pending = submission.prompt;
     const outcome = await this.deliver(host, selection.sessionId, pending);
-    if (outcome.kind === "failed") {
-      // Refused on its first try: nothing ran, so the words and files come back to the box.
-      chat.pending = chat.pending.filter(candidate => candidate.id !== pending.id);
-      // A host switch during delivery must not redirect the failed draft.
-      if (!this.drafts.has(key)) {
-        this.writeDraft(key, text);
-        if (skill) this.draftSkills.set(key, skill);
-      }
-      if (files.length && !this.draftFiles.has(key)) this.draftFiles.set(key, [...files]);
-    }
     this.changed();
     return outcome;
   }

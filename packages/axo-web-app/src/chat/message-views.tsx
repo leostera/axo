@@ -297,10 +297,10 @@ export function PendingView({ prompt, onDismiss }: { prompt: WaitingPrompt; onDi
       ) : null}
       {prompt.text ? <div className="user-bubble"><Markdown blocks={blocks} /></div> : null}
       {!optimistic && <div className="pending-label">
-        {prompt.state === "uncertain" ? <Icon name="warning" size={14} /> : null}
+        {prompt.state === "uncertain" || prompt.state === "failed" ? <Icon name="warning" size={14} /> : null}
         {pendingLabel(prompt)}
       </div>}
-      {prompt.state === "uncertain" && prompt.mine ? (
+      {(prompt.state === "uncertain" || prompt.state === "failed") && prompt.mine ? (
         <div className="pending-actions">
           <button onClick={onDismiss}>Remove</button>
         </div>

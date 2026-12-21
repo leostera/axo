@@ -66,6 +66,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   let historyPaused = false;
   const pendingHistory = [];
   const pending = [];
+  const heldReplies = new Map();
   const http = createHttpServer((request, response) => {
     response.setHeader("Content-Type", "application/json");
     if (request.url?.startsWith("/api/v1/account/apps")) return response.end(JSON.stringify({ apps: [] }));
@@ -134,8 +135,10 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       const call = JSON.parse(raw.toString());
       if (!call.method || call.id === undefined) return;
       const reply = (result) => {
-        const send = () => { if (socket.readyState === 1) socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, result })); };
-        if (paused) pending.push(send);
+        const send = error => { if (socket.readyState === 1) socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id,
+          ...(error ? { error } : { result }) })); };
+        if (heldReplies.has(call.method)) heldReplies.get(call.method).push(send);
+        else if (paused) pending.push(send);
         else if (historyPaused && call.method === "axo.client.session.open") pendingHistory.push(send);
         else send();
       };
@@ -308,6 +311,17 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   });
   return {
     http, wss, modelSets, prompts, answers, uploads, projectState, assistant,
+    holdReplies(method) { heldReplies.set(method, []); },
+    repliesHeld(method) { return heldReplies.get(method)?.length ?? 0; },
+    releaseReplies(method, error) {
+      const replies = heldReplies.get(method) ?? [];
+      heldReplies.delete(method);
+      for (const reply of replies) reply(error);
+    },
+    hostOnline(online) {
+      listedHosts[0].online = online;
+      send("axo.client.hosts", { hosts: listedHosts });
+    },
     skipNextPromptReply() { skipPromptReply = true; },
     requireProviderOnNextPrompt() { missingProviderOnPrompt = true; },
     holdAnswers() { holdAnswers = true; },

@@ -212,11 +212,11 @@ function EditMessage({ action, scope, close }: ActionProps) {
   const skill = original && mentionsSkill(text, original.name) ? original.name : undefined;
   const tooLong = new TextEncoder().encode(skill ? skillPrompt(skill, text) : text).byteLength > maxMessageBytes;
   const send = () => {
-    if (text && !tooLong) void run({ ...action.source, op: "edit", at: action.message.at, text, ...(skill ? { skill } : {}) });
+    if (!busy && text && !tooLong) void run({ ...action.source, op: "edit", at: action.message.at, text, ...(skill ? { skill } : {}) });
   };
   return <div className="branch-edit">
     <textarea aria-label="Edit message" ref={editor} autoFocus rows={Math.min(7, 2 + Math.floor(value.length / 65))} value={value}
-      disabled={busy} onChange={e => update(e.target.value)}
+      onChange={e => update(e.target.value)}
       onKeyDown={e => {
         if (e.key === "Escape") { e.stopPropagation(); close(); }
         if (e.key === "Enter" && !e.nativeEvent.isComposing && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); }
@@ -272,14 +272,14 @@ function BranchDialog({ action, scope, close }: ActionProps) {
       {fork && <p>Copy the conversation through this message into a new session. Keep the original intact.</p>}
       <blockquote>{message.text || "Attachment"}</blockquote>
       {fork ? <>
-        <label>Session name<input value={name} onChange={e => rename(e.target.value)} maxLength={80} disabled={busy} /></label>
+        <label>Session name<input value={name} onChange={e => rename(e.target.value)} maxLength={80} /></label>
         {workbench.hosts.length > 1 && <label>Machine<select value={destination} disabled={busy} onChange={e => { target(e.target.value); setFolder(""); }}>
           {workbench.hosts.map(h => <option key={h.hostId} value={h.hostId} disabled={h.status !== "online"}>
             {h.label}{h.status !== "online" ? " (offline)" : ""}
           </option>)}
         </select></label>}
         {destination !== source.hostId && <label>Destination folder on {machine?.label}
-          <input placeholder="Use the original folder path" spellCheck={false} disabled={busy} value={folder} onChange={e => setFolder(e.target.value)} />
+          <input placeholder="Use the original folder path" spellCheck={false} value={folder} onChange={e => setFolder(e.target.value)} />
           {!validFolder && <span className="branch-error">Enter an absolute path to a folder on the destination host.</span>}
         </label>}
         <p>The fork opens in {windows ? "Codex" : "Pi"}. Project files stay on the original machine.</p>

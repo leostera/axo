@@ -944,6 +944,192 @@ async function workbenchWith(account = new FakeAccount(), retryDelay = 60_000, u
   return { workbench, account, connects: () => connects };
 }
 
+test("Send captures and clears immediately, and serializes back-to-back submissions without consuming the next draft", async t => {
+  const { workbench: wb, account } = await workbenchWith();
+  t.after(() => wb.dispose());
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const command = account.command.bind(account);
+  account.command = async (method, params) => {
+    const result = await command(method, params);
+    if (method.endsWith("session.prompt")) await gate;
+    return result;
+  };
+  wb.setDraft("first");
+  const first = wb.send("steer");
+  assert.equal(wb.draft(), "", "clear before any asynchronous work");
+  assert.deepEqual(wb.chat(sid(1)).pending.map(p => p.text), ["first"]);
+  wb.setDraft("second");
+  assert.equal(wb.canSubmit, true);
+  const second = wb.send("steer");
+  assert.equal(wb.draft(), "");
+  wb.setDraft("third — not submitted");
+  await tick();
+  assert.deepEqual(account.commands.filter(c => c.method.endsWith("session.prompt")).map(c => c.params.text), ["first"]);
+  release();
+  assert.equal((await first).kind, "sent");
+  assert.equal((await second).kind, "sent");
+  assert.deepEqual(account.commands.filter(c => c.method.endsWith("session.prompt")).map(c => c.params.text), ["first", "second"]);
+  assert.equal(wb.draft(), "third — not submitted");
+  assert.equal(wb.isSending, false);
+});
+
+for (const next of ["", "new words", "attachment", "whitespace"]) {
+  test(`a refused send restores its whole payload only into an empty composer (${next || "empty"})`, async t => {
+    const upload: UploadAsset = async (file, name) => ({ asset: `sha256:${"ab".repeat(32)}`, name, mimeType: "text/plain", size: file.size });
+    const { workbench: wb, account } = await workbenchWith(new FakeAccount(), undefined, upload);
+    t.after(() => wb.dispose());
+    wb.selectChat(hostId, sid(1));
+    await tick();
+    account.answers.set("axo.remote.session.commands", { commands: [{ name: "mcpfs", description: "", source: "skill" }] });
+    wb.setDraft("  use $mcpfs  ");
+    wb.chooseSkill("mcpfs");
+    await wb.attach([{ file: new Blob(["first"]), name: "first.txt" }]);
+    const original = wb.attachments()[0];
+    let reject!: (error: Error) => void;
+    const gate = new Promise<never>((_, fail) => { reject = fail; });
+    const command = account.command.bind(account);
+    account.command = async (method, params) => {
+      const result = await command(method, params);
+      if (method.endsWith("session.prompt")) return gate;
+      return result;
+    };
+    const sent = wb.send("steer");
+    assert.equal(wb.draft(), "");
+    assert.equal(wb.draftSkill, null);
+    assert.deepEqual(wb.attachments(), []);
+    await tick();
+    if (next === "new words") wb.setDraft(next);
+    if (next === "whitespace") wb.setDraft("   ");
+    if (next === "attachment") await wb.attach([{ file: new Blob(["next"]), name: "next.txt" }]);
+    reject(new AxoRpcError("Refused", -32005));
+    assert.equal((await sent).kind, "failed");
+    const restores = !next || next === "whitespace";
+    assert.equal(wb.draft(), restores ? "  use $mcpfs  " : next === "new words" ? next : "");
+    assert.equal(wb.draftSkill, restores ? "mcpfs" : null);
+    assert.deepEqual(wb.attachments().map(f => f.name), restores ? ["first.txt"] : next === "attachment" ? ["next.txt"] : []);
+    if (restores) assert.equal(wb.attachments()[0], original);
+    assert.deepEqual(wb.chat(sid(1)).pending.map(p => [p.text, p.state, p.attachments[0]?.name]),
+      restores ? [] : [["use $mcpfs", "failed", "first.txt"]]);
+    assert.match(wb.failure ?? "", /Not sent/);
+  });
+}
+
+for (const fails of [false, true]) {
+  test(`session creation owns the submitted payload, never the next draft (${fails ? "failure" : "success"})`, async t => {
+    const { workbench: wb, account } = await workbenchWith();
+    t.after(() => wb.dispose());
+    wb.newChat(hostId);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const command = account.command.bind(account);
+    account.command = async (method, params) => {
+      if (method.endsWith("session.create")) {
+        await gate;
+        if (fails) throw new AxoRpcError("Cannot create", -32005);
+      }
+      return command(method, params);
+    };
+    wb.setDraft("start this chat");
+    const sent = wb.send();
+    assert.equal(wb.draft(), "");
+    assert.deepEqual(wb.startingPrompts.map(p => p.text), ["start this chat"]);
+    wb.setDraft("keep writing during creation");
+    assert.equal(wb.canSubmit, false, "only Send waits for a destination");
+    assert.equal((await wb.send()).kind, "failed");
+    assert.equal(wb.draft(), "keep writing during creation");
+    release();
+    assert.equal((await sent).kind, fails ? "failed" : "sent");
+    assert.equal(wb.draft(), "keep writing during creation");
+    if (fails) assert.equal(wb.startingPrompts[0]?.state, "failed");
+    else {
+      assert.equal(wb.selection?.kind, "chat");
+      assert.equal(account.commands.find(c => c.method.endsWith("session.prompt"))?.params.text, "start this chat");
+    }
+  });
+}
+
+test("a slow skill check uses the submitted text while the user selects the next skill", async t => {
+  const { workbench: wb, account } = await newPiSkillDraft();
+  t.after(() => wb.dispose());
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const command = account.command.bind(account);
+  account.command = async (method, params) => {
+    if (method.endsWith("session.commands")) await gate;
+    return command(method, params);
+  };
+  const sent = wb.send();
+  assert.equal(wb.draft(), "");
+  wb.setDraft("the next $other skill");
+  wb.chooseSkill("other");
+  await tick();
+  release();
+  assert.equal((await sent).kind, "sent");
+  assert.equal(account.commands.at(-1)?.params.text, "/skill:mcpfs use $mcpfs today");
+  assert.equal(wb.draft(), "the next $other skill");
+  assert.equal(wb.draftSkill, "other");
+});
+
+test("failed creation restores the untouched first draft and permits a manual retry", async t => {
+  const { workbench: wb, account } = await workbenchWith();
+  t.after(() => wb.dispose());
+  wb.newChat(hostId);
+  wb.setDraft("  keep my first message  ");
+  account.failNext = new AxoRpcError("Creation refused", -32005);
+  const first = wb.send();
+  assert.equal(wb.draft(), "");
+  assert.equal((await first).kind, "failed");
+  assert.equal(wb.draft(), "  keep my first message  ");
+  assert.deepEqual(wb.startingPrompts, []);
+  assert.equal((await wb.send()).kind, "sent");
+  assert.equal(account.commands.at(-1)?.params.text, "keep my first message");
+  assert.equal(wb.draft(), "");
+});
+
+test("offline destinations keep an editable draft and refuse only Send", async t => {
+  const { workbench: wb, account } = await workbenchWith();
+  t.after(() => wb.dispose());
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  account.events.hosts?.([{ ...account.hello.hosts[0]!, online: false }]);
+  wb.setDraft("write while offline");
+  assert.equal((await wb.send()).kind, "failed");
+  wb.setDraft(wb.draft() + " and keep writing");
+  assert.equal(wb.draft(), "write while offline and keep writing");
+  assert.equal(wb.canSendToSelection, false);
+  assert.equal(account.commands.some(c => c.method.endsWith("session.prompt")), false);
+});
+
+test("slow queue acceptance clears immediately and leaves the next draft intact", async t => {
+  const { workbench: wb, account } = await workbenchWith();
+  t.after(() => wb.dispose());
+  wb.selectChat(hostId, sid(1));
+  await tick();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const queue = account.queue.bind(account);
+  account.queue = async request => {
+    if (request.op === "enqueue") await gate;
+    return queue(request);
+  };
+  wb.setDraft("queue one");
+  const first = wb.send("followUp");
+  assert.equal(wb.draft(), "");
+  wb.setDraft("queue two");
+  const second = wb.send("followUp");
+  assert.equal(wb.draft(), "");
+  wb.setDraft("keep this");
+  release();
+  assert.equal((await first).kind, "sent");
+  assert.equal((await second).kind, "sent");
+  assert.deepEqual(wb.followUps.map(p => p.text), ["queue one", "queue two"]);
+  assert.equal(wb.draft(), "keep this");
+  assert.deepEqual(wb.chat(sid(1)).pending, []);
+});
+
 test("session purpose and status text survive listing, live replacement and the display cache", async t => {
   const account = new FakeAccount();
   const initial = clientSession(1);

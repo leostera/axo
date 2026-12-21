@@ -67,8 +67,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   const scope = useBranchScope(workbench, basePath);
   const readOnly = workbench.readOnly;
   const online = !resolvingAssistant && workbench.canSendToSelection;
-  // A draft conflict may require removing a skill or clearing the draft before retrying.
-  const canCompose = !readOnly && (!resolvingAssistant || !!workbench.assistantError) && Boolean(host && selection) && !workbench.isSending;
+  // Delivery readiness gates Send, never the live draft or its focus.
+  const canCompose = !readOnly;
   const draftKey = workbench.selectedDraftKey;
   useLayoutEffect(() => {
     if (!visible) dictation?.composerHidden();
@@ -370,8 +370,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     await workbench.send(delivery);
   };
 
-  const preview = workbench.showingSubmittedDraft;
-  const awaitingReply = preview || chat?.pending.some(p => p.state === "sending" || p.state === "sent" || p.state === "waking");
+  const startingPrompts = workbench.startingPrompts;
+  const awaitingReply = startingPrompts.some(prompt => prompt.state === "sending") || chat?.pending.some(p => p.state === "sending" || p.state === "sent" || p.state === "waking");
   const working = Boolean(transcript?.working || (!chat?.cached && (session?.status === "working" || session?.status === "starting")));
   const canStop = online && !chat?.cached && working && !chat?.stopping;
   // A stop goes at once, without asking: interrupting has to be quick, and a reply stopped by
@@ -485,7 +485,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           ) : null}
           {history.kind === "loading" && empty ? <p className="history-note">Loading the chat…</p> : null}
 
-          {!readOnly && empty && !preview && history.kind !== "loading" ? (
+          {!readOnly && empty && !startingPrompts.length && history.kind !== "loading" ? (
             assistant ? <AssistantWelcome workbench={workbench} resolving={resolvingAssistant} /> : <div className="empty-chat">
               <AxoMascot className="empty-chat-mascot" />
               <h2>{coordinator ? "What should we coordinate?" : "What are we working on?"}</h2>
@@ -501,7 +501,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           {requests.map(question => <ElicitationCard inline key={question.elicitation.id} question={question}
             canAnswer={online && !chat?.cached && workbench.link === "connected"}
             onAnswer={(action, values, content) => void workbench.answerQuestion(question.elicitation.id, action, values, content)} />)}
-          {preview ? <PendingView prompt={{ id: "submitting", text: workbench.draft(), files: workbench.attachments().map(file => file.name), state: "sending", mine: true, delivery: "interrupt" }} onDismiss={() => {}} /> : null}
+          {startingPrompts.map(prompt => <PendingView key={prompt.id} prompt={prompt}
+            onDismiss={() => workbench.dismissStartingPrompt(prompt.id)} />)}
           {!readOnly && (working || awaitingReply) ? (
             <div className="agent-activity" data-testid="agent-activity">
               <span className="agent-activity-icon"><Icon name="sparkles" size={18} /></span>
@@ -549,7 +550,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           dictation={dictation}
           placeholder={!host ? "Choose a Mac to start a draft" : "Message Axo"}
           canCompose={canCompose}
-          canSend={online && !workbench.isSending && (!workbench.newProjectId || (projects.loaded && !!project && !project.archived))}
+          canSend={online && workbench.canSubmit && (!workbench.newProjectId || (projects.loaded && !!project && !project.archived))}
           onSend={delivery => void send(delivery)}
           onEscape={stopReply}
           onApps={onApps}
@@ -613,7 +614,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
   const bytes = encoder.encode(skill ? skillPrompt(skill, draft) : draft).length;
   const tooLong = bytes > maxMessageBytes;
   const agentReady = workbench.selection?.kind !== "new" || workbench.availableCodingAgents?.includes(workbench.newChatAgent) === true;
-  const ready = canSend && agentReady && workbench.canSendDraft && !tooLong && !workbench.isSending;
+  const ready = canCompose && canSend && agentReady && workbench.canSendDraft && !tooLong;
   const attach = (list: FileList | null) => {
     if (!list?.length) return;
     workbench.attach([...list].map(file => ({ file, name: file.name || "pasted image" })));
@@ -658,8 +659,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     if (document.activeElement?.getAttribute("aria-controls") === "chat-sidebar") return;
     // Bare `[`/`]` sidebar navigation keeps focus out of the composer so consecutive presses keep stepping.
     if (chatList.suppressComposerFocus) return;
-    // The first render can have a disabled composer. Try again when it becomes ready, without
-    // stealing focus from a dialog, search field or an interaction during reconnect.
+    // Focus a newly mounted composer without stealing focus from a dialog or search field.
     if (moved || !document.activeElement || document.activeElement === document.body) {
       field.current?.focus({ preventScroll: true });
     }
@@ -722,6 +722,12 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     field.current?.focus({ preventScroll: true });
   };
 
+  const submit = (delivery: Delivery) => {
+    if (!ready) return;
+    onSend(delivery);
+    field.current?.focus({ preventScroll: true });
+  };
+
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
     const plain = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
@@ -754,7 +760,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !touchTyping()) {
       event.preventDefault();
       // ⌘↵ steers and ⌥↵ follows up regardless of the default.
-      if (ready) onSend(event.metaKey || event.ctrlKey ? "steer" : event.altKey ? "followUp" : workbench.defaultDelivery);
+      submit(event.metaKey || event.ctrlKey ? "steer" : event.altKey ? "followUp" : workbench.defaultDelivery);
     } else if (event.key === "Escape" && !hasDraft) {
       event.preventDefault();
       onEscape();
@@ -800,7 +806,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
         {newSession && <NewSessionPicker workbench={workbench} />}
         <form className={dragging ? "composer dragging" : "composer"} onSubmit={event => {
           event.preventDefault();
-          if (ready) onSend(workbench.defaultDelivery);
+          submit(workbench.defaultDelivery);
         }}
         onDragOver={event => {
           if (!canCompose || !event.dataTransfer.types.includes("Files")) return;
@@ -814,7 +820,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
           setDragging(false);
           attach(event.dataTransfer.files);
         }}>
-          {skill && !workbench.showingSubmittedDraft ? (
+          {skill ? (
             <button type="button" className="skill-selected" aria-label={`Remove $${skill} and keep the text`}
               title="Remove the skill and keep the text" onClick={() => { workbench.chooseSkill(null); field.current?.focus(); }}>
               <Icon name="skill" size={14} /><span>${skill}</span><Icon name="close" size={12} />
@@ -823,7 +829,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
           <textarea
             ref={field}
             rows={1}
-            value={workbench.showingSubmittedDraft ? "" : draft}
+            value={draft}
             placeholder={placeholder}
             aria-label="Message"
             aria-controls={menuOpen ? `${kind}-menu` : undefined}
@@ -866,7 +872,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, canSend, onSe
               title={!dictation ? dictationUnavailable : voice ? "Dictate on this device" : "Finishing dictation in another chat"}>
               <Icon name={voice ? "mic" : "micSlash"} size={20} />
             </button>
-            <SendButton ready={ready} onSend={onSend} preference={preference} queueByDefault={queueByDefault} />
+            <SendButton ready={ready} onSend={submit} preference={preference} queueByDefault={queueByDefault} />
           </div>
         </form>
         </div>
