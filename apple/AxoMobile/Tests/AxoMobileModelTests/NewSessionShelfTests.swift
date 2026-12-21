@@ -5,6 +5,15 @@ import XCTest
 
 @MainActor
 final class NewSessionShelfTests: XCTestCase {
+  private final class ShelfDictation: DictationEngine {
+    let audioLevel = 0.5
+    func requestPermission() async -> Bool { true }
+    func prepare(progress: @escaping @MainActor (VoiceSetupProgress) -> Void) async throws {}
+    func start(heard: @escaping @MainActor (HeardText) -> Void, interrupted: @escaping @MainActor () -> Void) async throws {}
+    func finish() async throws -> String { "Keep my words" }
+    func cancel() async {}
+  }
+
   private let model = PiModel(provider: "anthropic:personal", id: "reasoner", name: "Reasoner", thinkingLevels: [.off, .high])
 
   private func world(_ macs: [Mac], projects: [AccountProject] = []) async throws -> PhoneWorld {
@@ -77,7 +86,7 @@ final class NewSessionShelfTests: XCTestCase {
     let world = try await world([Mac("Studio", online: true)], projects: [project])
     let phone = world.workbench!
     defer { phone.stop() }
-    let voice = VoicePrompt(engine: FakeDictation())
+    let voice = VoicePrompt(engine: ShelfDictation())
     let source = try XCTUnwrap(phone.selection)
     voice.start(in: source)
     try await eventually { voice.isListening }
