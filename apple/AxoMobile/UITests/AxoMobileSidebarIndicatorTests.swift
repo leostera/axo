@@ -21,8 +21,11 @@ final class AxoMobileSidebarIndicatorTests: XCTestCase {
     let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
     var bounds = CGRect.null
     var pixels = Data()
+    // Session logos/emoji can contain red or blue too. Only the trailing status slot
+    // belongs to this assertion; the leading navigation icon is deliberately independent.
+    let statusStart = Int(CGFloat(image.width) * 0.8)
     for y in 0..<image.height {
-      for x in 0..<image.width {
+      for x in statusStart..<image.width {
         let index = (y * image.width + x) * 4
         let r = Int(bytes[index]), g = Int(bytes[index + 1]), b = Int(bytes[index + 2])
         guard red ? (r > g + 30 && r > b + 30) : (b > r + 30 && b > g + 15) else { continue }
