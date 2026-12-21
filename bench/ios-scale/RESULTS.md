@@ -33,6 +33,6 @@ The exact source passed the complete SwiftPM suite (with configured Rust interop
 
 **Not installed:** the iPhone canonical identity/version remains unverified after read-only checks, despite fresh scoped human acceptance. The later readiness request timed out. The iPad is unavailable. The Watch briefly became available but its identity query failed, then became unavailable again; it also requires the matching phone and a separate approval. No installation or launch was dispatched. No alternate identity/package or prior approval was substituted.
 
-Bounded read-mark persistence remains synchronous. The separate full draft-archive persistence path and real-device frame profiling are **not resolved or claimed** by these results. Draft/voice durability, credentials and protected input were not weakened.
+Bounded read-mark persistence remains synchronous. The separate full draft-archive persistence path and real-device frame profiling are **not resolved or claimed** by these results. The reconciled [audit follow-up checklist](FOLLOW_UP.md) also records read-retention semantics, long-chat list/lookup/reveal costs, cache budgets and redundant grouping observation. Draft/voice durability, credentials and protected input were not weakened.
 
 This receipt is kept on `perf/ios-scale` while device delivery is held. Primary `main` stays pinned to the signed release source so the official installer's exact-published-main gate remains usable. Receipt-only commits do not trigger another product release.
