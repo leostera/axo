@@ -50,7 +50,7 @@ public final class MacPairing {
   /// new code.
   public func run() async {
     state = .creating
-    let known = Set(hosts.hosts.map(\.hostId))
+    let known = Set(hosts.metadata.map(\.hostId))
     let pairing: HostPairing
     do {
       pairing = try await issuer.createHostPairing()
@@ -64,7 +64,7 @@ public final class MacPairing {
     while now() < pairing.expiresAt {
       do { try await sleep(Self.pollInterval) } catch { return }
       await refresh()
-      if let linked = hosts.hosts.first(where: { !known.contains($0.hostId) }) {
+      if let linked = hosts.metadata.first(where: { !known.contains($0.hostId) }) {
         state = .linked(label: linked.label)
         return
       }

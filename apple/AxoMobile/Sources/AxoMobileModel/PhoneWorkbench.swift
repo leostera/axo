@@ -637,7 +637,7 @@ public final class PhoneWorkbench {
 
   // MARK: - The account assistant
 
-  public var assistantHost: RemoteHost? { CloudAssistant.host(in: hosts.hosts) }
+  public var assistantHost: RemoteHost? { CloudAssistant.host(in: hosts.metadata) }
   public var isAssistant: Bool {
     guard let selection else { return false }
     if selection.assistant == true { return true }
@@ -690,6 +690,7 @@ public final class PhoneWorkbench {
       }
       await refreshCloudModels()
     } catch is CancellationError {
+      return
     } catch {
       guard assistantRead == read, account.credentialRevision == credential else { return }
       account.noteFailure(error)
@@ -699,9 +700,7 @@ public final class PhoneWorkbench {
   }
 
   private func hasAssistant(_ ref: AssistantSession) -> Bool {
-    hosts.hosts.first(where: { $0.hostId == ref.hostId }).map {
-      sessions(of: $0).contains { $0.sessionId == ref.sessionId }
-    } ?? false
+    hosts.session(ref.sessionId, on: ref.hostId) != nil
   }
 
   private func showAssistant(_ ref: AssistantSession) throws {

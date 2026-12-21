@@ -22,7 +22,9 @@ final class AxoMobileScalePerformanceTests: XCTestCase {
       let titles = ["Investigate latency", "Build project sidebar", "Review cloud provider", "Deploy workspace"]
       let statuses: [RemoteSessionStatus] = [.ready, .working, .needsAttention, .unavailable]
       let sessions: [ClientSession] = (0..<10_000).map { i in
-        let metadata = SessionMetadata(name: "\(titles[i % 4]) \(i)", folderName: "workspace-\(i % 80)",
+        let metadata = SessionMetadata(name: "\(titles[i % 4]) \(i)",
+          purpose: "Improve workspace \(i % 80) with a focused implementation and regression tests.",
+          statusText: i % 4 == 1 ? "Implementing and testing the next change" : nil, folderName: "workspace-\(i % 80)",
           agent: .pi, createdAt: 1_800_000_000 + Int64(i), lastMessageAt: 1_800_100_000 + Int64(i % 3700))
         return ClientSession(hostId: hosts[i % 4].hostId, sessionId: .fixture(UInt32(i + 1)),
           metadata: metadata, epoch: 1, head: Int64(i % 120), status: statuses[i % 4])
@@ -73,7 +75,8 @@ final class AxoMobileScalePerformanceTests: XCTestCase {
     for iteration in 0..<5 {
       let original = fixture.hello.sessions[9996]
       let tick = ClientSession(hostId: original.hostId, sessionId: original.sessionId,
-        metadata: SessionMetadata(name: "Review cloud provider tick \(iteration)", createdAt: original.metadata.createdAt,
+        metadata: SessionMetadata(name: "Review cloud provider tick \(iteration)", purpose: original.metadata.purpose,
+          statusText: "Reviewing provider metadata", createdAt: original.metadata.createdAt,
           lastMessageAt: 1_800_200_000 + Int64(iteration)), epoch: 1, head: 200, status: iteration % 2 == 0 ? .working : .ready)
       let beforeRows = hosts.directory.entries(limit: 10_000)
       sample("single_session_tick") {
