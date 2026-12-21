@@ -20,7 +20,7 @@ function fixture() {
       resolveCloudProvider: async () => null,
     },
     metadata: id => metadata.get(id), update: (id, value) => { metadata.set(id, value); },
-    progress() {}, status() {}, context: async () => ({ role: "none", revision: 0 }),
+    progress() {}, status() {}, workChanged() {}, context: async () => ({ role: "none", revision: 0 }),
     event: value => { events.push(value); }, waitUntil: promise => { background.push(promise); },
     tools: async () => ({ definitions: [], call: async () => "unused" }),
     readSource: async (_host, id, _epoch, through) => (records.get(id) ?? []).slice(0, through),
@@ -60,11 +60,13 @@ for (const committed of [false, true]) test(`recovery reconciles an accepting pr
   const session = await f.runtime.create();
   const requestId = crypto.randomUUID();
   f.sql.exec("INSERT INTO cloud_prompts VALUES(?,?,?,?,?,?,?)", requestId, session.sessionId, "Saved prompt", "followUp", "accepting", crypto.randomUUID(), Date.now());
+  assert.equal(f.runtime.hasWork(), true);
   if (committed) await f.runtime.transcripts.append(session.sessionId, [{ type: "custom", customType: "axo.command.queued", data: { commandId: requestId } }]);
   await f.runtime.recover();
   await f.flush();
   const row = f.sql.exec<{ state: string }>("SELECT state FROM cloud_prompts WHERE id=?", requestId).toArray()[0];
   assert.equal(row?.state, committed ? "done" : undefined);
+  assert.equal(f.runtime.hasWork(), false, "retired work no longer keeps a cloud wakeup alive");
   const messages = (await f.runtime.transcripts.records(session.sessionId)).map(record => JSON.parse(record.line));
   assert.equal(messages.filter(entry => entry.message?.role === "user").length, committed ? 1 : 0);
   assert.equal(messages.filter(entry => entry.customType === "axo.command").length, committed ? 1 : 0);

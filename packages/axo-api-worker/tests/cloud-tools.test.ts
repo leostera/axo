@@ -226,6 +226,112 @@ test("app names are provider-safe, max64, collision-safe, deterministic and disp
   assert.deepEqual(reverse.definitions, tools.definitions);
 });
 
+test("large app catalogs advertise bounded discovery while every original app route remains executable", async () => {
+  const originals = Array.from({ length: 220 }, (_, index) => appTool("docs", `tool_${String(index).padStart(3, "0")}`));
+  originals.push(appTool("apps.gmail", "search_messages"), appTool("docs", "a-b"), appTool("docs", "a_b"));
+  const f = fixture(originals);
+  const tools = await createCloudTools(f.options);
+  assert.ok(tools.definitions.length <= 128);
+  assert.deepEqual(tools.definitions.filter(def => !def.name.startsWith("apps_tools_")), fleetToolDefinitions().map(raw => ({
+    name: raw.name, description: raw.description, inputSchema: raw.inputSchema,
+  })));
+  assert.deepEqual(tools.definitions.slice(-2).map(def => def.name), ["apps_tools_search", "apps_tools_call"]);
+  const searchSchema = tools.definitions.find(def => def.name === "apps_tools_search")!.inputSchema as any;
+  assert.equal(searchSchema.properties.limit.maximum, 5);
+  const listed = data(await tools.call("apps_tools_search", { query: "docs", limit: 5 }));
+  assert.equal(listed.tools.length, 5);
+  assert.equal(listed.total, 222);
+  // Search and execute every app, including sanitized-name collisions, without changing its schema or identity.
+  for (const original of originals) {
+    const found = data(await tools.call("apps_tools_search", { query: original.description, limit: 5 })).tools
+      .find((definition: any) => definition.description === original.description);
+    assert.ok(found, original.description);
+    assert.deepEqual(found.inputSchema, original.inputSchema);
+    assert.deepEqual(data(await tools.call("apps_tools_call", { name: found.name, argumentsJson: '{"query":"hello"}' })), {
+      service: original.service, tool: original.name, args: { query: "hello" },
+    });
+    assert.equal(f.appCalls.at(-1).sessionId, SESSION);
+    assert.equal(f.appCalls.at(-1).hostId, HOST);
+  }
+  assert.equal(f.appCalls.length, originals.length);
+  assert.deepEqual(data(await tools.call("hosts_list", {})).hosts.map((host: any) => host.name), ["studio"]);
+});
+
+test("app discovery pages every deterministic catalog entry with empty queries or identical descriptions", async () => {
+  const originals = Array.from({ length: 220 }, (_, index) => ({
+    ...appTool("docs", `tool_${String(index).padStart(3, "0")}`), description: "Identical catalog description",
+  }));
+  const f = fixture(originals);
+  const tools = await createCloudTools(f.options);
+  const collect = async (query: string) => {
+    const names: string[] = [];
+    let offset = 0;
+    for (;;) {
+      const page = data(await tools.call("apps_tools_search", { query, limit: 5, offset }));
+      assert.equal(page.total, originals.length);
+      assert.ok(page.tools.length <= 5);
+      names.push(...page.tools.map((definition: any) => definition.name));
+      if (page.nextOffset === undefined) break;
+      assert.equal(page.nextOffset, offset + page.tools.length);
+      offset = page.nextOffset;
+    }
+    return names;
+  };
+  const all = await collect("");
+  assert.equal(all.length, originals.length);
+  assert.equal(new Set(all).size, originals.length);
+  assert.deepEqual(all, [...all].sort());
+  assert.deepEqual(await collect("Identical catalog description"), all);
+  assert.deepEqual(data(await tools.call("apps_tools_call", { name: all.at(-1), argumentsJson: "{}" })), {
+    service: "docs", tool: "tool_219", args: {},
+  });
+  assert.deepEqual(data(await tools.call("apps_tools_search", { query: "", offset: 220 })), { tools: [], total: 220 });
+  for (const offset of [-1, 0.5, "5", null, Number.MAX_SAFE_INTEGER + 1])
+    assert.match(await tools.call("apps_tools_search", { query: "", offset }), /nonnegative safe integer/);
+});
+
+test("discovery activates only above 120 definitions; smaller direct surfaces stay unchanged", async () => {
+  const count = 120 - fleetToolDefinitions().length;
+  assert.ok(count > 0);
+  const apps = Array.from({ length: count }, (_, index) => appTool("docs", `tool_${index}`));
+  const direct = await createCloudTools(fixture(apps).options);
+  assert.equal(direct.definitions.length, 120);
+  assert.ok(!direct.definitions.some(definition => definition.name === "apps_tools_call"));
+  assert.equal(direct.definitions.filter(definition => definition.name.startsWith("app_")).length, apps.length);
+  assert.match(await direct.call("apps_tools_search", { query: "docs" }), /Unknown cloud tool/);
+  const discovered = await createCloudTools(fixture([...apps, appTool("docs", "overflow")]).options);
+  assert.equal(discovered.definitions.length, fleetToolDefinitions().length + 2);
+});
+
+test("app router rejects malformed JSON, nonobjects, fleet tools and recursion before external dispatch", async () => {
+  const f = fixture(Array.from({ length: 220 }, (_, index) => appTool("docs", `tool_${index}`)));
+  const tools = await createCloudTools(f.options);
+  for (const argumentsJson of ["{", "null", "[]", "1", "true", '"text"', {}])
+    assert.ok(JSON.parse(await tools.call("apps_tools_call", { name: "app_docs_tool_0", argumentsJson })).error);
+  for (const name of ["hosts_list", "agents_prompt", "apps_tools_call", "apps_tools_search", "nonexistent"])
+    assert.match(await tools.call("apps_tools_call", { name, argumentsJson: "{}" }), /requires an app tool name/);
+  for (const limit of [0, 6, 1.5, "5", null])
+    assert.match(await tools.call("apps_tools_search", { query: "docs", limit }), /integer from 1 to 5/);
+  assert.equal(data(await tools.call("apps_tools_search", { query: "definitely_no_match" })).tools.length, 0);
+  assert.equal(f.appCalls.length, 0);
+  assert.equal(f.calls.length, 0);
+});
+
+test("app router uses the same timeout and per-invocation cancellation as a direct call", async t => {
+  const f = fixture(Array.from({ length: 220 }, (_, index) => appTool("docs", `tool_${index}`)));
+  f.manager.callCloudAppTool = async input => { f.appCalls.push(input); return new Promise(() => undefined); };
+  const tools = await createCloudTools(f.options);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = tools.call("apps_tools_call", { name: "app_docs_tool_0", argumentsJson: "{}" });
+  await settle();
+  t.mock.timers.tick(CLOUD_TOOL_TIMEOUT_MS);
+  assert.match(await pending, /timed out/);
+  await settle();
+  assert.deepEqual(f.cancellations, [f.appCalls[0].callId]);
+  assert.equal(f.appCalls[0].tool, "tool_0");
+  assert.ok(data(await tools.call("hosts_list", {})).hosts.length);
+});
+
 test("failed or timed-out app discovery leaves fleet tools usable", async t => {
   const f = fixture();
   f.manager.listCloudAppTools = async () => { throw new Error("offline"); };

@@ -372,6 +372,7 @@ export class AxoHostDO extends AxoHostRelay {
       },
       status: (id, status) => this.reportStatus(id, status, Date.now()),
       waitUntil: promise => this.ctx.waitUntil(promise),
+      workChanged: () => this.ctx.waitUntil(this.schedule()),
       tools: (sessionId, signal) => createCloudTools({ accountId: identity.account_id, hostId: identity.host_id, sessionId,
         env: this.env, exports: this.ctx.exports, signal,
         elicitation: (args, signal) => this.cloudQuestions!.create(args, sessionId, signal) }),
@@ -405,7 +406,7 @@ export class AxoHostDO extends AxoHostRelay {
         return records;
       },
     });
-    this.cloudReady = this.cloudRuntime.recover();
+    this.cloudReady = this.cloudRuntime.recover().then(() => this.schedule());
     this.ctx.waitUntil(this.cloudReady);
     return this.cloudRuntime;
   }
@@ -523,6 +524,7 @@ export class AxoHostDO extends AxoHostRelay {
       leaseMs: () => signInLeaseMs(this.env),
     });
     this.reconcile();
+    if (this.isCloud()) this.cloud();
   }
 
   // ─── Socket admission and registration ─────────────────────────────────────
@@ -2222,8 +2224,12 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   protected override nextWorkDeadline(): number | null {
-    return this.ctx.storage.sql.exec<{ deadline: number | null }>(
+    const deadline = this.ctx.storage.sql.exec<{ deadline: number | null }>(
       "SELECT MIN(next_at) AS deadline FROM (SELECT next_at FROM request_push UNION ALL SELECT next_at FROM resolution_push UNION ALL SELECT next_at FROM inbox_drain UNION ALL SELECT next_at FROM session_queues WHERE next_at IS NOT NULL)").one().deadline;
+    // An admitted cloud turn keeps a durable wakeup even if this isolate disappears. The
+    // constructor reconciles interrupted work on that wakeup; idle hosts never poll.
+    const cloudDeadline = this.cloudRuntime?.hasWork() ? Date.now() + 30_000 : null;
+    return deadline === null ? cloudDeadline : cloudDeadline === null ? deadline : Math.min(deadline, cloudDeadline);
   }
 
   protected override async runScheduledWork(): Promise<void> {
