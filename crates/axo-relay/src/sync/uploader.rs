@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axo_agent::pi::{TranscriptFile, pi3};
 use axo_protocol::{SessionId, SessionStatus};
@@ -25,10 +25,24 @@ const BATCH_BYTES: usize = 1_048_576;
 /// A SessionDO acknowledgement is not independent backup. Keep owner files until
 /// the protocol can attest to a verified, recoverable R2 copy (RFD0044).
 const AUTOMATIC_TRANSCRIPT_EVICTION: bool = false;
-/// Every request has this long to be answered; a timeout starts the handshake again.
+/// Keep ordinary calls short; a catalog handshake includes bulk transfer and hundreds of DO reads.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// The wait before a handshake that failed is tried again.
-const RETRY_DELAY: Duration = Duration::from_secs(5);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+const RETRY_DELAY: Duration = Duration::from_secs(15);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+/// Exponential retry with up to 25% jitter, capped even after a long outage.
+fn handshake_retry(failures: u32, jitter: u64) -> Duration {
+    let base = RETRY_DELAY.saturating_mul(1_u32 << failures.saturating_sub(1).min(5));
+    let ceiling_ms = base
+        .saturating_mul(5)
+        .div_f64(4.0)
+        .min(MAX_RETRY_DELAY)
+        .as_millis() as u64;
+    // Keep jitter at saturation too, rather than clamping every host to exactly five minutes.
+    let floor_ms = base.min(MAX_RETRY_DELAY.mul_f64(0.8)).as_millis() as u64;
+    Duration::from_millis(floor_ms + jitter % (ceiling_ms - floor_ms + 1))
+}
 /// The wait before a handshake after an append failed, so a cloud that keeps refusing is not
 /// asked in a loop.
 const APPEND_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -46,7 +60,8 @@ pub(super) enum Next {
 /// Positions one `chainAt` asks for.
 const CHAIN_AT_POSITIONS: u64 = 32;
 /// Heads the manifest carries per Session; they are informational until ATXF merges.
-const MAX_HEADS: usize = 1024;
+// Informational only: 1024 heads multiplied by hundreds of Sessions can exceed MESSAGE_BYTES.
+const MAX_HEADS: usize = 8;
 
 /// What the cloud holds of one Session, as the last handshake or acknowledgement said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +153,9 @@ pub(super) struct Uploader {
     synced_on: Option<SocketEpoch>,
     handshake_due: bool,
     retry_at: Option<Instant>,
+    handshake_failures: u32,
+    /// A genuinely new connection retries immediately; ordinary wakes retain the backoff.
+    retry_on: Option<SocketEpoch>,
     round: u64,
     /// The catalog is read on the next turn: at start, after a Session event, or after a read
     /// that failed.
@@ -162,6 +180,8 @@ impl Uploader {
             synced_on: None,
             handshake_due: true,
             retry_at: None,
+            handshake_failures: 0,
+            retry_on: None,
             round: 0,
             catalog_due: true,
             stored: None,
@@ -177,6 +197,11 @@ impl Uploader {
             self.synced_on = None;
             return Next::Idle;
         };
+        if self.retry_on != Some(socket) {
+            self.retry_on = Some(socket);
+            self.retry_at = None;
+            self.handshake_failures = 0;
+        }
         if self.synced_on != Some(socket) {
             self.handshake_due = true;
         }
@@ -193,10 +218,20 @@ impl Uploader {
                     self.synced_on = Some(socket);
                     self.handshake_due = false;
                     self.retry_at = None;
+                    self.handshake_failures = 0;
                 }
                 Err(error) => {
-                    log::warn!("event=sync.handshake outcome=failed reason={error}");
-                    let at = Instant::now() + RETRY_DELAY;
+                    self.handshake_failures = self.handshake_failures.saturating_add(1);
+                    let jitter = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .subsec_nanos() as u64;
+                    let delay = handshake_retry(self.handshake_failures, jitter);
+                    log::warn!(
+                        "event=sync.handshake outcome=failed retry_ms={} reason={error}",
+                        delay.as_millis()
+                    );
+                    let at = Instant::now() + delay;
                     self.retry_at = Some(at);
                     return Next::At(at);
                 }
@@ -344,7 +379,7 @@ impl Uploader {
                     "round": round,
                     "sessions": manifest,
                 }),
-                Priority::Control,
+                Priority::Bulk,
             )
             .await?;
         if reply.round != round || !reply.applied {
@@ -745,7 +780,16 @@ async fn call(
     priority: Priority,
 ) -> io::Result<Value> {
     channel
-        .request(method, params, priority, REQUEST_TIMEOUT)
+        .request(
+            method,
+            params,
+            priority,
+            if method == "axo.host.sync" {
+                SYNC_TIMEOUT
+            } else {
+                REQUEST_TIMEOUT
+            },
+        )
         .await
         .map_err(|error| match error {
             RelayCallError::TooLarge => io::Error::new(io::ErrorKind::InvalidInput, error),
@@ -904,6 +948,21 @@ mod reply_tests {
     use super::*;
 
     const SESSION: &str = "8f8f8f8f-0000-4000-8000-000000000001";
+
+    #[test]
+    fn handshake_backoff_grows_jitters_and_caps_without_slowing_interactive_requests() {
+        assert_eq!(handshake_retry(1, 0), Duration::from_secs(15));
+        assert_eq!(handshake_retry(2, 0), Duration::from_secs(30));
+        assert_eq!(handshake_retry(3, 0), Duration::from_secs(60));
+        assert!(handshake_retry(1, 100) > handshake_retry(1, 0));
+        for failures in 1..100 {
+            assert!(handshake_retry(failures, u64::MAX) <= MAX_RETRY_DELAY);
+        }
+        assert_eq!(handshake_retry(u32::MAX, 0), Duration::from_secs(240));
+        assert_ne!(handshake_retry(u32::MAX, 0), handshake_retry(u32::MAX, 100));
+        assert!(SYNC_TIMEOUT >= Duration::from_secs(60));
+        assert!(REQUEST_TIMEOUT < SYNC_TIMEOUT);
+    }
 
     #[test]
     fn chains_agree_up_to_the_first_difference_and_a_short_answer_is_refused() {

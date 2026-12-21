@@ -91,6 +91,10 @@ async fn forward(
             LIMIT_EXCEEDED,
             "the request is larger than the relay carries".into(),
         ),
+        RelayCallError::Busy => server_error(
+            LIMIT_EXCEEDED,
+            "an earlier sync request is still pending; retry later".into(),
+        ),
         RelayCallError::Disconnected => server_error(
             OUTCOME_UNKNOWN,
             "the connection to Axo's cloud dropped; the call may have run".into(),

@@ -809,6 +809,7 @@ async fn share_call<T: serde::de::DeserializeOwned>(
                     "this Mac is not connected to its Axo account; link it under Settings > Remote Access, or check that it is online"
                 }
                 RelayCallError::TooLarge => "the conversation is too large to share",
+                RelayCallError::Busy => "an earlier sync request is still pending; retry later",
                 RelayCallError::Rejected { .. } => "Axo's cloud refused the conversation",
                 RelayCallError::Disconnected
                 | RelayCallError::TimedOut

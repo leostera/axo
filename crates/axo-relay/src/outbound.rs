@@ -11,8 +11,8 @@
 //! that may have happened, and replies meant for it are dropped rather than sent on the next one.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -26,20 +26,25 @@ use crate::fragments;
 /// The order in which the relay spends its sending budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// Replies, commands and apps calls.
-    Control = 0,
+    /// Answers to incoming RPCs: never wait behind an outgoing request or sync manifest.
+    Reply = 0,
+    /// Commands and apps calls.
+    Control = 1,
     /// Transcript upload, paced by the cloud's commit acknowledgements (RFD0018).
-    Durable = 1,
+    Durable = 2,
+    /// Catalog handshakes, bounded separately below interactive and transcript traffic.
+    Bulk = 3,
     /// Progress that may be dropped when the socket is busy.
-    Ephemeral = 2,
+    Ephemeral = 4,
 }
 
 /// Ephemeral messages kept waiting at most; older ones are dropped first.
 const MAX_EPHEMERAL_QUEUED: usize = 32;
-/// Bytes queued across classes before an upload or progress is refused (control is never refused
-/// for room: replies are bounded by the cloud's pending limits). Room for a largest message (a 12 MiB
-/// Pi line, as a 16 MiB append) with others still queued behind it.
+/// Each non-reply class has its own budget: bulk cannot consume durable or control room.
+/// Replies are bounded by the peer's pending RPC limits, not outgoing sync traffic.
 const MAX_QUEUED_BYTES: usize = 3 * fragments::MESSAGE_BYTES;
+/// One largest manifest including base64 fragment envelopes, not repeated handshakes.
+const MAX_BULK_BYTES: usize = MAX_QUEUED_BYTES / 2;
 /// Frames the relay loop sends in one go before it looks at everything else again.
 pub(crate) const FRAMES_PER_TURN: usize = 8;
 /// Frames a second the outbox sends at most. The cloud closes a host's socket that sends more than
@@ -103,6 +108,8 @@ pub enum RelayCallError {
     Rejected { code: i64, message: String },
     /// The message is larger than the relay carries, or too much is queued. Nothing was sent.
     TooLarge,
+    /// An earlier sync request is still queued, draining, or waiting for its answer.
+    Busy,
     /// The caller gave up waiting (RFD0034). It may have run; nothing waits for it here. The
     /// channel answers this when the request's cancellation fires.
     Abandoned,
@@ -119,6 +126,7 @@ impl std::fmt::Display for RelayCallError {
             Self::TimedOut => write!(f, "no answer in time; the request may have run"),
             Self::Rejected { message, .. } => write!(f, "{message}"),
             Self::TooLarge => write!(f, "the request is too large for the relay"),
+            Self::Busy => write!(f, "an earlier sync request is still pending in the relay"),
             Self::Abandoned => write!(f, "the caller stopped waiting; the request may have run"),
         }
     }
@@ -130,6 +138,8 @@ impl std::error::Error for RelayCallError {}
 pub(crate) struct Outgoing {
     pub(crate) text: String,
     pub(crate) priority: Priority,
+    /// A request stops being sendable as soon as its caller stops waiting.
+    active: Option<Arc<AtomicBool>>,
 }
 
 /// Which relay socket something belongs to: each socket the relay opens has its own, so a reply
@@ -192,6 +202,8 @@ pub struct RelayChannel {
     pending: Mutex<HashMap<RequestId, PendingRequest>>,
     next_request: AtomicU64,
     next_epoch: AtomicU64,
+    /// Covers channel admission too, even if the socket writer is blocked.
+    sync_pending: Mutex<Weak<AtomicBool>>,
 }
 
 impl Default for RelayChannel {
@@ -201,6 +213,7 @@ impl Default for RelayChannel {
             pending: Mutex::new(HashMap::new()),
             next_request: AtomicU64::new(1),
             next_epoch: AtomicU64::new(1),
+            sync_pending: Mutex::new(Weak::new()),
         }
     }
 }
@@ -233,11 +246,33 @@ impl RelayChannel {
         if cancellation.is_cancelled() {
             return Err(RelayCallError::Abandoned);
         }
+        let active = Arc::new(AtomicBool::new(true));
+        let priority = if method == "axo.host.sync" {
+            let mut pending = lock(&self.sync_pending);
+            if pending.upgrade().is_some() {
+                return Err(RelayCallError::Busy);
+            }
+            *pending = Arc::downgrade(&active);
+            Priority::Bulk
+        } else {
+            priority
+        };
         let id = RequestId::new(self.next_request.fetch_add(1, Ordering::Relaxed));
         let text =
             json!({ "jsonrpc": "2.0", "id": id.as_str(), "method": method, "params": params })
                 .to_string();
+        if method == "axo.host.sync" {
+            log::debug!(
+                "event=sync.manifest bytes={} limit={}",
+                text.len(),
+                fragments::MESSAGE_BYTES
+            );
+        }
         if text.len() > fragments::MESSAGE_BYTES {
+            log::warn!(
+                "event=relay.request_refused reason=too_large method={method} bytes={}",
+                text.len()
+            );
             return Err(RelayCallError::TooLarge);
         }
         let (waiter, answer) = oneshot::channel();
@@ -251,12 +286,24 @@ impl RelayChannel {
                     waiter,
                 },
             );
-            if live.outgoing.send(Outgoing { text, priority }).is_err() {
+            if live
+                .outgoing
+                .send(Outgoing {
+                    text,
+                    priority,
+                    active: Some(Arc::clone(&active)),
+                })
+                .is_err()
+            {
                 self.forget(&id);
                 return Err(RelayCallError::NotConnected);
             }
         }
-        let _waiting = Waiting { channel: self, id };
+        let _waiting = Waiting {
+            channel: self,
+            id,
+            active,
+        };
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(RelayCallError::Abandoned),
@@ -282,7 +329,11 @@ impl RelayChannel {
         let live = lock(&self.live);
         let live = live.as_ref().ok_or(RelayCallError::NotConnected)?;
         live.outgoing
-            .send(Outgoing { text, priority })
+            .send(Outgoing {
+                text,
+                priority,
+                active: None,
+            })
             .map_err(|_| RelayCallError::NotConnected)
     }
 
@@ -358,10 +409,12 @@ impl RelayChannel {
 struct Waiting<'a> {
     channel: &'a RelayChannel,
     id: RequestId,
+    active: Arc<AtomicBool>,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
         self.channel.forget(&self.id);
     }
 }
@@ -410,7 +463,8 @@ impl ReplySender {
     pub(crate) fn send(&self, text: String) {
         let _ = self.tx.send(Outgoing {
             text,
-            priority: Priority::Control,
+            priority: Priority::Reply,
+            active: None,
         });
     }
 }
@@ -418,55 +472,125 @@ impl ReplySender {
 struct Queued {
     frames: VecDeque<String>,
     started: bool,
+    message_id: String,
+    active: Option<Arc<AtomicBool>>,
+    bytes: usize,
 }
 
 /// Frames waiting to go out on one socket, by priority class.
 #[derive(Default)]
 pub(crate) struct Outbox {
     /// Per class, messages in order, each its frames in order.
-    classes: [VecDeque<Queued>; 3],
+    classes: [VecDeque<Queued>; 5],
     bytes: usize,
+    /// Discards precede new fragments, freeing the peer's partial-message slots.
+    discards: VecDeque<String>,
     next_message: u64,
 }
 
 impl Outbox {
     /// Queues a message, split into fragments when larger than a frame. False if refused.
     pub(crate) fn push(&mut self, outgoing: Outgoing, socket_id: &str) -> bool {
+        self.prune_cancelled();
+        if outgoing
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.load(Ordering::Acquire))
+        {
+            return true;
+        }
         self.next_message += 1;
         let message_id = format!("{socket_id}-{}", self.next_message);
         let Some(frames) = fragments::split(&outgoing.text, &message_id) else {
             return false;
         };
         let size: usize = frames.iter().map(String::len).sum();
-        if outgoing.priority != Priority::Control && self.bytes + size > MAX_QUEUED_BYTES {
+        let class = &mut self.classes[outgoing.priority as usize];
+        let limit = if outgoing.priority == Priority::Bulk {
+            MAX_BULK_BYTES
+        } else {
+            MAX_QUEUED_BYTES
+        };
+        if outgoing.priority != Priority::Reply
+            && class.iter().map(|message| message.bytes).sum::<usize>() + size > limit
+        {
             return false;
         }
-        let class = &mut self.classes[outgoing.priority as usize];
         if outgoing.priority == Priority::Ephemeral && class.len() >= MAX_EPHEMERAL_QUEUED {
             // Drop the oldest ephemeral message that has not started going out.
             let start = usize::from(class.front().is_some_and(|m| m.started));
             if let Some(dropped) = class.remove(start) {
-                self.bytes -= dropped.frames.iter().map(String::len).sum::<usize>();
+                self.bytes -= dropped.bytes;
             }
         }
         self.bytes += size;
         class.push_back(Queued {
             frames: frames.into(),
             started: false,
+            message_id,
+            active: outgoing.active,
+            bytes: size,
         });
         true
+    }
+
+    /// Cancels actual queued bytes, not only pending reply state. An already-started partial
+    /// must be discarded at the peer before a replacement can start.
+    fn prune_cancelled(&mut self) {
+        for class in &mut self.classes {
+            class.retain(|message| {
+                if !message
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| !active.load(Ordering::Acquire))
+                {
+                    return true;
+                }
+                self.bytes -= message.bytes;
+                if message.started {
+                    self.discards.push_back(
+                        json!({
+                            "jsonrpc": "2.0", "method": fragments::DISCARD_METHOD,
+                            "params": { "messageId": message.message_id },
+                        })
+                        .to_string(),
+                    );
+                }
+                false
+            });
+        }
     }
 
     /// The next frame to send: from the highest class with anything queued, continuing the
     /// message that class started.
     pub(crate) fn next_frame(&mut self) -> Option<String> {
-        for class in &mut self.classes {
+        self.prune_cancelled();
+        if let Some(discard) = self.discards.pop_front() {
+            return Some(discard);
+        }
+        // Leave one of the peer's four partial-message slots for a fragmented RPC reply.
+        // A fifth scheduling class must not mean a fifth simultaneous partial on the wire.
+        let non_reply_partials = self
+            .classes
+            .iter()
+            .skip(1)
+            .filter(|class| class.front().is_some_and(|message| message.started))
+            .count();
+        for (index, class) in self.classes.iter_mut().enumerate() {
             if let Some(message) = class.front_mut() {
+                if index != Priority::Reply as usize
+                    && !message.started
+                    && message.frames.len() > 1
+                    && non_reply_partials >= fragments::PARTIAL_PER_SOCKET - 1
+                {
+                    continue;
+                }
                 let frame = message
                     .frames
                     .pop_front()
                     .expect("queued messages are never empty");
                 message.started = true;
+                message.bytes -= frame.len();
                 if message.frames.is_empty() {
                     class.pop_front();
                 }
@@ -479,7 +603,7 @@ impl Outbox {
 
     /// Whether nothing waits to be sent.
     pub(crate) fn is_empty(&self) -> bool {
-        self.classes.iter().all(VecDeque::is_empty)
+        self.discards.is_empty() && self.classes.iter().all(VecDeque::is_empty)
     }
 }
 
@@ -530,6 +654,7 @@ mod tests {
             text: json!({ "jsonrpc": "2.0", "method": "x", "params": { "v": fill.to_string().repeat(150_000) } })
                 .to_string(),
             priority,
+            active: None,
         }
     }
 
@@ -542,7 +667,8 @@ mod tests {
         assert!(outbox.push(
             Outgoing {
                 text: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}".into(),
-                priority: Priority::Control
+                priority: Priority::Reply,
+                active: None,
             },
             "s"
         ));
@@ -567,20 +693,227 @@ mod tests {
             text: json!({ "jsonrpc": "2.0", "method": "x", "params": { "v": "u".repeat(fragments::MESSAGE_BYTES / 2) } })
                 .to_string(),
             priority,
+            active: None,
         }
         };
         while outbox.push(line(Priority::Durable), "s") {}
-        assert!(!outbox.push(line(Priority::Ephemeral), "s"));
+        assert!(
+            outbox.push(line(Priority::Ephemeral), "s"),
+            "other classes retain their own room"
+        );
         assert!(outbox.push(
             Outgoing {
                 text: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}".into(),
-                priority: Priority::Control
+                priority: Priority::Reply,
+                active: None,
             },
             "s"
         ));
         assert_eq!(
             outbox.next_frame().unwrap(),
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+        );
+    }
+
+    #[test]
+    fn scheduling_reserves_a_peer_partial_slot_for_replies() {
+        let mut outbox = Outbox::default();
+        for priority in [Priority::Ephemeral, Priority::Bulk, Priority::Durable] {
+            assert!(outbox.push(big(priority, 'x'), "s"));
+            outbox.next_frame().unwrap();
+        }
+        assert!(outbox.push(big(Priority::Control, 'c'), "s"));
+        assert!(outbox.push(big(Priority::Reply, 'r'), "s"));
+        let reply: Value = serde_json::from_str(&outbox.next_frame().unwrap()).unwrap();
+        assert_eq!(reply["params"]["messageId"], "s-5");
+        while outbox.classes[Priority::Reply as usize].front().is_some() {
+            outbox.next_frame().unwrap();
+        }
+        let next: Value = serde_json::from_str(&outbox.next_frame().unwrap()).unwrap();
+        assert_eq!(
+            next["params"]["messageId"], "s-3",
+            "continue a partial instead of starting a fifth one"
+        );
+    }
+
+    #[test]
+    fn bulk_has_a_hard_budget_and_cannot_refuse_or_preempt_durable_or_replies() {
+        let mut outbox = Outbox::default();
+        let manifest = || {
+            Outgoing {
+            text: json!({ "method": "axo.host.sync", "params": { "sessions": "s".repeat(fragments::MESSAGE_BYTES / 2) } }).to_string(),
+            priority: Priority::Bulk,
+            active: None,
+        }
+        };
+        while outbox.push(manifest(), "s") {}
+        let full = outbox.bytes;
+        for _ in 0..6 {
+            assert!(!outbox.push(manifest(), "s"));
+            assert_eq!(outbox.bytes, full);
+        }
+        assert!(full <= MAX_BULK_BYTES);
+        assert!(outbox.push(big(Priority::Durable, 'd'), "s"));
+        let reply = "{\"id\":1,\"result\":{}}";
+        assert!(outbox.push(
+            Outgoing {
+                text: reply.into(),
+                priority: Priority::Reply,
+                active: None
+            },
+            "s"
+        ));
+        assert_eq!(outbox.next_frame().as_deref(), Some(reply));
+        let frame: Value = serde_json::from_str(&outbox.next_frame().unwrap()).unwrap();
+        assert_eq!(
+            frame["params"]["messageId"],
+            format!("s-{}", outbox.next_message - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_syncs_are_discarded_without_piling_up_and_recover_when_cloud_answers() {
+        let channel = RelayChannel::new();
+        let mut socket = channel.attach();
+        let mut outbox = Outbox::default();
+        for attempt in 0..6 {
+            let calling = Arc::clone(&channel);
+            let caller = tokio::spawn(async move {
+                calling
+                    .request(
+                        "axo.host.sync",
+                        json!({ "sessions": "x".repeat(1_000_000) }),
+                        Priority::Control,
+                        Duration::from_millis(20),
+                    )
+                    .await
+            });
+            let queued = socket.outgoing.recv().await.unwrap();
+            assert_eq!(
+                queued.priority,
+                Priority::Bulk,
+                "even a caller using Control cannot bypass bulk admission"
+            );
+            assert!(outbox.push(queued, "s"));
+            let started = attempt % 2 == 0;
+            let partial: Option<Value> =
+                started.then(|| serde_json::from_str(&outbox.next_frame().unwrap()).unwrap());
+            assert_eq!(caller.await.unwrap(), Err(RelayCallError::TimedOut));
+            assert_eq!(
+                channel
+                    .request(
+                        "axo.host.sync",
+                        json!({}),
+                        Priority::Control,
+                        Duration::from_secs(1)
+                    )
+                    .await,
+                Err(RelayCallError::Busy),
+                "no second sync while old queued bytes remain"
+            );
+            assert!(outbox.push(
+                Outgoing {
+                    text: "{\"id\":1,\"result\":{}}".into(),
+                    priority: Priority::Reply,
+                    active: None
+                },
+                "s"
+            ));
+            assert!(outbox.push(
+                Outgoing {
+                    text: "{\"method\":\"append\"}".into(),
+                    priority: Priority::Durable,
+                    active: None
+                },
+                "s"
+            ));
+            if let Some(partial) = partial {
+                let discard: Value = serde_json::from_str(&outbox.next_frame().unwrap()).unwrap();
+                assert_eq!(discard["method"], fragments::DISCARD_METHOD);
+                assert_eq!(
+                    discard["params"]["messageId"],
+                    partial["params"]["messageId"]
+                );
+            }
+            assert_eq!(
+                outbox.next_frame().as_deref(),
+                Some("{\"id\":1,\"result\":{}}")
+            );
+            assert_eq!(
+                outbox.next_frame().as_deref(),
+                Some("{\"method\":\"append\"}")
+            );
+            assert!(outbox.next_frame().is_none(), "no stale sync fragments");
+            assert_eq!(outbox.bytes, 0);
+        }
+        let calling = Arc::clone(&channel);
+        let caller = tokio::spawn(async move {
+            calling
+                .request(
+                    "axo.host.sync",
+                    json!({}),
+                    Priority::Bulk,
+                    Duration::from_secs(1),
+                )
+                .await
+        });
+        assert!(outbox.push(socket.outgoing.recv().await.unwrap(), "s"));
+        let sent: Value = serde_json::from_str(&outbox.next_frame().unwrap()).unwrap();
+        assert!(channel.resolve(&json!({ "id": sent["id"], "result": { "applied": true } })));
+        assert_eq!(caller.await.unwrap(), Ok(json!({ "applied": true })));
+        assert!(outbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_admission_is_single_flight_even_before_the_socket_drains_the_channel() {
+        let channel = RelayChannel::new();
+        let mut socket = channel.attach();
+        assert_eq!(
+            channel
+                .request(
+                    "axo.host.sync",
+                    json!({}),
+                    Priority::Control,
+                    Duration::from_millis(1)
+                )
+                .await,
+            Err(RelayCallError::TimedOut)
+        );
+        for _ in 0..8 {
+            assert_eq!(
+                channel
+                    .request(
+                        "axo.host.sync",
+                        json!({}),
+                        Priority::Control,
+                        Duration::from_millis(1)
+                    )
+                    .await,
+                Err(RelayCallError::Busy)
+            );
+        }
+        let mut outbox = Outbox::default();
+        assert!(outbox.push(socket.outgoing.recv().await.unwrap(), "s"));
+        assert!(socket.outgoing.try_recv().is_err());
+        assert!(
+            outbox.is_empty(),
+            "an unstarted timed-out sync sends no frame"
+        );
+        assert_eq!(outbox.bytes, 0);
+        assert_eq!(
+            channel
+                .request(
+                    "axo.host.sync",
+                    json!({ "sessions": "x".repeat(fragments::MESSAGE_BYTES) }),
+                    Priority::Bulk,
+                    Duration::from_secs(1)
+                )
+                .await,
+            Err(RelayCallError::TooLarge)
+        );
+        assert!(
+            socket.outgoing.try_recv().is_err(),
+            "oversize manifests fail before admission"
         );
     }
 
