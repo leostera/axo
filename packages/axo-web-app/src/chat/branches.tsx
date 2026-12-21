@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { hostV1Methods, type BranchEntry, type BranchMutation } from "@axo/protocol";
 import { branchHistory, forkName, type BranchHistory, type Split } from "./branch-history.ts";
 import { Icon } from "./icons.tsx";
+import { useReturnToComposer } from "./composer-focus.tsx";
 import { mentionsSkill, skillPrompt } from "./skills.ts";
 import { followInApp, routePath } from "./route.ts";
 import type { ChatMessage } from "./transcript.ts";
@@ -203,6 +204,7 @@ type Action = { kind: "fork" | "backtrack" | "edit"; message: Recorded; source: 
 type ActionProps = { action: Action; scope: Scope; close: () => void };
 
 function EditMessage({ action, scope, close }: ActionProps) {
+  useReturnToComposer();
   const { busy, error, run } = useMutation(scope.workbench, close);
   const [value, update] = useState(action.message.text);
   const editor = useRef<HTMLTextAreaElement>(null);
@@ -232,6 +234,7 @@ function EditMessage({ action, scope, close }: ActionProps) {
 }
 
 function BranchDialog({ action, scope, close }: ActionProps) {
+  useReturnToComposer();
   const dialog = useRef<HTMLDialogElement>(null);
   const { workbench, history } = scope;
   const { source, message } = action;

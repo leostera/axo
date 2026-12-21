@@ -23,6 +23,7 @@ import { BranchContext, BranchNotice, BranchPicker, BranchTrails, SavedVersion, 
 import { rowAt, type Split } from "./branch-history.ts";
 import { QueuedMessages } from "./queued-messages.tsx";
 import { SendButton, CompletionMenu } from "./composer-controls.tsx";
+import { useComposerFocus } from "./composer-focus.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { NewSessionPicker } from "./new-session-picker.tsx";
 import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from "./skills.ts";
@@ -603,6 +604,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, autoFocus, pr
   onEscape: () => void;
   onApps?: () => void;
 }) {
+  const { revision: focusRevision, keyboardNavigation } = useComposerFocus();
   const draft = workbench.draft();
   const newSession = workbench.selection?.kind === "new" && !workbench.isAssistant;
   const files = workbench.attachments();
@@ -657,8 +659,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, autoFocus, pr
   const navigation = workbench.navigationRevision;
   useEffect(() => {
     if (!autoFocus || !canCompose || listening || workbench.readOnly) return;
-    // Touch navigation must not summon the OS keyboard. A keyboard/trackpad iPad reports fine.
-    if (window.matchMedia("(pointer: coarse)").matches) return;
+    // Taps must not summon the OS keyboard; an explicit hardware-keyboard shortcut may.
+    if (window.matchMedia("(pointer: coarse)").matches && !keyboardNavigation()) return;
     const input = field.current;
     if (!input || input.closest("[inert]")) return;
     const dialogs = document.querySelectorAll<HTMLElement>('dialog[open], [role="dialog"], [aria-modal="true"]');
@@ -675,7 +677,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, autoFocus, pr
     // Bare `[`/`]` navigation deliberately leaves focus in the sidebar for repeated presses.
     if (chatList.suppressComposerFocus) return;
     field.current?.focus({ preventScroll: true });
-  }, [draftKey, navigation, projectId, autoFocus, canCompose, listening, workbench]);
+  }, [draftKey, navigation, projectId, focusRevision, autoFocus, canCompose, listening, workbench, keyboardNavigation]);
 
   // Both menus use the agent's command list. A skill can appear anywhere the caret is typing.
   const session = workbench.selectedSession;

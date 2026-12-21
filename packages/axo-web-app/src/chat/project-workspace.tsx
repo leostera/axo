@@ -2,6 +2,7 @@ import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, 
 import type { Project } from "@axo/protocol";
 import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, useClock } from "./chat-list.tsx";
 import { Icon } from "./icons.tsx";
+import { useComposerFocus } from "./composer-focus.tsx";
 import { SessionDetails } from "./session-details.tsx";
 import { SessionIcon } from "./session-icon.tsx";
 import { projectSearch } from "./project-search.ts";
@@ -17,14 +18,14 @@ export function ProjectCog({ project }: { project: Project }) {
     onClick={() => projects.open(project.id, "settings")}><Icon name="gear" size={18} /></button>;
 }
 
-const WorkspaceContext = createContext<{ project: Project; show: (button: HTMLButtonElement) => void } | null>(null);
+const WorkspaceContext = createContext<{ project: Project; show: () => void } | null>(null);
 
 export function WorkspaceControls() {
   const workspace = useContext(WorkspaceContext);
   if (!workspace) return null;
   return <div className="workspace-compact">
     <button className="plain-icon-button right-panel-icon" aria-label="Open workspace" title="Open workspace"
-      onClick={event => workspace.show(event.currentTarget)}><Icon name="sidebar" size={18} /></button>
+      onClick={workspace.show}><Icon name="sidebar" size={18} /></button>
     <ProjectCog project={workspace.project} />
   </div>;
 }
@@ -50,11 +51,11 @@ function SplitWorkspace({ project, children, workbench, asking, working, onSelec
   const { selection, openHostId, recentChats } = workbench;
   const members = useMemo(() => recentChats.filter(entry => projects.of(projectRef(entry))?.id === project.id),
     [recentChats, projects.of, project.id]);
+  const { request: focusComposer } = useComposerFocus();
   const [width, setWidth] = useState(defaultWidth);
   const [compact, setCompact] = useState(false);
   const [mode, setMode] = useState<"auto" | "closed" | "full">("auto");
   const container = useRef<HTMLDivElement>(null);
-  const opener = useRef<HTMLButtonElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const split = !compact && mode === "auto";
   const shown = split || mode === "full";
@@ -81,10 +82,9 @@ function SplitWorkspace({ project, children, workbench, asking, working, onSelec
   }, [mode]);
   const dismiss = () => {
     setMode(compact ? "auto" : "closed");
-    requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));
+    focusComposer();
   };
-  return <WorkspaceContext.Provider value={shown ? null : { project, show: button => {
-    opener.current = button;
+  return <WorkspaceContext.Provider value={shown ? null : { project, show: () => {
     setMode(compact ? "full" : "auto");
   } }}>
     <div className="project-workspace" ref={container}>

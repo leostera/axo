@@ -191,6 +191,87 @@ test("fine-pointer narrow keyboard layouts focus immediately but never behind th
   await expectComposer(page);
 });
 
+test("local Fork and Backtrack dialogs return focus after Cancel, Close and Escape", options, async t => {
+  const { pageFor } = await fixture(t);
+  const page = await pageFor();
+  await expectComposer(page);
+  const row = page.locator(".user-message").last();
+  for (const [action, title] of [["Fork from here", "Fork from here"], ["Backtrack to here", "Backtrack to this message?"]]) {
+    for (const dismiss of ["Cancel", "Close", "Escape"]) {
+      await button(row, "More actions").click();
+      await page.getByRole("menuitem", { name: action, exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: title, exact: true });
+      await dialog.waitFor();
+      assert.equal(await focused(composer(page)), false);
+      if (dismiss === "Escape") await page.keyboard.press("Escape");
+      else await button(dialog, dismiss).click();
+      await dialog.waitFor({ state: "detached" });
+      await expectComposer(page);
+    }
+  }
+});
+
+test("compact workspace dismissal returns to the fine-pointer composer by Close or Escape", options, async t => {
+  const { pageFor } = await fixture(t);
+  const page = await pageFor({ viewport: { width: 700, height: 900 } });
+  await button(page, "Chats menu").click();
+  await page.locator(".pinned-project-link").filter({ hasText: "Project 1" }).click();
+  await expectComposer(page);
+  for (const dismiss of ["Close workspace", "Escape"]) {
+    await button(page, "Open workspace").click();
+    await button(page, "Close workspace").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.matches('textarea[aria-label="Message"]')), false);
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else await button(page, dismiss).click();
+    await expectComposer(page);
+  }
+});
+
+test("locally owned Requests and tool-output sheets restore composer focus on dismissal", options, async t => {
+  const { pageFor, cloud } = await fixture(t);
+  const page = await pageFor();
+  await expectComposer(page);
+  cloud.ask({ id: sid(91), sessionId: sid(1), kind: "confirm", askedBy: "agent", message: "Continue?",
+    createdAt: Date.now(), expiresAt: Date.now() + 300_000 });
+  await button(page, "Requests, 1 pending").click();
+  const inbox = page.getByRole("dialog", { name: "Requests", exact: true });
+  await inbox.waitFor();
+  await button(inbox, "Close requests").click();
+  await expectComposer(page);
+  cloud.settle(sid(91));
+  cloud.write(sid(1), { role: "assistant", content: [{ type: "toolCall", id: "focus-output", name: "bash", arguments: { command: "list files" } }] });
+  cloud.write(sid(1), { role: "toolResult", toolCallId: "focus-output", toolName: "bash", content: [{ type: "text", text: Array.from({ length: 30 }, (_, i) => `Output line ${i}`).join("\n") }] });
+  await page.getByTestId("tool-card").locator(".tool-row").click();
+  for (const dismiss of ["Close bash output", "Escape"]) {
+    await page.getByRole("button", { name: /See full output/ }).click();
+    const output = page.getByRole("dialog", { name: "bash output", exact: true });
+    await output.waitFor();
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else await button(output, dismiss).click();
+    await expectComposer(page);
+  }
+});
+
+test("coarse-pointer iPad keyboard navigation focuses, but a subsequent tap never summons the keyboard", options, async t => {
+  const { pageFor } = await fixture(t);
+  const page = await pageFor({ viewport: { width: 1024, height: 900 }, hasTouch: true, isMobile: true });
+  assert.equal(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), true);
+  assert.equal(await focused(composer(page)), false);
+  await page.keyboard.press("Control+n");
+  await expectComposer(page);
+  await button(page, "Settings").tap();
+  await button(page.getByRole("dialog", { name: "Settings", exact: true }), "Close Settings").tap();
+  assert.equal(await focused(composer(page)), false);
+  await page.keyboard.press("Control+k");
+  await page.getByRole("dialog", { name: "Search", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await expectComposer(page);
+  await page.evaluate(() => { window.composerFocusCalls = []; });
+  await select(page, "Second chat");
+  assert.equal(await focused(composer(page)), false);
+  assert.deepEqual(await page.evaluate(() => window.composerFocusCalls), []);
+});
+
 test("inline branch edits, queued-message edits, rename inputs and elicitation forms keep control", options, async t => {
   const { pageFor, cloud } = await fixture(t);
   const page = await pageFor();

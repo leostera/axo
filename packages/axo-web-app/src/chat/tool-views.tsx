@@ -6,6 +6,7 @@ import { toolPreview } from "./tool-groups.ts";
 import { toolLabel, toolSummary } from "./tool-labels.ts";
 import { highlight } from "./highlight.ts";
 import { Icon, toolIcon } from "./icons.tsx";
+import { useReturnToComposer } from "./composer-focus.tsx";
 
 /**
  * Tells the conversation a row is about to change its size because the reader opened or folded
@@ -108,6 +109,7 @@ function ToolImages({ tool }: { tool: ToolActivity }) {
 }
 
 function ImageViewer({ image, title, onClose }: { image: ChatImage; title: string; onClose: () => void }) {
+  useReturnToComposer();
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKeyDown);
@@ -149,6 +151,7 @@ function OutputText({ tool }: { tool: ToolActivity }) {
 
 /** All of the output, as big as the window, still coming in while the tool runs. */
 function OutputViewer({ tool, running, onClose }: { tool: ToolActivity; running: boolean; onClose: () => void }) {
+  useReturnToComposer();
   const box = useRef<HTMLPreElement>(null);
   useFollowEnd(box, tool.output, running);
   useEffect(() => {

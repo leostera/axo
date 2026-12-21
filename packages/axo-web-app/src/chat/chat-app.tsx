@@ -3,6 +3,7 @@ import { RemoteAxoApi } from "@axo/app";
 import { hostPairingCreateResultSchema } from "@axo/protocol/v1";
 import { AxoMascot } from "../axo-mascot.tsx";
 import { Conversation } from "./conversation.tsx";
+import { ComposerFocusProvider } from "./composer-focus.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
 import { installAssistantVoice } from "./assistant-voice.ts";
 import { DraftDictation } from "./draft-dictation.ts";
@@ -390,6 +391,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   };
 
   return (
+    <ComposerFocusProvider>
     <ProjectsProvider workbench={workbench} basePath={basePath} activeId={directory?.kind === "projects" ? directory.id : null}
       open={openProject} start={startProject}>
     <SidebarContext.Provider value={sidebar}>
@@ -484,6 +486,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     </main>
     </SidebarContext.Provider>
     </ProjectsProvider>
+    </ComposerFocusProvider>
   );
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useReturnToComposer } from "./composer-focus.tsx";
 
 /** A question that needs an answer before going on, as the phone's alerts ask it. */
 export function Alert({ title, message, confirm, cancel, destructive = false, onConfirm, onCancel }: {
@@ -10,6 +11,7 @@ export function Alert({ title, message, confirm, cancel, destructive = false, on
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  useReturnToComposer();
   const cancelButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     cancelButton.current?.focus();

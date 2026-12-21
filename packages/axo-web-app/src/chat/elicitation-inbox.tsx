@@ -4,6 +4,7 @@ import { Icon } from "./icons.tsx";
 import { ElicitationCard } from "./message-views.tsx";
 import { chatTitle, type ChatWorkbench } from "./workbench.ts";
 import { ElicitationNotifications } from "./elicitation-notifications.ts";
+import { useReturnToComposer } from "./composer-focus.tsx";
 
 function permission(): NotificationPermission | "unavailable" {
   return typeof Notification === "undefined" ? "unavailable" : Notification.permission;
@@ -14,6 +15,7 @@ export function ElicitationInbox({ workbench }: { workbench: ChatWorkbench }) {
   useSyncExternalStore(workbench.subscribe, workbench.getVersion);
   const [now, setNow] = useState(Date.now);
   const [open, setOpen] = useState(false);
+  useReturnToComposer(open);
   const [allowed, setAllowed] = useState(permission);
   const dialog = useRef<HTMLDialogElement>(null);
   const notifications = useMemo(() => new ElicitationNotifications(), [workbench]);
