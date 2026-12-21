@@ -8,7 +8,15 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
-## 0.129 (Mac app build 398, axod 142, phone build 104 unchanged)
+## 0.130 (Mac app build 399, axod 143, phone build 104 unchanged)
+
+- Keep interactive RPC replies responsive while syncing large session catalogs: isolate replies from bounded bulk sync traffic, allow only one outstanding handshake, and discard unsent or partial messages when their request times out or is cancelled.
+- Give catalog handshakes 60 seconds, retry with capped exponential backoff and jitter, and limit informational transcript heads to avoid oversized manifests. Ordinary RPC timeouts stay short.
+- Include the previously prepared lazy companion-terminal PTY fix: allocate terminals only on first authorized use and reap unattached idle shells without foreground work, preventing restored sessions from exhausting macOS PTYs.
+- Include the MCP safety guards already live at `1a649563`: protect live project coordinators from deletion, validate project filtering, and reject unknown or invalid tool arguments.
+- Update Mac app and headless Linux runtimes. Mobile and Windows clients, web and API are unchanged and are not republished.
+
+## 0.129 (unpublished preparation; included in 0.130)
 
 - Lazily spawn companion terminal PTYs in `axo-server` on first authorized attach/input instead of eagerly allocating OS PTYs for every restored or created session, preventing macOS 511-PTY exhaustion (`kern.tty.ptmx_max`), and safely reap unattached idle shells with no foreground command or child processes back to dormant.
 - Added MCP & WebSocket safety guards in `axo-api-worker`: reject archiving/erasing live project coordinators across MCP (`agents_delete`, `sessions_delete`) and HostDO RPC paths, add validated `projectId` filtering to fleet `agents_list` (and precondition to `agents_delete`), and strictly reject unknown tool arguments and invalid status/cursor values (already live on `axo.leostera.dev` at `1a649563`).
