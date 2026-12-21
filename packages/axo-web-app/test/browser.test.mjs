@@ -644,18 +644,19 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
       assert.deepEqual(await row.evaluate(el => Array.from(el.children, child => child.classList[0])),
         ["chat-row-name", "chat-row-marker"]);
     }
-    // The host is still selectable next to the message.
+    // A new chat selects its destination on the shelf above the message card.
     const composer = page.locator(".conversation-footer .composer");
+    const destination = page.locator(".new-session-shelf");
     await page.getByLabel("Message").fill("Check the disk");
-    await composer.getByRole("button", { name: "Host: Browser fixture Mac" }).click();
+    await destination.getByRole("button", { name: "Host: Browser fixture Mac" }).click();
     const startOn = page.getByRole("menu", { name: "Start on" });
     await shot("new-chat-host-menu");
     await startOn.getByRole("menuitemradio", { name: /Mac Studio/ }).click();
-    await expect(composer.getByRole("button", { name: "Host: Mac Studio" }));
+    await expect(destination.getByRole("button", { name: "Host: Mac Studio" }));
     assert.equal(await page.getByLabel("Message").inputValue(), "Check the disk", "what is typed comes along");
-    await composer.getByRole("button", { name: "Host: Mac Studio" }).click();
+    await destination.getByRole("button", { name: "Host: Mac Studio" }).click();
     await startOn.getByRole("menuitemradio", { name: /Browser fixture Mac/ }).click();
-    await expect(composer.getByRole("button", { name: "Host: Browser fixture Mac" }));
+    await expect(destination.getByRole("button", { name: "Host: Browser fixture Mac" }));
     await page.getByLabel("Message").fill("");
 
     // A chat's history: words, Markdown and the tools Pi used.
