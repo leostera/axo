@@ -5,7 +5,6 @@ import {
   type CloudProvidersSnapshot, type CloudProviderLogin, type CloudProviderPoll,
 } from "@axo/protocol";
 import { requestDeviceCode, pollDeviceCode, refreshOpenAIGrant, revokeOpenAIGrant, DEVICE_CODE_LIFETIME_MS, DEVICE_VERIFICATION_URL, type OpenAIGrant } from "@axo/apps";
-import type { Keyring } from "./auth/keys";
 import { startAnthropicLogin, completeAnthropicLogin, startXaiLogin, pollXaiLogin, refreshProviderGrant, type ProviderOAuthGrant } from "./cloud-provider-oauth";
 
 export class CloudProviderRefused extends Error {}
@@ -34,8 +33,14 @@ const CATALOG = [
   { id: "google", label: "Google (Gemini)", models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"], baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
 ] as const;
 
+/** The store needs sealed storage, not the account-auth implementation that owns its keys. */
+type SealedStorage = {
+  seal(purpose: string, value: unknown): Promise<string>;
+  unseal(purpose: string, sealed: string, maxBytes?: number): Promise<unknown | null>;
+};
+
 type Deps = {
-  sql: SqlStorage; keys: Keyring; accountId: string; fetcher: typeof fetch;
+  sql: SqlStorage; keys: SealedStorage; accountId: string; fetcher: typeof fetch;
   now?: () => number; waitUntil(promise: Promise<unknown>): void;
   existingChatGPT?: () => string | null;
   resolveChatGPT?: (account: string) => Promise<OpenAIGrant | null>;

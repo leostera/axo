@@ -780,7 +780,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   private cloudProviders(): CloudProviders {
     if (this.cloudProvidersState) return this.cloudProvidersState;
     const accountId = this.accountId();
-    const keys = Keyring.parse(this.env as KeyEnvironment);
+    const keys = Keyring.parse(this.env);
     if (!accountId || !keys) throw new Error("Cloud providers are unavailable");
     return this.cloudProvidersState = new CloudProviders({
       sql: this.ctx.storage.sql, keys, accountId,

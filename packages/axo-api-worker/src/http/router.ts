@@ -266,7 +266,7 @@ app.all("/api/v1/account/shares/:share/delete", context =>
 );
 
 app.all("/api/v1/account/providers", context =>
-  serveCloudProviders(context.req.raw, context.env, authExports((context.executionCtx as ExecutionContext).exports), context.executionCtx as ExecutionContext),
+  serveCloudProviders(context.req.raw, context.env, authExports(context.executionCtx.exports), { exports: context.executionCtx.exports }),
 );
 
 // Apps (RFD0016): the Apps page, and the browser side of a third-party sign-in.

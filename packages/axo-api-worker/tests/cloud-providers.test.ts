@@ -79,6 +79,23 @@ test("API key persists encrypted, is redacted, resolves internally and tests wit
   assert.equal(await wrongAccount.resolve("google"), null);
 });
 
+test("provider storage depends only on seal/unseal capabilities, not the account-auth keyring", async () => {
+  const f = fixture();
+  const purposes: string[] = [];
+  const store = new CloudProviders({
+    ...f.deps,
+    keys: {
+      seal: (purpose, value) => { purposes.push(purpose); return f.keys.seal(purpose, value); },
+      unseal: (purpose, sealed, maxBytes) => f.keys.unseal(purpose, sealed, maxBytes),
+    },
+  });
+  await store.request({ op: "connectApiKey", provider: "google", apiKey: "storage-capability-key" });
+  assert.equal(purposes.length, 1);
+  assert.equal(purposes[0], `axo-cloud-provider-v1\0${f.accountId}\0google`);
+  assert.equal(entry(await store.snapshot(), "google").connected, true);
+  assert.deepEqual((await store.resolve("google"))?.credential, { kind: "apiKey", apiKey: "storage-capability-key" });
+});
+
 test("default requires connection; supports custom model and thinking; disconnect clears default without implicit fallback", async () => {
   const f = fixture();
   const defaultModel = { provider: "xai" as const, model: "custom-grok", thinking: "high" as const };

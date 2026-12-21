@@ -1,11 +1,9 @@
-import { cloudProviderRequestSchema, type CloudProviderRequest, type CloudProviderResult } from "@axo/protocol";
+import { cloudProviderRequestSchema } from "@axo/protocol";
 import { json, requireAccount, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
 
-type ProviderStub = { cloudProviderRequest(request: CloudProviderRequest): Promise<CloudProviderResult> };
-
 /** Owner-only account settings. No credential resolver is reachable from this allowlist. */
-export async function serveCloudProviders(request: Request, env: AuthEnvironment, exports: AuthExports, ctx: ExecutionContext): Promise<Response> {
+export async function serveCloudProviders(request: Request, env: AuthEnvironment, exports: AuthExports, ctx: Pick<ExecutionContext, "exports">): Promise<Response> {
   if (request.method !== "GET" && request.method !== "POST") return json({ error: "Method not allowed" }, 405, { Allow: "GET, POST" });
   const caller = await requireAccount(request, env, exports, request.method === "GET" ? "read" : "change");
   if (caller instanceof Response) return caller;
@@ -13,12 +11,15 @@ export async function serveCloudProviders(request: Request, env: AuthEnvironment
   const input = request.method === "GET" ? { op: "get" } : await body(request);
   const parsed = cloudProviderRequestSchema.safeParse(input);
   if (!parsed.success) return json({ error: "Invalid provider request" }, 400);
-  const stub = ctx.exports.AxoAccountDirectory.getByName(caller.accountId) as unknown as ProviderStub;
+  const stub = ctx.exports.AxoAccountDirectory.getByName(caller.accountId);
   try {
     const result = await stub.cloudProviderRequest(parsed.data);
-    const plain = JSON.parse(JSON.stringify(result)) as CloudProviderResult;
-    (result as Partial<Disposable>)[Symbol.dispose]?.();
-    return json(plain);
+    try {
+      const plain: unknown = JSON.parse(JSON.stringify(result));
+      return json(plain);
+    } finally {
+      result[Symbol.dispose]?.();
+    }
   } catch {
     // Durable Object RPC does not preserve custom error types. Never echo upstream errors or bodies.
     return json({ error: "Could not complete this provider operation. Check the connection or start sign-in again." }, 400);
@@ -41,7 +42,7 @@ async function body(request: Request): Promise<unknown> {
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    return JSON.parse(new TextDecoder().decode(bytes));
   } catch { return null; }
   finally { reader.releaseLock(); }
 }
