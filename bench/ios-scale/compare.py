@@ -36,7 +36,7 @@ def main():
     for index, name in enumerate(names):
         left = summary(before[name]) if name in before else None
         right = summary(after[name]) if name in after else None
-        fmt = lambda value: "—" if value is None else f"{value:.3f}"
+        fmt = lambda value: "—" if value is None else f"{value:.6f}"
         print(f"| {name} | {fmt(left[0] if left else None)} | {fmt(right[0] if right else None)} | {fmt(right[1] if right else None)} / {fmt(right[3] if right else None)} |")
         y = 88 + index * 85
         svg.append(f'<text x="20" y="{y}" class="label">{html.escape(name)}</text>')

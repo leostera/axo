@@ -19,7 +19,7 @@ python3 bench/ios-scale/compare.py \
   --svg bench/ios-scale/comparison.svg
 ```
 
-The baseline implementation is `160878daf17f805683c6c9648c3b50f79fa40b9a`. Its executable harness and recorded run are preserved at `4e39a5ac4cde20894c507611829951d2c8e95004`; the baseline has the production tick reconciliation, directory sorting, membership filtering and fuzzy-search paths from that implementation. The candidate calls their actual indexed/background replacements. Fixture generation, model transport setup, and collection of the equality-test inputs are outside measured operations. The tests do not access an account or modify real device preferences.
+The baseline implementation is `160878daf17f805683c6c9648c3b50f79fa40b9a`. Its executable harness and recorded run are preserved at `4e39a5ac4cde20894c507611829951d2c8e95004` on the archival `bench/ios-scale-baseline` branch; the baseline has the production tick reconciliation, directory sorting, membership filtering and fuzzy-search paths from that implementation. The candidate calls their actual indexed/background replacements. Fixture generation, model transport setup, and collection of the equality-test inputs are outside measured operations. The tests do not access an account or modify real device preferences.
 
 Each JSON run preserves absolute samples, configuration and implementation provenance. Development runs explicitly marked `+working-tree` are not release-commit verification. Five samples provide useful regression signals, not statistically credible production p99 estimates. Repeat runs on the same machine, without overlapping builds, before publishing comparisons. `compare.py` computes nearest-rank p95/p99 and median p50 from the files; do not edit generated numbers by hand.
 

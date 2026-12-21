@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1620" viewBox="0 0 1000 1620">
+<style>text{font:14px system-ui;fill:#202636}.label{font-weight:600}</style>
+<rect width="100%" height="100%" fill="white"/>
+<text x="20" y="25" class="label">Axo directory: 10,000 sessions / 1,000 projects — wall-clock milliseconds</text>
+<text x="20" y="51">Blue: baseline; pink: candidate. Each operation has its own linear axis starting at zero.</text>
+<text x="20" y="88" class="label">hydration</text>
+<rect x="270" y="76" width="76.167" height="17" fill="#2563eb"/>
+<text x="356.167" y="89">14.594417 ms</text>
+<rect x="270" y="101" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="114">114.965833 ms</text>
+<text x="270" y="139">0</text><text x="835" y="139">114.966 ms</text>
+<text x="20" y="173" class="label">mark_seen_persistence</text>
+<rect x="270" y="161" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="174">1.058167 ms</text>
+<rect x="270" y="186" width="513.388" height="17" fill="#db2777"/>
+<text x="793.388" y="199">0.905417 ms</text>
+<text x="270" y="224">0</text><text x="835" y="224">1.058 ms</text>
+<text x="20" y="258" class="label">project_snapshot_update</text>
+<rect x="270" y="246" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="259">7.707792 ms</text>
+<rect x="270" y="271" width="60.452" height="17" fill="#db2777"/>
+<text x="340.452" y="284">0.776583 ms</text>
+<text x="270" y="309">0</text><text x="835" y="309">7.708 ms</text>
+<text x="20" y="343" class="label">project_workspace_50</text>
+<rect x="270" y="331" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="344">66.987792 ms</text>
+<rect x="270" y="356" width="0.415" height="17" fill="#db2777"/>
+<text x="280.415" y="369">0.046292 ms</text>
+<text x="270" y="394">0</text><text x="835" y="394">66.988 ms</text>
+<text x="20" y="428" class="label">row_snapshot_equality</text>
+<rect x="270" y="416" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="429">4773.412167 ms</text>
+<rect x="270" y="441" width="2.148" height="17" fill="#db2777"/>
+<text x="282.148" y="454">17.089667 ms</text>
+<text x="270" y="479">0</text><text x="835" y="479">4773.412 ms</text>
+<text x="20" y="513" class="label">search</text>
+<rect x="270" y="501" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="514">109.361583 ms</text>
+<rect x="270" y="526" width="105.246" height="17" fill="#db2777"/>
+<text x="385.246" y="539">19.183166 ms</text>
+<text x="270" y="564">0</text><text x="835" y="564">109.362 ms</text>
+<text x="20" y="598" class="label">sidebar_badges</text>
+<rect x="270" y="586" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="599">59.430167 ms</text>
+<rect x="270" y="611" width="2.715" height="17" fill="#db2777"/>
+<text x="282.715" y="624">0.268875 ms</text>
+<text x="270" y="649">0</text><text x="835" y="649">59.430 ms</text>
+<text x="20" y="683" class="label">single_session_tick</text>
+<rect x="270" y="671" width="600.000" height="17" fill="#2563eb"/>
+<text x="880.000" y="684">301.478958 ms</text>
+<rect x="270" y="696" width="0.104" height="17" fill="#db2777"/>
+<text x="280.104" y="709">0.052125 ms</text>
+<text x="270" y="734">0</text><text x="835" y="734">301.479 ms</text>
+<text x="20" y="768" class="label">first_search_with_corpus_ingestion</text>
+<rect x="270" y="756" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="769">— ms</text>
+<rect x="270" y="781" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="794">120.747709 ms</text>
+<text x="270" y="819">0</text><text x="835" y="819">120.748 ms</text>
+<text x="20" y="853" class="label">project_snapshot_ingestion</text>
+<rect x="270" y="841" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="854">— ms</text>
+<rect x="270" y="866" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="879">40.866375 ms</text>
+<text x="270" y="904">0</text><text x="835" y="904">40.866 ms</text>
+<text x="20" y="938" class="label">project_snapshot_main_apply</text>
+<rect x="270" y="926" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="939">— ms</text>
+<rect x="270" y="951" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="964">0.004041 ms</text>
+<text x="270" y="989">0</text><text x="835" y="989">0.004 ms</text>
+<text x="20" y="1023" class="label">session_filing_snapshot_update</text>
+<rect x="270" y="1011" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1024">— ms</text>
+<rect x="270" y="1036" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1049">0.929834 ms</text>
+<text x="270" y="1074">0</text><text x="835" y="1074">0.930 ms</text>
+<text x="20" y="1108" class="label">session_filing_snapshot_update_main_apply</text>
+<rect x="270" y="1096" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1109">— ms</text>
+<rect x="270" y="1121" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1134">0.241500 ms</text>
+<text x="270" y="1159">0</text><text x="835" y="1159">0.241 ms</text>
+<text x="20" y="1193" class="label">session_snapshot_ingestion</text>
+<rect x="270" y="1181" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1194">— ms</text>
+<rect x="270" y="1206" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1219">74.052833 ms</text>
+<text x="270" y="1244">0</text><text x="835" y="1244">74.053 ms</text>
+<text x="20" y="1278" class="label">single_project_index_update</text>
+<rect x="270" y="1266" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1279">— ms</text>
+<rect x="270" y="1291" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1304">0.135250 ms</text>
+<text x="270" y="1329">0</text><text x="835" y="1329">0.135 ms</text>
+<text x="20" y="1363" class="label">single_project_snapshot_update</text>
+<rect x="270" y="1351" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1364">— ms</text>
+<rect x="270" y="1376" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1389">0.861000 ms</text>
+<text x="270" y="1414">0</text><text x="835" y="1414">0.861 ms</text>
+<text x="20" y="1448" class="label">single_project_snapshot_update_main_apply</text>
+<rect x="270" y="1436" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1449">— ms</text>
+<rect x="270" y="1461" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1474">0.179917 ms</text>
+<text x="270" y="1499">0</text><text x="835" y="1499">0.180 ms</text>
+<text x="20" y="1533" class="label">visible_row_equality_200</text>
+<rect x="270" y="1521" width="0.000" height="17" fill="#2563eb"/>
+<text x="280.000" y="1534">— ms</text>
+<rect x="270" y="1546" width="600.000" height="17" fill="#db2777"/>
+<text x="880.000" y="1559">0.289834 ms</text>
+<text x="270" y="1584">0</text><text x="835" y="1584">0.290 ms</text>
+</svg>

@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "releaseSource": "05b5ecac01d67f1f67434a4866cbe9f350f7fc80",
+  "tag": "ios-0.131-build106-20261221",
+  "version": "0.131",
+  "phoneBuild": 106,
+  "scope": "iPhone/iPad app and bundled Watch companion; macOS, web, Windows, Linux and daemon deliverables unchanged",
+  "validation": {
+    "swiftPM": {
+      "executed": 911,
+      "skipped": 7,
+      "failures": 0
+    },
+    "releaseScaleAndInvariantTests": {
+      "executed": 10,
+      "failures": 0
+    },
+    "iOSSimulatorBuild": "passed",
+    "macOSMainLibraryBuild": "passed",
+    "signedFullCompanionBuild": "passed",
+    "developmentDistributionPreflight": "passed"
+  },
+  "artifact": {
+    "file": "Axo.ipa",
+    "sha256": "5ac7e5866dc47b732dfc5ab83964a6b1c7aa0ecf8ed3b3feed072ca25734d8e6",
+    "sourceBoundEvidence": "Retained privately with the signed artifact; no profiles or approval records committed"
+  },
+  "productionWeb": {
+    "source": "4a060e5aae6bd14923ce12371862da7a6467aacc",
+    "redeployed": false,
+    "verifiedAssets": [
+      {
+        "path": "/assets/chat-app-BWUs3U1l.js",
+        "bytes": 326666,
+        "sha256": "88e7354e69f31f96219ecf68891390db76cbf7e70bc292dc4dcc9d8707b318dd"
+      },
+      {
+        "path": "/assets/chat-app-15wvXaXe.css",
+        "bytes": 38509,
+        "sha256": "c8e5e885e678ddffdcee47983c8fe6a00afab8e7459a48d1a5bb9083dec648d4"
+      }
+    ]
+  },
+  "delivery": {
+    "iPhone": {
+      "status": "held: installed canonical identity/version could not be verified; inventory returned zero apps, not proof of absence",
+      "installedVersion": null,
+      "installDispatches": 0,
+      "approval": "Fresh exact-artifact iPhone-only human acceptance obtained; no update dispatched because identity gate failed",
+      "readinessRetry": "Later readiness elicitation timed out; not treated as acceptance"
+    },
+    "iPad": {
+      "status": "unavailable",
+      "installedVersion": null,
+      "installDispatches": 0
+    },
+    "Watch": {
+      "status": "unavailable at final inventory; when briefly available its read-only identity query failed; matching phone and separate Watch approval also required",
+      "installedVersion": null,
+      "installDispatches": 0
+    },
+    "unchangedFleet": "Mac Studio, Cloudflare MacBook Pro, Old MacBook Pro and Linux Starbase 2 online; Windows Starbase 3 offline. Unchanged packages were not republished, installed or restarted."
+  },
+  "caveats": [
+    "Hydration is a single cold sample and now includes maintained indexes absent from the baseline; it increases from the baseline but stays within the target.",
+    "Steady-state background search is separate from first_search_with_corpus_ingestion; first-use preparation is explicitly recorded, not hidden.",
+    "Rows are model equality measurements, not device frame-time or visible-cell instrumentation.",
+    "Read-mark UserDefaults persistence remains synchronous and capped at 1024; DraftTextStore whole-archive synchronous persistence remains unchanged to avoid weakening crash durability/voice coupling.",
+    "Feed raw files identify their exact source/harness blobs and dirty development trees, not this release commit; noisy repeated baseline samples are retained.",
+    "Source/tag publication and a signed build do not constitute successful device delivery."
+  ]
+}
