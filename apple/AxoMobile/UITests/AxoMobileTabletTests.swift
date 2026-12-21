@@ -163,7 +163,11 @@ final class AxoMobileTabletTests: XCTestCase {
     XCTAssertFalse(editor.isHittable)
     XCTAssertEqual(app.sheets.count, 0)
     XCTAssertTrue(sidebar.isHittable)
-    XCTAssertEqual(app.buttons.matching(identifier: "elicitation-bell").count, 1)
+    let sidebarRequests = sidebar.buttons["elicitation-bell"]
+    XCTAssertTrue(sidebarRequests.exists)
+    XCTAssertEqual(sidebarRequests.label, "Requests, 0 pending")
+    XCTAssertFalse(sidebarRequests.isEnabled)
+    XCTAssertTrue(app.navigationBars["Apps"].buttons["elicitation-bell"].exists)
     let gmail = app.buttons["Gmail"]
     XCTAssertTrue(gmail.waitForExistence(timeout: 10))
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-apps-detail")

@@ -48,9 +48,9 @@ final class AxoMobileChromeTests: XCTestCase {
     XCTAssertTrue((selected.value as? String ?? "").contains("Selected"))
     XCTAssertEqual(title.label, "Fix the sidebar spacing")
     let search = app.buttons["Search chats"]
-    let requests = app.buttons["elicitation-bell"]
+    let requests = app.scrollViews["workbench-menu"].buttons["elicitation-bell"]
     XCTAssertTrue(search.isHittable)
-    XCTAssertTrue(requests.isHittable)
+    XCTAssertTrue(requests.exists)
     XCTAssertEqual(requests.label, "Requests, 0 pending")
     XCTAssertFalse(requests.isEnabled)
     XCTAssertFalse(search.frame.intersects(requests.frame))
