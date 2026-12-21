@@ -72,6 +72,25 @@ final class NewSessionShelfTests: XCTestCase {
     XCTAssertEqual(phone.attachments(for: try XCTUnwrap(phone.selection)), [file])
   }
 
+  func testChangingProjectRetargetsRecordingWithoutLosingTranscript() async throws {
+    let project = AccountProject(name: "Voice")
+    let world = try await world([Mac("Studio", online: true)], projects: [project])
+    let phone = world.workbench!
+    defer { phone.stop() }
+    let voice = VoicePrompt(engine: FakeDictation())
+    let source = try XCTUnwrap(phone.selection)
+    voice.start(in: source)
+    try await eventually { voice.isListening }
+    XCTAssertTrue(phone.chooseDraftProject(project.id, voice: voice))
+    let destination = try XCTUnwrap(phone.selection)
+    XCTAssertTrue(voice.isTargeting(destination))
+    XCTAssertFalse(voice.isTargeting(source))
+    voice.finish(.draft)
+    try await eventually { voice.transcript != nil }
+    XCTAssertEqual(voice.transcript?.destination, destination)
+    XCTAssertTrue(world.creations.prompts.isEmpty)
+  }
+
   func testExistingDestinationDraftIsNeverOverwritten() async throws {
     let project = AccountProject(name: "Busy")
     let mac = Mac("Studio", online: true)

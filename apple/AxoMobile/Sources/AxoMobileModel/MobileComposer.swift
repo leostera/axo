@@ -230,10 +230,10 @@ extension PhoneWorkbench {
   }
 
   /// Run before showing draft controls and again synchronously at Send admission.
-  public func applyDraftProjectAgent() {
+  public func applyDraftProjectAgent(voice: VoicePrompt? = nil) {
     guard !isSending, let destination = selection, let defaults = draftProjectModel(for: destination),
       newChatAgent != defaults.agent else { return }
-    chooseAgent(defaults.agent)
+    chooseAgent(defaults.agent, voice: voice)
   }
 
   public var followUps: FollowUpQueue? { composer.queue(for: selection) }

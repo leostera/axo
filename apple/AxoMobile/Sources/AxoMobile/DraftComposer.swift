@@ -59,8 +59,8 @@ struct DraftComposer: View {
       guard phone.isDrafting, phone.link == .connected else { return }
       await phone.current?.loadDraftModels(for: phone.newChatAgent)
     }
-    .onChange(of: phone.selection, initial: true) { _, _ in phone.applyDraftProjectAgent() }
-    .onChange(of: phone.projects.revision) { _, _ in phone.applyDraftProjectAgent() }
+    .onChange(of: phone.selection, initial: true) { _, _ in phone.applyDraftProjectAgent(voice: voice) }
+    .onChange(of: phone.projects.revision) { _, _ in phone.applyDraftProjectAgent(voice: voice) }
     .onChange(of: voice?.transcript, initial: true) { _, transcript in
       if let transcript { take(transcript) }
     }

@@ -8,7 +8,13 @@ struct ProjectPickerSheet: View {
   var voice: VoicePrompt?
   @Environment(\.dismiss) private var dismiss
   @State private var query = ""
-  @State private var creating = false
+  @State private var creating: Creation?
+
+  private struct Creation: Identifiable {
+    let id = UUID()
+    let destination: PhoneWorkbench.Selection?
+    let credential: UUID
+  }
 
   var body: some View {
     NavigationStack {
@@ -42,7 +48,9 @@ struct ProjectPickerSheet: View {
           }
         }
         Section {
-          Button("New project", systemImage: "plus") { creating = true }
+          Button("New project", systemImage: "plus") {
+            creating = Creation(destination: phone.selection, credential: phone.agentDiscoveryRevision)
+          }
             .disabled(phone.projects.revision == nil || phone.projects.saving)
             .accessibilityIdentifier("draft-new-project")
           Button { choose(nil) } label: {
@@ -62,12 +70,11 @@ struct ProjectPickerSheet: View {
         ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
       }
       .disabled(phone.isSending)
-      .sheet(isPresented: $creating) {
-        // The editor may outlive navigation. Its completion must not retarget a different draft.
-        let destination = phone.selection
+      .sheet(item: $creating) { intent in
+        // Freeze intent at the tap, not when SwiftUI reevaluates the presentation's content.
         MobileProjectEditor(workbench: phone, edit: .create([])) { id in
-          creating = false
-          if phone.selection == destination { choose(id) }
+          creating = nil
+          if phone.selection == intent.destination, phone.agentDiscoveryRevision == intent.credential { choose(id) }
         }
       }
     }

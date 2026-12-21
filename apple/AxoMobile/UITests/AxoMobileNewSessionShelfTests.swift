@@ -50,6 +50,24 @@ final class AxoMobileNewSessionShelfTests: XCTestCase {
   }
 
   @MainActor
+  func testCreatingProjectSelectsItWithoutSendingDraft() {
+    let app = launch()
+    let editor = app.textViews["composer"]
+    editor.tapWhereItIs()
+    editor.typeText("Keep while creating")
+    app.buttons["draft-project-picker"].tapWhereItIs()
+    app.buttons["draft-new-project"].tapWhereItIs()
+    let name = app.textFields["project-name"]
+    XCTAssertTrue(name.waitForExistence(timeout: 5))
+    name.tapWhereItIs()
+    name.typeText("Composer project")
+    app.buttons["save-project"].tapWhereItIs()
+    XCTAssertTrue(app.buttons["Project: Composer project"].waitForExistence(timeout: 8))
+    XCTAssertEqual(editor.value as? String, "Keep while creating")
+    XCTAssertEqual(app.staticTexts["conversation-title"].label, "New chat")
+  }
+
+  @MainActor
   func testCreatedSessionsHaveNoDestinationShelf() {
     let app = launch(existing: true)
     XCTAssertFalse(app.buttons["draft-project-picker"].exists)
