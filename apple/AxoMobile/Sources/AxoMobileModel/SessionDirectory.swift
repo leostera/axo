@@ -384,14 +384,13 @@ public final class SessionDirectory {
   }
   public func bind(_ preferences: ChatListPreferences) {
     setSeen(preferences.seen)
-    preferences.seenChanged = { [weak self] seen, id in
-      guard let self else { return }
-      if let id { self.setSeen(seen, session: id) } else { self.setSeen(seen) }
+    preferences.seenChanged = { [weak self] seen, ids in
+      self?.setSeen(seen, sessions: ids)
     }
   }
-  private func setSeen(_ next: ChatSeen, session: SessionID? = nil) {
+  private func setSeen(_ next: ChatSeen, sessions: Set<SessionID>? = nil) {
     seen = next
-    let refs = session.map { Array(bySessionID[$0] ?? []) } ?? Array(rows.keys)
+    let refs = sessions.map { ids in ids.flatMap { Array(bySessionID[$0] ?? []) } } ?? Array(rows.keys)
     for ref in refs {
       guard let row = rows[ref] else { continue }
       let nextUnread = next.isUnseen(row.entry.session)

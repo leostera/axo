@@ -106,12 +106,16 @@ public struct ChatSeen: Equatable, Sendable {
   /// ahead). Returns whether anything changed.
   @discardableResult
   public mutating func markSeen(_ session: RemoteSession, now: Int64) -> Bool {
+    markSeenChanges(session, now: now) != nil
+  }
+
+  /// Trimming can make an old chat unread again. Counters must update that row too.
+  mutating func markSeenChanges(_ session: RemoteSession, now: Int64) -> Set<SessionID>? {
     let mark = max(now, ChatGrouping.lastActivity(of: session))
-    guard isUnseen(session) || seenAt[session.sessionId] == nil else { return false }
-    guard (seenAt[session.sessionId] ?? .min) < mark else { return false }
+    guard isUnseen(session) || seenAt[session.sessionId] == nil else { return nil }
+    guard (seenAt[session.sessionId] ?? .min) < mark else { return nil }
     seenAt[session.sessionId] = mark
-    trim()
-    return true
+    return trim().union([session.sessionId])
   }
 
   /// Marks every chat seen at `now`: the baseline moves to it, so chats on Macs not listed now
@@ -130,11 +134,12 @@ public struct ChatSeen: Equatable, Sendable {
     return self != before
   }
 
-  private mutating func trim() {
-    guard seenAt.count > Self.capacity else { return }
-    for (id, _) in seenAt.sorted(by: { $0.value < $1.value }).prefix(seenAt.count - Self.capacity) {
-      seenAt[id] = nil
-    }
+  @discardableResult
+  private mutating func trim() -> Set<SessionID> {
+    guard seenAt.count > Self.capacity else { return [] }
+    let removed = seenAt.sorted(by: { $0.value < $1.value }).prefix(seenAt.count - Self.capacity).map(\.key)
+    for id in removed { seenAt[id] = nil }
+    return Set(removed)
   }
 }
 
@@ -393,7 +398,7 @@ public final class ChatListPreferences {
   }
   @ObservationIgnored private let defaults: UserDefaults
   /// Directory counters follow a single read mark without rescanning every session.
-  @ObservationIgnored var seenChanged: ((ChatSeen, SessionID?) -> Void)?
+  @ObservationIgnored var seenChanged: ((ChatSeen, Set<SessionID>?) -> Void)?
 
   public init(defaults: UserDefaults = .standard, now: Date = .now) {
     self.defaults = defaults
@@ -422,9 +427,9 @@ public final class ChatListPreferences {
   }
 
   public func markSeen(_ session: RemoteSession, now: Date = .now) {
-    guard seen.markSeen(session, now: Int64(now.timeIntervalSince1970)) else { return }
+    guard let changed = seen.markSeenChanges(session, now: Int64(now.timeIntervalSince1970)) else { return }
     defaults.set(seen.storedValue, forKey: Key.seen)
-    seenChanged?(seen, session.sessionId)
+    seenChanged?(seen, changed)
   }
 
   /// Marks every chat seen ("Mark all read"); `sessions` are the chats listed now.

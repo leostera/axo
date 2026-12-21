@@ -98,6 +98,29 @@ final class SessionDirectoryTests: XCTestCase {
     XCTAssertEqual(directory.entries(in: project.id).count, 0)
   }
 
+  func testReadMarkCapacityEvictionUpdatesOnlyAffectedCounters() {
+    let suite = "directory-capacity-test-\\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(1, forKey: ChatListPreferences.Key.seenBaseline)
+    defaults.set(Dictionary(uniqueKeysWithValues: (1...ChatSeen.capacity).map {
+      (SessionID.fixture(UInt32($0)).rawValue, 200)
+    }), forKey: ChatListPreferences.Key.seen)
+    let prefs = ChatListPreferences(defaults: defaults)
+    let directory = SessionDirectory()
+    directory.bind(prefs)
+    let ids = (1...(ChatSeen.capacity + 1)).map { ref(UInt32($0), on: hostA) }
+    let project = AccountProject(sessions: ids)
+    directory.setProjects([project])
+    for id in 1...(ChatSeen.capacity + 1) { directory.upsert(session(UInt32(id), on: hostA), host: host(hostA)) }
+    XCTAssertEqual(directory.unreadCount, 1)
+    prefs.markSeen(session(UInt32(ChatSeen.capacity + 1), on: hostA), now: Date(timeIntervalSince1970: 300))
+    XCTAssertEqual(directory.unreadCount, 1, "One old mark was evicted as the new chat became read")
+    XCTAssertEqual(directory.summary(project.id).unread, 1)
+    let expected = directory.entries(limit: 2000).filter { prefs.seen.isUnseen($0.session) }.count
+    XCTAssertEqual(directory.unreadCount, expected)
+  }
+
   func testSearchIndexesProjectRenameMoveRemovalAndTopK() async throws {
     let directory = SessionDirectory()
     var project = AccountProject(name: "Deployment", sessions: [ref(1, on: hostA)])
