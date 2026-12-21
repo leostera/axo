@@ -655,10 +655,7 @@ function Composer({ workbench, dictation, placeholder, canCompose, autoFocus, pr
 
   const draftKey = workbench.selectedDraftKey;
   const navigation = workbench.navigationRevision;
-  const previousNavigation = useRef(navigation);
   useEffect(() => {
-    const navigated = previousNavigation.current !== navigation;
-    previousNavigation.current = navigation;
     if (!autoFocus || !canCompose || listening || workbench.readOnly) return;
     // Touch navigation must not summon the OS keyboard. A keyboard/trackpad iPad reports fine.
     if (window.matchMedia("(pointer: coarse)").matches) return;
@@ -673,8 +670,8 @@ function Composer({ workbench, dictation, placeholder, canCompose, autoFocus, pr
     if ([...editors].some(editor => editor.getClientRects().length && !editor.closest("[inert]"))) return;
     const active = document.activeElement;
     if (active !== input && active?.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
-    // Resolving the initial host must not undo an explicit sidebar keyboard toggle.
-    if (!navigated && active?.getAttribute("aria-controls") === "chat-sidebar") return;
+    // Initial route resolution must not undo an explicit sidebar keyboard toggle.
+    if (active?.getAttribute("aria-controls") === "chat-sidebar") return;
     // Bare `[`/`]` navigation deliberately leaves focus in the sidebar for repeated presses.
     if (chatList.suppressComposerFocus) return;
     field.current?.focus({ preventScroll: true });
