@@ -135,7 +135,7 @@ struct IntegrityRow: View {
               : "Log was changed: \(check.reason ?? "unknown")")
             .font(.footnote)
         } icon: {
-          Image(systemName: check.verified ? "checkmark.seal" : "exclamationmark.triangle")
+          Image(systemName: check.verified ? "checkmark" : "exclamationmark.triangle")
             .foregroundStyle(check.verified ? .green : .orange)
         }
         .accessibilityIdentifier("log-integrity")

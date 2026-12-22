@@ -113,7 +113,7 @@ struct ChatComposer: View {
           focusRequest += 1
         } label: {
           HStack(spacing: 5) {
-            Image(systemName: "shippingbox")
+            Image(systemName: "cube")
             Text("$" + name).lineLimit(1)
             Image(systemName: "xmark").font(.caption2)
           }
@@ -672,7 +672,7 @@ private struct AddMenu: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
       if camera { row(.camera, "Camera", "camera") }
-      row(.photos, "Photos", "photo.on.rectangle")
+      row(.photos, "Photos", "photo")
       row(.files, "Files", "folder")
       if plugins { row(.plugins, "Plugins", "powerplug") }
     }
