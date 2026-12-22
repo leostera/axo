@@ -1031,7 +1031,7 @@ function HostPicker({ workbench }: { workbench: ChatWorkbench }) {
     <div className="host-picker" ref={root}>
       <button type="button" className="host-picker-button" aria-haspopup="menu" aria-expanded={open}
         aria-label={`Host: ${host.label}`} title={drafting ? "Choose the computer to start this chat on" : "Fork to another computer"} onClick={() => setOpen(!open)}>
-        {face}<Icon name="arrowDown" size={11} />
+        {face}<Icon name="chevronDown" size={11} />
       </button>
       {open ? (
         <div className="host-menu" role="menu" aria-label={drafting ? "Start on" : "Fork to"}>

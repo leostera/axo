@@ -498,7 +498,7 @@ function ChatRowMenu({ entry, x, y, onAction, onClose }: {
         <button role="menuitem" disabled={projects.pending} onClick={() => { onClose(); projects.promote(project, projectRef(entry)); }}>
           <Icon name="orbit" size={15} />Make coordinator
         </button>}
-      <button role="menuitem" onClick={() => onAction("fork")}><Icon name="fork" size={15} />Fork…</button>
+      <button role="menuitem" onClick={() => onAction("fork")}><Icon name="branch" size={15} />Fork…</button>
       <button role="menuitem" onClick={() => onAction("restart")}><Icon name="restart" size={15} />Restart…</button>
       <hr />
       <button role="menuitem" onClick={() => onAction("archive")}><Icon name="archive" size={15} />Archive…</button>

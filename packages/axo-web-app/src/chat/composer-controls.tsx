@@ -154,12 +154,12 @@ export function SendButton({ ready, onSend, preference, queueByDefault }: {
       {open ? (
         <div className="add-menu send-menu" role="menu" aria-label="Send as">
           <button type="button" role="menuitem" className="add-menu-item" autoFocus onClick={() => choose("steer")}>
-            <span className="add-menu-well"><Icon name="sparkles" size={18} /></span>
+            <span className="add-menu-well"><Icon name="steer" size={18} /></span>
             <span className="send-menu-text">Steer<small>At the agent's next step</small></span>
             <kbd>⌘↵</kbd>
           </button>
           <button type="button" role="menuitem" className="add-menu-item" onClick={() => choose("followUp")}>
-            <span className="add-menu-well"><Icon name="arrowDown" size={18} /></span>
+            <span className="add-menu-well"><Icon name="queued" size={18} /></span>
             <span className="send-menu-text">Follow up<small>After the current reply</small></span>
             <kbd>⌥↵</kbd>
           </button>

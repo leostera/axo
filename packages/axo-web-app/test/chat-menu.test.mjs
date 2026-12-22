@@ -54,7 +54,16 @@ test("sidebar actions target the clicked chat on its own computer", {
       await page.getByRole("menuitem", { name }).click();
     };
 
-    await action("Replay", /^Fork/);
+    const hostPickerButton = page.locator(".host-picker-button");
+    await hostPickerButton.locator('svg[data-icon="chevronDown"]').waitFor();
+    assert.equal(await hostPickerButton.locator('svg[data-icon="arrowDown"]').count(), 0);
+
+    await row("Current").click();
+    await row("Replay").click({ button: "right" });
+    const forkItem = page.getByRole("menuitem", { name: /^Fork/ });
+    assert.equal(await forkItem.locator('svg[data-icon="branch"]').count(), 1);
+    assert.equal(await forkItem.locator('svg[data-icon="fork"]').count(), 0);
+    await forkItem.click();
     const plan = once(commands, "request");
     await page.getByRole("dialog").getByRole("button", { name: /Desk Mac/ }).click();
     await page.getByText("Continue with Pi.", { exact: true }).waitFor();

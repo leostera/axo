@@ -134,7 +134,10 @@ for (const [name, viewport] of [
           await input.press("Alt+Enter");
         } else {
           await page.getByRole("button", { name: "Send", exact: true }).click({ button: "right" });
-          await page.getByRole("menu", { name: "Send as" }).getByRole("menuitem", { name: /Follow up/ }).click();
+          const sendAs = page.getByRole("menu", { name: "Send as" });
+          assert.equal(await sendAs.getByRole("menuitem", { name: /Steer/ }).locator('svg[data-icon="steer"]').count(), 1);
+          assert.equal(await sendAs.getByRole("menuitem", { name: /Follow up/ }).locator('svg[data-icon="queued"]').count(), 1);
+          await sendAs.getByRole("menuitem", { name: /Follow up/ }).click();
         }
         await row(text).waitFor();
         assert.equal(await input.inputValue(), "");

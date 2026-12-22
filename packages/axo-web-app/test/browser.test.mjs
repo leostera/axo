@@ -884,6 +884,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(await sendAs.count(), 0);
     await sendButton.click({ button: "right" });
     assert.deepEqual(await sendAs.getByRole("menuitem").evaluateAll(items => items.map(item => item.querySelector(".send-menu-text").firstChild.textContent)), ["Steer", "Follow up"]);
+    assert.deepEqual(await sendAs.getByRole("menuitem").evaluateAll(items => items.map(item => item.querySelector("svg[data-icon]")?.getAttribute("data-icon"))), ["steer", "queued"]);
     await shot("composer-send-as");
     await sendAs.getByRole("menuitem", { name: /Steer/ }).click();
     await expect(page.getByTestId("pending-prompt").getByText("Steering · read at the agent's next step"));
