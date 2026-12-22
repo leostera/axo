@@ -501,6 +501,11 @@ final class AxoMobileUITests: XCTestCase {
     let pictures = app.buttons.matching(identifier: "toolImage")
     XCTAssertTrue(pictures.firstMatch.waitForExistence(timeout: 5))
     XCTAssertEqual(pictures.count, 2, "the screenshot named as an asset, and the picture read")
+    let header = app.buttons["toolGroupDisclosure"].firstMatch
+    if header.exists {
+      XCTAssertEqual(header.value as? String, "Collapsed", "Returned images survive collapsed tool groups")
+      header.tapWhereItIs()
+    }
     // The screenshot is downloaded and shown whole: taller than it is wide, as it was taken.
     let shot = pictures.element(boundBy: 0)
     for _ in 0..<20 where shot.frame.height <= shot.frame.width * 1.2 {
@@ -625,10 +630,16 @@ final class AxoMobileUITests: XCTestCase {
   @MainActor
   func testToolsUsedOneAfterAnotherAreABlockHeadedByWhatTheyDid() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1"])
-    let title = app.staticTexts["toolGroupTitle"].firstMatch
-    XCTAssertTrue(title.waitForExistence(timeout: 10))
-    XCTAssertEqual(title.label, "Ran 2 commands, read a file")
-    XCTAssertLessThan(title.frame.height, 25, "Group summaries stay one line")
+    let header = app.buttons["toolGroupDisclosure"].firstMatch
+    XCTAssertTrue(header.waitForExistence(timeout: 10))
+    XCTAssertEqual(header.label, "Ran 2 commands, read a file")
+    XCTAssertEqual(header.value as? String, "Collapsed")
+    XCTAssertLessThan(header.frame.height, 45, "Completed tools occupy one sleek summary row")
+    XCTAssertFalse(app.buttons["toolRow"].firstMatch.exists)
+    let headerY = header.frame.minY
+    header.tapWhereItIs()
+    XCTAssertEqual(header.value as? String, "Expanded")
+    XCTAssertEqual(header.frame.minY, headerY, accuracy: 1)
     // A finished tool's output stays folded until its row is tapped.
     let status = app.buttons.matching(NSPredicate(format: "label == %@", "Run command git status --short --branch")).firstMatch
     XCTAssertTrue(status.exists)
@@ -644,6 +655,11 @@ final class AxoMobileUITests: XCTestCase {
     let output = app.staticTexts["toolOutput"].frame
     let next = app.buttons.matching(NSPredicate(format: "label == %@", "Read file apple/AxoMobile/README.md")).firstMatch.frame
     XCTAssertGreaterThanOrEqual(next.minY, output.maxY, "the row below moved out of its way")
+    header.tapWhereItIs()
+    XCTAssertEqual(header.value as? String, "Collapsed")
+    XCTAssertFalse(app.buttons["toolRow"].firstMatch.exists)
+    header.tapWhereItIs()
+    XCTAssertTrue(app.staticTexts["toolOutput"].waitForExistence(timeout: 5), "Tool output state survives collapsing the group")
   }
 
   @MainActor

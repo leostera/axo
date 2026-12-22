@@ -43,10 +43,12 @@ final class IconParityTests: XCTestCase {
     XCTAssertTrue(messages.contains("case .followUp: \"text.append\""))
     XCTAssertFalse(messages.contains("questionmark.circle"))
     let tools = try source("ToolTranscriptView")
-    for symbol in ["codemode", "mcpScript", "chevron.left.forwardslash.chevron.right",
-                   "case .edit: \"pencil\"", "case .generic: \"wrench\"", "Image(systemName: \"xmark\")"] {
-      XCTAssertTrue(tools.contains(symbol), symbol)
-    }
+    XCTAssertTrue(tools.contains("ToolSymbol.name(for: tool.name)"))
+    XCTAssertTrue(tools.contains("Image(systemName: \"xmark\")"))
+    XCTAssertEqual(ToolSymbol.name(for: "codemode"), "chevron.left.forwardslash.chevron.right")
+    XCTAssertEqual(ToolSymbol.name(for: "mcpScript"), "chevron.left.forwardslash.chevron.right")
+    XCTAssertEqual(ToolSymbol.name(for: "edit"), "pencil")
+    XCTAssertEqual(ToolSymbol.name(for: "unknown"), "wrench")
     let composer = try source("ChatComposer")
     XCTAssertTrue(composer.contains("Image(systemName: \"cube\")"))
     XCTAssertTrue(composer.contains("row(.photos, \"Photos\", \"photo\")"))

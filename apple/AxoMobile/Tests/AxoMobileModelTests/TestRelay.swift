@@ -202,12 +202,13 @@ enum Wire {
 
   static func session(
     host: UUID, id: SessionID, name: String, status: String? = nil, archived: Bool = false, createdAt: Int64? = nil,
-    epoch: Int64? = 1, head: Int64 = 0
+    epoch: Int64? = 1, head: Int64 = 0, lastMessageAt: Int64? = nil
   ) -> String {
     let status = status.map { #""\#($0)""# } ?? "null"
     let created = createdAt.map(String.init) ?? "null"
     let epoch = epoch.map(String.init) ?? "null"
-    return #"{"hostId":"\#(host.uuidString.lowercased())","sessionId":"\#(id.rawValue)","epoch":\#(epoch),"head":\#(head),"status":\#(status),"metadata":{"name":"\#(name)","emoji":null,"folderName":null,"hasAgent":true,"createdAt":\#(created),"lastMessageAt":null,"archived":\#(archived)}}"#
+    let lastMessage = lastMessageAt.map(String.init) ?? "null"
+    return #"{"hostId":"\#(host.uuidString.lowercased())","sessionId":"\#(id.rawValue)","epoch":\#(epoch),"head":\#(head),"status":\#(status),"metadata":{"name":"\#(name)","emoji":null,"folderName":null,"hasAgent":true,"createdAt":\#(created),"lastMessageAt":\#(lastMessage),"archived":\#(archived)}}"#
   }
 
   static func listing(hosts: [String] = [], sessions: [String] = []) -> String {

@@ -1039,33 +1039,25 @@ private struct SessionRow: View {
   // stack does not re-run its rows for a change only the menu's body saw.
   private var isSelected: Bool { workbench.selection == selection }
   var body: some View {
-    HStack(alignment: .top, spacing: 8) {
+    HStack(spacing: 8) {
       SessionIcon(session: entry.session)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(name)
-          .font(.callout.weight(unseen?.showsBold == true ? .semibold : .regular))
-          .lineLimit(1)
-        SessionDetails(session: entry.session, wrap: true)
-      }
-      .layoutPriority(1)
+      Text(name)
+        .font(.callout.weight(unseen?.showsBold == true ? .semibold : .regular))
+        .lineLimit(1)
+        .layoutPriority(1)
       Spacer(minLength: 0)
       let activity = workbench.activity(of: entry)
       HStack(spacing: 8) {
         if hovering {
           Color.clear.frame(width: 62)
         } else {
-          if let lastActive {
-            TimelineView(.periodic(from: .now, by: 60)) { context in
-              Text(ChatMenu.age(of: lastActive, now: context.date)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-            }
-          }
+          SessionElapsedTime(session: entry.session, fallback: lastActive)
           SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unseen?.showsDot == true, stopped: activity.stopped)
         }
       }.frame(height: 18)
     }
       .padding(.horizontal, MenuLayout.rowTextInset)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.vertical, entry.session.purpose != nil || entry.session.statusText != nil ? 6 : 0)
       .frame(minHeight: MenuLayout.rowHeight)
       .background {
         if isSelected {
@@ -1085,7 +1077,10 @@ private struct SessionRow: View {
     let age = lastActive.map { $0.formatted(.relative(presentation: .named)) }
     let host = hostLabel.map { "on \($0)" }
     let activity = workbench.activity(of: entry)
-    return [isSelected ? "Selected" : "", pinned ? "Pinned" : "", unseen != nil ? "Unseen" : "", host ?? "",
+    let duration = SessionStatusDuration.since(entry.session).map {
+      "\(activity.working ? "Working" : "Idle") for \(SessionStatusDuration.text(since: $0, now: .now))"
+    }
+    return [isSelected ? "Selected" : "", pinned ? "Pinned" : "", unseen != nil ? "Unseen" : "", host ?? "", duration ?? "",
             activity.working ? "Working" : "", activity.needsAttention ? "Needs your attention" : "",
             activity.stopped ? "Stopped" : "", entry.session.purpose.map { "Purpose: \($0)" } ?? "",
             entry.session.statusText.map { "Progress: \($0)" } ?? "", age ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")

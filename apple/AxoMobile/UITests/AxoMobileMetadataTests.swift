@@ -18,7 +18,7 @@ final class AxoMobileMetadataTests: XCTestCase {
   }
 
   @MainActor
-  func testCompactHeaderAndSidebarExposePurposeAndProgressWithoutReplacingTitle() {
+  func testCompactHeaderKeepsMetadataButSidebarRowsStaySingleLine() {
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
@@ -41,9 +41,27 @@ final class AxoMobileMetadataTests: XCTestCase {
     XCTAssertTrue(row.waitForExistence(timeout: 8))
     XCTAssertTrue((row.value as? String)?.contains("Purpose: Bring iOS up to date") == true)
     XCTAssertTrue((row.value as? String)?.contains("Progress: Checking compact layouts") == true)
-    XCTAssertLessThan(row.frame.height, 100, "Metadata stays compact")
+    XCTAssertLessThanOrEqual(row.frame.height, 40, "Sidebar descriptions must not add another line")
     row.tapWhereItIs()
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Fix the sidebar spacing")
+  }
+
+  @MainActor
+  func testWorkingAndIdleRowsShowTheirLifecycleElapsedDuration() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
+      "AXO_PHONE_PREVIEW_STATUS_CLOCK": "1", "AXO_PHONE_PREVIEW_METADATA": "1"]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["conversation-title"].waitForExistence(timeout: 10))
+    app.buttons["Chats menu"].tapWhereItIs()
+    let working = app.buttons["Ship the remote Workbench"]
+    let idle = app.buttons["Fix the sidebar spacing"]
+    XCTAssertTrue(working.waitForExistence(timeout: 8))
+    XCTAssertTrue((working.value as? String)?.contains("Working for 2m") == true, working.value as? String ?? "")
+    XCTAssertTrue((idle.value as? String)?.contains("Idle for 2m") == true, idle.value as? String ?? "")
+    XCTAssertLessThanOrEqual(working.frame.height, 40)
+    XCTAssertLessThanOrEqual(idle.frame.height, 40)
   }
 
   @MainActor

@@ -17,21 +17,33 @@ struct ConversationItemView: View {
 
   var body: some View {
     VStack(spacing: 0) { content }
-      .padding(.bottom, item.group.map { !$0.last } == true ? 0 : Self.gap)
+      .padding(.bottom, item.disclosure?.expanded == false ? Self.gap : item.group.map { !$0.last } == true ? 0 : Self.gap)
   }
 
   @ViewBuilder private var content: some View {
     switch item.row {
     case .message(let shown):
-      ChatMessageView(
-        message: shown.message,
-        // Only a tool's row asks whether Pi is working, so only tools redraw when it starts or stops.
-        piIsWorking: shown.isLive || (shown.message.role == .tool && feed.working),
-        isLive: shown.isLive, entrance: entrance(of: shown), group: item.group,
-        toolOpened: shown.message.tool == nil ? nil : (item.open, { [feed, id = item.id] in feed.toggleOpen(id) }),
-        actions: actions)
-      if shown.message.endsRecord, let point = shown.message.checkpoint {
-        BranchTrail(cursor: point.cursor, actions: actions)
+      if let disclosure = item.disclosure {
+        ToolGroupHeader(disclosure: disclosure) { feed.toggleGroup(item.id) }
+        if !disclosure.expanded {
+          ForEach(item.groupImageIDs, id: \.self) { id in
+            if let imageRow = feed.item(id) {
+              CollapsedToolImages(item: imageRow)
+            }
+          }
+        }
+      }
+      if item.disclosure?.expanded != false {
+        ChatMessageView(
+          message: shown.message,
+          // Only a tool's row asks whether Pi is working, so only tools redraw when it starts or stops.
+          piIsWorking: shown.isLive || (shown.message.role == .tool && feed.working),
+          isLive: shown.isLive, entrance: entrance(of: shown), group: toolPlace,
+          toolOpened: shown.message.tool == nil ? nil : (item.open, { [feed, id = item.id] in feed.toggleOpen(id) }),
+          actions: actions)
+        if shown.message.endsRecord, let point = shown.message.checkpoint {
+          BranchTrail(cursor: point.cursor, actions: actions)
+        }
       }
     case .pending(let prompt):
       PendingPromptView(
@@ -41,9 +53,25 @@ struct ConversationItemView: View {
     }
   }
 
+  private var toolPlace: ToolGroupPlace? {
+    guard let place = item.group, item.disclosure != nil else { return item.group }
+    // The header now owns the block's rounded top; the first tool joins it with a hairline.
+    return ToolGroupPlace(first: false, last: place.last, title: nil)
+  }
+
   private func entrance(of shown: ConversationReveal.Shown) -> ChatMessageView.Entrance? {
     guard shown.presentation != .plain else { return nil }
     return ChatMessageView.Entrance(reveal: feed.reveal, presentation: shown.presentation, item: item)
+  }
+}
+
+/// Observe only the hidden tool's pictures, without losing its row/output or image identities.
+private struct CollapsedToolImages: View {
+  let item: ConversationFeed.Item
+  var body: some View {
+    if case .message(let shown) = item.row, let tool = shown.message.tool {
+      ToolImagesView(images: tool.images).padding(.horizontal, 14).padding(.vertical, 10)
+    }
   }
 }
 
