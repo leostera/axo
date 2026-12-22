@@ -137,6 +137,64 @@ final class ToolGroupsTests: XCTestCase {
     XCTAssertEqual(ToolGroupPlace.title(of: other), "Running MCP 3 times")
   }
 
+  func testCompletedMultiToolBlocksCollapseExpandAndRetainToolIdentityAndOutputState() throws {
+    let records = [
+      piRecord(1, message: #"{"role":"assistant","content":[\#(call("a", "read", #"{"path":"a.swift"}"#)),\#(call("b", "bash", #"{"command":"pwd"}"#))]}"#),
+      piRecord(2, message: #"{"role":"toolResult","toolCallId":"a","content":[{"type":"text","text":"file contents"},{"type":"image","data":"aA==","mimeType":"image/png"}]}"#),
+      piRecord(3, message: #"{"role":"toolResult","toolCallId":"b","content":[{"type":"text","text":"/tmp"}]}"#),
+    ]
+    let feed = ConversationFeed(ticks: false)
+    feed.update(transcript: ChatTranscript(records: records), pending: [])
+    let leader = try XCTUnwrap(feed.items.first)
+    let second = feed.items[1]
+    XCTAssertEqual(feed.items.count, 2)
+    XCTAssertEqual(feed.visibleItems.map(\.id), [leader.id])
+    XCTAssertEqual(leader.disclosure?.status, .completed)
+    XCTAssertEqual(leader.disclosure?.expanded, false)
+    XCTAssertEqual(leader.groupImageIDs, [leader.id], "Returned pictures remain visible under a collapsed header")
+    var held: String?
+    feed.changed = { [weak feed] _ in held = feed?.held }
+    feed.toggleGroup(leader.id)
+    XCTAssertEqual(held, leader.id)
+    XCTAssertEqual(leader.disclosure?.expanded, true)
+    XCTAssertEqual(feed.visibleItems.map(\.id), feed.items.map(\.id))
+    feed.toggleOpen(second.id)
+    feed.toggleGroup(leader.id)
+    XCTAssertEqual(feed.visibleItems.count, 1)
+    feed.update(transcript: ChatTranscript(records: records), pending: [])
+    XCTAssertEqual(leader.disclosure?.expanded, false)
+    feed.toggleGroup(leader.id)
+    XCTAssertTrue(feed.visibleItems[1] === second)
+    XCTAssertTrue(second.open, "Folding a group does not discard tool output state")
+    XCTAssertNil(feed.held)
+  }
+
+  func testRunningAndFailedGroupsStayOpenAndCompletionFoldsByDefault() throws {
+    let callRecord = piRecord(1, message: #"{"role":"assistant","content":[\#(call("a", "read", "{}")),\#(call("b", "bash", "{}"))]}"#)
+    let firstResult = piRecord(2, message: #"{"role":"toolResult","toolCallId":"a","content":[]}"#)
+    let success = piRecord(3, message: #"{"role":"toolResult","toolCallId":"b","content":[]}"#)
+    let failed = piRecord(3, message: #"{"role":"toolResult","toolCallId":"b","isError":true,"content":[]}"#)
+    let feed = ConversationFeed(ticks: false)
+    feed.update(transcript: ChatTranscript(records: [callRecord, firstResult]), pending: [])
+    let header = try XCTUnwrap(feed.items.first)
+    XCTAssertEqual(header.disclosure?.status, .running)
+    feed.toggleGroup(header.id)
+    XCTAssertEqual(feed.visibleItems.count, 2)
+    XCTAssertEqual(header.disclosure?.expanded, true)
+    feed.update(transcript: ChatTranscript(records: [callRecord, firstResult, success]), pending: [])
+    XCTAssertEqual(header.disclosure?.status, .completed)
+    XCTAssertEqual(feed.visibleItems.count, 1)
+    feed.update(transcript: ChatTranscript(records: [callRecord, firstResult, failed]), pending: [])
+    XCTAssertEqual(header.disclosure?.status, .failed)
+    XCTAssertEqual(header.disclosure?.expanded, true)
+    feed.toggleGroup(header.id)
+    XCTAssertEqual(feed.visibleItems.count, 2)
+    // A lone completed tool stays a normal tool row, without a disclosure header.
+    feed.update(transcript: ChatTranscript(records: [piRecord(4, message: #"{"role":"assistant","content":[\#(call("c", "read", "{}"))]}"#)]), pending: [])
+    XCTAssertNil(feed.items.first?.disclosure)
+    XCTAssertEqual(feed.visibleItems.count, 1)
+  }
+
   private func finished(_ names: [String], failed: Bool = false) -> [ToolActivity] {
     let calls = names.enumerated().map { call("tool-\($0.offset)", $0.element, "{}") }
     let assistant = piRecord(1, message: #"{"role":"assistant","content":[\#(calls.joined(separator: ","))]}"#)

@@ -376,7 +376,7 @@ struct MobileSessionDirectory: View {
         DirectorySessionTitle(entry: entry, project: owner, unread: unread).equatable()
         if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
         HStack(spacing: 8) {
-          Text(ChatMenu.age(of: ChatMenu.activity(entry.session), now: .now)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          SessionElapsedTime(session: entry.session, fallback: ChatMenu.activity(entry.session))
           SessionMarker(busy: state.working, needs: state.needsAttention, unread: unread, stopped: state.stopped)
         }.frame(height: 18)
       }.frame(minHeight: 44).contentShape(Rectangle())

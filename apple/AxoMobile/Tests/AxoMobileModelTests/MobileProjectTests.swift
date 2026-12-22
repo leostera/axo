@@ -253,6 +253,105 @@ final class MobileProjectTests: XCTestCase {
     XCTAssertEqual(phone.selection, .init(host: mac.id, session: 1))
   }
 
+  func testArchivingSelectedSubagentReturnsToCoordinatorAcrossHosts() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let laptop = Mac("Laptop", online: true, sessions: [3])
+    let member = ProjectSession(hostId: mac.id, sessionId: 1)
+    let lead = ProjectSession(hostId: laptop.id, sessionId: 3)
+    var project = AccountProject(name: "Axo", sessions: [member, lead])
+    project.coordinator = lead
+    let world = PhoneWorld([mac, laptop])
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    phone.select(host: mac.id, session: 1)
+    let entry = try XCTUnwrap(phone.hosts.directory.row(member)?.entry)
+    let archiving = Task { await phone.performSessionAction(entry, archive: true) }
+    let close = try await channel.nextRequest("axo.remote.session.close")
+    // Refresh must list the same identities with just the archived member removed.
+    world.transport.listing = Wire.listing(hosts: [mac.hostJSON, laptop.hostJSON], sessions:
+      [Wire.session(host: mac.id, id: 2, name: "Other"), Wire.session(host: laptop.id, id: 3, name: "Lead")])
+    channel.reply(to: close.id, result: #"{"closed":true,"sessionId":"\#(member.sessionId.rawValue)"}"#)
+    let failure = await archiving.value
+    XCTAssertNil(failure)
+    XCTAssertEqual(phone.selection, .init(host: laptop.id, session: 3))
+    XCTAssertEqual(phone.selectedProject?.id, project.id)
+    XCTAssertTrue(world.creations.places.isEmpty)
+  }
+
+  func testExternalArchiveBatchUsesNeedsYouThenWorkingAlphabeticallyThenIdleRecent() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2, 3, 4, 5, 6, 7])
+    let refs = (1...7).map { ProjectSession(hostId: mac.id, sessionId: .fixture(UInt32($0))) }
+    var project = AccountProject(name: "Axo", sessions: refs)
+    project.coordinator = refs[6] // Missing/archived coordinator must not win.
+    let world = PhoneWorld([mac])
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    channel.notify("axo.client.sessions", Wire.sessionsNotice(host: mac.id, [
+      Wire.session(host: mac.id, id: 2, name: "Needs you", status: "needsAttention"),
+      Wire.session(host: mac.id, id: 3, name: "Zulu", status: "working"),
+      Wire.session(host: mac.id, id: 4, name: "Alpha", status: "working"),
+      Wire.session(host: mac.id, id: 5, name: "Old idle", lastMessageAt: 10),
+      Wire.session(host: mac.id, id: 6, name: "Recent idle", lastMessageAt: 20),
+      Wire.session(host: mac.id, id: 7, name: "Archived lead", archived: true),
+    ]))
+    try await eventually { phone.hosts.directory.row(refs[6]) == nil }
+    phone.select(host: mac.id, session: 1)
+    func archive(_ ids: [Int], expect target: SessionID) async throws {
+      channel.notify("axo.client.sessions", Wire.sessionsNotice(host: mac.id, ids.map {
+        Wire.session(host: mac.id, id: .fixture(UInt32($0)), name: "Archived", archived: true)
+      }))
+      try await eventually { phone.selection?.session == target }
+      XCTAssertEqual(phone.selectedProject?.id, project.id)
+    }
+    try await archive([1], expect: 2)
+    try await archive([2], expect: 4)
+    try await archive([4], expect: 3)
+    try await archive([3], expect: 6)
+    try await archive([6], expect: 5)
+    channel.notify("axo.client.sessions", Wire.sessionsNotice(host: mac.id,
+      [Wire.session(host: mac.id, id: 5, name: "Archived", archived: true)]))
+    try await eventually { phone.selection?.session == nil }
+    XCTAssertEqual(phone.selection?.projectID, project.id)
+  }
+
+  func testNonSelectedArchiveNeverNavigatesAndFullListingRemovalKeepsProjectDraft() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let refs = [1, 2].map { ProjectSession(hostId: mac.id, sessionId: .fixture(UInt32($0))) }
+    let project = AccountProject(name: "Axo", sessions: refs)
+    let world = PhoneWorld([mac])
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    phone.select(host: mac.id, session: 1)
+    phone.setDraft("Keep my work", for: try XCTUnwrap(phone.selection))
+    channel.notify("axo.client.sessions", Wire.sessionsNotice(host: mac.id,
+      [Wire.session(host: mac.id, id: 2, name: "Archived", archived: true)]))
+    try await eventually { phone.hosts.directory.row(refs[1]) == nil }
+    XCTAssertEqual(phone.selection?.session, 1)
+    XCTAssertEqual(phone.draft(for: try XCTUnwrap(phone.selection)), "Keep my work")
+    world.transport.listing = Wire.listing(hosts: [mac.hostJSON], sessions: [])
+    await phone.refresh()
+    XCTAssertEqual(phone.selection?.projectID, project.id)
+    XCTAssertNil(phone.selection?.session)
+    XCTAssertEqual(phone.draft(for: .init(host: mac.id, session: 1)), "Keep my work")
+  }
+
+  func testArchivedProjectAndStandaloneArchivesStillOpenOrdinaryDrafts() async throws {
+    let mac = Mac("Studio", online: true, sessions: [1, 2])
+    let ref = ProjectSession(hostId: mac.id, sessionId: 1)
+    var project = AccountProject(name: "Archived project", sessions: [ref])
+    project.archived = true
+    let world = PhoneWorld([mac])
+    let (phone, channel) = try await start(world, with: project)
+    defer { phone.stop() }
+    for id: SessionID in [1, 2] {
+      phone.select(host: mac.id, session: id)
+      channel.notify("axo.client.sessions", Wire.sessionsNotice(host: mac.id,
+        [Wire.session(host: mac.id, id: id, name: "Archived", archived: true)]))
+      try await eventually { phone.selection?.session == nil }
+      XCTAssertNil(phone.selection?.projectID)
+    }
+  }
+
   func testMembershipUsesTheHostAndUpdatesPinsAndSidebarWhenUnfiled() async throws {
     let first = Mac("Studio", online: true, sessions: [1])
     let second = Mac("Laptop", online: true, sessions: [1, 2])

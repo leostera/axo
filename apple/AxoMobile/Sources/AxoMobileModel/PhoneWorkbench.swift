@@ -459,6 +459,11 @@ public final class PhoneWorkbench {
       }
       if current?.reference.hostId == host { current?.sessionsChanged(changed) }
       hosts.update(sessions: changed, of: host)
+      if let selection, selection.host == host, let id = selection.session,
+        changed.contains(where: { $0.sessionId == id && $0.metadata.archived }),
+        current?.selectedSessionID == nil {
+        navigateAfterRemoval(ProjectSession(hostId: host, sessionId: id))
+      }
     case .records(let id, let epoch, let records, let cursor):
       if let current, current.holds(id) {
         current.receive(records: records, epoch: epoch, cursor: cursor, in: id)
@@ -572,6 +577,9 @@ public final class PhoneWorkbench {
     }
     if listed.hostGeneration == current.reference.hostGeneration {
       current.adopt(listing: listed)
+      if let id = selection.session, current.selectedSessionID == nil {
+        navigateAfterRemoval(ProjectSession(hostId: selection.host, sessionId: id))
+      }
     } else {
       // The Mac restarted: its commands must name the new run. Open it again, on the same chat.
       current.stop()
@@ -887,13 +895,36 @@ public final class PhoneWorkbench {
       }
       await target.closeSession(entry.session.sessionId)
       if target.failure == nil {
-        if selection == Selection(host: host.hostId, session: entry.session.sessionId) { beginNewChat() }
+        navigateAfterRemoval(entry.projectRef)
         await refresh()
       }
     } else {
       await target.restartPi(in: entry.session.sessionId)
     }
     return target.failure
+  }
+
+  /// A closed selected chat returns to its active project, never to an unrelated blank chat.
+  /// The directory has already removed archived rows and indexes Needs you, Working A–Z, Idle.
+  func navigateAfterRemoval(_ removed: ProjectSession) {
+    guard selection?.host == removed.hostId, selection?.session == removed.sessionId else { return }
+    guard let project = projects.project(of: removed), !project.archived else {
+      beginNewChat()
+      return
+    }
+    if let lead = project.coordinator, lead != removed,
+      session(lead.sessionId, on: lead.hostId) != nil {
+      select(host: lead.hostId, session: lead.sessionId)
+      return
+    }
+    for group in SessionDirectory.WorkspaceGroup.allCases {
+      if let next = hosts.directory.workspaceEntries(in: project.id, group: group, limit: 2)
+        .first(where: { $0.projectRef != removed }) {
+        select(host: next.host.hostId, session: next.session.sessionId)
+        return
+      }
+    }
+    beginNewChat(in: project.id)
   }
 
   public func forkSnapshot() throws -> SessionForkSnapshot {

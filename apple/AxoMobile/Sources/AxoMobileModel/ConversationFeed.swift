@@ -29,6 +29,10 @@ public final class ConversationFeed {
     public fileprivate(set) var revealed: Int?
     /// A tool's row only: its place among the tools used one after another.
     public fileprivate(set) var group: ToolGroupPlace?
+    /// On the first row only. Other rows of a folded block stay held but leave the visible list.
+    public fileprivate(set) var disclosure: ToolGroupDisclosure?
+    /// Tool row identities carrying pictures, retained under a collapsed summary as on Web.
+    public fileprivate(set) var groupImageIDs: [String] = []
     /// A tool's row only: the reader opened it, to all it was given and printed. Kept here, not
     /// in the row's view, so the list sizes it in the frame it opens in (a view's own state sizes
     /// its cell a frame late, its new lines drawn over the rows below meanwhile), and so it stays
@@ -51,6 +55,8 @@ public final class ConversationFeed {
 
   /// The rows, top to bottom.
   public private(set) var items: [Item] = []
+  public private(set) var visibleItems: [Item] = []
+  @ObservationIgnored private var expandedGroups: [String: Bool] = [:]
   /// Accepted by the host, still waiting for an agent. Observed separately from streaming replies.
   public private(set) var queuedPrompts: [QueuedPrompt] = []
   /// Whether the agent is working: a tool that has not answered yet is running.
@@ -103,6 +109,16 @@ public final class ConversationFeed {
     guard let item = byID[id] else { return }
     item.open.toggle()
     touched.insert(id)
+    held = id
+    tell()
+    held = nil
+  }
+
+  /// Toggle the group's header, retaining every tool row and its own expanded-output state.
+  public func toggleGroup(_ id: String) {
+    guard let header = byID[id]?.disclosure, header.status == .completed else { return }
+    expandedGroups[id] = !header.expanded
+    group()
     held = id
     tell()
     held = nil
@@ -237,6 +253,7 @@ public final class ConversationFeed {
     }) {
       items = []
       byID = [:]
+      expandedGroups = [:]
     }
 
     var top: [Item] = []
@@ -285,6 +302,42 @@ public final class ConversationFeed {
       item.group = place
       touched.insert(item.id)
     }
+    var visible: [Item] = []
+    var start = 0
+    while start < items.count {
+      let leader = items[start]
+      guard let title = leader.group?.title else {
+        if leader.disclosure != nil { leader.disclosure = nil; touched.insert(leader.id) }
+        if !leader.groupImageIDs.isEmpty { leader.groupImageIDs = []; touched.insert(leader.id) }
+        visible.append(leader)
+        start += 1
+        continue
+      }
+      var end = start
+      while end + 1 < items.count, items[end].group?.last == false { end += 1 }
+      let block = items[start...end]
+      let tools = block.compactMap { item -> ToolActivity? in
+        if case .message(let shown) = item.row { return shown.message.tool }
+        return nil
+      }
+      let disclosure = ToolGroupDisclosure(title: title, tools: tools, expanded: expandedGroups[leader.id])
+      let images = block.compactMap { item -> String? in
+        if case .message(let shown) = item.row, shown.message.tool?.images.isEmpty == false { return item.id }
+        return nil
+      }
+      for item in block {
+        let next = item === leader ? disclosure : nil
+        if item.disclosure != next { item.disclosure = next; touched.insert(item.id) }
+        let imageIDs = item === leader ? images : []
+        if item.groupImageIDs != imageIDs { item.groupImageIDs = imageIDs; touched.insert(item.id) }
+      }
+      if !disclosure.expanded { visible.append(leader) }
+      else { visible.append(contentsOf: block) }
+      start = end + 1
+    }
+    // Do not invalidate the collection for streaming words or unchanged disclosure state.
+    if visible.map(ObjectIdentifier.init) != visibleItems.map(ObjectIdentifier.init) { visibleItems = visible }
+    expandedGroups = expandedGroups.filter { byID[$0.key] != nil }
   }
 
   /// Whether a row the conversation does not list now stays anyway: what it shows is still coming.

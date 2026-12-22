@@ -57,6 +57,15 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
   public let layout: SessionLayout?
   /// When this snapshot was sent, not when the Session was last active.
   public let updatedAt: String
+  /// When the current lifecycle status began; absent on older servers.
+  public var statusChangedAt: Date? { statusTimestamp?.date }
+  private let statusTimestamp: SessionStatusTimestamp?
+
+  private enum CodingKeys: String, CodingKey {
+    case hostId, sessionId, folderName, name, emoji, purpose, statusText, status, hasAgent, agent
+    case shells, layout, updatedAt, lastMessageAt, createdAt, workspaceState, pi, epoch, head
+    case statusTimestamp = "statusChangedAt"
+  }
   /// Unix seconds of the Session's latest completed user or assistant message.
   public let lastMessageAt: Int64?
   /// Unix seconds when the Session was created.
@@ -78,7 +87,7 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
     status: RemoteSessionStatus? = nil, hasAgent: Bool? = nil, agent: CodingAgent? = nil,
     shells: [RemoteShell] = [], layout: SessionLayout? = nil, updatedAt: String = "",
     lastMessageAt: Int64? = nil, createdAt: Int64? = nil, workspaceState: WorkspaceState? = nil,
-    pi: PiRuntime? = nil, epoch: Int64? = nil, head: Int64? = nil
+    pi: PiRuntime? = nil, epoch: Int64? = nil, head: Int64? = nil, statusChangedAt: Date? = nil
   ) {
     self.hostId = hostId
     self.sessionId = sessionId
@@ -93,6 +102,7 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
     self.shells = shells
     self.layout = layout
     self.updatedAt = updatedAt
+    self.statusTimestamp = statusChangedAt.map(SessionStatusTimestamp.init)
     self.lastMessageAt = lastMessageAt
     self.createdAt = createdAt
     self.workspaceState = workspaceState
@@ -109,8 +119,10 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
       name: listed.metadata.name, emoji: listed.metadata.emoji,
       purpose: listed.metadata.purpose, statusText: listed.metadata.statusText,
       status: listed.status, hasAgent: listed.metadata.hasAgent, agent: listed.metadata.agent,
+      updatedAt: listed.updatedAt ?? "",
       lastMessageAt: listed.metadata.lastMessageAt, createdAt: listed.metadata.createdAt,
-      workspaceState: listed.metadata.workspaceState, pi: listed.metadata.pi, epoch: listed.epoch, head: listed.head)
+      workspaceState: listed.metadata.workspaceState, pi: listed.metadata.pi, epoch: listed.epoch, head: listed.head,
+      statusChangedAt: listed.statusChangedAt)
   }
 }
 
@@ -293,13 +305,42 @@ public struct ClientSession: Decodable, Equatable, Sendable {
   public let head: Int64
   public let status: RemoteSessionStatus?
 
-  public init(hostId: UUID, sessionId: SessionID, metadata: SessionMetadata, epoch: Int64? = nil, head: Int64 = 0, status: RemoteSessionStatus? = nil) {
+  /// Forward the cloud's lifecycle clock through the account listing to RemoteSession.
+  public var statusChangedAt: Date? { statusTimestamp?.date }
+  private let statusTimestamp: SessionStatusTimestamp?
+  public let updatedAt: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case hostId, sessionId, metadata, epoch, head, status, updatedAt
+    case statusTimestamp = "statusChangedAt"
+  }
+
+  public init(hostId: UUID, sessionId: SessionID, metadata: SessionMetadata, epoch: Int64? = nil, head: Int64 = 0, status: RemoteSessionStatus? = nil,
+    statusChangedAt: Date? = nil, updatedAt: String? = nil) {
     self.hostId = hostId
     self.sessionId = sessionId
     self.metadata = metadata
+    self.statusTimestamp = statusChangedAt.map(SessionStatusTimestamp.init)
+    self.updatedAt = updatedAt
     self.epoch = epoch
     self.head = head
     self.status = status
+  }
+}
+
+/// Decode ISO-8601 independently of a caller's JSONDecoder date strategy, including milliseconds.
+private struct SessionStatusTimestamp: Decodable, Equatable, Sendable {
+  let date: Date
+  init(_ date: Date) { self.date = date }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    let raw = try container.decode(String.self)
+    guard let parsed = (try? Date(raw, strategy: .iso8601))
+      ?? (try? Date(raw, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))) else {
+      throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected an ISO-8601 statusChangedAt")
+    }
+    date = parsed
   }
 }
 

@@ -189,7 +189,7 @@ struct ConversationList: UIViewRepresentable {
       _ feed: ConversationFeed, to dataSource: UICollectionViewDiffableDataSource<Section, Entry>, reset: Bool = false
     ) {
       // Host-accepted prompts wait above the composer until their actual message is recorded.
-      let rows = feed.items.compactMap { $0.row.queuedPrompt == nil ? Entry.row($0.id) : nil }
+      let rows = feed.visibleItems.compactMap { $0.row.queuedPrompt == nil ? Entry.row($0.id) : nil }
       let current = dataSource.snapshot()
       let listed = current.sectionIdentifiers == [.top, .rows, .bottom] ? current.itemIdentifiers(inSection: .rows) : []
       if !reset, current.numberOfSections > 0, listed == rows { return }

@@ -160,7 +160,9 @@ enum PreviewFixture {
           : #"{"path":"\#(path)","repoRoot":null,"remote":null,"branch":null,"head":null,"upstreamHead":null,"dirty":[],"dirtyMore":0,"at":\#(active)}"#
         let metadata = id == 2 && ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_METADATA"] == "1"
           ? #","purpose":"Bring iOS up to date","statusText":"Checking compact layouts","agent":"pi""# : ""
-        let json = #"{"hostId":"\#(host)","sessionId":"\#(sessionID(id))","epoch":1,"head":\#(records(for: sessionID(id)).count),"status":"\#(status)","metadata":{"name":"\#(name)","emoji":"\#(emoji)","folderName":"\#(folder)","hasAgent":true,"createdAt":null,"lastMessageAt":\#(active),"archived":false,"workspaceState":\#(state)\#(pi)\#(metadata)}}"#
+        let clock = ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_STATUS_CLOCK"] == "1"
+          ? #", "statusChangedAt":"\#(Date.now.addingTimeInterval(-125).formatted(.iso8601))""# : ""
+        let json = #"{"hostId":"\#(host)","sessionId":"\#(sessionID(id))"\#(clock),"epoch":1,"head":\#(records(for: sessionID(id)).count),"status":"\#(status)","metadata":{"name":"\#(name)","emoji":"\#(emoji)","folderName":"\#(folder)","hasAgent":true,"createdAt":null,"lastMessageAt":\#(active),"archived":false,"workspaceState":\#(state)\#(pi)\#(metadata)}}"#
         return (id, hostID, json)
       }
       return [

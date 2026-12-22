@@ -314,7 +314,7 @@ private struct MobileProjectRail: View {
           Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }.frame(maxWidth: .infinity, alignment: .leading)
         HStack(spacing: 8) {
-          Text(ChatMenu.age(of: ChatMenu.activity(entry.session), now: .now)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          SessionElapsedTime(session: entry.session, fallback: ChatMenu.activity(entry.session))
           SessionMarker(busy: state.working, needs: state.needsAttention, unread: unread, stopped: state.stopped)
         }.frame(height: 18)
       }

@@ -28,30 +28,11 @@ struct ToolTranscriptView: View {
   private static let openLines = 24
 
   private var isRunning: Bool { tool.status == .running && piIsWorking }
-  private var symbol: String {
-    if ["codemode", "mcpScript"].contains(tool.name.split(separator: ".").last.map(String.init) ?? tool.name) {
-      return "chevron.left.forwardslash.chevron.right"
-    }
-    return switch tool.kind {
-    case .shell: "terminal"
-    case .edit: "pencil"
-    case .file: "doc.text"
-    case .search: "magnifyingglass"
-    case .generic: "wrench"
-    }
-  }
+  private var symbol: String { ToolSymbol.name(for: tool.name) }
   private var lineCount: Int { tool.output.isEmpty ? 0 : tool.output.split(separator: "\n", omittingEmptySubsequences: false).count }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if let title = group?.title {
-        Text(title)
-          .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-          .lineLimit(1).truncationMode(.tail)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 14).padding(.top, 10)
-          .accessibilityIdentifier("toolGroupTitle")
-      }
       row
       // For a screenshot or a read image, the picture is what it came back with: shown folded too.
       if !tool.images.isEmpty {
@@ -66,7 +47,7 @@ struct ToolTranscriptView: View {
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Color.gray.opacity(0.17), in: shape)
-    .overlay(shape.stroke(Color.gray.opacity(0.32), lineWidth: 0.5))
+    .overlay(shape.stroke(group == nil ? Color.gray.opacity(0.32) : .clear, lineWidth: 0.5))
     .overlay(alignment: .top) {
       // Joined to the row above it: a hairline between them, where the outline's top would be.
       if group?.first == false { Rectangle().fill(Color.gray.opacity(0.32)).frame(height: 0.5) }
