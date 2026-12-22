@@ -33,6 +33,8 @@ enum QuickOpenItem: Identifiable, Equatable {
     }
   }
 
+  var icon: QuickOpenIcon { QuickOpenIcon(self) }
+
   /// Open Sessions most recent first, narrowed by `query`, then a new Session named after it.
   /// With nothing found, the new Session is the only row, so Return starts it.
   static func results(for sessions: [TerminalSession], query: String) -> [QuickOpenItem] {
@@ -42,6 +44,33 @@ enum QuickOpenItem: Identifiable, Equatable {
       ? sessions
       : SearchIndex(sessions, document: \.searchDocument).search(SearchQuery(query)).map(\.item)
     return found.map(QuickOpenItem.session) + [.newSession(name: name)]
+  }
+}
+
+/// The leading icon for a QuickOpen row: trimmed session emoji, then agent brand logo, then muted
+/// chat bubble; new Session uses the compose icon, matching Web & iOS.
+enum QuickOpenIcon: Equatable {
+  static let fallbackSystemImage = "bubble.left"
+  static let newSessionSystemImage = "square.and.pencil"
+
+  case emoji(String)
+  case agent(CodingAgent)
+  case fallback
+  case newSession
+
+  init(_ item: QuickOpenItem) {
+    switch item {
+    case .session(let session):
+      if let emoji = session.emoji?.trimmingCharacters(in: .whitespacesAndNewlines), !emoji.isEmpty {
+        self = .emoji(emoji)
+      } else if let agent = session.agent {
+        self = .agent(agent)
+      } else {
+        self = .fallback
+      }
+    case .newSession:
+      self = .newSession
+    }
   }
 }
 
@@ -305,10 +334,15 @@ private struct QuickOpenRow: View {
   }
 
   @ViewBuilder private var icon: some View {
-    switch item {
-    case .session(let session):
-      if let emoji = session.emoji { Text(emoji) } else { Image(systemName: "bubble.left") }
-    case .newSession: Image(systemName: "plus.circle.fill").foregroundStyle(.secondary)
+    switch item.icon {
+    case .emoji(let emoji):
+      Text(emoji)
+    case .agent(let agent):
+      Image(agent.logoName).resizable().scaledToFit().frame(width: 22, height: 22)
+    case .fallback:
+      Image(systemName: QuickOpenIcon.fallbackSystemImage).foregroundStyle(.secondary)
+    case .newSession:
+      Image(systemName: QuickOpenIcon.newSessionSystemImage).foregroundStyle(.secondary)
     }
   }
 }

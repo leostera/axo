@@ -53,9 +53,9 @@ enum SettingsSection: String, CaseIterable, Identifiable {
   var systemImage: String {
     switch self {
     case .general: "gearshape"
-    case .appearance: "paintbrush"
+    case .appearance: "circle.lefthalf.filled"
     case .permissions: "checkmark.shield"
-    case .sessions: "moon.zzz"
+    case .sessions: "list.bullet.rectangle"
     case .agent: "terminal"
     case .remoteAccess: "network"
     case .about: "info.circle"

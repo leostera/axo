@@ -33,10 +33,13 @@ struct WatchSessionPicker: View {
                   dismiss()
                 }
               } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                  Text(entry.session.displayName).lineLimit(2)
-                  Text(entry.host.label + (entry.host.status == .online ? "" : " · Offline"))
-                    .font(.caption2).foregroundStyle(.secondary)
+                HStack(alignment: .center, spacing: 8) {
+                  WatchSessionIcon(session: entry.session)
+                  VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.session.displayName).lineLimit(2)
+                    Text(entry.host.label + (entry.host.status == .online ? "" : " · Offline"))
+                      .font(.caption2).foregroundStyle(.secondary)
+                  }
                 }
               }
             }
@@ -54,5 +57,21 @@ struct WatchSessionPicker: View {
       .onAppear { held = groups }
       .onChange(of: model.workbench.hosts.hosts) { held = groups }
     }
+  }
+}
+
+private struct WatchSessionIcon: View {
+  let session: RemoteSession
+
+  var body: some View {
+    Group {
+      switch SessionNavigationIcon(session) {
+      case .emoji(let emoji): Text(emoji).font(.system(size: 16))
+      case .agent(let agent): Image(agent.logoName).resizable().scaledToFit()
+      case .fallback: Image(systemName: "bubble.left").foregroundStyle(.secondary)
+      }
+    }
+    .frame(width: 18, height: 18)
+    .accessibilityHidden(true)
   }
 }

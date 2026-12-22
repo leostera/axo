@@ -143,6 +143,8 @@ targets:
         buildPhase: resources
       - path: ../assets/watchos/Brand.xcassets
         buildPhase: resources
+      - path: ../assets/brands/BrandLogos.xcassets
+        buildPhase: resources
       - path: ../assets/fonts/Fredoka.ttf
         buildPhase: resources
       - path: ../assets/fonts/Fredoka-OFL.txt

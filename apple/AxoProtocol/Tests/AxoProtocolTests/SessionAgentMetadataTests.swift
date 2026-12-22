@@ -57,4 +57,29 @@ final class SessionAgentMetadataTests: XCTestCase {
     let known = old.dropLast() + #","agent":"codex"}"#
     XCTAssertEqual(try decoder.decode(SessionMetadata.self, from: Data(known.utf8)).agent, .codex)
   }
+
+  func testTerminalSessionAgentDecodesLosslessly() throws {
+    let decoder = JSONDecoder()
+    let base = #"{"id":"\#(SessionID.fixture(1).rawValue)","folder":"/tmp","shells":[]"#
+
+    XCTAssertNil(try decoder.decode(TerminalSession.self, from: Data((base + "}").utf8)).agent)
+    XCTAssertNil(try decoder.decode(TerminalSession.self, from: Data((base + #","agent":null}"#).utf8)).agent)
+    XCTAssertNil(try decoder.decode(TerminalSession.self, from: Data((base + #","agent":"future-agent"}"#).utf8)).agent)
+
+    for agent in CodingAgent.allCases {
+      let json = base + #","agent":"\#(agent.rawValue)"}"#
+      let decoded = try decoder.decode(TerminalSession.self, from: Data(json.utf8))
+      XCTAssertEqual(decoded.agent, agent)
+    }
+
+    let snapshotJSON = #"{"type":"session.snapshot","session":\#(base),"agent":"claude-code"}}"#
+    guard case .sessionSnapshot(let snapshot) = try decoder.decode(TerminalSessionEvent.self, from: Data(snapshotJSON.utf8)) else {
+      return XCTFail("expected sessionSnapshot")
+    }
+    XCTAssertEqual(snapshot.agent, .claudeCode)
+
+    let peerJSON = base + #","hostId":"host-1","agent":"opencode"}"#
+    let peer = try decoder.decode(PeerSession.self, from: Data(peerJSON.utf8))
+    XCTAssertEqual(peer.session.agent, .opencode)
+  }
 }
