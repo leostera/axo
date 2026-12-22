@@ -168,6 +168,8 @@ struct CallsList: View {
       do {
         records = try await model.calls(of: service, limit: limit)
       } catch is CancellationError {
+        // SwiftUI cancels this load when its view or account selection changes.
+        return
       } catch {
         failed = true
       }

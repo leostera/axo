@@ -146,7 +146,7 @@ struct WaitingQuestions: View {
 
   var body: some View {
     let questions = RequestPresentation.pending(phone.pending(in: session, on: phone.selection?.host),
-      now: Int64(Date().timeIntervalSince1970 * 1_000))
+      now: Int64(Date.now.timeIntervalSince1970 * 1_000))
     if !questions.isEmpty {
       VStack(alignment: .leading, spacing: 10) {
         ElicitationCards(phone: phone, questions: Array(questions.prefix(Self.shown)), canAnswer: canAnswer)
