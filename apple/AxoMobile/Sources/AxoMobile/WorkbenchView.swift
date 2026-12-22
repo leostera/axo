@@ -1078,7 +1078,7 @@ private struct SessionRow: View {
     let host = hostLabel.map { "on \($0)" }
     let activity = workbench.activity(of: entry)
     let duration = SessionStatusDuration.since(entry.session).map {
-      "\(activity.working ? "Working" : "Idle") for \(SessionStatusDuration.text(since: $0, now: .now))"
+      SessionStatusDuration.description(since: $0, now: .now, working: activity.working)
     }
     return [isSelected ? "Selected" : "", pinned ? "Pinned" : "", unseen != nil ? "Unseen" : "", host ?? "", duration ?? "",
             activity.working ? "Working" : "", activity.needsAttention ? "Needs your attention" : "",

@@ -27,21 +27,23 @@ final class PolishSliceTests: XCTestCase {
 
   func testWorkingAndIdleUseStatusClockNotLastMessageAndFallBackToSnapshotClock() throws {
     let changed = try Date("2026-12-22T01:00:00Z", strategy: .iso8601)
-    for status in [RemoteSessionStatus.working, .ready] {
+    for status in [RemoteSessionStatus.working, .starting, .ready] {
       let session = RemoteSession(hostId: host, sessionId: 1, status: status,
         updatedAt: "2026-12-22T02:00:00Z", lastMessageAt: 1, statusChangedAt: changed)
       XCTAssertEqual(SessionStatusDuration.since(session), changed)
       XCTAssertEqual(SessionStatusDuration.text(since: try XCTUnwrap(SessionStatusDuration.since(session)),
-        now: changed.addingTimeInterval(125)), "2m 5s")
+        now: changed.addingTimeInterval(125)), "2m")
       let legacy = RemoteSession(hostId: host, sessionId: 1, status: status, updatedAt: "2026-12-22T01:00:00.000Z")
       XCTAssertEqual(SessionStatusDuration.since(legacy), changed)
     }
-    for status in [RemoteSessionStatus.needsAttention, .starting, .unavailable] {
+    for status in [RemoteSessionStatus.needsAttention, .unavailable] {
       XCTAssertNil(SessionStatusDuration.since(RemoteSession(hostId: host, sessionId: 1,
         status: status, statusChangedAt: changed)))
     }
     XCTAssertNil(SessionStatusDuration.since(RemoteSession(hostId: host, sessionId: 1, updatedAt: "not a date")))
-    for (seconds, expected) in [(-1, "0s"), (0, "0s"), (59, "59s"), (60, "1m 0s"), (3_661, "1h 1m"), (90_000, "1d 1h")] {
+    XCTAssertEqual(SessionStatusDuration.description(since: changed, now: changed, working: true), "Working for <1m")
+    XCTAssertEqual(SessionStatusDuration.description(since: changed, now: changed.addingTimeInterval(125), working: false), "Idle for 2m")
+    for (seconds, expected) in [(-1, "now"), (0, "now"), (59, "now"), (60, "1m"), (3_661, "1h"), (90_000, "1d"), (604_800, "1w")] {
       XCTAssertEqual(SessionStatusDuration.text(since: changed, now: changed.addingTimeInterval(Double(seconds))), expected)
     }
   }
@@ -86,6 +88,10 @@ final class PolishSliceTests: XCTestCase {
       XCTAssertTrue(try source(file).contains("wrap: true"), file)
     }
     XCTAssertTrue(try source("SessionInfoPanel").contains("session-info-purpose"))
+    for file in ["WorkbenchView", "MobileSessionDirectory", "MobileProjectBreadcrumb", "SessionSearchView", "SessionInfoPanel"] {
+      XCTAssertTrue(try source(file).contains("SessionElapsedTime(session:"), file)
+    }
+    XCTAssertTrue(try source("SessionElapsedTime").contains("by: 30"))
     XCTAssertTrue(try source("ConversationList").contains("feed.visibleItems"))
     XCTAssertTrue(try source("ToolTranscriptView").contains("ToolSymbol.name(for: tool.name)"))
   }
