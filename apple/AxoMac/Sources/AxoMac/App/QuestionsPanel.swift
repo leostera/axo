@@ -168,23 +168,26 @@ struct QuestionRow: View {
   let showSession: () -> Void
   let answer: (ElicitationAnswer, [String: String]?, [String: JSONValue]?) -> Void
 
+  static func header(for question: Elicitation) -> (title: String, systemImage: String) {
+    if question.input != nil {
+      return ("Sign in", "key.fill")
+    } else if question.form != nil {
+      return (question.title ?? "Form requested", "list.clipboard")
+    } else if question.url != nil {
+      return (question.title ?? "Open link", "safari")
+    } else if question.askedBy == .computerUse {
+      return ("Before acting on your Mac", "laptopcomputer")
+    } else {
+      return (question.title ?? "The agent asks", "questionmark.bubble")
+    }
+  }
+
   var body: some View {
+    let header = Self.header(for: question)
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
-        Group {
-          if question.input != nil {
-            Label("Sign in", systemImage: "key.fill")
-          } else if question.form != nil {
-            Label(question.title ?? "Form requested", systemImage: "list.clipboard")
-          } else if question.url != nil {
-            Label(question.title ?? "Open link", systemImage: "safari")
-          } else if question.askedBy == .computerUse {
-            Label("Before acting on your Mac", systemImage: "desktopcomputer")
-          } else {
-            Label(question.title ?? "The agent asks", systemImage: "questionmark.bubble")
-          }
-        }
-        .font(.callout.weight(.semibold))
+        Label(header.title, systemImage: header.systemImage)
+          .font(.callout.weight(.semibold))
         Spacer(minLength: 8)
         if answering { ProgressView().controlSize(.small) }
         Button(session, action: showSession)

@@ -60,7 +60,7 @@ struct WatchChatView: View {
       ToolbarItem(placement: .topBarLeading) { WatchMascot().frame(width: 30, height: 20) }
       if !capturing, !handingOff {
         ToolbarItem(placement: .topBarTrailing) {
-          Button("Sessions", systemImage: "list.bullet") { choosingSession = true }
+          Button("Sessions", systemImage: "list.bullet.rectangle") { choosingSession = true }
             .disabled(model.workbench.isSending)
         }
       }

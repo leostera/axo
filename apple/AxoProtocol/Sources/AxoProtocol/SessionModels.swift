@@ -30,6 +30,8 @@ public struct TerminalSession: Decodable, Equatable, Identifiable, Sendable {
   /// Unix timestamp in seconds when the Session was created; absent from older daemons.
   public let createdAt: Int64?
   public let status: TerminalSessionStatus?
+  /// The coding agent running in this Session; absent for older daemons or omitted by wire defaults.
+  public let agent: CodingAgent?
   /// Where the Session works: its Pi and new terminals start here (RFD0038).
   public let folder: String
   public let shells: [TerminalShell]
@@ -51,7 +53,8 @@ public struct TerminalSession: Decodable, Equatable, Identifiable, Sendable {
     emoji: String? = nil,
     lastMessageAt: Int64? = nil,
     createdAt: Int64? = nil,
-    status: TerminalSessionStatus? = nil
+    status: TerminalSessionStatus? = nil,
+    agent: CodingAgent? = nil
   ) {
     self.id = id
     self.piSessionFile = piSessionFile
@@ -62,9 +65,32 @@ public struct TerminalSession: Decodable, Equatable, Identifiable, Sendable {
     self.lastMessageAt = lastMessageAt
     self.createdAt = createdAt
     self.status = status
+    self.agent = agent
     self.folder = folder
     self.shells = shells
     self.layout = layout
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, piSessionFile, piSessionId, name, manualName, emoji, lastMessageAt, createdAt, status,
+      agent, folder, shells, layout
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(SessionID.self, forKey: .id)
+    piSessionFile = try container.decodeIfPresent(String.self, forKey: .piSessionFile)
+    piSessionId = try container.decodeIfPresent(String.self, forKey: .piSessionId)
+    name = try container.decodeIfPresent(String.self, forKey: .name)
+    manualName = try container.decodeIfPresent(String.self, forKey: .manualName)
+    emoji = try container.decodeIfPresent(String.self, forKey: .emoji)
+    lastMessageAt = try container.decodeIfPresent(Int64.self, forKey: .lastMessageAt)
+    createdAt = try container.decodeIfPresent(Int64.self, forKey: .createdAt)
+    status = try container.decodeIfPresent(TerminalSessionStatus.self, forKey: .status)
+    agent = try container.decodeIfPresent(String.self, forKey: .agent).flatMap(CodingAgent.init(rawValue:))
+    folder = try container.decode(String.self, forKey: .folder)
+    shells = try container.decode([TerminalShell].self, forKey: .shells)
+    layout = try container.decodeIfPresent(SessionLayout.self, forKey: .layout)
   }
 }
 

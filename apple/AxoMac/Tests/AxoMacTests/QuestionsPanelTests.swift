@@ -76,4 +76,28 @@ final class QuestionsPanelTests: XCTestCase {
     questions.close()
     XCTAssertFalse(panel.isVisible)
   }
+
+  func testQuestionRowHeaderIconsMatchCrossAppParity() {
+    let computerUse = Elicitation(
+      id: "cu", sessionId: 1, askedBy: .computerUse, message: "Click?", createdAt: 1, expiresAt: 2)
+    let agent = Elicitation(
+      id: "ag", sessionId: 1, askedBy: .agent, message: "Proceed?", createdAt: 1, expiresAt: 2)
+    let input = Elicitation(
+      id: "in", sessionId: 1, kind: .input, askedBy: .computerUse, message: "Fill.",
+      input: InputRequest(app: "Safari", window: "Sign in", origin: nil, fields: [], key: "QQ=="),
+      createdAt: 1, expiresAt: 2)
+    let form = Elicitation(
+      id: "fm", sessionId: 1, kind: .form, askedBy: .agent, message: "Form.",
+      form: .init(requestedSchema: .object([:])), createdAt: 1, expiresAt: 2)
+    let url = Elicitation(
+      id: "ur", sessionId: 1, kind: .url, askedBy: .agent, message: "Open.",
+      url: .init(url: "https://example.com"), createdAt: 1, expiresAt: 2)
+
+    XCTAssertEqual(QuestionRow.header(for: computerUse).title, "Before acting on your Mac")
+    XCTAssertEqual(QuestionRow.header(for: computerUse).systemImage, "laptopcomputer")
+    XCTAssertEqual(QuestionRow.header(for: agent).systemImage, "questionmark.bubble")
+    XCTAssertEqual(QuestionRow.header(for: input).systemImage, "key.fill")
+    XCTAssertEqual(QuestionRow.header(for: form).systemImage, "list.clipboard")
+    XCTAssertEqual(QuestionRow.header(for: url).systemImage, "safari")
+  }
 }
