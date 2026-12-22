@@ -69,7 +69,7 @@ struct RequestsInbox: View {
   @Environment(\.dismiss) private var dismiss
 
   private var questions: [AskedQuestion] {
-    RequestPresentation.pending(phone.pendingQuestions, now: Int64(Date().timeIntervalSince1970 * 1_000))
+    RequestPresentation.pending(phone.pendingQuestions, now: Int64(Date.now.timeIntervalSince1970 * 1_000))
   }
 
   var body: some View {
