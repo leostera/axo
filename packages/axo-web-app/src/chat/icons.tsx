@@ -7,7 +7,7 @@ export type IconName =
   | "database" | "cpu" | "network" | "globe" | "flask" | "shield" | "book" | "rocket" | "star" | "smile"
   | "branch" | "origin" | "northEast" | "history" | "backtrack"
   | "queued" | "grip" | "steer" | "trash"
-  | "chat" | "skill" | "sessions" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
+  | "chat" | "skill" | "sessions" | "eye" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
   | "close" | "terminal" | "code" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown"
   | "micSlash" | "waveform" | "stopFill" | "sparkles" | "closeCircle" | "share" | "question" | "moon" | "signOut" | "plug" | "mail" | "chevronLeft" | "chevronRight" | "calendar" | "folder" | "table" | "contacts" | "presentation" | "checklist" | "video" | "cloud" | "paperclip"
   | "fork" | "archive" | "pin" | "pinFill" | "plus" | "mic" | "camera" | "photo" | "chevronDown" | "restart"
@@ -44,6 +44,7 @@ const paths: Record<IconName, string> = {
   bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4",
   skill: "M12 2 4 6.6v10.8L12 22l8-4.6V6.6L12 2ZM4 6.6l8 4.7 8-4.7M12 11.3V22M4 12l8 4.6 8-4.6",
   sessions: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM7 10h.1m3.9 0h6M7 14h.1m3.9 0h6",
+  eye: "M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Zm10-2.75a2.75 2.75 0 1 0 0 5.5 2.75 2.75 0 0 0 0-5.5Z",
   more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
   menu: "M5 9h14M5 15h14",
   sidebar: "M5 3.5h14a3 3 0 0 1 3 3v11a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3v-11a3 3 0 0 1 3-3ZM9 3.5v17",

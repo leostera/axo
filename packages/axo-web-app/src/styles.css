@@ -437,6 +437,83 @@ button:disabled { cursor: default; }
 .image-viewer-close { position: absolute; top: 16px; right: 16px; }
 .tool-action { padding: 0; border: 0; color: var(--blue); background: none; font-size: 12px; cursor: pointer; }
 .tool-note { margin: 0; color: var(--secondary); font-size: 11px; }
+
+/*
+ * Machine-originated wakeups (`[mcpfs event: ...]`, `[Supervision: ...]`, `[Timer: ...]`,
+ * `[From a local program]`): quiet collapsible 1-line disclosure pills matching `.tool-card`.
+ */
+.system-event-pill {
+  --event-surface: light-dark(#f8f8fa, #141417);
+  --event-header-surface: light-dark(#f3f3f7, #19191d);
+  --event-hover: light-dark(rgba(27, 27, 32, 0.045), rgba(255, 255, 255, 0.055));
+  --event-border: color-mix(in srgb, var(--separator) 84%, transparent);
+  --event-divider: color-mix(in srgb, var(--separator) 68%, transparent);
+  min-width: 0; max-width: 100%; overflow: hidden;
+  border: 1px solid var(--event-border); border-radius: 10px;
+  background: var(--event-surface);
+}
+.system-event-pill:has(+ .system-event-pill) {
+  border-bottom: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+}
+.system-event-pill + .system-event-pill {
+  margin-top: calc(-1 * var(--gap));
+  border-top-left-radius: 0; border-top-right-radius: 0;
+  border-top-color: var(--event-divider);
+}
+.system-event-toggle {
+  display: flex; width: 100%; min-width: 0; min-height: 36px; align-items: center; gap: 6px; padding: 6px 10px;
+  border: 0; color: var(--text); background: transparent; font: inherit; font-size: 12.5px; line-height: 1.35; text-align: left;
+  cursor: pointer; transition: background 120ms ease;
+}
+.system-event-toggle:hover { background: var(--event-hover); }
+.system-event-toggle:focus-visible { outline-offset: -2px; }
+.system-event-open > .system-event-toggle { background: var(--event-header-surface); }
+.system-event-open > .system-event-toggle:hover { background: var(--event-hover); }
+.system-event-toggle > .icon:first-child { flex: none; color: var(--secondary); opacity: 0.85; }
+.system-event-toggle > .icon:last-child { flex: none; margin-left: auto; color: var(--tertiary); transition: color 120ms ease; }
+.system-event-toggle:hover > .icon:last-child { color: var(--secondary); }
+.system-event-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--secondary); }
+.system-event-dot.tone-success { background: var(--green); }
+.system-event-dot.tone-warning { background: var(--orange); }
+.system-event-dot.tone-error { background: var(--red); }
+.system-event-title {
+  min-width: 0; max-width: 65%; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-weight: 500; letter-spacing: -0.005em;
+}
+.system-event-title-solo { max-width: 100%; flex: 1 1 auto; }
+.system-event-open .system-event-title { color: var(--secondary); }
+.system-event-sep { flex: none; color: var(--tertiary); }
+.system-event-detail {
+  min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--secondary); font-size: 11.5px;
+}
+.system-event-body {
+  display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 11px;
+  border-top: 1px solid var(--event-divider);
+}
+.system-event-meta {
+  display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0;
+}
+.system-event-meta-item { display: inline-flex; min-width: 0; align-items: center; gap: 5px; font-size: 11.5px; }
+.system-event-meta-item dt { color: var(--tertiary); font-weight: 500; }
+.system-event-meta-item dd { margin: 0; color: var(--secondary); overflow-wrap: anywhere; }
+.system-event-meta-item dd.mono { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.system-event-prose { min-width: 0; }
+.system-event-prose .markdown { gap: 8px; font-size: 13px; line-height: 1.48; color: var(--text); }
+.system-event-prose .md-code { padding: 8px 10px; border-radius: 8px; }
+.system-event-prose .md-code code { font-size: 11.5px; }
+.system-event-json {
+  max-height: 320px; margin: 0; overflow: auto; padding: 10px 12px; border-radius: 8px;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+}
+.system-event-footer { display: flex; align-items: center; gap: 10px; }
+.system-event-note { color: var(--tertiary); font-size: 11px; }
+.system-event-copy {
+  display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 2px 6px;
+  border: 0; border-radius: 6px; color: var(--secondary); background: transparent; font-size: 11.5px;
+}
+.system-event-copy:hover { color: var(--text); background: var(--fill); }
 .sheet.output-sheet { display: flex; width: min(960px, 100%); height: calc(100% - 40px); flex-direction: column; }
 .output-sheet-note { display: flex; gap: 12px; margin: 0 0 8px; color: var(--secondary); font-size: 12px; }
 .output-sheet-what { min-width: 0; flex: 1; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
@@ -1012,6 +1089,11 @@ button.grouped-row:hover { background: var(--fill); }
   .tool-input, .tool-output { font-size: 11px; }
   .tool-action, .tool-note { font-size: 11px; }
   .tool-badge.failed { width: 15px; height: 15px; }
+  .system-event-toggle { min-height: 30px; gap: 7px; padding: 5px 11px; font-size: 12.5px; }
+  .system-event-detail { font-size: 11.5px; }
+  .system-event-body { gap: 8px; padding: 9px 11px 10px; }
+  .system-event-json { font-size: 11px; }
+  .system-event-prose .markdown { font-size: 12.5px; }
   .elicitation-message { font-size: 13.5px; }
   .elicitation-actions { gap: 6px; }
   .elicitation-button { min-width: 52px; height: 26px; padding: 0 12px; font-size: 12px; }

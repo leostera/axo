@@ -86,6 +86,8 @@ export interface ChatMessage {
   readonly files?: ChatFile[];
   /** Also true for a remote image omitted from the display payload. */
   readonly hasAttachments?: boolean;
+  /** Optional structured origin recorded on machine-originated turns (e.g. mcpfs, supervision, timer). */
+  readonly origin?: string;
 }
 
 export type QuestionKind = "confirm" | "input" | "select" | "editor" | "custom";
@@ -439,6 +441,7 @@ export class ChatTranscript {
         timestamp, tool, images: piece.images,
         ...(piece.files?.length ? { files: piece.files } : {}),
         ...(piece.hasAttachments ? { hasAttachments: true } : {}),
+        ...(piece.origin ? { origin: piece.origin } : {}),
       }));
     });
     if (role === "assistant") {
@@ -534,6 +537,7 @@ interface Piece {
   images: ChatImage[];
   files?: ChatFile[];
   hasAttachments?: boolean;
+  origin?: string;
 }
 
 /** A reply's piece, by the stamp Pi gave the reply and the piece's place in it. */
@@ -573,10 +577,12 @@ function pieces(message: Record<string, unknown>, role: string): Piece[] {
     if (!text && !images.length && !files.length) return [];
     // Includes attachment markers stripped from the visible text and image data omitted in transit.
     const hasAttachments = source !== text || (Array.isArray(content) && content.some(block => asObject(block)?.type === "image"));
+    const origin = typeof message.origin === "string" && message.origin.trim() ? message.origin.trim() : undefined;
     return [{
       role: "user", text: prompt, tool: null, images,
       ...(skill ? { skill: { name: skill.name, instructions: skill.instructions } } : {}),
       ...(files.length ? { files } : {}), ...(hasAttachments ? { hasAttachments } : {}),
+      ...(origin ? { origin } : {}),
     }];
   }
   if (role !== "assistant") return [];

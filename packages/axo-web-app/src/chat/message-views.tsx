@@ -6,6 +6,8 @@ import { pendingLabel } from "./pi-controls.ts";
 import { BranchMessage } from "./branches.tsx";
 import { Icon } from "./icons.tsx";
 import { highlight } from "./highlight.ts";
+import { SystemEventPill } from "./system-event-pill.tsx";
+import { parseSystemEventMessage } from "./system-events.ts";
 import { ToolCard } from "./tool-views.tsx";
 import { isVoiceMessage, VoiceMessage } from "./voice-playback.tsx";
 import { WidgetFrame } from "./widget-frame.tsx";
@@ -208,11 +210,27 @@ export const MessageView = memo(function MessageView({ message, working, live = 
   // render at all as it grows.
   noteRender(live || revealed !== null ? "Growing" : "Message");
   const entering = enter ? " message-enter" : "";
+  const systemEvent = useMemo(
+    () => (message.role === "user" && !message.skill
+      ? parseSystemEventMessage(message.text, { origin: message.origin })
+      : null),
+    [message.role, message.skill, message.text, message.origin],
+  );
   const text = (thinking: boolean) => revealed !== null
     ? <RevealedMarkdown text={message.text.slice(0, revealed)} thinking={thinking} fade={fade} />
     : <Markdown blocks={message.blocks} thinking={thinking} />;
   switch (message.role) {
     case "user":
+      if (systemEvent) {
+        return (
+          <SystemEventPill
+            event={systemEvent}
+            message={message}
+            enter={enter}
+            renderMarkdown={body => <Markdown blocks={parseMarkdown(body)} />}
+          />
+        );
+      }
       return (
         <BranchMessage message={message} className={`message user-message${entering}`}
           controls={<CopyButton text={message.text} />}

@@ -1,0 +1,177 @@
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { highlight } from "./highlight.ts";
+import { Icon } from "./icons.tsx";
+import type { SystemEvent } from "./system-events.ts";
+import { HoldRow } from "./tool-views.tsx";
+import type { ChatMessage } from "./transcript.ts";
+import { isVoiceMessage, VoiceMessage } from "./voice-playback.tsx";
+
+/**
+ * Quiet, collapsible 1-line disclosure pill for machine-originated user turns
+ * (`[mcpfs event: ...]`, `[Supervision: ...]`, `[Timer: ...]`, `[From a local program]`).
+ *
+ * Defaults to collapsed so the human transcript stays whisper-quiet while preserving the
+ * full structured message and JSON payload one click away.
+ */
+export function SystemEventPill({ event, message, enter = false, renderMarkdown }: {
+  event: SystemEvent;
+  message: ChatMessage;
+  enter?: boolean;
+  renderMarkdown: (text: string) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const holdRow = useContext(HoldRow);
+  const card = useRef<HTMLDivElement>(null);
+
+  const toggle = () => {
+    if (card.current) holdRow(card.current);
+    setOpen(prev => !prev);
+  };
+
+  const fullSummary = event.detail ? `${event.title} — ${event.detail}` : event.title;
+  const hasDetail = Boolean(event.detail);
+
+  return (
+    <div
+      ref={card}
+      className={`system-event-pill system-event-${event.kind}${open ? " system-event-open" : ""}${enter ? " message-enter" : ""}`}
+      data-testid="system-event-pill"
+      data-event-kind={event.kind}
+      data-record={message.at?.cursor}
+    >
+      <button
+        type="button"
+        className="system-event-toggle"
+        aria-expanded={open}
+        aria-label={fullSummary}
+        onClick={toggle}
+        data-testid="system-event-toggle"
+      >
+        <Icon name={event.icon} size={14} />
+        {event.tone !== "neutral" ? (
+          <span className={`system-event-dot tone-${event.tone}`} aria-hidden="true" />
+        ) : null}
+        <span
+          className={hasDetail ? "system-event-title" : "system-event-title system-event-title-solo"}
+          data-testid="system-event-title"
+          title={event.title}
+        >
+          {event.title}
+        </span>
+        {event.detail ? (
+          <>
+            <span className="system-event-sep" aria-hidden="true">—</span>
+            <span className="system-event-detail" data-testid="system-event-detail" title={event.detail}>
+              {event.detail}
+            </span>
+          </>
+        ) : null}
+        <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
+      </button>
+      {open ? (
+        <SystemEventBody event={event} message={message} renderMarkdown={renderMarkdown} />
+      ) : null}
+    </div>
+  );
+}
+
+function SystemEventBody({ event, message, renderMarkdown }: {
+  event: SystemEvent;
+  message: ChatMessage;
+  renderMarkdown: (text: string) => ReactNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  const jsonTokens = useMemo(
+    () => (event.jsonText ? highlight(event.jsonText, "json") : null),
+    [event.jsonText],
+  );
+  const renderedBody = useMemo(
+    () => (event.bodyText ? renderMarkdown(event.bodyText) : null),
+    [event.bodyText, renderMarkdown],
+  );
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
+  const copyRaw = () => {
+    void navigator.clipboard?.writeText(event.rawText).then(() => setCopied(true), () => {});
+  };
+
+  const hasTimestampMeta = event.metadata.some(item => item.label === "Timestamp");
+  const recordedTime = !hasTimestampMeta && message.timestamp
+    ? new Date(message.timestamp).toLocaleString()
+    : null;
+
+  return (
+    <div className="system-event-body" data-testid="system-event-body">
+      {(event.metadata.length > 0 || recordedTime) ? (
+        <dl className="system-event-meta">
+          {event.metadata.map((item, index) => (
+            <div key={`${item.label}:${index}`} className="system-event-meta-item">
+              <dt>{item.label}</dt>
+              <dd className={item.mono ? "mono" : undefined}>{item.value}</dd>
+            </div>
+          ))}
+          {recordedTime ? (
+            <div className="system-event-meta-item">
+              <dt>Time</dt>
+              <dd>{recordedTime}</dd>
+            </div>
+          ) : null}
+        </dl>
+      ) : null}
+
+      {renderedBody ? (
+        <div className="system-event-prose">{renderedBody}</div>
+      ) : null}
+
+      {jsonTokens ? (
+        <pre className="system-event-json" aria-label="Event payload" data-testid="system-event-json">
+          <code>
+            {jsonTokens.map((token, at) => (
+              token.kind === "plain"
+                ? token.text
+                : <span key={at} className={`tok-${token.kind}`}>{token.text}</span>
+            ))}
+          </code>
+        </pre>
+      ) : null}
+
+      {message.images.length ? (
+        <div className="message-images">
+          {message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}
+        </div>
+      ) : null}
+
+      {message.files?.length ? (
+        <div className="pending-files">
+          {message.files.map((file, index) => isVoiceMessage(file) ? (
+            <VoiceMessage key={file.hex + index} hex={file.hex} size={file.size} />
+          ) : (
+            <a key={file.hex + index} className="pending-file" href={`/api/v1/account/assets/${file.hex}`} download={file.name} title={`${file.mimeType} · ${file.size}`}>
+              <Icon name="paperclip" size={13} />{file.name}
+            </a>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="system-event-footer">
+        {event.wrappedByLocalProgram ? (
+          <span className="system-event-note">Delivered via local program</span>
+        ) : null}
+        <button
+          type="button"
+          className="system-event-copy"
+          onClick={copyRaw}
+          aria-label={copied ? "Copied raw event" : "Copy raw event"}
+        >
+          <Icon name={copied ? "check" : "copy"} size={13} />
+          <span>{copied ? "Copied" : "Copy raw"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}

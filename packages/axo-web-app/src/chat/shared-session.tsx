@@ -4,6 +4,7 @@ import { Markdown, Redactable, ShowRedactionMarkers } from "./message-views.tsx"
 import { sharedSnapshotSchema, type Attachment, type SharedSnapshot, type WebviewDetails } from "@axo/protocol";
 import { WidgetFrame } from "./widget-frame.tsx";
 import { Icon, toolIcon } from "./icons.tsx";
+import { parseSystemEventMessage, type SystemEvent } from "./system-events.ts";
 import type { ToolActivity } from "./transcript.ts";
 import "./shared-session.css";
 
@@ -69,6 +70,7 @@ interface Step {
 
 type Turn =
   | { kind: "widget"; key: string; page: WebviewDetails; media: MediaItem[] }
+  | { kind: "systemEvent"; key: string; event: SystemEvent; blocks: MarkdownBlock[]; timestamp: number | null; media: MediaItem[] }
   | { kind: "user" | "assistant" | "thinking"; key: string; blocks: MarkdownBlock[]; timestamp: number | null; media: MediaItem[] }
   | { kind: "steps"; key: string; tools: Step[] };
 
@@ -112,6 +114,13 @@ function turnsOf(messages: readonly SharedMessage[], shareId: string): Turn[] {
       const step = { key, tool, media };
       if (last?.kind === "steps") last.tools.push(step);
       else turns.push({ kind: "steps", key, tools: [step] });
+    } else if (role === "user") {
+      const event = parseSystemEventMessage(text);
+      if (event) {
+        turns.push({ kind: "systemEvent", key, event, blocks: event.bodyText ? parseMarkdown(event.bodyText) : [], timestamp, media });
+      } else {
+        turns.push({ kind: role, key, blocks: parseMarkdown(text), timestamp, media });
+      }
     } else {
       turns.push({ kind: role, key, blocks: parseMarkdown(text), timestamp, media });
     }
@@ -302,6 +311,36 @@ function Header({ snapshot, turns }: { snapshot: SharedSnapshot; turns: Turn[] }
 
 function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName: string; shareId: string }) {
   switch (turn.kind) {
+    case "systemEvent":
+      return (
+        <div className="share-turn share-steps-turn">
+          <details className="share-system-event">
+            <summary>
+              <Icon name="chevronRight" size={14} />
+              <span className="share-tool-icon"><Icon name={turn.event.icon} size={14} /></span>
+              {turn.event.tone !== "neutral" ? <span className={`system-event-dot tone-${turn.event.tone}`} aria-hidden="true" /> : null}
+              <span className="share-tool-name">{turn.event.title}</span>
+              {turn.event.detail ? <span className="share-tool-summary">{turn.event.detail}</span> : null}
+              <span className="share-tool-meta"><Time at={turn.timestamp} /></span>
+            </summary>
+            <div className="share-tool-body">
+              {turn.event.metadata.length ? (
+                <dl className="system-event-meta">
+                  {turn.event.metadata.map((item, index) => (
+                    <div key={`${item.label}:${index}`} className="system-event-meta-item">
+                      <dt>{item.label}</dt>
+                      <dd className={item.mono ? "mono" : undefined}><Redactable text={item.value} /></dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : null}
+              {turn.blocks.length ? <Markdown blocks={turn.blocks} /> : null}
+              {turn.event.jsonText ? <pre className="share-pre"><Redactable text={turn.event.jsonText} /></pre> : null}
+              <SharedMedia media={turn.media} />
+            </div>
+          </details>
+        </div>
+      );
     case "user":
       return (
         <article className="share-turn share-user">

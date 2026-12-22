@@ -82,17 +82,18 @@
 .share-assistant .md-table th, .share-assistant .md-table td { padding: 8px 18px 8px 0; }
 
 /* Tool calls: one quiet line each, the details a click away. */
-.share-steps, .share-steps-list { border: 0.5px solid var(--separator); border-radius: 12px; background: var(--bg); }
-.share-steps-list { overflow: hidden; }
+.share-steps, .share-steps-list, .share-system-event { border: 0.5px solid var(--separator); border-radius: 12px; background: var(--bg); }
+.share-steps-list, .share-system-event { overflow: hidden; }
 .share-steps > .share-steps-list { border: 0; border-top: 0.5px solid var(--separator); border-radius: 0 0 12px 12px; }
-.share-steps summary, .share-tool summary {
+.share-steps summary, .share-tool summary, .share-system-event summary {
   display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px;
   list-style: none; cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;
 }
-.share-steps summary::-webkit-details-marker, .share-tool summary::-webkit-details-marker { display: none; }
-.share-steps summary > .icon, .share-tool summary > .icon { flex: none; color: var(--tertiary); transition: transform 0.15s var(--spring); }
-.share-steps[open] > summary > .icon, .share-tool[open] > summary > .icon { transform: rotate(90deg); }
-.share-steps summary:hover, .share-tool summary:hover { background: var(--fill); }
+.share-steps summary::-webkit-details-marker, .share-tool summary::-webkit-details-marker, .share-system-event summary::-webkit-details-marker { display: none; }
+.share-steps summary > .icon, .share-tool summary > .icon, .share-system-event summary > .icon { flex: none; color: var(--tertiary); transition: transform 0.15s var(--spring); }
+.share-steps[open] > summary > .icon, .share-tool[open] > summary > .icon, .share-system-event[open] > summary > .icon { transform: rotate(90deg); }
+.share-steps summary:hover, .share-tool summary:hover, .share-system-event summary:hover { background: var(--fill); }
+.share-system-event summary { font-size: 13px; }
 .share-steps > summary { border-radius: 12px; font-size: 14px; }
 .share-steps[open] > summary { border-radius: 12px 12px 0 0; }
 .share-steps-title { flex: none; font-weight: 600; }
