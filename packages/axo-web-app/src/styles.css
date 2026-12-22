@@ -355,47 +355,81 @@ button:disabled { cursor: default; }
 .tool-heading { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; }
 .tool-name { flex: none; }
 .tool-heading .tool-name { flex: 1; }
-.tool-badge.done { display: block; color: var(--green); }
-.tool-badge.failed { display: grid; width: 18px; height: 18px; place-items: center; border-radius: 50%; color: #fff; background: var(--red); }
+.tool-badge.done { display: inline-flex; align-items: center; justify-content: center; color: var(--green); opacity: 0.9; }
+.tool-badge.failed { display: grid; width: 15px; height: 15px; place-items: center; border-radius: 50%; color: #fff; background: var(--red); }
 .diff-add { color: var(--green); }
 .diff-remove { color: var(--red); }
 
 /*
- * A tool the agent used is a row; tools used one after another are one block, its rows joined
- * (the column's gap closed up), headed by what they did together.
+ * A tool the agent used is a row; tools used one after another are one collapsible block, its rows
+ * joined seamlessly (the column's gap closed up) with uniform hairline dividers.
  */
 .tool-card:not(.elicitation-card) {
-  min-width: 0; max-width: 100%; gap: 0; padding: 0; border-radius: 0; border-color: color-mix(in srgb, var(--tint) 18%, transparent);
-  background: color-mix(in srgb, var(--tint) 8%, transparent);
+  --tool-surface: light-dark(#f8f8fa, #141417);
+  --tool-header-surface: light-dark(#f3f3f7, #19191d);
+  --tool-hover: light-dark(rgba(27, 27, 32, 0.045), rgba(255, 255, 255, 0.055));
+  --tool-border: color-mix(in srgb, var(--separator) 84%, transparent);
+  --tool-divider: color-mix(in srgb, var(--separator) 68%, transparent);
+  min-width: 0; max-width: 100%; gap: 0; padding: 0; overflow: hidden;
+  border: 1px solid var(--tool-border); border-radius: 0;
+  background: var(--tool-surface);
 }
-.tool-card.tool-first, .tool-card.tool-alone { border-top-left-radius: 9px; border-top-right-radius: 9px; }
-.tool-card.tool-last, .tool-card.tool-alone { border-bottom-left-radius: 9px; border-bottom-right-radius: 9px; }
+.tool-card.tool-first, .tool-card.tool-alone { border-top-left-radius: 10px; border-top-right-radius: 10px; }
+.tool-card.tool-last, .tool-card.tool-alone { border-bottom-left-radius: 10px; border-bottom-right-radius: 10px; }
+.tool-card:not(.tool-last):not(.tool-alone):not(.elicitation-card) { border-bottom: 0; }
 .tool-card:not(.tool-first):not(.tool-alone):not(.elicitation-card) { margin-top: calc(-1 * var(--gap)); border-top: 0; }
-.tool-card:not(.tool-first):not(.tool-alone):not(.elicitation-card) .tool-row { border-top: 0.5px solid color-mix(in srgb, var(--tint) 32%, transparent); }
-.tool-group-heading { display: flex; min-width: 0; padding: 10px 14px 2px; }
-.tool-group-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--secondary); font-size: 12px; font-weight: 600; }
+.tool-card:not(.tool-first):not(.tool-alone):not(.elicitation-card) > .tool-row { border-top: 1px solid var(--tool-divider); }
+.tool-group-toggle,
 .tool-row {
-  display: flex; width: 100%; min-width: 0; min-height: 36px; align-items: center; gap: 8px; padding: 8px 14px;
-  border: 0; color: var(--text); background: none; font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+  display: flex; width: 100%; min-width: 0; min-height: 38px; align-items: center; gap: 9px; padding: 8px 13px;
+  border: 0; color: var(--text); background: transparent; font: inherit; font-size: 13px; line-height: 1.35; text-align: left;
+  cursor: pointer; transition: background 120ms ease;
 }
-.tool-row > .icon { flex: none; color: var(--secondary); }
-.tool-row .tool-name { min-width: 0; max-width: 65%; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.tool-identifier { overflow-wrap: anywhere; color: var(--secondary); font-size: 11px; }
-.tool-preview { min-width: 0; flex: 1; overflow: hidden; color: var(--secondary); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.tool-status { display: flex; flex: none; align-items: center; }
-.tool-failed .tool-name { color: var(--red); }
-.tool-glance { display: flex; flex-direction: column; gap: 4px; padding: 0 14px 10px 38px; }
+.tool-group-toggle:hover,
+.tool-row:hover { background: var(--tool-hover); }
+.tool-group-toggle:focus-visible,
+.tool-row:focus-visible { outline-offset: -2px; }
+.tool-group-expanded > .tool-group-toggle { background: var(--tool-header-surface); }
+.tool-group-expanded > .tool-group-toggle:hover { background: var(--tool-hover); }
+.tool-group-toggle + .tool-row { border-top: 1px solid var(--tool-divider); }
+.tool-group-toggle > .icon:first-child,
+.tool-row > .icon:first-child { flex: none; color: var(--secondary); opacity: 0.85; }
+.tool-group-toggle > .icon:last-child,
+.tool-row > .icon:last-child { flex: none; color: var(--tertiary); transition: color 120ms ease; }
+.tool-group-toggle:hover > .icon:last-child,
+.tool-row:hover > .icon:last-child { color: var(--secondary); }
+.tool-group-title {
+  min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-size: 13px; font-weight: 500; letter-spacing: -0.005em;
+}
+.tool-group-expanded .tool-group-title { color: var(--secondary); }
+.tool-row .tool-name {
+  min-width: 0; max-width: 65%; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 500; letter-spacing: -0.005em;
+}
+.tool-identifier { overflow-wrap: anywhere; color: var(--tertiary); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.tool-preview {
+  min-width: 0; flex: 1; overflow: hidden; color: var(--secondary);
+  font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap;
+}
+.tool-status { display: flex; min-width: 15px; flex: none; align-items: center; justify-content: center; }
+.tool-status .spinner { width: 13px; height: 13px; border-width: 1.5px; }
+.tool-failed .tool-name,
+.tool-failed > .tool-group-toggle .tool-group-title { color: var(--red); }
+.tool-glance { display: flex; flex-direction: column; gap: 4px; padding: 0 13px 10px 37px; }
 .tool-input-preview { margin: 0; color: var(--secondary); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-last-line { overflow: hidden; color: var(--text); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.tool-body { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 12px; }
+.tool-body { display: flex; flex-direction: column; gap: 8px; padding: 2px 13px 12px; }
 .tool-input, .tool-output {
   max-height: 320px; margin: 0; overflow: auto; padding: 10px 12px; border-radius: 8px;
   font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
-  background: color-mix(in srgb, var(--text) 5%, transparent);
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
 }
 .tool-output { color: var(--secondary); }
 .tool-actions { display: flex; align-items: center; gap: 12px; }
-.tool-images { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 14px 12px 38px; }
+.tool-images { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 13px 12px 37px; }
+.tool-group-images { display: flex; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--tool-divider); padding: 10px 13px; }
+.tool-group-images .tool-images { display: contents; }
 .tool-image { padding: 0; border: 0.5px solid var(--separator); border-radius: 8px; overflow: hidden; background: none; cursor: zoom-in; }
 .tool-image img { display: block; max-width: min(100%, 360px); max-height: 240px; object-fit: contain; }
 .image-viewer { padding: 32px; cursor: zoom-out; }
@@ -967,16 +1001,17 @@ button.grouped-row:hover { background: var(--fill); }
   .tool-card.elicitation-card { gap: 6px; padding: 9px 11px; border-radius: 10px; }
   .tool-heading { gap: 6px; font-size: 12px; }
   .tool-heading .icon { width: 15px; height: 15px; }
-  .tool-row { min-height: 30px; gap: 6px; padding: 6px 11px; font-size: 12px; }
+  .tool-group-toggle,
+  .tool-row { min-height: 34px; gap: 8px; padding: 7px 12px; font-size: 12.5px; }
+  .tool-group-title { font-size: 12.5px; }
   .tool-preview, .tool-input-preview, .tool-last-line { font-size: 11.5px; }
-  .tool-group-heading { padding: 8px 11px 0; }
-  .tool-group-title { font-size: 11px; }
-  .tool-glance { padding: 0 11px 8px 32px; }
-  .tool-images { padding: 0 11px 10px 32px; }
-  .tool-body { padding: 0 11px 10px; }
-  .tool-input, .tool-output { font-size: 10.5px; }
-  .tool-action, .tool-note { font-size: 10.5px; }
-  .tool-badge.failed { width: 16px; height: 16px; }
+  .tool-glance { padding: 0 12px 9px 35px; }
+  .tool-images { padding: 0 12px 10px 35px; }
+  .tool-group-images { padding: 9px 12px; }
+  .tool-body { padding: 2px 12px 11px; }
+  .tool-input, .tool-output { font-size: 11px; }
+  .tool-action, .tool-note { font-size: 11px; }
+  .tool-badge.failed { width: 15px; height: 15px; }
   .elicitation-message { font-size: 13.5px; }
   .elicitation-actions { gap: 6px; }
   .elicitation-button { min-width: 52px; height: 26px; padding: 0 12px; font-size: 12px; }

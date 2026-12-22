@@ -73,7 +73,7 @@ const paths: Record<IconName, string> = {
   pencil: "M4 20h4L19 9l-4-4L4 16v4Zm9-13 4 4M13 20h7",
   doc: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Zm0 0v5h5M9 13h6m-6 4h6",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm5-2 5 5",
-  wrench: "M14.7 6.3a4 4 0 0 0 5 5l-9.4 9.4a2.1 2.1 0 0 1-3-3l9.4-9.4a4 4 0 0 0-2-2Zm0 0L18 3l3 3-3.3 3.3",
+  wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z",
   warning: "M12 4 2.5 20h19L12 4Zm0 6v4m0 3v.5",
   pair: "M12 3v12m-4-4 4 4 4-4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",
   micSlash: "M15 9.3V6a3 3 0 0 0-5.7-1.3M9 9v3a3 3 0 0 0 4.6 2.5M18 11a6 6 0 0 1-1 3.3M6 11a6 6 0 0 0 9.5 4.9M12 17v4m-3 0h6M4 4l16 16",
@@ -115,7 +115,29 @@ const toolIcons: Record<ToolKind, IconName> = {
 };
 
 export function toolIcon(tool: Pick<ToolActivity, "name" | "kind">): IconName {
-  return tool.name === "codemode" || tool.name === "mcpScript" ? "code" : toolIcons[tool.kind];
+  const raw = tool.name.replace(/^functions\./, "");
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(raw);
+  const server = (mcp?.[1] ?? "").toLowerCase();
+  const base = (mcp?.[2] ?? raw).toLowerCase();
+  const target = mcp && server !== "axo" ? `${server}_${base}` : base;
+
+  if (base === "codemode" || base === "mcpscript" || base === "exec") return "code";
+  if (base === "bash" || base === "shell" || base === "exec_command" || base === "shell_command"
+    || base === "terminal" || base.startsWith("terminals_") || base.includes("terminal") || base.includes("shell")) return "terminal";
+  if (base === "edit") return "pencil";
+  if (base === "agents_create" || base === "start_agent" || base === "agents_wake") return "compose";
+  if (base === "agents_prompt") return "chat";
+  if (base.startsWith("agents_") || base.startsWith("sessions_")) return "sessions";
+  if (base.startsWith("projects_") || target.includes("project")) return "folder";
+  if (base.startsWith("apps_") || base === "computer_list_apps" || base.endsWith("_apps")) return "apps";
+  if (base.startsWith("hosts_")) return "desktop";
+  if (base.startsWith("windows_") || base.startsWith("computer_") || base.startsWith("screen_") || base.startsWith("screenshot")) return "laptop";
+  if (base.startsWith("elicitation_")) return "question";
+  if (base.startsWith("timers_") || base.startsWith("schedule_")) return "history";
+  if (target.includes("clankmail") || /(?:^|_)(?:e?mail)(?:_|$)/.test(target)) return "mail";
+  if (base === "search" || base === "grep" || base === "find" || base === "ls" || base.endsWith("_search")) return "search";
+  if (base === "read" || base === "write" || base.startsWith("files_")) return "doc";
+  return toolIcons[tool.kind];
 }
 
 /** Drawn filled, as their ".fill" SF Symbols are. */

@@ -146,6 +146,18 @@ test("tools are rows in a block: a running one shows what it runs, and any opens
     await page.getByRole("dialog", { name: "Picture from read" }).waitFor();
     await page.keyboard.press("Escape");
     await page.getByRole("dialog", { name: "Picture from read" }).waitFor({ state: "detached" });
+
+    // Toggling a completed multi-tool group preserves the header's scroll anchor via HoldRow.
+    const pictureToggle = page.getByTestId("tool-group-toggle").last();
+    assert.equal(await pictureToggle.getAttribute("aria-expanded"), "false");
+    const toggleBefore = (await pictureToggle.boundingBox()).y;
+    await pictureToggle.click();
+    await sleep(100);
+    assert.equal(await pictureToggle.getAttribute("aria-expanded"), "true");
+    assert.ok(Math.abs((await pictureToggle.boundingBox()).y - toggleBefore) < 1, "group toggle holds its vertical position");
+    await pictureToggle.click();
+    await sleep(100);
+    assert.equal(await pictureToggle.getAttribute("aria-expanded"), "false");
     assert.deepEqual(errors, []);
   } finally {
     await app?.close();

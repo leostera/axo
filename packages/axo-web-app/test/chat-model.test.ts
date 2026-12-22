@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { AxoRpcError, type AccountEvents, type ClientRecord, type ClientSession, type OpenRequest } from "@axo/app";
 import { inlineSpans, parseMarkdown } from "../src/chat/markdown.ts";
 import { attachmentsIn, canAnswerQuestionHere, ChatTranscript, toolInput, type ToolActivity } from "../src/chat/transcript.ts";
-import { toolGroupTitle } from "../src/chat/tool-groups.ts";
+import { toolGroupTitle, toolPreview } from "../src/chat/tool-groups.ts";
 import { toolLabel, toolSummary } from "../src/chat/tool-labels.ts";
 import { hostFamily, hostIcon } from "../src/chat/host-model.ts";
 import { ConversationFeed } from "../src/chat/feed.ts";
@@ -3333,14 +3333,82 @@ test("tools used one after another are a block, headed by what they did", () => 
     said(3, "assistant", [{ type: "text", text: "Now one more." }, { type: "toolCall", id: "c", name: "bash", arguments: { command: "pwd" } }]),
   ]);
   const feed = feedOf(transcript);
-  const places = feed.items.map(item => item.row.kind === "message" ? item.row.group : null);
+  const places = feed.items.map(item => item.row.kind === "message" && item.row.group
+    ? {
+      first: item.row.group.first,
+      last: item.row.group.last,
+      count: item.row.group.count,
+      title: item.row.group.title,
+      status: item.row.group.status,
+      expanded: item.row.group.expanded,
+    }
+    : null);
   assert.deepEqual(places, [
     null, null,
-    { first: true, last: false, title: "Read a file, ran a command" },
-    { first: false, last: true, title: null },
+    { first: true, last: false, count: 2, title: "Read a file, ran a command", status: "completed", expanded: false },
+    { first: false, last: true, count: 2, title: null, status: "completed", expanded: false },
     null,
-    { first: true, last: true, title: null },
+    { first: true, last: true, count: 1, title: null, status: "completed", expanded: true },
   ]);
+
+  // Toggling a multi-tool block updates only that block's rows, keeping unrelated rows untouched.
+  let unrelatedRenders = 0;
+  let firstRenders = 0;
+  let secondRenders = 0;
+  feed.items[0]!.subscribe(() => { unrelatedRenders += 1; });
+  feed.items[2]!.subscribe(() => { firstRenders += 1; });
+  feed.items[3]!.subscribe(() => { secondRenders += 1; });
+  const groupId = feed.items[2]!.row.kind === "message" ? feed.items[2]!.row.group!.id : "";
+  feed.toggleToolGroup(groupId);
+  assert.equal(unrelatedRenders, 0);
+  assert.equal(firstRenders, 1);
+  assert.equal(secondRenders, 1);
+  assert.equal(feed.items[2]!.row.kind === "message" && feed.items[2]!.row.group?.expanded, true);
+  assert.equal(feed.items[3]!.row.kind === "message" && feed.items[3]!.row.group?.expanded, true);
+
+  // Running or failed multi-tool blocks stay expanded by default so active/failed work is visible.
+  const activeTranscript = transcriptOf([
+    said(1, "assistant", [
+      { type: "toolCall", id: "r1", name: "projects_list", arguments: {} },
+      { type: "toolCall", id: "r2", name: "agents_create", arguments: { title: "Polish UI" } },
+    ]),
+    said(2, "toolResult", [{ type: "text", text: "ok" }], { toolCallId: "r1" }),
+  ]);
+  activeTranscript.settle(true);
+  const activeFeed = feedOf(activeTranscript);
+  assert.equal(activeFeed.items[0]!.row.kind === "message" && activeFeed.items[0]!.row.group?.status, "running");
+  assert.equal(activeFeed.items[0]!.row.kind === "message" && activeFeed.items[0]!.row.group?.expanded, true);
+  // Once settled without user override, completed groups fold back down.
+  activeTranscript.append([
+    said(3, "toolResult", [{ type: "text", text: "started" }], { toolCallId: "r2" }),
+  ]);
+  activeTranscript.settle(false);
+  activeFeed.update(activeTranscript, []);
+  assert.equal(activeFeed.items[0]!.row.kind === "message" && activeFeed.items[0]!.row.group?.status, "completed");
+  assert.equal(activeFeed.items[0]!.row.kind === "message" && activeFeed.items[0]!.row.group?.expanded, false);
+
+  // Failed multi-tool blocks also stay expanded by default.
+  const failedTranscript = transcriptOf([
+    said(1, "assistant", [
+      { type: "toolCall", id: "f1", name: "projects_list", arguments: {} },
+      { type: "toolCall", id: "f2", name: "agents_create", arguments: { title: "Broken" } },
+    ]),
+    said(2, "toolResult", [{ type: "text", text: "ok" }], { toolCallId: "f1" }),
+    said(3, "toolResult", [{ type: "text", text: "boom" }], { toolCallId: "f2", isError: true }),
+  ]);
+  const failedFeed = feedOf(failedTranscript);
+  assert.equal(failedFeed.items[0]!.row.kind === "message" && failedFeed.items[0]!.row.group?.status, "failed");
+  assert.equal(failedFeed.items[0]!.row.kind === "message" && failedFeed.items[0]!.row.group?.expanded, true);
+
+  // toolPreview extracts concise human previews from JSON arguments while skipping bare UUIDs.
+  const withArgs = (name: string, args: Record<string, unknown>): ToolActivity => ({
+    callId: name, name, kind: "generic", subtitle: null, command: null, status: "completed", output: "", outputTruncated: false,
+    input: { kind: "args", text: JSON.stringify(args) },
+  });
+  assert.equal(toolPreview(withArgs("agents_create", { title: "Polish Web Tool Groups", host: "macbook" })), "Polish Web Tool Groups");
+  assert.equal(toolPreview(withArgs("apps_tools_call", { app: "github", tool: "list_prs" })), "github · list_prs");
+  assert.equal(toolPreview(withArgs("projects_get", { projectId: "217f86a4-b000-4a95-98f1-17cea59c6d29" })), "");
+  assert.equal(toolPreview(withArgs("agents_prompt", { agent: "cloudflare_macbook_pro:9de4ba07-c886-45d8-b515-2daae7f5a293", message: "Check screenshots" })), "Check screenshots");
 });
 
 test("mark all read: every chat is seen, and one active after now stays marked at its activity", () => {

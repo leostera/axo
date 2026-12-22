@@ -38,6 +38,7 @@ export class ConversationFeed {
   private onScreen = false;
   private instant = false;
   private readonly reveal = new RevealState();
+  private readonly toolGroupOverrides = new Map<string, boolean>();
   private revealing: FeedItem[] = [];
   private heldCount = 0;
   private clock: ReturnType<typeof setTimeout> | null = null;
@@ -170,6 +171,7 @@ export class ConversationFeed {
     this.revealing = [];
     this.heldCount = 0;
     this.reveal.reset();
+    this.toolGroupOverrides.clear();
     if (this.items.length > 0 || this.byId.size > 0) {
       this.items = [];
       this.byId = new Map();
@@ -184,6 +186,26 @@ export class ConversationFeed {
   /** Stops the clock and releases retained rows, for a feed no longer used. */
   dispose(): void {
     this.clear();
+  }
+
+  /** Toggles a multi-tool block's expanded state and notifies only that block's rows. */
+  toggleToolGroup(groupId: string): void {
+    const current = this.items.find(item => item.row.kind === "message" && item.row.group?.id === groupId);
+    const expanded = current?.row.kind === "message" ? current.row.group?.expanded ?? false : false;
+    this.setToolGroupExpanded(groupId, !expanded);
+  }
+
+  /** Sets a multi-tool block's expanded state without rebuilding unrelated rows. */
+  setToolGroupExpanded(groupId: string, expanded: boolean): void {
+    const current = this.items.find(item => item.row.kind === "message" && item.row.group?.id === groupId);
+    const wasExpanded = current?.row.kind === "message" ? current.row.group?.expanded : undefined;
+    this.toolGroupOverrides.set(groupId, expanded);
+    if (wasExpanded === expanded) return;
+    for (const item of this.items) {
+      if (item.row.kind === "message" && item.row.group?.id === groupId) {
+        item.set({ ...item.row, group: { ...item.row.group, expanded } }, item.revealed);
+      }
+    }
   }
 
   private rebuild(): void {
@@ -207,8 +229,22 @@ export class ConversationFeed {
         group: null,
       }
       : { kind: "waiting", id: `pending:${row.prompt.id}`, prompt: row.prompt });
-    // Tools used one after another show as one block.
-    const places = toolGroups(wanted.map(row => ({ row, tool: row.kind === "message" ? row.message.tool : null })));
+    // Tools used one after another show as one block (completed interactive widgets render standalone).
+    const places = toolGroups(
+      wanted.map(row => ({
+        id: row.id,
+        row,
+        tool: row.kind === "message" && row.message.tool && !(row.message.tool.page && row.message.tool.status === "completed")
+          ? row.message.tool
+          : null,
+      })),
+      {
+        working,
+        overrides: this.toolGroupOverrides,
+        toggle: id => this.toggleToolGroup(id),
+        pinOpen: id => this.setToolGroupExpanded(id, true),
+      },
+    );
     places.forEach((group, index) => {
       const row = wanted[index]!;
       if (group && row.kind === "message") wanted[index] = { ...row, group };
@@ -342,9 +378,18 @@ function sameRow(a: FeedRow, b: FeedRow): boolean {
       && x.files.length === y.files.length && x.files.every((file, index) => file === y.files[index]));
   }
   return a.live === b.live && a.enter === b.enter && a.working === b.working
-    && a.group?.first === b.group?.first && a.group?.last === b.group?.last && a.group?.title === b.group?.title
+    && sameGroup(a.group, b.group)
     && a.reveal?.fade === b.reveal?.fade && a.reveal?.final === b.reveal?.final && a.reveal?.hurry === b.reveal?.hurry && (a.reveal === null) === (b.reveal === null)
     && sameMessage(a.message, b.message);
+}
+
+function sameGroup(a: ToolGroupPlace | null, b: ToolGroupPlace | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id && a.first === b.first && a.last === b.last
+    && a.count === b.count && a.title === b.title && a.status === b.status && a.expanded === b.expanded
+    && (a.images?.length ?? 0) === (b.images?.length ?? 0)
+    && (a.images ?? []).every((tool, index) => tool === b.images?.[index]);
 }
 
 function sameMessage(a: ChatMessage, b: ChatMessage): boolean {

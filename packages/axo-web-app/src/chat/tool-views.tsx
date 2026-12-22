@@ -36,32 +36,80 @@ export function ToolCard({ tool, working, enter, group }: {
   const [viewing, setViewing] = useState(false);
   const holdRow = useContext(HoldRow);
   const card = useRef<HTMLDivElement>(null);
+  const isMultiGroup = Boolean(group && group.count > 1);
+  const groupExpanded = !isMultiGroup || Boolean(group?.expanded);
+  const toggleGroup = () => {
+    if (card.current) holdRow(card.current);
+    group?.toggle?.();
+  };
   const toggle = () => {
     if (card.current) holdRow(card.current);
-    setOpen(!open);
+    const next = !open;
+    if (next && isMultiGroup) group?.pinOpen?.();
+    setOpen(next);
   };
+
+  if (isMultiGroup && !groupExpanded && !group?.first) return null;
+
   const running = tool.status === "running" && working;
-  const label = !group || (group.first && group.last)
+  const label = !isMultiGroup
     ? toolSummary(tool.name, tool.status) : toolLabel(tool.name);
   const preview = toolPreview(tool);
   const input = tool.input ?? null;
-  const place = !group ? " tool-alone" : `${group.first ? " tool-first" : ""}${group.last ? " tool-last" : ""}`;
+  const place = !isMultiGroup
+    ? " tool-alone"
+    : !groupExpanded
+      ? " tool-first tool-last tool-group-collapsed"
+      : `${group?.first ? " tool-first" : ""}${group?.last ? " tool-last" : ""} tool-group-expanded`;
   const lastLine = running ? lastNonEmptyLine(tool.output) : "";
   // The start of what it was given, unless the row's line says all of it already.
   const glance = input && input.kind !== "args" && input.text.trim() !== preview ? firstLines(input.text, PREVIEW_LINES) : null;
   const lines = open && tool.output ? countLines(tool.output) : 0;
+  const groupHeader = isMultiGroup && group?.first && group.title ? (
+    <button
+      type="button"
+      className="tool-group-toggle"
+      aria-expanded={groupExpanded}
+      onClick={toggleGroup}
+      data-testid="tool-group-toggle"
+    >
+      <Icon name="layers" size={14} />
+      <span className="tool-group-title" data-testid="tool-group-title" title={group.title}>{group.title}</span>
+      <span className="tool-status">
+        {group.status === "completed" ? <span className="tool-badge done" aria-label="Completed"><Icon name="check" size={14} /></span>
+          : group.status === "failed" ? <span className="tool-badge failed" aria-label="Failed"><Icon name="close" size={10} /></span>
+            : <span className="spinner" aria-label="Running" />}
+      </span>
+      <Icon name={groupExpanded ? "chevronDown" : "chevronRight"} size={12} />
+    </button>
+  ) : null;
+
+  if (isMultiGroup && !groupExpanded && group) {
+    return (
+      <div ref={card} className={`tool-card tool-${group.status}${place}${enter ? " message-enter" : ""}`}
+        data-testid="tool-card">
+        {groupHeader}
+        {group.images?.length ? (
+          <div className="tool-group-images">
+            {group.images.map((item, index) => <ToolImages key={item.callId ?? index} tool={item} />)}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div ref={card} className={`tool-card tool-${tool.status} tool-kind-${tool.kind}${place}${open ? " tool-open" : ""}${enter ? " message-enter" : ""}`}
       data-testid="tool-card">
-      {group?.title ? <div className="tool-group-heading"><span className="tool-group-title" data-testid="tool-group-title" title={group.title}>{group.title}</span></div> : null}
-      <button className="tool-row" aria-expanded={open} onClick={toggle} title={tool.name}
+      {groupHeader}
+      <button type="button" className="tool-row" aria-expanded={open} onClick={toggle} title={tool.name}
         aria-label={`${label}${preview ? ` ${preview}` : ""}${running ? ", running" : ""}`}>
-        <Icon name={toolIcon(tool)} size={16} />
+        <Icon name={toolIcon(tool)} size={15} />
         <span className="tool-name" title={tool.name}>{label}</span>
         <span className="tool-preview">{preview}</span>
         <span className="tool-status">
-          {tool.status === "completed" ? <span className="tool-badge done" aria-label="Completed"><Icon name="check" size={16} /></span>
-            : tool.status === "failed" ? <span className="tool-badge failed" aria-label="Failed"><Icon name="close" size={12} /></span>
+          {tool.status === "completed" ? <span className="tool-badge done" aria-label="Completed"><Icon name="check" size={14} /></span>
+            : tool.status === "failed" ? <span className="tool-badge failed" aria-label="Failed"><Icon name="close" size={10} /></span>
               : running ? <span className="spinner" aria-label="Running" /> : null}
         </span>
         <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
@@ -78,7 +126,7 @@ export function ToolCard({ tool, working, enter, group }: {
             {tool.outputTruncated ? <span className="tool-note">Cut short here; the rest is on your Mac.</span> : null}
           </div>
         </div>
-      ) : running ? (
+      ) : running && (glance || lastLine) ? (
         <div className="tool-glance">
           {glance ? <pre className="tool-input-preview">{glance}</pre> : null}
           {lastLine ? <div className="tool-last-line" data-testid="tool-last-line">{lastLine}</div> : null}
