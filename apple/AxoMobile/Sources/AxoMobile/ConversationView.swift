@@ -18,8 +18,8 @@ struct ConversationView: View {
   let presented: Bool
   /// Saying a message instead of typing it, where the iPhone can.
   let voice: VoicePrompt?
-  /// Settings › Apps, from the box's + menu.
-  var showApps: (() -> Void)?
+  /// Settings › Integrations, from the box's + menu.
+  var showIntegrations: (() -> Void)?
   var showProviders: (() -> Void)?
   /// Pull-to-refresh, played by Axo: the empty chat's Axo, or a small one at the top.
   @State private var pull: ConversationPull
@@ -46,7 +46,7 @@ struct ConversationView: View {
 
   init(
     phone: PhoneWorkbench, workbench: HostWorkbenchModel?, session: RemoteSession?, showSidebar: @escaping () -> Void,
-    voice: VoicePrompt?, showApps: (() -> Void)? = nil, showProviders: (() -> Void)? = nil,
+    voice: VoicePrompt?, showIntegrations: (() -> Void)? = nil, showProviders: (() -> Void)? = nil,
     showRequests: (() -> Void)? = nil, showInfo: (() -> Void)? = nil, presented: Bool = true
   ) {
     self.phone = phone
@@ -57,7 +57,7 @@ struct ConversationView: View {
     self.showInfo = showInfo
     self.presented = presented
     self.voice = voice
-    self.showApps = showApps
+    self.showIntegrations = showIntegrations
     self.showProviders = showProviders
     let pull = ConversationPull()
     _pull = State(initialValue: pull)
@@ -270,7 +270,7 @@ struct ConversationView: View {
         .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 22).id(destination)
       }
       DraftComposer(
-        phone: phone, placeholder: composerPlaceholder, canSend: canSend, voice: voice, showApps: showApps,
+        phone: phone, placeholder: composerPlaceholder, canSend: canSend, voice: voice, showIntegrations: showIntegrations,
         workbench: workbench, session: session?.sessionId, agent: session?.agent, send: sendDraft)
     }
     .frame(maxWidth: horizontalSizeClass == .regular ? ConversationLayout.columnWidth : .infinity)

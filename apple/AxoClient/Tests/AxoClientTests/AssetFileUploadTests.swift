@@ -117,7 +117,7 @@ final class AssetFileUploadTests: XCTestCase {
     for status in [409, 413, 400] {
       let server = UploadServer(startRefusal: status == 400 ? nil : status, completionMismatch: status == 400)
       do { _ = try await upload(AssetFileUpload(url: url), to: server); XCTFail("refused") }
-      catch let refusal as AppsRefusal {
+      catch let refusal as AccountRequestRefusal {
         XCTAssertEqual(refusal.status, status)
         XCTAssertEqual(refusal.message, status == 400 ? "mismatch" : "start refused")
       }

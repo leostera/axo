@@ -1162,7 +1162,7 @@ public final class PhoneWorkbench {
   }
 
   nonisolated private static func shouldRetryUpload(_ error: Error) -> Bool {
-    if let refusal = error as? AppsRefusal {
+    if let refusal = error as? AccountRequestRefusal {
       return refusal.status == 408 || (500...599).contains(refusal.status)
     }
     if let relay = error as? RelayError {

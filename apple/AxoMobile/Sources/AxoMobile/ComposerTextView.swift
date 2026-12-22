@@ -41,11 +41,17 @@ struct ComposerTextView: UIViewRepresentable {
     if view.text != text { view.text = text }
     view.placeholder.text = placeholder
     view.placeholder.isHidden = !text.isEmpty
-    view.isEditable = enabled
+    // A retained conversation is disabled while Integrations occupies its detail pane.
+    // Forward SwiftUI's gate across UIKit so the hidden editor cannot remain focusable.
+    let acceptsInput = enabled && context.environment.isEnabled
+    view.isEditable = acceptsInput
+    view.isUserInteractionEnabled = acceptsInput
+    view.isAccessibilityElement = acceptsInput
+    if !acceptsInput, view.isFirstResponder { view.resignFirstResponder() }
     view.pastePictures = pastePictures
     if context.coordinator.focusRequest != focusRequest {
       context.coordinator.focusRequest = focusRequest
-      if enabled, !view.isFirstResponder { view.becomeFirstResponder() }
+      if acceptsInput, !view.isFirstResponder { view.becomeFirstResponder() }
       if let requestedCaret, requestedCaret <= text.utf16.count {
         view.selectedRange = NSRange(location: requestedCaret, length: 0)
       }

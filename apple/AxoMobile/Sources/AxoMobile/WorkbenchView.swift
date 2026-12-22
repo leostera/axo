@@ -3,7 +3,7 @@ import AxoMobileModel
 import AxoProtocol
 import SwiftUI
 
-private enum WorkbenchDetail { case conversation, apps }
+private enum WorkbenchDetail { case conversation, integrations }
 
 /// Swipe right for chats and left for session info.
 private enum Layer: Int, CaseIterable {
@@ -46,13 +46,12 @@ struct WorkbenchView: View {
   @State private var action: MobileRowAction?
   @State private var showingInfo = false
   @State private var detail: WorkbenchDetail = .conversation
-  @State private var appsPath: [AppsRoute] = []
-  /// Settings may open directly to Machines or Apps.
+  @State private var integrationsPath = NavigationPath()
+  /// Settings may open directly to Machines or Integrations.
   @State private var settings: SettingsView.Opening? =
     PreviewFixture.hostsOpen ? .machines : PreviewFixture.settingsOpen ? .settings : nil
-  /// Settings › Apps: what the account's Sessions can use.
-  @State private var apps: AppsModel
   @State private var mcpfs: McpfsModel
+  private let activity: any ActivityService
   @State private var showingRequests = false
   @State private var notificationUnavailable = false
   @State private var showingSearch = false
@@ -95,7 +94,7 @@ struct WorkbenchView: View {
       if PreviewFixture.requested {
         assetLoader = AssetLoader { _ in PreviewFixture.picture }
         pairingIssuer = PreviewPairing()
-        _apps = State(initialValue: AppsModel(service: PreviewApps()))
+        activity = PreviewActivity()
         _mcpfs = State(initialValue: McpfsModel(service: PreviewMcpfs()))
         let feed = AccountConnection(transport: PreviewTransport(), clientID: .random())
         let uploads = PreviewAttachmentUploads(mode: ProcessInfo.processInfo.environment["AXO_MOBILE_PREVIEW_UPLOAD"])
@@ -114,7 +113,7 @@ struct WorkbenchView: View {
       }
     #endif
     pairingIssuer = client
-    _apps = State(initialValue: AppsModel(service: AppsClient(endpoint: endpoint, tokens: account.tokens)))
+    activity = ActivityClient(endpoint: endpoint, tokens: account.tokens)
     _mcpfs = State(initialValue: McpfsModel(service: McpfsClient(endpoint: endpoint, tokens: account.tokens)))
     // One socket for the whole account, as this install's client (RFD0018).
     let feed = AccountConnection(endpoint: endpoint, clientID: .installed(), tokens: account.tokens, prefetchProjects: true)
@@ -184,8 +183,8 @@ struct WorkbenchView: View {
           .opacity(detail == .conversation ? 1 : 0)
           .allowsHitTesting(detail == .conversation)
           .accessibilityHidden(detail != .conversation)
-          if detail == .apps {
-            NavigationStack(path: $appsPath) { appsContent }
+          if detail == .integrations {
+            NavigationStack(path: $integrationsPath) { integrationsContent }
           }
         }
       }
@@ -307,13 +306,13 @@ struct WorkbenchView: View {
       if pendingPairing { pendingPairing = false; showingPairing = true }
       Task { await workbench.refreshCloudModels() }
     }) { opening in
-      SettingsView(account: environment.account, hosts: workbench.hosts, apps: apps, mcpfs: mcpfs, chatList: chatPrefs,
+      SettingsView(account: environment.account, hosts: workbench.hosts, mcpfs: mcpfs, activity: activity, chatList: chatPrefs,
         workbench: workbench, pair: { pendingPairing = true; settings = nil }, startChat: { host in
           settings = nil
           workbench.select(host: host, session: nil)
           show(.conversation)
         }, opening: opening, providerEndpoint: environment.endpoint,
-        openAppsInWorkbench: usesAppsPane ? { openApps() } : nil) {
+        openIntegrationsInWorkbench: usesIntegrationsPane ? { openIntegrations() } : nil) {
         let revision = environment.account.credentialRevision
         Task {
           let token = try? await environment.account.tokens.sessionToken()
@@ -329,7 +328,7 @@ struct WorkbenchView: View {
     .task {
       workbench.hosts.directory.bind(chatPrefs)
       await workbench.start()
-      if PreviewFixture.appsOpen { openApps() }
+      if PreviewFixture.integrationsOpen { openIntegrations() }
       if PreviewFixture.chatOpen != nil {
         // The listing is applied as the socket's hello arrives, after `start` returns: wait for it
         // (a few seconds at most) before choosing the chat to open.
@@ -420,7 +419,7 @@ struct WorkbenchView: View {
     }
   }
 
-  private var usesAppsPane: Bool {
+  private var usesIntegrationsPane: Bool {
     horizontalSizeClass == .regular || UIDevice.current.userInterfaceIdiom == .pad
   }
 
@@ -428,22 +427,23 @@ struct WorkbenchView: View {
     detail == .conversation && (horizontalSizeClass == .regular || layer == .conversation)
   }
 
-  /// Only the sidebar pages. Apps replaces detail; info adds a nonmodal trailing column.
+  /// Only the sidebar pages. Integrations replaces detail; info adds a nonmodal trailing column.
   private var regularDetail: some View {
     GeometryReader { geometry in
       HStack(spacing: 0) {
-        NavigationStack(path: $appsPath) {
+        NavigationStack(path: $integrationsPath) {
           ZStack {
-            // Keep the same editor/transcript mounted while browsing Apps.
+            // Keep the same editor/transcript mounted while browsing Integrations.
             conversation
               .opacity(detail == .conversation ? 1 : 0)
               .allowsHitTesting(detail == .conversation)
+              .disabled(detail != .conversation)
               .accessibilityHidden(detail != .conversation)
-            if detail == .apps {
-              appsContent
+            if detail == .integrations {
+              integrationsContent
             }
           }
-          .toolbar(detail == .apps ? .visible : .hidden, for: .navigationBar)
+          .toolbar(detail == .integrations ? .visible : .hidden, for: .navigationBar)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         if detail == .conversation, showingInfo {
@@ -467,8 +467,8 @@ struct WorkbenchView: View {
     }
   }
 
-  private var appsContent: some View {
-    AppsView(model: apps)
+  private var integrationsContent: some View {
+    IntegrationsView(model: mcpfs, activity: activity)
       .toolbar {
         ToolbarItemGroup(placement: .topBarTrailing) {
           Button { show(.conversation) } label: {
@@ -496,13 +496,13 @@ struct WorkbenchView: View {
     withAnimation(reduceMotion ? nil : .snappy) { showingInfo.toggle() }
   }
 
-  private func openApps() {
-    guard usesAppsPane else { settings = .apps; return }
+  private func openIntegrations() {
+    guard usesIntegrationsPane else { settings = .integrations; return }
     workbench.retirePendingSend()
     keepInterruptedVoice()
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     settings = nil
-    detail = .apps
+    detail = .integrations
   }
 
   private var conversation: some View {
@@ -524,7 +524,7 @@ struct WorkbenchView: View {
         }
       },
       voice: voice,
-      showApps: { settings = .integrations },
+      showIntegrations: { settings = .integrations },
       showProviders: { settings = .providers },
       showRequests: detail == .conversation && (horizontalSizeClass == .regular || layer == .conversation)
         ? { showingRequests = true } : nil,
@@ -793,7 +793,7 @@ struct WorkbenchView: View {
   private func show(_ layer: Layer) {
     if layer == .conversation {
       detail = .conversation
-      appsPath = []
+      integrationsPath = NavigationPath()
       if let currentSession { chatPrefs.markSeen(currentSession) }
     }
     if horizontalSizeClass == .regular, layer == .chats { return }
@@ -855,7 +855,7 @@ struct WorkbenchView: View {
       navRow("Sessions", "list.bullet.rectangle") { directory = .sessions }
       RequestsBell(phone: workbench, open: { showingRequests = true }, showsLabel: true)
         .padding(.horizontal, 20)
-      navRow("Apps", "square.grid.2x2", action: openApps)
+      navRow("Integrations", "powerplug", action: openIntegrations)
     }
   }
 

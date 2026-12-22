@@ -101,14 +101,14 @@ public struct AssetsClient: Sendable {
       }
       return body
     case 401: throw RelayError.signInRequired
-    default: throw AppsRefusal(status: response.statusCode, message: "Download failed (\(response.statusCode))")
+    default: throw AccountRequestRefusal(status: response.statusCode, message: "Download failed (\(response.statusCode))")
     }
   }
 
   /// Small callers that already have bytes retain the original single-PUT API.
   public func upload(_ data: Data, name: String, mimeType: String) async throws -> Attachment {
     guard data.count <= Attachment.singlePutBytes else {
-      throw AppsRefusal(status: 413, message: data.count > Attachment.maxBytes
+      throw AccountRequestRefusal(status: 413, message: data.count > Attachment.maxBytes
         ? Attachment.sizeLimitMessage : "Upload large attachments from a file.")
     }
     let hex = Self.hex(of: data)
@@ -158,7 +158,7 @@ public struct AssetsClient: Sendable {
     case 401: throw RelayError.signInRequired
     default:
       let message = (try? JSONDecoder().decode(Refusal.self, from: body).error) ?? "Upload failed (\(response.statusCode))"
-      throw AppsRefusal(status: response.statusCode, message: message)
+      throw AccountRequestRefusal(status: response.statusCode, message: message)
     }
   }
 

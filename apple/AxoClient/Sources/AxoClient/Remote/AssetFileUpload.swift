@@ -12,14 +12,14 @@ public actor AssetFileUpload {
   public init(url: URL) { self.url = url }
 
   func perform(using client: AssetsClient, name: String, mimeType: String) async throws -> Attachment {
-    guard !active else { throw AppsRefusal(status: 409, message: "Upload already in progress.") }
+    guard !active else { throw AccountRequestRefusal(status: 409, message: "Upload already in progress.") }
     active = true
     defer { active = false }
     let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard url.isFileURL, attributes.isRegularFile == true, let size = attributes.fileSize else {
       throw AxoClientError.invalidResponse("attachments must be files")
     }
-    guard size <= Attachment.maxBytes else { throw AppsRefusal(status: 413, message: Attachment.sizeLimitMessage) }
+    guard size <= Attachment.maxBytes else { throw AccountRequestRefusal(status: 413, message: Attachment.sizeLimitMessage) }
     let file = try FileHandle(forReadingFrom: url)
     defer { try? file.close() }
     let hex = try digest ?? Self.hash(file, size: size)
@@ -69,7 +69,7 @@ public actor AssetFileUpload {
           status.partBytes == Attachment.uploadPartBytes, status.received.allSatisfy((1...parts).contains)
         else { throw AxoClientError.invalidResponse("invalid upload status") }
         received = status.received
-      } catch let error as AppsRefusal where error.status == 404 || error.status == 410 {
+      } catch let error as AccountRequestRefusal where error.status == 404 || error.status == 410 {
         self.uploadId = nil // Expired, or complete succeeded but its response was lost. Start deduplicates.
       }
     }

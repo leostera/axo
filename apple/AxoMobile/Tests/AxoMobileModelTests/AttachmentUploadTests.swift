@@ -88,7 +88,7 @@ final class AttachmentUploadTests: XCTestCase {
   }
 
   func testPermanentRefusalsDoNotAutomaticallyRepeat() async throws {
-    let uploads = Uploads(failures: 10, error: AppsRefusal(status: 413, message: "Too large"))
+    let uploads = Uploads(failures: 10, error: AccountRequestRefusal(status: 413, message: "Too large"))
     let world = try await world(uploads)
     let phone = world.workbench!
     let selection = try XCTUnwrap(phone.selection)

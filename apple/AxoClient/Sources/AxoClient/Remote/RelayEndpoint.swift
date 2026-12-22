@@ -75,9 +75,9 @@ public struct RelayEndpoint: Equatable, Sendable {
     return components.url!
   }
 
-  /// Settings › Apps' API: `/api/v1/account/apps` and the routes under it.
-  public func appsURL(_ path: String = "", query: [URLQueryItem] = []) -> URL {
-    var components = URLComponents(url: url("/api/v1/account/apps" + path), resolvingAgainstBaseURL: false)!
+  /// The account's read-only tool audit log and integrity report (RFD0104).
+  public func activityURL(_ path: String = "", query: [URLQueryItem] = []) -> URL {
+    var components = URLComponents(url: url("/api/v1/account/activity" + path), resolvingAgainstBaseURL: false)!
     components.queryItems = query.isEmpty ? nil : query
     return components.url!
   }

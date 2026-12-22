@@ -10,7 +10,7 @@ struct DraftComposer: View {
   let placeholder: String
   let canSend: Bool
   let voice: VoicePrompt?
-  var showApps: (() -> Void)?
+  var showIntegrations: (() -> Void)?
   /// The open chat, for what its Pi runs and takes (RFD0033); nil for a new chat.
   var workbench: HostWorkbenchModel?
   var session: SessionID?
@@ -49,7 +49,7 @@ struct DraftComposer: View {
       retryAttachment: { phone.retryUpload($0) },
       voice: voice,
       voiceDestination: destination,
-      showApps: showApps,
+      showIntegrations: showIntegrations,
       phone: phone,
       agent: agent,
       pi: pi,

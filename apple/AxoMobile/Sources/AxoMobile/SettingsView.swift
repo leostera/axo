@@ -8,39 +8,38 @@ import UIKit
 struct SettingsView: View {
   let account: AccountSession
   let hosts: HostsModel
-  let apps: AppsModel
   let mcpfs: McpfsModel
+  let activity: any ActivityService
   let chatList: ChatListPreferences
   let workbench: PhoneWorkbench
   let pair: () -> Void
   let startChat: (UUID) -> Void
   var opening: Opening = .settings
   var providerEndpoint: RelayEndpoint = .production
-  var openAppsInWorkbench: (() -> Void)? = nil
+  var openIntegrationsInWorkbench: (() -> Void)? = nil
   let signOut: () -> Void
   @Environment(\.dismiss) private var dismiss
   @Environment(\.dynamicTypeSize) private var typeSize
   @AppStorage("appearance") private var appearance: AppAppearance = .system
   @AppStorage("accentColor") private var accentColor: AppAccentColor = .white
   @State private var selection: Page?
-  // Settings pages and their nested Apps routes share a value-based stack on phones.
+  // Settings pages and integration activity share a value-based stack on phones.
   @State private var compactPath = NavigationPath()
   @State private var confirmingSignOut = false
 
   enum Opening: String, Identifiable {
-    case settings, integrations, apps, machines, providers
+    case settings, integrations, machines, providers
     var id: String { rawValue }
   }
 
   private enum Page: String, CaseIterable {
-    case account, machines, integrations, apps, providers, appearance, chats, notifications
+    case account, machines, integrations, providers, appearance, chats, notifications
 
     var title: String {
       switch self {
       case .account: "Profile"
       case .machines: "Machines"
       case .integrations: "Integrations"
-      case .apps: "Apps"
       case .providers: "Providers"
       case .appearance: "Appearance"
       case .chats: "Chats"
@@ -53,7 +52,6 @@ struct SettingsView: View {
       case .account: "person.crop.circle"
       case .machines: "desktopcomputer"
       case .integrations: "powerplug"
-      case .apps: "square.grid.2x2"
       case .providers: "cloud"
       case .appearance: "circle.lefthalf.filled"
       case .chats: "bubble.left"
@@ -75,10 +73,6 @@ struct SettingsView: View {
     case .integrations:
       guard let status = mcpfs.status else { return "" }
       return McpfsModel.connectionLabel(status.state)
-    case .apps:
-      guard apps.phase == .loaded else { return "" }
-      let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
-      return "\(count) connected"
     case .appearance: return appearance.title
     case .chats, .notifications, .providers: return ""
     }
@@ -118,7 +112,6 @@ struct SettingsView: View {
       switch opening {
       case .machines: select(.machines)
       case .integrations: select(.integrations)
-      case .apps: select(.apps)
       case .providers: select(.providers)
       case .settings: break
       }
@@ -126,7 +119,7 @@ struct SettingsView: View {
     .onChange(of: compactPath.count) { _, depth in
       if depth == 0 { selection = nil }
     }
-    .task { await apps.refresh() }
+    .task { await mcpfs.refresh() }
     .alert("Sign out of Axo on this device?", isPresented: $confirmingSignOut) {
       Button("Sign out", role: .destructive) { dismiss(); signOut() }
       Button("Cancel", role: .cancel) {}
@@ -161,8 +154,7 @@ struct SettingsView: View {
       MachinesSettings(workbench: workbench,
         pair: pair, startChat: startChat)
     case .integrations:
-      IntegrationsView(model: mcpfs, apps: apps, openLegacyApps: { select(.apps) })
-    case .apps: AppsView(model: apps)
+      IntegrationsView(model: mcpfs, activity: activity)
     case .providers:
       ProvidersSettingsView(account: account, endpoint: providerEndpoint)
         .id(account.credentialRevision)
@@ -187,9 +179,9 @@ struct SettingsView: View {
           }
           let selected = sidebar && (selection ?? .account) == page
           Button {
-            if page == .apps, let openAppsInWorkbench {
+            if page == .integrations, let openIntegrationsInWorkbench {
               dismiss()
-              openAppsInWorkbench()
+              openIntegrationsInWorkbench()
             } else {
               select(page)
             }

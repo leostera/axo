@@ -212,83 +212,13 @@ final class AxoMobileUITests: XCTestCase {
   }
 
   @MainActor
-  func testAppsOpenFromTheSidebarAndATokenAccountIsAddedAfterARefusal() {
-    let app = launch()
-    app.buttons["Chats menu"].tapWhereItIs()
-    XCTAssertTrue(hittable(app.buttons["Apps"]))
-    app.buttons["Apps"].tapWhereItIs()
-    let gmail = app.buttons["Gmail"]
-    XCTAssertTrue(gmail.waitForExistence(timeout: 10))
-    XCTAssertEqual(gmail.value as? String, "Connected, 1 account", "connected apps come first")
-
-    app.buttons["Hetzner"].tap()
-    XCTAssertTrue(app.staticTexts["Needs a new token"].waitForExistence(timeout: 5) || app.staticTexts["Hetzner refused the token."].exists)
-    app.buttons["Add account"].tap()
-    let name = app.textFields["account-name"]
-    XCTAssertTrue(name.waitForExistence(timeout: 5))
-    name.tap()
-    name.typeText("work")
-    let token = app.secureTextFields["token-field-token"]
-    token.tap()
-    token.typeText("bad")
-    app.buttons["add-account"].tap()
-    XCTAssertTrue(app.staticTexts["Hetzner refused that token."].waitForExistence(timeout: 5), "the service's own words")
-
-    token.tap()
-    token.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3) + "good-token")
-    app.buttons["add-account"].tap()
-    XCTAssertTrue(app.staticTexts["work"].waitForExistence(timeout: 5), "the new account is listed")
-    XCTAssertFalse(app.buttons["add-account"].exists, "the form is gone")
-  }
-
-  @MainActor
-  func testADeviceSignInShowsItsCodeAndFinishesByItself() {
-    let app = launch(["AXO_PHONE_PREVIEW_APPS": "1"])
-    let chatgpt = app.buttons["ChatGPT"]
-    XCTAssertTrue(chatgpt.waitForExistence(timeout: 10))
-    chatgpt.tap()
-    app.buttons["Add account"].tap()
-    let code = app.staticTexts["device-code"]
-    XCTAssertTrue(code.waitForExistence(timeout: 5))
-    XCTAssertEqual(code.label, "Sign-in code WDJB-MJHT")
-    XCTAssertTrue(app.staticTexts["leandro@example.com"].waitForExistence(timeout: 10), "signed in once the provider said so")
-    XCTAssertFalse(code.exists)
-  }
-
-  @MainActor
-  func testTelegramSignsInWithANumberACodeAndThePassword() {
-    let app = launch(["AXO_PHONE_PREVIEW_APPS": "1"])
-    XCTAssertTrue(app.buttons["Gmail"].waitForExistence(timeout: 10))
-    // Below the fold: the list makes rows as they scroll in.
-    let telegram = app.buttons["Telegram"]
-    for _ in 0..<6 where !telegram.isHittable { app.swipeUp() }
-    telegram.tap()
-    app.buttons["Add account"].tap()
-    let field = app.textFields["phone-sign-in-field"]
-    XCTAssertTrue(field.waitForExistence(timeout: 5))
-    field.tap()
-    field.typeText("+44 7700 900123")
-    app.buttons["phone-sign-in-next"].tap()
-
-    let hint = app.staticTexts["phone-sign-in-hint"]
-    XCTAssertTrue(hint.waitForExistence(timeout: 5))
-    XCTAssertTrue(hint.label.contains("sent a code to your Telegram app"), hint.label)
-    app.textFields["phone-sign-in-field"].tap()
-    app.textFields["phone-sign-in-field"].typeText("00000")
-    app.buttons["phone-sign-in-next"].tap()
-    XCTAssertTrue(app.staticTexts["That code is not right. Enter the newest one."].waitForExistence(timeout: 5))
-    app.textFields["phone-sign-in-field"].tap()
-    app.textFields["phone-sign-in-field"].typeText("12345")
-    app.buttons["phone-sign-in-next"].tap()
-
-    let password = app.secureTextFields["phone-sign-in-field"]
-    XCTAssertTrue(password.waitForExistence(timeout: 5), "the account has a password")
-    XCTAssertTrue(hint.label.contains("Hint: pet."), hint.label)
-    password.tap()
-    password.typeText("hunter2")
-    app.buttons["phone-sign-in-next"].tap()
-    XCTAssertTrue(app.staticTexts["leostera"].waitForExistence(timeout: 5), "the account is listed")
-    XCTAssertFalse(app.buttons["phone-sign-in-next"].exists, "the form is gone")
+  func testIntegrationsOpensFromTheSidebarWithoutRetiredApps() {
+    let app = launch(["AXO_PHONE_PREVIEW_MENU": "1"])
+    XCTAssertFalse(app.buttons["Apps"].exists)
+    app.buttons["Integrations"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Integrations"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["linear"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["integrations-legacy"].exists)
   }
 
   @MainActor
@@ -462,7 +392,7 @@ final class AxoMobileUITests: XCTestCase {
   }
 
   @MainActor
-  func testTheBoxsPlusOffersPhotosFilesAndPluginsInAMenuAboveIt() {
+  func testTheBoxsPlusOffersPhotosFilesAndIntegrationsInAMenuAboveIt() {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "2"])
     let composer = app.textViews["composer"]
     let add = app.buttons["attach"]

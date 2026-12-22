@@ -3,6 +3,7 @@ import XCTest
 final class AxoMobileSettingsTests: XCTestCase {
   @MainActor private func launch(_ appearance: String) -> XCUIApplication {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_SETTINGS": "1"]
     app.launchArguments = ["-appearance", appearance]
@@ -70,7 +71,7 @@ final class AxoMobileSettingsTests: XCTestCase {
   @MainActor
   func testDarkSettingsKeepsRealDestinationsAndSignOutNeedsConfirmation() {
     let app = launch("dark")
-    for name in ["account", "machines", "apps", "appearance", "chats", "notifications"] {
+    for name in ["account", "machines", "integrations", "appearance", "chats", "notifications"] {
       XCTAssertTrue(app.buttons["settings-\(name)"].exists)
     }
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "settings-home-dark")

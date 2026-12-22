@@ -108,42 +108,25 @@ final class AxoMobileTabletTests: XCTestCase {
   }
 
   @MainActor
-  func testAppsUsesCardsWithSearchStatusAndCategoryFilters() {
+  func testIntegrationsShowsMcpfsAndAccountActivityInTheDetail() {
     continueAfterFailure = false
     XCUIDevice.shared.orientation = .landscapeLeft
     defer { XCUIDevice.shared.orientation = .portrait }
     let app = XCUIApplication()
-    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_APPS": "1"]
+    app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_INTEGRATIONS": "1"]
     app.launch()
-    let gmail = app.buttons["Gmail"]
-    let passwords = app.buttons["1Password"]
-    XCTAssertTrue(gmail.waitForExistence(timeout: 20))
-    XCTAssertTrue(passwords.exists)
-    XCTAssertEqual(gmail.frame.minY, passwords.frame.minY, accuracy: 2)
-    XCTAssertGreaterThanOrEqual(passwords.frame.minX, gmail.frame.maxX + 10)
-    Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-apps-grid")
-    let search = app.textFields["apps-grid-search"]
-    search.tapWhereItIs()
-    search.typeText("Google\n")
-    XCTAssertTrue(gmail.exists)
-    XCTAssertTrue(app.buttons["Calendar"].exists, "Search includes the provider as on the web")
-    app.buttons["apps-status-notConnected"].tapWhereItIs()
-    wait { !gmail.exists }
-    XCTAssertTrue(app.buttons["Calendar"].exists)
-    app.buttons["apps-category-productivity"].tapWhereItIs()
-    XCTAssertTrue(app.buttons["Calendar"].exists)
-    app.buttons["apps-category-communication"].tapWhereItIs()
-    XCTAssertTrue(app.staticTexts["No apps match"].exists)
-    app.buttons["apps-status-all"].tapWhereItIs()
-    XCTAssertTrue(gmail.exists)
-    Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-apps-filtered")
-    gmail.tapWhereItIs()
-    XCTAssertTrue(app.navigationBars["Gmail"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["Integrations"].waitForExistence(timeout: 20))
+    XCTAssertTrue(app.staticTexts["linear"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Apps"].exists)
+    XCTAssertFalse(app.buttons["integrations-legacy"].exists)
+    app.buttons["integrations-activity"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Activity Log"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["mcpfs (linear) · Search issues"].waitForExistence(timeout: 5))
     XCTAssertEqual(app.sheets.count, 0)
   }
 
   @MainActor
-  func testAppsReplacesDetailAndReturningKeepsTheConversationDraft() {
+  func testIntegrationsReplacesDetailAndReturningKeepsTheConversationDraft() {
     continueAfterFailure = false
     XCUIDevice.shared.orientation = .landscapeLeft
     defer { XCUIDevice.shared.orientation = .portrait }
@@ -155,38 +138,33 @@ final class AxoMobileTabletTests: XCTestCase {
     wait { title.label == "Fix the sidebar spacing" }
     let editor = app.textViews["composer"]
     editor.tapWhereItIs()
-    editor.typeText("Keep this Apps draft")
+    editor.typeText("Keep this integration draft")
     let sidebar = app.scrollViews["workbench-menu"].firstMatch
     wait { sidebar.isHittable }
-    app.buttons["Apps"].tapWhereItIs()
-    XCTAssertTrue(app.navigationBars["Apps"].waitForExistence(timeout: 10))
-    XCTAssertFalse(editor.isHittable)
+    app.buttons["Integrations"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Integrations"].waitForExistence(timeout: 10))
+    XCTAssertFalse(editor.isEnabled, "The retained editor cannot accept input behind Integrations")
     XCTAssertEqual(app.sheets.count, 0)
     XCTAssertTrue(sidebar.isHittable)
     let sidebarRequests = sidebar.buttons["elicitation-bell"]
     XCTAssertTrue(sidebarRequests.exists)
-    XCTAssertEqual(sidebarRequests.label, "Requests, 0 pending")
     XCTAssertFalse(sidebarRequests.isEnabled)
-    XCTAssertTrue(app.navigationBars["Apps"].buttons["elicitation-bell"].exists)
-    let gmail = app.buttons["Gmail"]
-    XCTAssertTrue(gmail.waitForExistence(timeout: 10))
-    Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-apps-detail")
-    XCTAssertTrue(gmail.isHittable)
-    XCTAssertGreaterThanOrEqual(gmail.frame.minX, sidebar.frame.maxX)
-    gmail.tapWhereItIs()
-    XCTAssertTrue(app.navigationBars["Gmail"].waitForExistence(timeout: 5))
-    app.navigationBars.buttons["Apps"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Integrations"].buttons["elicitation-bell"].exists)
+    XCTAssertTrue(app.staticTexts["linear"].waitForExistence(timeout: 10))
+    app.buttons["integrations-activity"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Activity Log"].waitForExistence(timeout: 5))
+    app.navigationBars.buttons["Integrations"].tapWhereItIs()
     app.buttons["Back to conversation"].tapWhereItIs()
     XCTAssertTrue(editor.waitForExistence(timeout: 5))
-    XCTAssertEqual(editor.value as? String, "Keep this Apps draft")
+    XCTAssertEqual(editor.value as? String, "Keep this integration draft")
+    XCTAssertTrue(editor.isEnabled)
     XCTAssertEqual(title.label, "Fix the sidebar spacing")
-
-    app.buttons["Apps"].tapWhereItIs()
-    XCTAssertTrue(app.navigationBars["Apps"].waitForExistence(timeout: 5))
+    app.buttons["Integrations"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Integrations"].waitForExistence(timeout: 5))
     let selected = sidebar.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fix the sidebar spacing")).firstMatch
     selected.tapWhereItIs()
     XCTAssertTrue(editor.waitForExistence(timeout: 5))
-    XCTAssertEqual(editor.value as? String, "Keep this Apps draft")
+    XCTAssertEqual(editor.value as? String, "Keep this integration draft")
   }
 
   @MainActor
@@ -218,14 +196,14 @@ final class AxoMobileTabletTests: XCTestCase {
   }
 
   @MainActor
-  func testSettingsAppsOpensTheWorkbenchDetailInsteadOfAnotherModalPage() {
+  func testSettingsIntegrationsOpensTheWorkbenchDetailInsteadOfAnotherModalPage() {
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_SETTINGS": "1"]
     app.launch()
-    XCTAssertTrue(app.buttons["settings-apps"].waitForExistence(timeout: 20))
-    app.buttons["settings-apps"].tapWhereItIs()
-    XCTAssertTrue(app.navigationBars["Apps"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["settings-integrations"].waitForExistence(timeout: 20))
+    app.buttons["settings-integrations"].tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Integrations"].waitForExistence(timeout: 10))
     XCTAssertEqual(app.sheets.count, 0)
     XCTAssertTrue(app.buttons["Back to conversation"].exists)
   }
@@ -242,7 +220,7 @@ final class AxoMobileTabletTests: XCTestCase {
     XCTAssertTrue(home.waitForExistence(timeout: 20))
     XCTAssertLessThan(home.frame.width, app.windows.firstMatch.frame.width)
     XCTAssertTrue(app.buttons["settings-account"].exists)
-    XCTAssertTrue(app.buttons["settings-apps"].exists)
+    XCTAssertTrue(app.buttons["settings-integrations"].exists)
     XCTAssertTrue(app.buttons["settings-chats"].exists)
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-settings-home")
     app.buttons["settings-appearance"].tapWhereItIs()

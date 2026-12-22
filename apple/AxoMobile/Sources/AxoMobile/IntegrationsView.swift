@@ -5,17 +5,14 @@ import AxoProtocol
 import SwiftUI
 import UIKit
 
-/// Settings › Integrations (`mcpfs`). One connection, the servers it synced, and a read-only note
-/// for legacy Axo Apps until Phase 3 removes that page.
+/// Settings › Integrations: one mcpfs connection, its synced servers and account activity.
 struct IntegrationsView: View {
   @Bindable var model: McpfsModel
-  var apps: AppsModel
-  var openLegacyApps: () -> Void
+  let activity: any ActivityService
   @Environment(\.openURL) private var openURL
   @Environment(\.scenePhase) private var scenePhase
   @State private var browser = McpfsWebSignIn()
   @State private var confirmingDisconnect = false
-  @State private var legacyExpanded = false
 
   var body: some View {
     ScrollView {
@@ -28,7 +25,12 @@ struct IntegrationsView: View {
         if let notice = model.notice { noticeBanner(notice) }
         connection
         if model.status?.endpointUrl != nil { servers }
-        legacy
+        NavigationLink {
+          ActivityView(service: activity)
+        } label: {
+          Label("Activity Log", systemImage: "clock.arrow.circlepath")
+        }
+        .accessibilityIdentifier("integrations-activity")
       }
       .padding(16)
       .frame(maxWidth: 640)
@@ -225,43 +227,6 @@ struct IntegrationsView: View {
     .accessibilityIdentifier("integrations-server-\(server.name)")
     .accessibilityLabel(server.name)
     .accessibilityValue(McpfsModel.serverLabel(server.state))
-  }
-
-  private var legacy: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Button { legacyExpanded.toggle() } label: {
-        HStack {
-          Image(systemName: "square.grid.2x2").frame(width: 24)
-          Text("Legacy Apps").font(.body)
-          Spacer()
-          Image(systemName: legacyExpanded ? "chevron.down" : "chevron.right")
-            .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityIdentifier("integrations-legacy")
-      if legacyExpanded {
-        Text("Axo Apps is deprecated. Existing connections stay readable until they move to mcpfs. New connections belong in mcpfs.")
-          .font(.footnote).foregroundStyle(.secondary)
-          .accessibilityIdentifier("integrations-legacy-note")
-        Text(legacyCount).font(.footnote).foregroundStyle(.secondary)
-        Button { openLegacyApps() } label: {
-          Label("Review legacy apps", systemImage: "square.grid.2x2")
-        }
-        .font(.footnote)
-        .accessibilityIdentifier("integrations-legacy-open")
-      }
-    }
-    .padding(12)
-    .background(ChatColors.background, in: RoundedRectangle(cornerRadius: 16))
-  }
-
-  private var legacyCount: String {
-    guard apps.phase == .loaded else { return "Legacy connections have not loaded yet." }
-    let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
-    return count == 0 ? "No legacy apps are connected." : "\(count) legacy connections remain."
   }
 
   private func stateBadge(_ state: McpfsConnectionState) -> some View {

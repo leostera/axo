@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// The same persistent editor stays above one toolbar, whether empty or focused. Its
 /// Host, Agent, Model and Thinking controls sit between + and voice/Send. The words stay on top
 /// in a rounded card, with + on the left
-/// (the camera, photos, files and plugins, in a menu above it) and voice and Send on the right. It
+/// (the camera, photos, files and integrations, in a menu above it) and voice and Send on the right. It
 /// grows with the words. It stays closed, saying why in its placeholder, when there is nobody to
 /// send to. Once a message runs past a few lines it can be opened full screen. Return starts a new
 /// line. Hold Send to steer, queue a follow-up, or change the default while the agent works.
@@ -27,8 +27,8 @@ struct ChatComposer: View {
   var retryAttachment: (UUID) -> Void = { _ in }
   let voice: VoicePrompt?
   var voiceDestination: PhoneWorkbench.Selection?
-  /// Settings › Integrations, from the + menu. The closure name stays for the callers that already pass it.
-  var showApps: (() -> Void)?
+  /// Settings › Integrations, from the + menu.
+  var showIntegrations: (() -> Void)?
   /// Destination selectors share the bottom toolbar; nil only for isolated previews.
   var phone: PhoneWorkbench?
   var agent: CodingAgent?
@@ -249,7 +249,7 @@ struct ChatComposer: View {
     .popover(isPresented: $showingAddMenu, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
       AddMenu(
         camera: UIImagePickerController.isSourceTypeAvailable(.camera),
-        plugins: showApps != nil
+        integrations: showIntegrations != nil
       ) { choice in
         showingAddMenu = false
         // The menu goes first; a sheet asked for while it is still leaving would not show.
@@ -259,7 +259,7 @@ struct ChatComposer: View {
           case .camera: showingCamera = true
           case .photos: showingPhotos = true
           case .files: showingFiles = true
-          case .plugins: showApps?()
+          case .integrations: showIntegrations?()
           }
         }
       }
@@ -660,13 +660,13 @@ enum ComposerMetrics {
 
 /// What the + menu offers.
 enum AddChoice: CaseIterable {
-  case camera, photos, files, plugins
+  case camera, photos, files, integrations
 }
 
 /// The + menu: big rows, each an icon in a round well and a label, on frosted glass.
 private struct AddMenu: View {
   let camera: Bool
-  let plugins: Bool
+  let integrations: Bool
   let pick: (AddChoice) -> Void
 
   var body: some View {
@@ -674,7 +674,7 @@ private struct AddMenu: View {
       if camera { row(.camera, "Camera", "camera") }
       row(.photos, "Photos", "photo")
       row(.files, "Files", "folder")
-      if plugins { row(.plugins, "Integrations", "powerplug") }
+      if integrations { row(.integrations, "Integrations", "powerplug") }
     }
     .padding(8)
     .frame(width: 240)

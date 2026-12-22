@@ -74,7 +74,7 @@ final class IconParityTests: XCTestCase {
     XCTAssertTrue(try source("MobileProjectEditor").contains("Button(\"Remove from project\", systemImage: \"xmark\")"))
     XCTAssertTrue(try source("SettingsView").contains("case .chats: \"bubble.left\""))
     XCTAssertTrue(try source("SettingsView").contains("Label(\"Appearance\", systemImage: \"circle.lefthalf.filled\")"))
-    XCTAssertFalse(try source("AppsView").contains("checkmark.seal"))
+    XCTAssertFalse(try source("ActivityView").contains("checkmark.seal"))
     XCTAssertTrue(try source("ProjectUsageView").contains("ProjectIcon(project: project)"))
     XCTAssertFalse(try source("ProjectUsageView").contains("project.icon.symbol"))
     XCTAssertEqual(ProjectPresentation.systemSymbol("database"), "cylinder.split.1x2")
@@ -94,13 +94,5 @@ final class IconParityTests: XCTestCase {
     XCTAssertTrue(calls.allSatisfy { $0.contains("hosts: workbench.hosts.metadata") })
   }
 
-  func testWhatsAppLogoUsesTheExactWebAsset() throws {
-    let asset = mobile.appendingPathComponent("Resources/AppLogos.xcassets/logo-whatsapp.imageset")
-    let repository = mobile.deletingLastPathComponent().deletingLastPathComponent()
-    XCTAssertEqual(try Data(contentsOf: asset.appendingPathComponent("whatsapp.svg")),
-      try Data(contentsOf: repository.appendingPathComponent("packages/axo-web-app/src/chat/logos/whatsapp.svg")))
-    let contents = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: asset.appendingPathComponent("Contents.json"))) as? [String: Any])
-    let images = try XCTUnwrap(contents["images"] as? [[String: String]])
-    XCTAssertEqual(images.first?["filename"], "whatsapp.svg")
-  }
+
 }
