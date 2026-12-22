@@ -9,7 +9,7 @@ import {
   type AssetsReadResult,
   type ToolDefinition,
 } from "@axo/protocol";
-import { AssetRefused, savedFile, type AccountAssets } from "../assets/store";
+import { AssetRefused, savedFile, type AccountAssets } from "./store";
 
 /**
  * `codemode.assets` (RFD0030, Assets from scripts): a script lists the account's assets, reads one

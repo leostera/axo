@@ -1,5 +1,9 @@
 import { APPS_LIMITS, type CallRecord } from "@axo/protocol";
-import type { Keyring } from "../auth/keys";
+
+export type CallLogKeys = {
+  seal(purpose: string, value: unknown): Promise<string>;
+  unseal(purpose: string, sealed: string, maxBytes?: number): Promise<unknown>;
+};
 
 /**
  * The account's call log (RFD0016, Call log): one row per tool call, written before the call is
@@ -56,7 +60,7 @@ export class CallLog {
 
   constructor(
     private readonly sql: SqlStorage,
-    private readonly keys: Keyring,
+    private readonly keys: CallLogKeys,
     private readonly accountId: string,
   ) {
     sql.exec(`CREATE TABLE IF NOT EXISTS connection_calls (

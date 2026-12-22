@@ -39,11 +39,9 @@ import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, type HostModel
 import { constantTimeEqual } from "./crypto";
 import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
-import { APP_DEFINITIONS, type DeviceSignIn } from "../apps/builtin";
-import { googleClient } from "../apps/builtin/google";
-import type { AppLink, AppLinkRequest, AppMacSignIn, AppName, AppPhoneSignIn, AppPhoneSignInRequest, CallRecord, AccountApp, McpfsLegacyChecklist, McpfsLegacyItem, McpfsServersResponse, McpfsStatus } from "@axo/protocol";
-import type { LinkedDevice } from "@axo/apps";
-import { CallLog, type ChainCheck } from "../apps/call-log";
+import type { CallRecord, McpfsServersResponse, McpfsStatus } from "@axo/protocol";
+import { CallLog, type ChainCheck } from "../audit/call-log";
+import { retireLegacyAppTables } from "./retire-legacy-apps";
 import { McpfsConnection, type McpfsCallRequest, type McpfsOpenedFlow, type McpfsSearchQuery, type McpfsSearchResult } from "../mcpfs/connection";
 
 import type { AccountProfile } from "./account-access";
@@ -482,6 +480,20 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.assistant = new AssistantStore(ctx.storage.sql);
     migrate(ctx.storage, ACCOUNT_SCHEMA);
     this.shares = new AccountShares(ctx, env);
+    // RFD0104 Phase 3: losslessly migrate any dormant apps.chatgpt grant into cloud_provider_accounts
+    // before dropping the 11 retired legacy Apps SQLite tables (preserving audit CallLog tables).
+    void ctx.blockConcurrencyWhile(async () => {
+      await this.retireLegacyApps();
+    });
+  }
+
+  private async retireLegacyApps(): Promise<void> {
+    const canMigrate = Boolean(this.accountId() && Keyring.parse(this.env as KeyEnvironment));
+    await retireLegacyAppTables({
+      sql: this.ctx.storage.sql,
+      migrateChatGPTApps: canMigrate ? () => this.cloudProviders().migrateChatGPTApps() : null,
+      transaction: (work) => this.ctx.storage.transactionSync(work),
+    });
   }
 
   /** Starts a sign-in: binds this object's account ID, keeps the profile current, and keeps at most 20. */
@@ -872,8 +884,7 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   /** Worker-internal cloud RPCs. Never expose through HTTP, client or app dispatch. */
   listCloudAppTools() {
-    const connectedOnly = Boolean(this.mcpfs()?.isConnected());
-    return this.requireApps().cloudTools(connectedOnly ? { connectedOnly: true } : undefined);
+    return this.requireApps().cloudTools();
   }
 
   /** Worker-internal cloud mcpfs RPCs (RFD0104). */
@@ -897,54 +908,6 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   getMcpfs(): McpfsStatus {
     return this.requireMcpfs().status();
-  }
-
-  /** Read-only checklist of still-connected legacy built-in apps & third-party MCP servers (RFD0104 Phase 2). */
-  getLegacyAppsChecklist(): McpfsLegacyChecklist {
-    const sql = this.ctx.storage.sql;
-    const existingTables = new Set(
-      sql.exec<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('app_accounts', 'third_party_connections', 'mcpfs_connection')",
-      ).toArray().map((row) => row.name),
-    );
-    const items: McpfsLegacyItem[] = [];
-    if (existingTables.has("app_accounts")) {
-      const appRows = sql.exec<{ app: string; account: string; grant_sealed: string | null; last_error: string | null }>(
-        "SELECT app, account, grant_sealed, last_error FROM app_accounts ORDER BY app, created_at, account",
-      ).toArray();
-      for (const row of appRows) {
-        const definition = APP_DEFINITIONS[row.app as AppName];
-        items.push({
-          kind: "app",
-          service: `apps.${row.app}`,
-          title: definition?.title ?? row.app,
-          account: row.account,
-          url: null,
-          state: row.grant_sealed ? "ready" : "needsSignIn",
-          lastError: row.last_error,
-        });
-      }
-    }
-    if (existingTables.has("third_party_connections")) {
-      const serverRows = sql.exec<{ name: string; title: string | null; url: string; needs_sign_in: number; synced_at: number | null; last_error: string | null }>(
-        "SELECT name, title, url, needs_sign_in, synced_at, last_error FROM third_party_connections ORDER BY created_at, name",
-      ).toArray();
-      for (const row of serverRows) {
-        items.push({
-          kind: "thirdParty",
-          service: row.name,
-          title: row.title ?? row.name,
-          account: null,
-          url: row.url,
-          state: row.needs_sign_in ? "needsSignIn" : row.last_error && row.synced_at === null ? "error" : "ready",
-          lastError: row.last_error,
-        });
-      }
-    }
-    const dashboardUrl = existingTables.has("mcpfs_connection")
-      ? (sql.exec<{ dashboard_url: string }>("SELECT dashboard_url FROM mcpfs_connection WHERE singleton = 1").toArray()[0]?.dashboard_url ?? null)
-      : null;
-    return { items, dashboardUrl };
   }
 
   async connectMcpfs(url: string): Promise<{ status: McpfsStatus; signInUrl: string | null }> {
@@ -1000,73 +963,20 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.requireApps().cancelCloudTool(callId);
   }
 
-  // ─── Apps on the web (RFD0016, Apps page) ──────────────────────
-
-  async listApps(): Promise<{ apps: AccountApp[] }> {
-    return this.requireApps().list();
-  }
-
-  async addApp(name: string, url: string): Promise<CallOutcome> {
-    return this.requireApps().add(name, url);
-  }
-
-  /** Removes a third-party connection, or signs `account` out of an app. */
-  async removeApp(name: string, account?: string): Promise<CallOutcome> {
-    return this.requireApps().remove(name, account);
-  }
-
-  /** A client the person registered with the provider, typed on the Apps page only. */
-  async setConnectionClient(name: string, clientId: string, clientSecret: string | null): Promise<{ signInUrl: string }> {
-    return this.requireApps().setClient(name, { clientId, clientSecret });
-  }
-
-  /** A token app's account, from what the person pasted on its page (RFD0016). */
-  async addAppToken(name: string, account: string | null, fields: Record<string, string>): Promise<{ name: string; account: string } | { error: string }> {
-    return this.requireApps().addAppToken(name, account, fields);
-  }
-
-  async startAppDevice(name: string): Promise<({ flow: string } & Extract<DeviceSignIn, { state: "pending" }>) | { error: string }> {
-    return this.requireApps().startAppDevice(name);
-  }
-
-  async pollAppDevice(name: string, flow: string): Promise<DeviceSignIn> {
-    return this.requireApps().pollAppDevice(name, flow);
-  }
-
-  async startAppMacSignIn(name: string, mac: string, preset: string, account: string | null): Promise<({ flow: string } & AppMacSignIn) | { error: string }> {
-    return this.requireApps().startAppMacSignIn(name, mac, preset, account);
-  }
-
-  async pollAppMacSignIn(name: string, flow: string): Promise<AppMacSignIn> {
-    return this.requireApps().pollAppMacSignIn(name, flow);
-  }
-
-  async appPhoneSignIn(name: string, request: AppPhoneSignInRequest): Promise<AppPhoneSignIn> {
-    return this.requireApps().appPhoneSignIn(name, request);
-  }
-
-  async appLink(name: string, request: AppLinkRequest): Promise<AppLink> {
-    return this.requireApps().appLink(name, request);
-  }
-
-  async appSignInLink(name: string): Promise<string> {
-    return this.requireApps().signInLink(name);
-  }
-
-  async openConnectionFlow(nonce: string): Promise<{ authorizeUrl: string; name: string; nonce: string } | null> {
-    return this.requireApps().openFlow(nonce);
-  }
-
-  async completeConnectionFlow(nonce: string, code: string): Promise<{ name: string } | { error: string }> {
-    return this.requireApps().completeFlow(nonce, code);
-  }
+  // ─── Account activity & tamper-evident call audit log ──────────
 
   async appsLog(limit?: number, before?: string, service?: string): Promise<{ records: CallRecord[] }> {
-    return { records: await this.requireApps().readLog(limit, before, service) };
+    return { records: await this.requireCallLog().read(limit, before, service) };
   }
 
   async appsLogIntegrity(): Promise<ChainCheck> {
-    return this.requireApps().verifyLog();
+    return this.requireCallLog().verify();
+  }
+
+  private requireCallLog(): CallLog {
+    const log = this.callLog();
+    if (!log) throw new Error("Activity log is unavailable for this account");
+    return log;
   }
 
   private requireApps(): AccountApps {
@@ -1115,11 +1025,9 @@ export class AxoAccountManager extends DurableObject<Env> {
   private apps(): AccountApps | null {
     if (this.appsState) return this.appsState;
     const accountId = this.accountId();
-    const keys = Keyring.parse(this.env as KeyEnvironment);
-    if (!accountId || !keys) return null;
+    const log = this.callLog();
+    if (!accountId || !log) return null;
     return this.appsState = new AccountApps({
-      sql: this.ctx.storage.sql,
-      keys,
       accountId,
       loader: this.env.LOADER,
       hosts: () => this.ctx.storage.sql.exec<AccountHostRow>(
@@ -1127,14 +1035,10 @@ export class AxoAccountManager extends DurableObject<Env> {
       ).toArray().map((row) => ({ hostId: row.host_id, hostGeneration: row.host_generation, label: shownLabel(row), linkedAt: row.linked_at })),
       presence: async (hostId) => plain(await this.hostDO(hostId)!.presenceOf()),
       callHost: async (hostId, request) => plain(await this.hostDO(hostId)!.callHost(request)),
-      google: googleClient(this.env as Env & { GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string }),
-      fetcher: (input, init) => fetch(input, init),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
-      // Each linked WhatsApp device is a Durable Object of its own, named by the account and the device.
-      linked: (_app, device) => this.ctx.exports.AxoWhatsAppDO.getByName(`${accountId}:${device}`) as unknown as LinkedDevice,
       assets: accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, accountId),
       notify: (from, input) => this.ctx.exports.AxoPushRegistry.getByName("sandbox-v1").notify({ accountId, ...from }, input),
-      log: this.callLog() ?? undefined,
+      log,
     });
   }
 

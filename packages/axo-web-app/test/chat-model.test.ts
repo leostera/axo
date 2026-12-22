@@ -16,7 +16,7 @@ import type { UploadAsset } from "../src/chat/assets.ts";
 import { safeFileName } from "../src/chat/assets.ts";
 import { appendTranscript, VoicePrompt, voiceMessages, waveformHeight, type DictationEngine } from "../src/chat/voice.ts";
 import { appsResults, changeQueue, clampWebviewHeight, QUEUE_CONFLICT, webviewDocument, webviewOpenUrl, type PiModel, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
-import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
+import { assistantPath, mcpfsOAuthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
@@ -720,8 +720,8 @@ test("settings pages have their own URLs: Providers, Integrations, Activity, and
   }
   assert.deepEqual(parseSettingsRoute("/app", "/app/settings/apps/activity"), { kind: "activity" });
   for (const legacy of ["/app/settings", "/app/settings/apps", "/app/apps", "/app/settings/apps/gmail", "/app/settings/apps/mcp", "/app/settings/apps/mcp/strava"]) {
-    assert.deepEqual(parseSettingsRoute("/app", legacy), { kind: "integrations", legacyApps: true }, legacy);
-    assert.deepEqual(parseSettingsRoute("/app", `${legacy}/`), { kind: "integrations", legacyApps: true }, `${legacy}/`);
+    assert.deepEqual(parseSettingsRoute("/app", legacy), { kind: "integrations" }, legacy);
+    assert.deepEqual(parseSettingsRoute("/app", `${legacy}/`), { kind: "integrations" }, `${legacy}/`);
   }
   for (const path of ["/app", `/app/${hostId}/${sid(1)}`, "/app/settings/apps/Gmail", "/app/settings/apps/gmail/more", "/elsewhere/settings/apps"]) {
     assert.equal(parseSettingsRoute("/app", path), null, path);
@@ -3431,17 +3431,16 @@ test("mark all read: every chat is seen, and one active after now stays marked a
   assert.equal(all.allMarked(entries, now), all, "the same marks when nothing changes");
 });
 
-test("a sign-in goes only to Axo's own pages, and to OAuth only through its start", () => {
-  const here = "http://localhost:5173/app/settings/apps";
-  assert.equal(signInTarget("/app/settings/apps/github?signedIn=apps.github", here)?.href, "http://localhost:5173/app/settings/apps/github?signedIn=apps.github");
-  assert.equal(signInTarget("https://axo.leostera.dev/api/v1/connections/oauth/start?flow=f", here)?.pathname, "/api/v1/connections/oauth/start");
-  for (const elsewhere of ["javascript:alert(1)//api/v1/connections/oauth/start", "https://evil.example/api/v1/connections/oauth/start", "//evil.example/x", "data:text/html,hi", "http://[::1"]) {
+test("a sign-in goes only to Axo's own pages, and to mcpfs OAuth only through its start", () => {
+  const here = "http://localhost:5173/app/settings/integrations";
+  assert.equal(signInTarget("/app/settings/integrations?mcpfs=connected", here)?.href, "http://localhost:5173/app/settings/integrations?mcpfs=connected");
+  assert.equal(signInTarget("https://axo.leostera.dev/api/v1/account/mcpfs/oauth/start?flow=f", here)?.pathname, "/api/v1/account/mcpfs/oauth/start");
+  for (const elsewhere of ["javascript:alert(1)//api/v1/account/mcpfs/oauth/start", "https://evil.example/api/v1/account/mcpfs/oauth/start", "//evil.example/x", "data:text/html,hi", "http://[::1"]) {
     assert.equal(signInTarget(elsewhere, here), null, elsewhere);
   }
-  assert.ok(oauthStart("https://axo.leostera.dev/api/v1/connections/oauth/start?flow=f", here));
-  // The page that asks for a client is a page of Axo's, not an OAuth start.
-  assert.equal(oauthStart("https://axo.leostera.dev/app/settings/apps/mcp", here), null);
-  assert.equal(oauthStart("https://evil.example/api/v1/connections/oauth/start", here), null);
+  assert.ok(mcpfsOAuthStart("https://axo.leostera.dev/api/v1/account/mcpfs/oauth/start?flow=f", here));
+  assert.equal(mcpfsOAuthStart("https://axo.leostera.dev/app/settings/integrations", here), null);
+  assert.equal(mcpfsOAuthStart("https://evil.example/api/v1/account/mcpfs/oauth/start", here), null);
 });
 
 test("a tool's pictures: its result's own, and the image assets its output names", () => {

@@ -12,7 +12,7 @@ import { readShareImage } from "../assets/share-images";
 import { readWidget } from "../assets/widgets";
 import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
-import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
+import { serveActivity, serveRetiredApps, type ActivityRoute } from "./activity";
 import { completeMcpfsSignIn, serveMcpfs, startMcpfsSignIn, type McpfsRoute } from "./mcpfs";
 import { serveCloudProviders } from "./cloud-providers";
 import { serveProjectDefaults } from "./project-defaults";
@@ -286,7 +286,6 @@ const mcpfsRoute = (route: McpfsRoute) => (context: Context<Api>) =>
   );
 app.get("/api/v1/account/mcpfs", mcpfsRoute("status"));
 app.get("/api/v1/account/mcpfs/servers", mcpfsRoute("servers"));
-app.get("/api/v1/account/mcpfs/legacy", mcpfsRoute("legacy"));
 app.post("/api/v1/account/mcpfs/connect", mcpfsRoute("connect"));
 app.post("/api/v1/account/mcpfs/reconnect", mcpfsRoute("reconnect"));
 app.post("/api/v1/account/mcpfs/sync", mcpfsRoute("sync"));
@@ -308,33 +307,28 @@ app.all("/api/v1/account/mcpfs/oauth/callback", context =>
   ),
 );
 
-// Apps (RFD0016): the Apps page, and the browser side of a third-party sign-in.
-const appsRoute = (route: AppsRoute) => (context: Context<Api>) =>
-  serveApps(
+// Account call audit log & integrity verification (RFD0104), plus legacy /apps/log* aliases.
+const activityRoute = (route: ActivityRoute) => (context: Context<Api>) =>
+  serveActivity(
     context.req.raw,
     context.env,
     authExports((context.executionCtx as ExecutionContext).exports),
     context.executionCtx as ExecutionContext,
     route,
-    context.req.param("name"),
   );
-app.get("/api/v1/account/apps", appsRoute("list"));
-app.post("/api/v1/account/apps", appsRoute("add"));
-app.get("/api/v1/account/apps/log", appsRoute("log"));
-app.get("/api/v1/account/apps/log/integrity", appsRoute("integrity"));
-// Activity aliases (RFD0104) so the 30-day call audit log survives legacy Apps retirement.
-app.get("/api/v1/account/activity", appsRoute("log"));
-app.get("/api/v1/account/activity/integrity", appsRoute("integrity"));
-app.post("/api/v1/account/apps/:name/remove", appsRoute("remove"));
-app.post("/api/v1/account/apps/:name/client", appsRoute("client"));
-app.post("/api/v1/account/apps/:name/sign-in", appsRoute("signIn"));
-app.post("/api/v1/account/apps/:name/token", appsRoute("token"));
-app.post("/api/v1/account/apps/:name/device", appsRoute("device"));
-app.post("/api/v1/account/apps/:name/device/poll", appsRoute("devicePoll"));
-app.post("/api/v1/account/apps/:name/mac-sign-in", appsRoute("macSignIn"));
-app.post("/api/v1/account/apps/:name/mac-sign-in/poll", appsRoute("macSignInPoll"));
-app.post("/api/v1/account/apps/:name/phone-sign-in", appsRoute("phoneSignIn"));
-app.post("/api/v1/account/apps/:name/link", appsRoute("link"));
+app.get("/api/v1/account/activity", activityRoute("log"));
+app.get("/api/v1/account/activity/integrity", activityRoute("integrity"));
+app.get("/api/v1/account/apps/log", activityRoute("log"));
+app.get("/api/v1/account/apps/log/integrity", activityRoute("integrity"));
+// Graceful 410 Gone for retired legacy Axo Apps routes (e.g. un-updated iOS 108 clients).
+const retiredAppsRoute = (context: Context<Api>) =>
+  serveRetiredApps(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+  );
+app.all("/api/v1/account/apps", retiredAppsRoute);
+app.all("/api/v1/account/apps/*", retiredAppsRoute);
 // Assets (RFD0030): a person's, and a Mac's with its host credential.
 const assetsRoute = (route: AssetRoute) => (context: Context<Api>) =>
   serveAccountAssets(
@@ -376,12 +370,6 @@ app.all("/api/v1/accounts/:account/hosts/:host/credential/revoke", context =>
     context.req.param("account"),
     context.req.param("host"),
   ),
-);
-app.all("/api/v1/connections/oauth/start", context =>
-  startConnectionSignIn(context.req.raw, context.env, authExports((context.executionCtx as ExecutionContext).exports), context.executionCtx as ExecutionContext),
-);
-app.all("/api/v1/connections/oauth/callback", context =>
-  completeConnectionSignIn(context.req.raw, context.env, authExports((context.executionCtx as ExecutionContext).exports), context.executionCtx as ExecutionContext),
 );
 
 app.all("/api/v1/account/client", context =>

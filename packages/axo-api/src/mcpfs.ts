@@ -65,26 +65,3 @@ export const mcpfsServersResponseSchema = z.object({
   lastError: z.string().nullable(),
 }).strict();
 export type McpfsServersResponse = z.infer<typeof mcpfsServersResponseSchema>;
-
-/** Kind of a legacy Axo Apps entry still connected during RFD0104 Phase 2 migration. */
-export const mcpfsLegacyItemKindSchema = z.enum(["app", "thirdParty"]);
-export type McpfsLegacyItemKind = z.infer<typeof mcpfsLegacyItemKindSchema>;
-
-/** One read-only item in the Legacy Apps Migration Checklist (no secrets). */
-export const mcpfsLegacyItemSchema = z.object({
-  kind: mcpfsLegacyItemKindSchema,
-  service: z.string().min(1).max(128),
-  title: z.string().min(1).max(256),
-  account: z.string().max(320).nullable(),
-  url: z.string().max(2048).nullable(),
-  state: z.enum(["ready", "needsSignIn", "error"]),
-  lastError: z.string().max(512).nullable(),
-}).strict();
-export type McpfsLegacyItem = z.infer<typeof mcpfsLegacyItemSchema>;
-
-/** Response body for `GET /api/v1/account/mcpfs/legacy`. */
-export const mcpfsLegacyChecklistSchema = z.object({
-  items: z.array(mcpfsLegacyItemSchema),
-  dashboardUrl: z.string().nullable(),
-}).strict();
-export type McpfsLegacyChecklist = z.infer<typeof mcpfsLegacyChecklistSchema>;

@@ -1,10 +1,8 @@
 import { z } from "zod";
 import { serviceName } from "./service-name";
 export { serviceName } from "./service-name";
-import type { Keyring } from "../auth/keys";
 import { notifyInputSchema } from "../push/content";
 import {
-  APPS_NAMESPACE,
   DEFAULT_APPS_RUN_LIMITS,
   AI_NAMESPACE,
   AI_METHOD,
@@ -19,7 +17,6 @@ import {
   BASH_NAMESPACE,
   COMPUTER_METHOD,
   COMPUTER_NAMESPACE,
-  CONSENT_METHOD,
   COMPUTER_STATUS_METHOD,
   HOSTS_NAMESPACE,
   RESERVED_NAMES,
@@ -27,23 +24,14 @@ import {
   computerStatusSchema,
   type ComputerResult,
   type ComputerStatus,
-  SIGN_IN_METHOD,
-  signInResultSchema,
   APPS_ERRORS,
   APPS_LIMITS,
   APPS_CANCEL_METHOD,
   APPS_METHODS,
-  appSlug,
   bashResultSchema,
   appsParams,
   isAppsMethod,
   type BashResult,
-  type AppMacSignIn,
-  type AppLink,
-  type AppLinkRequest,
-  type AppName,
-  type AppPhoneSignIn,
-  type AppPhoneSignInRequest,
   type AccountApp,
   type AppsMethod,
   type AppsParams,
@@ -51,27 +39,19 @@ import {
   type ToolDefinition,
 } from "@axo/protocol";
 import { recordApiEvent } from "../observability";
-import { CallLog } from "./call-log";
-import { assetToolDefinitions, callAssetTool, isAssetTool } from "./assets-tools";
+import { CallLog } from "../audit/call-log";
+import { assetToolDefinitions, callAssetTool, isAssetTool } from "../assets/tools";
 import type { AccountAssets } from "../assets/store";
 import { LimitError, runScript, type Loader, type ScriptOutcome, type ToolCaller } from "./runner";
 import { RunScope } from "./run-scope";
-import { ThirdPartyApps, type OpenedFlow } from "./third-party";
-import { McpOutcomeUnknown } from "./mcp-client";
-import type { Client } from "./oauth";
-import { AppAccountRefused, BuiltinApps, appPage, type AskPerson, type DeviceSignIn, type MacSignInCallback } from "./builtin";
-import { ProviderError, ProviderOutcomeUnknown, type LinkedDevice } from "@axo/apps";
-import type { GoogleClient } from "./builtin/google";
 
 /**
- * An account's apps (RFD0016): what `axo.apps.*` calls from its Macs reach. It
- * lives inside the account's AxoAccountManager and keeps all apps state there; a Mac's
- * socket owner (its HostDO) only forwards calls here and carries `bash` to a Mac for it.
+ * Native account & host primitives reached by `axo.apps.*` relay calls from paired Macs
+ * (`hosts.list`, `bash.run`, `computer.run`, `ai.*`, `assets.*`, `notify.send`) and by Axo Cloud's
+ * native account tools (`notify` and `assets`).
  *
- * Apps are the account's paired Macs, reached with the Mac as an argument through
- * `hosts.list`, `bash.run` and `computer.run` (RFD0028), the remote MCP servers it added
- * (third-party apps), and the apps Axo provides (`apps.<app>`), the last two called from
- * here with grants kept here.
+ * Legacy built-in external apps and per-server third-party MCP connections were retired in
+ * RFD0104 Phase 3 in favor of first-class `mcpfs`.
  */
 
 /** What a HostDO forwards: the calling Mac, the boot it called from, and its request. */
@@ -81,28 +61,18 @@ export type CallOutcome = { result: unknown } | { error: { code: number; message
 export type HostLink = { hostId: string; hostGeneration: string; label: string; linkedAt: number };
 
 export type AppsDeps = {
-  sql: SqlStorage;
-  keys: Keyring;
   accountId: string;
   loader: Loader;
   /** The hosts the account owns now, oldest pairing first. */
   hosts(): HostLink[];
   presence(hostId: string): Promise<{ online: boolean; hostGeneration: string | null }>;
   callHost(hostId: string, request: { method: string; params: unknown; deadlineMs: number }): Promise<CallOutcome>;
-  /**
-   * Google's client from the Worker's environment, from before OAuth clients were the person's:
-   * used only while the account has set up none of its own (AppsDeps.legacyGoogle).
-   */
-  google: GoogleClient | null;
-  fetcher: typeof fetch;
   waitUntil(promise: Promise<unknown>): void;
-  /** A linked app's device (WhatsApp's), its own Durable Object, by the ID the account gave it. */
-  linked?: (app: AppName, device: string) => LinkedDevice;
-  /** The account's assets (RFD0030): `codemode.assets`, and where app tools save files they fetch. */
+  /** The account's assets (RFD0030): `codemode.assets` and native Cloud asset tools. */
   assets?: AccountAssets;
   notify?: (from: { hostId: string; sessionId: string }, input: z.infer<typeof notifyInputSchema>) => Promise<{ id: string; queued: true }>;
-  /** Optional shared tamper-evident call log so AccountApps and McpfsConnection serialize onto one hash chain. */
-  log?: CallLog;
+  /** Shared tamper-evident call log so AccountApps and McpfsConnection serialize onto one hash chain. */
+  log: CallLog;
 };
 
 /** Extra time a `bash` call waits beyond the command's own timeout, for the round trip. */
@@ -114,8 +84,8 @@ const STATUS_DEADLINE_MS = 3_000;
 const COMPUTER_MAX_MS = 5 * 60_000 + 30_000;
 /** Below this much script time left, a computer call is not started. */
 const COMPUTER_MIN_MS = 5_000;
-/** The longest the person is given to allow an app call (RFD0070), as for a computer call. */
-const CONSENT_MAX_MS = 5 * 60_000;
+
+const RETIRED_APPS_GUIDANCE = "Axo Apps was replaced by mcpfs. Manage external MCP servers in mcpfs (Settings → Integrations).";
 
 /** `"self"` names the Mac the script was started from. */
 const hostField = z.string().min(1).max(64).describe('A Mac\'s name from codemode.hosts.list(), or "self" for the Mac this script was started from.');
@@ -148,23 +118,9 @@ type Caller = { hostId: string; sessionId: string };
 
 export class AccountApps {
   private readonly log: CallLog;
-  readonly thirdParty: ThirdPartyApps;
-  readonly apps: BuiltinApps;
 
   constructor(private readonly deps: AppsDeps) {
-    this.log = deps.log ?? new CallLog(deps.sql, deps.keys, deps.accountId);
-    this.thirdParty = new ThirdPartyApps({
-      sql: deps.sql, keys: deps.keys, accountId: deps.accountId, fetcher: deps.fetcher, waitUntil: deps.waitUntil,
-    });
-    this.apps = new BuiltinApps({
-      sql: deps.sql, keys: deps.keys, accountId: deps.accountId, legacyGoogle: deps.google, fetcher: deps.fetcher, waitUntil: deps.waitUntil,
-      assets: deps.assets,
-      // Mac apps (1Password) run their commands on the account's Macs, as `bash` does.
-      macs: () => this.named().map((entry) => entry.name),
-      runOnMac: (mac, command, timeoutMs, run) => this.runOnMac(mac, command, timeoutMs, run),
-      signInOnMac: (mac, request) => this.signInOnMac(mac, request),
-      linked: deps.linked,
-    });
+    this.log = deps.log;
   }
 
   async call(call: AppsCall): Promise<CallOutcome> {
@@ -208,107 +164,10 @@ export class AccountApps {
         const result: AppsResult<typeof APPS_METHODS.log> = { records: await this.log.read(limit, before, service) };
         return { result };
       }
-      case APPS_METHODS.add: {
-        const { name, url } = params as AppsParams<typeof APPS_METHODS.add>;
-        return this.add(name, url);
-      }
-      case APPS_METHODS.remove: {
-        const { name, account } = params as AppsParams<typeof APPS_METHODS.remove>;
-        return await this.remove(name, account);
-      }
+      case APPS_METHODS.add:
+      case APPS_METHODS.remove:
+        return failure(-32020, RETIRED_APPS_GUIDANCE);
     }
-  }
-
-  /**
-   * Adds a remote MCP server under what the person called it ("emdash: leostera.com"); scripts
-   * reach it by that name's slug (emdash_leostera_com). The same server may be added again under
-   * another name, for another account with it.
-   */
-  async add(title: string, url: string): Promise<CallOutcome> {
-    const name = appSlug(title);
-    if (!name) return failure(-32602, "a name needs a letter or a digit");
-    if (RESERVED_NAMES.includes(name)) return failure(APPS_ERRORS.nameTaken, `${name} is reserved for what Axo provides; choose another name`);
-    if (this.thirdParty.has(name))
-      return failure(APPS_ERRORS.nameTaken, name === title ? `an app named ${name} already exists` : `an app named ${name} already exists (the name of "${title}"); choose another name`);
-    const { signInUrl } = await this.thirdParty.add(name, url, title.trim() === name ? null : title.trim());
-    const app = this.thirdParty.list().find((c) => c.name === name)!;
-    const result: AppsResult<typeof APPS_METHODS.add> = { app, signInUrl };
-    return { result };
-  }
-
-  /** Removes a third-party connection, or signs one account out of an app. */
-  async remove(name: string, account?: string): Promise<CallOutcome> {
-    const app = BuiltinApps.appOf(name);
-    if (app) {
-      if (!account) return failure(-32602, `name the account to sign out of ${name}`);
-      if (!(await this.apps.disconnect(app, account))) return failure(APPS_ERRORS.notFound, `${account} is not signed in to ${name}`);
-      const result: AppsResult<typeof APPS_METHODS.remove> = { removed: true };
-      return { result };
-    }
-    if (!this.thirdParty.remove(name)) return failure(APPS_ERRORS.notFound, `no app named ${name}`);
-    const result: AppsResult<typeof APPS_METHODS.remove> = { removed: true };
-    return { result };
-  }
-
-  /**
-   * Sets the OAuth client of a third-party connection, or of an app's provider (`apps.<app>`),
-   * which needs a secret. An app's answer is its page, where the person adds an account.
-   */
-  async setClient(name: string, client: Client): Promise<{ signInUrl: string }> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return this.thirdParty.setClient(name, client);
-    if (!client.clientSecret) throw new AppAccountRefused("Enter the client secret too");
-    await this.apps.setClient(app, client.clientId, client.clientSecret);
-    return { signInUrl: appPage(app) };
-  }
-
-  /**
-   * Adds an account to a token app (`apps.<app>`) from what the person pasted on its page. A
-   * refusal (the service did not take the token, a field is missing) is an answer, not a failure.
-   */
-  async addAppToken(name: string, account: string | null, fields: Record<string, string>): Promise<{ name: string; account: string } | { error: string }> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { error: `${name} is not an app` };
-    try {
-      return await this.apps.addToken(app, account, fields);
-    } catch (error) {
-      if (error instanceof AppAccountRefused) return { error: error.message.slice(0, 300) };
-      throw error;
-    }
-  }
-
-  /** Starts an app's device sign-in (ChatGPT): the code the person enters at the provider. */
-  async startAppDevice(name: string): Promise<({ flow: string } & Extract<DeviceSignIn, { state: "pending" }>) | { error: string }> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { error: `${name} is not an app` };
-    try {
-      return await this.apps.startDevice(app);
-    } catch (error) {
-      if (error instanceof AppAccountRefused) return { error: error.message.slice(0, 300) };
-      throw error;
-    }
-  }
-
-  /** Whether the person entered a device sign-in's code yet. */
-  async pollAppDevice(name: string, flow: string): Promise<DeviceSignIn> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { state: "failed", error: `${name} is not an app` };
-    return this.apps.pollDevice(app, flow);
-  }
-
-  /** A fresh sign-in link for a third-party connection or an app. */
-  async signInLink(name: string): Promise<string> {
-    const app = BuiltinApps.appOf(name);
-    return app ? this.apps.signInLink(app) : this.thirdParty.signInLink(name);
-  }
-
-  /** Sign-in flows are one-time nonces; an app's and a third-party's never collide. */
-  async openFlow(nonce: string): Promise<OpenedFlow | null> {
-    return (await this.apps.openFlow(nonce)) ?? this.thirdParty.openFlow(nonce);
-  }
-
-  async completeFlow(nonce: string, code: string): Promise<{ name: string } | { error: string }> {
-    return (await this.apps.completeFlow(nonce, code)) ?? this.thirdParty.completeFlow(nonce, code);
   }
 
   readLog(limit?: number, before?: string, service?: string) {
@@ -327,27 +186,43 @@ export class AccountApps {
       const online = Boolean(presence?.online && presence.hostGeneration === host.hostGeneration);
       return { kind: "host", name, hostId: host.hostId, state: online ? "online" : "offline" };
     }));
-    return { apps: [...apps, ...this.thirdParty.list(), ...this.apps.list()] };
+    return { apps };
   }
 
-  /** Every tool a script can reach, as `codemode.tools()` shows them. */
-  tools(options?: { connectedOnly?: boolean; excludeNeedsSignIn?: boolean }): ToolDefinition[] {
-    return [...(this.deps.notify ? [{ service: "notify", name: "send", title: "Notify the person", call: "codemode.notify",
-      description: "Send a concise, bottom-line-first update to this account. Title: the result or decision. Message: one short sentence with the next action, at most 140 characters. No preamble, audit narrative, or repeated context. Opens the originating conversation when tapped. Never approval or an answer. Do not include secrets. Rich lock-screen text depends on the person’s preview preference. Returns queued, not delivery. Use a stable UUID idempotencyKey to reconcile uncertain calls; never retry blindly. At most six new updates per minute and 1,000 retained for seven days.",
-      inputSchema: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 48 },
-        message: { type: "string", minLength: 1, maxLength: 140 }, idempotencyKey: { type: "string", format: "uuid" } },
-        required: ["title", "message"], additionalProperties: false } }] : []), ...this.hostTools(), ...this.aiTools(), ...(this.deps.assets ? assetToolDefinitions() : []), ...this.thirdParty.tools({ excludeNeedsSignIn: Boolean(options?.excludeNeedsSignIn || options?.connectedOnly) }), ...this.apps.tools(options)];
+  /** Native account & host tools reachable from scripts (`codemode.tools()`). */
+  tools(): ToolDefinition[] {
+    return [
+      ...(this.deps.notify ? [{
+        service: "notify",
+        name: "send",
+        title: "Notify the person",
+        call: "codemode.notify",
+        description: "Send a concise, bottom-line-first update to this account. Title: the result or decision. Message: one short sentence with the next action, at most 140 characters. No preamble, audit narrative, or repeated context. Opens the originating conversation when tapped. Never approval or an answer. Do not include secrets. Rich lock-screen text depends on the person’s preview preference. Returns queued, not delivery. Use a stable UUID idempotencyKey to reconcile uncertain calls; never retry blindly. At most six new updates per minute and 1,000 retained for seven days.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string", minLength: 1, maxLength: 48 },
+            message: { type: "string", minLength: 1, maxLength: 140 },
+            idempotencyKey: { type: "string", format: "uuid" },
+          },
+          required: ["title", "message"],
+          additionalProperties: false,
+        },
+      }] : []),
+      ...this.hostTools(),
+      ...this.aiTools(),
+      ...(this.deps.assets ? assetToolDefinitions() : []),
+    ];
   }
 
-  /** Worker-internal cloud surface: no script execution, local bash, host filesystem, local AI, or stale needsSignIn third-party tools. */
-  cloudTools(options?: { connectedOnly?: boolean }): ToolDefinition[] {
-    return this.tools({ ...options, excludeNeedsSignIn: true }).filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE
-      || BuiltinApps.appOf(tool.service) !== null || this.thirdParty.has(tool.service));
+  /** Worker-internal cloud surface: native account primitives only (`notify` and `assets`). */
+  cloudTools(): ToolDefinition[] {
+    return this.tools().filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE);
   }
 
   private readonly cloudCalls = new Map<string, RunScope>();
 
-  /** Uses exactly the script dispatcher, including grants, consent, call logs and account assets. */
+  /** Dispatches native cloud account tools (`notify`, `assets`) with cancellation and tamper-evident logging. */
   async callCloudTool(from: Caller, callId: string, service: string, tool: string, input: unknown, timeoutMs: number, authorize?: () => Promise<boolean>): Promise<unknown> {
     if (!this.deps.hosts().some(host => host.hostId === from.hostId)) throw new Error("Cloud tool source is no longer paired");
     if (!this.cloudTools().some(definition => definition.service === service && definition.name === tool))
@@ -515,8 +390,6 @@ export class AccountApps {
     return async (service, tool, input, run) => {
       run.check();
       if (service === "notify") return this.sendNotification(from, tool, input, run);
-      const app = BuiltinApps.appOf(service);
-      if (app) return this.callApp(from, app, tool, input, run);
       if (service === HOSTS_NAMESPACE) {
         if (tool !== "list") throw new Error(`hosts has no tool named ${tool}; it has list`);
         return this.hostsList(from, run);
@@ -528,10 +401,9 @@ export class AccountApps {
       }
       if (service === ASSETS_NAMESPACE) return this.callAssets(from, tool, input, run);
       if (service !== BASH_NAMESPACE) {
-        if (this.thirdParty.has(service)) return this.callThirdParty(from, service, tool, input, run);
         if (this.named().some((entry) => entry.name === service))
           throw new Error(`${service} is a Mac: call codemode.bash.run({ host: "${service}", command }) or codemode.computer.run({ host: "${service}", tool, args })`);
-        throw new Error(`no app named ${service}`);
+        throw new Error(`no service named ${service}; external integrations now live in mcpfs (Settings → Integrations)`);
       }
       if (tool !== "run") throw new Error(`bash has no tool named ${tool}; call bash.run({ host, command })`);
       const parsed = bashInputSchema.safeParse(input);
@@ -707,138 +579,6 @@ export class AccountApps {
     }
   }
 
-  /**
-   * A Mac app's command, logged as the app's call (callApp), not as `bash`. The Mac is looked up
-   * again, so one unpaired mid-script runs nothing.
-   */
-  private async runOnMac(mac: string, command: string, timeoutMs: number, run?: RunScope): Promise<BashResult> {
-    const target = this.named().find((entry) => entry.name === mac);
-    if (!target) throw new ProviderError(0, `no Mac named ${mac}`);
-    const outcome = await this.sendBash(target.host, mac, crypto.randomUUID(), command, undefined, timeoutMs, run);
-    if ("error" in outcome) {
-      if (outcome.error.code === APPS_ERRORS.outcomeUnknown) throw new ProviderOutcomeUnknown(`${mac}: ${outcome.error.message}`);
-      throw new ProviderError(0, `${mac}: ${outcome.error.message}`);
-    }
-    const result = bashResultSchema.safeParse(outcome.result);
-    if (!result.success) throw new ProviderOutcomeUnknown(`${mac}: the Mac's reply was not a command's result; it may have run`);
-    return result.data;
-  }
-
-  /**
-   * Has a Mac run a loopback sign-in (an app's TokenSignIn.mac): it opens the page in the
-   * person's browser and answers with the redirect's code. The code is never logged.
-   */
-  private async signInOnMac(mac: string, request: { authorizeUrl: string; ports: readonly number[]; path: string; state: string; timeoutMs: number }): Promise<MacSignInCallback> {
-    const target = this.named().find((entry) => entry.name === mac);
-    if (!target) throw new ProviderError(0, `no Mac named ${mac}`);
-    let outcome: CallOutcome;
-    try {
-      outcome = await this.deps.callHost(target.host.hostId, {
-        method: SIGN_IN_METHOD,
-        params: { accountId: this.deps.accountId, callId: crypto.randomUUID(), ...request, ports: [...request.ports] },
-        deadlineMs: request.timeoutMs + BASH_GRACE_MS,
-      });
-    } catch {
-      throw new ProviderError(0, `${mac} did not answer`);
-    }
-    if ("error" in outcome) {
-      // An axod from before sign-ins answers that it has no such method.
-      const old = outcome.error.code === -32601;
-      throw new ProviderError(0, old ? `${mac} runs an Axo too old to sign in; update Axo there` : `${mac}: ${outcome.error.message}`);
-    }
-    const result = signInResultSchema.safeParse(outcome.result);
-    if (!result.success) throw new ProviderError(0, `${mac}'s reply was not a sign-in`);
-    return result.data;
-  }
-
-  /** Starts a token app's sign-in on one of the account's Macs (Kraken). */
-  async startAppMacSignIn(name: string, mac: string, preset: string, account: string | null): Promise<({ flow: string } & AppMacSignIn) | { error: string }> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { error: `${name} is not an app` };
-    try {
-      return await this.apps.startMacSignIn(app, mac, preset, account);
-    } catch (error) {
-      if (error instanceof AppAccountRefused) return { error: error.message.slice(0, 300) };
-      throw error;
-    }
-  }
-
-  /** Whether a sign-in on a Mac finished. */
-  async pollAppMacSignIn(name: string, flow: string): Promise<AppMacSignIn> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { state: "failed", error: `${name} is not an app` };
-    return this.apps.pollMacSignIn(app, flow);
-  }
-
-  /** One step of a phone app's sign-in (Telegram): the number, the code, then a password. */
-  async appPhoneSignIn(name: string, request: AppPhoneSignInRequest): Promise<AppPhoneSignIn> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { state: "failed", error: `${name} is not an app` };
-    try {
-      return await this.apps.phoneSignIn(app, request);
-    } catch (error) {
-      if (error instanceof AppAccountRefused) return { state: "failed", error: error.message.slice(0, 300) };
-      throw error;
-    }
-  }
-
-  /** One step of linking a linked app's device (WhatsApp): start, then where it stands. */
-  async appLink(name: string, request: AppLinkRequest): Promise<AppLink> {
-    const app = BuiltinApps.appOf(name);
-    if (!app) return { state: "failed", error: `${name} is not an app` };
-    try {
-      return await this.apps.link(app, request);
-    } catch (error) {
-      if (error instanceof AppAccountRefused) return { state: "failed", error: error.message.slice(0, 300) };
-      throw error;
-    }
-  }
-
-  /** Calls an app's tool from here, with the account's grant; logged before it is sent. */
-  private async callApp(from: Caller, app: NonNullable<ReturnType<typeof BuiltinApps.appOf>>, tool: string, input: unknown, run: RunScope): Promise<unknown> {
-    const service = `${APPS_NAMESPACE}.${app}`;
-    const callId = crypto.randomUUID();
-    await this.log.start({ callId, sessionId: from.sessionId, hostId: from.hostId, service, tool, targetHostId: null, input });
-    try {
-      run.check();
-      const output = await this.apps.call(app, tool, input, run, this.askPerson(from, callId, run));
-      await this.log.finish(callId, "ok", null);
-      return output;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await this.log.finish(callId, error instanceof ProviderOutcomeUnknown || run.closed ? "unknown" : "error", message);
-      throw new Error(`${service}.${tool}: ${message}`);
-    }
-  }
-
-  /**
-   * Asks the person in the calling Session, through the calling Mac (RFD0070). Resolves only on
-   * their accept; a decline, no answer, an offline Mac or an Axo too old to ask all throw.
-   */
-  private askPerson(from: Caller, callId: string, run: RunScope): AskPerson {
-    return async (message) => {
-      const remaining = run.remainingMs();
-      if (remaining < COMPUTER_MIN_MS) throw new LimitError("timeoutMs", "limits.timeoutMs leaves no time to ask the person; nothing was done");
-      const timeoutMs = Math.min(CONSENT_MAX_MS, remaining);
-      let outcome: CallOutcome;
-      try {
-        outcome = await this.callOwnedHost(run, from.hostId, {
-          method: CONSENT_METHOD,
-          params: { accountId: this.deps.accountId, callId, sessionId: from.sessionId, message, timeoutMs },
-          deadlineMs: timeoutMs + BASH_GRACE_MS,
-        });
-      } catch {
-        throw new Error("needs the person's consent, and they could not be asked; nothing was done");
-      }
-      if ("error" in outcome) {
-        if (outcome.error.code === -32601) throw new Error("needs the person's consent, and this Mac's Axo is too old to ask; update Axo; nothing was done");
-        throw new Error(outcome.error.message);
-      }
-      const answer = outcome.result as { outcome?: unknown } | null;
-      if (answer?.outcome !== "accept") throw new Error("the person did not allow it; nothing was done");
-    };
-  }
-
   /** A `codemode.assets` call, logged as the others are. Saves are made as the calling Mac. */
   private async callAssets(from: Caller, tool: string, input: unknown, run: RunScope): Promise<unknown> {
     const assets = this.deps.assets;
@@ -855,22 +595,6 @@ export class AccountApps {
       const message = error instanceof Error ? error.message : String(error);
       await this.log.finish(callId, "error", message);
       throw error;
-    }
-  }
-
-  /** Calls a third-party tool from here, with the account's grant; logged before it is sent. */
-  private async callThirdParty(from: Caller, service: string, tool: string, input: unknown, run: RunScope): Promise<unknown> {
-    const callId = crypto.randomUUID();
-    await this.log.start({ callId, sessionId: from.sessionId, hostId: from.hostId, service, tool, targetHostId: null, input });
-    try {
-      run.check();
-      const output = await this.thirdParty.call(service, tool, input, run);
-      await this.log.finish(callId, "ok", null);
-      return output;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await this.log.finish(callId, error instanceof McpOutcomeUnknown || run.closed ? "unknown" : "error", message);
-      throw new Error(`${service}.${tool}: ${message}`);
     }
   }
 }

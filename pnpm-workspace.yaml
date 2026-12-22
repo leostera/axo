@@ -18,11 +18,13 @@ overrides:
 # platform packages, so their scripts would only check or rebuild what is already there.
 allowBuilds:
   "@google/genai": false
+  bufferutil: false
   esbuild: false
   protobufjs: false
   tree-sitter: false
   tree-sitter-javascript: false
   tree-sitter-typescript: false
+  utf-8-validate: false
   workerd: false
 
 # React component libraries whose types import React's but do not declare @types/react. pnpm hoists
@@ -34,10 +36,6 @@ packageExtensions:
   "@cloudflare/kumo":
     peerDependencies:
       "@types/react": "*"
-  # Baileys imports protobufjs' `long` without declaring it; Bazel's node_modules has only what is declared.
-  baileys:
-    dependencies:
-      long: "^5.2.0"
 
 minimumReleaseAgeExclude:
   - "@leostera/atxf@0.3.0"

@@ -66,9 +66,9 @@ export function routePath(base: string, hostId: string | null, selection: Select
  * Settings pages, over the chats: `<base>/settings/providers` for Cloud Ask Axo providers,
  * `<base>/settings/integrations` for first-class `mcpfs` (RFD0104), and
  * `<base>/settings/integrations/activity` for the 30-day call audit log. Legacy `/settings/apps*`
- * and `/apps` URLs route cleanly to Integrations with the legacy migration checklist expanded.
+ * and `/apps` URLs redirect cleanly to Integrations (`mcpfs`).
  */
-export type SettingsRoute = { kind: "providers" } | { kind: "integrations"; legacyApps?: boolean } | { kind: "apps" } | { kind: "app"; app: string } | { kind: "servers" } | { kind: "server"; server: string } | { kind: "activity" };
+export type SettingsRoute = { kind: "providers" } | { kind: "integrations" } | { kind: "activity" };
 
 export function parseSettingsRoute(base: string, pathname: string): SettingsRoute | null {
   if (!pathname.startsWith(`${base}/`)) return null;
@@ -76,9 +76,9 @@ export function parseSettingsRoute(base: string, pathname: string): SettingsRout
   if (rest === "/settings/providers") return { kind: "providers" };
   if (rest === "/settings/integrations") return { kind: "integrations" };
   if (rest === "/settings/integrations/activity" || rest === "/settings/apps/activity") return { kind: "activity" };
-  if (rest === "/settings" || rest === "/settings/apps" || rest === "/apps") return { kind: "integrations", legacyApps: true };
-  if (/^\/settings\/apps\/mcp(?:\/[a-z][a-z0-9-]{0,47})?$/.test(rest)) return { kind: "integrations", legacyApps: true };
-  if (/^\/settings\/apps\/[a-z][a-z0-9_]{0,31}$/.test(rest)) return { kind: "integrations", legacyApps: true };
+  if (rest === "/settings" || rest === "/settings/apps" || rest === "/apps") return { kind: "integrations" };
+  if (/^\/settings\/apps\/mcp(?:\/[a-z][a-z0-9-]{0,47})?$/.test(rest)) return { kind: "integrations" };
+  if (/^\/settings\/apps\/[a-z][a-z0-9_]{0,31}$/.test(rest)) return { kind: "integrations" };
   return null;
 }
 
@@ -87,11 +87,6 @@ export function settingsPath(base: string, route: SettingsRoute): string {
     case "providers": return `${base}/settings/providers`;
     case "integrations": return `${base}/settings/integrations`;
     case "activity": return `${base}/settings/integrations/activity`;
-    case "apps":
-    case "app":
-    case "servers":
-    case "server":
-      return `${base}/settings/integrations`;
   }
 }
 
@@ -111,12 +106,6 @@ export function signInTarget(link: string, here: string): URL | null {
     return null;
   }
   return url.origin === new URL(here).origin || url.origin === AXO_ORIGIN ? url : null;
-}
-
-/** A sign-in link that starts an OAuth sign-in (rather than asking for a client first), or null. */
-export function oauthStart(link: string, here: string): URL | null {
-  const url = signInTarget(link, here);
-  return url?.pathname === "/api/v1/connections/oauth/start" ? url : null;
 }
 
 /** A sign-in link that starts the dedicated account-level mcpfs OAuth flow, or null. */

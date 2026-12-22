@@ -7,7 +7,6 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { whatsappEsbuild } from "@axo/apps/bundling";
 export { Peer } from "../testing/client";
 
 export const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -201,8 +200,6 @@ function bundleOf(entry: string): Promise<string> {
         external: ["cloudflare:workers", "node:*", ...builtinModules],
         // CommonJS packages require them; production's build turns those into imports, esbuild needs a `require`.
         banner: { js: 'import { createRequire as __axoRequire } from "node:module"; const require = __axoRequire("/");' },
-        // WhatsApp's Baileys, as the site's build bundles it: its WebAssembly beside the bundle.
-        plugins: [whatsappEsbuild({ wasmDir: directory })],
       });
       return directory;
     })();
@@ -273,7 +270,6 @@ export async function harness(configuration: {
       modulesRoot: modules,
       modules: [
         { type: "ESModule" as const, path: bundle },
-        { type: "CompiledWasm" as const, path: join(modules, "whatsapp-bridge.wasm") },
       ],
       compatibilityDate: "2026-10-09",
       compatibilityFlags: ["nodejs_compat", "enable_ctx_exports"],
@@ -287,7 +283,6 @@ export async function harness(configuration: {
         AxoHostDO: { type: "durable-object" as const, storage: "sqlite" as const },
         AxoClientDO: { type: "durable-object" as const, storage: "sqlite" as const },
         AxoAssetsDO: { type: "durable-object" as const, storage: "sqlite" as const },
-        AxoWhatsAppDO: { type: "durable-object" as const, storage: "sqlite" as const },
       },
       durableObjects: {
         TEST_IDENTITIES: { className: "AxoIdentityIndex", useSQLite: true },
@@ -299,7 +294,6 @@ export async function harness(configuration: {
         TEST_HOST_DO: { className: "AxoHostDO", useSQLite: true },
         TEST_CLIENT_DO: { className: "AxoClientDO", useSQLite: true },
         TEST_ASSETS: { className: "AxoAssetsDO", useSQLite: true },
-        TEST_WHATSAPP: { className: "AxoWhatsAppDO", useSQLite: true },
       },
       r2Buckets: ["PUBLIC_SESSIONS", "AXO_ASSETS", ...(configuration.r2 ?? [])],
       workerLoaders: { LOADER: {} },

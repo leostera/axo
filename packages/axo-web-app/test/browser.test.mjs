@@ -129,69 +129,10 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
   let authenticated = false;
   let profile = { email: "fixture@example.test", name: null };
   let pairingRequestCount = 0;
-  const tokenRequests = [];
-  const macSignIns = [];
-  let macPolls = 0;
-  const clientRequests = [];
-  const phoneSteps = [];
-  const linkSteps = [];
-  /** A ChatGPT device sign-in: polls so far, and whether the person has entered the code. */
-  const device = { polls: 0, entered: false };
-  // The account's apps (RFD0016), as the Worker lists them.
-  const apps = [
-    { kind: "host", name: "browser_fixture_mac", hostId, state: "online" },
-    { kind: "thirdParty", name: "linear", url: "https://mcp.linear.app/mcp", state: "ready", tools: 23, icon: "https://linear.app/static/apple-touch-icon.png", syncedAt: now, lastError: null },
-    { kind: "thirdParty", name: "notion", url: "https://mcp.notion.com/mcp", state: "needsSignIn", tools: 0, syncedAt: null, lastError: "the grant expired and cannot be renewed" },
-    { kind: "app", name: "apps.gmail", title: "Gmail", provider: "Google", category: "communication", description: "Read, search, send and organize your mail, and manage Gmail's settings.", permissions: ["Read, search and download every message and attachment", "Send mail and replies, and write drafts", "Label, archive, trash and permanently delete mail"], state: "ready", accounts: [{ account: "ada@example.com", state: "ready", lastError: null }, { account: "grace@example.com", state: "needsSignIn", lastError: "Google refused to renew the grant" }], tools: ["get_profile", "search_messages"], lastError: null },
-    { kind: "app", name: "apps.calendar", title: "Google Calendar", provider: "Google", category: "productivity", description: "See and manage your calendars and events.", permissions: ["See every calendar you can reach, and its events"], state: "needsSignIn", accounts: [], tools: ["list_events"], lastError: null },
-    { kind: "app", name: "apps.drive", title: "Google Drive", provider: "Google", category: "files", description: "Find, read, upload, organize and share your files.", permissions: ["See and download every file in My Drive and shared drives"], state: "needsSignIn", accounts: [], tools: ["search_files"], lastError: null },
-    { kind: "app", name: "apps.hetzner", title: "Hetzner", provider: "Hetzner", category: "developer", description: "Your Hetzner Cloud projects: servers, DNS, firewalls, volumes and storage boxes.", permissions: ["See the project's servers and their usage, and start, stop or restart them"],
-      signIn: { kind: "token", helpUrl: "https://console.hetzner.com/projects", named: true, fields: [{ name: "token", label: "API token", help: "In Hetzner Console, open the project, then Security, API tokens, Generate API token.", secret: true }] },
-      state: "needsSignIn", accounts: [], tools: ["list_servers", "request"], lastError: null },
-    { kind: "app", name: "apps.chatgpt", title: "ChatGPT", provider: "OpenAI", category: "productivity", description: "Ask ChatGPT's models with your ChatGPT plan, signed in the way Codex is.", permissions: ["Ask ChatGPT's models, using your plan's limits"],
-      signIn: { kind: "device" }, state: "needsSignIn", accounts: [], tools: ["respond", "request"], lastError: null },
-    { kind: "app", name: "apps.onepassword", title: "1Password", provider: "1Password", category: "security", description: "Your passwords, keys and secure notes, from the 1Password app on your Mac.", permissions: ["Create, change and archive items"],
-      signIn: { kind: "mac", setup: "On each Mac, install the 1Password command line, then turn on Integrate with 1Password CLI.", helpUrl: "https://developer.1password.com/docs/cli/reference" },
-      state: "ready", accounts: [{ account: "browser_fixture_mac", state: "ready", lastError: null }], tools: ["get_item", "op"], lastError: null },
-    { kind: "app", name: "apps.octopus", title: "Octopus Energy", provider: "Octopus Energy", category: "home", description: "Your Octopus Energy account: meters, half-hourly usage and tariff prices.", permissions: [],
-      signIn: { kind: "token", helpUrl: "https://octopus.energy/dashboard/new/accounts/personal-details/api-access", named: false, fields: [{ name: "number", label: "Account number", help: "On your bills.", secret: false }, { name: "key", label: "API key", help: "Under API access.", secret: true }] },
-      state: "needsSignIn", accounts: [], tools: ["get_account", "request"], lastError: null },
-    { kind: "app", name: "apps.wise", title: "Wise", provider: "Wise", category: "finance", description: "Your Wise balances, transfers, recipients and exchange rates.", permissions: [],
-      signIn: { kind: "token", helpUrl: "https://wise.com/settings/api-tokens", named: false, fields: [{ name: "token", label: "API token", help: "In Wise settings.", secret: true }] },
-      state: "needsSignIn", accounts: [], tools: ["list_balances", "request"], lastError: null },
-    { kind: "app", name: "apps.telegram", title: "Telegram", provider: "Telegram", category: "communication", description: "Your own Telegram account.", permissions: ["Send messages as you"],
-      signIn: { kind: "phone", consoleUrl: "https://my.telegram.org/apps", clientHelp: "Create an app at my.telegram.org.", clientReady: false },
-      state: "needsSignIn", accounts: [], tools: ["send_message"], lastError: null },
-    { kind: "app", name: "apps.kraken", title: "Kraken", provider: "Kraken", category: "finance", description: "Your Kraken account.", permissions: [],
-      signIn: { kind: "token", helpUrl: "https://pro.kraken.com/app/settings/api", named: true, fields: [{ name: "key", label: "API key", help: "In settings.", secret: true }, { name: "secret", label: "Private key", help: "Shown once.", secret: true }],
-        mac: { title: "Sign in with Kraken", presets: [{ id: "read", label: "Read only", description: "See balances, orders and trades." }, { id: "trade", label: "Read and trade", description: "And place and cancel orders." }] } },
-      state: "needsSignIn", accounts: [], tools: ["get_balance", "request"], lastError: null },
-    { kind: "app", name: "apps.github", title: "GitHub", provider: "GitHub", category: "developer", description: "Your GitHub: repositories, issues, pull requests, code search and notifications.",
-      permissions: ["See and change every repository you can reach", "See your notifications"],
-      signIn: { kind: "oauth", client: { provider: "github", ready: false, consoleUrl: "https://github.com/settings/developers", redirectUri: "https://axo.leostera.dev/api/v1/connections/oauth/callback" } },
-      state: "needsSignIn", accounts: [], tools: ["get_issue", "request"], lastError: null },
-    { kind: "app", name: "apps.spotify", title: "Spotify", provider: "Spotify", category: "media", description: "Your Spotify: what is playing, playback on your devices, search, playlists, your library and what you listen to.",
-      permissions: ["See what you are playing, on which device, and your queue", "Play, pause, skip, seek and change the volume on your devices"],
-      signIn: { kind: "oauth", client: { provider: "spotify", ready: true, consoleUrl: "https://developer.spotify.com/dashboard", redirectUri: "https://axo.leostera.dev/api/v1/connections/oauth/callback" } },
-      state: "ready", accounts: [{ account: "ada.l", state: "ready", lastError: null }], tools: ["get_playback", "request"], lastError: null },
-    { kind: "app", name: "apps.withings", title: "Withings", provider: "Withings", category: "health", description: "Your Withings health data: weight and body composition, blood pressure, activity, workouts, sleep and ECGs.",
-      permissions: ["See your body measures", "See your sleep, night by night"],
-      signIn: { kind: "oauth", client: { provider: "withings", ready: false, consoleUrl: "https://developer.withings.com/dashboard/", redirectUri: "https://axo.leostera.dev/api/v1/connections/oauth/callback" } },
-      state: "needsSignIn", accounts: [], tools: ["get_measures", "request"], lastError: null },
-    { kind: "app", name: "apps.whatsapp", title: "WhatsApp", provider: "WhatsApp", category: "communication", description: "Read and search your WhatsApp chats, as a linked device of your account.",
-      permissions: ["Read your chats", "Never sends messages or marks them as read"], signIn: { kind: "linked", helpUrl: "https://faq.whatsapp.com/378279804439436" },
-      state: "needsSignIn", accounts: [], tools: ["get_me", "list_chats", "read_messages", "search"], lastError: null },
-    { kind: "app", name: "apps.discord", title: "Discord", provider: "Discord", category: "communication", description: "A Discord bot of yours.", permissions: [],
-      signIn: { kind: "token", helpUrl: "https://discord.com/developers/applications", named: false, fields: [{ name: "token", label: "Bot token", help: "In the portal.", secret: true }] },
-      state: "needsSignIn", accounts: [], tools: ["send_message", "request"], lastError: null },
-    { kind: "app", name: "apps.unifi", title: "UniFi", provider: "Ubiquiti", category: "home", description: "Your UniFi consoles.", permissions: [],
-      signIn: { kind: "token", helpUrl: "https://unifi.ui.com/api", named: true, fields: [{ name: "key", label: "API key", help: "At unifi.ui.com.", secret: true }] },
-      state: "needsSignIn", accounts: [], tools: ["list_hosts", "request"], lastError: null },
-  ];
   const callLog = [
-    { callId: "c-3", at: now, sessionId: sid(1), hostId, service: "apps.gmail", tool: "search_messages", targetHostId: null, durationMs: 210, outcome: "ok", error: null, input: { account: "ada@example.com", query: "is:unread" } },
-    { callId: "c-2", at: now, sessionId: sid(1), hostId, service: "linear", tool: "list_issues", targetHostId: null, durationMs: 320, outcome: "ok", error: null, input: { team: "AXO" } },
-    { callId: "c-1", at: now, sessionId: sid(1), hostId, service: "browser_fixture_mac", tool: "bash", targetHostId: hostId, durationMs: 41, outcome: "ok", error: null, input: { command: "git status", cwd: null, timeoutMs: 60000 } },
+    { callId: "c-3", at: now, sessionId: sid(1), hostId, service: "notify", tool: "send", targetHostId: null, durationMs: 210, outcome: "ok", error: null, input: { idempotencyKey: "k-1" } },
+    { callId: "c-2", at: now, sessionId: sid(1), hostId, service: "mcpfs", tool: "list_issues", targetHostId: null, durationMs: 320, outcome: "ok", error: null, input: { team: "AXO" } },
+    { callId: "c-1", at: now, sessionId: sid(1), hostId, service: "bash", tool: "run", targetHostId: hostId, durationMs: 41, outcome: "ok", error: null, input: { command: "git status", cwd: null, timeoutMs: 60000 } },
   ];
   const apiHttp = createHttpServer((request, response) => {
     const origin = request.headers.origin;
@@ -230,183 +171,13 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
       }, origin);
       return;
     }
-    if (request.method === "GET" && url.pathname === "/api/v1/account/mcpfs/legacy") {
-      const items = [
-        ...apps.filter((c) => c.kind === "app" && c.signIn?.kind !== "mac").flatMap((app) =>
-          app.accounts.map((acct) => ({
-            kind: "app",
-            service: app.name,
-            title: app.title,
-            account: acct.account,
-            url: null,
-            state: acct.state,
-            lastError: acct.lastError,
-          })),
-        ),
-        ...apps.filter((c) => c.kind === "thirdParty").map((srv) => ({
-          kind: "thirdParty",
-          service: srv.name,
-          title: srv.title ?? srv.name,
-          account: null,
-          url: srv.url,
-          state: srv.state,
-          lastError: srv.lastError,
-        })),
-      ];
-      json(response, { items, dashboardUrl: "https://leostera.mcpfs.xyz/mcp_servers" }, origin);
-      return;
-    }
-    if (request.method === "POST" && /^\/api\/v1\/account\/apps\/[^/]+\/remove$/.test(url.pathname)) {
-      const service = decodeURIComponent(url.pathname.split("/").slice(-2, -1)[0]);
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        const parsed = body ? JSON.parse(body) : {};
-        const app = apps.find((c) => c.name === service);
-        if (app?.kind === "app") app.accounts = app.accounts.filter((a) => a.account !== parsed.account);
-        else {
-          const idx = apps.findIndex((c) => c.kind === "thirdParty" && c.name === service);
-          if (idx >= 0) apps.splice(idx, 1);
-        }
-        json(response, { removed: true }, origin);
-      });
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/api/v1/account/apps") {
-      json(response, { apps }, origin);
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/api/v1/account/apps/log/integrity") {
+    if (request.method === "GET" && (url.pathname === "/api/v1/account/activity/integrity" || url.pathname === "/api/v1/account/apps/log/integrity")) {
       json(response, { verified: true, events: callLog.length * 2, head: "ab".repeat(32), brokenAt: null, reason: null }, origin);
       return;
     }
-    if (request.method === "GET" && url.pathname === "/api/v1/account/apps/log") {
+    if (request.method === "GET" && (url.pathname === "/api/v1/account/activity" || url.pathname === "/api/v1/account/apps/log")) {
       const service = url.searchParams.get("service");
       json(response, { records: service ? callLog.filter((record) => record.service === service) : callLog }, origin);
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.chatgpt/device") {
-      json(response, { flow: "flow-1", state: "pending", userCode: "ABCD-1234", verificationUrl: "https://auth.openai.com/codex/device", intervalSeconds: 1, expiresAt: new Date(Date.now() + 900_000).toISOString() }, origin);
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.chatgpt/device/poll") {
-      device.polls++;
-      if (!device.entered) {
-        json(response, { state: "pending", userCode: "ABCD-1234", verificationUrl: "https://auth.openai.com/codex/device", intervalSeconds: 1, expiresAt: new Date(Date.now() + 900_000).toISOString() }, origin);
-        return;
-      }
-      const chatgpt = apps.find((c) => c.name === "apps.chatgpt");
-      chatgpt.accounts = [{ account: "ada@example.com", state: "ready", lastError: null }];
-      chatgpt.state = "ready";
-      json(response, { state: "done", account: "ada@example.com" }, origin);
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.github/client") {
-      // Setting up an OAuth app's client: sent once, and the secret never comes back.
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        clientRequests.push(JSON.parse(body));
-        apps.find((c) => c.name === "apps.github").signIn.client.ready = true;
-        json(response, { provider: "github" }, origin);
-      });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.telegram/client") {
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        clientRequests.push(JSON.parse(body));
-        apps.find((c) => c.name === "apps.telegram").signIn.clientReady = true;
-        json(response, { provider: "telegram" }, origin);
-      });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.telegram/phone-sign-in") {
-      // Telegram's sign-in, a step at a time: the number, a code (wrong once), then the password.
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        const step = JSON.parse(body);
-        phoneSteps.push(step);
-        if (step.step === "start") return json(response, { state: "code", flow: "telegram-flow-0001", via: "app" }, origin);
-        if (step.step === "code" && step.code !== "12345") return json(response, { state: "code", flow: step.flow, via: "app", error: "That code is not right." }, origin);
-        if (step.step === "code") return json(response, { state: "password", flow: step.flow, hint: "pet" }, origin);
-        apps.find((c) => c.name === "apps.telegram").accounts.push({ account: "@ada", state: "ready", lastError: null });
-        json(response, { state: "done", account: "@ada" }, origin);
-      });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.whatsapp/link") {
-      // WhatsApp's linking: a QR code the phone approves at the first poll; a pairing code, cancelled.
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        const step = JSON.parse(body);
-        linkSteps.push(step);
-        if (step.step === "qr") return json(response, { state: "qr", flow: "whatsapp-flow-0001", qr: "2@fake-ref,fake-keys" }, origin);
-        if (step.step === "code") return json(response, { state: "code", flow: "whatsapp-flow-0002", code: "ABCD-EFGH" }, origin);
-        if (step.step === "cancel") return json(response, { state: "failed", error: "Cancelled." }, origin);
-        if (step.flow === "whatsapp-flow-0002") return json(response, { state: "code", flow: step.flow, code: "ABCD-EFGH" }, origin);
-        apps.find((c) => c.name === "apps.whatsapp").accounts.push({ account: "+447700900123", state: "ready", lastError: null });
-        json(response, { state: "done", account: "+447700900123" }, origin);
-      });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.github/sign-in") {
-      json(response, { signInUrl: "/app/settings/apps/github?signedIn=apps.github" }, origin);
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.kraken/mac-sign-in") {
-      // Kraken's sign-in on a Mac: the page sends the Mac and the choice, then polls until it is done.
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        macSignIns.push(JSON.parse(body));
-        json(response, { flow: "kraken-flow", state: "pending", mac: "browser_fixture_mac", expiresAt: now }, origin);
-      });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.kraken/mac-sign-in/poll") {
-      macPolls++;
-      if (macPolls < 2) {
-        json(response, { state: "pending", mac: "browser_fixture_mac", expiresAt: now }, origin);
-        return;
-      }
-      const kraken = apps.find((c) => c.name === "apps.kraken");
-      kraken.accounts.push({ account: "main", state: "ready", lastError: null });
-      json(response, { state: "done", account: "main", expiresAt: now }, origin);
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps/apps.hetzner/token") {
-      // Adding a token app's account: Hetzner accepts only its own tokens, and the token is never sent back.
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        const { account, fields } = JSON.parse(body);
-        tokenRequests.push({ account, fields });
-        if (fields.token !== "hz-good-token") {
-          json(response, { error: "Hetzner did not accept this token" }, origin, 400);
-          return;
-        }
-        const hetzner = apps.find((c) => c.name === "apps.hetzner");
-        hetzner.accounts.push({ account, state: "ready", lastError: null });
-        hetzner.state = "ready";
-        json(response, { name: "apps.hetzner", account }, origin);
-      });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/api/v1/account/apps") {
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        // As the Worker does: the name as typed is the title, its slug the name.
-        const { name: title, url: serverUrl } = JSON.parse(body);
-        const name = title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-        const app = { kind: "thirdParty", name, title: name === title ? null : title, url: serverUrl, state: "ready", tools: 3, syncedAt: now, lastError: null };
-        apps.push(app);
-        json(response, { app, signInUrl: null }, origin);
-      });
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/auth/logout") {
@@ -1218,17 +989,12 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await page.getByRole("button", { name: "Close settings" }).click();
     await expect(chats.getByRole("button", { name: /^Browser Agent/ }));
 
-    // Legacy /app/settings/apps* and /app/apps routes redirect cleanly to Settings → Integrations
-    // with the read-only Legacy Apps Migration Checklist expanded and query notice preserved.
-    await page.goto(`${appUrl}/app/settings/apps/mcp?signedIn=linear`, { waitUntil: "networkidle" });
+    // Legacy /app/settings/apps* and /app/apps routes redirect cleanly to Settings → Integrations (mcpfs).
+    await page.goto(`${appUrl}/app/settings/apps/mcp?mcpfs=connected`, { waitUntil: "networkidle" });
     const integrations = page.getByRole("region", { name: "Integrations", exact: true });
-    await expect(integrations.getByText("Signed in to linear."));
+    await expect(integrations.getByText("Connected to mcpfs."));
     assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/app/settings/integrations");
-    const legacyDetails = integrations.locator("details.integrations-legacy");
-    await expect(legacyDetails);
-    assert.equal(await legacyDetails.getAttribute("open"), "");
-    await expect(legacyDetails.getByText("Gmail", { exact: true }).first());
-    await expect(legacyDetails.getByText("linear", { exact: true }));
+    assert.equal(await integrations.locator("details.integrations-legacy").count(), 0);
     assert.equal(await integrations.getByRole("button", { name: "Add server" }).count(), 0);
     assert.equal(await integrations.getByRole("button", { name: "Add account" }).count(), 0);
     await shot("integrations");
@@ -1239,18 +1005,18 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     const activityPage = page.getByRole("region", { name: "Activity" });
     assert.equal(new URL(page.url()).pathname, "/app/settings/integrations/activity");
     await expect(activityPage.getByText("Log intact · 6 entries"));
-    await expect(activityPage.locator(".call-row strong", { hasText: "linear · List issues" }));
-    assert.deepEqual(await activityPage.locator(".call-row strong").allTextContents(), ["Gmail · Search messages", "linear · List issues", "browser_fixture_mac · Bash"]);
+    await expect(activityPage.locator(".call-row strong", { hasText: "mcpfs · List issues" }));
+    assert.deepEqual(await activityPage.locator(".call-row strong").allTextContents(), ["Notifications · Send", "mcpfs · List issues", "Terminal · Run"]);
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByRole("region", { name: "Activity" }).locator(".call-row strong", { hasText: "linear · List issues" }));
+    await expect(page.getByRole("region", { name: "Activity" }).locator(".call-row strong", { hasText: "mcpfs · List issues" }));
     await page.getByRole("button", { name: "Close settings" }).click();
     await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: /^Browser Agent/ }));
     assert.equal(await page.getByRole("region", { name: "Activity" }).count(), 0);
     assert.ok(!new URL(page.url()).pathname.startsWith("/app/settings"), page.url());
 
-    // Where sign-ins used to come back still redirects cleanly to Integrations.
-    await page.goto(`${appUrl}/app/apps?signedIn=apps.gmail`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("region", { name: "Integrations" }).getByText("Account updated."));
+    // Legacy /app/apps URL redirects cleanly to Settings → Integrations.
+    await page.goto(`${appUrl}/app/apps?mcpfs=connected`, { waitUntil: "networkidle" });
+    await expect(page.getByRole("region", { name: "Integrations" }).getByText("Connected to mcpfs."));
     assert.equal(new URL(page.url()).pathname, "/app/settings/integrations");
     await page.getByRole("button", { name: "Close settings" }).click();
 

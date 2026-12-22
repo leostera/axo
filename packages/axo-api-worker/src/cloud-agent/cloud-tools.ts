@@ -10,8 +10,7 @@ export const CLOUD_TOOL_OUTPUT_BYTES = 64 * 1024;
 type Route =
   | { kind: "fleet"; name: string }
   | { kind: "mcpfs"; name: "mcpfs_servers" | "mcpfs_search" | "mcpfs_call" }
-  | { kind: "nativeAccount"; service: string; name: string }
-  | { kind: "app"; service: string; name: string };
+  | { kind: "nativeAccount"; service: string; name: string };
 export type CloudToolsOptions = {
   accountId: string;
   sessionId: string;
@@ -70,63 +69,36 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     }
   }
 
-  // An unavailable app directory must not take the entire account/fleet surface down.
-  let appTools: ToolDefinition[] = [];
+  // Native account tools (`notify`, `assets`). An unavailable directory must not take the fleet surface down.
+  let nativeAccountTools: ToolDefinition[] = [];
   try {
-    appTools = await withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () => account().listCloudAppTools());
+    nativeAccountTools = await withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () => account().listCloudAppTools());
   } catch {
     options.signal.throwIfAborted();
   }
   const seen = new Set<string>();
-  for (const tool of [...appTools].sort((a, b) => `${a.service}\0${a.name}`.localeCompare(`${b.service}\0${b.name}`))) {
+  for (const tool of [...nativeAccountTools].sort((a, b) => `${a.service}\0${a.name}`.localeCompare(`${b.service}\0${b.name}`))) {
     const identity = `${tool.service}\0${tool.name}`;
     if (seen.has(identity)) continue;
     seen.add(identity);
-    const isNativeAccount = tool.service === "notify" || tool.service === "assets";
-    // When mcpfs is connected, keep discovery crisp by skipping stale unsigned-in legacy tools.
-    if (mcpfsConnected && !isNativeAccount && isNeedsSignInTool(tool)) continue;
-    add(`app_${tool.service}_${tool.name}`, tool, { kind: isNativeAccount ? "nativeAccount" : "app", service: tool.service, name: tool.name });
+    add(`app_${tool.service}_${tool.name}`, tool, { kind: "nativeAccount", service: tool.service, name: tool.name });
   }
 
-  const appDefinitions = definitions.filter(definition => routes.get(definition.name)?.kind === "app");
-  // Keep every route executable, but avoid sending a large account catalog as provider functions.
-  // Fleet, native account (notify/assets), and first-class mcpfs tools stay directly advertised.
-  const discovery = definitions.length > 120 && appDefinitions.length > 0;
-  const discoveryTools = mcpfsConnected ? LEGACY_APP_DISCOVERY_TOOLS : APP_DISCOVERY_TOOLS;
-  const advertised = discovery
-    ? [...definitions.filter(definition => routes.get(definition.name)?.kind !== "app"), ...discoveryTools]
-    : definitions;
-
   return {
-    definitions: advertised,
+    definitions,
     async call(name, args) {
       if (!args || typeof args !== "object" || Array.isArray(args)) return output({ error: "Tool arguments must be an object" });
-      let route = routes.get(name);
+      const route = routes.get(name);
       try {
         options.signal.throwIfAborted();
-        if (discovery && name === "apps_tools_search") return output(searchApps(appDefinitions, args));
-        if (discovery && name === "apps_tools_call") {
-          if (Object.keys(args).some(key => !["name", "argumentsJson"].includes(key))) throw new Error("Unknown apps_tools_call argument");
-          const selected = typeof args.name === "string" ? routes.get(args.name) : undefined;
-          // Routers cannot recurse or invoke fleet tools through a different surface.
-          if (selected?.kind !== "app") throw new Error("apps_tools_call requires an app tool name from apps_tools_search");
-          if (typeof args.argumentsJson !== "string") throw new Error("argumentsJson must be a JSON object string");
-          let parsed: unknown;
-          try { parsed = JSON.parse(args.argumentsJson); }
-          catch { throw new Error("argumentsJson must contain valid JSON"); }
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("argumentsJson must contain a JSON object");
-          route = selected;
-          args = parsed as Record<string, unknown>;
-        }
         if (!route) return output({ error: "Unknown cloud tool" });
-        const boundRoute = route;
-        if (boundRoute.kind === "mcpfs") {
-          const result = await dispatchMcpfsTool(boundRoute.name, args, options, account);
+        if (route.kind === "mcpfs") {
+          const result = await dispatchMcpfsTool(route.name, args, options, account);
           return output(result);
         }
-        const timeoutMs = boundRoute.kind === "fleet" ? options.fleet.timeoutMs(boundRoute.name, args) : CLOUD_TOOL_TIMEOUT_MS;
+        const timeoutMs = route.kind === "fleet" ? options.fleet.timeoutMs(route.name, args) : CLOUD_TOOL_TIMEOUT_MS;
         const result = await withCloudToolDeadline(options.signal, timeoutMs, async signal => {
-          if (boundRoute.kind === "fleet") return options.fleet.call(boundRoute.name, args, signal);
+          if (route.kind === "fleet") return options.fleet.call(route.name, args, signal);
           signal.throwIfAborted();
           const manager = account();
           const callId = crypto.randomUUID();
@@ -138,7 +110,7 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
           try {
             return await manager.callCloudAppTool({
               hostId: options.hostId, sessionId: options.sessionId, callId,
-              service: boundRoute.service, tool: boundRoute.name, args, timeoutMs,
+              service: route.service, tool: route.name, args, timeoutMs,
             });
           } finally {
             signal.removeEventListener("abort", cancel);
@@ -265,77 +237,6 @@ async function dispatchMcpfsTool(
       signal.removeEventListener("abort", cancel);
     }
   });
-}
-
-function isNeedsSignInTool(tool: ToolDefinition): boolean {
-  const description = typeof tool.description === "string" ? tool.description : "";
-  return /No account is (signed in|added) yet:/i.test(description) || /\bneeds sign-in\b/i.test(description);
-}
-
-const LEGACY_APP_DISCOVERY_TOOLS: CloudToolDefinition[] = [
-  {
-    name: "apps_tools_search",
-    description: "Find remaining connected legacy Axo app tools (prefer mcpfs_servers, mcpfs_search, and mcpfs_call for external integrations). Returns up to five opaque tool names, descriptions and complete input schemas, plus total and nextOffset for deterministic paging. Execute a selected name with apps_tools_call.",
-    inputSchema: {
-      type: "object", properties: {
-        query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 5 },
-        offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
-      },
-      required: ["query"], additionalProperties: false,
-    },
-  },
-  {
-    name: "apps_tools_call",
-    description: "Execute a remaining legacy app tool selected by apps_tools_search. Prefer mcpfs_call for external MCP servers connected in mcpfs. Pass the opaque name and a JSON object string matching its input schema as argumentsJson.",
-    inputSchema: {
-      type: "object", properties: { name: { type: "string", minLength: 1, maxLength: 64 }, argumentsJson: { type: "string" } },
-      required: ["name", "argumentsJson"], additionalProperties: false,
-    },
-  },
-];
-
-const APP_DISCOVERY_TOOLS: CloudToolDefinition[] = [
-  {
-    name: "apps_tools_search",
-    description: "Find connected app, built-in app, notification and asset tools by keywords (empty query lists all). Returns up to five opaque tool names, descriptions and complete input schemas, plus total and nextOffset for deterministic paging. Pass nextOffset as offset to continue; execute a selected name with apps_tools_call.",
-    inputSchema: {
-      type: "object", properties: {
-        query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 5 },
-        offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
-      },
-      required: ["query"], additionalProperties: false,
-    },
-  },
-  {
-    name: "apps_tools_call",
-    description: "Execute an app tool selected by apps_tools_search. Pass its opaque name and a JSON object string matching its input schema as argumentsJson. Uses the same account grants, consent, cancellation and logging as a direct call; cannot invoke fleet tools or routers.",
-    inputSchema: {
-      type: "object", properties: { name: { type: "string", minLength: 1, maxLength: 64 }, argumentsJson: { type: "string" } },
-      required: ["name", "argumentsJson"], additionalProperties: false,
-    },
-  },
-];
-
-function searchApps(definitions: CloudToolDefinition[], args: Record<string, unknown>) {
-  if (typeof args.query !== "string") throw new Error("query must be a string (empty lists all tools)");
-  if (Object.keys(args).some(key => !["query", "limit", "offset"].includes(key))) throw new Error("Unknown apps_tools_search argument");
-  const limit = args.limit === undefined ? 5 : args.limit;
-  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 5) throw new Error("limit must be an integer from 1 to 5");
-  const offset = args.offset === undefined ? 0 : args.offset;
-  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) throw new Error("offset must be a nonnegative safe integer");
-  const query = args.query.toLowerCase().trim();
-  const terms = query ? query.split(/\s+/) : [];
-  const matched = definitions.map((definition, index) => {
-    const name = definition.name.toLowerCase();
-    const description = definition.description.toLowerCase();
-    const score = terms.length ? terms.reduce((sum, term) => sum + (name.includes(term) ? 3 : description.includes(term) ? 1 : 0), 0) : 1;
-    return { definition, score, index };
-  }).filter(match => match.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
-  const page = matched.slice(offset, offset + limit);
-  const nextOffset = offset + page.length;
-  return { tools: page.map(match => match.definition), total: matched.length,
-    ...(nextOffset < matched.length ? { nextOffset } : {}),
-  };
 }
 
 /** A fresh timer/controller per operation; rejection observes late completions without retrying. Zero means parent-abort only. */

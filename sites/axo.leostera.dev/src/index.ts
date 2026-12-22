@@ -13,7 +13,6 @@ export {
   AxoPairingRateLimit,
   AxoPushRegistry,
   AxoSessionDO,
-  AxoWhatsAppDO,
 } from "@axo/api-worker";
 
 type WorkerEnvironment = Env & {
@@ -110,8 +109,6 @@ export default {
         pathname === "/.well-known/oauth-protected-resource" ||
         pathname.startsWith("/.well-known/oauth-protected-resource/") ||
         pathname === "/.well-known/oauth-authorization-server" ||
-        // A connection's OAuth sign-in: Axo's start page and the provider's callback (RFD0016).
-        pathname.startsWith("/api/v1/connections/oauth/") ||
         pathname === "/api/v1/host-pairings/redeem")
       return await api.fetch(request, env, executionContext);
     if (pathname === "/api" || pathname.startsWith("/api/"))

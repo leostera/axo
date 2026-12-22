@@ -1,6 +1,5 @@
 import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
-import { whatsappVite } from "@axo/apps/bundling";
 import { execSync } from "node:child_process";
 import { defineConfig } from "vite";
 
@@ -30,9 +29,8 @@ function exactBuild(): string {
 }
 
 export default defineConfig(({ command }) => ({
-  // WhatsApp's Baileys, bundled for Workers (packages/axo-apps/bundling.mjs).
   // `cf types` owns Bazel's read-only generated declaration; only dev may rewrite it.
-  plugins: [whatsappVite(), react(), cloudflare({ types: { generate: command !== "build" } })],
+  plugins: [react(), cloudflare({ types: { generate: command !== "build" } })],
   define: { __AXO_WEB_BUILD__: JSON.stringify(webBuild()), __AXO_BUILD__: JSON.stringify(exactBuild()) },
   build: {
     target: "es2022",

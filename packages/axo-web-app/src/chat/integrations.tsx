@@ -1,56 +1,37 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import {
   mcpfsConnectResponseSchema,
-  mcpfsLegacyChecklistSchema,
   mcpfsReconnectResponseSchema,
   mcpfsStatusSchema,
-  type McpfsLegacyChecklist,
-  type McpfsLegacyItem,
   type McpfsStatus,
 } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { relativeTime } from "./message-views.tsx";
 import { mcpfsOAuthStart } from "./route.ts";
-import { legacyItemStateLabel, mcpfsNotice, mcpfsServerStateLabel, mcpfsStateLabel, type IntegrationsNotice } from "./integrations-model.ts";
+import { mcpfsNotice, mcpfsServerStateLabel, mcpfsStateLabel, type IntegrationsNotice } from "./integrations-model.ts";
 import "./integrations.css";
 
 export { mcpfsNotice };
 
 type Notice = IntegrationsNotice;
 
-export function IntegrationsSettings({ mcpfsUrl, appsUrl, initialNotice, defaultLegacyOpen = false, onOpenActivity, onClose }: {
+export function IntegrationsSettings({ mcpfsUrl, initialNotice, onOpenActivity, onClose }: {
   mcpfsUrl: string;
-  appsUrl?: string;
   initialNotice: Notice;
-  defaultLegacyOpen?: boolean;
   onOpenActivity?: () => void;
   onClose: () => void;
 }) {
   const [status, setStatus] = useState<McpfsStatus | null>(null);
-  const [legacy, setLegacy] = useState<McpfsLegacyChecklist | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [editingUrl, setEditingUrl] = useState(false);
   const [notice, setNotice] = useState<Notice>(initialNotice);
-  const [busy, setBusy] = useState<"load" | "connect" | "reconnect" | "sync" | "disconnect" | "removeLegacy" | null>("load");
-  const [removingKey, setRemovingKey] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"load" | "connect" | "reconnect" | "sync" | "disconnect" | null>("load");
   const inputId = useId();
-
-  const loadLegacy = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const next = mcpfsLegacyChecklistSchema.parse(await requestJson(`${mcpfsUrl}/legacy`, "GET", undefined, signal));
-      if (!signal?.aborted) setLegacy(next);
-    } catch {
-      // Legacy checklist is optional during rollout; keep primary mcpfs UI healthy if unavailable.
-    }
-  }, [mcpfsUrl]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setBusy("load");
     try {
-      const [next] = await Promise.all([
-        requestJson(mcpfsUrl, "GET", undefined, signal).then((data) => mcpfsStatusSchema.parse(data)),
-        loadLegacy(signal),
-      ]);
+      const next = mcpfsStatusSchema.parse(await requestJson(mcpfsUrl, "GET", undefined, signal));
       if (signal?.aborted) return;
       setStatus(next);
       setUrlInput((current) => current || next.endpointUrl || "");
@@ -60,7 +41,7 @@ export function IntegrationsSettings({ mcpfsUrl, appsUrl, initialNotice, default
     } finally {
       if (!signal?.aborted) setBusy(null);
     }
-  }, [mcpfsUrl, loadLegacy]);
+  }, [mcpfsUrl]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -171,35 +152,9 @@ export function IntegrationsSettings({ mcpfsUrl, appsUrl, initialNotice, default
     }
   };
 
-  const handleRemoveLegacy = async (item: McpfsLegacyItem) => {
-    if (busy || !appsUrl) return;
-    const itemKey = `${item.kind}:${item.service}:${item.account ?? ""}`;
-    const label = item.account ? `${item.title} (${item.account})` : item.title;
-    const verb = item.kind === "app" ? "Sign out" : "Remove";
-    if (!window.confirm(`${verb} legacy ${label}? Its legacy Axo Apps credential will be removed. You can connect the equivalent server in mcpfs instead.`)) {
-      return;
-    }
-    setBusy("removeLegacy");
-    setRemovingKey(itemKey);
-    setNotice(null);
-    try {
-      const payload = item.kind === "app" && item.account ? { account: item.account } : {};
-      await requestJson(`${appsUrl}/${encodeURIComponent(item.service)}/remove`, "POST", payload);
-      await loadLegacy();
-      setNotice({ kind: "ok", text: item.kind === "app" ? `Signed out ${label}.` : `Removed ${label}.` });
-    } catch (error) {
-      setNotice({ kind: "error", text: errorMessage(error) });
-    } finally {
-      setRemovingKey(null);
-      setBusy(null);
-    }
-  };
-
   const isConfigured = Boolean(status?.endpointUrl);
   const showUrlForm = !isConfigured || editingUrl;
   const externalCount = status ? status.servers.filter((server) => !server.nativeInAxoCloud).length : 0;
-  const legacyItems = legacy?.items ?? [];
-  const legacyDashboardUrl = status?.dashboardUrl ?? legacy?.dashboardUrl ?? null;
 
   return (
     <div className="settings-page" role="region" aria-label="Integrations">
@@ -394,77 +349,6 @@ export function IntegrationsSettings({ mcpfsUrl, appsUrl, initialNotice, default
                       )}
                     </div>
                   </section>
-                ) : null}
-
-                {legacyItems.length > 0 ? (
-                  <details className="integrations-legacy" open={defaultLegacyOpen} aria-label="Legacy Apps Migration Checklist">
-                    <summary className="integrations-legacy-summary">
-                      <span className="integrations-legacy-heading">
-                        <Icon name="chevronRight" size={14} />
-                        <strong>Legacy Apps Migration Checklist</strong>
-                      </span>
-                      <span className="integrations-legacy-badges">
-                        <span className="integrations-pill deprecated">Deprecated</span>
-                        <span className="integrations-pill">
-                          {legacyItems.length} {legacyItems.length === 1 ? "remaining" : "remaining"}
-                        </span>
-                      </span>
-                    </summary>
-                    <div className="integrations-legacy-body">
-                      <p className="integrations-meta">
-                        Legacy Axo Apps and per-server MCP connections are read-only and will be retired. Move each integration into mcpfs, then sign out or remove it below.
-                      </p>
-                      <div className="integrations-server-list">
-                        {legacyItems.map((item) => {
-                          const itemKey = `${item.kind}:${item.service}:${item.account ?? ""}`;
-                          const removing = removingKey === itemKey;
-                          const detail = item.lastError
-                            ? `${item.account ?? item.url ?? item.service} · ${item.lastError}`
-                            : `${item.account ?? item.url ?? item.service} · ${legacyItemStateLabel(item.state)}`;
-                          return (
-                            <div key={itemKey} className="integrations-server-row">
-                              <div className="integrations-server-main">
-                                <span
-                                  className={`integrations-dot ${item.state === "ready" ? "ready" : "error"}`}
-                                  aria-label={legacyItemStateLabel(item.state)}
-                                  title={legacyItemStateLabel(item.state)}
-                                />
-                                <div className="integrations-server-copy">
-                                  <strong>{item.title}</strong>
-                                  <small>{detail}</small>
-                                </div>
-                              </div>
-                              <div className="integrations-server-tags">
-                                <span className="integrations-pill">
-                                  {item.kind === "app" ? "Legacy app" : "Legacy MCP"}
-                                </span>
-                                {legacyDashboardUrl ? (
-                                  <a
-                                    className="link"
-                                    href={legacyDashboardUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                  >
-                                    Move to mcpfs ↗
-                                  </a>
-                                ) : null}
-                                {appsUrl ? (
-                                  <button
-                                    className="bordered-button integrations-legacy-remove"
-                                    type="button"
-                                    disabled={busy !== null}
-                                    onClick={() => void handleRemoveLegacy(item)}
-                                  >
-                                    {removing ? "Removing…" : item.kind === "app" ? "Sign out" : "Remove"}
-                                  </button>
-                                ) : null}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </details>
                 ) : null}
 
                 {onOpenActivity ? (

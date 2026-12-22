@@ -22,8 +22,6 @@ interface Env {
   APNS_PRIVATE_KEY?: string;
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
-  GOOGLE_CLIENT_ID: string;
-  GOOGLE_CLIENT_SECRET: string;
 }
 
 // The Worker runs on workerd, but the combined Worker/Node test typecheck also includes DOM Crypto.
@@ -44,7 +42,6 @@ declare namespace Cloudflare {
       | "AxoPairingIndex"
       | "AxoPairingRateLimit"
       | "AxoPushRegistry"
-      | "AxoSessionDO"
-      | "AxoWhatsAppDO";
+      | "AxoSessionDO";
   }
 }

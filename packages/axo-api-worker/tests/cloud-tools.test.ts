@@ -6,9 +6,9 @@ import { CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, CLOUD_TOOL_OUTPUT_BYTES, CLOUD_TOOL_TI
 import { createCloudTools } from "../src/mcp/cloud-tools-bridge";
 import { fleetToolDefinitions } from "../src/http/managed-agents-mcp";
 import { Keyring } from "../src/auth/keys";
+import { CallLog } from "../src/audit/call-log";
 import { cloudHostId } from "../src/cloud-host";
 import type { AccountAssets } from "../src/assets/store";
-import { FakeMcp } from "./fake-mcp";
 import { sqlStorage } from "./sql-storage";
 
 // Only the unused Dynamic Worker runner needs this platform base class in these unit tests.
@@ -226,110 +226,13 @@ test("app names are provider-safe, max64, collision-safe, deterministic and disp
   assert.deepEqual(reverse.definitions, tools.definitions);
 });
 
-test("large app catalogs advertise bounded discovery while every original app route remains executable", async () => {
-  const originals = Array.from({ length: 220 }, (_, index) => appTool("docs", `tool_${String(index).padStart(3, "0")}`));
-  originals.push(appTool("apps.gmail", "search_messages"), appTool("docs", "a-b"), appTool("docs", "a_b"));
-  const f = fixture(originals);
+test("legacy apps_tools_search and apps_tools_call are retired and rejected as unknown tools", async () => {
+  const f = fixture([appTool("notify", "send"), appTool("assets", "list")]);
   const tools = await createCloudTools(f.options);
-  assert.ok(tools.definitions.length <= 128);
-  assert.deepEqual(tools.definitions.filter(def => !def.name.startsWith("apps_tools_")), fleetToolDefinitions().map(raw => ({
-    name: raw.name, description: raw.description, inputSchema: raw.inputSchema,
-  })));
-  assert.deepEqual(tools.definitions.slice(-2).map(def => def.name), ["apps_tools_search", "apps_tools_call"]);
-  const searchSchema = tools.definitions.find(def => def.name === "apps_tools_search")!.inputSchema as any;
-  assert.equal(searchSchema.properties.limit.maximum, 5);
-  const listed = data(await tools.call("apps_tools_search", { query: "docs", limit: 5 }));
-  assert.equal(listed.tools.length, 5);
-  assert.equal(listed.total, 222);
-  // Search and execute every app, including sanitized-name collisions, without changing its schema or identity.
-  for (const original of originals) {
-    const found = data(await tools.call("apps_tools_search", { query: original.description, limit: 5 })).tools
-      .find((definition: any) => definition.description === original.description);
-    assert.ok(found, original.description);
-    assert.deepEqual(found.inputSchema, original.inputSchema);
-    assert.deepEqual(data(await tools.call("apps_tools_call", { name: found.name, argumentsJson: '{"query":"hello"}' })), {
-      service: original.service, tool: original.name, args: { query: "hello" },
-    });
-    assert.equal(f.appCalls.at(-1).sessionId, SESSION);
-    assert.equal(f.appCalls.at(-1).hostId, HOST);
-  }
-  assert.equal(f.appCalls.length, originals.length);
-  assert.deepEqual(data(await tools.call("hosts_list", {})).hosts.map((host: any) => host.name), ["studio"]);
-});
-
-test("app discovery pages every deterministic catalog entry with empty queries or identical descriptions", async () => {
-  const originals = Array.from({ length: 220 }, (_, index) => ({
-    ...appTool("docs", `tool_${String(index).padStart(3, "0")}`), description: "Identical catalog description",
-  }));
-  const f = fixture(originals);
-  const tools = await createCloudTools(f.options);
-  const collect = async (query: string) => {
-    const names: string[] = [];
-    let offset = 0;
-    for (;;) {
-      const page = data(await tools.call("apps_tools_search", { query, limit: 5, offset }));
-      assert.equal(page.total, originals.length);
-      assert.ok(page.tools.length <= 5);
-      names.push(...page.tools.map((definition: any) => definition.name));
-      if (page.nextOffset === undefined) break;
-      assert.equal(page.nextOffset, offset + page.tools.length);
-      offset = page.nextOffset;
-    }
-    return names;
-  };
-  const all = await collect("");
-  assert.equal(all.length, originals.length);
-  assert.equal(new Set(all).size, originals.length);
-  assert.deepEqual(all, [...all].sort());
-  assert.deepEqual(await collect("Identical catalog description"), all);
-  assert.deepEqual(data(await tools.call("apps_tools_call", { name: all.at(-1), argumentsJson: "{}" })), {
-    service: "docs", tool: "tool_219", args: {},
-  });
-  assert.deepEqual(data(await tools.call("apps_tools_search", { query: "", offset: 220 })), { tools: [], total: 220 });
-  for (const offset of [-1, 0.5, "5", null, Number.MAX_SAFE_INTEGER + 1])
-    assert.match(await tools.call("apps_tools_search", { query: "", offset }), /nonnegative safe integer/);
-});
-
-test("discovery activates only above 120 definitions; smaller direct surfaces stay unchanged", async () => {
-  const count = 120 - fleetToolDefinitions().length;
-  assert.ok(count > 0);
-  const apps = Array.from({ length: count }, (_, index) => appTool("docs", `tool_${index}`));
-  const direct = await createCloudTools(fixture(apps).options);
-  assert.equal(direct.definitions.length, 120);
-  assert.ok(!direct.definitions.some(definition => definition.name === "apps_tools_call"));
-  assert.equal(direct.definitions.filter(definition => definition.name.startsWith("app_")).length, apps.length);
-  assert.match(await direct.call("apps_tools_search", { query: "docs" }), /Unknown cloud tool/);
-  const discovered = await createCloudTools(fixture([...apps, appTool("docs", "overflow")]).options);
-  assert.equal(discovered.definitions.length, fleetToolDefinitions().length + 2);
-});
-
-test("app router rejects malformed JSON, nonobjects, fleet tools and recursion before external dispatch", async () => {
-  const f = fixture(Array.from({ length: 220 }, (_, index) => appTool("docs", `tool_${index}`)));
-  const tools = await createCloudTools(f.options);
-  for (const argumentsJson of ["{", "null", "[]", "1", "true", '"text"', {}])
-    assert.ok(JSON.parse(await tools.call("apps_tools_call", { name: "app_docs_tool_0", argumentsJson })).error);
-  for (const name of ["hosts_list", "agents_prompt", "apps_tools_call", "apps_tools_search", "nonexistent"])
-    assert.match(await tools.call("apps_tools_call", { name, argumentsJson: "{}" }), /requires an app tool name/);
-  for (const limit of [0, 6, 1.5, "5", null])
-    assert.match(await tools.call("apps_tools_search", { query: "docs", limit }), /integer from 1 to 5/);
-  assert.equal(data(await tools.call("apps_tools_search", { query: "definitely_no_match" })).tools.length, 0);
+  assert.ok(!tools.definitions.some(def => def.name === "apps_tools_search" || def.name === "apps_tools_call"));
+  assert.match(await tools.call("apps_tools_search", { query: "notify" }), /Unknown cloud tool/);
+  assert.match(await tools.call("apps_tools_call", { name: "app_notify_send", argumentsJson: "{}" }), /Unknown cloud tool/);
   assert.equal(f.appCalls.length, 0);
-  assert.equal(f.calls.length, 0);
-});
-
-test("app router uses the same timeout and per-invocation cancellation as a direct call", async t => {
-  const f = fixture(Array.from({ length: 220 }, (_, index) => appTool("docs", `tool_${index}`)));
-  f.manager.callCloudAppTool = async input => { f.appCalls.push(input); return new Promise(() => undefined); };
-  const tools = await createCloudTools(f.options);
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const pending = tools.call("apps_tools_call", { name: "app_docs_tool_0", argumentsJson: "{}" });
-  await settle();
-  t.mock.timers.tick(CLOUD_TOOL_TIMEOUT_MS);
-  assert.match(await pending, /timed out/);
-  await settle();
-  assert.deepEqual(f.cancellations, [f.appCalls[0].callId]);
-  assert.equal(f.appCalls[0].tool, "tool_0");
-  assert.ok(data(await tools.call("hosts_list", {})).hosts.length);
 });
 
 test("failed or timed-out app discovery leaves fleet tools usable", async t => {
@@ -473,53 +376,50 @@ test("internal project RPCs require an indexed session on this account's determi
   assert.equal(sharedCalls.length, 2, "invalid source never reaches the shared mutation/usage core");
 });
 
-test("AccountApps exposes every builtin, third-party and asset tool, reusing logging and dispatch but refusing local adapters", async () => {
-  const remote = new FakeMcp();
-  remote.requireAuth = false;
+test("AccountApps exposes native notify and asset tools only, reusing logging and dispatch while refusing local adapters", async () => {
   const sql = sqlStorage();
   const background: Promise<unknown>[] = [];
-  const assets = { list: async () => ({ assets: [], next: null, usage: { bytes: 0, count: 0 } }) } as unknown as AccountAssets;
+  let assetListCalls = 0;
+  const assets = {
+    list: async () => {
+      assetListCalls++;
+      return { assets: [], next: null, usage: { bytes: 0, count: 0 } };
+    },
+  } as unknown as AccountAssets;
+  const keys = Keyring.legacy("cloud-tools-test-secret-at-least-thirty-two-bytes");
   const apps = new AccountApps({
-    sql, keys: Keyring.legacy("cloud-tools-test-secret-at-least-thirty-two-bytes"), accountId: ACCOUNT,
+    accountId: ACCOUNT,
     loader: {} as any, hosts: () => [{ hostId: HOST, hostGeneration: GENERATION, label: "Studio", linkedAt: 1 }],
     presence: async () => ({ online: true, hostGeneration: GENERATION }),
     callHost: async () => { throw new Error("No local execution in this test"); },
-    google: { clientId: "test-client", clientSecret: "test-secret" },
-    fetcher: (async (input, init) => {
-      const response = await remote.handle(new Request(input, init));
-      return response ?? new Response("not found", { status: 404 });
-    }) as typeof fetch,
     waitUntil: promise => { background.push(promise); }, assets,
     notify: async () => ({ id: "test-notification", queued: true }),
+    log: new CallLog(sql, keys, ACCOUNT),
   });
-  await apps.thirdParty.add("docs", remote.url);
   const exposed = apps.cloudTools();
-  for (const tool of [...apps.apps.tools(), ...apps.thirdParty.tools()])
-    assert.ok(exposed.some(def => def.service === tool.service && def.name === tool.name), `${tool.service}.${tool.name}`);
   assert.deepEqual(exposed.filter(tool => tool.service === "assets").map(tool => tool.name), ["list", "get", "read", "save"]);
+  assert.deepEqual(exposed.filter(tool => tool.service === "notify").map(tool => tool.name), ["send"]);
+  assert.equal(exposed.length, 5, "only native notify and assets tools are exposed");
   assert.ok(exposed.every(tool => !["bash", "hosts", "computer", "ai", "fs"].includes(tool.service)));
   const source = { hostId: HOST, sessionId: SESSION };
-  assert.ok(exposed.some(tool => tool.service === "notify"));
   assert.deepEqual(await apps.callCloudTool(source, crypto.randomUUID(), "notify", "send", { title: "Done", message: "Your task is ready." }, 1000), { id: "test-notification", queued: true });
-  assert.deepEqual(await apps.callCloudTool(source, crypto.randomUUID(), "assets", "list", {}, 1000), await assets.list(null, 50));
-  await apps.callCloudTool(source, crypto.randomUUID(), "docs", "list_issues", { team: "Axo" }, 1000);
-  assert.equal(remote.calls.at(-1)?.tool, "list-issues");
-  assert.deepEqual(remote.calls.at(-1)?.args, { team: "Axo" });
+  assert.deepEqual(await apps.callCloudTool(source, crypto.randomUUID(), "assets", "list", {}, 1000), { assets: [], next: null, usage: { bytes: 0, count: 0 } });
   const logs = await apps.readLog();
-  assert.ok(logs.some(log => log.service === "docs" && log.tool === "list_issues"));
-  await assert.rejects(apps.callCloudTool(source, crypto.randomUUID(), "apps.gmail", "get_profile", { account: "ada@example.test" }, 1000), /sign in|sign-in/i);
+  assert.ok(logs.some(log => log.service === "notify" && log.tool === "send"));
+  assert.ok(logs.some(log => log.service === "assets" && log.tool === "list"));
+  await assert.rejects(apps.callCloudTool(source, crypto.randomUUID(), "apps.gmail", "get_profile", { account: "ada@example.test" }, 1000), /Unknown cloud app tool/);
   await assert.rejects(apps.callCloudTool(source, crypto.randomUUID(), "bash", "run", { command: "id" }, 1000), /Unknown cloud app tool/);
   await assert.rejects(apps.callCloudTool({ ...source, hostId: crypto.randomUUID() }, crypto.randomUUID(), "assets", "list", {}, 1000), /no longer paired/);
   // Authorization is inside the same cancellation scope: late ownership checks must not execute a timed-out tool.
   let release!: (allowed: boolean) => void;
   const callId = crypto.randomUUID();
-  const late = apps.callCloudTool(source, callId, "docs", "list_issues", {}, 1000,
+  const before = assetListCalls;
+  const late = apps.callCloudTool(source, callId, "assets", "list", {}, 1000,
     () => new Promise(resolve => { release = resolve; }));
-  const before = remote.calls.length;
   apps.cancelCloudTool(callId);
   await assert.rejects(late, /cancelled/);
   release(true);
   await settle();
-  assert.equal(remote.calls.length, before);
+  assert.equal(assetListCalls, before);
   await Promise.allSettled(background);
 });

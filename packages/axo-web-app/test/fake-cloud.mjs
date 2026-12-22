@@ -88,7 +88,8 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const heldReplies = new Map();
   const http = createHttpServer((request, response) => {
     response.setHeader("Content-Type", "application/json");
-    if (request.url?.startsWith("/api/v1/account/apps")) return response.end(JSON.stringify({ apps: [] }));
+    if (request.url?.startsWith("/api/v1/account/activity/integrity")) return response.end(JSON.stringify({ verified: true, events: 0, head: null, brokenAt: null, reason: null }));
+    if (request.url?.startsWith("/api/v1/account/activity")) return response.end(JSON.stringify({ records: [] }));
     if (request.url?.startsWith("/api/v1/account/project-defaults")) {
       if (request.method === "GET") {
         return response.end(JSON.stringify(defaultsState));

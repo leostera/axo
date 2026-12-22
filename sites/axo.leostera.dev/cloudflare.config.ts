@@ -45,9 +45,6 @@ export default defineConfig(({ isPreview }) => {
         APNS_PRIVATE_KEY: bindings.secret(),
         APNS_KEY_ID: bindings.secret(),
         APNS_TEAM_ID: bindings.secret(),
-        // Axo's Google OAuth client, for the Gmail app (codemode.apps.gmail.*). Optional: without it apps are unavailable.
-        GOOGLE_CLIENT_ID: bindings.secret(),
-        GOOGLE_CLIENT_SECRET: bindings.secret(),
         // Runs scripts in Dynamic Workers with no network of their own (RFD0016).
         LOADER: bindings.workerLoader(),
         // Private KeystoneDB Worker for per-account durable agent inboxes and read receipts.
@@ -64,8 +61,8 @@ export default defineConfig(({ isPreview }) => {
         AxoClientDO: exports.durableObject({ storage: "sqlite" }),
         // One per account: the assets index and quota (RFD0030).
         AxoAssetsDO: exports.durableObject({ storage: "sqlite" }),
-        // One per linked WhatsApp device of an account's (RFD0016, Linked devices).
-        AxoWhatsAppDO: exports.durableObject({ storage: "sqlite" }),
+        // Retired in RFD0104 Phase 3 (WhatsApp moved to mcpfs).
+        AxoWhatsAppDO: exports.durableObject({ state: "deleted" }),
         // Workers Cache in front of the asset reads; the default entrypoint stays uncached.
         AxoAssetCache: exports.worker({ cache: { enabled: true } }),
       },

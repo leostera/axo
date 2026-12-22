@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cloudProvidersSnapshotSchema, type CloudProviderLogin, type CloudProvidersSnapshot } from "@axo/protocol";
+import { pollDeviceCode, requestDeviceCode } from "@axo/apps";
 import { CATALOG_TIMEOUT_MS, CloudProviders } from "../src/cloud-providers";
-import { BuiltinApps } from "../src/apps/builtin";
 import { Keyring } from "../src/auth/keys";
 import { FakeOpenAI } from "./fake-openai";
 import { sqlStorage } from "./sql-storage";
@@ -24,7 +24,6 @@ function fixture(extraDeps: { catalogTimeoutMs?: number } = {}) {
   }) as typeof fetch;
   const background: Promise<unknown>[] = [];
   const deps = { sql, keys, accountId, fetcher, now: () => now, waitUntil: (p: Promise<unknown>) => { background.push(p); }, ...extraDeps };
-  const apps = new BuiltinApps(deps);
   const providers = new CloudProviders(deps);
   const tick = (ms: number) => { now += ms; };
   const login = async () => {
@@ -34,7 +33,7 @@ function fixture(extraDeps: { catalogTimeoutMs?: number } = {}) {
     assert.deepEqual(await providers.request({ op: "pollLogin", provider: "openai", flowId: flow.flowId }), { status: "connected" });
     return flow;
   };
-  return { sql, keys, accountId, deps, providers, apps, openai, calls, tick, login, background, handle: (f: typeof handler) => { handler = f; } };
+  return { sql, keys, accountId, deps, providers, openai, calls, tick, login, background, handle: (f: typeof handler) => { handler = f; } };
 }
 const entry = (snapshot: CloudProvidersSnapshot, id = "openai") => snapshot.providers.find(p => p.id === id)!;
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -218,10 +217,19 @@ test("a completed exchange cannot resurrect credentials after disconnect, and pa
 
 test("existing ChatGPT App grant migrates losslessly into an owned deviceCode credential and survives app_accounts removal", async () => {
   const f = fixture();
-  const login = await f.apps.startDevice("chatgpt");
-  f.openai.approve(login.userCode, "existing@example.com", "acct-existing");
+  const device = await requestDeviceCode(f.deps.fetcher);
+  f.openai.approve(device.userCode, "existing@example.com", "acct-existing");
   f.tick(5000);
-  assert.equal((await f.apps.pollDevice("chatgpt", login.flow)).state, "done");
+  const grant = await pollDeviceCode(device, f.deps.fetcher, Date.now());
+  assert.ok(grant);
+  f.sql.exec(`CREATE TABLE IF NOT EXISTS app_accounts (
+    app TEXT NOT NULL, account TEXT NOT NULL, grant_sealed TEXT, grant_generation INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT, created_at REAL NOT NULL, PRIMARY KEY (app, account))`);
+  const legacySealed = await f.keys.seal(`apps-grant\0${f.accountId}`, grant);
+  f.sql.exec(
+    "INSERT INTO app_accounts (app, account, grant_sealed, grant_generation, last_error, created_at) VALUES ('chatgpt', ?, ?, 1, NULL, ?)",
+    "existing@example.com", legacySealed, Date.now(),
+  );
 
   const snap = await f.providers.snapshot();
   assert.equal(entry(snap).authKind, "deviceCode");
