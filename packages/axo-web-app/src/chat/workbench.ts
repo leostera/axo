@@ -385,6 +385,108 @@ export function recentChatList(hosts: readonly Host[]): ChatMenuEntry[] {
   return hosts.flatMap(host => host.sessions.filter(isChat).map(session => ({ host, session }))).sort(moreRecent);
 }
 
+export const sessionStatusNames = {
+  working: "Working", needsAttention: "Needs you", ready: "Ready", starting: "Starting",
+  unavailable: "Unavailable", offline: "Offline", unknown: "Unknown",
+} as const;
+
+export interface SessionActivity {
+  readonly status: keyof typeof sessionStatusNames;
+  readonly working: boolean;
+}
+
+/** A pending question and a running command are independent. Silence doesn't end a run. */
+export function sessionActivity(
+  { host, session }: ChatMenuEntry,
+  asking?: ReadonlySet<string>,
+  running?: ReadonlySet<string>,
+): SessionActivity {
+  if (host.status === "offline") return { status: "offline", working: false };
+  const reported = session.status ?? "unknown";
+  const needsYou = Boolean(asking?.has(session.sessionId));
+  if (reported === "unavailable") {
+    return { status: needsYou ? "needsAttention" : "unavailable", working: false };
+  }
+  const working = reported === "working" || reported === "starting" || Boolean(running?.has(session.sessionId));
+  const status = needsYou
+    ? "needsAttention"
+    : reported === "needsAttention"
+      ? "needsAttention"
+      : reported === "starting"
+        ? "starting"
+        : working
+          ? "working"
+          : reported;
+  return { status, working };
+}
+
+/** Display-title order must not depend on live activity timestamps, even when titles compare equal. */
+export function compareChatTitles(a: ChatMenuEntry, b: ChatMenuEntry): number {
+  return chatTitle(a.session).trimStart().localeCompare(chatTitle(b.session).trimStart(), undefined, { sensitivity: "base", numeric: true })
+    || a.host.hostId.localeCompare(b.host.hostId)
+    || a.session.sessionId.localeCompare(b.session.sessionId);
+}
+
+/** Workspace priority group index: 0 = Needs you, 1 = Working, 2 = Idle. */
+export function workspaceGroupRank(status: keyof typeof sessionStatusNames): 0 | 1 | 2 {
+  switch (status) {
+    case "needsAttention": return 0;
+    case "working":
+    case "starting": return 1;
+    default: return 2;
+  }
+}
+
+export type ProjectArchiveTarget =
+  | { readonly kind: "chat"; readonly hostId: string; readonly sessionId: string }
+  | { readonly kind: "new"; readonly projectId: string };
+
+/**
+ * Fallback destination after archiving or losing the currently active session in an active project:
+ * 1. The project's non-archived coordinator (if it exists and isn't the archived session).
+ * 2. Otherwise, the next non-archived session in the project in workspace order (Needs you -> Working A–Z -> Idle recent).
+ * 3. Otherwise, the project's own New Chat so the user stays in the project workspace.
+ */
+export function projectArchiveFallback(
+  project: Project | undefined,
+  recentChats: readonly ChatMenuEntry[],
+  archived: ProjectRef,
+  asking?: ReadonlySet<string>,
+  working?: ReadonlySet<string>,
+): ProjectArchiveTarget | null {
+  if (!project || project.archived) return null;
+  const isArchived = (hostId: string, sessionId: string) =>
+    hostId === archived.hostId && sessionId === archived.sessionId;
+  const memberKeys = new Set(project.sessions.map(ref => `${ref.hostId}/${ref.sessionId}`));
+  const remaining = recentChats.filter(entry =>
+    memberKeys.has(chatKey(entry)) && !isArchived(entry.host.hostId, entry.session.sessionId),
+  );
+
+  const lead = project.coordinator;
+  if (lead && !isArchived(lead.hostId, lead.sessionId)) {
+    const coordinator = remaining.find(entry =>
+      entry.host.hostId === lead.hostId && entry.session.sessionId === lead.sessionId,
+    ) ?? recentChats.find(entry =>
+      entry.host.hostId === lead.hostId && entry.session.sessionId === lead.sessionId && !isArchived(entry.host.hostId, entry.session.sessionId),
+    );
+    if (coordinator) {
+      return { kind: "chat", hostId: coordinator.host.hostId, sessionId: coordinator.session.sessionId };
+    }
+  }
+
+  if (remaining.length > 0) {
+    const groups: [ChatMenuEntry[], ChatMenuEntry[], ChatMenuEntry[]] = [[], [], []];
+    for (const entry of remaining) {
+      groups[workspaceGroupRank(sessionActivity(entry, asking, working).status)].push(entry);
+    }
+    groups[1].sort(compareChatTitles);
+    const next = groups[0][0] ?? groups[1][0] ?? groups[2][0];
+    if (next) return { kind: "chat", hostId: next.host.hostId, sessionId: next.session.sessionId };
+  }
+
+  return { kind: "new", projectId: project.id };
+}
+
 /** A chat's key in the menu. */
 export function chatKey(entry: ChatMenuEntry): string {
   return `${entry.host.hostId}/${entry.session.sessionId}`;
@@ -1361,8 +1463,44 @@ export class ChatWorkbench {
     }
   }
 
+  private currentProjects(): readonly Project[] {
+    return this.projectSnapshot?.projects ?? this.cachedProjects;
+  }
+
   private projectOf({ hostId, sessionId }: ProjectRef): Project | undefined {
     return this.projectSnapshot?.projects.find(p => p.sessions.some(ref => ref.hostId === hostId && ref.sessionId === sessionId));
+  }
+
+  private projectForSession({ hostId, sessionId }: ProjectRef): Project | undefined {
+    return this.currentProjects().find(p => p.sessions.some(ref => ref.hostId === hostId && ref.sessionId === sessionId));
+  }
+
+  private resolveArchiveProject(ref: ProjectRef, fallbackId?: string): Project | undefined {
+    return this.projectForSession(ref) ?? (fallbackId ? this.currentProjects().find(p => p.id === fallbackId) : undefined);
+  }
+
+  private askingSessionIds(): ReadonlySet<string> {
+    return new Set(this.questions().map(question => question.elicitation.sessionId));
+  }
+
+  private selectFallbackAfterArchive(project: Project | undefined, archived: ProjectRef): void {
+    const target = projectArchiveFallback(
+      project,
+      this.recentChats,
+      archived,
+      this.askingSessionIds(),
+      new Set(this.workingSessionIds),
+    );
+    if (target?.kind === "chat") {
+      this.selectChat(target.hostId, target.sessionId);
+    } else if (target?.kind === "new") {
+      this.newChat(null, target.projectId);
+    } else {
+      this.selection = { kind: "new" };
+      this.branchFocus = undefined;
+      this.navigationRevision += 1;
+      this.changed();
+    }
   }
 
   /** A retry can find the session already filed. Never move it back from someone else's choice. */
@@ -1555,7 +1693,24 @@ export class ChatWorkbench {
     const selection = this.selection;
     if (selection?.kind === "chat" && this.openHost && !this.selectedSession && !this.chats.get(selection.sessionId)?.pending.length && !this.opened?.changingBranch) {
       // The chat on screen is gone from its Mac.
-      this.selection = { kind: "new" };
+      const vanished: ProjectRef = { hostId: this.openHost.hostId, sessionId: selection.sessionId };
+      if (this.opened?.hostId === vanished.hostId && this.opened.sessionId === vanished.sessionId) this.closeOpened();
+      const target = this.hostsPhase === "loaded"
+        ? projectArchiveFallback(
+            this.projectForSession(vanished),
+            this.recentChats,
+            vanished,
+            this.askingSessionIds(),
+            new Set(this.workingSessionIds),
+          )
+        : null;
+      if (target?.kind === "chat") {
+        this.selectChat(target.hostId, target.sessionId);
+      } else if (target?.kind === "new") {
+        this.newChat(null, target.projectId);
+      } else {
+        this.selection = { kind: "new" };
+      }
     }
   }
 
@@ -2954,7 +3109,9 @@ export class ChatWorkbench {
     const { sessionId } = session;
     const connection = this.connection;
     if (!connection || this.chatActionError(host, sessionId)) return false;
-    const coordinator = this.projectOf({ hostId: host.hostId, sessionId })?.coordinator;
+    const archivedRef: ProjectRef = { hostId: host.hostId, sessionId };
+    const initialProject = this.projectForSession(archivedRef);
+    const coordinator = (this.projectOf(archivedRef) ?? initialProject)?.coordinator;
     if (coordinator?.hostId === host.hostId && coordinator.sessionId === sessionId) {
       this.report("Make another session coordinator or remove this session from its project before archiving it.");
       return false;
@@ -2967,15 +3124,15 @@ export class ChatWorkbench {
       return false;
     }
     if (!this.hosts.some(current => current.hostId === host.hostId && current.hostGeneration === host.hostGeneration)) return true;
+    const wasSelected = this.openHostId === host.hostId && this.selection?.kind === "chat" && this.selection.sessionId === sessionId;
+    const project = this.resolveArchiveProject(archivedRef, initialProject?.id);
     if (this.opened?.hostId === host.hostId && this.opened.sessionId === sessionId) this.closeOpened();
-    if (this.openHostId === host.hostId && this.selection?.kind === "chat" && this.selection.sessionId === sessionId) {
-      this.selection = { kind: "new" };
-      this.navigationRevision += 1;
-    }
+    if (wasSelected) this.selection = null;
     this.sessions.get(host.hostId)?.delete(sessionId);
     this.pruneUnlistedSessions();
     this.rebuildHosts();
-    this.changed();
+    if (wasSelected) this.selectFallbackAfterArchive(project, archivedRef);
+    else this.changed();
     return true;
   }
 

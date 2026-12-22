@@ -9,7 +9,7 @@ import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import type { SessionsPageProps } from "./sessions-page.tsx";
 import { compareChatTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
-import { agentLabel, chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry } from "./workbench.ts";
+import { agentLabel, chatKey, chatTitle, lastActivity, shortAge, workspaceGroupRank, type ChatMenuEntry } from "./workbench.ts";
 import "./project-workspace.css";
 
 export function ProjectCog({ project }: { project: Project }) {
@@ -133,11 +133,7 @@ function SplitWorkspace({ project, children, workbench, asking, working, onSelec
 const groups = ["Needs you", "Working", "Idle"] as const;
 type Group = typeof groups[number];
 function groupFor(status: keyof typeof sessionStatusNames): Group {
-  switch (status) {
-    case "needsAttention": return "Needs you";
-    case "working": case "starting": return "Working";
-    default: return "Idle";
-  }
+  return groups[workspaceGroupRank(status)];
 }
 
 function WorkspaceSessions({ project, members, workbench, asking, working, onSelect, onAction, active, onClose }:

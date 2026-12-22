@@ -1,5 +1,10 @@
 /** Pins, seen marks and sidebar preferences stay local to this browser. */
-import { chatKey, chatTitle, lastActivity, type ChatMenuEntry } from "./workbench.ts";
+import {
+  chatKey, compareChatTitles, lastActivity, sessionActivity, sessionStatusNames,
+  type ChatMenuEntry, type SessionActivity,
+} from "./workbench.ts";
+
+export { compareChatTitles, sessionActivity, sessionStatusNames, type SessionActivity };
 
 // MARK: - Pins
 
@@ -192,41 +197,6 @@ export interface GroupingState {
   readonly working?: ReadonlySet<string>;
 }
 
-export const sessionStatusNames = {
-  working: "Working", needsAttention: "Needs you", ready: "Ready", starting: "Starting",
-  unavailable: "Unavailable", offline: "Offline", unknown: "Unknown",
-} as const;
-
-export interface SessionActivity {
-  readonly status: keyof typeof sessionStatusNames;
-  readonly working: boolean;
-}
-
-/** A pending question and a running command are independent. Silence doesn't end a run. */
-export function sessionActivity(
-  { host, session }: ChatMenuEntry,
-  asking?: ReadonlySet<string>,
-  running?: ReadonlySet<string>,
-): SessionActivity {
-  if (host.status === "offline") return { status: "offline", working: false };
-  const reported = session.status ?? "unknown";
-  const needsYou = Boolean(asking?.has(session.sessionId));
-  if (reported === "unavailable") {
-    return { status: needsYou ? "needsAttention" : "unavailable", working: false };
-  }
-  const working = reported === "working" || reported === "starting" || Boolean(running?.has(session.sessionId));
-  const status = needsYou
-    ? "needsAttention"
-    : reported === "needsAttention"
-      ? "needsAttention"
-      : reported === "starting"
-        ? "starting"
-        : working
-          ? "working"
-          : reported;
-  return { status, working };
-}
-
 /**
  * The group a chat belongs in: Pinned if pinned; Active while its agent works or waits for the
  * person or for a while after its last activity; otherwise Earlier. Unread markers do not
@@ -253,13 +223,6 @@ export function workingFirst(
     (sessionActivity(entry, asking, working).working ? running : history).push(entry);
   }
   return [...running.sort(compareChatTitles), ...history];
-}
-
-/** Display-title order must not depend on live activity timestamps, even when titles compare equal. */
-export function compareChatTitles(a: ChatMenuEntry, b: ChatMenuEntry): number {
-  return chatTitle(a.session).trimStart().localeCompare(chatTitle(b.session).trimStart(), undefined, { sensitivity: "base", numeric: true })
-    || a.host.hostId.localeCompare(b.host.hostId)
-    || a.session.sessionId.localeCompare(b.session.sessionId);
 }
 
 /** Status stays a marker, not a separate sidebar group. Pins retain their chosen order. */

@@ -1138,3 +1138,75 @@ test("activity indicators align on the right across sidebar, workspace rail, ses
     await capture(page, "right-indicators-workspace-mobile");
   } finally { await app.close(); }
 });
+
+test("archiving a project subagent stays in the project workspace and falls back to coordinator, next active session, or project new chat", options, async () => {
+  const archiveFromWorkspace = async (page, workspace, title) => {
+    const row = workspace.locator(".project-member-row").filter({ hasText: title });
+    await row.hover();
+    await row.getByRole("button", { name: `Actions for ${title}` }).click();
+    await page.getByRole("menuitem", { name: /^Archive/ }).click();
+    await page.getByRole("dialog", { name: new RegExp(`Archive .*${title}`) }).waitFor();
+    await page.getByRole("button", { name: "Archive", exact: true }).click();
+    await row.waitFor({ state: "hidden" });
+  };
+
+  // (a) & (c): Archiving a non-open subagent keeps the current view; archiving the open subagent lands on the coordinator.
+  const first = await fixture({ extraProject: spock });
+  try {
+    const { page, base } = first;
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    await page.goto(`${base}/${replay.hostId}/${replay.sessionId}`, { waitUntil: "networkidle" });
+    await heading(page, "Spock replay");
+    await workspace.waitFor();
+
+    // Archive a different (non-open) subagent ("Check timer ordering") -> stays on "Spock replay" with workspace open.
+    await archiveFromWorkspace(page, workspace, "Check timer ordering");
+    await heading(page, "Spock replay");
+    assert.equal(page.url(), `${base}/${replay.hostId}/${replay.sessionId}`);
+    await workspace.waitFor();
+
+    // Archive the currently open subagent ("Spock replay") -> lands on project coordinator ("Spock DST manager") with workspace open.
+    await archiveFromWorkspace(page, workspace, "Spock replay");
+    await page.waitForURL(`${base}/${coordinator.hostId}/${coordinator.sessionId}`);
+    await heading(page, "Spock DST manager");
+    await workspace.waitFor();
+    await workspace.locator('.project-member[aria-current="true"]').filter({ hasText: "Spock DST manager" }).waitFor();
+  } finally { await first.app.close(); }
+
+  // (b): When coordinator is archived/absent: lands on next active project session (Working before Idle), then stays in project New Chat.
+  const archivedCoord = { ...listed(sid(120), "Old Coordinator", 1), metadata: { ...listed(sid(120), "Old Coordinator", 1).metadata, archived: true } };
+  const workingSub = { ...listed(sid(121), "Active Worker", 1), status: "working", metadata: { ...listed(sid(121), "Active Worker", 1).metadata, lastMessageAt: 200 } };
+  const idleSub = { ...listed(sid(122), "Idle Subagent", 1), status: "ready", metadata: { ...listed(sid(122), "Idle Subagent", 1).metadata, lastMessageAt: 500 } };
+  const noCoordProject = {
+    id: sid(75), name: "Solo", icon: "cube", archived: false, pinned: false, instructions: "",
+    coordinator: { hostId, sessionId: sid(120) },
+    sessions: [
+      { hostId, sessionId: sid(120) },
+      { hostId, sessionId: sid(121) },
+      { hostId, sessionId: sid(122) },
+    ],
+  };
+  const second = await fixture({
+    extraProject: noCoordProject,
+    extraSessions: [archivedCoord, workingSub, idleSub],
+  });
+  try {
+    const { page, base } = second;
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    await page.goto(`${base}/${hostId}/${sid(122)}`, { waitUntil: "networkidle" });
+    await heading(page, "Idle Subagent");
+    await workspace.waitFor();
+
+    // Archiving Idle Subagent when coordinator is archived lands on Active Worker (working session in same project).
+    await archiveFromWorkspace(page, workspace, "Idle Subagent");
+    await page.waitForURL(`${base}/${hostId}/${sid(121)}`);
+    await heading(page, "Active Worker");
+    await workspace.waitFor();
+
+    // Archiving the last remaining session ("Active Worker") stays in project Solo's New Chat (NOT global New Chat!).
+    await archiveFromWorkspace(page, workspace, "Active Worker");
+    await page.waitForURL(`${base}/projects/${noCoordProject.id}/new`);
+    await workspace.waitFor();
+    await page.locator(".conversation-project").filter({ hasText: "Solo" }).waitFor();
+  } finally { await second.app.close(); }
+});

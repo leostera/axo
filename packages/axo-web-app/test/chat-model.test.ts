@@ -21,7 +21,7 @@ import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, ordered, parseGrouping, sessionActivity, SessionPins, SessionSeen, compareChatTitles, workingFirst } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, projectArchiveFallback, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -4760,5 +4760,155 @@ test("superseded thinking blocks finish immediately without blocking 20 thinking
   assert.ok(thinkingRows.every(item => item.revealed === null), "all superseded thinking blocks render whole immediately");
   assert.ok(feed.items.at(-1)?.revealed !== null, "the final assistant reply still reveals smoothly");
   feed.dispose();
+});
+
+test("projectArchiveFallback prefers coordinator, then workspace order, then project new chat", () => {
+  const secondHostId = sid(90);
+  const mkHost = (id: string, sessions: Session[]) => ({
+    hostId: id, hostGeneration, label: id === hostId ? "Desk Mac" : "Starbase", status: "online" as const, lastSeenAt: 0, sessions,
+  });
+  const mkSession = (h: string, id: string, name: string, extra: Partial<Session> = {}): Session => ({
+    hostId: h, sessionId: id, name, emoji: null, folderName: null, hasAgent: true,
+    createdAt: 100, lastMessageAt: 100, archived: false, status: "ready", ...extra,
+  });
+  const coord = mkSession(secondHostId, sid(1), "Coordinator", { lastMessageAt: 100 });
+  const sub = mkSession(hostId, sid(2), "Subagent", { lastMessageAt: 500 });
+  const workingZulu = mkSession(hostId, sid(3), "Zulu worker", { status: "working", lastMessageAt: 200 });
+  const workingAlpha = mkSession(hostId, sid(4), "Alpha worker", { status: "working", lastMessageAt: 150 });
+  const idleNew = mkSession(hostId, sid(5), "Idle recent", { lastMessageAt: 400 });
+  const idleOld = mkSession(hostId, sid(6), "Idle old", { lastMessageAt: 50 });
+  const hosts = [mkHost(hostId, [sub, workingZulu, workingAlpha, idleNew, idleOld]), mkHost(secondHostId, [coord])];
+  const entries = recentChatList(hosts);
+  const project: Project = {
+    id: sid(70), name: "Axo", icon: "bolt", instructions: "", pinned: true, archived: false,
+    coordinator: { hostId: secondHostId, sessionId: sid(1) },
+    sessions: [
+      { hostId: secondHostId, sessionId: sid(1) },
+      { hostId, sessionId: sid(2) },
+      { hostId, sessionId: sid(3) },
+      { hostId, sessionId: sid(4) },
+      { hostId, sessionId: sid(5) },
+      { hostId, sessionId: sid(6) },
+    ],
+  };
+
+  assert.deepEqual(
+    projectArchiveFallback(project, entries, { hostId, sessionId: sid(2) }),
+    { kind: "chat", hostId: secondHostId, sessionId: sid(1) },
+    "prefers active coordinator even across hosts and ahead of working subagents",
+  );
+  assert.deepEqual(
+    projectArchiveFallback({ ...project, coordinator: undefined }, entries, { hostId, sessionId: sid(2) }),
+    { kind: "chat", hostId, sessionId: sid(4) },
+    "without coordinator, picks Working alphabetically before Idle",
+  );
+  assert.deepEqual(
+    projectArchiveFallback(project, entries, { hostId: secondHostId, sessionId: sid(1) }, new Set([sid(6)])),
+    { kind: "chat", hostId, sessionId: sid(6) },
+    "when coordinator itself is archived, Needs you leads Working and Idle",
+  );
+  assert.deepEqual(
+    projectArchiveFallback(
+      { ...project, coordinator: undefined, sessions: [{ hostId, sessionId: sid(2) }, { hostId, sessionId: sid(5) }, { hostId, sessionId: sid(6) }] },
+      entries,
+      { hostId, sessionId: sid(2) },
+    ),
+    { kind: "chat", hostId, sessionId: sid(5) },
+    "among Idle sessions, picks most recently active",
+  );
+  assert.deepEqual(
+    projectArchiveFallback(
+      { ...project, coordinator: { hostId: secondHostId, sessionId: sid(99) }, sessions: [{ hostId, sessionId: sid(2) }] },
+      entries,
+      { hostId, sessionId: sid(2) },
+    ),
+    { kind: "new", projectId: project.id },
+    "when coordinator is absent/archived and no active members remain, stays in project new chat",
+  );
+  assert.equal(projectArchiveFallback({ ...project, archived: true }, entries, { hostId, sessionId: sid(2) }), null);
+  assert.equal(projectArchiveFallback(undefined, entries, { hostId, sessionId: sid(2) }), null);
+});
+
+test("archive inside a project navigates to coordinator, next active session, or project new chat, and never disrupts non-open archives", async () => {
+  const starbaseId = sid(88);
+  const starbaseGen = sid(89);
+  const account = new FakeAccount();
+  account.hello.hosts = [
+    { hostId, hostGeneration, label: "Desk Mac", online: true, lastSeenAt: 0 },
+    { hostId: starbaseId, hostGeneration: starbaseGen, label: "Starbase", online: true, lastSeenAt: 0 },
+  ];
+  const sCoord = clientSession(1, { hostId: starbaseId, metadata: { ...clientSession(1).metadata, name: "Coordinator", lastMessageAt: 100 } });
+  const sSubOpen = clientSession(2, { metadata: { ...clientSession(2).metadata, name: "Open subagent", lastMessageAt: 500 } });
+  const sSubOther = clientSession(3, { metadata: { ...clientSession(3).metadata, name: "Other subagent", lastMessageAt: 450 } });
+  const sWorking = clientSession(4, { status: "working", metadata: { ...clientSession(4).metadata, name: "Alpha working", lastMessageAt: 200 } });
+  const sIdle = clientSession(5, { metadata: { ...clientSession(5).metadata, name: "Idle member", lastMessageAt: 300 } });
+  const sArchivedProj = clientSession(6, { metadata: { ...clientSession(6).metadata, name: "Old project chat", lastMessageAt: 250 } });
+  account.hello.sessions = [sCoord, sSubOpen, sSubOther, sWorking, sIdle, sArchivedProj];
+
+  const activeProject: Project = {
+    id: sid(71), name: "Axo", icon: "bolt", instructions: "", pinned: true, archived: false,
+    coordinator: { hostId: starbaseId, sessionId: sid(1) },
+    sessions: [
+      { hostId: starbaseId, sessionId: sid(1) },
+      { hostId, sessionId: sid(2) },
+      { hostId, sessionId: sid(3) },
+    ],
+  };
+  const noCoordProject: Project = {
+    id: sid(72), name: "NoCoord", icon: "cube", instructions: "", pinned: false, archived: false,
+    sessions: [{ hostId, sessionId: sid(4) }, { hostId, sessionId: sid(5) }],
+  };
+  const archivedProject: Project = {
+    id: sid(73), name: "ArchivedProj", icon: "folder", instructions: "", pinned: false, archived: true,
+    sessions: [{ hostId, sessionId: sid(6) }],
+  };
+  account.projects = async () => ({ revision: 1, projects: [activeProject, noCoordProject, archivedProject] });
+
+  const { workbench } = await workbenchWith(account);
+  await tick();
+
+  const findEntry = (id: string) => {
+    const entry = workbench.recentChats.find(candidate => candidate.session.sessionId === id);
+    assert.ok(entry, `expected session ${id} in recentChats`);
+    return entry;
+  };
+
+  // 1. Archiving a *non-open* subagent does not change the active selection.
+  workbench.selectChat(hostId, sid(2));
+  await tick();
+  account.answers.set("axo.remote.session.close", { closed: true, sessionId: sid(3) });
+  assert.equal(await workbench.archive(findEntry(sid(3))), true);
+  assert.equal(workbench.openHostId, hostId);
+  assert.deepEqual(workbench.selection, { kind: "chat", sessionId: sid(2) });
+
+  // 2. Archiving the *open* subagent navigates to the project's coordinator (even on another host).
+  account.answers.set("axo.remote.session.close", { closed: true, sessionId: sid(2) });
+  assert.equal(await workbench.archive(findEntry(sid(2))), true);
+  assert.equal(workbench.openHostId, starbaseId);
+  assert.deepEqual(workbench.selection, { kind: "chat", sessionId: sid(1) });
+
+  // 3. In a project without a coordinator, archiving the open Idle session lands on the Working session.
+  workbench.selectChat(hostId, sid(5));
+  await tick();
+  account.answers.set("axo.remote.session.close", { closed: true, sessionId: sid(5) });
+  assert.equal(await workbench.archive(findEntry(sid(5))), true);
+  assert.equal(workbench.openHostId, hostId);
+  assert.deepEqual(workbench.selection, { kind: "chat", sessionId: sid(4) });
+
+  // 4. Archiving the last remaining session in that project stays in the project's New Chat.
+  account.answers.set("axo.remote.session.close", { closed: true, sessionId: sid(4) });
+  assert.equal(await workbench.archive(findEntry(sid(4))), true);
+  assert.deepEqual(workbench.selection, { kind: "new", projectId: noCoordProject.id });
+  assert.equal(workbench.newProjectId, noCoordProject.id);
+
+  // 5. Archiving an open session in an archived project falls back to global New Chat.
+  workbench.selectChat(hostId, sid(6));
+  await tick();
+  account.answers.set("axo.remote.session.close", { closed: true, sessionId: sid(6) });
+  assert.equal(await workbench.archive(findEntry(sid(6))), true);
+  assert.deepEqual(workbench.selection, { kind: "new" });
+  assert.equal(workbench.newProjectId, null);
+
+  workbench.dispose();
 });
 

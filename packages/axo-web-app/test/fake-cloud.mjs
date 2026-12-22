@@ -291,6 +291,13 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         send("axo.client.sessions", { hostId: row.hostId, sessions: [row] });
         return;
       }
+      if (call.method === "axo.remote.session.close") {
+        const index = sessions.findIndex(session => session.hostId === call.params.target.hostId && session.sessionId === call.params.sessionId);
+        if (index >= 0) {
+          sessions[index] = { ...sessions[index], metadata: { ...sessions[index].metadata, archived: true } };
+        }
+        return reply({ closed: true, sessionId: call.params.sessionId });
+      }
       if (call.method === "axo.remote.session.prompt") {
         prompts.push(call.params);
         if (missingProviderOnPrompt) {
