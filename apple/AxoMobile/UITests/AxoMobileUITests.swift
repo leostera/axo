@@ -412,7 +412,11 @@ final class AxoMobileUITests: XCTestCase {
     app.buttons["notification-settings-done"].tapWhereItIs()
     XCTAssertTrue(app.staticTexts["Delete the branch feat/old-ui? It has 3 unmerged commits."].waitForExistence(timeout: 5))
     app.buttons["Done"].tap()
-    app.buttons["Explain the relay"].firstMatch.tapWhereItIs()
+    XCTAssertTrue(app.navigationBars["Requests (1)"].waitForNonExistence(timeout: 5))
+    let currentChat = app.buttons["Explain the relay"].firstMatch
+    XCTAssertTrue(hittable(currentChat), "Wait for the sidebar row to settle after dismissing Requests")
+    currentChat.tapWhereItIs()
+    XCTAssertTrue(menuClosed(app))
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Explain the relay")
     XCTAssertFalse(app.buttons["elicitation-bell"].isHittable, "Requests remain global, not floating over the conversation")
   }
