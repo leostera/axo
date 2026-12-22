@@ -656,10 +656,11 @@ final class AxoMobileUITests: XCTestCase {
     let output = app.staticTexts["toolOutput"].frame
     let next = app.buttons.matching(NSPredicate(format: "label == %@", "Read file apple/AxoMobile/README.md")).firstMatch.frame
     XCTAssertGreaterThanOrEqual(next.minY, output.maxY, "the row below moved out of its way")
-    header.tapWhereItIs()
+    // Opening the tool may scroll its header above the viewport; tap() brings it back first.
+    header.tap()
     XCTAssertEqual(header.value as? String, "Collapsed")
     XCTAssertFalse(app.buttons["toolRow"].firstMatch.exists)
-    header.tapWhereItIs()
+    header.tap()
     XCTAssertTrue(app.staticTexts["toolOutput"].waitForExistence(timeout: 5), "Tool output state survives collapsing the group")
   }
 
