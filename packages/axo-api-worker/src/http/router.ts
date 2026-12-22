@@ -14,6 +14,7 @@ import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { serveActivity, serveRetiredApps, type ActivityRoute } from "./activity";
 import { completeMcpfsSignIn, serveMcpfs, startMcpfsSignIn, type McpfsRoute } from "./mcpfs";
+import { receiveMcpfsWebhook } from "../mcpfs/webhook";
 import { serveCloudProviders } from "./cloud-providers";
 import { serveProjectDefaults } from "./project-defaults";
 import {
@@ -304,6 +305,16 @@ app.all("/api/v1/account/mcpfs/oauth/callback", context =>
     context.env,
     authExports((context.executionCtx as ExecutionContext).exports),
     context.executionCtx as ExecutionContext,
+  ),
+);
+
+// Public inbound signed webhook endpoint for mcpfs MCP Events (RFD0105).
+app.all("/api/v1/webhooks/mcpfs/:accountId/:hookId", context =>
+  receiveMcpfsWebhook(
+    context.req.raw,
+    context.executionCtx as ExecutionContext,
+    context.req.param("accountId"),
+    context.req.param("hookId"),
   ),
 );
 

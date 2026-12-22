@@ -81,9 +81,12 @@ function data(text: string): any {
 test("all account MCP definitions are reused, including every fleet category; no local bash/fs adapters", async () => {
   const f = fixture();
   const tools = await createCloudTools(f.options);
-  assert.deepEqual(tools.definitions, fleetToolDefinitions().map(raw => ({
-    name: `${raw.name}`, description: raw.description, inputSchema: raw.inputSchema,
-  })));
+  assert.deepEqual(
+    tools.definitions,
+    fleetToolDefinitions()
+      .filter(raw => !String(raw.name).startsWith("mcpfs_"))
+      .map(raw => ({ name: `${raw.name}`, description: raw.description, inputSchema: raw.inputSchema })),
+  );
   for (const prefix of ["hosts_", "agents_", "sessions_", "projects_", "timers_", "terminals_", "computer_", "elicitation_", "files_"])
     assert.ok(tools.definitions.some(def => def.name.startsWith(`${prefix}`)), prefix);
   assert.ok(tools.definitions.some(def => def.name === "agents_supervise"));

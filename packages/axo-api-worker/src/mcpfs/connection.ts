@@ -1,6 +1,7 @@
 import { pkceChallenge } from "@axo/apps";
 import type { McpfsServerState, McpfsServerSummary, McpfsServersResponse, McpfsState, McpfsStatus } from "@axo/protocol";
 import { recordApiEvent } from "../observability";
+import { addColumns } from "../schema";
 import {
   callMcpfsTool,
   initializeMcpfs,
@@ -15,8 +16,35 @@ import {
   type McpfsUpstreamTool,
 } from "./client";
 import {
+  constantTimeEqual,
+  formatMcpfsEventPrompt,
+  generateWebhookHookId,
+  generateWebhookSecret,
+  MCPFS_EVENT_TOPICS,
+  MCPFS_SERVER_SYNC_DEBOUNCE_MS,
+  MCPFS_WEBHOOK_PATH_PREFIX,
+  MCPFS_WEBHOOK_TIMESTAMP_SKEW_SECONDS,
+  mcpfsEventEnvelopeSchema,
+  McpfsEventDedupStore,
+  mcpfsEventRequestId,
+  McpfsEventSubscriptionStore,
+  mcpfsOutboundSubscriptionResponseSchema,
+  verifyMcpfsWebhookSignature,
+  type McpfsCatchUpResult,
+  type McpfsEventDeliveryMode,
+  type McpfsEventEnvelope,
+  type McpfsEventTopic,
+  type McpfsEventWake,
+  type McpfsEventWakeOutcome,
+  type McpfsWebhookHeaders,
+  type McpfsWebhookResult,
+  type McpfsWebhookStatus,
+  type StoredMcpfsEventSubscription,
+} from "./events";
+import {
   createMcpfsPkceVerifier,
   discoverMcpfsOAuth,
+  MCPFS_CALLBACK_URL,
   MCPFS_SETTINGS_URL,
   MCPFS_START_PATH,
   mcpfsAuthorizationUrl,
@@ -62,6 +90,10 @@ type ConnectionRow = {
   synced_at: number | null;
   last_error: string | null;
   needs_sign_in: number;
+  webhook_id: string | null;
+  webhook_hook_id: string | null;
+  webhook_secret_sealed: string | null;
+  last_delivered_seq: number;
   created_at: number;
   updated_at: number;
 };
@@ -149,20 +181,34 @@ export type McpfsConnectionDeps = {
   waitUntil(promise: Promise<unknown>): void;
   log?: McpfsCallAuditLog;
   now?: () => number;
+  axoOrigin?: string;
+  serverSyncDebounceMs?: number;
+  dispatchWake?: (wake: McpfsEventWake) => Promise<McpfsEventWakeOutcome>;
 };
 
+const WEBHOOK_HTTP_TIMEOUT_MS = 15_000;
+
 /**
- * Owns the single account-level `mcpfs` connection inside `AxoAccountManager` (RFD0104).
+ * Owns the single account-level `mcpfs` connection inside `AxoAccountManager` (RFD0104)
+ * and its signed webhook / agent event subscriptions (RFD0105).
  *
- * All OAuth clients, grants, and PKCE verifiers remain inside the Durable Object sealed with
- * account-bound AAD (`mcpfs-client\0<accountId>`, `mcpfs-grant\0<accountId>`).
+ * All OAuth clients, grants, webhook secrets, and PKCE verifiers remain inside the Durable Object
+ * sealed with account-bound AAD (`mcpfs-client\0<accountId>`, `mcpfs-grant\0<accountId>`,
+ * `mcpfs-webhook-secret\0<accountId>`).
  */
 export class McpfsConnection {
   private rowCache: ConnectionRow | null | undefined = undefined;
   private sessionCache: McpfsSession | null = null;
   private syncInFlight: { running: Promise<void>; again: boolean } | null = null;
   private refreshInFlight: { generation: number; promise: Promise<McpfsGrant | null> } | null = null;
+  private webhookEnsureInFlight: { generation: number; promise: Promise<McpfsWebhookStatus> } | null = null;
+  private serverSyncPending: Promise<void> | null = null;
+  private serverSyncStarted = false;
+  private serverSyncDirty = false;
+  private readonly pendingTasks = new Set<Promise<unknown>>();
   private readonly activeCalls = new Map<string, AbortController>();
+  private readonly subscriptions: McpfsEventSubscriptionStore;
+  private readonly dedup: McpfsEventDedupStore;
 
   constructor(private readonly deps: McpfsConnectionDeps) {
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS mcpfs_connection (
@@ -178,9 +224,19 @@ export class McpfsConnection {
       synced_at REAL,
       last_error TEXT,
       needs_sign_in INTEGER NOT NULL DEFAULT 0,
+      webhook_id TEXT,
+      webhook_hook_id TEXT,
+      webhook_secret_sealed TEXT,
+      last_delivered_seq INTEGER NOT NULL DEFAULT 0,
       created_at REAL NOT NULL,
       updated_at REAL NOT NULL
     )`);
+    addColumns(deps.sql, "mcpfs_connection", {
+      webhook_id: "TEXT",
+      webhook_hook_id: "TEXT",
+      webhook_secret_sealed: "TEXT",
+      last_delivered_seq: "INTEGER NOT NULL DEFAULT 0",
+    });
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS mcpfs_oauth_flows (
       nonce TEXT PRIMARY KEY,
       endpoint_url TEXT NOT NULL,
@@ -189,6 +245,8 @@ export class McpfsConnection {
       opened INTEGER NOT NULL DEFAULT 0,
       redeemed INTEGER NOT NULL DEFAULT 0
     )`);
+    this.subscriptions = new McpfsEventSubscriptionStore(deps.sql);
+    this.dedup = new McpfsEventDedupStore(deps.sql);
   }
 
   private now(): number {
@@ -270,15 +328,20 @@ export class McpfsConnection {
     const { endpointUrl, dashboardUrl } = normalizeMcpfsEndpoint(rawUrl);
     const now = this.now();
     const prior = this.readRow();
+    if (prior?.webhook_id && prior.endpoint_url !== endpointUrl) {
+      this.scheduleWebhookDelete(prior.endpoint_url, prior.webhook_id, prior.grant_sealed);
+    }
     const nextGeneration = (prior?.grant_generation ?? 0) + 1;
 
     this.deps.sql.exec("DELETE FROM mcpfs_oauth_flows");
+    this.dedup.clear();
     this.deps.sql.exec(
       `INSERT INTO mcpfs_connection (
         singleton, endpoint_url, dashboard_url, discovery_json, client_sealed, grant_sealed,
         grant_generation, servers_json, tools_cache_json, synced_at, last_error, needs_sign_in,
+        webhook_id, webhook_hook_id, webhook_secret_sealed, last_delivered_seq,
         created_at, updated_at
-      ) VALUES (1, ?, ?, NULL, NULL, NULL, ?, '[]', NULL, NULL, NULL, 0, ?, ?)
+      ) VALUES (1, ?, ?, NULL, NULL, NULL, ?, '[]', NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, ?, ?)
       ON CONFLICT(singleton) DO UPDATE SET
         endpoint_url = excluded.endpoint_url,
         dashboard_url = excluded.dashboard_url,
@@ -291,6 +354,10 @@ export class McpfsConnection {
         synced_at = NULL,
         last_error = NULL,
         needs_sign_in = 0,
+        webhook_id = NULL,
+        webhook_hook_id = NULL,
+        webhook_secret_sealed = NULL,
+        last_delivered_seq = 0,
         updated_at = excluded.updated_at`,
       endpointUrl,
       dashboardUrl,
@@ -300,6 +367,7 @@ export class McpfsConnection {
     );
     this.invalidateCache();
     this.sessionCache = null;
+    this.webhookEnsureInFlight = null;
 
     try {
       await this.performSync(false);
@@ -363,13 +431,20 @@ export class McpfsConnection {
     }
   }
 
-  /** Disconnects `mcpfs` and clears all sealed OAuth clients, grants, and flows. */
+  /** Disconnects `mcpfs`, best-effort deletes the remote webhook, and wipes all local credentials & webhook state. */
   disconnect(): McpfsStatus {
+    const prior = this.readRow();
+    if (prior?.webhook_id) {
+      this.scheduleWebhookDelete(prior.endpoint_url, prior.webhook_id, prior.grant_sealed);
+    }
     this.deps.sql.exec("DELETE FROM mcpfs_connection");
     this.deps.sql.exec("DELETE FROM mcpfs_oauth_flows");
+    this.dedup.clear();
     this.invalidateCache();
     this.sessionCache = null;
     this.refreshInFlight = null;
+    this.webhookEnsureInFlight = null;
+    this.serverSyncDirty = false;
     for (const controller of this.activeCalls.values()) {
       controller.abort(new Error("mcpfs disconnected"));
     }
@@ -699,9 +774,474 @@ export class McpfsConnection {
     this.deps.waitUntil(entry.running);
   }
 
-  /** Waits for any background sync to settle (useful in tests). */
+  /** Waits for any background sync, debounced server sync, disconnect delete, or wake dispatches to settle. */
   async settled(): Promise<void> {
-    await this.syncInFlight?.running;
+    for (;;) {
+      const pending: Promise<unknown>[] = [...this.pendingTasks];
+      if (this.syncInFlight) pending.push(this.syncInFlight.running);
+      if (this.serverSyncPending) pending.push(this.serverSyncPending);
+      if (this.webhookEnsureInFlight) pending.push(this.webhookEnsureInFlight.promise);
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+  }
+
+  // ─── MCP Events: Outbound Webhook, Inbound Receiver & Agent Subscriptions ──
+
+  /**
+   * Registers or upserts the single account-level webhook subscription on `mcpfs`.
+   * Gracefully returns `"unsupported"` on HTTP 404/405/501 without failing connect/sync.
+   */
+  async ensureWebhookSubscription(): Promise<McpfsWebhookStatus> {
+    const row = this.readRow();
+    if (!row || deriveState(row) !== "ready") return "pending";
+
+    const generation = row.grant_generation;
+    if (this.webhookEnsureInFlight && this.webhookEnsureInFlight.generation === generation) {
+      return this.webhookEnsureInFlight.promise;
+    }
+
+    const promise = this.performEnsureWebhookSubscription(generation).finally(() => {
+      if (this.webhookEnsureInFlight?.generation === generation) {
+        this.webhookEnsureInFlight = null;
+      }
+    });
+    this.webhookEnsureInFlight = { generation, promise };
+    return promise;
+  }
+
+  private async performEnsureWebhookSubscription(generation: number): Promise<McpfsWebhookStatus> {
+    const row = this.readRow();
+    if (!row || row.grant_generation !== generation || deriveState(row) !== "ready") {
+      return "pending";
+    }
+
+    const existingSecret = row.webhook_secret_sealed ? await this.openWebhookSecret(row.webhook_secret_sealed) : null;
+    const hookId = row.webhook_hook_id ?? generateWebhookHookId();
+    const secret = existingSecret ?? generateWebhookSecret();
+    const mcpfsOrigin = new URL(row.endpoint_url).origin;
+    const axoOrigin = (this.deps.axoOrigin ?? new URL(MCPFS_CALLBACK_URL).origin).replace(/\/+$/, "");
+    const callbackUrl = `${axoOrigin}${MCPFS_WEBHOOK_PATH_PREFIX}/${this.deps.accountId}/${hookId}`;
+
+    const payload = JSON.stringify({
+      externalId: `axo:${this.deps.accountId}`,
+      callbackUrl,
+      secret,
+      topics: [...MCPFS_EVENT_TOPICS],
+      label: "axo-cloud",
+    });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const grant = await this.renewGrant(attempt > 0);
+      const token = grant?.accessToken ?? null;
+      let response: Response;
+      try {
+        response = await this.deps.fetcher(`${mcpfsOrigin}/api/events/subscriptions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: payload,
+          redirect: "manual",
+          signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
+        });
+      } catch {
+        return row.webhook_id ? "active" : "pending";
+      }
+
+      if (response.status === 401 && attempt === 0) {
+        await response.body?.cancel();
+        const refreshed = await this.renewGrant(true);
+        if (refreshed) continue;
+        return row.webhook_id ? "active" : "pending";
+      }
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        await response.body?.cancel();
+        return "unsupported";
+      }
+      if (response.status !== 200 && response.status !== 201) {
+        await response.body?.cancel();
+        return row.webhook_id ? "active" : "pending";
+      }
+
+      let parsedBody: unknown;
+      try {
+        parsedBody = await response.json();
+      } catch {
+        return row.webhook_id ? "active" : "pending";
+      }
+      const parsed = mcpfsOutboundSubscriptionResponseSchema.safeParse(parsedBody);
+      if (!parsed.success) {
+        return row.webhook_id ? "active" : "pending";
+      }
+
+      const effectiveSecret = parsed.data.secret ?? secret;
+      const sealedSecret = await this.seal("webhook-secret", { secret: effectiveSecret });
+      const nextSeq = Math.max(row.last_delivered_seq ?? 0, parsed.data.lastDeliveredSeq ?? 0);
+      const latest = this.readRow();
+      if (!latest || latest.grant_generation !== generation) return "pending";
+
+      this.deps.sql.exec(
+        `UPDATE mcpfs_connection
+         SET webhook_id = ?, webhook_hook_id = ?, webhook_secret_sealed = ?,
+             last_delivered_seq = MAX(COALESCE(last_delivered_seq, 0), ?), updated_at = ?
+         WHERE singleton = 1 AND grant_generation = ?`,
+        parsed.data.id,
+        hookId,
+        sealedSecret,
+        nextSeq,
+        this.now(),
+        generation,
+      );
+      this.invalidateCache();
+      return "active";
+    }
+    return "pending";
+  }
+
+  /**
+   * Verifies and processes one inbound signed webhook from `mcpfs`.
+   * Dispatches agent wakes via `waitUntil` and returns promptly (`202 Accepted`).
+   */
+  async receiveWebhook(input: {
+    hookId: string;
+    rawBody: string;
+    headers: McpfsWebhookHeaders;
+  }): Promise<McpfsWebhookResult> {
+    const row = this.readRow();
+    if (
+      !row
+      || !row.webhook_id
+      || !row.webhook_hook_id
+      || !row.webhook_secret_sealed
+      || !constantTimeEqual(row.webhook_hook_id, input.hookId)
+    ) {
+      return { status: 410, body: { error: "Webhook subscription is no longer active" } };
+    }
+
+    const { eventId, seq: seqHeader, timestamp, subscriptionId, signature } = input.headers;
+    if (!timestamp || !/^\d+$/.test(timestamp.trim())) {
+      return { status: 401, body: { error: "Missing or invalid X-Mcpfs-Timestamp header" } };
+    }
+    const timestampSec = Number(timestamp.trim());
+    const nowMs = this.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    if (!Number.isSafeInteger(timestampSec) || Math.abs(nowSec - timestampSec) > MCPFS_WEBHOOK_TIMESTAMP_SKEW_SECONDS) {
+      return { status: 401, body: { error: "Webhook timestamp outside allowed skew window" } };
+    }
+
+    if (!subscriptionId || !constantTimeEqual(subscriptionId.trim(), row.webhook_id)) {
+      return { status: 401, body: { error: "Webhook subscription ID mismatch" } };
+    }
+
+    if (!signature) {
+      return { status: 401, body: { error: "Missing X-Mcpfs-Signature header" } };
+    }
+    const secret = await this.openWebhookSecret(row.webhook_secret_sealed);
+    if (!secret) {
+      return { status: 410, body: { error: "Webhook subscription is no longer active" } };
+    }
+    const validSignature = await verifyMcpfsWebhookSignature(secret, timestamp.trim(), input.rawBody, signature);
+    if (!validSignature) {
+      return { status: 401, body: { error: "Invalid webhook signature" } };
+    }
+
+    const cleanEventId = eventId?.trim() ?? "";
+    if (!cleanEventId || cleanEventId.length > 128) {
+      return { status: 400, body: { error: "Missing or invalid X-Mcpfs-Event-Id header" } };
+    }
+    if (!seqHeader || !/^\d+$/.test(seqHeader.trim())) {
+      return { status: 400, body: { error: "Missing or invalid X-Mcpfs-Seq header" } };
+    }
+    const headerSeq = Number(seqHeader.trim());
+    if (!Number.isSafeInteger(headerSeq) || headerSeq < 0) {
+      return { status: 400, body: { error: "Invalid X-Mcpfs-Seq value" } };
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(input.rawBody);
+    } catch {
+      return { status: 400, body: { error: "Invalid JSON webhook payload" } };
+    }
+    const envelopeResult = mcpfsEventEnvelopeSchema.safeParse(parsedJson);
+    if (!envelopeResult.success) {
+      return { status: 400, body: { error: "Invalid mcpfs v1 event envelope" } };
+    }
+    const envelope = envelopeResult.data;
+    if (!constantTimeEqual(envelope.subscriptionId, row.webhook_id)) {
+      return { status: 401, body: { error: "Webhook subscription ID mismatch" } };
+    }
+    if (envelope.id !== cleanEventId) {
+      return { status: 400, body: { error: "Webhook event ID header does not match payload id" } };
+    }
+
+    const processed = this.ingestVerifiedEvent(envelope, cleanEventId, Math.max(headerSeq, envelope.seq), nowMs);
+    if (processed.duplicate) {
+      return { status: 200, body: { ok: true, duplicate: true } };
+    }
+    return { status: 202, body: { ok: true, delivered: processed.matched } };
+  }
+
+  /**
+   * Optional event history catch-up via `GET <mcpfsOrigin>/api/events/history?afterSeq=<lastSeq>&limit=<limit>`.
+   * Gracefully no-ops if `mcpfs` returns `404`/`405`/`501`.
+   */
+  async catchUpEvents(limit = 50): Promise<McpfsCatchUpResult> {
+    const row = this.readRow();
+    const lastSeq = row?.last_delivered_seq ?? 0;
+    if (!row || deriveState(row) !== "ready") {
+      return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: lastSeq };
+    }
+    const boundedLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    const mcpfsOrigin = new URL(row.endpoint_url).origin;
+    const url = `${mcpfsOrigin}/api/events/history?afterSeq=${lastSeq}&limit=${boundedLimit}`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const grant = await this.renewGrant(attempt > 0);
+      const token = grant?.accessToken ?? null;
+      let response: Response;
+      try {
+        response = await this.deps.fetcher(url, {
+          method: "GET",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          redirect: "manual",
+          signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
+        });
+      } catch {
+        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+      }
+
+      if (response.status === 401 && attempt === 0) {
+        await response.body?.cancel();
+        const refreshed = await this.renewGrant(true);
+        if (refreshed) continue;
+        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+      }
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        await response.body?.cancel();
+        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+      }
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+      }
+
+      let raw: unknown;
+      try {
+        raw = await response.json();
+      } catch {
+        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+      }
+
+      const items = Array.isArray(raw)
+        ? raw
+        : isRecord(raw) && Array.isArray(raw.events)
+          ? raw.events
+          : [];
+      const nowMs = this.now();
+      let processed = 0;
+      let delivered = 0;
+      for (const item of items) {
+        const parsed = mcpfsEventEnvelopeSchema.safeParse(item);
+        if (!parsed.success) continue;
+        const outcome = this.ingestVerifiedEvent(parsed.data, parsed.data.id, parsed.data.seq, nowMs);
+        if (!outcome.duplicate) {
+          processed += 1;
+          delivered += outcome.matched;
+        }
+      }
+      return {
+        supported: true,
+        fetched: items.length,
+        processed,
+        delivered,
+        lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq,
+      };
+    }
+
+    return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+  }
+
+  /** Creates a durable agent event subscription and ensures the account webhook is registered on `mcpfs`. */
+  async subscribeEvents(input: {
+    agentId: string;
+    hostId: string;
+    sessionId: string;
+    topics?: readonly McpfsEventTopic[];
+    servers?: readonly string[];
+    eventTypes?: readonly string[];
+    uriPrefixes?: readonly string[];
+    deliveryMode?: McpfsEventDeliveryMode;
+    oneShot?: boolean;
+    label?: string;
+  }): Promise<{ subscription: StoredMcpfsEventSubscription; webhookStatus: McpfsWebhookStatus }> {
+    const row = this.readRow();
+    if (!row || deriveState(row) !== "ready") {
+      throw new Error(`mcpfs is not connected; connect it in Settings → Integrations (${MCPFS_SETTINGS_URL}).`);
+    }
+    const webhookStatus = await this.ensureWebhookSubscription();
+    const subscription = this.subscriptions.create({
+      ...input,
+      now: this.now(),
+    });
+    return { subscription, webhookStatus };
+  }
+
+  unsubscribeEvents(filter: { subscriptionId?: string; hostId?: string; sessionId?: string }): {
+    removed: number;
+    ids: string[];
+  } {
+    return this.subscriptions.remove(filter);
+  }
+
+  listEventSubscriptions(filter?: { hostId: string; sessionId: string }): StoredMcpfsEventSubscription[] {
+    return this.subscriptions.list(filter);
+  }
+
+  removeEventSubscriptionsForAgent(hostId: string, sessionId: string): number {
+    return this.subscriptions.remove({ hostId, sessionId }).removed;
+  }
+
+  removeEventSubscriptionsForHost(hostId: string): number {
+    return this.subscriptions.removeForHost(hostId);
+  }
+
+  /** Secret-free webhook registration state for diagnostics and tests. */
+  webhookSummary(): { registered: boolean; webhookId: string | null; lastDeliveredSeq: number } {
+    const row = this.readRow();
+    return {
+      registered: Boolean(row?.webhook_id && row.webhook_hook_id && row.webhook_secret_sealed),
+      webhookId: row?.webhook_id ?? null,
+      lastDeliveredSeq: row?.last_delivered_seq ?? 0,
+    };
+  }
+
+  private ingestVerifiedEvent(
+    envelope: McpfsEventEnvelope,
+    eventId: string,
+    seq: number,
+    nowMs: number,
+  ): { duplicate: boolean; matched: number } {
+    if (!this.dedup.claim(eventId, nowMs)) {
+      return { duplicate: true, matched: 0 };
+    }
+
+    const row = this.readRow();
+    if (row && seq > (row.last_delivered_seq ?? 0)) {
+      this.deps.sql.exec(
+        "UPDATE mcpfs_connection SET last_delivered_seq = MAX(COALESCE(last_delivered_seq, 0), ?), updated_at = ? WHERE singleton = 1",
+        seq,
+        nowMs,
+      );
+      this.invalidateCache();
+    }
+
+    if (envelope.topic === "servers" && envelope.type === "server.changed") {
+      this.scheduleDebouncedServerSync();
+    }
+
+    const matched = this.subscriptions.matching(envelope);
+    if (matched.length === 0) {
+      return { duplicate: false, matched: 0 };
+    }
+
+    const triggered: StoredMcpfsEventSubscription[] = [];
+    for (const sub of matched) {
+      const updated = this.subscriptions.recordTrigger(sub.id, nowMs);
+      if (updated) triggered.push(updated);
+    }
+
+    if (triggered.length > 0 && this.deps.dispatchWake) {
+      const dispatch = this.deps.dispatchWake;
+      const task = Promise.allSettled(
+        triggered.map(async (sub) => {
+          const requestId = await mcpfsEventRequestId(sub.id, eventId);
+          const text = formatMcpfsEventPrompt(envelope, sub);
+          const outcome = await dispatch({
+            subscriptionId: sub.id,
+            eventId,
+            hostId: sub.hostId,
+            sessionId: sub.sessionId,
+            deliveryMode: sub.deliveryMode,
+            requestId,
+            text,
+          });
+          if (outcome === "stale" && !sub.oneShot) {
+            this.subscriptions.removeById(sub.id);
+          }
+        }),
+      );
+      this.trackBackgroundTask(task);
+    }
+
+    return { duplicate: false, matched: triggered.length };
+  }
+
+  private scheduleDebouncedServerSync(): void {
+    const delayMs = this.deps.serverSyncDebounceMs ?? MCPFS_SERVER_SYNC_DEBOUNCE_MS;
+    if (this.serverSyncPending) {
+      if (this.serverSyncStarted) this.serverSyncDirty = true;
+      return;
+    }
+    this.serverSyncStarted = false;
+    this.serverSyncDirty = false;
+    const run = (async () => {
+      try {
+        if (delayMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        }
+        if (!this.isConnected()) return;
+        this.serverSyncStarted = true;
+        await this.performSync(true, { skipWebhookEnsure: true });
+      } catch (error) {
+        if (error instanceof McpfsAuthRequired) {
+          const latest = this.readRow();
+          if (latest) this.dropGrant(latest.grant_generation, "mcpfs requires sign-in again");
+        } else {
+          this.setError(error);
+        }
+      } finally {
+        const dirty = this.serverSyncDirty;
+        this.serverSyncPending = null;
+        this.serverSyncStarted = false;
+        this.serverSyncDirty = false;
+        if (dirty && this.isConnected()) {
+          this.scheduleDebouncedServerSync();
+        }
+      }
+    })();
+    this.serverSyncPending = run;
+    this.deps.waitUntil(run);
+  }
+
+  private scheduleWebhookDelete(endpointUrl: string, webhookId: string, grantSealed: string | null): void {
+    const task = (async () => {
+      try {
+        const origin = new URL(endpointUrl).origin;
+        const grant = grantSealed ? await this.openGrant(grantSealed) : null;
+        const token = grant?.accessToken ?? null;
+        const res = await this.deps.fetcher(`${origin}/api/events/subscriptions/${encodeURIComponent(webhookId)}`, {
+          method: "DELETE",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          redirect: "manual",
+          signal: AbortSignal.timeout(10_000),
+        });
+        await res.body?.cancel();
+      } catch {
+        // Best-effort cleanup on disconnect; stale hook deliveries also get 410 Gone.
+      }
+    })();
+    this.trackBackgroundTask(task);
+  }
+
+  private trackBackgroundTask(promise: Promise<unknown>): void {
+    this.pendingTasks.add(promise);
+    const wrapped = promise.finally(() => {
+      this.pendingTasks.delete(promise);
+    });
+    this.deps.waitUntil(wrapped);
   }
 
   private async prepareSignIn(wwwAuthenticate: string | null, markNeedsSignIn: boolean): Promise<string> {
@@ -765,7 +1305,10 @@ export class McpfsConnection {
     ).toArray()[0];
   }
 
-  private async performSync(allowRefreshRetry: boolean): Promise<void> {
+  private async performSync(
+    allowRefreshRetry: boolean,
+    options?: { skipWebhookEnsure?: boolean },
+  ): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       try {
         const session = await this.acquireSession(true);
@@ -782,6 +1325,10 @@ export class McpfsConnection {
           now,
         );
         this.invalidateCache();
+        if (!options?.skipWebhookEnsure) {
+          // Best-effort outbound webhook registration/upsert; degrades gracefully on 404/405/501.
+          await this.ensureWebhookSubscription().catch(() => "pending");
+        }
         return;
       } catch (error) {
         if (allowRefreshRetry && attempt === 0 && error instanceof McpfsAuthRequired) {
@@ -896,7 +1443,7 @@ export class McpfsConnection {
     this.invalidateCache();
   }
 
-  private seal(kind: "client" | "grant", value: unknown): Promise<string> {
+  private seal(kind: "client" | "grant" | "webhook-secret", value: unknown): Promise<string> {
     return this.deps.keys.seal(`mcpfs-${kind}\0${this.deps.accountId}`, value);
   }
 
@@ -908,6 +1455,14 @@ export class McpfsConnection {
   private async openGrant(sealed: string): Promise<McpfsGrant | null> {
     const value = await this.deps.keys.unseal(`mcpfs-grant\0${this.deps.accountId}`, sealed, 65_536);
     return value ? (value as McpfsGrant) : null;
+  }
+
+  private async openWebhookSecret(sealed: string): Promise<string | null> {
+    const value = await this.deps.keys.unseal(`mcpfs-webhook-secret\0${this.deps.accountId}`, sealed, 4_096);
+    if (isRecord(value) && typeof value.secret === "string" && value.secret.length > 0) {
+      return value.secret;
+    }
+    return null;
   }
 }
 

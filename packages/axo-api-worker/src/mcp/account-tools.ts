@@ -88,6 +88,13 @@ import {
   type FleetSupervisionContext,
   type ValidatedCreateSupervisor,
 } from "../mcp/supervision-fleet";
+import {
+  MCPFS_EVENT_TOOL_NAMES,
+  mcpfsEventsListInputSchema,
+  mcpfsEventsSubscribeInputSchema,
+  mcpfsEventsUnsubscribeInputSchema,
+  mcpfsEventToolDefinitions,
+} from "../mcpfs/events";
 
 export type ManagedAgentsMcpEnv = AuthEnvironment & KeystoneEnv & AssetsMcpEnv;
 
@@ -710,6 +717,20 @@ async function handleAccountToolCall(
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
     const result = await handleFleetSupervisionToolCall(supervisionContext(), toolName, rawArgs);
+    return jsonRpcResult(body.id ?? null, result);
+  }
+
+  if (MCPFS_EVENT_TOOL_NAMES.has(toolName)) {
+    if (profile !== "all") {
+      return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
+    }
+    if (access !== "all") {
+      return jsonRpcResult(
+        body.id ?? null,
+        managedAgentsErrorResult("forbidden", "mcpfs event subscription tools require full account access (agents:manage scope).", "never"),
+      );
+    }
+    const result = await handleFleetMcpfsEventToolCall(accountId, toolName, rawArgs, ctx);
     return jsonRpcResult(body.id ?? null, result);
   }
 
@@ -1430,6 +1451,13 @@ async function handleFleetTargetedAgentTool(
           if (isRecord(payload) && isRecord(payload.result) && payload.result.isError !== true) {
             const manager = exports.AxoAccountManager?.getByName(accountId);
             await manager?.supervisionsRemoveAgent?.({
+              hostId: target.hostId,
+              sessionId: decodedAgent.rawId,
+            });
+            const directory = ctx.exports.AxoAccountDirectory?.getByName(accountId) as
+              | { mcpfsEventsRemoveAgent?(ref: { hostId: string; sessionId: string }): Promise<number> }
+              | undefined;
+            await directory?.mcpfsEventsRemoveAgent?.({
               hostId: target.hostId,
               sessionId: decodedAgent.rawId,
             });
@@ -2491,7 +2519,81 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
     ...fleetProjectToolDefinitions(),
     ...fleetFileToolDefinitions(),
     ...fleetProtocolToolDefinitions("all"),
+    ...mcpfsEventToolDefinitions("fleet"),
   ];
+}
+
+type McpfsEventsDirectoryStub = {
+  mcpfsEventsSubscribe(input: unknown): Promise<Record<string, unknown>>;
+  mcpfsEventsUnsubscribe(input: unknown): Promise<Record<string, unknown>>;
+  mcpfsEventsList(input: unknown): Promise<Record<string, unknown>>;
+};
+
+async function handleFleetMcpfsEventToolCall(
+  accountId: string,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+  ctx: ExecutionContext,
+): Promise<Record<string, unknown>> {
+  const manager = ctx.exports.AxoAccountDirectory?.getByName(accountId) as unknown as McpfsEventsDirectoryStub | undefined;
+  if (!manager) {
+    return managedAgentsErrorResult("internal", "Account directory is unavailable.", "unknown");
+  }
+  try {
+    if (toolName === "mcpfs_events_subscribe") {
+      const parsed = mcpfsEventsSubscribeInputSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        return managedAgentsErrorResult(
+          "unsupported",
+          parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_subscribe arguments.",
+          "never",
+        );
+      }
+      if (!parsed.data.agentId) {
+        return managedAgentsErrorResult("unsupported", "agentId (<host>:<sessionId>) is required.", "never");
+      }
+      const data = JSON.parse(JSON.stringify(await manager.mcpfsEventsSubscribe(parsed.data))) as Record<string, unknown>;
+      return toolSuccessResult(data);
+    }
+    if (toolName === "mcpfs_events_unsubscribe") {
+      const parsed = mcpfsEventsUnsubscribeInputSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        return managedAgentsErrorResult(
+          "unsupported",
+          parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_unsubscribe arguments.",
+          "never",
+        );
+      }
+      if (!parsed.data.subscriptionId && !parsed.data.agentId) {
+        return managedAgentsErrorResult("unsupported", "Provide subscriptionId, agentId (<host>:<sessionId>), or both.", "never");
+      }
+      const data = JSON.parse(JSON.stringify(await manager.mcpfsEventsUnsubscribe(parsed.data))) as Record<string, unknown>;
+      return toolSuccessResult(data);
+    }
+    if (toolName === "mcpfs_events_list") {
+      const parsed = mcpfsEventsListInputSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        return managedAgentsErrorResult(
+          "unsupported",
+          parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_list arguments.",
+          "never",
+        );
+      }
+      const data = JSON.parse(JSON.stringify(await manager.mcpfsEventsList(parsed.data))) as Record<string, unknown>;
+      return toolSuccessResult(data);
+    }
+    return managedAgentsErrorResult("unsupported", `Unknown tool ${toolName}.`, "never");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "mcpfs event operation failed.";
+    const code = /archived/i.test(message)
+      ? "archived"
+      : /unknown (host|target agent)/i.test(message)
+        ? "unknownAgent"
+        : /maximum of/i.test(message)
+          ? "limitExceeded"
+          : "unsupported";
+    return managedAgentsErrorResult(code, message, "never");
+  }
 }
 
 // ─── Shared HTTP / JSON-RPC utilities ────────────────────────────────────────

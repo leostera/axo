@@ -1,4 +1,11 @@
 import type { McpfsServersResponse, ToolDefinition } from "@axo/protocol";
+import {
+  MCPFS_EVENT_TOOL_NAMES,
+  mcpfsEventsListInputSchema,
+  mcpfsEventsSubscribeInputSchema,
+  mcpfsEventsUnsubscribeInputSchema,
+  mcpfsEventToolDefinitions,
+} from "../mcpfs/events";
 import type { CloudToolDefinition } from "./providers";
 
 export const CLOUD_TOOL_TIMEOUT_MS = 30_000;
@@ -6,10 +13,18 @@ export const CLOUD_MCPFS_TIMEOUT_MS = 120_000;
 export const CLOUD_TOOL_DISCOVERY_TIMEOUT_MS = 3_000;
 export const CLOUD_TOOL_OUTPUT_BYTES = 64 * 1024;
 
+type McpfsCloudToolName =
+  | "mcpfs_servers"
+  | "mcpfs_search"
+  | "mcpfs_call"
+  | "mcpfs_events_subscribe"
+  | "mcpfs_events_unsubscribe"
+  | "mcpfs_events_list";
+
 // Provider names are opaque dispatch keys, never parsed back into an app or host.
 type Route =
   | { kind: "fleet"; name: string }
-  | { kind: "mcpfs"; name: "mcpfs_servers" | "mcpfs_search" | "mcpfs_call" }
+  | { kind: "mcpfs"; name: McpfsCloudToolName }
   | { kind: "nativeAccount"; service: string; name: string };
 export type CloudToolsOptions = {
   accountId: string;
@@ -44,11 +59,15 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     routes.set(name, route);
     definitions.push({ name, description: definition.description, inputSchema: definition.inputSchema });
   };
-  for (const definition of options.fleet.definitions)
+  for (const definition of options.fleet.definitions) {
+    // mcpfs_events_* tools are gated on `mcpfsConnected` below so Cloud binds default agentId
+    // to this session and hides them when mcpfs is disconnected.
+    if (MCPFS_EVENT_TOOL_NAMES.has(definition.name)) continue;
     add(definition.name, definition, { kind: "fleet", name: definition.name });
+  }
 
   const account = () => (options.exports.AxoAccountManager ?? options.exports.AxoAccountDirectory).getByName(options.accountId);
-  // First-class account mcpfs integration (RFD0104): expose direct mcpfs tools when connected.
+  // First-class account mcpfs integration (RFD0104) & MCP Events (RFD0105): expose direct mcpfs tools when connected.
   let mcpfsConnected = false;
   try {
     const manager = account();
@@ -65,7 +84,7 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
   }
   if (mcpfsConnected) {
     for (const definition of MCPFS_CLOUD_TOOLS) {
-      add(definition.name, definition, { kind: "mcpfs", name: definition.name as "mcpfs_servers" | "mcpfs_search" | "mcpfs_call" });
+      add(definition.name, definition, { kind: "mcpfs", name: definition.name as McpfsCloudToolName });
     }
   }
 
@@ -164,14 +183,48 @@ const MCPFS_CLOUD_TOOLS: CloudToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  ...mcpfsEventToolDefinitions("cloud"),
 ];
 
 async function dispatchMcpfsTool(
-  name: "mcpfs_servers" | "mcpfs_search" | "mcpfs_call",
+  name: McpfsCloudToolName,
   args: Record<string, unknown>,
   options: CloudToolsOptions,
   account: () => any,
 ): Promise<unknown> {
+  if (name === "mcpfs_events_subscribe") {
+    const parsed = mcpfsEventsSubscribeInputSchema.safeParse(args);
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_subscribe arguments");
+    }
+    const source = { hostId: options.hostId, sessionId: options.sessionId };
+    return withCloudToolDeadline(options.signal, CLOUD_TOOL_TIMEOUT_MS, async () =>
+      account().cloudMcpfsEventsSubscribe(parsed.data, source),
+    );
+  }
+  if (name === "mcpfs_events_unsubscribe") {
+    const parsed = mcpfsEventsUnsubscribeInputSchema.safeParse(args);
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_unsubscribe arguments");
+    }
+    if (!parsed.data.subscriptionId && !parsed.data.agentId) {
+      throw new Error("Provide subscriptionId, agentId, or both");
+    }
+    const source = { hostId: options.hostId, sessionId: options.sessionId };
+    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
+      account().cloudMcpfsEventsUnsubscribe(parsed.data, source),
+    );
+  }
+  if (name === "mcpfs_events_list") {
+    const parsed = mcpfsEventsListInputSchema.safeParse(args);
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_list arguments");
+    }
+    const source = { hostId: options.hostId, sessionId: options.sessionId };
+    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
+      account().cloudMcpfsEventsList(parsed.data, source),
+    );
+  }
   if (name === "mcpfs_servers") {
     if (Object.keys(args).length > 0) throw new Error("Unknown mcpfs_servers argument");
     return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () => account().listCloudMcpfsServers());

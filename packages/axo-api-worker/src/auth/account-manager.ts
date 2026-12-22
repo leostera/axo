@@ -35,7 +35,7 @@ import { signInSchema, type SignIn } from "./sign-in-lease";
 import { Keyring, type KeyEnvironment } from "./keys";
 import { AccountShares, type Publication } from "./account-shares";
 import { LIMITS, type SharedSnapshot, type SharePublishResult, type ClientHost } from "@axo/protocol";
-import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, type HostModel, type HostSnapshot } from "@axo/protocol/v1";
+import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, sessionIdSchema, type HostModel, type HostSnapshot } from "@axo/protocol/v1";
 import { constantTimeEqual } from "./crypto";
 import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
@@ -43,6 +43,21 @@ import type { CallRecord, McpfsServersResponse, McpfsStatus } from "@axo/protoco
 import { CallLog, type ChainCheck } from "../audit/call-log";
 import { retireLegacyAppTables } from "./retire-legacy-apps";
 import { McpfsConnection, type McpfsCallRequest, type McpfsOpenedFlow, type McpfsSearchQuery, type McpfsSearchResult } from "../mcpfs/connection";
+import {
+  formatWireSubscription,
+  MCPFS_EVENTS_NOTIFY_CLIENT_ID,
+  mcpfsEventsListInputSchema,
+  mcpfsEventsSubscribeInputSchema,
+  mcpfsEventsUnsubscribeInputSchema,
+  type McpfsCatchUpResult,
+  type McpfsEventWake,
+  type McpfsEventWakeOutcome,
+  type McpfsWebhookHeaders,
+  type McpfsWebhookResult,
+  type McpfsWebhookStatus,
+  type WireMcpfsEventSubscription,
+} from "../mcpfs/events";
+import { enqueueOfflinePrompt, hasKeystone, type KeystoneEnv } from "../mcp/inbox";
 
 import type { AccountProfile } from "./account-access";
 type PairingRow = {
@@ -77,11 +92,19 @@ type HostStub = {
   initializeCloud(accountId: string): Promise<void>;
   flushContexts(generation: string): Promise<void>;
   assistantSessionState(sessionId: string): Promise<"active" | "archived" | "unavailable" | "unknown">;
+  supervisionAgentState(sessionId: string): Promise<"active" | "archived" | "unknown">;
   hasProjectSessions(ids: string[], promoting: boolean): Promise<boolean>;
   disconnect(): Promise<void>;
   renamed(label: string): Promise<void>;
   presenceOf(): Promise<{ online: boolean; hostGeneration: string | null }>;
   callHost(request: { method: string; params: unknown; deadlineMs: number }): Promise<CallOutcome>;
+  mcpCall(input: {
+    accountId: string;
+    clientId: string;
+    frame: unknown;
+    deadlineMs: number;
+    access?: "all" | "owned";
+  }): Promise<CallOutcome>;
 };
 type ClientStub = {
   hostsChanged(): Promise<boolean>;
@@ -769,6 +792,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE account_hosts SET revoked_at = ? WHERE host_id = ? AND revoked_at IS NULL", now, hostId);
     this.contexts.forgetHost(hostId);
     this.supervisions.revokeHost(hostId);
+    this.mcpfs()?.removeEventSubscriptionsForHost(hostId);
     if (this.assistant.revokeHost(hostId)) this.assistantChanged();
     const revision = this.projects.revokeHost(hostId);
     if (revision !== undefined) this.projectsChanged(revision);
@@ -934,6 +958,297 @@ export class AxoAccountManager extends DurableObject<Env> {
     return this.requireMcpfs().completeFlow(nonce, code);
   }
 
+  // ─── MCP Events: Signed Webhooks & Agent Subscriptions (RFD0105) ───────────
+
+  async receiveMcpfsWebhook(input: {
+    hookId: string;
+    rawBody: string;
+    headers: McpfsWebhookHeaders;
+  }): Promise<McpfsWebhookResult> {
+    const connection = this.mcpfs();
+    if (!connection) {
+      return { status: 410, body: { error: "Webhook subscription is no longer active" } };
+    }
+    return connection.receiveWebhook(input);
+  }
+
+  async catchUpMcpfsEvents(limit?: number): Promise<McpfsCatchUpResult> {
+    return this.requireMcpfs().catchUpEvents(limit);
+  }
+
+  async mcpfsEventsSubscribe(rawInput: unknown): Promise<{
+    subscription: WireMcpfsEventSubscription;
+    webhookStatus: McpfsWebhookStatus;
+    warning?: string;
+  }> {
+    return this.performMcpfsEventsSubscribe(rawInput, null);
+  }
+
+  async mcpfsEventsUnsubscribe(rawInput: unknown): Promise<{ removed: number; subscriptionIds: string[] }> {
+    return this.performMcpfsEventsUnsubscribe(rawInput);
+  }
+
+  mcpfsEventsList(rawInput?: unknown): {
+    subscriptions: WireMcpfsEventSubscription[];
+    webhook: { registered: boolean; webhookId: string | null; lastDeliveredSeq: number };
+  } {
+    return this.performMcpfsEventsList(rawInput ?? {});
+  }
+
+  mcpfsEventsRemoveAgent(ref: Reference): number {
+    return this.mcpfs()?.removeEventSubscriptionsForAgent(ref.hostId, ref.sessionId) ?? 0;
+  }
+
+  async cloudMcpfsEventsSubscribe(rawInput: unknown, source: Reference): Promise<{
+    subscription: WireMcpfsEventSubscription;
+    webhookStatus: McpfsWebhookStatus;
+    warning?: string;
+  }> {
+    if (!await this.cloudToolSource(source)) throw new Error("Invalid cloud tool source");
+    return this.performMcpfsEventsSubscribe(rawInput, source);
+  }
+
+  async cloudMcpfsEventsUnsubscribe(rawInput: unknown, source: Reference): Promise<{ removed: number; subscriptionIds: string[] }> {
+    if (!await this.cloudToolSource(source)) throw new Error("Invalid cloud tool source");
+    return this.performMcpfsEventsUnsubscribe(rawInput);
+  }
+
+  async cloudMcpfsEventsList(rawInput: unknown, source: Reference): Promise<{
+    subscriptions: WireMcpfsEventSubscription[];
+    webhook: { registered: boolean; webhookId: string | null; lastDeliveredSeq: number };
+  }> {
+    if (!await this.cloudToolSource(source)) throw new Error("Invalid cloud tool source");
+    return this.performMcpfsEventsList(rawInput ?? {});
+  }
+
+  private resolvedHosts(): Array<{ hostId: string; name: string; label: string; hostKind: string }> {
+    const rows = this.ctx.storage.sql.exec<AccountHostRow>(
+      "SELECT * FROM account_hosts WHERE revoked_at IS NULL ORDER BY host_id LIMIT ?", LIMITS.machines,
+    ).toArray();
+    const taken = new Set<string>(["self"]);
+    return rows.map((row) => {
+      const label = shownLabel(row);
+      const base = serviceName(label);
+      let name = base;
+      for (let n = 2; taken.has(name); n++) name = `${base}_${n}`;
+      taken.add(name);
+      return { hostId: row.host_id, name, label, hostKind: row.host_kind };
+    });
+  }
+
+  private resolveEventAgentRef(
+    rawAgentId: string,
+    hosts: ReadonlyArray<{ hostId: string; name: string; label: string; hostKind: string }>,
+  ): { hostId: string; sessionId: string; canonicalAgentId: string } {
+    const trimmed = rawAgentId.trim();
+    const sep = trimmed.indexOf(":");
+    if (sep <= 0 || sep === trimmed.length - 1) {
+      throw new Error(`Invalid agentId "${rawAgentId}". Expected <host>:<sessionId>.`);
+    }
+    const hostRef = trimmed.slice(0, sep);
+    const rawSessionId = trimmed.slice(sep + 1);
+    const hostRefLower = hostRef.toLowerCase();
+    const host = hosts.find(
+      (entry) =>
+        entry.hostId === hostRef
+        || entry.name.toLowerCase() === hostRefLower
+        || entry.label.toLowerCase() === hostRefLower,
+    );
+    if (!host) {
+      throw new Error(`Unknown host in agentId "${rawAgentId}".`);
+    }
+    const parsedSession = sessionIdSchema.safeParse(rawSessionId);
+    if (!parsedSession.success) {
+      throw new Error(`Invalid sessionId in agentId "${rawAgentId}".`);
+    }
+    return {
+      hostId: host.hostId,
+      sessionId: parsedSession.data,
+      canonicalAgentId: `${host.name}:${parsedSession.data}`,
+    };
+  }
+
+  private async performMcpfsEventsSubscribe(
+    rawInput: unknown,
+    defaultAgent: Reference | null,
+  ): Promise<{
+    subscription: WireMcpfsEventSubscription;
+    webhookStatus: McpfsWebhookStatus;
+    warning?: string;
+  }> {
+    const parsed = mcpfsEventsSubscribeInputSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_subscribe arguments.");
+    }
+    const input = parsed.data;
+    const hosts = this.resolvedHosts();
+    let target: { hostId: string; sessionId: string; canonicalAgentId: string };
+    if (input.agentId !== undefined) {
+      target = this.resolveEventAgentRef(input.agentId, hosts);
+    } else if (defaultAgent) {
+      const host = hosts.find((entry) => entry.hostId === defaultAgent.hostId);
+      if (!host) throw new Error("Caller host is no longer active.");
+      target = {
+        hostId: host.hostId,
+        sessionId: defaultAgent.sessionId,
+        canonicalAgentId: `${host.name}:${defaultAgent.sessionId}`,
+      };
+    } else {
+      throw new Error("agentId (<host>:<sessionId>) is required.");
+    }
+
+    const hostStub = this.hostDO(target.hostId);
+    if (!hostStub) throw new Error("Target host is unavailable.");
+    const state = await hostStub.supervisionAgentState(target.sessionId).catch(() => "unknown" as const);
+    if (state === "archived") {
+      throw new Error(`Target agent ${target.canonicalAgentId} is archived.`);
+    }
+    if (state !== "active") {
+      throw new Error(`Unknown target agent ${target.canonicalAgentId}.`);
+    }
+
+    const { subscription, webhookStatus } = await this.requireMcpfs().subscribeEvents({
+      agentId: target.canonicalAgentId,
+      hostId: target.hostId,
+      sessionId: target.sessionId,
+      topics: input.topics,
+      servers: input.servers,
+      eventTypes: input.eventTypes,
+      uriPrefixes: input.uriPrefixes,
+      deliveryMode: input.deliveryMode,
+      oneShot: input.oneShot,
+      label: input.label,
+    });
+    const warning = webhookStatus === "unsupported"
+      ? "Saved subscription, but your mcpfs server does not expose /api/events/subscriptions yet; events will flow once mcpfs events are enabled."
+      : webhookStatus === "pending"
+        ? "Saved subscription, but registering the account webhook on mcpfs failed; it will retry on next sync."
+        : undefined;
+    return {
+      subscription: formatWireSubscription(subscription, target.canonicalAgentId),
+      webhookStatus,
+      ...(warning ? { warning } : {}),
+    };
+  }
+
+  private performMcpfsEventsUnsubscribe(rawInput: unknown): { removed: number; subscriptionIds: string[] } {
+    const parsed = mcpfsEventsUnsubscribeInputSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_unsubscribe arguments.");
+    }
+    const { subscriptionId, agentId } = parsed.data;
+    if (!subscriptionId && !agentId) {
+      throw new Error("Provide subscriptionId, agentId (<host>:<sessionId>), or both.");
+    }
+    const hosts = this.resolvedHosts();
+    const target = agentId ? this.resolveEventAgentRef(agentId, hosts) : undefined;
+    const outcome = this.requireMcpfs().unsubscribeEvents({
+      subscriptionId,
+      hostId: target?.hostId,
+      sessionId: target?.sessionId,
+    });
+    return { removed: outcome.removed, subscriptionIds: outcome.ids };
+  }
+
+  private performMcpfsEventsList(rawInput: unknown): {
+    subscriptions: WireMcpfsEventSubscription[];
+    webhook: { registered: boolean; webhookId: string | null; lastDeliveredSeq: number };
+  } {
+    const parsed = mcpfsEventsListInputSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_list arguments.");
+    }
+    const hosts = this.resolvedHosts();
+    const hostNameById = new Map(hosts.map((host) => [host.hostId, host.name]));
+    const filter = parsed.data.agentId ? this.resolveEventAgentRef(parsed.data.agentId, hosts) : undefined;
+    const connection = this.requireMcpfs();
+    const rows = connection.listEventSubscriptions(filter ? { hostId: filter.hostId, sessionId: filter.sessionId } : undefined);
+    const subscriptions = rows
+      .filter((row) => hostNameById.has(row.hostId))
+      .map((row) => formatWireSubscription(row, `${hostNameById.get(row.hostId)!}:${row.sessionId}`));
+    return {
+      subscriptions,
+      webhook: connection.webhookSummary(),
+    };
+  }
+
+  private async dispatchMcpfsEventWake(wake: McpfsEventWake): Promise<McpfsEventWakeOutcome> {
+    try {
+      const accountId = this.accountId();
+      if (!accountId) return "stale";
+      const hostRow = this.activeHost(wake.hostId);
+      if (!hostRow) return "stale";
+      const host = this.hostDO(wake.hostId);
+      if (!host) return "stale";
+
+      const state = await host.supervisionAgentState(wake.sessionId).catch(() => "unknown" as const);
+      if (state === "archived") return "stale";
+      if (hostRow.host_kind === CLOUD_HOST_KIND && state === "unknown") return "stale";
+
+      const isCloud = hostRow.host_kind === CLOUD_HOST_KIND;
+      const presence = isCloud ? { online: true, hostGeneration: hostRow.host_generation } : await host.presenceOf().catch(() => null);
+      const online = isCloud || Boolean(presence?.online);
+
+      if (online) {
+        const call = await host.mcpCall({
+          accountId,
+          clientId: MCPFS_EVENTS_NOTIFY_CLIENT_ID,
+          access: "all",
+          frame: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "agents_prompt",
+              arguments: {
+                agentId: wake.sessionId,
+                requestId: wake.requestId,
+                text: wake.text,
+                delivery: wake.deliveryMode,
+              },
+            },
+          },
+          deadlineMs: 15_000,
+        }).catch(() => ({ error: { code: -32005, message: "Host unreachable" } }));
+
+        if (!("error" in call)) {
+          const resultObj = typeof call.result === "object" && call.result !== null
+            ? (call.result as { response?: { result?: { isError?: boolean; structuredContent?: unknown; content?: unknown } } })
+            : null;
+          const toolResult = resultObj?.response?.result;
+          if (toolResult && toolResult.isError !== true) return "delivered";
+          const serialized = JSON.stringify(toolResult ?? resultObj ?? "");
+          if (/unknownAgent|archived|no such session|unknown agent/i.test(serialized)) {
+            return "stale";
+          }
+          return "error";
+        }
+        if (call.error.code !== -32005 && call.error.code !== -32002) {
+          return "error";
+        }
+      }
+
+      const keystoneEnv = this.env as unknown as KeystoneEnv;
+      if (hasKeystone(keystoneEnv)) {
+        const queued = await enqueueOfflinePrompt(keystoneEnv, {
+          accountId,
+          hostId: wake.hostId,
+          clientId: MCPFS_EVENTS_NOTIFY_CLIENT_ID,
+          access: "all",
+          agentId: wake.sessionId,
+          requestId: wake.requestId,
+          text: wake.text,
+          delivery: wake.deliveryMode,
+        });
+        return queued.ok ? "queued" : "error";
+      }
+
+      return "offline";
+    } catch {
+      return "error";
+    }
+  }
+
   async callCloudAppTool(input: {
     hostId: string; sessionId: string; callId: string; service: string; tool: string;
     args: Record<string, unknown>; timeoutMs: number;
@@ -1010,6 +1325,7 @@ export class AxoAccountManager extends DurableObject<Env> {
       fetcher: (input, init) => fetch(input, init),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       log: this.callLog() ?? undefined,
+      dispatchWake: (wake) => this.dispatchMcpfsEventWake(wake),
     });
     return this.mcpfsState;
   }
