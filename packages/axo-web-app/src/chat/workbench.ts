@@ -1,6 +1,6 @@
 import { QueuePreference, maxMessageBytes, revisedFollowUp, type FollowUp } from "./follow-ups.ts";
 import { QUEUE_CONFLICT, type BranchMutation, type BranchRequest, type BranchSnapshot, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
-import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectModel, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
+import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, resolveProjectModel, type Project, type ProjectDefaults, type ProjectDefaultsPatch, type ProjectDefaultsRequest, type ProjectModel, type ProjectRef, type ProjectRequest, type ProjectSnapshot, type ProjectUsageRequest, type ProjectUsageResult } from "@axo/protocol";
 import type { AssistantRequest, AssistantSnapshot, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
 import { assistantFailure, cloudProviderMessage, cloudProviderRequired, prepareAssistant, type AssistantRef } from "./assistant.ts";
 import { hasConnectedCloudModels } from "./providers.ts";
@@ -160,6 +160,7 @@ export interface AccountLink {
   sessionContext?(request: SessionContextRequest): Promise<SessionContextSnapshot>;
   assistant?(request: AssistantRequest): Promise<AssistantSnapshot>;
   projects?(request: ProjectRequest): Promise<ProjectSnapshot>;
+  projectDefaults?(request: ProjectDefaultsRequest): Promise<ProjectDefaults>;
   projectUsage?(request: ProjectUsageRequest): Promise<ProjectUsageResult>;
   older(sessionId: string, before: number, limit: number): Promise<OlderPage>;
   closeSession(sessionId: string): void;
@@ -625,7 +626,9 @@ export class ChatWorkbench {
     const draft = this.selection;
     if (draft?.kind !== "new" || !draft.projectId || draft.ignoreProjectModel) return;
     const project = this.projectSnapshot?.projects.find(item => item.id === draft.projectId);
-    return draft.coordinator ? project?.coordinatorModel : project?.sessionModel;
+    const explicit = draft.coordinator ? project?.coordinatorModel : project?.sessionModel;
+    const fallback = draft.coordinator ? this.projectDefaults?.coordinatorModel : this.projectDefaults?.sessionModel;
+    return resolveProjectModel(explicit, fallback);
   }
   get newChatAgent(): CodingAgent {
     if (this.selection?.kind === "new" && this.selection.assistant) return "pi";
@@ -1126,6 +1129,9 @@ export class ChatWorkbench {
         this.projectNotice = Math.max(revision, this.projectNotice);
         if (!this.projectPending) void this.refreshProjects();
       }),
+      projectDefaultsChanged: mine(defaults => {
+        this.setProjectDefaults(defaults);
+      }),
       branchesChanged: mine((hostId, sessionId) => {
         const opened = this.opened;
         if (opened?.hostId === hostId && opened.sessionId === sessionId) void this.refreshBranches(opened);
@@ -1170,6 +1176,7 @@ export class ChatWorkbench {
       this.applyListing(connection.hello);
       // Backends without an early account hello expose the directory only once connected.
       if (!this.listProjects && connection.projects) void this.refreshProjects();
+      if (connection.projectDefaults) void this.refreshProjectDefaults();
       if (!this.openHost) {
         const next = this.selection?.kind === "new" && this.selection.assistant ? this.assistantHost
           : this.hosts.find(host => host.status === "online") ?? this.hosts[0];
@@ -1376,14 +1383,47 @@ export class ChatWorkbench {
   // MARK: - Projects
 
   projectSnapshot: ProjectSnapshot | null = null;
+  projectDefaults: ProjectDefaults | null = null;
   cachedProjects: Project[] = [];
   filedSessions?: ReadonlySet<string>;
   projectError: string | null = null;
   projectPending = false;
   private projectRead = 0;
+  private projectDefaultsVersion = 0;
   private listProjects: (() => Promise<ProjectSnapshot>) | null = null;
   private projectLoad: Promise<void> | null = null;
   private projectNotice = -1;
+
+  setProjectDefaults(defaults: ProjectDefaults): void {
+    this.projectDefaultsVersion += 1;
+    this.projectDefaults = defaults;
+    this.changed(false);
+  }
+
+  async refreshProjectDefaults(): Promise<ProjectDefaults | null> {
+    const connection = this.connection;
+    if (!connection?.active || !connection.projectDefaults) return this.projectDefaults;
+    const version = this.projectDefaultsVersion;
+    try {
+      const defaults = await connection.projectDefaults({ op: "get" });
+      if (connection !== this.connection || version !== this.projectDefaultsVersion) return this.projectDefaults;
+      this.projectDefaults = defaults;
+      this.changed(false);
+      return defaults;
+    } catch {
+      return this.projectDefaults;
+    }
+  }
+
+  async updateProjectDefaults(patch: ProjectDefaultsPatch): Promise<ProjectDefaults> {
+    const connection = this.connection;
+    if (!connection?.active || !connection.projectDefaults) {
+      throw new Error("Reconnect to update project defaults.");
+    }
+    const defaults = await connection.projectDefaults({ op: "update", ...patch });
+    this.setProjectDefaults(defaults);
+    return defaults;
+  }
 
   get newProjectId(): string | null {
     return this.selection?.kind === "new" ? this.selection.projectId ?? null : null;

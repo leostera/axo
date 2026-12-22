@@ -1,4 +1,11 @@
-import type { SessionContext, SessionContextRequest, SessionContextSnapshot } from "@axo/protocol";
+import {
+  composeProjectInstructions,
+  DEFAULT_PROJECT_DEFAULTS,
+  type ProjectDefaults,
+  type SessionContext,
+  type SessionContextRequest,
+  type SessionContextSnapshot,
+} from "@axo/protocol";
 import type { Reference } from "./branch-store";
 
 type State = { revision: number; assignment: string };
@@ -8,7 +15,10 @@ type State = { revision: number; assignment: string };
 export class SessionContexts {
   private readonly sql: SqlStorage;
 
-  constructor(private readonly storage: DurableObjectStorage) {
+  constructor(
+    private readonly storage: DurableObjectStorage,
+    private readonly projectDefaults?: () => ProjectDefaults,
+  ) {
     this.sql = storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS context_hosts (host_id TEXT PRIMARY KEY, generation TEXT NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS context_pending (
@@ -48,6 +58,18 @@ export class SessionContexts {
         (SELECT 1 FROM context_pending p WHERE p.host_id=context_hosts.host_id)`).toArray();
   }
 
+  invalidateAllProjects() {
+    this.sql.exec(`INSERT OR IGNORE INTO context_pending
+      SELECT s.host_id, s.session_id
+      FROM project_sessions s
+      JOIN projects p ON p.id = s.project_id
+      WHERE NOT json_extract(p.metadata, '$.archived')`);
+    return this.sql.exec<{ hostId: string; generation: string }>(`
+      SELECT host_id AS hostId, generation FROM context_hosts JOIN account_hosts USING(host_id)
+      WHERE generation = host_generation AND revoked_at IS NULL AND EXISTS
+        (SELECT 1 FROM context_pending p WHERE p.host_id = context_hosts.host_id)`).toArray();
+  }
+
   pending(hostId: string, after: number) {
     return this.sql.exec<{ cursor: number; sessionId: string }>(`
       SELECT rowid AS cursor,session_id AS sessionId FROM context_pending
@@ -78,7 +100,13 @@ export class SessionContexts {
     if (!row) return { role: "none" as const };
     if (row.role === "assistant") return { role: row.role };
     const { id, name, instructions } = JSON.parse(row.metadata!);
-    return { role: row.role, projectId: id, projectName: name, instructions };
+    const defaults = this.projectDefaults?.() ?? DEFAULT_PROJECT_DEFAULTS;
+    const composed = composeProjectInstructions({
+      role: row.role,
+      projectInstructions: instructions,
+      defaults,
+    });
+    return { role: row.role, projectId: id, projectName: name, instructions: composed };
   }
 
   current(ref: Reference): SessionContext {

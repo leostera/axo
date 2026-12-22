@@ -15,6 +15,7 @@ import { revokeHostCredential } from "./host-credential";
 import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
 import { completeMcpfsSignIn, serveMcpfs, startMcpfsSignIn, type McpfsRoute } from "./mcpfs";
 import { serveCloudProviders } from "./cloud-providers";
+import { serveProjectDefaults } from "./project-defaults";
 import {
   exchangeOAuthToken,
   registerOAuthClient,
@@ -30,7 +31,7 @@ import {
 type Api = { Bindings: Env };
 const app = new Hono<Api>();
 const APP_ORIGIN = "https://axo.leostera.dev";
-const CORS_METHODS = "GET, POST, OPTIONS";
+const CORS_METHODS = "GET, POST, PUT, OPTIONS";
 const CORS_HEADERS = "Content-Type";
 
 const corsMiddleware = async (context: Context<Api>, next: () => Promise<void>) => {
@@ -268,6 +269,10 @@ app.all("/api/v1/account/shares/:share/delete", context =>
 
 app.all("/api/v1/account/providers", context =>
   serveCloudProviders(context.req.raw, context.env, authExports(context.executionCtx.exports), { exports: context.executionCtx.exports }),
+);
+
+app.all("/api/v1/account/project-defaults", context =>
+  serveProjectDefaults(context.req.raw, context.env, authExports((context.executionCtx as ExecutionContext).exports)),
 );
 
 // First-class account mcpfs integration (RFD0104): single connection + dedicated OAuth 2.1 flow.

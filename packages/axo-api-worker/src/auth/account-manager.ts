@@ -7,7 +7,7 @@ import { AssistantStore, type AssistantOutcome } from "../assistant-store";
 import { cloudHostId, CLOUD_HOST_KIND, CLOUD_HOST_LABEL } from "../cloud-host";
 import { ASSISTANT_SESSION_PENDING, type AssistantRequest } from "@axo/protocol";
 import { BranchStore, sameSession, type BranchCommit, type BranchIntent, type Reference } from "../branch-store";
-import { ProjectStore, type ProjectOutcome } from "../project-store";
+import { ProjectStore, type ProjectDefaultsOutcome, type ProjectOutcome } from "../project-store";
 import {
   SupervisionStore,
   type StoredSupervision,
@@ -16,7 +16,16 @@ import {
   type SupervisionUpsertInput,
   type SupervisionUpsertOutcome,
 } from "../supervision-store";
-import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type ProjectRequest, type ProjectUsageRequest, type SessionUsage } from "@axo/protocol";
+import {
+  PROJECT_CONFLICT,
+  PROJECT_SESSION_PENDING,
+  type ProjectDefaults,
+  type ProjectDefaultsPatch,
+  type ProjectDefaultsRequest,
+  type ProjectRequest,
+  type ProjectUsageRequest,
+  type SessionUsage,
+} from "@axo/protocol";
 import { sessionDOName, type SessionBinding } from "../session-store";
 import { sharedPrefixes, usageKey, type ProjectUsageOutcome } from "../project-usage";
 import { DurableObject } from "cloudflare:workers";
@@ -79,6 +88,7 @@ type HostStub = {
 type ClientStub = {
   hostsChanged(): Promise<boolean>;
   projectsChanged(revision: number): Promise<void>;
+  projectDefaultsChanged(defaults: ProjectDefaults): Promise<void>;
   assistantChanged(): Promise<void>;
 };
 
@@ -252,6 +262,12 @@ export class AxoAccountManager extends DurableObject<Env> {
     }
   }
 
+  private refreshAllProjectContexts() {
+    for (const { hostId, generation } of this.contexts.invalidateAllProjects()) {
+      this.ctx.waitUntil(this.hostDO(hostId)!.flushContexts(generation).catch(() => undefined));
+    }
+  }
+
   async assistantRequest(request: AssistantRequest, signIn: SignIn): Promise<AssistantOutcome> {
     const invalid = { error: { code: -32602, message: "Choose an active session outside any project." } };
     const person = () => signIn.kind === "session" && this.verifySession([signIn.digest], Date.now())?.scope === null;
@@ -298,6 +314,29 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   coordinatorProject(ref: Reference): { projectId: string; projectName: string } | null {
     return this.projects.coordinatorProject(ref);
+  }
+
+  projectDefaultsGet(): ProjectDefaults {
+    return this.projects.defaults();
+  }
+
+  projectDefaultsUpdate(patch: ProjectDefaultsPatch): ProjectDefaults {
+    const before = this.projects.defaults();
+    const next = this.projects.updateDefaults(patch);
+    if (before.maximizeParallelism !== next.maximizeParallelism || before.instructions !== next.instructions) {
+      this.refreshAllProjectContexts();
+    }
+    this.projectDefaultsChanged(next);
+    return next;
+  }
+
+  projectDefaultsRequest(request: ProjectDefaultsRequest, signIn: SignIn): ProjectDefaultsOutcome {
+    if (signIn.kind !== "session" || this.verifySession([signIn.digest], Date.now())?.scope !== null) {
+      return { error: { code: -32602, message: "Invalid project defaults request." } };
+    }
+    if (request.op === "get") return { result: this.projectDefaultsGet() };
+    const { op: _op, ...patch } = request;
+    return { result: this.projectDefaultsUpdate(patch) };
   }
 
   async projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome> {
@@ -392,6 +431,10 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.notifyClients(client => client.projectsChanged(revision));
   }
 
+  private projectDefaultsChanged(defaults: ProjectDefaults): void {
+    this.notifyClients(client => client.projectDefaultsChanged(defaults));
+  }
+
   private notifyClients(notify: (client: ClientStub) => Promise<void>): void {
     const followers = this.ctx.storage.sql.exec<{ client_do: string }>("SELECT client_do FROM client_followers").toArray();
     this.ctx.waitUntil(Promise.all(followers.map(async ({ client_do }) => {
@@ -435,7 +478,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.branches = new BranchStore(ctx.storage);
     this.projects = new ProjectStore(ctx.storage);
     this.supervisions = new SupervisionStore(ctx.storage);
-    this.contexts = new SessionContexts(ctx.storage);
+    this.contexts = new SessionContexts(ctx.storage, () => this.projects.defaults());
     this.assistant = new AssistantStore(ctx.storage.sql);
     migrate(ctx.storage, ACCOUNT_SCHEMA);
     this.shares = new AccountShares(ctx, env);

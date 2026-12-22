@@ -1,6 +1,6 @@
 import type { ProjectUsageOutcome } from "./project-usage";
 import type { AssistantOutcome } from "./assistant-store";
-import type { ProjectOutcome } from "./project-store";
+import type { ProjectDefaultsOutcome, ProjectOutcome } from "./project-store";
 import { DurableObject } from "cloudflare:workers";
 import { ElicitationReplay } from "./elicitation-replay";
 import { HTTPClientMailbox, closedHTTPClient, readHTTPClientRequest, type ClientConnection } from "./client-http";
@@ -13,6 +13,11 @@ import {
   ASSISTANT_METHOD, ASSISTANT_CHANGED, assistantRequestSchema, type AssistantRequest,
   PROJECTS_METHOD, PROJECTS_V3_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD,
   PROJECTS_CHANGED,
+  PROJECT_DEFAULTS_METHOD,
+  PROJECT_DEFAULTS_CHANGED,
+  projectDefaultsRequestSchema,
+  type ProjectDefaults,
+  type ProjectDefaultsRequest,
   PROJECT_USAGE_METHOD,
   projectUsageRequestSchema,
   type ProjectUsageRequest,
@@ -99,7 +104,7 @@ function peerHostOf(clientId: string): string | null {
 /** What a protocol 3 client asks of its account socket (RFD0032). */
 const PROTOCOL_3_METHODS = new Set<string>([
   CLIENT_METHODS.hello, CLIENT_METHODS.refresh, CLIENT_METHODS.renameHost,
-  SESSION_CONTEXT_METHOD, ASSISTANT_METHOD, PROJECTS_METHOD, PROJECTS_V3_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_USAGE_METHOD,
+  SESSION_CONTEXT_METHOD, ASSISTANT_METHOD, PROJECTS_METHOD, PROJECTS_V3_METHOD, PROJECTS_V2_METHOD, LEGACY_PROJECTS_METHOD, PROJECT_DEFAULTS_METHOD, PROJECT_USAGE_METHOD,
 ]);
 
 /** Frames a client may send per second; acknowledgements count. */
@@ -143,6 +148,7 @@ type AccountStub = {
   sessionContextRequest(request: SessionContextRequest, signIn: SignIn): Promise<SessionContextSnapshot | null>;
   assistantRequest(request: AssistantRequest, signIn: SignIn): Promise<AssistantOutcome>;
   projectRequest(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
+  projectDefaultsRequest(request: ProjectDefaultsRequest, signIn: SignIn): Promise<ProjectDefaultsOutcome>;
   projectUsage(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
   renameHost(hostId: string, name: string): Promise<string | null>;
   confirmSignIn(signIn: SignIn, now: number): Promise<boolean>;
@@ -371,6 +377,14 @@ export class AxoClientDO extends DurableObject<Env> {
       this.send(socket, { jsonrpc: "2.0", method: PROJECTS_CHANGED, params: { revision } });
   }
 
+  async projectDefaultsChanged(defaults: ProjectDefaults): Promise<void> {
+    const socket = await this.signedInSocket();
+    if (!socket) return;
+    const peer = this.peer(socket);
+    if (peer?.projects && peer.signIn?.kind === "session" && this.isPerson())
+      this.send(socket, { jsonrpc: "2.0", method: PROJECT_DEFAULTS_CHANGED, params: defaults });
+  }
+
   /** HTTPS carries exactly the same protocol-2 frames without opening a socket on watchOS. */
   private async httpTransport(request: Request, peer: Attachment): Promise<Response> {
     const input = await readHTTPClientRequest(request);
@@ -574,6 +588,19 @@ export class AxoClientDO extends DurableObject<Env> {
           const current = this.peer(socket);
           if (current && !current.assistant) this.savePeer(socket, { ...current, assistant: true });
           return success(id, outcome.result);
+        }
+        case PROJECT_DEFAULTS_METHOD: {
+          if (!this.isPerson() || peer.signIn?.kind !== "session")
+            return failure(id, ELICITATION_ERRORS.notAPerson, "Only a person can manage project defaults");
+          const params = projectDefaultsRequestSchema.safeParse(call.params);
+          if (!params.success || call.id === undefined) return failure(id, -32602, "Invalid project defaults request");
+          if (!peer.projects) {
+            peer.projects = true;
+            this.savePeer(socket, peer);
+          }
+          const outcome = await this.account().projectDefaultsRequest(params.data, peer.signIn)
+            .catch((): ProjectDefaultsOutcome => ({ error: { code: -32004, message: "Could not confirm project defaults." } }));
+          return "error" in outcome ? failure(id, outcome.error.code, outcome.error.message) : success(id, outcome.result);
         }
         case PROJECT_USAGE_METHOD: {
           if (!this.isPerson() || peer.signIn?.kind !== "session")

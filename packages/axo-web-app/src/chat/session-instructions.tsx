@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from "react";
-import { sessionRoles, type SessionContext, type SessionContextSnapshot } from "@axo/protocol";
+import { composeProjectInstructions, DEFAULT_PROJECT_DEFAULTS, sessionRoles, type SessionContext, type SessionContextSnapshot } from "@axo/protocol";
 import type { ChatWorkbench } from "./workbench.ts";
 
 const roles = {
@@ -57,7 +57,12 @@ export function SessionInstructions({ workbench }: { workbench: ChatWorkbench })
     const preview: SessionContext | null = selection.assistant ? { role: "assistant", revision: 0 }
       : projects && project && !project.archived ? {
         role: selection.coordinator ? "coordinator" : "member", revision: projects.revision,
-        projectId: project.id, projectName: project.name, instructions: project.instructions,
+        projectId: project.id, projectName: project.name,
+        instructions: composeProjectInstructions({
+          role: selection.coordinator ? "coordinator" : "member",
+          projectInstructions: project.instructions,
+          defaults: workbench.projectDefaults ?? DEFAULT_PROJECT_DEFAULTS,
+        }),
       } : null;
     return preview && <section aria-label="Instructions" className="session-instructions">
       <header><h3>Instructions</h3><span>Next turn</span></header>

@@ -34,6 +34,7 @@ import { ElicitationInbox } from "./elicitation-inbox.tsx";
 import { NotificationSettings } from "./notification-settings.tsx";
 import { ProvidersSettings } from "./providers-settings.tsx";
 import { IntegrationsSettings, mcpfsNotice } from "./integrations.tsx";
+import { ProjectDefaultsSettings } from "./project-defaults-settings.tsx";
 
 const DEFAULT_API_URL = "https://axo.leostera.dev";
 const apiBaseUrl = import.meta.env.VITE_AXO_API_BASE_URL || DEFAULT_API_URL;
@@ -154,7 +155,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
 }
 
 /** The signed-in app: chats with Axo on your Macs, as on the phone. */
-export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, appsUrl, mcpfsUrl, providersUrl, basePath = "/app" }: {
+export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, appsUrl, mcpfsUrl, providersUrl, projectDefaultsUrl, basePath = "/app" }: {
   /** Supplied only after authentication. Never infer cache ownership from a profile or URL. */
   accountId?: string;
   profile?: AccountProfile;
@@ -169,6 +170,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   mcpfsUrl?: string;
   /** Account-owned Cloud Ask Axo credentials and defaults, separate from host models. */
   providersUrl?: string;
+  /** Account-level Global Project Defaults REST API (`/api/v1/account/project-defaults`). */
+  projectDefaultsUrl?: string;
   /** The app's own path: chats are at `<basePath>/<hostId>/<sessionId>`. */
   basePath?: string;
 }) {
@@ -469,7 +472,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
           onApps={!mcpfsUrl && appsUrl ? () => { setSheet(null); openApps(); } : undefined}
           onIntegrations={mcpfsUrl ? () => { setSheet(null); openIntegrations(); } : undefined}
-          onProviders={providersUrl ? () => { setSheet(null); openSettings({ kind: "providers" }); } : undefined}>
+          onProviders={providersUrl ? () => { setSheet(null); openSettings({ kind: "providers" }); } : undefined}
+          projectsPanel={<ProjectDefaultsSettings workbench={workbench} url={projectDefaultsUrl} />}>
           <MachineSettings workbench={workbench} onOpen={openMac} onPair={pairMac} />
         </SettingsSheet>
       ) : null}
@@ -908,6 +912,7 @@ function ThemePreview({ theme }: { theme: Appearance }) {
 const settingsSections = [
   { title: "General", icon: "gear" },
   { title: "Chats", icon: "chat" },
+  { title: "Projects", icon: "folder" },
   { title: "Machines", icon: "desktop" },
 ] as const;
 type SettingsSection = typeof settingsSections[number]["title"];
@@ -993,7 +998,7 @@ function ChatActionDialog({ workbench, action, onClose }: {
   );
 }
 
-function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onSignOut, onApps, onIntegrations, onProviders, children }: {
+function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onSignOut, onApps, onIntegrations, onProviders, projectsPanel, children }: {
   section: SettingsSection;
   onSection: (section: SettingsSection) => void;
   profile?: AccountProfile;
@@ -1004,6 +1009,7 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
   onApps?: () => void;
   onIntegrations?: () => void;
   onProviders?: () => void;
+  projectsPanel: ReactNode;
   children: ReactNode;
 }) {
   const dialog = useModalDialog();
@@ -1053,7 +1059,7 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
               </div>
               <NotificationSettings />
             </>
-          ) : section === "Chats" ? <ChatListSettings /> : children}
+          ) : section === "Chats" ? <ChatListSettings /> : section === "Projects" ? projectsPanel : children}
         </section>
       </div>
     </dialog>

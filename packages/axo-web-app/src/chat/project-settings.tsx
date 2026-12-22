@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Project, ProjectModel } from "@axo/protocol";
 import { ModelPicker } from "./model-picker.tsx";
+import { formatInheritedModelHint } from "./project-defaults-model.ts";
 import { CODING_AGENTS, type Host } from "./workbench.ts";
 import { Icon } from "./icons.tsx";
 import { ProjectIcon } from "./project-icons.tsx";
@@ -75,6 +76,7 @@ function ModelDefaults({ coordinator, session, onCoordinator, onSession }: {
   const [source, setSource] = useState<string>();
   const online = workbench.hosts.filter(host => host.status === "online");
   const host = online.find(host => host.hostId === (source ?? workbench.openHostId)) ?? online[0];
+  const globalDefaults = workbench.projectDefaults;
   return <section className="project-defaults" aria-label="Model defaults">
     <div className="project-defaults-heading">
       <h2>Model defaults</h2>
@@ -84,15 +86,15 @@ function ModelDefaults({ coordinator, session, onCoordinator, onSession }: {
         </select>
       </label>}
     </div>
-    <p>Applies when starting a new session. Existing sessions keep their settings.</p>
+    <p>Applies when starting a new session. Leave on Inherit to use Global Project Defaults. Existing sessions keep their settings.</p>
     {!host && <p>Connect a machine to browse its models.</p>}
-    <RoleModel title="Coordinator" host={host} value={coordinator} onChange={onCoordinator} />
-    <RoleModel title="Project sessions" host={host} value={session} onChange={onSession} />
+    <RoleModel title="Coordinator" host={host} value={coordinator} globalDefault={globalDefaults?.coordinatorModel} onChange={onCoordinator} />
+    <RoleModel title="Project sessions" host={host} value={session} globalDefault={globalDefaults?.sessionModel} onChange={onSession} />
   </section>;
 }
 
-function RoleModel({ title, value, onChange, host }: {
-  title: string; value?: ProjectModel; onChange: (value?: ProjectModel) => void; host?: Host;
+function RoleModel({ title, value, globalDefault, onChange, host }: {
+  title: string; value?: ProjectModel; globalDefault?: ProjectModel | null; onChange: (value?: ProjectModel) => void; host?: Host;
 }) {
   const { workbench } = useProjects();
   return <div className="project-model" role="group" aria-label={title}>
@@ -109,6 +111,6 @@ function RoleModel({ title, value, onChange, host }: {
           workbench={workbench} session={null} disabled={false} project={{ host, value, onChange }} />
       : <span className="project-model-summary">{value?.model
           ? [value.model.provider + "/" + value.model.id, value.thinkingLevel].filter(Boolean).join(" · ")
-          : value ? "Host default" : "Use session defaults"}</span>}
+          : value ? "Host default" : formatInheritedModelHint(globalDefault)}</span>}
   </div>;
 }

@@ -4993,3 +4993,50 @@ test("statusChangedAt survives workbench listing, live updates, and display cach
   workbench.dispose();
 });
 
+test("workbench inherits global project defaults when project has none and lets project override global", async t => {
+  const account = new FakeAccount();
+  const inheritedProject = { ...projectFixture(), id: sid(91), name: "Inherited", sessions: [] };
+  const overrideProject = {
+    ...projectFixture(),
+    id: sid(92),
+    name: "Explicit",
+    sessions: [],
+    coordinatorModel: { agent: "opencode" as const, model: { provider: "local", id: "lead" }, thinkingLevel: "low" as const },
+    sessionModel: { agent: "pi" as const, model: { provider: "primary", id: "fast" } },
+  };
+  account.projects = async () => ({ revision: 1, projects: [inheritedProject, overrideProject] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+
+  workbench.setProjectDefaults({
+    maximizeParallelism: true,
+    instructions: "Always run tests.",
+    coordinatorModel: { agent: "codex", model: { provider: "openai", id: "o3" }, thinkingLevel: "high" },
+    sessionModel: { agent: "codex", model: { provider: "openai", id: "mini" }, thinkingLevel: "medium" },
+  });
+
+  // Inherited project uses Global Project Defaults for both coordinator and sessions
+  workbench.newChat(null, inheritedProject.id, true);
+  assert.deepEqual(workbench.projectModel, { agent: "codex", model: { provider: "openai", id: "o3" }, thinkingLevel: "high" });
+  assert.equal(workbench.newChatAgent, "codex");
+
+  workbench.newChat(null, inheritedProject.id, false);
+  assert.deepEqual(workbench.projectModel, { agent: "codex", model: { provider: "openai", id: "mini" }, thinkingLevel: "medium" });
+  assert.equal(workbench.newChatAgent, "codex");
+
+  // Project with explicit models overrides Global Project Defaults
+  workbench.newChat(null, overrideProject.id, true);
+  assert.deepEqual(workbench.projectModel, overrideProject.coordinatorModel);
+  assert.equal(workbench.newChatAgent, "opencode");
+
+  workbench.newChat(null, overrideProject.id, false);
+  assert.deepEqual(workbench.projectModel, overrideProject.sessionModel);
+  assert.equal(workbench.newChatAgent, "pi");
+
+  // Non-project draft does not inherit project defaults
+  workbench.newChat();
+  assert.equal(workbench.projectModel, undefined);
+  assert.equal(workbench.newChatAgent, "pi");
+});
+
+

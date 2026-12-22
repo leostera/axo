@@ -12,6 +12,7 @@ import {
   PROJECT_USAGE_BATCH,
   projectRequestSchema,
   projectUsageRequestSchema,
+  resolveProjectModel,
   sessionIdSchema,
   uuid,
   type Project,
@@ -618,7 +619,17 @@ export async function validateProjectForCreate(
       retry: "never",
     };
   }
-  return { ok: true, projectId: parsed.data, sessionModel: project.sessionModel };
+  let globalSessionModel: Project["sessionModel"] | null | undefined;
+  if (!project.sessionModel) {
+    const account = ctx.exports.AxoAccountManager?.getByName(ctx.accountId);
+    const defaults = await account?.projectDefaultsGet?.().catch(() => null);
+    globalSessionModel = defaults?.sessionModel;
+  }
+  return {
+    ok: true,
+    projectId: parsed.data,
+    sessionModel: resolveProjectModel(project.sessionModel, globalSessionModel),
+  };
 }
 
 export async function fileCreatedSessionInProject(

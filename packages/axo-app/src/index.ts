@@ -15,6 +15,12 @@ import {
   branchSnapshotSchema,
   type BranchSnapshot,
   PROJECTS_CHANGED,
+  PROJECT_DEFAULTS_CHANGED,
+  PROJECT_DEFAULTS_METHOD,
+  projectDefaultsRequestSchema,
+  projectDefaultsSchema,
+  type ProjectDefaults,
+  type ProjectDefaultsRequest,
   PROJECT_USAGE_METHOD,
   projectUsageRequestSchema,
   projectUsageResultSchema,
@@ -160,6 +166,7 @@ export interface AccountEvents {
   /** The account assistant changed. Read its current session from the account. */
   assistantChanged?(): void;
   projectsChanged?(revision: number): void;
+  projectDefaultsChanged?(defaults: ProjectDefaults): void;
   /** An open session's queue changed. Fetch the new snapshot if this revision is newer. */
   queueChanged?(hostId: string, sessionId: string, revision: number): void;
   /** The next records of an open Session, after `cursor - records.length`. */
@@ -603,6 +610,11 @@ export class AccountConnection {
     return projectSnapshotSchema.parse(await this.account.request(PROJECTS_METHOD, request));
   }
 
+  async projectDefaults(params: ProjectDefaultsRequest): Promise<ProjectDefaults> {
+    const request = projectDefaultsRequestSchema.parse(params);
+    return projectDefaultsSchema.parse(await this.account.request(PROJECT_DEFAULTS_METHOD, request));
+  }
+
   async projectUsage(params: ProjectUsageRequest): Promise<ProjectUsageResult> {
     const request = projectUsageRequestSchema.parse(params);
     const result = projectUsageResultSchema.parse(await this.account.request(PROJECT_USAGE_METHOD, request));
@@ -777,6 +789,12 @@ export class AccountConnection {
         if (hostId !== null) return;
         const parsed = projectChangedSchema.safeParse(params);
         if (parsed.success) this.events.projectsChanged?.(parsed.data.revision);
+        return;
+      }
+      case PROJECT_DEFAULTS_CHANGED: {
+        if (hostId !== null) return;
+        const parsed = projectDefaultsSchema.safeParse(params);
+        if (parsed.success) this.events.projectDefaultsChanged?.(parsed.data);
         return;
       }
       case BRANCH_CHANGED: {

@@ -1,10 +1,58 @@
 import {
-  PROJECT_CONFLICT, type Project, type ProjectRef, type ProjectRequest, type ProjectSnapshot,
+  DEFAULT_PROJECT_DEFAULTS,
+  PROJECT_CONFLICT,
+  projectDefaultsSchema,
+  projectModelSchema,
+  type Project,
+  type ProjectDefaults,
+  type ProjectDefaultsPatch,
+  type ProjectModel,
+  type ProjectRef,
+  type ProjectRequest,
+  type ProjectSnapshot,
 } from "@axo/protocol";
 
 export type ProjectOutcome = { result: ProjectSnapshot } | { error: { code: number; message: string } };
+export type ProjectDefaultsOutcome = { result: ProjectDefaults } | { error: { code: number; message: string } };
 type Metadata = Omit<Project, "sessions" | "coordinator" | "symbol" | "coordinatorModel" | "sessionModel">;
 type Change = Exclude<ProjectRequest, { op: "list" }>;
+type ProjectDefaultsRow = {
+  maximize_parallelism: number;
+  instructions: string;
+  coordinator_model: string | null;
+  session_model: string | null;
+};
+
+function parseStoredModel(raw: string | null): ProjectModel | null {
+  if (!raw) return null;
+  try {
+    const parsed = projectModelSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function cloneDefaults(value: ProjectDefaults): ProjectDefaults {
+  return {
+    maximizeParallelism: value.maximizeParallelism,
+    instructions: value.instructions,
+    coordinatorModel: value.coordinatorModel
+      ? {
+          agent: value.coordinatorModel.agent,
+          ...(value.coordinatorModel.model ? { model: { ...value.coordinatorModel.model } } : {}),
+          ...(value.coordinatorModel.thinkingLevel ? { thinkingLevel: value.coordinatorModel.thinkingLevel } : {}),
+        }
+      : null,
+    sessionModel: value.sessionModel
+      ? {
+          agent: value.sessionModel.agent,
+          ...(value.sessionModel.model ? { model: { ...value.sessionModel.model } } : {}),
+          ...(value.sessionModel.thinkingLevel ? { thinkingLevel: value.sessionModel.thinkingLevel } : {}),
+        }
+      : null,
+  };
+}
 
 // Keep the complete directory well under the 16 MiB fragmented reply limit, including
 // UTF-8 and JSON escaping. Session rows contain only two UUIDs, never transcripts.
@@ -19,6 +67,7 @@ function rejected(message: string, code = -32602): ProjectOutcome {
 /** One directory per account. The composite key makes a move one atomic reassignment. */
 export class ProjectStore {
   private readonly sql: SqlStorage;
+  private cachedDefaults: ProjectDefaults | null = null;
 
   constructor(private readonly storage: DurableObjectStorage) {
     this.sql = storage.sql;
@@ -30,12 +79,62 @@ export class ProjectStore {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_models (
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, role TEXT NOT NULL, config TEXT NOT NULL,
       PRIMARY KEY(project_id, role))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS project_defaults (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+      maximize_parallelism INTEGER NOT NULL DEFAULT 0,
+      instructions TEXT NOT NULL DEFAULT '',
+      coordinator_model TEXT,
+      session_model TEXT)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_sessions (
       host_id TEXT NOT NULL, session_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
       PRIMARY KEY(host_id, session_id))`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS project_coordinators (
       project_id TEXT PRIMARY KEY REFERENCES projects(id), host_id TEXT NOT NULL, session_id TEXT NOT NULL,
       FOREIGN KEY(host_id, session_id) REFERENCES project_sessions(host_id, session_id) ON DELETE CASCADE)`);
+  }
+
+  defaults(): ProjectDefaults {
+    if (this.cachedDefaults) return cloneDefaults(this.cachedDefaults);
+    const row = this.sql.exec<ProjectDefaultsRow>(
+      "SELECT maximize_parallelism, instructions, coordinator_model, session_model FROM project_defaults WHERE singleton = 1",
+    ).toArray()[0];
+    const resolved: ProjectDefaults = row
+      ? {
+          maximizeParallelism: row.maximize_parallelism === 1,
+          instructions: row.instructions,
+          coordinatorModel: parseStoredModel(row.coordinator_model),
+          sessionModel: parseStoredModel(row.session_model),
+        }
+      : { ...DEFAULT_PROJECT_DEFAULTS };
+    this.cachedDefaults = resolved;
+    return cloneDefaults(resolved);
+  }
+
+  updateDefaults(patch: ProjectDefaultsPatch): ProjectDefaults {
+    return this.storage.transactionSync(() => {
+      const current = this.defaults();
+      const next = projectDefaultsSchema.parse({
+        maximizeParallelism: patch.maximizeParallelism ?? current.maximizeParallelism,
+        instructions: patch.instructions ?? current.instructions,
+        coordinatorModel: patch.coordinatorModel === undefined ? current.coordinatorModel : patch.coordinatorModel,
+        sessionModel: patch.sessionModel === undefined ? current.sessionModel : patch.sessionModel,
+      });
+      this.sql.exec(
+        `INSERT INTO project_defaults (singleton, maximize_parallelism, instructions, coordinator_model, session_model)
+         VALUES (1, ?, ?, ?, ?)
+         ON CONFLICT(singleton) DO UPDATE SET
+           maximize_parallelism = excluded.maximize_parallelism,
+           instructions = excluded.instructions,
+           coordinator_model = excluded.coordinator_model,
+           session_model = excluded.session_model`,
+        next.maximizeParallelism ? 1 : 0,
+        next.instructions,
+        next.coordinatorModel ? JSON.stringify(next.coordinatorModel) : null,
+        next.sessionModel ? JSON.stringify(next.sessionModel) : null,
+      );
+      this.cachedDefaults = next;
+      return cloneDefaults(next);
+    });
   }
 
   coordinator(id: string) {

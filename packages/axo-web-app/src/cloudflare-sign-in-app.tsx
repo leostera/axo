@@ -49,6 +49,7 @@ export function CloudflareSignInApp() {
   const appsUrl = useMemo(() => new URL("/api/v1/account/apps", authBaseUrl).href, []);
   const mcpfsUrl = useMemo(() => new URL("/api/v1/account/mcpfs", authBaseUrl).href, []);
   const providersUrl = useMemo(() => new URL("/api/v1/account/providers", authBaseUrl).href, []);
+  const projectDefaultsUrl = useMemo(() => new URL("/api/v1/account/project-defaults", authBaseUrl).href, []);
 
   const refreshSession = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -99,7 +100,7 @@ export function CloudflareSignInApp() {
   if (!loading && session) {
     return (
       <Suspense fallback={<main className="app-loading" role="status">Opening your chats…</main>}>
-        <ChatApp key={session.accountId} accountId={session.accountId} profile={session.profile} pairingUrl={pairingUrl} appsUrl={appsUrl} mcpfsUrl={mcpfsUrl} providersUrl={providersUrl} onSignOut={() => void signOut()} />
+        <ChatApp key={session.accountId} accountId={session.accountId} profile={session.profile} pairingUrl={pairingUrl} appsUrl={appsUrl} mcpfsUrl={mcpfsUrl} providersUrl={providersUrl} projectDefaultsUrl={projectDefaultsUrl} onSignOut={() => void signOut()} />
       </Suspense>
     );
   }

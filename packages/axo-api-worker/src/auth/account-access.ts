@@ -3,7 +3,13 @@ import { cookieValue, parseSessionToken, sessionDigests, SESSION_COOKIE, type Se
 import type { SignIn } from "./sign-in-lease";
 import type { ProjectOutcome } from "../project-store";
 import type { ProjectUsageOutcome } from "../project-usage";
-import type { BranchSnapshot, ProjectRequest, ProjectUsageRequest } from "@axo/protocol";
+import type {
+  BranchSnapshot,
+  ProjectDefaults,
+  ProjectDefaultsPatch,
+  ProjectRequest,
+  ProjectUsageRequest,
+} from "@axo/protocol";
 import type {
   StoredSupervision,
   SupervisionListFilter,
@@ -64,6 +70,8 @@ type AccountStub = {
   deleteShare?(shareId: string): Promise<boolean>;
   coordinatorProject?(ref: { hostId: string; sessionId: string }): Promise<{ projectId: string; projectName: string } | null>;
   projectRequest?(request: ProjectRequest, signIn: SignIn): Promise<ProjectOutcome>;
+  projectDefaultsGet?(): Promise<ProjectDefaults>;
+  projectDefaultsUpdate?(patch: ProjectDefaultsPatch): Promise<ProjectDefaults>;
   projectUsage?(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
   supervisionsUpsert?(input: SupervisionUpsertInput): Promise<SupervisionUpsertOutcome>;
   supervisionsRemove?(input: SupervisionRemoveInput): Promise<{ removed: boolean; supervisionId?: string }>;

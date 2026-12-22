@@ -8,7 +8,25 @@ import { resolve } from "node:path";
 import { ELICITATION_HISTORY_METHOD, elicitationHistoryRequestSchema, elicitationHistorySchema } from "@axo/protocol";
 import { SESSION_CONTEXT_METHOD, sessionContextRequestSchema, sessionContextSnapshotSchema } from "@axo/protocol";
 import { PROJECT_USAGE_METHOD, projectUsageRequestSchema, projectUsageResultSchema } from "@axo/protocol";
-import { PROJECTS_METHOD, PROJECTS_CHANGED, PROJECT_CONFLICT, projectRequestSchema, BRANCH_METHOD, branchRequestSchema, QUEUE_CHANGED, QUEUE_CONFLICT, QUEUE_METHOD, changeQueue, queuePromptText, queueRequestSchema } from "@axo/protocol";
+import {
+  DEFAULT_PROJECT_DEFAULTS,
+  PROJECT_DEFAULTS_CHANGED,
+  PROJECT_DEFAULTS_METHOD,
+  PROJECTS_METHOD,
+  PROJECTS_CHANGED,
+  PROJECT_CONFLICT,
+  projectDefaultsPatchSchema,
+  projectDefaultsRequestSchema,
+  projectRequestSchema,
+  BRANCH_METHOD,
+  branchRequestSchema,
+  QUEUE_CHANGED,
+  QUEUE_CONFLICT,
+  QUEUE_METHOD,
+  changeQueue,
+  queuePromptText,
+  queueRequestSchema,
+} from "@axo/protocol";
 import { ASSISTANT_METHOD, ASSISTANT_CHANGED, ASSISTANT_CONFLICT, assistantRequestSchema } from "@axo/protocol";
 import { fakeAssetUploads } from "./fake-asset-uploads.mjs";
 import react from "@vitejs/plugin-react";
@@ -51,8 +69,9 @@ export async function freePort() {
  * A cloud with one Mac, whose socket the test drives: `transcripts` holds each chat's records, by
  * Session id, and `sessions` what the sidebar lists (see `listed`).
  */
-export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], sessionContext, projectUsage } = {}) {
+export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], projectDefaults, sessionContext, projectUsage } = {}) {
   const projectState = { revision: 0, projects };
+  const defaultsState = { ...DEFAULT_PROJECT_DEFAULTS, ...(projectDefaults ?? {}) };
   const assistant = { session: null, lease: null };
   const listedHosts = hosts ?? [{ hostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Mac", hostKind: "macos", online: true, lastSeenAt: now }];
   const uploads = fakeAssetUploads();
@@ -70,6 +89,32 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const http = createHttpServer((request, response) => {
     response.setHeader("Content-Type", "application/json");
     if (request.url?.startsWith("/api/v1/account/apps")) return response.end(JSON.stringify({ apps: [] }));
+    if (request.url?.startsWith("/api/v1/account/project-defaults")) {
+      if (request.method === "GET") {
+        return response.end(JSON.stringify(defaultsState));
+      }
+      if (request.method === "PUT") {
+        const chunks = [];
+        request.on("data", chunk => chunks.push(chunk));
+        request.on("end", () => {
+          try {
+            const parsed = projectDefaultsPatchSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            if (parsed.maximizeParallelism !== undefined) defaultsState.maximizeParallelism = parsed.maximizeParallelism;
+            if (parsed.instructions !== undefined) defaultsState.instructions = parsed.instructions;
+            if (parsed.coordinatorModel !== undefined) defaultsState.coordinatorModel = parsed.coordinatorModel;
+            if (parsed.sessionModel !== undefined) defaultsState.sessionModel = parsed.sessionModel;
+            send(PROJECT_DEFAULTS_CHANGED, defaultsState);
+            response.end(JSON.stringify(defaultsState));
+          } catch {
+            response.statusCode = 400;
+            response.end(JSON.stringify({ error: "Invalid project defaults" }));
+          }
+        });
+        return;
+      }
+      response.statusCode = 405;
+      return response.end(JSON.stringify({ error: "Method not allowed" }));
+    }
     const assetRoute = /^\/api\/v1\/account\/assets\/([a-f0-9]{64})(?:\/(uploads(?:\/.*)?))?$/.exec(request.url);
     if (assetRoute && (request.method !== "GET" || assetRoute[2])) {
       return uploads.handle(request, response, assetRoute[1], assetRoute[2] ?? "").catch(error => response.destroy(error));
@@ -184,6 +229,17 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         };
         if (result.error) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: result.error }));
         return reply(projectUsageResultSchema.parse(result));
+      }
+      if (call.method === PROJECT_DEFAULTS_METHOD) {
+        const request = projectDefaultsRequestSchema.parse(call.params);
+        if (request.op === "get") return reply(defaultsState);
+        if (request.maximizeParallelism !== undefined) defaultsState.maximizeParallelism = request.maximizeParallelism;
+        if (request.instructions !== undefined) defaultsState.instructions = request.instructions;
+        if (request.coordinatorModel !== undefined) defaultsState.coordinatorModel = request.coordinatorModel;
+        if (request.sessionModel !== undefined) defaultsState.sessionModel = request.sessionModel;
+        reply(defaultsState);
+        send(PROJECT_DEFAULTS_CHANGED, defaultsState);
+        return;
       }
       if (call.method === PROJECTS_METHOD) {
         const { op, revision, ...params } = projectRequestSchema.parse(call.params);
@@ -317,7 +373,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     });
   });
   return {
-    http, wss, modelSets, prompts, answers, uploads, projectState, assistant,
+    http, wss, modelSets, prompts, answers, uploads, projectState, projectDefaults: defaultsState, assistant,
     holdReplies(method) { heldReplies.set(method, []); },
     repliesHeld(method) { return heldReplies.get(method)?.length ?? 0; },
     releaseReplies(method, error) {
