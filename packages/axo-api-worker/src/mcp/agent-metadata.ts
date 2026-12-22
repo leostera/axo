@@ -51,15 +51,35 @@ export class ManagedAgentMetadata {
       applied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (client_id, idempotency_key))`);
   };
 
+  private readonly metadataCache = new Map<string, MetadataRow | null>();
+  private allMetadataLoaded = false;
+  private readonly visibilityCache = new Set<string>();
+
   constructor(private readonly sql: SqlStorage, private readonly sessions: () => ClientSession[],
     private readonly changed: (sessionId: string) => void) {}
 
+  /** Bulk-loads all `managed_agent_metadata` rows once per DO lifetime to avoid N+1 per-session queries. */
+  preloadAll(): void {
+    if (this.allMetadataLoaded) return;
+    this.allMetadataLoaded = true;
+    for (const row of this.sql.exec<MetadataRow>("SELECT * FROM managed_agent_metadata")) {
+      this.metadataCache.set(row.session_id, row);
+    }
+  }
+
   authorizeCreation(clientId: string, sessionId: string): void {
+    const key = `${clientId}\0${sessionId}`;
+    if (this.visibilityCache.has(key)) return;
     this.sql.exec("INSERT OR IGNORE INTO managed_agent_visibility (client_id, session_id) VALUES (?, ?)", clientId, sessionId);
+    this.visibilityCache.add(key);
   }
 
   visible(clientId: string, sessionId: string): boolean {
-    return this.sql.exec("SELECT 1 FROM managed_agent_visibility WHERE client_id = ? AND session_id = ?", clientId, sessionId).toArray().length > 0;
+    const key = `${clientId}\0${sessionId}`;
+    if (this.visibilityCache.has(key)) return true;
+    const found = this.sql.exec("SELECT 1 FROM managed_agent_visibility WHERE client_id = ? AND session_id = ?", clientId, sessionId).toArray().length > 0;
+    if (found) this.visibilityCache.add(key);
+    return found;
   }
 
   fields(sessionId: string): { purpose?: string; statusText?: string } {
@@ -68,7 +88,12 @@ export class ManagedAgentMetadata {
   }
 
   private row(sessionId: string): MetadataRow | undefined {
-    return this.sql.exec<MetadataRow>("SELECT * FROM managed_agent_metadata WHERE session_id = ?", sessionId).toArray()[0];
+    const cached = this.metadataCache.get(sessionId);
+    if (cached !== undefined) return cached ?? undefined;
+    if (this.allMetadataLoaded) return undefined;
+    const found = this.sql.exec<MetadataRow>("SELECT * FROM managed_agent_metadata WHERE session_id = ?", sessionId).toArray()[0];
+    this.metadataCache.set(sessionId, found ?? null);
+    return found;
   }
 
   private patch(sessionId: string, patch: TextPatch): void {
@@ -76,9 +101,17 @@ export class ManagedAgentMetadata {
     const purpose = patch.purpose === undefined ? previous?.purpose ?? null : patch.purpose;
     const statusText = patch.statusText === undefined ? previous?.status_text ?? null : patch.statusText;
     if (purpose === (previous?.purpose ?? null) && statusText === (previous?.status_text ?? null)) return;
+    const updatedAt = new Date().toISOString();
     this.sql.exec(`INSERT INTO managed_agent_metadata (session_id, purpose, status_text, updated_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET purpose = excluded.purpose, status_text = excluded.status_text, updated_at = excluded.updated_at`,
-      sessionId, purpose, statusText, new Date().toISOString());
+      sessionId, purpose, statusText, updatedAt);
+    this.metadataCache.set(sessionId, {
+      session_id: sessionId,
+      purpose,
+      status_text: statusText,
+      updated_at: updatedAt,
+      agent_json: previous?.agent_json ?? null,
+    });
     this.changed(sessionId);
   }
 
@@ -86,21 +119,39 @@ export class ManagedAgentMetadata {
     const id = typeof agent.id === "string" ? agent.id : "";
     const row = this.row(id);
     const { purpose: _purpose, statusText: _status, ...rest } = agent;
-    return { ...rest, sessionId: typeof agent.sessionId === "string" ? agent.sessionId : id, ...this.fields(id), ...(row?.updated_at && (!agent.updatedAt || Date.parse(row.updated_at) > Date.parse(String(agent.updatedAt)))
-      ? { updatedAt: row.updated_at } : {}) };
+    return {
+      ...rest,
+      sessionId: typeof agent.sessionId === "string" ? agent.sessionId : id,
+      ...(row?.purpose ? { purpose: row.purpose } : {}),
+      ...(row?.status_text ? { statusText: row.status_text } : {}),
+      ...(row?.updated_at && (!agent.updatedAt || Date.parse(row.updated_at) > Date.parse(String(agent.updatedAt)))
+        ? { updatedAt: row.updated_at } : {}),
+    };
   }
 
   private remember(agent: Record<string, unknown>, clientId: string): void {
     if (typeof agent.id !== "string") return;
-    this.sql.exec(`INSERT INTO managed_agent_metadata (session_id, agent_json) VALUES (?, ?)
-      ON CONFLICT(session_id) DO UPDATE SET agent_json = excluded.agent_json`, agent.id, JSON.stringify(agent));
+    const json = JSON.stringify(agent);
+    const previous = this.row(agent.id);
+    if (previous?.agent_json !== json) {
+      this.sql.exec(`INSERT INTO managed_agent_metadata (session_id, agent_json) VALUES (?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET agent_json = excluded.agent_json`, agent.id, json);
+      this.metadataCache.set(agent.id, {
+        session_id: agent.id,
+        purpose: previous?.purpose ?? null,
+        status_text: previous?.status_text ?? null,
+        updated_at: previous?.updated_at ?? null,
+        agent_json: json,
+      });
+    }
     this.authorizeCreation(clientId, agent.id);
   }
 
   private cachedAgents(input: McpInput): Record<string, unknown>[] {
+    this.preloadAll();
     const agents = new Map<string, Record<string, unknown>>();
-    for (const row of this.sql.exec<MetadataRow>("SELECT * FROM managed_agent_metadata")) {
-      if (row.agent_json) agents.set(row.session_id, JSON.parse(row.agent_json));
+    for (const row of this.metadataCache.values()) {
+      if (row?.agent_json) agents.set(row.session_id, JSON.parse(row.agent_json));
     }
     for (const session of this.sessions()) {
       const metadata = session.metadata;

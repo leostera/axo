@@ -26,6 +26,7 @@ const snapshot = ({ revision, items }: StoredQueue): QueueSnapshot => ({ revisio
 export class SessionQueues {
   private readonly sql: SqlStorage;
   private readonly pending = new Set<string>();
+  private loaded = false;
   private readonly host: QueueHost;
   private readonly ctx: DurableObjectState;
 
@@ -33,6 +34,11 @@ export class SessionQueues {
     this.ctx = ctx;
     this.sql = ctx.storage.sql;
     this.host = host;
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
     for (const row of this.sql.exec<{ session_id: string }>("SELECT session_id FROM session_queues WHERE gate IS NOT NULL OR items <> '[]'"))
       this.pending.add(row.session_id);
   }
@@ -40,6 +46,7 @@ export class SessionQueues {
   /** A dispatch gate can outlive a fast turn if its two status events coalesced.
    * Only the stored items are follow-ups that could be stranded by replacing a session. */
   hasPending(sessionId: string) {
+    this.ensureLoaded();
     return this.pending.has(sessionId) && this.read(sessionId).items.length > 0;
   }
 
@@ -66,6 +73,7 @@ export class SessionQueues {
   }
 
   private persist(sessionId: string, state: StoredQueue, notify: boolean): void {
+    this.ensureLoaded();
     this.sql.exec("INSERT OR REPLACE INTO session_queues(session_id, revision, items, gate, next_at) VALUES (?, ?, ?, ?, ?)",
       sessionId, state.revision, JSON.stringify(state.items), state.gate, state.deadline);
     if (state.items.length || state.gate) this.pending.add(sessionId);
@@ -100,6 +108,7 @@ export class SessionQueues {
   /** Only an actual turn transition releases the next prompt. A duplicate
    * ready notification, an ack, or another tab listing the queue cannot. */
   status(sessionId: string, status: SessionStatus): void {
+    this.ensureLoaded();
     if (!this.pending.has(sessionId)) return;
     const state = this.read(sessionId);
     if (state.gate && (status === "working" || status === "needsAttention" || status === "starting")) {
@@ -160,6 +169,7 @@ export class SessionQueues {
   /** A durable receipt can reconcile a lost RPC reply. Never replay a timed-out
    * command automatically on a harness that might already have acted on it. */
   committed(sessionId: string, records: ClientRecord[]): void {
+    this.ensureLoaded();
     if (!this.pending.has(sessionId)) return;
     for (const { line } of records) {
       if (!line.includes("axo.command")) continue;

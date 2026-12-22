@@ -243,6 +243,10 @@ export class HostClients {
   private readonly partials = new Map<string, MemoryPartialStore>();
   /** The latest read per open Session and socket: a reply to an older one is ignored. */
   private readonly reads = new Map<string, number>();
+  private readonly attachmentCache = new WeakMap<WebSocket, Attachment | null>();
+  private readonly rateLimits = new Map<string, { window: number; calls: number }>();
+  private openBySocket: Map<string, Map<string, OpenRow>> | null = null;
+  private readonly socketsBySession = new Map<string, Set<string>>();
   readonly recent = new RecentRecords();
 
   constructor(
@@ -272,11 +276,12 @@ export class HostClients {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server!);
     server!.serializeAttachment(attachment.data);
+    this.attachmentCache.set(server!, attachment.data);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   serves(socket: WebSocket): boolean {
-    return isDirectClient(socket.deserializeAttachment());
+    return this.attachment(socket) !== null;
   }
 
   async receive(socket: WebSocket, raw: string | ArrayBuffer): Promise<void> {
@@ -293,12 +298,16 @@ export class HostClients {
 
   /** Whether a frame may be read: signed in, text, and within the rate limit. Closes it if not. */
   private admit(socket: WebSocket, peer: Attachment, raw: string | ArrayBuffer): raw is string {
-    if (peer.expiresAt <= Date.now()) return this.close(socket, 4001, "Sign-in expired"), false;
+    const now = Date.now();
+    if (peer.expiresAt <= now) return this.close(socket, 4001, "Sign-in expired"), false;
     if (typeof raw !== "string") return this.close(socket, 1003, "Text required"), false;
-    if (Date.now() - peer.window >= 1000) Object.assign(peer, { window: Date.now(), calls: 0 });
-    peer.calls += 1;
-    socket.serializeAttachment(peer);
-    if (peer.calls > FRAMES_PER_SECOND) return this.close(socket, 1008, "Rate limit"), false;
+    let counter = this.rateLimits.get(peer.socketId);
+    if (!counter || now - counter.window >= 1000) {
+      counter = { window: now, calls: 0 };
+      this.rateLimits.set(peer.socketId, counter);
+    }
+    counter.calls += 1;
+    if (counter.calls > FRAMES_PER_SECOND) return this.close(socket, 1008, "Rate limit"), false;
     return true;
   }
 
@@ -558,6 +567,7 @@ export class HostClients {
     }
     peer.connection = params.data.connection;
     socket.serializeAttachment(peer);
+    this.attachmentCache.set(socket, peer);
     this.sweep();
     recordApiEvent({ event: "host_client_hello" });
     const result: ClientHostHello = { ...this.host.presence(), sessions: this.host.sessions() };
@@ -575,8 +585,11 @@ export class HostClients {
     const sql = this.ctx.storage.sql;
     const { sessionId } = params;
     const readId = this.nextRead(socketId, sessionId);
-    sql.exec(`INSERT INTO client_opens (socket_id, session_id, epoch, sent, acked, sent_at) VALUES (?, ?, NULL, 0, 0, 0)
-      ON CONFLICT(socket_id, session_id) DO NOTHING`, socketId, sessionId);
+    if (!this.row(socketId, sessionId)) {
+      sql.exec(`INSERT INTO client_opens (socket_id, session_id, epoch, sent, acked, sent_at) VALUES (?, ?, NULL, 0, 0, 0)
+        ON CONFLICT(socket_id, session_id) DO NOTHING`, socketId, sessionId);
+      this.cacheOpenRow({ socket_id: socketId, session_id: sessionId, epoch: null, sent: 0, acked: 0, sent_at: 0 });
+    }
     const progress = this.host.progress(sessionId);
     const head = this.host.head(sessionId);
     if (params.have && head && head.epoch === params.have.epoch && head.head === params.have.cursor) {
@@ -735,6 +748,7 @@ export class HostClients {
     }
     peer.leaseUntil = leaseFrom(Date.now(), peer.expiresAt, this.host.leaseMs());
     socket.serializeAttachment(peer);
+    this.attachmentCache.set(socket, peer);
     return true;
   }
 
@@ -747,8 +761,12 @@ export class HostClients {
   }
 
   private attachment(socket: WebSocket): Attachment | null {
+    const cached = this.attachmentCache.get(socket);
+    if (cached !== undefined) return cached;
     const parsed = attachmentSchema.safeParse(socket.deserializeAttachment());
-    return parsed.success ? parsed.data : null;
+    const value = parsed.success ? parsed.data : null;
+    this.attachmentCache.set(socket, value);
+    return value;
   }
 
   private close(socket: WebSocket, code: number, reason: string): void {
@@ -761,22 +779,68 @@ export class HostClients {
     }
   }
 
+  private ensureOpensLoaded(): Map<string, Map<string, OpenRow>> {
+    if (!this.openBySocket) {
+      this.openBySocket = new Map();
+      this.socketsBySession.clear();
+      for (const row of this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM client_opens").toArray()) {
+        this.cacheOpenRow(row);
+      }
+    }
+    return this.openBySocket;
+  }
+
+  private cacheOpenRow(row: OpenRow): void {
+    const map = this.openBySocket ?? (this.openBySocket = new Map());
+    let bySession = map.get(row.socket_id);
+    if (!bySession) {
+      bySession = new Map();
+      map.set(row.socket_id, bySession);
+    }
+    bySession.set(row.session_id, row);
+    let sockets = this.socketsBySession.get(row.session_id);
+    if (!sockets) {
+      sockets = new Set();
+      this.socketsBySession.set(row.session_id, sockets);
+    }
+    sockets.add(row.socket_id);
+  }
+
   /** Deletes the rows of sockets that no longer exist (sweepStaleRows). */
   private sweep(): void {
     const live = new Set(this.sockets().map((socket) => this.attachment(socket)!.socketId));
-    for (const row of this.ctx.storage.sql.exec<{ socket_id: string }>("SELECT DISTINCT socket_id FROM client_opens").toArray())
-      if (!live.has(row.socket_id)) this.forgetSocket(row.socket_id);
+    for (const socketId of [...this.ensureOpensLoaded().keys()])
+      if (!live.has(socketId)) this.forgetSocket(socketId);
   }
 
   private forgetSocket(socketId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM client_opens WHERE socket_id = ?", socketId);
+    const bySocket = this.ensureOpensLoaded();
+    const sessions = bySocket.get(socketId);
+    if (sessions && sessions.size > 0) {
+      this.ctx.storage.sql.exec("DELETE FROM client_opens WHERE socket_id = ?", socketId);
+      for (const sessionId of sessions.keys()) {
+        const sockets = this.socketsBySession.get(sessionId);
+        sockets?.delete(socketId);
+        if (sockets && sockets.size === 0) this.socketsBySession.delete(sessionId);
+      }
+      bySocket.delete(socketId);
+    }
+    this.rateLimits.delete(socketId);
     this.partials.get(socketId)?.clear();
     this.partials.delete(socketId);
     for (const key of this.reads.keys()) if (key.startsWith(`${socketId}:`)) this.reads.delete(key);
   }
 
   private forgetOpen(socketId: string, sessionId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM client_opens WHERE socket_id = ? AND session_id = ?", socketId, sessionId);
+    const bySocket = this.ensureOpensLoaded();
+    const sessions = bySocket.get(socketId);
+    if (sessions?.delete(sessionId)) {
+      this.ctx.storage.sql.exec("DELETE FROM client_opens WHERE socket_id = ? AND session_id = ?", socketId, sessionId);
+      if (sessions.size === 0) bySocket.delete(socketId);
+      const sockets = this.socketsBySession.get(sessionId);
+      sockets?.delete(socketId);
+      if (sockets && sockets.size === 0) this.socketsBySession.delete(sessionId);
+    }
     this.reads.delete(this.key(socketId, sessionId));
   }
 
@@ -787,23 +851,40 @@ export class HostClients {
   }
 
   private row(socketId: string, sessionId: string): OpenRow | undefined {
-    return this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM client_opens WHERE socket_id = ? AND session_id = ?", socketId, sessionId).toArray()[0];
+    return this.ensureOpensLoaded().get(socketId)?.get(sessionId);
   }
 
   private rowsOf(sessionId: string): OpenRow[] {
-    return this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM client_opens WHERE session_id = ?", sessionId).toArray();
+    const bySocket = this.ensureOpensLoaded();
+    const sockets = this.socketsBySession.get(sessionId);
+    if (!sockets || sockets.size === 0) return [];
+    const rows: OpenRow[] = [];
+    for (const socketId of sockets) {
+      const row = bySocket.get(socketId)?.get(sessionId);
+      if (row) rows.push(row);
+    }
+    return rows;
   }
 
   private rowsOfSocket(socketId: string): OpenRow[] {
-    return this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM client_opens WHERE socket_id = ?", socketId).toArray();
+    const sessions = this.ensureOpensLoaded().get(socketId);
+    return sessions ? [...sessions.values()] : [];
   }
 
   private update(socketId: string, sessionId: string, changes: Partial<Pick<OpenRow, "epoch" | "sent" | "acked" | "sent_at">>): void {
-    const entries = Object.entries(changes);
+    const current = this.row(socketId, sessionId);
+    if (!current) return;
+    const entries = (Object.entries(changes) as Array<[keyof Pick<OpenRow, "epoch" | "sent" | "acked" | "sent_at">, number | null]>)
+      .filter(([column, value]) => current[column] !== value);
     if (entries.length === 0) return;
     this.ctx.storage.sql.exec(
       `UPDATE client_opens SET ${entries.map(([column]) => `${column} = ?`).join(", ")} WHERE socket_id = ? AND session_id = ?`,
       ...entries.map(([, value]) => value), socketId, sessionId);
+    const next: OpenRow = { ...current };
+    for (const [column, value] of entries) {
+      (next as Record<string, unknown>)[column] = value;
+    }
+    this.ensureOpensLoaded().get(socketId)?.set(sessionId, next);
   }
 
   private key(socketId: string, sessionId: string): string {

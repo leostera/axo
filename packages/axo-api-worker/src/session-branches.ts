@@ -54,20 +54,31 @@ function canSelect(record: ClientRecord, request: BranchMutation) {
 export class SessionBranches {
   private readonly replacing = new Set<string>();
   private readonly saved = new Set<string>();
+  private loaded = false;
 
-  constructor(private readonly sql: SqlStorage, private readonly host: BranchHost) {
-    for (const row of sql.exec<{ session_id: string }>("SELECT session_id FROM branch_versions")) this.saved.add(row.session_id);
+  constructor(private readonly sql: SqlStorage, private readonly host: BranchHost) {}
+
+  private ensureLoaded() {
+    if (this.loaded) return;
+    this.loaded = true;
+    for (const row of this.sql.exec<{ session_id: string }>("SELECT session_id FROM branch_versions")) this.saved.add(row.session_id);
   }
 
-  archived(id: string) { return this.saved.has(id); }
+  archived(id: string) {
+    this.ensureLoaded();
+    return this.saved.has(id);
+  }
   blocked(id: string) { return this.archived(id) || this.replacing.has(id); }
 
   private remember(id: string) {
+    this.ensureLoaded();
+    if (this.saved.has(id)) return;
     this.sql.exec("INSERT OR IGNORE INTO branch_versions(session_id) VALUES (?)", id);
     this.saved.add(id);
   }
 
   private recover(snapshot: BranchSnapshot, hostId: string) {
+    this.ensureLoaded();
     for (const row of snapshot.entries)
       if (row.hostId === hostId && row.version && !this.saved.has(row.sessionId)) this.remember(row.sessionId);
   }

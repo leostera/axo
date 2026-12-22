@@ -6,6 +6,7 @@ import { ElicitationReplay } from "./elicitation-replay";
 import { HTTPClientMailbox, closedHTTPClient, readHTTPClientRequest, type ClientConnection } from "./client-http";
 import { json } from "./auth/account-access";
 import { leaseFrom, signInLeaseMs, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
+import { addColumns, migrate, type SchemaStep } from "./schema";
 import {
   CLIENT_METHODS,
   SESSION_CONTEXT_METHOD, sessionContextRequestSchema, type SessionContextRequest, type SessionContextSnapshot,
@@ -161,9 +162,28 @@ type HostStub = {
 type KnownHead = { epoch: number | null; head: number };
 type SessionStub = { read(binding: SessionBinding, request: ReadRequest): Promise<ReadResult> };
 
+const CLIENT_SCHEMA: readonly SchemaStep[] = [
+  (sql) => {
+    HTTPClientMailbox.migrate(sql);
+    sql.exec(`CREATE TABLE IF NOT EXISTS client_identity (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL, client_id TEXT NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS hosts (host_id TEXT PRIMARY KEY, host_generation TEXT NOT NULL, label TEXT NOT NULL,
+      host_kind TEXT NOT NULL, online INTEGER NOT NULL, last_seen_at TEXT NOT NULL)`);
+    addColumns(sql, "hosts", { model_json: "TEXT" });
+    sql.exec(`CREATE TABLE IF NOT EXISTS open_sessions (session_id TEXT PRIMARY KEY, host_id TEXT NOT NULL, epoch INTEGER,
+      sent INTEGER NOT NULL, acked INTEGER NOT NULL, read_id INTEGER NOT NULL, sent_at REAL NOT NULL)`);
+  },
+];
+
 export class AxoClientDO extends DurableObject<Env> {
   private readonly partials = new MemoryPartialStore();
   private readonly httpMailbox: HTTPClientMailbox;
+  private readonly attachmentCache = new WeakMap<ClientConnection, Attachment | null>();
+  private rateWindow = 0;
+  private rateCalls = 0;
+  private cachedIdentity: { accountId: string; clientId: string } | null | undefined = undefined;
+  private hostsCache: Map<string, HostRow> | null = null;
+  private openCache: Map<string, OpenRow> | null = null;
   /**
    * The latest read per open Session: a reply to an older one is ignored. In memory, since a read
    * in flight keeps the object in memory, so no row is written before each read.
@@ -184,17 +204,8 @@ export class AxoClientDO extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    migrate(ctx.storage, CLIENT_SCHEMA);
     this.httpMailbox = new HTTPClientMailbox(ctx.storage);
-    const sql = ctx.storage.sql;
-    sql.exec(`CREATE TABLE IF NOT EXISTS client_identity (
-      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL, client_id TEXT NOT NULL)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS hosts (host_id TEXT PRIMARY KEY, host_generation TEXT NOT NULL, label TEXT NOT NULL,
-      host_kind TEXT NOT NULL, online INTEGER NOT NULL, last_seen_at TEXT NOT NULL)`);
-    if (!sql.exec<{ name: string }>("PRAGMA table_info(hosts)").toArray().some((column) => column.name === "model_json")) {
-      sql.exec("ALTER TABLE hosts ADD COLUMN model_json TEXT");
-    }
-    sql.exec(`CREATE TABLE IF NOT EXISTS open_sessions (session_id TEXT PRIMARY KEY, host_id TEXT NOT NULL, epoch INTEGER,
-      sent INTEGER NOT NULL, acked INTEGER NOT NULL, read_id INTEGER NOT NULL, sent_at REAL NOT NULL)`);
   }
 
   // ─── Socket ────────────────────────────────────────────────────────────────
@@ -227,6 +238,9 @@ export class AxoClientDO extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server!);
     server!.serializeAttachment(attachment.data);
+    this.attachmentCache.set(server!, attachment.data);
+    this.rateWindow = now;
+    this.rateCalls = 0;
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -236,13 +250,16 @@ export class AxoClientDO extends DurableObject<Env> {
 
   private async processMessage(socket: ClientConnection, raw: string | ArrayBuffer): Promise<void> {
     const peer = this.peer(socket);
-    if (!peer || peer.expiresAt <= Date.now()) return socket.close(4001, "Sign-in expired");
-    if (peer.leaseUntil <= Date.now() && !(await this.renewSignIn(socket, peer))) return;
+    const now = Date.now();
+    if (!peer || peer.expiresAt <= now) return socket.close(4001, "Sign-in expired");
+    if (peer.leaseUntil <= now && !(await this.renewSignIn(socket, peer))) return;
     if (typeof raw !== "string") return socket.close(1003, "Text required");
-    if (Date.now() - peer.window >= 1000) Object.assign(peer, { window: Date.now(), calls: 0 });
-    peer.calls += 1;
-    socket.serializeAttachment(peer);
-    if (peer.calls > FRAMES_PER_SECOND) return socket.close(1008, "Rate limit");
+    if (now - this.rateWindow >= 1000) {
+      this.rateWindow = now;
+      this.rateCalls = 0;
+    }
+    this.rateCalls += 1;
+    if (this.rateCalls > FRAMES_PER_SECOND) return socket.close(1008, "Rate limit");
 
     let decoded = decode(raw);
     if ("error" in decoded) return void this.send(socket, decoded.error);
@@ -306,7 +323,7 @@ export class AxoClientDO extends DurableObject<Env> {
       return false;
     }
     peer.leaseUntil = leaseFrom(Date.now(), peer.expiresAt, signInLeaseMs(this.env));
-    socket.serializeAttachment(peer);
+    this.savePeer(socket, peer);
     return true;
   }
 
@@ -366,6 +383,8 @@ export class AxoClientDO extends DurableObject<Env> {
       await this.forget(myEpoch);
       if (this.transportEpoch !== myEpoch) return closedHTTPClient();
       this.httpMailbox.connect(input.connectionId, digest, peer, peer.expiresAt);
+      this.rateWindow = Date.now();
+      this.rateCalls = 0;
       await this.ctx.storage.setAlarm(this.httpMailbox.deadline()!);
       return json({ frames: [] });
     }
@@ -376,9 +395,15 @@ export class AxoClientDO extends DurableObject<Env> {
       await this.forget();
       return json({ frames: [] });
     }
-    if (!this.httpMailbox.page(input.connectionId, input.after)) return closedHTTPClient();
-    if (input.action === "send") await this.processMessage(socket, input.frame!);
-    else await this.httpMailbox.wait(input.connectionId, input.after);
+    const initialPage = this.httpMailbox.page(input.connectionId, input.after);
+    if (!initialPage) return closedHTTPClient();
+    if (input.action === "send") {
+      await this.processMessage(socket, input.frame!);
+    } else if (initialPage.frames.length > 0) {
+      return json(initialPage);
+    } else {
+      await this.httpMailbox.wait(input.connectionId, input.after, true);
+    }
     const page = this.httpMailbox.page(input.connectionId, input.after);
     // A replaced poll owns no cleanup: clearing subscriptions here could erase its successor.
     if (!page) return closedHTTPClient();
@@ -395,11 +420,18 @@ export class AxoClientDO extends DurableObject<Env> {
     const sessions: ClientSession[] = [];
     for (const notice of notices) {
       switch (notice.kind) {
-        case "presence":
-          this.ctx.storage.sql.exec("UPDATE hosts SET online = ?, host_generation = COALESCE(?, host_generation) WHERE host_id = ?",
-            notice.online ? 1 : 0, notice.hostGeneration, hostId);
+        case "presence": {
+          const nextOnline = notice.online ? 1 : 0;
+          const nextGen = notice.hostGeneration ?? host.host_generation;
+          const currentHost = this.host(hostId)!;
+          if (currentHost.online !== nextOnline || currentHost.host_generation !== nextGen) {
+            this.ctx.storage.sql.exec("UPDATE hosts SET online = ?, host_generation = COALESCE(?, host_generation) WHERE host_id = ?",
+              nextOnline, notice.hostGeneration, hostId);
+            this.ensureHostsLoaded().set(hostId, { ...currentHost, online: nextOnline, host_generation: nextGen });
+          }
           this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.hosts, params: { hosts: this.hosts() } });
           break;
+        }
         case "session":
           sessions.push(notice.session);
           if (this.open(notice.session.sessionId)?.host_id === hostId)
@@ -424,10 +456,15 @@ export class AxoClientDO extends DurableObject<Env> {
         case "epoch":
           if (this.open(notice.sessionId)?.host_id === hostId) this.noteHead(notice.sessionId, notice.epoch, notice.head);
           break;
-        case "label":
-          this.ctx.storage.sql.exec("UPDATE hosts SET label = ? WHERE host_id = ?", notice.label, hostId);
+        case "label": {
+          const currentHost = this.host(hostId)!;
+          if (currentHost.label !== notice.label) {
+            this.ctx.storage.sql.exec("UPDATE hosts SET label = ? WHERE host_id = ?", notice.label, hostId);
+            this.ensureHostsLoaded().set(hostId, { ...currentHost, label: notice.label });
+          }
           this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.hosts, params: { hosts: this.hosts() } });
           break;
+        }
         // Only people see what a Mac asks: a Mac following its peers does not (RFD0029).
         case "elicitationRequested":
           if (this.isPerson()) this.send(socket, { jsonrpc: "2.0", method: ELICITATION_METHODS.requested, params: { hostId, elicitation: notice.elicitation } });
@@ -466,8 +503,10 @@ export class AxoClientDO extends DurableObject<Env> {
           // What still speaks protocol 2, before it is removed.
           recordApiEvent({ event: "client_hello", protocol: params.data.protocolVersion, client: clientKind(peer.clientId) });
           if (params.data.protocolVersion === 3) {
-            peer.protocol = 3;
-            socket.serializeAttachment(peer);
+            if (peer.protocol !== 3) {
+              peer.protocol = 3;
+              this.savePeer(socket, peer);
+            }
             return success(id, { hosts: await this.listHosts(), sessions: [] });
           }
           const sessions = await this.followHosts(socket, true);
@@ -510,6 +549,7 @@ export class AxoClientDO extends DurableObject<Env> {
           const open = params.success ? this.open(params.data.sessionId) : undefined;
           if (!open) return null;
           this.ctx.storage.sql.exec("DELETE FROM open_sessions WHERE session_id = ?", open.session_id);
+          this.ensureOpenLoaded().delete(open.session_id);
           this.reads.delete(open.session_id);
           this.heads.delete(open.session_id);
           if (this.host(open.host_id)) await this.hostStub(open.host_id).unwatch(this.name(), open.session_id).catch(() => undefined);
@@ -532,7 +572,7 @@ export class AxoClientDO extends DurableObject<Env> {
             .catch(() => ({ error: { code: -32004, message: "Could not confirm the assistant session. Try again." } }));
           if ("error" in outcome) return failure(id, outcome.error.code, outcome.error.message);
           const current = this.peer(socket);
-          if (current && !current.assistant) socket.serializeAttachment({ ...current, assistant: true });
+          if (current && !current.assistant) this.savePeer(socket, { ...current, assistant: true });
           return success(id, outcome.result);
         }
         case PROJECT_USAGE_METHOD: {
@@ -557,8 +597,10 @@ export class AxoClientDO extends DurableObject<Env> {
             || (!supportsModels && ("coordinatorModel" in params.data || "sessionModel" in params.data))
             || (legacy && (params.data.op === "coordinate" || params.data.op === "promote")))
             return failure(id, -32602, "Invalid project request");
-          peer.projects = true;
-          socket.serializeAttachment(peer);
+          if (!peer.projects) {
+            peer.projects = true;
+            this.savePeer(socket, peer);
+          }
           const outcome = await this.account().projectRequest(params.data, peer.signIn)
             .catch((): ProjectOutcome => ({ error: { code: -32004, message: "Could not confirm the project state. Refresh projects." } }));
           if ("error" in outcome) return failure(id, outcome.error.code, outcome.error.message);
@@ -630,7 +672,11 @@ export class AxoClientDO extends DurableObject<Env> {
           if (!params.success || (peer.protocol !== 3 && !this.host(params.data.hostId))) return failure(id, -32602, "Invalid params");
           const label = await this.account().renameHost(params.data.hostId, params.data.name);
           if (label === null) return failure(id, -32602, "Invalid params");
-          this.ctx.storage.sql.exec("UPDATE hosts SET label = ? WHERE host_id = ?", label, params.data.hostId);
+          const existing = this.host(params.data.hostId);
+          if (existing && existing.label !== label) {
+            this.ctx.storage.sql.exec("UPDATE hosts SET label = ? WHERE host_id = ?", label, params.data.hostId);
+            this.ensureHostsLoaded().set(params.data.hostId, { ...existing, label });
+          }
           return success(id, { label });
         }
         default:
@@ -650,8 +696,14 @@ export class AxoClientDO extends DurableObject<Env> {
     const readId = this.nextRead(params.sessionId);
     this.opening.add(params.sessionId);
     try {
-      sql.exec(`INSERT INTO open_sessions (session_id, host_id, epoch, sent, acked, read_id, sent_at) VALUES (?, ?, NULL, 0, 0, 0, 0)
-        ON CONFLICT(session_id) DO UPDATE SET host_id = excluded.host_id`, params.sessionId, params.hostId);
+      const existingOpen = this.open(params.sessionId);
+      if (!existingOpen || existingOpen.host_id !== params.hostId) {
+        sql.exec(`INSERT INTO open_sessions (session_id, host_id, epoch, sent, acked, read_id, sent_at) VALUES (?, ?, NULL, 0, 0, 0, 0)
+          ON CONFLICT(session_id) DO UPDATE SET host_id = excluded.host_id`, params.sessionId, params.hostId);
+        this.ensureOpenLoaded().set(params.sessionId, existingOpen
+          ? { ...existingOpen, host_id: params.hostId }
+          : { session_id: params.sessionId, host_id: params.hostId, epoch: null, sent: 0, acked: 0, read_id: 0, sent_at: 0 });
+      }
       const open = this.open(params.sessionId)!;
       // Progress goes only to the clients watching a Session (RFD0031). A Mac reading back its own
       // archived Session follows no HostDO for itself, and there is nothing in progress there.
@@ -665,9 +717,12 @@ export class AxoClientDO extends DurableObject<Env> {
         this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.reset, params: { sessionId: params.sessionId, epoch: read.epoch, keep: read.keep } });
         read = await this.read(open, { epoch: read.epoch, after: Math.min(params.have!.cursor, read.keep), limit: SYNC.clientRecords });
       }
-      if (read.kind === "reset" || this.reads.get(params.sessionId) !== readId || !this.open(params.sessionId)) throw new Error("superseded");
+      const currentOpen = this.open(params.sessionId);
+      if (read.kind === "reset" || this.reads.get(params.sessionId) !== readId || !currentOpen) throw new Error("superseded");
       const cursor = read.records.at(-1)?.cursor ?? (params.have ? Math.min(params.have.cursor, read.count) : read.count);
-      sql.exec("UPDATE open_sessions SET epoch = ?, sent = ?, acked = ?, sent_at = ? WHERE session_id = ?", read.epoch, cursor, cursor, Date.now(), params.sessionId);
+      const sentAt = Date.now();
+      sql.exec("UPDATE open_sessions SET epoch = ?, sent = ?, acked = ?, sent_at = ? WHERE session_id = ?", read.epoch, cursor, cursor, sentAt, params.sessionId);
+      this.ensureOpenLoaded().set(params.sessionId, { ...currentOpen, epoch: read.epoch, sent: cursor, acked: cursor, sent_at: sentAt });
       this.noteHead(params.sessionId, read.epoch, read.count);
       recordApiEvent({ event: "client_open", records: read.records.length });
       return {
@@ -687,7 +742,10 @@ export class AxoClientDO extends DurableObject<Env> {
   private async ack(sessionId: string, cursor: number): Promise<void> {
     const open = this.open(sessionId);
     if (!open || cursor < open.acked || cursor > open.sent) return;
-    this.ctx.storage.sql.exec("UPDATE open_sessions SET acked = ? WHERE session_id = ?", cursor, sessionId);
+    if (open.acked !== cursor) {
+      this.ctx.storage.sql.exec("UPDATE open_sessions SET acked = ? WHERE session_id = ?", cursor, sessionId);
+      this.ensureOpenLoaded().set(sessionId, { ...open, acked: cursor });
+    }
     if (cursor === open.sent) await this.pump(sessionId);
   }
 
@@ -706,8 +764,9 @@ export class AxoClientDO extends DurableObject<Env> {
       if (Date.now() - open.sent_at < SYNC.stallMs) return;
       // The client never acknowledged it; it ignores records it already holds.
       this.ctx.storage.sql.exec("UPDATE open_sessions SET sent = acked WHERE session_id = ?", sessionId);
-      recordApiEvent({ event: "client_stalled" });
       open = { ...open, sent: open.acked };
+      this.ensureOpenLoaded().set(sessionId, open);
+      recordApiEvent({ event: "client_stalled" });
     }
     if (!epochMoved && !hasNews(open, this.heads.get(sessionId))) return;
     const readId = this.nextRead(sessionId);
@@ -722,12 +781,17 @@ export class AxoClientDO extends DurableObject<Env> {
     this.noteHead(sessionId, read.epoch, read.count);
     if (current.epoch !== open.epoch || current.acked !== open.acked) return;
     if (current.sent !== current.acked || read.records.length === 0) {
-      if (current.epoch === null && read.epoch !== null) this.ctx.storage.sql.exec("UPDATE open_sessions SET epoch = ? WHERE session_id = ?", read.epoch, sessionId);
+      if (current.epoch === null && read.epoch !== null) {
+        this.ctx.storage.sql.exec("UPDATE open_sessions SET epoch = ? WHERE session_id = ?", read.epoch, sessionId);
+        this.ensureOpenLoaded().set(sessionId, { ...current, epoch: read.epoch });
+      }
       return;
     }
     const cursor = read.records.at(-1)!.cursor;
     if (cursor <= current.acked) return;
-    this.ctx.storage.sql.exec("UPDATE open_sessions SET epoch = ?, sent = ?, sent_at = ? WHERE session_id = ?", read.epoch, cursor, Date.now(), sessionId);
+    const sentAt = Date.now();
+    this.ctx.storage.sql.exec("UPDATE open_sessions SET epoch = ?, sent = ?, sent_at = ? WHERE session_id = ?", read.epoch, cursor, sentAt, sessionId);
+    this.ensureOpenLoaded().set(sessionId, { ...current, epoch: read.epoch, sent: cursor, sent_at: sentAt });
     this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.records, params: { sessionId, epoch: read.epoch, records: read.records, cursor } });
   }
 
@@ -750,6 +814,7 @@ export class AxoClientDO extends DurableObject<Env> {
     this.nextRead(open.session_id);
     const keep = Math.min(open.acked, read.keep);
     this.ctx.storage.sql.exec("UPDATE open_sessions SET epoch = ?, sent = ?, acked = ? WHERE session_id = ?", read.epoch, keep, keep, open.session_id);
+    this.ensureOpenLoaded().set(open.session_id, { ...open, epoch: read.epoch, sent: keep, acked: keep });
     this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.reset, params: { sessionId: open.session_id, epoch: read.epoch, keep: read.keep } });
   }
 
@@ -789,11 +854,33 @@ export class AxoClientDO extends DurableObject<Env> {
         const subscription = await this.hostStub(host.hostId).subscribe(name)
           .catch(() => this.hostStub(host.hostId).subscribe(name));
         followed.add(host.hostId);
-        sql.exec(`INSERT INTO hosts (host_id, host_generation, label, host_kind, model_json, online, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(host_id) DO UPDATE SET host_generation = excluded.host_generation, label = excluded.label,
-          host_kind = excluded.host_kind, model_json = excluded.model_json, online = excluded.online, last_seen_at = excluded.last_seen_at`,
-          host.hostId, subscription.hostGeneration ?? host.hostGeneration, host.label, host.hostKind,
-          host.model === undefined ? null : JSON.stringify(host.model), subscription.online ? 1 : 0, host.lastSeenAt);
+        const hostGen = subscription.hostGeneration ?? host.hostGeneration;
+        const modelJson = host.model === undefined ? null : JSON.stringify(host.model);
+        const online = subscription.online ? 1 : 0;
+        const existingHost = this.host(host.hostId);
+        if (
+          !existingHost ||
+          existingHost.host_generation !== hostGen ||
+          existingHost.label !== host.label ||
+          existingHost.host_kind !== host.hostKind ||
+          existingHost.model_json !== modelJson ||
+          existingHost.online !== online ||
+          existingHost.last_seen_at !== host.lastSeenAt
+        ) {
+          sql.exec(`INSERT INTO hosts (host_id, host_generation, label, host_kind, model_json, online, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host_id) DO UPDATE SET host_generation = excluded.host_generation, label = excluded.label,
+            host_kind = excluded.host_kind, model_json = excluded.model_json, online = excluded.online, last_seen_at = excluded.last_seen_at`,
+            host.hostId, hostGen, host.label, host.hostKind, modelJson, online, host.lastSeenAt);
+          this.ensureHostsLoaded().set(host.hostId, {
+            host_id: host.hostId,
+            host_generation: hostGen,
+            label: host.label,
+            host_kind: host.hostKind,
+            model_json: modelJson,
+            online,
+            last_seen_at: host.lastSeenAt,
+          });
+        }
         sessions.push(...subscription.sessions);
         for (const elicitation of subscription.elicitations ?? []) {
           catchup.add(host.hostId, elicitation);
@@ -802,10 +889,12 @@ export class AxoClientDO extends DurableObject<Env> {
         recordApiEvent({ event: "client_follow_failed" });
       }
     }));
-    for (const row of sql.exec<{ host_id: string }>("SELECT host_id FROM hosts").toArray()) {
-      if (listed.some((host) => host.hostId === row.host_id)) continue;
-      sql.exec("DELETE FROM hosts WHERE host_id = ?", row.host_id);
-      await this.hostStub(row.host_id).unsubscribe(name).catch(() => undefined);
+    const listedIds = new Set(listed.map((host) => host.hostId));
+    for (const hostId of [...this.ensureHostsLoaded().keys()]) {
+      if (listedIds.has(hostId)) continue;
+      sql.exec("DELETE FROM hosts WHERE host_id = ?", hostId);
+      this.ensureHostsLoaded().delete(hostId);
+      await this.hostStub(hostId).unsubscribe(name).catch(() => undefined);
     }
     if (!hello) {
       this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.hosts, params: { hosts: this.hosts() } });
@@ -831,9 +920,17 @@ export class AxoClientDO extends DurableObject<Env> {
       if (expectedEpoch !== this.transportEpoch) return;
       const identity = this.identity();
       const sql = this.ctx.storage.sql;
-      const hosts = sql.exec<{ host_id: string }>("SELECT host_id FROM hosts").toArray();
-      sql.exec("DELETE FROM hosts");
-      sql.exec("DELETE FROM open_sessions");
+      const hostsMap = this.ensureHostsLoaded();
+      const hosts = [...hostsMap.keys()];
+      if (hosts.length > 0) {
+        sql.exec("DELETE FROM hosts");
+        hostsMap.clear();
+      }
+      const openMap = this.ensureOpenLoaded();
+      if (openMap.size > 0) {
+        sql.exec("DELETE FROM open_sessions");
+        openMap.clear();
+      }
       this.opening.clear();
       this.elicitationCatchup.clear();
       this.partials.clear();
@@ -843,7 +940,7 @@ export class AxoClientDO extends DurableObject<Env> {
       const name = this.name();
       await Promise.allSettled([
         this.account().unfollow(name),
-        ...hosts.map((host) => this.hostStub(host.host_id).unsubscribe(name)),
+        ...hosts.map((hostId) => this.hostStub(hostId).unsubscribe(name)),
       ]);
     });
     this.forgetting = work;
@@ -879,24 +976,46 @@ export class AxoClientDO extends DurableObject<Env> {
     }
   }
 
+  private ensureHostsLoaded(): Map<string, HostRow> {
+    if (!this.hostsCache) {
+      this.hostsCache = new Map();
+      for (const row of this.ctx.storage.sql.exec<HostRow>("SELECT * FROM hosts ORDER BY host_id").toArray()) {
+        this.hostsCache.set(row.host_id, row);
+      }
+    }
+    return this.hostsCache;
+  }
+
+  private ensureOpenLoaded(): Map<string, OpenRow> {
+    if (!this.openCache) {
+      this.openCache = new Map();
+      for (const row of this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM open_sessions").toArray()) {
+        this.openCache.set(row.session_id, row);
+      }
+    }
+    return this.openCache;
+  }
+
   private hosts(): ClientHost[] {
-    return this.ctx.storage.sql.exec<HostRow>("SELECT * FROM hosts ORDER BY host_id").toArray().map((row) => ({
-      hostId: row.host_id, hostGeneration: row.host_generation, label: row.label, hostKind: row.host_kind,
-      ...(row.model_json === null ? {} : { model: JSON.parse(row.model_json) as HostModel }),
-      online: row.online === 1, lastSeenAt: row.last_seen_at,
-    }));
+    return [...this.ensureHostsLoaded().values()]
+      .sort((a, b) => (a.host_id < b.host_id ? -1 : a.host_id > b.host_id ? 1 : 0))
+      .map((row) => ({
+        hostId: row.host_id, hostGeneration: row.host_generation, label: row.label, hostKind: row.host_kind,
+        ...(row.model_json === null ? {} : { model: JSON.parse(row.model_json) as HostModel }),
+        online: row.online === 1, lastSeenAt: row.last_seen_at,
+      }));
   }
 
   private host(hostId: string): HostRow | undefined {
-    return this.ctx.storage.sql.exec<HostRow>("SELECT * FROM hosts WHERE host_id = ?", hostId).toArray()[0];
+    return this.ensureHostsLoaded().get(hostId);
   }
 
   private open(sessionId: string): OpenRow | undefined {
-    return this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM open_sessions WHERE session_id = ?", sessionId).toArray()[0];
+    return this.ensureOpenLoaded().get(sessionId);
   }
 
   private openRows(): OpenRow[] {
-    return this.ctx.storage.sql.exec<OpenRow>("SELECT * FROM open_sessions").toArray();
+    return [...this.ensureOpenLoaded().values()];
   }
 
   /** This ClientDO's name, as HostDOs and the account call it back. */
@@ -926,21 +1045,34 @@ export class AxoClientDO extends DurableObject<Env> {
       socket.readyState === WebSocket.OPEN && (this.peer(socket)?.expiresAt ?? 0) > Date.now()) ?? this.httpMailbox.active();
   }
 
+  private savePeer(socket: ClientConnection, peer: Attachment): void {
+    socket.serializeAttachment(peer);
+    this.attachmentCache.set(socket, peer);
+  }
+
   private peer(socket: ClientConnection): Attachment | null {
+    const cached = this.attachmentCache.get(socket);
+    if (cached !== undefined) return cached;
     const parsed = attachmentSchema.safeParse(socket.deserializeAttachment());
-    return parsed.success ? parsed.data : null;
+    const value = parsed.success ? parsed.data : null;
+    this.attachmentCache.set(socket, value);
+    return value;
   }
 
   private identity(): { accountId: string; clientId: string } | undefined {
-    const row = this.ctx.storage.sql.exec<{ account_id: string; client_id: string }>(
-      "SELECT account_id, client_id FROM client_identity WHERE singleton = 1").toArray()[0];
-    return row && { accountId: row.account_id, clientId: row.client_id };
+    if (this.cachedIdentity === undefined) {
+      const row = this.ctx.storage.sql.exec<{ account_id: string; client_id: string }>(
+        "SELECT account_id, client_id FROM client_identity WHERE singleton = 1").toArray()[0];
+      this.cachedIdentity = row ? { accountId: row.account_id, clientId: row.client_id } : null;
+    }
+    return this.cachedIdentity ?? undefined;
   }
 
   private bind(accountId: string, clientId: string): boolean {
     const identity = this.identity();
     if (!identity) {
       this.ctx.storage.sql.exec("INSERT INTO client_identity (singleton, account_id, client_id) VALUES (1, ?, ?)", accountId, clientId);
+      this.cachedIdentity = { accountId, clientId };
       return true;
     }
     return identity.accountId === accountId && identity.clientId === clientId;

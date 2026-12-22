@@ -20,6 +20,7 @@ import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type ProjectRequest, type Pr
 import { sessionDOName, type SessionBinding } from "../session-store";
 import { sharedPrefixes, usageKey, type ProjectUsageOutcome } from "../project-usage";
 import { DurableObject } from "cloudflare:workers";
+import { addColumns, migrate, type SchemaStep } from "../schema";
 import { accountAssets } from "../assets/store";
 import { signInSchema, type SignIn } from "./sign-in-lease";
 import { Keyring, type KeyEnvironment } from "./keys";
@@ -118,6 +119,42 @@ export type WorkerSupervisionsRoute = {
  * One account's state: sign-ins, pairing and its hosts. Each host's socket, presence and
  * Sessions live in that host's HostDO (RFD0018), which reaches this object by RPC.
  */
+const ACCOUNT_SCHEMA: readonly SchemaStep[] = [
+  (sql) => {
+    sql.exec(`CREATE TABLE IF NOT EXISTS account (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL UNIQUE
+    )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS profile (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), email TEXT, name TEXT
+    )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
+      digest TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('web', 'native')),
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+    )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS login_codes (
+      digest TEXT PRIMARY KEY, challenge TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+    )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS pairing_issuance (created_at INTEGER NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS pairings (
+      pairing_id TEXT PRIMARY KEY, code_verifier TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL, consumed_host_id TEXT, consumed_host_generation TEXT,
+      consumed_credential_id TEXT, consumed_credential_verifier TEXT
+    )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS account_hosts (
+      host_id TEXT PRIMARY KEY, host_generation TEXT NOT NULL, credential_id TEXT NOT NULL UNIQUE,
+      credential_verifier TEXT NOT NULL, label TEXT NOT NULL, host_kind TEXT NOT NULL, capabilities_json TEXT,
+      linked_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER
+    )`);
+    // The ClientDOs listing this account's hosts, told when a host is paired or revoked (RFD0031).
+    sql.exec("CREATE TABLE IF NOT EXISTS client_followers (client_do TEXT PRIMARY KEY)");
+    addColumns(sql, "account_hosts", { capabilities_json: "TEXT", name: "TEXT", model_json: "TEXT" });
+    addColumns(sql, "sessions", { scope: "TEXT" });
+    // Each host's Session index moved to its HostDO (RFD0018), and the relay tables with it.
+    for (const table of ["host_sessions_v1", "host_sessions_v2", "groups", "pending", "route", "fragments_in", "fragments_discarded", "outbox"])
+      sql.exec(`DROP TABLE IF EXISTS ${table}`);
+  },
+];
+
 export class AxoAccountManager extends DurableObject<Env> {
   private readonly shares: AccountShares;
   private readonly branches: BranchStore;
@@ -390,6 +427,8 @@ export class AxoAccountManager extends DurableObject<Env> {
   async branchRelease(requestId: string, digest: string) { this.branches.release(requestId, digest); }
   async branchDelivered(requestId: string) { this.branches.delivered(requestId); }
 
+  private cachedAccountId: string | null | undefined = undefined;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.branches = new BranchStore(ctx.storage);
@@ -397,50 +436,8 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.supervisions = new SupervisionStore(ctx.storage);
     this.contexts = new SessionContexts(ctx.storage);
     this.assistant = new AssistantStore(ctx.storage.sql);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account (
-      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), account_id TEXT NOT NULL UNIQUE
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS profile (
-      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), email TEXT, name TEXT
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
-      digest TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('web', 'native')),
-      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS login_codes (
-      digest TEXT PRIMARY KEY, challenge TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pairing_issuance (created_at INTEGER NOT NULL)`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pairings (
-      pairing_id TEXT PRIMARY KEY, code_verifier TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL, consumed_host_id TEXT, consumed_host_generation TEXT,
-      consumed_credential_id TEXT, consumed_credential_verifier TEXT
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account_hosts (
-      host_id TEXT PRIMARY KEY, host_generation TEXT NOT NULL, credential_id TEXT NOT NULL UNIQUE,
-      credential_verifier TEXT NOT NULL, label TEXT NOT NULL, host_kind TEXT NOT NULL, capabilities_json TEXT,
-      linked_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER
-    )`);
+    migrate(ctx.storage, ACCOUNT_SCHEMA);
     this.shares = new AccountShares(ctx, env);
-    // The ClientDOs listing this account's hosts, told when a host is paired or revoked (RFD0031).
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS client_followers (client_do TEXT PRIMARY KEY)");
-    const hostColumns = ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(account_hosts)").toArray();
-    if (!hostColumns.some(column => column.name === "capabilities_json")) {
-      ctx.storage.sql.exec("ALTER TABLE account_hosts ADD COLUMN capabilities_json TEXT");
-    }
-    if (!hostColumns.some(column => column.name === "name")) {
-      ctx.storage.sql.exec("ALTER TABLE account_hosts ADD COLUMN name TEXT");
-    }
-    if (!hostColumns.some(column => column.name === "model_json")) {
-      ctx.storage.sql.exec("ALTER TABLE account_hosts ADD COLUMN model_json TEXT");
-    }
-    const sessionColumns = ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(sessions)").toArray();
-    if (!sessionColumns.some(column => column.name === "scope")) {
-      ctx.storage.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT");
-    }
-    // Each host's Session index moved to its HostDO (RFD0018), and the relay tables with it.
-    for (const table of ["host_sessions_v1", "host_sessions_v2", "groups", "pending", "route", "fragments_in", "fragments_discarded", "outbox"])
-      ctx.storage.sql.exec(`DROP TABLE IF EXISTS ${table}`);
   }
 
   /** Starts a sign-in: binds this object's account ID, keeps the profile current, and keeps at most 20. */
@@ -1023,13 +1020,18 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   private bindAccount(accountId: string): void {
-    const sql = this.ctx.storage.sql;
-    const old = sql.exec<{ account_id: string }>("SELECT account_id FROM account WHERE singleton = 1").toArray()[0];
-    if (old && old.account_id !== accountId) throw new Error("Account identity conflict");
-    if (!old) sql.exec("INSERT INTO account (singleton, account_id) VALUES (1, ?)", accountId);
+    const old = this.accountId();
+    if (old && old !== accountId) throw new Error("Account identity conflict");
+    if (!old) {
+      this.ctx.storage.sql.exec("INSERT INTO account (singleton, account_id) VALUES (1, ?)", accountId);
+      this.cachedAccountId = accountId;
+    }
   }
   private accountId(): string | null {
-    return this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM account WHERE singleton = 1").toArray()[0]?.account_id ?? null;
+    if (this.cachedAccountId === undefined) {
+      this.cachedAccountId = this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM account WHERE singleton = 1").toArray()[0]?.account_id ?? null;
+    }
+    return this.cachedAccountId;
   }
 }
 

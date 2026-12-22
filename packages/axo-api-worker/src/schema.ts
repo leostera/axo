@@ -13,10 +13,15 @@ export type SchemaStep = (sql: SqlStorage) => void;
  */
 export function migrate(storage: DurableObjectStorage, steps: readonly SchemaStep[]): number {
   const sql = storage.sql;
-  sql.exec("CREATE TABLE IF NOT EXISTS schema_version (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL)");
-  const stored = sql.exec<{ version: number }>("SELECT version FROM schema_version WHERE singleton = 1").toArray()[0]?.version ?? 0;
-  if (stored >= steps.length) return 0;
+  let stored = 0;
+  try {
+    stored = sql.exec<{ version: number }>("SELECT version FROM schema_version WHERE singleton = 1").toArray()[0]?.version ?? 0;
+    if (stored >= steps.length) return 0;
+  } catch {
+    sql.exec("CREATE TABLE IF NOT EXISTS schema_version (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL)");
+  }
   storage.transactionSync(() => {
+    sql.exec("CREATE TABLE IF NOT EXISTS schema_version (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL)");
     for (const step of steps.slice(stored)) step(sql);
     sql.exec(`INSERT INTO schema_version (singleton, version) VALUES (1, ?)
       ON CONFLICT(singleton) DO UPDATE SET version = excluded.version`, steps.length);

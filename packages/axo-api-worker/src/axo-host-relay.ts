@@ -65,23 +65,41 @@ export type ShareAccount = {
  * A route is the lease of the Mac's current connection, one row per host. It is connection
  * state, not data: `reconcile` fences the route of a socket that did not survive a restart.
  */
+/** Minimum lease extension before rewriting `route.lease_until` in SQLite (keeps >=120s of a 150s lease). */
+const ROUTE_RENEW_THRESHOLD_MS = 30_000;
+
 export abstract class AxoHostRelay extends DurableObject<Env> {
   private readonly rpc: JSONRPCServer<CallerContext>;
+  private readonly peerCache = new WeakMap<WebSocket, Peer | null>();
+  private readonly rateLimits = new Map<string, { window: number; calls: number }>();
+  private cachedRoutes: Map<string, Route> | null = null;
+  private hasPartialFragments: boolean | null = null;
+  private scheduledAlarmAt: number | null | undefined = undefined;
+  private routeScheduleDirty = false;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const sql = ctx.storage.sql;
-    // A route table from before one row per host has no rows worth keeping: they are leases.
-    if (sql.exec<{ name: string }>("PRAGMA table_info(route)").toArray().some((column) => column.name === "singleton"))
-      sql.exec("DROP TABLE route");
-    sql.exec("CREATE TABLE IF NOT EXISTS route (machine_id TEXT PRIMARY KEY, connection_id TEXT NOT NULL UNIQUE, generation TEXT, lease_until REAL NOT NULL, ready INTEGER NOT NULL)");
-    // Messages larger than a frame: fragments received so far, one row each. They only ever hold
-    // traffic of open sockets.
-    sql.exec(
-      "CREATE TABLE IF NOT EXISTS fragments_in (connection_id TEXT NOT NULL, message_id TEXT NOT NULL, idx INTEGER NOT NULL, count INTEGER NOT NULL, bytes INTEGER NOT NULL, data TEXT NOT NULL, received_at REAL NOT NULL, PRIMARY KEY (connection_id, message_id, idx))",
-    );
-    sql.exec(
-      "CREATE TABLE IF NOT EXISTS fragments_discarded (connection_id TEXT NOT NULL, message_id TEXT NOT NULL, discarded_at REAL NOT NULL, PRIMARY KEY (connection_id, message_id))",
-    );
+    let initialized = false;
+    try {
+      initialized = (sql.exec<{ version: number }>("SELECT version FROM schema_version WHERE singleton = 1").toArray()[0]?.version ?? 0) >= 1;
+    } catch {
+      // schema_version table does not exist yet on brand-new objects.
+    }
+    if (!initialized) {
+      // A route table from before one row per host has no rows worth keeping: they are leases.
+      if (sql.exec<{ name: string }>("PRAGMA table_info(route)").toArray().some((column) => column.name === "singleton"))
+        sql.exec("DROP TABLE route");
+      sql.exec("CREATE TABLE IF NOT EXISTS route (machine_id TEXT PRIMARY KEY, connection_id TEXT NOT NULL UNIQUE, generation TEXT, lease_until REAL NOT NULL, ready INTEGER NOT NULL)");
+      // Messages larger than a frame: fragments received so far, one row each. They only ever hold
+      // traffic of open sockets.
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS fragments_in (connection_id TEXT NOT NULL, message_id TEXT NOT NULL, idx INTEGER NOT NULL, count INTEGER NOT NULL, bytes INTEGER NOT NULL, data TEXT NOT NULL, received_at REAL NOT NULL, PRIMARY KEY (connection_id, message_id, idx))",
+      );
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS fragments_discarded (connection_id TEXT NOT NULL, message_id TEXT NOT NULL, discarded_at REAL NOT NULL, PRIMARY KEY (connection_id, message_id))",
+      );
+    }
     this.rpc = this.createRpcServer();
   }
 
@@ -93,12 +111,25 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   protected reconcile(): void {
     this.closeUnowned();
     const connected = new Set(this.owned().map((socket) => this.peer(socket).connectionId));
-    for (const route of this.routes())
-      if (!connected.has(route.connection_id)) this.fence(route.connection_id);
-    const sql = this.ctx.storage.sql;
-    for (const table of ["fragments_in", "fragments_discarded"])
-      for (const row of sql.exec<{ connection_id: string }>(`SELECT DISTINCT connection_id FROM ${table}`).toArray())
-        if (!connected.has(row.connection_id)) sql.exec(`DELETE FROM ${table} WHERE connection_id = ?`, row.connection_id);
+    let fencedAny = false;
+    for (const route of this.routes()) {
+      if (!connected.has(route.connection_id)) {
+        fencedAny = true;
+        this.fence(route.connection_id);
+      }
+    }
+    // Only scan fragment tables when a socket disappeared or no daemon is connected.
+    if (fencedAny || connected.size === 0) {
+      const sql = this.ctx.storage.sql;
+      let remainingFragments = false;
+      for (const table of ["fragments_in", "fragments_discarded"] as const) {
+        for (const row of sql.exec<{ connection_id: string }>(`SELECT DISTINCT connection_id FROM ${table}`).toArray()) {
+          if (!connected.has(row.connection_id)) sql.exec(`DELETE FROM ${table} WHERE connection_id = ?`, row.connection_id);
+          else if (table === "fragments_in") remainingFragments = true;
+        }
+      }
+      this.hasPartialFragments = remainingFragments;
+    }
   }
 
   private createRpcServer(): JSONRPCServer<CallerContext> {
@@ -113,6 +144,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       const current = this.peer(socket);
       current.negotiated = true;
       socket.serializeAttachment(current);
+      this.peerCache.set(socket, current);
       return {
         protocolVersion: 2,
         methods: ["axo.host.register", "axo.host.heartbeat", SHARE_PUBLISH_METHOD, SHARE_LOOKUP_METHOD, ...this.hostMethodNames()],
@@ -126,7 +158,18 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
     return server;
   }
 
+  private cachedPeer(socket: WebSocket): Peer | null {
+    const cached = this.peerCache.get(socket);
+    if (cached !== undefined) return cached;
+    const parsed = peerSchema.safeParse(socket.deserializeAttachment());
+    const value = parsed.success ? parsed.data : null;
+    this.peerCache.set(socket, value);
+    return value;
+  }
+
   protected peer(socket: WebSocket): Peer {
+    const parsed = this.cachedPeer(socket);
+    if (parsed) return parsed;
     return peerSchema.parse(socket.deserializeAttachment());
   }
 
@@ -142,7 +185,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
    * object wakes, and ignored until it is gone.
    */
   private isOwned(socket: WebSocket): boolean {
-    return peerSchema.safeParse(socket.deserializeAttachment()).success;
+    return this.cachedPeer(socket) !== null;
   }
   private owned(): WebSocket[] {
     return this.ctx.getWebSockets().filter((socket) => this.isOwned(socket));
@@ -164,14 +207,26 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   private socket(id: string): WebSocket | undefined {
     return this.sockets().find((socket) => this.peer(socket).connectionId === id);
   }
+  private routeMap(): Map<string, Route> {
+    if (!this.cachedRoutes) {
+      this.cachedRoutes = new Map();
+      for (const row of this.ctx.storage.sql.exec<Route>("SELECT * FROM route").toArray()) {
+        this.cachedRoutes.set(row.machine_id, row);
+      }
+    }
+    return this.cachedRoutes;
+  }
   private route(machineId: string): Route | undefined {
-    return this.ctx.storage.sql.exec<Route>("SELECT * FROM route WHERE machine_id = ?", machineId).toArray()[0];
+    return this.routeMap().get(machineId);
   }
   private routeByConnection(connectionId: string): Route | undefined {
-    return this.ctx.storage.sql.exec<Route>("SELECT * FROM route WHERE connection_id = ?", connectionId).toArray()[0];
+    for (const route of this.routeMap().values()) {
+      if (route.connection_id === connectionId) return route;
+    }
+    return undefined;
   }
   private routes(): Route[] {
-    return this.ctx.storage.sql.exec<Route>("SELECT * FROM route").toArray();
+    return [...this.routeMap().values()];
   }
   /** The Mac's registered connection, while its lease holds. */
   protected active(machineId: string): { route: Route; socket: WebSocket } | undefined {
@@ -227,15 +282,24 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
     // object cannot see it, after the Mac woke on another network.
     const old = this.route(peer.machineId);
     if (old) this.fence(old.connection_id);
+    const leaseUntil = Math.min(peer.expiresAt, now + LIMITS.deadlineMs);
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO route (machine_id, connection_id, generation, lease_until, ready) VALUES (?, ?, NULL, ?, 0)",
       peer.machineId,
       peer.connectionId,
-      Math.min(peer.expiresAt, now + LIMITS.deadlineMs),
+      leaseUntil,
     );
+    this.routeMap().set(peer.machineId, {
+      machine_id: peer.machineId,
+      connection_id: peer.connectionId,
+      generation: null,
+      lease_until: leaseUntil,
+      ready: 0,
+    });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(peer);
+    this.peerCache.set(server, peer);
     await this.schedule();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -243,7 +307,8 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   async webSocketMessage(socket: WebSocket, raw: string | ArrayBuffer): Promise<void> {
     if (!this.isOwned(socket)) return;
     const peer = this.peer(socket);
-    if (peer.expiresAt <= Date.now()) {
+    const now = Date.now();
+    if (peer.expiresAt <= now) {
       this.drop(socket, 4001, "Access expired");
       return;
     }
@@ -256,13 +321,13 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       this.send(socket, decoded.error);
       return;
     }
-    if (Date.now() - peer.window >= 1000) {
-      peer.window = Date.now();
-      peer.calls = 0;
+    let counter = this.rateLimits.get(peer.connectionId);
+    if (!counter || now - counter.window >= 1000) {
+      counter = { window: now, calls: 0 };
+      this.rateLimits.set(peer.connectionId, counter);
     }
-    peer.calls += decoded.entries.length;
-    socket.serializeAttachment(peer);
-    if (peer.calls > DAEMON_FRAMES_PER_SECOND) {
+    counter.calls += decoded.entries.length;
+    if (counter.calls > DAEMON_FRAMES_PER_SECOND) {
       this.drop(socket, 1008, "Rate limit");
       return;
     }
@@ -281,13 +346,14 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
         this.drop(socket, 1008, "Invalid fragment");
         return;
       }
+      const hadFragments = this.hasPartialFragments === true;
       const outcome = receiveFragment(this.partials(peer.connectionId), transport.data.params);
       if (outcome.status === "invalid") {
         this.drop(socket, 1008, `Invalid fragment: ${outcome.reason}`);
         return;
       }
       if (outcome.status === "partial") {
-        await this.schedule();
+        if (!hadFragments) await this.schedule();
         return;
       }
       if (outcome.status === "ignored") return;
@@ -313,7 +379,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       const reply = replySchema.safeParse(decoded.entries[0]);
       if (reply.success) {
         this.receiveReply(socket, reply.data);
-        await this.schedule();
+        if (this.routeScheduleDirty) await this.schedule();
         return;
       }
       const call = callSchema.safeParse(decoded.entries[0]);
@@ -322,7 +388,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
           ? await this.receiveHostNotification(socket, peer, call.data)
           : await this.receiveHostCall(socket, peer, call.data);
         if (taken) {
-          await this.schedule();
+          if (this.routeScheduleDirty) await this.schedule();
           return;
         }
       }
@@ -339,7 +405,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       const bounded = boundReplies(replies, decoded.batch, decoded.batch ? LIMITS.frameBytes : FRAGMENTS.messageBytes);
       this.send(socket, decoded.batch ? bounded : bounded[0]);
     }
-    await this.schedule();
+    if (this.routeScheduleDirty) await this.schedule();
   }
 
   private async answer(socket: WebSocket, peer: Peer, call: Call): Promise<Reply> {
@@ -373,16 +439,22 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       throw new JSONRPCErrorException("Invalid host registration", -32602);
     // Pin the boot generation before the account's await, including concurrent frames.
     this.ctx.storage.sql.exec("UPDATE route SET generation = ? WHERE connection_id = ?", parsed.data.hostGeneration, peer.connectionId);
+    route.generation = parsed.data.hostGeneration;
     const host = await this.storeHostRegistration(parsed.data);
     const current = this.admittedDaemon(peer);
     if (current.generation !== parsed.data.hostGeneration || !this.socket(peer.connectionId) || this.peer(socket).expiresAt <= Date.now())
       throw new JSONRPCErrorException("Stale lease", -32002);
+    const leaseUntil = Math.min(peer.expiresAt, Date.now() + LIMITS.leaseMs);
     this.ctx.storage.sql.exec(
       "UPDATE route SET generation = ?, ready = 1, lease_until = ? WHERE connection_id = ?",
       parsed.data.hostGeneration,
-      Math.min(peer.expiresAt, Date.now() + LIMITS.leaseMs),
+      leaseUntil,
       peer.connectionId,
     );
+    current.generation = parsed.data.hostGeneration;
+    current.ready = 1;
+    current.lease_until = leaseUntil;
+    this.routeScheduleDirty = true;
     recordApiEvent({ event: "host_registered" });
     this.presenceChanged(parsed.data.hostGeneration, "online");
     return { host };
@@ -419,11 +491,16 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   }
 
   protected renewRoute(peer: Peer): void {
+    const target = Math.min(peer.expiresAt, Date.now() + LIMITS.leaseMs);
+    const current = this.routeByConnection(peer.connectionId);
+    if (current && current.lease_until >= target - ROUTE_RENEW_THRESHOLD_MS) return;
     this.ctx.storage.sql.exec(
       "UPDATE route SET lease_until = ? WHERE connection_id = ?",
-      Math.min(peer.expiresAt, Date.now() + LIMITS.leaseMs),
+      target,
       peer.connectionId,
     );
+    if (current) current.lease_until = target;
+    this.routeScheduleDirty = true;
   }
 
   /**
@@ -455,6 +532,7 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   /** Partial messages from one socket, one SQLite row per fragment. */
   private partials(connectionId: string): PartialStore {
     const sql = this.ctx.storage.sql;
+    const relay = this;
     return {
       partial(messageId) {
         const row = sql.exec<{ count: number; received: number; bytes: number }>(
@@ -468,6 +546,8 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
       add(messageId, index, count, data, bytes) {
         sql.exec("INSERT INTO fragments_in (connection_id, message_id, idx, count, bytes, data, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           connectionId, messageId, index, count, bytes, data, Date.now());
+        relay.hasPartialFragments = true;
+        relay.routeScheduleDirty = true;
       },
       discard(messageId) {
         sql.exec("DELETE FROM fragments_in WHERE connection_id = ? AND message_id = ?", connectionId, messageId);
@@ -475,6 +555,8 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
         sql.exec(`DELETE FROM fragments_discarded WHERE connection_id = ? AND message_id NOT IN (
           SELECT message_id FROM fragments_discarded WHERE connection_id = ? ORDER BY discarded_at DESC LIMIT ?)`,
           connectionId, connectionId, FRAGMENTS.discardedPerSocket);
+        relay.hasPartialFragments = null;
+        relay.routeScheduleDirty = true;
       },
       discarded: (messageId) =>
         sql.exec("SELECT 1 FROM fragments_discarded WHERE connection_id = ? AND message_id = ?", connectionId, messageId).toArray().length > 0,
@@ -483,6 +565,8 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
           "SELECT data FROM fragments_in WHERE connection_id = ? AND message_id = ? ORDER BY idx", connectionId, messageId,
         ).toArray();
         sql.exec("DELETE FROM fragments_in WHERE connection_id = ? AND message_id = ?", connectionId, messageId);
+        relay.hasPartialFragments = null;
+        relay.routeScheduleDirty = true;
         return rows.map((row) => row.data);
       },
       count: () =>
@@ -501,7 +585,12 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
   /** Ends the lease of `connectionId`: its route goes, the host is offline, and its socket closes. */
   protected fence(connectionId: string): void {
     const route = this.routeByConnection(connectionId);
-    this.ctx.storage.sql.exec("DELETE FROM route WHERE connection_id = ?", connectionId);
+    if (route) {
+      this.ctx.storage.sql.exec("DELETE FROM route WHERE connection_id = ?", connectionId);
+      this.routeMap().delete(route.machine_id);
+    }
+    this.rateLimits.delete(connectionId);
+    this.routeScheduleDirty = true;
     if (route?.generation) this.presenceChanged(route.generation, "offline");
     this.socket(connectionId)?.close(4002, "Lease ended");
   }
@@ -511,7 +600,10 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
     recordApiEvent({ event: "connection_closed", role: "daemon", code });
     socket.close(code, reason);
     this.fence(peer.connectionId);
-    this.ctx.storage.sql.exec("DELETE FROM fragments_in WHERE connection_id = ?", peer.connectionId);
+    if (this.hasPartialFragments !== false) {
+      this.ctx.storage.sql.exec("DELETE FROM fragments_in WHERE connection_id = ?", peer.connectionId);
+      this.hasPartialFragments = null;
+    }
     this.ctx.storage.sql.exec("DELETE FROM fragments_discarded WHERE connection_id = ?", peer.connectionId);
   }
 
@@ -528,29 +620,54 @@ export abstract class AxoHostRelay extends DurableObject<Env> {
 
   /** Wakes the object at the next lease end, access expiry, partial message or durable work timeout. */
   protected async schedule(): Promise<void> {
+    this.routeScheduleDirty = false;
     const deadlines = this.sockets().map((socket) => this.peer(socket).expiresAt);
     const work = this.nextWorkDeadline();
     if (work !== null) deadlines.push(work);
     for (const route of this.routes()) deadlines.push(route.lease_until);
-    const stale = this.ctx.storage.sql
-      .exec<{ last: number | null }>("SELECT MIN(last) AS last FROM (SELECT MAX(received_at) AS last FROM fragments_in GROUP BY connection_id, message_id)")
-      .one().last;
-    if (stale) deadlines.push(stale + FRAGMENTS.partialTimeoutMs);
-    if (deadlines.length) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, Math.min(...deadlines)));
-    else await this.ctx.storage.deleteAlarm();
+    if (this.hasPartialFragments !== false) {
+      const stale = this.ctx.storage.sql
+        .exec<{ last: number | null }>("SELECT MIN(last) AS last FROM (SELECT MAX(received_at) AS last FROM fragments_in GROUP BY connection_id, message_id)")
+        .one().last;
+      if (stale) {
+        this.hasPartialFragments = true;
+        deadlines.push(stale + FRAGMENTS.partialTimeoutMs);
+      } else {
+        this.hasPartialFragments = false;
+      }
+    }
+    if (this.scheduledAlarmAt === undefined) {
+      this.scheduledAlarmAt = this.ctx.storage.getAlarm ? await this.ctx.storage.getAlarm() : null;
+    }
+    if (deadlines.length) {
+      const next = Math.max(Date.now() + 1, Math.min(...deadlines));
+      if (this.scheduledAlarmAt === null || next < this.scheduledAlarmAt || next - this.scheduledAlarmAt >= 1_000) {
+        await this.ctx.storage.setAlarm(next);
+        this.scheduledAlarmAt = next;
+      }
+    } else if (this.scheduledAlarmAt !== null) {
+      await this.ctx.storage.deleteAlarm();
+      this.scheduledAlarmAt = null;
+    }
   }
 
   async alarm(): Promise<void> {
+    this.scheduledAlarmAt = null;
     for (const route of this.routes())
       if (route.lease_until <= Date.now()) this.fence(route.connection_id);
     for (const socket of this.owned())
       if (this.peer(socket).expiresAt <= Date.now()) this.drop(socket, 4001, "Access expired");
-    for (const row of this.ctx.storage.sql
-      .exec<{ connection_id: string; message_id: string }>(
-        "SELECT connection_id, message_id FROM fragments_in GROUP BY connection_id, message_id HAVING MAX(received_at) <= ?",
-        Date.now() - FRAGMENTS.partialTimeoutMs,
-      ).toArray())
-      this.partials(row.connection_id).discard(row.message_id);
+    if (this.hasPartialFragments !== false) {
+      const stale = this.ctx.storage.sql
+        .exec<{ connection_id: string; message_id: string }>(
+          "SELECT connection_id, message_id FROM fragments_in GROUP BY connection_id, message_id HAVING MAX(received_at) <= ?",
+          Date.now() - FRAGMENTS.partialTimeoutMs,
+        ).toArray();
+      for (const row of stale) this.partials(row.connection_id).discard(row.message_id);
+      if (stale.length === 0 && this.hasPartialFragments === null) {
+        this.hasPartialFragments = this.ctx.storage.sql.exec("SELECT 1 FROM fragments_in LIMIT 1").toArray().length > 0;
+      }
+    }
     await this.runScheduledWork();
     await this.schedule();
   }

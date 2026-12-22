@@ -296,6 +296,11 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
     // Track when each session entered its current working or idle state so durations survive ticks and restarts.
     addColumns(sql, "session_index", { status_changed_at: "TEXT" });
   },
+  (sql) => {
+    // Partial index for active session queues and timestamp index for supervision dedup pruning.
+    sql.exec("CREATE INDEX IF NOT EXISTS queue_active ON session_queues(session_id) WHERE gate IS NOT NULL OR items <> '[]'");
+    sql.exec("CREATE INDEX IF NOT EXISTS supervision_dispatched_at ON supervision_dispatched(dispatched_at)");
+  },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -340,23 +345,22 @@ export class AxoHostDO extends AxoHostRelay {
   async initializeCloud(accountId: string): Promise<void> {
     const hostId = await cloudHostId(accountId);
     if (!this.bind(accountId, hostId)) throw new Error("Cloud host identity conflict");
-    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cloud_host VALUES(1)");
+    if (this.cachedIsCloud !== true) {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cloud_host VALUES(1)");
+      this.cachedIsCloud = true;
+    }
     this.cloud();
   }
 
   private isCloud(): boolean {
-    return this.ctx.storage.sql.exec("SELECT singleton FROM cloud_host").toArray().length > 0;
+    if (this.cachedIsCloud !== null) return this.cachedIsCloud;
+    this.cachedIsCloud = this.ctx.storage.sql.exec("SELECT singleton FROM cloud_host").toArray().length > 0;
+    return this.cachedIsCloud;
   }
 
   private cloud(): CloudAgentRuntime {
     if (this.cloudRuntime) return this.cloudRuntime;
     const identity = this.identity()!;
-    // The first cloud release could spread catalog-only thinkingLevels into pi.model. Repair
-    // only that invalid derived field; preserve user selections, instructions and history.
-    const repaired = this.ctx.storage.sql.exec<{ session_id: string }>(`UPDATE session_index
-      SET metadata_json=json_remove(metadata_json,'$.pi.model.thinkingLevels'), metadata_version=metadata_version+1
-      WHERE json_type(metadata_json,'$.pi.model.thinkingLevels') IS NOT NULL RETURNING session_id`).toArray();
-    for (const row of repaired) this.queueSession(row.session_id);
     // In-memory approvals never survive eviction. Cancel old cards before recovering turns.
     for (const question of this.pendingElicitations())
       this.settleQuestion({ id: question.id, sessionId: question.sessionId, action: "cancel" });
@@ -388,7 +392,7 @@ export class AxoHostDO extends AxoHostRelay {
       },
       status: (id, status) => this.reportStatus(id, status, Date.now()),
       currentStatus: id => this.effectiveStatus(id),
-      statusChangedAt: id => this.statusChangedAt.get(id),
+      statusChangedAt: id => this.statusChangedAt.get(id) ?? this.indexRow(id)?.status_changed_at ?? undefined,
       waitUntil: promise => this.ctx.waitUntil(promise),
       workChanged: () => this.ctx.waitUntil(this.schedule()),
       tools: (sessionId, signal) => createCloudTools({ accountId: identity.account_id, hostId: identity.host_id, sessionId,
@@ -436,8 +440,24 @@ export class AxoHostDO extends AxoHostRelay {
    */
   private readonly progress = new Map<string, Map<string, unknown>>();
   private readonly statuses = new Map<string, SessionStatus>();
+  private activityLoaded = false;
+  private readonly savedProgressJson = new Map<string, string>();
   /** ISO-8601 timestamp of the last working/idle state transition per session, mirrored to `session_index.status_changed_at`. */
   private readonly statusChangedAt = new Map<string, string>();
+  /** Write-through caches for hot SQLite state, loaded lazily so idle hibernation wakes scan nothing. */
+  private cachedIdentity: { account_id: string; host_id: string } | null | undefined = undefined;
+  private cachedIsCloud: boolean | null = null;
+  private cachedFence: number | null = null;
+  private cachedSyncRound: number | null = null;
+  private cachedAccountTouch: { host_generation: string; at: number; last_seen_at: string } | null | undefined = undefined;
+  private cachedElicitations: Elicitation[] | null = null;
+  private cachedFollowers: Map<string, number> | null = null;
+  private cachedWatchers: Map<string, Set<string>> | null = null;
+  private readonly followerFailures = new Map<string, { count: number; nextRetryAt: number }>();
+  private readonly rowCache = new Map<string, IndexRow | null>();
+  private indexFullyLoaded = false;
+  private readonly parsedMetaCache = new Map<string, { json: string; metadata: SessionMetadata }>();
+  private supervisionInsertsSincePrune = 0;
   /** Timestamp (`at`) of the last applied host status per session, to ignore older out-of-order updates. */
   private readonly statusUpdatedAt = new Map<string, number>();
   /** Unfinished tool calls in the current live turn, inferred from committed transcript records. */
@@ -481,11 +501,10 @@ export class AxoHostDO extends AxoHostRelay {
     super(ctx, env);
     migrate(ctx.storage, HOST_SCHEMA);
     this.agentMetadata = new ManagedAgentMetadata(ctx.storage.sql,
-      () => ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray().map(row => this.clientSession(row)),
+      () => this.allClientSessions(),
       sessionId => this.queueSession(sessionId));
     this.history = new ElicitationHistoryStore(ctx.storage.sql, resolved =>
       this.queue({ kind: "elicitationResolved", resolved }, true));
-    this.loadActivity();
     this.branches = new SessionBranches(ctx.storage.sql, {
       directory: () => this.account(),
       session: id => {
@@ -496,8 +515,11 @@ export class AxoHostDO extends AxoHostRelay {
         const page = await this.session(id).read(this.binding(id), { epoch, after: cursor - 1, limit: 1 });
         if (page.kind === "records" && page.epoch === epoch && page.records[0]?.cursor === cursor) return page.records[0];
       },
-      idle: id => this.queueEligible(id) && this.statuses.get(id) === "ready" && !this.queues.hasPending(id)
-        && !this.pendingElicitations().some(request => request.sessionId === id),
+      idle: id => {
+        this.ensureActivityLoaded();
+        return this.queueEligible(id) && this.statuses.get(id) === "ready" && !this.queues.hasPending(id)
+          && !this.pendingElicitations().some(request => request.sessionId === id);
+      },
       copy: params => this.branchHost(params.target.hostId).copyBranch(params),
       changed: entries => this.notifyBranches(entries),
       save: (id, requestId, child, edit) => {
@@ -510,6 +532,7 @@ export class AxoHostDO extends AxoHostRelay {
         const id = this.identity()?.host_id;
         if (!id || (!this.isCloud() && !this.active(id)) || !this.queueEligible(sessionId)) return;
         if (this.pendingElicitations().some(request => request.sessionId === sessionId)) return;
+        this.ensureActivityLoaded();
         return this.statuses.get(sessionId);
       },
       changed: (sessionId, revision) => this.queue({ kind: "queue", sessionId, revision }, true),
@@ -527,13 +550,16 @@ export class AxoHostDO extends AxoHostRelay {
     this.clients = new HostClients(ctx, {
       hostId: () => this.identity()?.host_id,
       presence: () => this.presence(),
-      sessions: () => this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray().map((row) => this.clientSession(row)),
+      sessions: () => this.allClientSessions(),
       head: (sessionId) => {
         const row = this.indexRow(sessionId);
         return row && { epoch: row.epoch, head: row.head };
       },
       read: (sessionId, request) => this.session(sessionId).read(this.binding(sessionId), request),
-      progress: (sessionId) => [...(this.progress.get(sessionId) ?? [])].map(([slot, snapshot]) => ({ slot, snapshot })),
+      progress: (sessionId) => {
+        this.ensureActivityLoaded();
+        return [...(this.progress.get(sessionId) ?? [])].map(([slot, snapshot]) => ({ slot, snapshot }));
+      },
       elicitations: () => this.pendingElicitations(),
       elicitationHistory: params => this.elicitationHistory(params),
       command: (method, params) => this.command(method, params),
@@ -606,8 +632,11 @@ export class AxoHostDO extends AxoHostRelay {
     // The account's last-seen time only needs SYNC.lastSeenMs resolution; presence is here (RFD0031).
     // It is kept in SQLite: kept in memory, every eviction between heartbeats cost a touch.
     const { hostId, hostGeneration } = reference as { hostId: string; hostGeneration: string };
-    const last = this.ctx.storage.sql.exec<{ host_generation: string; at: number; last_seen_at: string }>(
-      "SELECT host_generation, at, last_seen_at FROM account_touch WHERE singleton = 1").toArray()[0];
+    if (this.cachedAccountTouch === undefined) {
+      this.cachedAccountTouch = this.ctx.storage.sql.exec<{ host_generation: string; at: number; last_seen_at: string }>(
+        "SELECT host_generation, at, last_seen_at FROM account_touch WHERE singleton = 1").toArray()[0] ?? null;
+    }
+    const last = this.cachedAccountTouch;
     if (last && last.host_generation === hostGeneration && Date.now() - last.at < SYNC.lastSeenMs)
       return { acknowledged: true, lastSeenAt: last.last_seen_at };
     const now = Date.now();
@@ -620,6 +649,7 @@ export class AxoHostDO extends AxoHostRelay {
     this.ctx.storage.sql.exec(`INSERT INTO account_touch (singleton, host_generation, at, last_seen_at) VALUES (1, ?, ?, ?)
       ON CONFLICT(singleton) DO UPDATE SET host_generation = excluded.host_generation, at = excluded.at, last_seen_at = excluded.last_seen_at`,
       hostGeneration, at, lastSeenAt);
+    this.cachedAccountTouch = { host_generation: hostGeneration, at, last_seen_at: lastSeenAt };
   }
 
   protected override presenceChanged(hostGeneration: string, status: "online" | "offline"): void {
@@ -631,9 +661,13 @@ export class AxoHostDO extends AxoHostRelay {
         this.setStatusChangedAt(sessionId, offlineAt);
         this.queueSession(sessionId);
       }
-      for (const elicitation of this.pendingElicitations())
-        this.queue({ kind: "elicitationResolved", resolved: { id: elicitation.id, sessionId: elicitation.sessionId, action: "cancel" } });
-      this.ctx.storage.sql.exec("DELETE FROM pending_elicitations");
+      const pending = this.pendingElicitations();
+      if (pending.length > 0) {
+        for (const elicitation of pending)
+          this.queue({ kind: "elicitationResolved", resolved: { id: elicitation.id, sessionId: elicitation.sessionId, action: "cancel" } });
+        this.ctx.storage.sql.exec("DELETE FROM pending_elicitations");
+        this.cachedElicitations = [];
+      }
       for (const sessionId of working) {
         this.scheduleSupervisionSignal(sessionId, {
           kind: "failed",
@@ -683,6 +717,7 @@ export class AxoHostDO extends AxoHostRelay {
     if (call.method === HOST_SYNC_METHODS.progress) {
       const parsed = progressParamsSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
+      this.ensureActivityLoaded();
       const { sessionId, slot, snapshot, at } = parsed.data;
       const reported = this.statuses.get(sessionId);
       const settledAt = this.statusUpdatedAt.get(sessionId);
@@ -732,6 +767,14 @@ export class AxoHostDO extends AxoHostRelay {
     return false;
   }
 
+  private currentSyncRound(): number {
+    if (this.cachedSyncRound === null) {
+      this.cachedSyncRound = this.ctx.storage.sql.exec<{ round: number }>(
+        "SELECT round FROM sync_round WHERE singleton = 1").toArray()[0]?.round ?? 0;
+    }
+    return this.cachedSyncRound;
+  }
+
   /**
    * The handshake: upserts every manifest row into the index, marks rows the manifest left out
    * as missing (never deleted), and answers with what each SessionDO holds. A manifest from an
@@ -743,22 +786,28 @@ export class AxoHostDO extends AxoHostRelay {
       throw new JSONRPCErrorException("Invalid sync manifest", -32602);
     const { round, sessions } = input.data;
     const sql = this.ctx.storage.sql;
-    const last = sql.exec<{ round: number }>("SELECT round FROM sync_round WHERE singleton = 1").toArray()[0]?.round ?? 0;
+    const last = this.currentSyncRound();
     if (round < last) return { round, applied: false, sessions: [], serverOnly: [] };
+    // Preload the full index once so upsertMetadata, serverOnly, and agrees hit RAM instead of O(N) queries.
+    this.allIndexRows();
     const listed = new Set(sessions.map((session) => session.sessionId));
-    this.ctx.storage.transactionSync(() => {
-      sql.exec("INSERT INTO sync_round (singleton, round) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET round = excluded.round", round);
-      for (const session of sessions) this.upsertMetadata(session.sessionId, session.metadataVersion, session.metadata, false);
-    });
     const serverOnly: string[] = [];
-    for (const row of sql.exec<IndexRow>("SELECT * FROM session_index").toArray()) {
-      if (listed.has(row.session_id)) continue;
-      serverOnly.push(row.session_id);
-      if (!row.missing) {
-        sql.exec("UPDATE session_index SET missing = 1 WHERE session_id = ?", row.session_id);
-        this.queueSession(row.session_id);
+    this.ctx.storage.transactionSync(() => {
+      if (round !== last) {
+        sql.exec("INSERT INTO sync_round (singleton, round) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET round = excluded.round", round);
+        this.cachedSyncRound = round;
       }
-    }
+      for (const session of sessions) this.upsertMetadata(session.sessionId, session.metadataVersion, session.metadata, false);
+      for (const row of this.allIndexRows()) {
+        if (listed.has(row.session_id)) continue;
+        serverOnly.push(row.session_id);
+        if (!row.missing) {
+          sql.exec("UPDATE session_index SET missing = 1 WHERE session_id = ?", row.session_id);
+          this.rowCache.set(row.session_id, { ...row, missing: 1 });
+          this.queueSession(row.session_id);
+        }
+      }
+    });
     // A verified row that agrees with the manifest is the answer (RFD0032, answerFromIndex); the
     // rest are read from their SessionDO, with a fence raised once for this handshake.
     const states = new Map<string, CloudSessionState>();
@@ -775,8 +824,7 @@ export class AxoHostDO extends AxoHostRelay {
     for (let start = 0; start < toRead.length; start += 16) {
       await Promise.all(toRead.slice(start, start + 16).map(async (sessionId) => {
         const read = await this.syncHead(sessionId, fence);
-        this.refreshHead(sessionId, read.head ? read.head.epoch : null, read.head?.count ?? 0, read.head?.chain ?? null, read.fenced);
-        this.noteStored(sessionId, read.head?.stored);
+        this.refreshHead(sessionId, read.head ? read.head.epoch : null, read.head?.count ?? 0, read.head?.chain ?? null, read.fenced, read.head?.stored);
         states.set(sessionId, read.head ? { sessionId, state: "known", ...read.head } : { sessionId, state: "unknown" });
       }));
     }
@@ -800,13 +848,17 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   private currentFence(): number {
-    return this.ctx.storage.sql.exec<{ fence: number }>("SELECT fence FROM sync_fence WHERE singleton = 1").toArray()[0]?.fence ?? 0;
+    if (this.cachedFence === null) {
+      this.cachedFence = this.ctx.storage.sql.exec<{ fence: number }>("SELECT fence FROM sync_fence WHERE singleton = 1").toArray()[0]?.fence ?? 0;
+    }
+    return this.cachedFence;
   }
 
   /** Raises the fence in SQLite, so it outlives a reset, and returns it. */
   private raiseFence(): number {
     const fence = this.currentFence() + 1;
     this.ctx.storage.sql.exec("INSERT INTO sync_fence (singleton, fence) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET fence = excluded.fence", fence);
+    this.cachedFence = fence;
     return fence;
   }
 
@@ -818,11 +870,15 @@ export class AxoHostDO extends AxoHostRelay {
   private adoptFence(fence: number | undefined): void {
     if (fence === undefined || fence <= this.currentFence()) return;
     this.ctx.storage.sql.exec("INSERT INTO sync_fence (singleton, fence) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET fence = excluded.fence", fence);
+    this.cachedFence = fence;
   }
 
   /** Marks a row distrusted before a write goes out: only the SessionDO's answer verifies it again (distrustWhileWriting). */
   private distrust(sessionId: string): void {
+    const row = this.indexRow(sessionId);
+    if (!row || row.verified === 0) return;
     this.ctx.storage.sql.exec("UPDATE session_index SET verified = 0 WHERE session_id = ? AND verified <> 0", sessionId);
+    this.rowCache.set(sessionId, { ...row, verified: 0 });
   }
 
   private async append(params: unknown, { peer }: CallerContext): Promise<AppendResult> {
@@ -848,7 +904,7 @@ export class AxoHostDO extends AxoHostRelay {
       if (result.outcome === "fenced") return { outcome: "conflict", epoch: result.epoch, count: result.count, chain: result.chain };
       return { outcome: result.outcome, epoch: result.epoch, count: result.count, chain: result.chain };
     }
-    this.noteStored(sessionId, result.stored);
+    this.ensureActivityLoaded();
     const before = this.effectiveStatus(sessionId);
     for (const slot of result.cleared) {
       if (!this.progress.get(sessionId)?.has(slot)) continue;
@@ -861,7 +917,7 @@ export class AxoHostDO extends AxoHostRelay {
     const liveTerminal = this.noteCommittedActivity(sessionId, result.epoch, committed);
     const after = this.effectiveStatus(sessionId);
     this.noteStatusTransition(sessionId, before, after);
-    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
+    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true, result.stored);
     if (before !== after) this.queueSession(sessionId);
     if (before === "working" && after === "ready" && liveTerminal) {
       this.lastLiveAssistant.delete(sessionId);
@@ -889,9 +945,8 @@ export class AxoHostDO extends AxoHostRelay {
     const result = await this.session(sessionId).truncate(this.binding(sessionId), keep, expectedChain, this.currentFence());
     recordApiEvent({ event: "session_truncate", outcome: result.outcome });
     this.adoptFence(result.fence);
-    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
     // A cut starts an epoch whose R2 copy the SessionDO has not described yet.
-    this.noteStored(sessionId, undefined);
+    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true, undefined);
     if (result.outcome !== "truncated") return { round, outcome: "mismatch" as const };
     const before = this.effectiveStatus(sessionId);
     this.activeToolCalls.delete(sessionId);
@@ -923,31 +978,72 @@ export class AxoHostDO extends AxoHostRelay {
     if (row && row.metadata_version >= version) {
       if (row.missing && !alone) {
         sql.exec("UPDATE session_index SET missing = 0 WHERE session_id = ?", sessionId);
+        this.rowCache.set(sessionId, { ...row, missing: 0 });
         this.queueSession(sessionId);
       }
       return false;
     }
+    const json = JSON.stringify(metadata);
+    const nextMissing = row ? (alone ? row.missing : 0) : 0;
+    const nextStatusChangedAt = row?.status_changed_at ?? this.statusChangedAt.get(sessionId) ?? null;
     sql.exec(`INSERT INTO session_index (session_id, metadata_json, metadata_version, missing, status_changed_at) VALUES (?, ?, ?, 0, ?)
       ON CONFLICT(session_id) DO UPDATE SET metadata_json = excluded.metadata_json,
       metadata_version = excluded.metadata_version, missing = CASE WHEN ? THEN missing ELSE 0 END,
       status_changed_at = COALESCE(session_index.status_changed_at, excluded.status_changed_at)`,
-      sessionId, JSON.stringify(metadata), version, this.statusChangedAt.get(sessionId) ?? null, alone ? 1 : 0);
+      sessionId, json, version, nextStatusChangedAt, alone ? 1 : 0);
+    const updated: IndexRow = row
+      ? { ...row, metadata_json: json, metadata_version: version, missing: nextMissing, status_changed_at: nextStatusChangedAt }
+      : {
+          session_id: sessionId,
+          metadata_json: json,
+          metadata_version: version,
+          missing: 0,
+          epoch: null,
+          head: 0,
+          chain: null,
+          verified: 0,
+          stored: null,
+          status_changed_at: nextStatusChangedAt,
+        };
+    this.rowCache.set(sessionId, updated);
+    this.parsedMetaCache.set(sessionId, { json, metadata });
     this.queueSession(sessionId);
     return true;
   }
 
   /**
    * The index caches each Session's head; subscribers hear when it changes. `verified` when the
-   * head came in an answer carrying the SessionDO's fence.
+   * head came in an answer carrying the SessionDO's fence. Optionally updates `stored` in the same
+   * SQL write (when `stored` is passed via `arguments.length >= 6`).
    */
-  private refreshHead(sessionId: string, epoch: number | null, head: number, chain: string | null, verified = false): void {
+  private refreshHead(
+    sessionId: string,
+    epoch: number | null,
+    head: number,
+    chain: string | null,
+    verified = false,
+    ...storedArg: [number | undefined] | []
+  ): void {
     const row = this.indexRow(sessionId);
     if (!row) return;
     const headChanged = row.epoch !== epoch || row.head !== head || row.chain !== chain;
     const verifiedValue = verified ? 1 : 0;
-    if (headChanged || row.verified !== verifiedValue) {
-      this.ctx.storage.sql.exec("UPDATE session_index SET epoch = ?, head = ?, chain = ?, verified = ? WHERE session_id = ?",
-        epoch, head, chain, verifiedValue, sessionId);
+    const hasStoredArg = storedArg.length > 0;
+    const nextStored = hasStoredArg ? (storedArg[0] ?? null) : row.stored;
+    const storedChanged = hasStoredArg && row.stored !== nextStored;
+    if (headChanged || row.verified !== verifiedValue || storedChanged) {
+      if (storedChanged) {
+        this.ctx.storage.sql.exec(
+          "UPDATE session_index SET epoch = ?, head = ?, chain = ?, verified = ?, stored = ? WHERE session_id = ?",
+          epoch, head, chain, verifiedValue, nextStored, sessionId,
+        );
+      } else {
+        this.ctx.storage.sql.exec(
+          "UPDATE session_index SET epoch = ?, head = ?, chain = ?, verified = ? WHERE session_id = ?",
+          epoch, head, chain, verifiedValue, sessionId,
+        );
+      }
+      this.rowCache.set(sessionId, { ...row, epoch, head, chain, verified: verifiedValue, stored: nextStored });
     }
     if (!headChanged) return;
     if (row.epoch !== null && epoch !== null && epoch > row.epoch) {
@@ -995,23 +1091,32 @@ export class AxoHostDO extends AxoHostRelay {
       const row = ids.length === 1 && this.indexRow(ids[0]!);
       return !!row && !this.clientSession(row).metadata.archived;
     }
+    const now = Date.now();
+    if (this.indexFullyLoaded || ids.length <= 8) {
+      return ids.every((id) => (this.indexRow(id) !== undefined || (this.recentCreations.get(id) ?? 0) > now) && !this.branches.archived(id));
+    }
     const missing = this.ctx.storage.sql.exec<{ value: string }>(
       "SELECT value FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM session_index WHERE session_id=value)",
       JSON.stringify(ids)).toArray();
-    const now = Date.now();
     return missing.every(({ value }) => (this.recentCreations.get(value) ?? 0) > now)
       && ids.every(id => !this.branches.archived(id));
   }
 
   /** Adds a ClientDO as a follower until its socket closes, and returns the host's index. */
   async subscribe(clientDO: string): Promise<HostSubscription> {
-    this.ctx.storage.sql.exec(`INSERT INTO followers (client_do, behind) VALUES (?, 0)
-      ON CONFLICT(client_do) DO UPDATE SET behind = 0`, clientDO);
+    const followers = this.ensureFollowersLoaded();
+    if (followers.get(clientDO) !== 0) {
+      this.ctx.storage.sql.exec(`INSERT INTO followers (client_do, behind) VALUES (?, 0)
+        ON CONFLICT(client_do) DO UPDATE SET behind = 0`, clientDO);
+      followers.set(clientDO, 0);
+    }
+    this.followerFailures.delete(clientDO);
+    this.ensureActivityLoaded();
     const presence = this.presence();
     return {
       online: presence.online,
       hostGeneration: presence.hostGeneration,
-      sessions: this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray().map((row) => this.clientSession(row)),
+      sessions: this.allClientSessions(),
       progress: [...this.progress].flatMap(([sessionId, slots]) => [...slots].map(([slot, snapshot]) => ({ sessionId, slot, snapshot }))),
       elicitations: this.pendingElicitations(),
     };
@@ -1064,13 +1169,27 @@ export class AxoHostDO extends AxoHostRelay {
    * current snapshots.
    */
   async watch(clientDO: string, sessionId: string): Promise<Array<{ slot: string; snapshot: unknown }>> {
-    const sql = this.ctx.storage.sql;
-    if (sql.exec("SELECT 1 FROM followers WHERE client_do = ?", clientDO).toArray().length)
-      sql.exec("INSERT OR IGNORE INTO watchers (client_do, session_id) VALUES (?, ?)", clientDO, sessionId);
+    const followers = this.ensureFollowersLoaded();
+    if (followers.has(clientDO)) {
+      let watched = this.cachedWatchers!.get(clientDO);
+      if (!watched?.has(sessionId)) {
+        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watchers (client_do, session_id) VALUES (?, ?)", clientDO, sessionId);
+        if (!watched) {
+          watched = new Set();
+          this.cachedWatchers!.set(clientDO, watched);
+        }
+        watched.add(sessionId);
+      }
+    }
+    this.ensureActivityLoaded();
     return [...(this.progress.get(sessionId) ?? [])].map(([slot, snapshot]) => ({ slot, snapshot }));
   }
 
   async unwatch(clientDO: string, sessionId: string): Promise<void> {
+    this.ensureFollowersLoaded();
+    const watched = this.cachedWatchers!.get(clientDO);
+    if (!watched?.delete(sessionId)) return;
+    if (watched.size === 0) this.cachedWatchers!.delete(clientDO);
     this.ctx.storage.sql.exec("DELETE FROM watchers WHERE client_do = ? AND session_id = ?", clientDO, sessionId);
   }
 
@@ -1582,61 +1701,68 @@ export class AxoHostDO extends AxoHostRelay {
 
   /** Reads back what the Mac last said each Session is doing, when the object wakes. */
   private reportStatus(sessionId: string, status: SessionStatus, at: number): void {
+    this.ensureActivityLoaded();
     const previousAt = this.statusUpdatedAt.get(sessionId);
     if (previousAt !== undefined && at < previousAt) return;
+    const previousStatus = this.statuses.get(sessionId);
     const before = this.effectiveStatus(sessionId);
     const hadWork = before === "working" || (before === "starting" && this.workedSinceStart.has(sessionId));
     this.statusUpdatedAt.set(sessionId, at);
-    this.statuses.set(sessionId, status);
-    this.ctx.storage.sql.exec(`INSERT INTO session_statuses (session_id, status) VALUES (?, ?)
-      ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, sessionId, status);
+    if (previousStatus !== status) {
+      this.statuses.set(sessionId, status);
+      this.ctx.storage.sql.exec(`INSERT INTO session_statuses (session_id, status) VALUES (?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, sessionId, status);
+    }
     if (status === "ready" || status === "unavailable") {
       this.activeToolCalls.delete(sessionId);
       this.activeTurns.delete(sessionId);
       this.clearWorkProgress(sessionId);
     }
     const after = this.effectiveStatus(sessionId);
-    this.noteStatusTransition(sessionId, before, after);
-    this.queueSession(sessionId);
+    const transitionChanged = this.noteStatusTransition(sessionId, before, after);
+    if (before !== after || transitionChanged) this.queueSession(sessionId);
     this.queues.status(sessionId, status);
     this.handleSupervisionStatusTransition(sessionId, before, status, hadWork, at);
   }
 
   private setStatusChangedAt(sessionId: string, iso: string): void {
     this.statusChangedAt.set(sessionId, iso);
+    const row = this.indexRow(sessionId);
+    if (!row || row.status_changed_at === iso) return;
     this.ctx.storage.sql.exec(
       "UPDATE session_index SET status_changed_at = ? WHERE session_id = ?",
       iso,
       sessionId,
     );
+    this.rowCache.set(sessionId, { ...row, status_changed_at: iso });
   }
 
   /**
    * Stamps `statusChangedAt` only on state transitions so elapsed working/idle durations advance
    * monotonically instead of resetting on repeated ticks, progress chunks, or metadata updates.
    */
-  private noteStatusTransition(sessionId: string, before: SessionStatus | null, after: SessionStatus | null, now = Date.now()): void {
+  private noteStatusTransition(sessionId: string, before: SessionStatus | null, after: SessionStatus | null, now = Date.now()): boolean {
     const wasWorking = isWorkingStatus(before);
     const nowWorking = isWorkingStatus(after);
     if (!wasWorking && nowWorking) {
       this.setStatusChangedAt(sessionId, new Date(now).toISOString());
-      return;
+      return true;
     }
     if (wasWorking && !nowWorking) {
       this.setStatusChangedAt(sessionId, new Date(now).toISOString());
-      return;
+      return true;
     }
     if ((before === "needsAttention" && after === "ready") || (before === "ready" && after === "needsAttention")) {
       this.setStatusChangedAt(sessionId, new Date(now).toISOString());
+      return true;
     }
+    return false;
   }
 
-  private loadActivity(): void {
+  private ensureActivityLoaded(): void {
+    if (this.activityLoaded) return;
+    this.activityLoaded = true;
     const sql = this.ctx.storage.sql;
-    for (const row of sql.exec<{ session_id: string; status_changed_at: string }>(
-      "SELECT session_id, status_changed_at FROM session_index WHERE status_changed_at IS NOT NULL").toArray()) {
-      this.statusChangedAt.set(row.session_id, row.status_changed_at);
-    }
     for (const row of sql.exec<{ session_id: string; status: string }>("SELECT session_id, status FROM session_statuses").toArray()) {
       const status = sessionStatusSchema.safeParse(row.status);
       if (status.success) this.statuses.set(row.session_id, status.data);
@@ -1646,12 +1772,17 @@ export class AxoHostDO extends AxoHostRelay {
       const slots = this.progress.get(row.session_id) ?? new Map<string, unknown>();
       slots.set(row.slot, JSON.parse(row.snapshot_json));
       this.progress.set(row.session_id, slots);
+      this.savedProgressJson.set(JSON.stringify([row.session_id, row.slot]), row.snapshot_json);
     }
   }
 
   /** The Mac went offline: what it said its Sessions were doing no longer holds. */
   private forgetActivity(): void {
+    const hadStatuses = !this.activityLoaded || this.statuses.size > 0;
+    const hadProgress = !this.activityLoaded || this.savedProgressJson.size > 0;
+    this.activityLoaded = true;
     this.progress.clear();
+    this.savedProgressJson.clear();
     this.statuses.clear();
     this.statusUpdatedAt.clear();
     this.activeToolCalls.clear();
@@ -1663,11 +1794,12 @@ export class AxoHostDO extends AxoHostRelay {
     this.unsavedProgress.clear();
     if (this.progressSaveTimer) clearTimeout(this.progressSaveTimer);
     this.progressSaveTimer = null;
-    this.ctx.storage.sql.exec("DELETE FROM progress_slots");
-    this.ctx.storage.sql.exec("DELETE FROM session_statuses");
+    if (hadProgress) this.ctx.storage.sql.exec("DELETE FROM progress_slots");
+    if (hadStatuses) this.ctx.storage.sql.exec("DELETE FROM session_statuses");
   }
 
   private liveWorkingSessions(): string[] {
+    this.ensureActivityLoaded();
     const candidates = new Set<string>([
       ...this.statuses.keys(),
       ...this.progress.keys(),
@@ -1799,9 +1931,13 @@ export class AxoHostDO extends AxoHostRelay {
       dedupKey, now,
     );
     if (!inserted.rowsWritten) return false;
-    sql.exec("DELETE FROM supervision_dispatched WHERE dispatched_at < ?", now - 24 * 60 * 60_000);
-    sql.exec(`DELETE FROM supervision_dispatched WHERE dedup_key IN (
-      SELECT dedup_key FROM supervision_dispatched ORDER BY dispatched_at DESC LIMIT -1 OFFSET 1000)`);
+    this.supervisionInsertsSincePrune += 1;
+    if (this.supervisionInsertsSincePrune >= 64) {
+      this.supervisionInsertsSincePrune = 0;
+      sql.exec("DELETE FROM supervision_dispatched WHERE dispatched_at < ?", now - 24 * 60 * 60_000);
+      sql.exec(`DELETE FROM supervision_dispatched WHERE dedup_key IN (
+        SELECT dedup_key FROM supervision_dispatched ORDER BY dispatched_at DESC LIMIT -1 OFFSET 1000)`);
+    }
     return true;
   }
 
@@ -1985,6 +2121,7 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   private effectiveStatus(sessionId: string): SessionStatus | null {
+    this.ensureActivityLoaded();
     const reported = this.statuses.get(sessionId) ?? null;
     if (reported === "unavailable" || reported === "needsAttention" || reported === "working") return reported;
     if (this.hasWorkProgress(sessionId) || this.activeTurns.has(sessionId) || (this.activeToolCalls.get(sessionId)?.size ?? 0) > 0) {
@@ -2096,12 +2233,18 @@ export class AxoHostDO extends AxoHostRelay {
    * a reply sends one every 200 ms and an object is only evicted after seconds without events.
    */
   private setProgress(sessionId: string, slot: string, snapshot: unknown): void {
+    this.ensureActivityLoaded();
     const slots = this.progress.get(sessionId) ?? new Map<string, unknown>();
     if (snapshot === null) slots.delete(slot);
     else slots.set(slot, snapshot);
     if (slots.size) this.progress.set(sessionId, slots);
     else this.progress.delete(sessionId);
-    this.unsavedProgress.set(JSON.stringify([sessionId, slot]), [sessionId, slot]);
+    const key = JSON.stringify([sessionId, slot]);
+    if (snapshot === null && !this.savedProgressJson.has(key)) {
+      this.unsavedProgress.delete(key);
+      return;
+    }
+    this.unsavedProgress.set(key, [sessionId, slot]);
     this.progressSaveTimer ??= setTimeout(() => {
       this.progressSaveTimer = null;
       this.saveProgress();
@@ -2109,19 +2252,32 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   private saveProgress(): void {
+    if (this.unsavedProgress.size === 0) return;
     const sql = this.ctx.storage.sql;
-    for (const [sessionId, slot] of this.unsavedProgress.values()) {
+    const toWrite: Array<[string, string, string, string | null]> = [];
+    for (const [key, [sessionId, slot]] of this.unsavedProgress.entries()) {
       const snapshot = this.progress.get(sessionId)?.get(slot);
       const json = snapshot === undefined ? null : JSON.stringify(snapshot);
-      if (json === null || json.length > MAX_SAVED_SNAPSHOT_CHARS) {
-        // Gone, or too big for a row: an eviction then forgets it, and the next update brings it back.
-        sql.exec("DELETE FROM progress_slots WHERE session_id = ? AND slot = ?", sessionId, slot);
-      } else {
-        sql.exec(`INSERT INTO progress_slots (session_id, slot, snapshot_json) VALUES (?, ?, ?)
-          ON CONFLICT(session_id, slot) DO UPDATE SET snapshot_json = excluded.snapshot_json`, sessionId, slot, json);
-      }
+      const stored = json === null || json.length > MAX_SAVED_SNAPSHOT_CHARS ? null : json;
+      const previous = this.savedProgressJson.get(key) ?? null;
+      if (stored === previous) continue;
+      toWrite.push([key, sessionId, slot, stored]);
     }
     this.unsavedProgress.clear();
+    if (toWrite.length === 0) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const [key, sessionId, slot, stored] of toWrite) {
+        if (stored === null) {
+          // Gone, or too big for a row: an eviction then forgets it, and the next update brings it back.
+          sql.exec("DELETE FROM progress_slots WHERE session_id = ? AND slot = ?", sessionId, slot);
+          this.savedProgressJson.delete(key);
+        } else {
+          sql.exec(`INSERT INTO progress_slots (session_id, slot, snapshot_json) VALUES (?, ?, ?)
+            ON CONFLICT(session_id, slot) DO UPDATE SET snapshot_json = excluded.snapshot_json`, sessionId, slot, stored);
+          this.savedProgressJson.set(key, stored);
+        }
+      }
+    });
   }
 
   // ─── What the Mac asks (RFD0029) ───────────────────────────────────────────
@@ -2168,22 +2324,43 @@ export class AxoHostDO extends AxoHostRelay {
           pending.id, JSON.stringify(route), Date.now() + 1);
       }
       this.ctx.storage.sql.exec("DELETE FROM pending_elicitations WHERE id=?", answer.id);
+      if (this.cachedElicitations) {
+        this.cachedElicitations = this.cachedElicitations.filter(question => question.id !== answer.id);
+      }
     });
     this.ctx.waitUntil(this.schedule());
     recordApiEvent({ event: "elicitation_resolved", outcome: answer.action });
     // Field values remain in authenticated history/tool results, never resolution broadcasts.
     this.queue({ kind: "elicitationResolved", resolved: { id: answer.id, sessionId: answer.sessionId, action: answer.action } }, true);
+    this.ensureActivityLoaded();
     if (this.statuses.get(answer.sessionId) === "ready") this.queues.status(answer.sessionId, "ready");
   }
 
   private pendingElicitations(): Elicitation[] {
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM pending_elicitations WHERE expires_at <= ?", Date.now());
-    return sql.exec<{ elicitation_json: string }>("SELECT elicitation_json FROM pending_elicitations ORDER BY rowid").toArray()
-      .flatMap((row) => {
+    const now = Date.now();
+    if (this.cachedElicitations === null) {
+      const sql = this.ctx.storage.sql;
+      const rows = sql.exec<{ id: string; elicitation_json: string; expires_at: number }>(
+        "SELECT id, elicitation_json, expires_at FROM pending_elicitations ORDER BY rowid").toArray();
+      const active: Elicitation[] = [];
+      let hasExpired = false;
+      for (const row of rows) {
+        if (row.expires_at <= now) {
+          hasExpired = true;
+          continue;
+        }
         const parsed = elicitationSchema.safeParse(JSON.parse(row.elicitation_json));
-        return parsed.success ? [parsed.data] : [];
-      });
+        if (parsed.success) active.push(parsed.data);
+      }
+      if (hasExpired) sql.exec("DELETE FROM pending_elicitations WHERE expires_at <= ?", now);
+      this.cachedElicitations = active;
+      return active;
+    }
+    if (this.cachedElicitations.some(item => item.expiresAt <= now)) {
+      this.ctx.storage.sql.exec("DELETE FROM pending_elicitations WHERE expires_at <= ?", now);
+      this.cachedElicitations = this.cachedElicitations.filter(item => item.expiresAt > now);
+    }
+    return this.cachedElicitations;
   }
 
   /**
@@ -2194,14 +2371,14 @@ export class AxoHostDO extends AxoHostRelay {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM settled_requests WHERE expires_at<=?", Date.now());
     if (sql.exec("SELECT 1 FROM settled_requests WHERE id=?", elicitation.id).toArray().length) return "rejected";
-    const previous = sql.exec<{ elicitation_json: string }>("SELECT elicitation_json FROM pending_elicitations WHERE id = ?", elicitation.id).toArray()[0];
-    const known = Boolean(previous);
-    if (previous) {
-      try {
-        if (JSON.stringify(elicitationSchema.parse(JSON.parse(previous.elicitation_json))) !== JSON.stringify(elicitation)) return "rejected";
-      } catch { return "rejected"; }
+    const pending = this.pendingElicitations();
+    const existingIndex = pending.findIndex(item => item.id === elicitation.id);
+    const known = existingIndex >= 0;
+    if (known) {
+      if (JSON.stringify(pending[existingIndex]) !== JSON.stringify(elicitation)) return "rejected";
+    } else if (pending.length >= ELICITATION_LIMITS.pendingPerHost) {
+      return "rejected";
     }
-    if (!known && this.pendingElicitations().length >= ELICITATION_LIMITS.pendingPerHost) return "rejected";
     this.ctx.storage.transactionSync(() => {
       sql.exec(`INSERT INTO pending_elicitations (id, elicitation_json, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET elicitation_json = excluded.elicitation_json, expires_at = excluded.expires_at`,
@@ -2210,6 +2387,7 @@ export class AxoHostDO extends AxoHostRelay {
       // A replay updates pending state but never re-arms an already attempted request.
       sql.exec("INSERT OR IGNORE INTO request_push (id, next_at) VALUES (?, ?)", elicitation.id, Date.now() + 1);
     });
+    if (!known) this.cachedElicitations = [...pending, elicitation];
     return known ? "replayed" : "added";
   }
 
@@ -2405,61 +2583,174 @@ export class AxoHostDO extends AxoHostRelay {
     });
   }
 
+  private ensureFollowersLoaded(): Map<string, number> {
+    if (!this.cachedFollowers) {
+      const sql = this.ctx.storage.sql;
+      this.cachedFollowers = new Map();
+      for (const row of sql.exec<{ client_do: string; behind: number }>("SELECT client_do, behind FROM followers").toArray()) {
+        this.cachedFollowers.set(row.client_do, row.behind);
+      }
+      this.cachedWatchers = new Map();
+      for (const row of sql.exec<{ client_do: string; session_id: string }>("SELECT client_do, session_id FROM watchers").toArray()) {
+        let watched = this.cachedWatchers.get(row.client_do);
+        if (!watched) {
+          watched = new Set();
+          this.cachedWatchers.set(row.client_do, watched);
+        }
+        watched.add(row.session_id);
+      }
+    }
+    return this.cachedFollowers;
+  }
+
   private async deliverLegacyNotices(hostId: string, notices: HostNotice[]): Promise<void> {
+    const followers = this.ensureFollowersLoaded();
+    if (followers.size === 0) return;
     const sql = this.ctx.storage.sql;
-    const followers = sql.exec<{ client_do: string; behind: number }>("SELECT client_do, behind FROM followers").toArray();
-    const watching = new Map<string, Set<string>>();
-    for (const row of sql.exec<{ client_do: string; session_id: string }>("SELECT client_do, session_id FROM watchers"))
-      watching.set(row.client_do, (watching.get(row.client_do) ?? new Set()).add(row.session_id));
+    const watching = this.cachedWatchers!;
+    const now = Date.now();
+    let sharedEverythingPrefix: HostNotice[] | null = null;
     let sent = 0;
-    await Promise.all(followers.map(async ({ client_do, behind }) => {
+    await Promise.all([...followers.entries()].map(async ([client_do, behind]) => {
+      if (behind) {
+        const failure = this.followerFailures.get(client_do);
+        if (failure && now < failure.nextRetryAt) return;
+      }
       const watches = watching.get(client_do) ?? new Set<string>();
       // Progress and epochs are for the ClientDOs with that Session open (RFD0031).
-      const batch = behind ? this.everything(watches) : notices.filter((notice) =>
-        notice.kind !== "progress" && notice.kind !== "epoch" && notice.kind !== "queue" && notice.kind !== "branches" ? true : watches.has(notice.sessionId));
-      if (behind) batch.push(...notices.filter((notice) => notice.kind === "elicitationResolved"
-        || (notice.kind === "epoch" && watches.has(notice.sessionId))));
+      let batch: HostNotice[];
+      if (behind) {
+        if (sharedEverythingPrefix === null) {
+          const presence = this.presence();
+          sharedEverythingPrefix = [
+            { kind: "presence", online: presence.online, hostGeneration: presence.hostGeneration },
+            ...this.allClientSessions().map((session): HostNotice => ({ kind: "session", session })),
+            ...this.pendingElicitations().map((elicitation): HostNotice => ({ kind: "elicitationRequested", elicitation })),
+          ];
+        }
+        batch = this.everything(watches, sharedEverythingPrefix);
+        batch.push(...notices.filter((notice) => notice.kind === "elicitationResolved"
+          || (notice.kind === "epoch" && watches.has(notice.sessionId))));
+      } else {
+        batch = notices.filter((notice) =>
+          notice.kind !== "progress" && notice.kind !== "epoch" && notice.kind !== "queue" && notice.kind !== "branches" ? true : watches.has(notice.sessionId));
+      }
       if (batch.length === 0) return;
       sent += 1;
       const client = this.client(client_do);
-      // A notice that fails is sent again at once; if that fails too, the next one carries everything.
-      const following = await client.notify(hostId, batch)
-        .catch(() => client.notify(hostId, batch))
-        .catch(() => null);
-      if (following === false) this.forgetFollower(client_do);
-      else if (following === null) sql.exec("UPDATE followers SET behind = 1 WHERE client_do = ?", client_do);
-      else if (behind) sql.exec("UPDATE followers SET behind = 0 WHERE client_do = ?", client_do);
+      // A fresh failure retries once at once; a behind follower retries once per backoff window so a
+      // dead or oversized client cannot spin full-index broadcasts on every 75ms tick.
+      const following = behind
+        ? await client.notify(hostId, batch).catch(() => null)
+        : await client.notify(hostId, batch).catch(() => client.notify(hostId, batch)).catch(() => null);
+      if (following === false) {
+        this.forgetFollower(client_do);
+      } else if (following === null) {
+        const count = (this.followerFailures.get(client_do)?.count ?? 0) + 1;
+        if (count >= 6) {
+          this.forgetFollower(client_do);
+        } else {
+          this.followerFailures.set(client_do, { count, nextRetryAt: Date.now() + Math.min(60_000, 2_000 * 2 ** (count - 1)) });
+          if (!behind) {
+            sql.exec("UPDATE followers SET behind = 1 WHERE client_do = ?", client_do);
+            followers.set(client_do, 1);
+          }
+        }
+      } else {
+        this.followerFailures.delete(client_do);
+        if (behind) {
+          sql.exec("UPDATE followers SET behind = 0 WHERE client_do = ?", client_do);
+          followers.set(client_do, 0);
+        }
+      }
     }));
     if (sent) recordApiEvent({ event: "notice_batch", subscribers: sent, notices: notices.length });
   }
 
   /** What a follower a notice failed to reach needs: the index, presence, and its Sessions' progress. */
-  private everything(watches: Set<string>): HostNotice[] {
-    const presence = this.presence();
-    return [
-      { kind: "presence", online: presence.online, hostGeneration: presence.hostGeneration },
-      ...this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray()
-        .map((row): HostNotice => ({ kind: "session", session: this.clientSession(row) })),
-      ...[...watches].flatMap((sessionId): HostNotice[] => {
-        const revision = this.queues.revision(sessionId);
-        return revision === undefined ? [] : [{ kind: "queue", sessionId, revision }];
-      }),
-      ...[...watches].flatMap((sessionId) => [...(this.progress.get(sessionId) ?? [])]
-        .map(([slot, snapshot]): HostNotice => ({ kind: "progress", sessionId, slot, snapshot }))),
-      ...this.pendingElicitations().map((elicitation): HostNotice => ({ kind: "elicitationRequested", elicitation })),
-    ];
+  private everything(watches: Set<string>, sharedPrefix?: HostNotice[]): HostNotice[] {
+    this.ensureActivityLoaded();
+    const base = sharedPrefix
+      ? [...sharedPrefix]
+      : (() => {
+          const presence = this.presence();
+          return [
+            { kind: "presence", online: presence.online, hostGeneration: presence.hostGeneration } as HostNotice,
+            ...this.allClientSessions().map((session): HostNotice => ({ kind: "session", session })),
+            ...this.pendingElicitations().map((elicitation): HostNotice => ({ kind: "elicitationRequested", elicitation })),
+          ];
+        })();
+    if (watches.size === 0) return base;
+    for (const sessionId of watches) {
+      const revision = this.queues.revision(sessionId);
+      if (revision !== undefined) base.push({ kind: "queue", sessionId, revision });
+      const slots = this.progress.get(sessionId);
+      if (slots) {
+        for (const [slot, snapshot] of slots) base.push({ kind: "progress", sessionId, slot, snapshot });
+      }
+    }
+    return base;
   }
 
   private forgetFollower(clientDO: string): void {
+    const followers = this.ensureFollowersLoaded();
+    const hadFollower = followers.delete(clientDO);
+    const hadWatchers = this.cachedWatchers!.delete(clientDO);
+    this.followerFailures.delete(clientDO);
     const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM followers WHERE client_do = ?", clientDO);
-    sql.exec("DELETE FROM watchers WHERE client_do = ?", clientDO);
+    if (hadFollower) sql.exec("DELETE FROM followers WHERE client_do = ?", clientDO);
+    if (hadWatchers) sql.exec("DELETE FROM watchers WHERE client_do = ?", clientDO);
   }
 
   // ─── Helpers ───────────────────────────────────────────────────────────────
 
+  private allIndexRows(): IndexRow[] {
+    if (!this.indexFullyLoaded) {
+      this.rowCache.clear();
+      for (const row of this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray()) {
+        this.rowCache.set(row.session_id, row);
+      }
+      this.indexFullyLoaded = true;
+    }
+    const rows: IndexRow[] = [];
+    for (const row of this.rowCache.values()) {
+      if (row) rows.push(row);
+    }
+    return rows;
+  }
+
+  private allClientSessions(): ClientSession[] {
+    this.agentMetadata.preloadAll();
+    return this.allIndexRows().map((row) => this.clientSession(row));
+  }
+
+  private parseSessionMetadata(row: IndexRow): SessionMetadata {
+    const cached = this.parsedMetaCache.get(row.session_id);
+    if (cached && cached.json === row.metadata_json) return cached.metadata;
+    const raw = JSON.parse(row.metadata_json) as unknown;
+    let json = row.metadata_json;
+    // The first cloud release could spread catalog-only thinkingLevels into pi.model. Repair
+    // lazily on first read instead of scanning session_index on every cloud DO wake.
+    if (this.isCloud() && isPlainObject(raw) && isPlainObject(raw.pi) && isPlainObject(raw.pi.model) && "thinkingLevels" in raw.pi.model) {
+      delete raw.pi.model.thinkingLevels;
+      const repaired = sessionMetadataSchema.parse(raw);
+      json = JSON.stringify(repaired);
+      const nextVersion = row.metadata_version + 1;
+      this.ctx.storage.sql.exec(
+        "UPDATE session_index SET metadata_json = ?, metadata_version = ? WHERE session_id = ?",
+        json, nextVersion, row.session_id,
+      );
+      this.rowCache.set(row.session_id, { ...row, metadata_json: json, metadata_version: nextVersion });
+      this.parsedMetaCache.set(row.session_id, { json, metadata: repaired });
+      return repaired;
+    }
+    const parsed = sessionMetadataSchema.parse(raw);
+    this.parsedMetaCache.set(row.session_id, { json, metadata: parsed });
+    return parsed;
+  }
+
   private clientSession(row: IndexRow): ClientSession {
-    const { purpose: _purpose, statusText: _statusText, ...hostMetadata } = sessionMetadataSchema.parse(JSON.parse(row.metadata_json));
+    const { purpose: _purpose, statusText: _statusText, ...hostMetadata } = this.parseSessionMetadata(row);
     const metadata = { ...hostMetadata, ...this.agentMetadata.fields(row.session_id) };
     const statusChangedAt = row.status_changed_at ?? this.statusChangedAt.get(row.session_id);
     return {
@@ -2473,14 +2764,13 @@ export class AxoHostDO extends AxoHostRelay {
     };
   }
 
-  /** Keeps what the SessionDO said R2 holds; undefined (it did not say) forgets it, so the index never claims more. */
-  private noteStored(sessionId: string, stored: number | undefined): void {
-    const value = stored ?? null;
-    this.ctx.storage.sql.exec("UPDATE session_index SET stored = ? WHERE session_id = ? AND stored IS NOT ?", value, sessionId, value);
-  }
-
   private indexRow(sessionId: string): IndexRow | undefined {
-    return this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index WHERE session_id = ?", sessionId).toArray()[0];
+    const cached = this.rowCache.get(sessionId);
+    if (cached !== undefined) return cached ?? undefined;
+    if (this.indexFullyLoaded) return undefined;
+    const row = this.ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index WHERE session_id = ?", sessionId).toArray()[0];
+    this.rowCache.set(sessionId, row ?? null);
+    return row;
   }
 
   private ready(peer: Peer): boolean {
@@ -2492,8 +2782,11 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   private identity(): { account_id: string; host_id: string } | undefined {
-    return this.ctx.storage.sql.exec<{ account_id: string; host_id: string }>(
-      "SELECT account_id, host_id FROM host_identity WHERE singleton = 1").toArray()[0];
+    if (this.cachedIdentity === undefined) {
+      this.cachedIdentity = this.ctx.storage.sql.exec<{ account_id: string; host_id: string }>(
+        "SELECT account_id, host_id FROM host_identity WHERE singleton = 1").toArray()[0] ?? null;
+    }
+    return this.cachedIdentity ?? undefined;
   }
 
   /** Binds this object to (account, host) on first use; false if it belongs to another. */
@@ -2501,6 +2794,7 @@ export class AxoHostDO extends AxoHostRelay {
     const identity = this.identity();
     if (!identity) {
       this.ctx.storage.sql.exec("INSERT INTO host_identity (singleton, account_id, host_id) VALUES (1, ?, ?)", accountId, hostId);
+      this.cachedIdentity = { account_id: accountId, host_id: hostId };
       return true;
     }
     return identity.account_id === accountId && identity.host_id === hostId;
