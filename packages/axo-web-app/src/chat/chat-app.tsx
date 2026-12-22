@@ -8,7 +8,7 @@ import { BrowserDictation } from "./browser-dictation.ts";
 import { installAssistantVoice } from "./assistant-voice.ts";
 import { DraftDictation } from "./draft-dictation.ts";
 import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
-import { chatList, ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, type ChatRowAction } from "./chat-list.tsx";
+import { chatList, ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
 import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { HideSidebar, SidebarContext, useSidebar } from "./sidebar-toggle.tsx";
 import { AgentLogo, BrandIcon } from "./brand-icon.tsx";
@@ -25,7 +25,7 @@ import { ProjectsPage } from "./projects-page.tsx";
 import { SessionsPage } from "./sessions-page.tsx";
 import { assistantPath, followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type ProjectView, type SettingsRoute } from "./route.ts";
 import {
-  agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
+  agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, sessionDuration,
   type ChatBackend, type ChatMenuEntry, type Host,
 } from "./workbench.ts";
 import { assetUploader } from "./assets.ts";
@@ -745,10 +745,11 @@ function InfoPanel({ workbench, asking, working, onClose }: {
   const messages = chat?.transcript
     ? `${chat.transcript.messages.length}${chat.history.kind === "loadingOlder" || (chat.history.kind === "loaded" && chat.history.hasOlder) ? "+" : ""}`
     : "Not loaded";
-  const updated = session ? lastActivity(session) || Number.NaN : Number.NaN;
+  const now = useClock(30_000);
   const [confirmingRestart, setConfirmingRestart] = useState(false);
   const restarting = Boolean(chat?.restarting);
   const activity = host && session ? sessionActivity({ host, session }, asking, working) : null;
+  const duration = session && activity ? sessionDuration(session, activity, now) : null;
   const runs = host ? sessionInfoModel(host, session?.pi) : null;
   const agentId = host && session ? sessionAgentId(host, session.sessionId, workbench.hosts) : null;
   const projects = useProjects();
@@ -787,7 +788,12 @@ function InfoPanel({ workbench, asking, working, onClose }: {
             <div><dt>Host</dt><dd>{host.label}, {host.status === "online" ? "online" : "offline"}</dd></div>
             {session.folderName ? <div><dt>Folder</dt><dd>{session.folderName}</dd></div> : null}
             <div><dt>Messages</dt><dd>{messages}</dd></div>
-            {Number.isNaN(updated) ? null : <div><dt>Last active</dt><dd>{relativeTime(updated)}</dd></div>}
+            {duration && duration.since > 0 ? (
+              <div>
+                <dt>{duration.kind === "working" ? "Working for" : "Idle for"}</dt>
+                <dd title={duration.title}>{duration.label === "now" ? "<1m" : duration.label}</dd>
+              </div>
+            ) : null}
             {agentId && <AgentId key={agentId} value={agentId} />}
           </dl>
         ) : (
@@ -1063,7 +1069,7 @@ function SearchSheet({ workbench, asking, working, onClose, onChoose }: {
   // Keep the selected chat through incoming updates that change the order.
   const index = selected ? Math.max(0, matches.findIndex(entry => chatKey(entry) === selected)) : 0;
   const current = matches[index];
-  const now = Date.now();
+  const now = useClock(30_000);
 
   function changeQuery(value: string) {
     setQuery(value);
@@ -1112,7 +1118,8 @@ function SearchSheet({ workbench, asking, working, onClose, onChoose }: {
             const { host, session } = entry;
             const title = chatTitle(session);
             const detail = [of(projectRef(entry))?.name, session.folderName, host.label].filter(Boolean).join(" · ");
-            const time = lastActivity(session);
+            const activity = sessionActivity(entry, asking, working);
+            const duration = sessionDuration(session, activity, now);
             return (
               <button key={chatKey(entry)} id={`chat-match-${position}`} className="search-result" title={`${title} — ${detail}`}
                 aria-current={position === index ? "true" : undefined} onClick={() => onChoose(host.hostId, session.sessionId)}>
@@ -1121,9 +1128,9 @@ function SearchSheet({ workbench, asking, working, onClose, onChoose }: {
                   <small>{detail}</small>
                 </span>
                 {session.agent ? <AgentLogo agent={session.agent} /> : null}
-                <span className="search-age">{time > 0 ? shortAge(time, now) : ""}</span>
+                <span className="search-age" title={duration.title || undefined}>{duration.label}</span>
                 <span className="search-marker">
-                  <SessionMarker activity={sessionActivity(entry, asking, working)} unread={seen.isUnseen(entry)} />
+                  <SessionMarker activity={activity} unread={seen.isUnseen(entry)} durationTitle={duration.title} />
                 </span>
               </button>
             );

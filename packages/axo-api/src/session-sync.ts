@@ -282,6 +282,8 @@ export const clientSessionSchema = z.object({
   epoch: epoch.nullable(),
   head: count,
   status: sessionStatusSchema.nullable(),
+  /** When the Session entered its current working or idle state (ISO-8601). */
+  statusChangedAt: z.string().datetime({ offset: true }).optional(),
 }).strict();
 export type ClientSession = z.infer<typeof clientSessionSchema>;
 

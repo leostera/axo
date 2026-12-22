@@ -11,7 +11,7 @@ import { projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath, routePath, sessionsPath } from "./route.ts";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
 import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames, workingFirst } from "./sidebar.ts";
-import { agentLabel, chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
+import { agentLabel, chatKey, chatTitle, CODING_AGENTS, sessionDuration, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 
 import "./sessions-page.css";
 
@@ -87,7 +87,7 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
   SessionsPageProps & { project?: Project; header?: ReactNode }) {
   const store = useChatListStore();
   const { pins, settings, seen } = store;
-  const now = useClock(settings.regroupIntervalSeconds * 1000);
+  const now = useClock(Math.min(settings.regroupIntervalSeconds, 30) * 1000);
   const projects = useProjects();
   const loading = workbench.hostsPhase === "loading";
   const path = project ? projectPath(basePath, project.id) : sessionsPath(basePath);
@@ -246,8 +246,8 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
           const title = chatTitle(session);
           const pinned = pins.has(session.sessionId);
           const unread = seen.isUnseen(entry);
-          const updated = lastActivity(session);
           const activity = sessionActivity(entry, asking, working);
+          const duration = sessionDuration(session, activity, now);
           const assigned = project ? undefined : projects.of(projectRef(entry));
           const lead = (project ?? assigned)?.coordinator;
           const coordinator = lead?.hostId === host.hostId && lead.sessionId === session.sessionId;
@@ -282,10 +282,10 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                   <span>{agentLabel(session.agent)}</span>
                 </span>
                 <span className="sessions-state">{sessionStatusNames[activity.status]}</span>
-                <span className="sessions-time" title={updated ? new Date(updated).toLocaleString() : undefined}>
-                  <span>{updated ? shortAge(updated, now) : "—"}</span>
+                <span className="sessions-time" title={duration.title || undefined}>
+                  <span>{duration.label || "—"}</span>
                   <span className="sessions-marker">
-                    <SessionMarker activity={activity} unread={unread}
+                    <SessionMarker activity={activity} unread={unread} durationTitle={duration.title}
                       fallback={pinned ? <span role="img" aria-label="Pinned"><Icon name="pinFill" size={13} /></span> : null} />
                   </span>
                 </span>

@@ -82,6 +82,8 @@ export const sessionSnapshotSchema = z.object({
   layout: layoutSchema.nullable(),
   /** When this snapshot was taken, not when the Session was last active. */
   updatedAt: z.string().datetime({ offset: true }),
+  /** When the Session entered its current working or idle state (ISO-8601). */
+  statusChangedAt: z.string().datetime({ offset: true }).optional(),
   /** Unix seconds of the Session's latest completed user or assistant message. */
   lastMessageAt: z.number().int().nonnegative().nullable().optional(),
   /** Unix seconds when the Session was created. */

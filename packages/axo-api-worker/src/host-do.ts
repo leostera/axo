@@ -171,6 +171,8 @@ type IndexRow = {
   verified: number;
   /** Records of the epoch R2 gave back, as the SessionDO last said (RFD0044); null when it did not say. */
   stored: number | null;
+  /** ISO-8601 timestamp when the session entered its current working/idle state; null prior to first transition. */
+  status_changed_at: string | null;
 };
 
 type ClientStub = { notify(hostId: string, notices: HostNotice[]): Promise<boolean> };
@@ -290,6 +292,10 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
   },
   ManagedAgentMetadata.migrate,
   sql => { sql.exec("CREATE TABLE IF NOT EXISTS cloud_host (singleton INTEGER PRIMARY KEY CHECK(singleton=1))"); },
+  (sql) => {
+    // Track when each session entered its current working or idle state so durations survive ticks and restarts.
+    addColumns(sql, "session_index", { status_changed_at: "TEXT" });
+  },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -373,11 +379,16 @@ export class AxoHostDO extends AxoHostRelay {
       metadata: id => { const row = this.indexRow(id); return row ? this.clientSession(row).metadata : undefined; },
       update: (id, metadata) => this.upsertMetadata(id, (this.indexRow(id)?.metadata_version ?? 0) + 1, metadata, false),
       progress: (id, slot, snapshot) => {
+        const before = this.effectiveStatus(id);
         this.setProgress(id, slot, snapshot);
         this.queue({ kind: "progress", sessionId: id, slot, snapshot });
+        const after = this.effectiveStatus(id);
+        this.noteStatusTransition(id, before, after);
+        if (before !== after) this.queueSession(id);
       },
       status: (id, status) => this.reportStatus(id, status, Date.now()),
       currentStatus: id => this.effectiveStatus(id),
+      statusChangedAt: id => this.statusChangedAt.get(id),
       waitUntil: promise => this.ctx.waitUntil(promise),
       workChanged: () => this.ctx.waitUntil(this.schedule()),
       tools: (sessionId, signal) => createCloudTools({ accountId: identity.account_id, hostId: identity.host_id, sessionId,
@@ -425,6 +436,8 @@ export class AxoHostDO extends AxoHostRelay {
    */
   private readonly progress = new Map<string, Map<string, unknown>>();
   private readonly statuses = new Map<string, SessionStatus>();
+  /** ISO-8601 timestamp of the last working/idle state transition per session, mirrored to `session_index.status_changed_at`. */
+  private readonly statusChangedAt = new Map<string, string>();
   /** Timestamp (`at`) of the last applied host status per session, to ignore older out-of-order updates. */
   private readonly statusUpdatedAt = new Map<string, number>();
   /** Unfinished tool calls in the current live turn, inferred from committed transcript records. */
@@ -612,7 +625,12 @@ export class AxoHostDO extends AxoHostRelay {
   protected override presenceChanged(hostGeneration: string, status: "online" | "offline"): void {
     if (status === "offline") {
       const working = this.liveWorkingSessions();
+      const offlineAt = new Date().toISOString();
       this.forgetActivity();
+      for (const sessionId of working) {
+        this.setStatusChangedAt(sessionId, offlineAt);
+        this.queueSession(sessionId);
+      }
       for (const elicitation of this.pendingElicitations())
         this.queue({ kind: "elicitationResolved", resolved: { id: elicitation.id, sessionId: elicitation.sessionId, action: "cancel" } });
       this.ctx.storage.sql.exec("DELETE FROM pending_elicitations");
@@ -679,7 +697,9 @@ export class AxoHostDO extends AxoHostRelay {
       }
       this.setProgress(sessionId, slot, snapshot ?? null);
       this.queue({ kind: "progress", sessionId, slot, snapshot: snapshot ?? null });
-      if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
+      const after = this.effectiveStatus(sessionId);
+      this.noteStatusTransition(sessionId, before, after);
+      if (before !== after) this.queueSession(sessionId);
       return true;
     }
     if (call.method === ELICITATION_METHODS.requested) {
@@ -839,8 +859,9 @@ export class AxoHostDO extends AxoHostRelay {
     // (pushFromAppend). Those sends happen before the first await; axod's answer waits for no read.
     const committed = committedRecords(params, result.count, result.added);
     const liveTerminal = this.noteCommittedActivity(sessionId, result.epoch, committed);
-    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
     const after = this.effectiveStatus(sessionId);
+    this.noteStatusTransition(sessionId, before, after);
+    this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
     if (before !== after) this.queueSession(sessionId);
     if (before === "working" && after === "ready" && liveTerminal) {
       this.lastLiveAssistant.delete(sessionId);
@@ -878,7 +899,9 @@ export class AxoHostDO extends AxoHostRelay {
     this.workedSinceStart.delete(sessionId);
     this.lastLiveAssistant.delete(sessionId);
     this.cancelPendingAttentionTimer(sessionId);
-    if (before !== this.effectiveStatus(sessionId)) this.queueSession(sessionId);
+    const after = this.effectiveStatus(sessionId);
+    this.noteStatusTransition(sessionId, before, after);
+    if (before !== after) this.queueSession(sessionId);
     // This HostDO made the cut, so protocol 3's sockets learn where with no read.
     this.clients.cut(sessionId, result.epoch, keep);
     this.queue({ kind: "epoch", sessionId, epoch: result.epoch, head: result.count }, true);
@@ -904,10 +927,11 @@ export class AxoHostDO extends AxoHostRelay {
       }
       return false;
     }
-    sql.exec(`INSERT INTO session_index (session_id, metadata_json, metadata_version, missing) VALUES (?, ?, ?, 0)
+    sql.exec(`INSERT INTO session_index (session_id, metadata_json, metadata_version, missing, status_changed_at) VALUES (?, ?, ?, 0, ?)
       ON CONFLICT(session_id) DO UPDATE SET metadata_json = excluded.metadata_json,
-      metadata_version = excluded.metadata_version, missing = CASE WHEN ? THEN missing ELSE 0 END`,
-      sessionId, JSON.stringify(metadata), version, alone ? 1 : 0);
+      metadata_version = excluded.metadata_version, missing = CASE WHEN ? THEN missing ELSE 0 END,
+      status_changed_at = COALESCE(session_index.status_changed_at, excluded.status_changed_at)`,
+      sessionId, JSON.stringify(metadata), version, this.statusChangedAt.get(sessionId) ?? null, alone ? 1 : 0);
     this.queueSession(sessionId);
     return true;
   }
@@ -1571,13 +1595,48 @@ export class AxoHostDO extends AxoHostRelay {
       this.activeTurns.delete(sessionId);
       this.clearWorkProgress(sessionId);
     }
+    const after = this.effectiveStatus(sessionId);
+    this.noteStatusTransition(sessionId, before, after);
     this.queueSession(sessionId);
     this.queues.status(sessionId, status);
     this.handleSupervisionStatusTransition(sessionId, before, status, hadWork, at);
   }
 
+  private setStatusChangedAt(sessionId: string, iso: string): void {
+    this.statusChangedAt.set(sessionId, iso);
+    this.ctx.storage.sql.exec(
+      "UPDATE session_index SET status_changed_at = ? WHERE session_id = ?",
+      iso,
+      sessionId,
+    );
+  }
+
+  /**
+   * Stamps `statusChangedAt` only on state transitions so elapsed working/idle durations advance
+   * monotonically instead of resetting on repeated ticks, progress chunks, or metadata updates.
+   */
+  private noteStatusTransition(sessionId: string, before: SessionStatus | null, after: SessionStatus | null, now = Date.now()): void {
+    const wasWorking = isWorkingStatus(before);
+    const nowWorking = isWorkingStatus(after);
+    if (!wasWorking && nowWorking) {
+      this.setStatusChangedAt(sessionId, new Date(now).toISOString());
+      return;
+    }
+    if (wasWorking && !nowWorking) {
+      this.setStatusChangedAt(sessionId, new Date(now).toISOString());
+      return;
+    }
+    if ((before === "needsAttention" && after === "ready") || (before === "ready" && after === "needsAttention")) {
+      this.setStatusChangedAt(sessionId, new Date(now).toISOString());
+    }
+  }
+
   private loadActivity(): void {
     const sql = this.ctx.storage.sql;
+    for (const row of sql.exec<{ session_id: string; status_changed_at: string }>(
+      "SELECT session_id, status_changed_at FROM session_index WHERE status_changed_at IS NOT NULL").toArray()) {
+      this.statusChangedAt.set(row.session_id, row.status_changed_at);
+    }
     for (const row of sql.exec<{ session_id: string; status: string }>("SELECT session_id, status FROM session_statuses").toArray()) {
       const status = sessionStatusSchema.safeParse(row.status);
       if (status.success) this.statuses.set(row.session_id, status.data);
@@ -2402,6 +2461,7 @@ export class AxoHostDO extends AxoHostRelay {
   private clientSession(row: IndexRow): ClientSession {
     const { purpose: _purpose, statusText: _statusText, ...hostMetadata } = sessionMetadataSchema.parse(JSON.parse(row.metadata_json));
     const metadata = { ...hostMetadata, ...this.agentMetadata.fields(row.session_id) };
+    const statusChangedAt = row.status_changed_at ?? this.statusChangedAt.get(row.session_id);
     return {
       hostId: this.identity()!.host_id,
       sessionId: row.session_id,
@@ -2409,6 +2469,7 @@ export class AxoHostDO extends AxoHostRelay {
       epoch: row.epoch,
       head: row.head,
       status: this.effectiveStatus(row.session_id),
+      ...(statusChangedAt ? { statusChangedAt } : {}),
     };
   }
 
@@ -2486,6 +2547,10 @@ function indexState(row: IndexRow): CloudSessionState {
 function outcomeKind(error: { code: number; message: string }): "error" | "disconnected" | "timeout" {
   if (error.code !== -32004) return "error";
   return error.message.startsWith("No answer") ? "timeout" : "disconnected";
+}
+
+function isWorkingStatus(status: SessionStatus | null): boolean {
+  return status === "working" || status === "starting";
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

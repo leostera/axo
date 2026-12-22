@@ -9,7 +9,7 @@ import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import type { SessionsPageProps } from "./sessions-page.tsx";
 import { compareChatTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
-import { agentLabel, chatKey, chatTitle, lastActivity, shortAge, workspaceGroupRank, type ChatMenuEntry } from "./workbench.ts";
+import { agentLabel, chatKey, chatTitle, sessionDuration, workspaceGroupRank, type ChatMenuEntry } from "./workbench.ts";
 import "./project-workspace.css";
 
 export function ProjectCog({ project }: { project: Project }) {
@@ -164,8 +164,6 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
   }, [members, lead, project, asking, working, query]);
   const matchCount = [...grouped.values()].reduce((count, rows) => count + rows.length, 0);
   const openList = () => projects.open(project.id, "sessions");
-  const marker = (entry: ChatMenuEntry) => <SessionMarker activity={sessionActivity(entry, asking, working)}
-    unread={seen.isUnseen(entry)} fallback={<span className="workspace-idle" />} />;
   const open = (entry: ChatMenuEntry) => {
     onClose();
     if (entry === lead) projects.open(project.id);
@@ -207,7 +205,9 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
             const { session, host } = entry;
             const title = chatTitle(session);
             const selected = chatKey(entry) === active;
-            const status = sessionActivity(entry, asking, working).status;
+            const activity = sessionActivity(entry, asking, working);
+            const status = activity.status;
+            const duration = sessionDuration(session, activity, now);
             const subtitle = [entry === lead && "Coordinator", session.agent && agentLabel(session.agent),
               host.label, (status === "offline" || status === "unavailable") && sessionStatusNames[status], session.folderName].filter(Boolean).join(" · ");
             return <div className="project-member-row" key={chatKey(entry)}
@@ -217,8 +217,13 @@ function WorkspaceSessions({ project, members, workbench, asking, working, onSel
                 <SessionIcon session={session} />
                 <span className="project-member-copy">{title}<SessionDetails session={session} wrap /><small title={subtitle}>{subtitle}</small></span>
                 <span className="project-member-meta">
-                  <time>{shortAge(lastActivity(session), now)}</time>
-                  <span className="project-member-marker">{marker(entry)}</span>
+                  {duration.label ? (
+                    <time dateTime={new Date(duration.since).toISOString()} title={duration.title}>{duration.label}</time>
+                  ) : null}
+                  <span className="project-member-marker">
+                    <SessionMarker activity={activity} unread={seen.isUnseen(entry)} durationTitle={duration.title}
+                      fallback={<span className="workspace-idle" />} />
+                  </span>
                 </span>
               </button>
               <ChatActionsButton entry={entry} showMenu={showMenu} />

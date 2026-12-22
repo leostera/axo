@@ -21,7 +21,7 @@ import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, ordered, parseGrouping, sessionActivity, SessionPins, SessionSeen, compareChatTitles, workingFirst } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, projectArchiveFallback, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, projectArchiveFallback, recentChatList, sessionDuration, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -4909,6 +4909,86 @@ test("archive inside a project navigates to coordinator, next active session, or
   assert.deepEqual(workbench.selection, { kind: "new" });
   assert.equal(workbench.newProjectId, null);
 
+  workbench.dispose();
+});
+
+test("sessionDuration measures working time when working, idle time when idle, and falls back for pre-migration rows", () => {
+  const now = Date.parse("2026-10-27T12:00:00Z");
+  const twelveMinAgoIso = "2026-10-27T11:48:00.000Z";
+  const threeHoursAgoIso = "2026-10-27T09:00:00.000Z";
+  const freshMessageSec = Math.floor((now - 5_000) / 1000);
+
+  // Working session with a fresh lastMessageAt (5s ago) still reports elapsed working time from statusChangedAt (12m ago).
+  const working = sessionDuration(
+    session(1, "Cinex", { status: "working", statusChangedAt: twelveMinAgoIso, lastMessageAt: freshMessageSec }),
+    { status: "working", working: true },
+    now,
+  );
+  assert.equal(working.kind, "working");
+  assert.equal(working.label, "12m");
+  assert.equal(working.title, "Working for 12m");
+  assert.equal(working.since, Date.parse(twelveMinAgoIso));
+
+  // Working < 1m shows compact "now" with crisp "<1m" tooltip.
+  const justStarted = sessionDuration(
+    session(2, "Quick", { status: "working", statusChangedAt: "2026-10-27T11:59:45.000Z" }),
+    { status: "working", working: true },
+    now,
+  );
+  assert.equal(justStarted.label, "now");
+  assert.equal(justStarted.title, "Working for <1m");
+
+  // Idle session reports elapsed idle time from statusChangedAt (3h ago), independent of createdAt/lastMessageAt.
+  const idle = sessionDuration(
+    session(3, "Settled", { status: "ready", statusChangedAt: threeHoursAgoIso, lastMessageAt: freshMessageSec }),
+    { status: "ready", working: false },
+    now,
+  );
+  assert.equal(idle.kind, "idle");
+  assert.equal(idle.label, "3h");
+  assert.equal(idle.title, "Idle for 3h");
+
+  // Pre-migration session without statusChangedAt gracefully falls back to lastActivity(session).
+  const preMigration = sessionDuration(
+    session(4, "Legacy", { status: "ready", lastMessageAt: Math.floor((now - 2 * 3_600_000) / 1000) }),
+    { status: "ready", working: false },
+    now,
+  );
+  assert.equal(preMigration.kind, "idle");
+  assert.equal(preMigration.label, "2h");
+  assert.equal(preMigration.title, "Idle for 2h");
+
+  // Purely optimistic local working state (before server status/statusChangedAt arrives) anchors at now rather than stale idle time.
+  const optimistic = sessionDuration(
+    session(5, "Optimistic", { status: "ready", statusChangedAt: threeHoursAgoIso }),
+    { status: "working", working: true },
+    now,
+  );
+  assert.equal(optimistic.kind, "working");
+  assert.equal(optimistic.label, "now");
+  assert.equal(optimistic.title, "Working for <1m");
+  assert.equal(optimistic.since, now);
+});
+
+test("statusChangedAt survives workbench listing, live updates, and display cache persistence", async () => {
+  const storage = cacheStorage();
+  const workingSince = "2026-10-27T11:48:00.000Z";
+  const idleSince = "2026-10-27T12:05:00.000Z";
+  const account = new FakeAccount();
+  account.hello.sessions = [
+    clientSession(1, { status: "working", statusChangedAt: workingSince }),
+  ];
+  const { workbench } = await workbenchWith(account, undefined, undefined, new ChatCache("acct-duration", storage));
+  assert.equal(workbench.hosts[0]?.sessions[0]?.statusChangedAt, workingSince);
+
+  account.events.sessions?.(hostId, [
+    clientSession(1, { status: "ready", statusChangedAt: idleSince }),
+  ]);
+  assert.equal(workbench.hosts[0]?.sessions[0]?.statusChangedAt, idleSince);
+
+  workbench.flushCache();
+  const cached = new ChatCache("acct-duration", storage).read();
+  assert.equal(cached?.listing.sessions[0]?.statusChangedAt, idleSince);
   workbench.dispose();
 });
 

@@ -368,9 +368,13 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     progress(sessionId, snapshot) { send("axo.client.session.progress", { sessionId, slot: "message", snapshot }); },
     /** A running tool's output so far, as Pi sends it: by its call id. */
     toolProgress(sessionId, callId, snapshot) { send("axo.client.session.progress", { sessionId, slot: callId, snapshot }); },
-    status(sessionId, status) {
+    status(sessionId, status, statusChangedAt) {
       const index = sessions.findIndex((session) => session.sessionId === sessionId);
-      sessions[index] = { ...sessions[index], status };
+      sessions[index] = {
+        ...sessions[index],
+        status,
+        ...(statusChangedAt !== undefined ? { statusChangedAt } : {}),
+      };
       send("axo.client.sessions", { hostId: sessions[index].hostId, sessions: [sessions[index]] });
       if (status === "ready") dispatchOne(sessions[index]);
     },

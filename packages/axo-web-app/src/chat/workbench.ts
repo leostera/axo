@@ -85,6 +85,8 @@ export interface Session {
   readonly lastMessageAt: number | null;
   readonly archived: boolean;
   readonly status: SessionStatus | null;
+  /** ISO-8601 timestamp when the session entered its current working or idle state. */
+  readonly statusChangedAt?: string;
   /** Runtime-only cloud epoch & cursor head from the live listing (never persisted to cache). */
   readonly epoch?: number | null;
   readonly head?: number;
@@ -502,6 +504,38 @@ export function shortAge(time: number, now: number): string {
   return `${Math.floor(elapsed / 604_800)}w`;
 }
 
+export interface SessionDuration {
+  /** Anchor timestamp in epoch milliseconds, or 0 when unavailable. */
+  readonly since: number;
+  /** Compact duration label: "now", "1m", "12m", "2h", "3d", "4w", or "" when unavailable. */
+  readonly label: string;
+  /** Tooltip phrasing, e.g. "Working for 12m" or "Idle for 3h". */
+  readonly title: string;
+  readonly kind: "working" | "idle";
+}
+
+/**
+ * Computes how long a session has been working (when working) or idle (when idle).
+ * Anchors on server-tracked `statusChangedAt`, falling back to `lastActivity(session)` for
+ * pre-migration rows. Purely optimistic local sends anchor at `now` until the server confirms.
+ */
+export function sessionDuration(session: Session, activity: SessionActivity, now: number): SessionDuration {
+  const kind: "working" | "idle" = activity.working ? "working" : "idle";
+  const serverWorking = session.status === "working" || session.status === "starting";
+  const changedAt = session.statusChangedAt ? Date.parse(session.statusChangedAt) : Number.NaN;
+  const hasChangedAt = Number.isFinite(changedAt) && changedAt > 0;
+  const since = activity.working && !serverWorking
+    ? now
+    : hasChangedAt
+      ? changedAt
+      : lastActivity(session);
+  if (!(since > 0)) return { since: 0, label: "", title: "", kind };
+  const label = shortAge(since, now);
+  const span = label === "now" ? "<1m" : label;
+  const title = kind === "working" ? `Working for ${span}` : `Idle for ${span}`;
+  return { since, label, title, kind };
+}
+
 /** The request may have reached the Mac although no answer came back. */
 function deliveryUncertain(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -529,6 +563,7 @@ function sessionOf(session: ClientSession): Session {
     hostId: session.hostId,
     sessionId: session.sessionId,
     status: session.status,
+    ...(session.statusChangedAt ? { statusChangedAt: session.statusChangedAt } : {}),
     epoch: session.epoch,
     head: session.head,
     ...session.metadata,
@@ -816,8 +851,8 @@ export class ChatWorkbench {
     const hostBySession = new Map<string, string>();
     for (const rows of this.sessions.values()) {
       for (const session of rows.values()) {
-        const { hostId, sessionId, status: _status, epoch: _epoch, head: _head, ...metadata } = session;
-        sessions.push({ hostId, sessionId, status: null, epoch: null, head: 0, metadata });
+        const { hostId, sessionId, status: _status, statusChangedAt, epoch: _epoch, head: _head, ...metadata } = session;
+        sessions.push({ hostId, sessionId, status: null, ...(statusChangedAt ? { statusChangedAt } : {}), epoch: null, head: 0, metadata });
         hostBySession.set(sessionId, hostId);
       }
     }
@@ -1660,6 +1695,7 @@ export class ChatWorkbench {
       || previous.purpose !== next.purpose || previous.statusText !== next.statusText
       || previous.hasAgent !== next.hasAgent || previous.agent !== next.agent
       || previous.createdAt !== next.createdAt || (isSelected && previous.lastMessageAt !== next.lastMessageAt)
+      || previous.statusChangedAt !== next.statusChangedAt
       || previous.archived !== next.archived
       || previous.pi?.model?.provider !== next.pi?.model?.provider
       || previous.pi?.model?.id !== next.pi?.model?.id

@@ -219,7 +219,7 @@ export class ChatCache {
           // Strip volatile git workspaceState from the display cache: it bloats 1,000 sessions by ~500 KiB
           // and changes every few seconds without affecting offline sidebar rendering.
           const { workspaceState: _ws, ...metadata } = session.metadata;
-          return { hostId: session.hostId, sessionId: session.sessionId, status: null, epoch: null, head: 0, metadata };
+          return { hostId: session.hostId, sessionId: session.sessionId, status: null, ...(session.statusChangedAt ? { statusChangedAt: session.statusChangedAt } : {}), epoch: null, head: 0, metadata };
         }),
       };
       const hosts = new Set(listing.hosts.map(host => host.hostId));

@@ -80,7 +80,7 @@ test("a HostDO ignores the client sockets another release left on it, and closes
 });
 
 /** How many schema steps each object has in this release. */
-const HOST_STEPS = 19;
+const HOST_STEPS = 20;
 const SESSION_STEPS = 7;
 const version = (h: Harness, className: string) =>
   objectRows<{ version: number }>(h, className, "SELECT version FROM schema_version").map((row) => row.version);
@@ -120,6 +120,10 @@ test("a HostDO and a SessionDO apply their schema once, and a newer release's ve
   assert.deepEqual(version(h, "AxoHostDO"), [HOST_STEPS]);
   assert.ok(hasTable(h, "AxoHostDO", "cloud_host"));
   assert.deepEqual(objectRows(h, "AxoHostDO", "SELECT * FROM cloud_host"), []);
+  assert.deepEqual(
+    objectRows<{ status_changed_at: string | null }>(h, "AxoHostDO", "SELECT status_changed_at FROM session_index").map((row) => row.status_changed_at),
+    [null],
+  );
   daemon.close();
 
   // Existing hosts gain cloud-owned agent metadata without a new daemon or lost index rows.

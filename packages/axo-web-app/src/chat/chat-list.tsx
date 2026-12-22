@@ -8,7 +8,7 @@ import {
   rowOrderTitles, sessionActivity, saveGrouping, savePins, saveSeen, storedGrouping, storedPins, storedSeen, unseenMarkerTitles,
   type ChatSection, type SessionActivity, type GroupingSettings, type RowOrder, SessionPins, type SessionSeen,
 } from "./sidebar.ts";
-import { chatKey, chatTitle, lastActivity, shortAge, type ChatMenuEntry } from "./workbench.ts";
+import { chatKey, chatTitle, lastActivity, sessionDuration, shortAge, type ChatMenuEntry } from "./workbench.ts";
 
 // MARK: - Store
 
@@ -135,8 +135,8 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
     }
     return markers;
   }, [entries, projects.of, asking, working, seen, pinned]);
-  // Share one minute ticker across all sidebar rows instead of mounting one setInterval per row.
-  const now = useMinute();
+  // Share one periodic clock ticker across all sidebar rows instead of mounting one setInterval per row.
+  const now = useClock(30_000);
   const { menu, showMenu } = useChatRowMenu(onAction);
   const handleTogglePin = useCallback((sessionId: string) => store.togglePin(sessionId), [store]);
   const [foldedByUser, setSessionsFolded] = useState(settings.sessionsCollapsed);
@@ -329,9 +329,10 @@ export function useClock(interval: number): number {
 }
 
 /** Color conveys attention or unread state. Motion conveys work, including work during a request. */
-export function SessionMarker({ activity, unread = false, fallback }: {
+export function SessionMarker({ activity, unread = false, durationTitle, fallback }: {
   activity: SessionActivity;
   unread?: boolean;
+  durationTitle?: string;
   fallback?: ReactNode;
 }) {
   const { status, working } = activity;
@@ -340,7 +341,8 @@ export function SessionMarker({ activity, unread = false, fallback }: {
   const label = attention ? "Needs your attention" : unread ? "New activity" : "";
   if (working) {
     const description = label ? `Working · ${label}` : "Working";
-    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={description} />;
+    const tooltip = durationTitle ? (label ? `${durationTitle} · ${label}` : durationTitle) : description;
+    return <span className="spinner session-spinner" data-tone={tone} role="img" aria-label={description} title={tooltip} />;
   }
   if (status === "unavailable") return <span className="status-unavailable" role="img" aria-label="Stopped" title="Stopped"><Icon name="warning" size={13} /></span>;
   if (label) return <span className="status-dot" data-tone={tone} role="img" aria-label={label} title={label} />;
@@ -375,8 +377,10 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
     press.current = current;
   };
   const active = lastActivity(session);
-  const age = active > 0 ? shortAge(active, now) : "";
-  const lastActivityLabel = age ? ` · Last activity ${age === "now" ? age : age + " ago"}` : "";
+  const lastActivityAge = active > 0 ? shortAge(active, now) : "";
+  const lastActivityLabel = lastActivityAge ? ` · Last activity ${lastActivityAge === "now" ? lastActivityAge : lastActivityAge + " ago"}` : "";
+  const activity = sessionActivity(entry, asking, working);
+  const duration = sessionDuration(session, activity, now);
   const bold = unseen === "dotAndBold" || unseen === "bold";
   const dot = unseen === "dotAndBold" || unseen === "dot";
   return (
@@ -394,8 +398,8 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
         <SessionIcon session={session} />
         <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
         <span className="chat-row-marker">
-          <SessionMarker activity={sessionActivity(entry, asking, working)} unread={dot}
-            fallback={<span className="chat-row-age">{age}</span>} />
+          <SessionMarker activity={activity} unread={dot} durationTitle={duration.title}
+            fallback={<span className="chat-row-age" title={duration.title || undefined}>{duration.label}</span>} />
         </span>
       </button>
       <button className="chat-row-pin plain-icon-button" onClick={() => onTogglePin(session.sessionId)}
@@ -410,16 +414,6 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
     </div>
   );
 });
-
-/** Ages only need to move once a minute. */
-function useMinute(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
-  return now;
-}
 
 export function useChatRowMenu(onAction: (action: ChatRowAction) => void) {
   const [target, setTarget] = useState<{ entry: ChatMenuEntry; x: number; y: number } | null>(null);

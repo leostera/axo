@@ -43,6 +43,7 @@ export type CloudRuntimeDeps = {
   progress(sessionId: string, slot: string, snapshot: unknown): void;
   status(sessionId: string, status: SessionStatus): void;
   currentStatus(sessionId: string): SessionStatus | null;
+  statusChangedAt?(sessionId: string): string | undefined;
   waitUntil(promise: Promise<unknown>): void;
   workChanged(): void;
   readSource(hostId: string, sessionId: string, epoch: number, through: number): Promise<ClientRecord[]>;
@@ -172,7 +173,9 @@ export class CloudAgentRuntime {
   snapshot(id: string): SessionSnapshot {
     this.session(id);
     const meta = this.deps.metadata(id)!;
+    const statusChangedAt = this.deps.statusChangedAt?.(id);
     return { hostId: this.deps.hostId, sessionId: id, shells: [], layout: null, updatedAt: new Date().toISOString(),
+      ...(statusChangedAt ? { statusChangedAt } : {}),
       ...(meta.name ? { name: meta.name } : {}), emoji: meta.emoji, folderName: null,
       hasAgent: meta.hasAgent, status: this.deps.currentStatus(id) ?? (this.busy(id) ? "working" : "ready"), createdAt: meta.createdAt ?? 0,
       lastMessageAt: meta.lastMessageAt, pi: meta.pi };
