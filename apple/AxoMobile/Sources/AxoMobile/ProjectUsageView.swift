@@ -126,7 +126,7 @@ struct ProjectUsageView: View {
       }
     } header: {
       VStack(alignment: .leading, spacing: 4) {
-        Label(project.name, systemImage: project.icon.symbol).font(.headline).foregroundStyle(.primary)
+        Label { Text(project.name) } icon: { ProjectIcon(project: project) }.font(.headline).foregroundStyle(.primary)
         if let update = model.updatedAt, !model.loading {
           Text("Updated \(update.formatted(date: .omitted, time: .standard))")
         }

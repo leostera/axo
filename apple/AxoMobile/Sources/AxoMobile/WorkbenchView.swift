@@ -766,7 +766,7 @@ struct WorkbenchView: View {
     .contextMenu {
       Button("Move to project", systemImage: "folder") { directory = .move([entry.projectRef]) }
       SessionActions(workbench: workbench, entry: entry)
-      Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.slash" : "pin", action: togglePin)
+      Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.fill" : "pin", action: togglePin)
     }
   }
 
@@ -849,7 +849,7 @@ struct WorkbenchView: View {
       navRow("Search", "magnifyingglass") { showingSearch = true }
         .accessibilityLabel("Search chats").keyboardShortcut("k", modifiers: .command)
       navRow("Projects", "folder") { directory = .projects }
-      navRow("Sessions", "rectangle.stack") { directory = .sessions }
+      navRow("Sessions", "list.bullet.rectangle") { directory = .sessions }
       RequestsBell(phone: workbench, open: { showingRequests = true }, showsLabel: true)
         .padding(.horizontal, 20)
       navRow("Apps", "square.grid.2x2", action: openApps)
@@ -889,9 +889,9 @@ struct WorkbenchView: View {
           .background(workbench.selectedProject?.id == project.id ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 9))
         }.buttonStyle(.layerRow).padding(.horizontal, 10)
         .contextMenu {
-          Button("Sessions", systemImage: "rectangle.stack") { directory = .project(project.id) }
+          Button("Sessions", systemImage: "list.bullet.rectangle") { directory = .project(project.id) }
           Button("Usage", systemImage: "chart.bar") { directory = .usage(project.id) }
-          Button("Unpin", systemImage: "pin.slash") {
+          Button("Unpin", systemImage: "pin.fill") {
             workbench.updateProject(project) { $0.pinned = false }
           }
           ProjectArchiveButton(workbench: workbench, project: project)
@@ -1003,7 +1003,7 @@ private struct SidebarChat: View {
       if hovering {
         HStack(spacing: 0) {
           Button(action: togglePin) {
-            Image(systemName: pinned ? "pin.slash" : "pin").frame(width: 32, height: 34).contentShape(Rectangle())
+            Image(systemName: pinned ? "pin.fill" : "pin").frame(width: 32, height: 34).contentShape(Rectangle())
           }.accessibilityLabel(pinned ? "Unpin" : "Pin to the top")
           Button {
             perform(.init(kind: .archive, entry: entry))

@@ -46,13 +46,62 @@ final class AxoMobileBranchTests: XCTestCase {
     XCTAssertEqual(app.staticTexts["conversation-title"].label, "Plan the week")
   }
 
+  func testSavedMessageHasCopyAndForkButNoMutatingActionsOrMenu() {
+    let app = launch()
+    pick("Before edit", from: "Versions", in: app)
+    let saved = app.staticTexts["Earlier release plan"]
+    XCTAssertTrue(saved.waitForExistence(timeout: 5))
+    saved.tapWhereItIs()
+    let footer = app.otherElements["message-footer"].firstMatch
+    XCTAssertTrue(footer.waitForExistence(timeout: 5))
+    XCTAssertTrue(footer.buttons["Copy response"].isHittable)
+    XCTAssertTrue(footer.buttons["Fork from here"].isHittable)
+    XCTAssertFalse(footer.buttons["Edit & resend"].exists)
+    XCTAssertFalse(footer.buttons["Backtrack to here"].exists)
+    XCTAssertFalse(app.buttons["Message actions"].exists)
+  }
+
+  func testHeadAssistantMessageHasCopyAndForkButNoEditOrBacktrack() {
+    let app = launch()
+    app.staticTexts["Check the app on a phone first."].tapWhereItIs()
+    let footer = app.otherElements["message-footer"].firstMatch
+    XCTAssertTrue(footer.waitForExistence(timeout: 5))
+    XCTAssertTrue(footer.buttons["Copy response"].isHittable)
+    XCTAssertTrue(footer.buttons["Fork from here"].isHittable)
+    XCTAssertFalse(footer.buttons["Edit & resend"].exists)
+    XCTAssertFalse(footer.buttons["Backtrack to here"].exists)
+    XCTAssertFalse(app.buttons["Message actions"].exists)
+  }
+
+  func testMessageLongPressStillOffersAccessibleActions() {
+    let app = launch()
+    app.staticTexts["Plan the next release"].press(forDuration: 1)
+    XCTAssertTrue(app.buttons["Copy message"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Fork from here"].exists)
+    XCTAssertTrue(app.buttons["Edit & resend"].exists)
+  }
+
   func testForkAtUserMessageOpensOnlyThePrefixAndLinksBack() {
     let app = launch()
     _ = button(app, "Branches")
     app.staticTexts["Plan the next release"].tapWhereItIs()
-    button(app, "Message actions").tapWhereItIs()
-    XCTAssertTrue(app.buttons["Backtrack to here"].exists)
-    XCTAssertTrue(app.buttons["Edit & resend"].exists)
+    XCTAssertFalse(app.buttons["Message actions"].exists, "Message footers must not hide actions in a menu")
+    let footer = app.otherElements["message-footer"].firstMatch
+    XCTAssertTrue(footer.waitForExistence(timeout: 5))
+    let controls = ["Copy response", "Edit & resend", "Fork from here", "Backtrack to here"].map { footer.buttons[$0] }
+    for control in controls { XCTAssertTrue(control.isHittable, control.label) }
+    for (left, right) in zip(controls, controls.dropFirst()) {
+      XCTAssertLessThan(left.frame.midX, right.frame.midX)
+      XCTAssertEqual(left.frame.midY, right.frame.midY, accuracy: 1)
+    }
+    XCTAssertFalse(footer.buttons["ellipsis"].exists)
+    XCTAssertFalse(footer.buttons["Instructions"].exists)
+    let screenshot = XCTAttachment(screenshot: app.screenshot())
+    screenshot.name = "inline-message-footer"
+    screenshot.lifetime = .keepAlways
+    add(screenshot)
+    footer.buttons["Copy response"].tapWhereItIs()
+    XCTAssertTrue(footer.buttons["Copied response"].waitForExistence(timeout: 2))
     button(app, "Fork from here").tapWhereItIs()
     button(app, "Create fork").tapWhereItIs()
     let origin = button(app, "Forked from Plan the week")

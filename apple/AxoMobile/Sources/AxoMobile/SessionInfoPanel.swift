@@ -84,6 +84,22 @@ private struct SessionFacts: View {
         InfoSummary(label: row.label, text: row.text)
           .accessibilityIdentifier(row.label == "Purpose" ? "session-info-purpose" : "session-info-current-status")
       }
+      HStack(spacing: 12) {
+        Text("Agent").foregroundStyle(.secondary)
+        Spacer(minLength: 8)
+        if let agent = session.agent {
+          Image(agent.logoName).resizable().scaledToFit().frame(width: 18, height: 18)
+            .accessibilityHidden(true)
+          Text(agent.displayName)
+        } else {
+          Image(systemName: "sparkles").accessibilityHidden(true)
+          Text("Unknown")
+        }
+      }
+      .font(.callout)
+      .padding(.horizontal, 16).padding(.vertical, 11)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("session-info-agent")
       Fact(label: "Status", value: status)
       Fact(label: ConversationInfo.hostLabel(hosts.first { $0.hostId == session.hostId }),
         value: "\(workbench.hostLabel), \(workbench.status == .online ? "online" : "offline")")

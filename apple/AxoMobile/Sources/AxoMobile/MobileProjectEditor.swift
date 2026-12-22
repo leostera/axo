@@ -366,9 +366,9 @@ struct ProjectDestination: View {
           Text("Some selected sessions are no longer available. Cancel and select again.").foregroundStyle(.secondary)
         }
         Section {
-          Button("New project", systemImage: "folder.badge.plus") { editor = .create(sessions) }
+          Button("New project", systemImage: "plus") { editor = .create(sessions) }
           if assigned.contains(where: { $0 != nil }) {
-            Button("Remove from project", systemImage: "folder.badge.minus") { move(to: nil) }
+            Button("Remove from project", systemImage: "xmark") { move(to: nil) }
           }
         } header: {
           Text("\(sessions.count) \(sessions.count == 1 ? "session" : "sessions") selected")

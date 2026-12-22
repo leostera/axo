@@ -61,6 +61,14 @@ final class AxoMobileMetadataTests: XCTestCase {
     XCTAssertTrue(purpose.label.contains("Bring iOS up to date"))
     XCTAssertTrue(progress.label.contains("Current status"))
     XCTAssertTrue(progress.label.contains("Checking compact layouts"))
+    let agent = app.descendants(matching: .any)["session-info-agent"].firstMatch
+    XCTAssertTrue(agent.exists)
+    XCTAssertTrue(agent.label.contains("Agent"))
+    XCTAssertTrue(agent.label.contains("Pi"))
+    let agentScreenshot = XCTAttachment(screenshot: app.screenshot())
+    agentScreenshot.name = "chat-info-agent"
+    agentScreenshot.lifetime = .keepAlways
+    add(agentScreenshot)
     let panel = app.scrollViews["session-info"]
     let copy = app.buttons["copy-agent-id"]
     for _ in 0..<5 where !copy.isHittable { panel.swipeUp() }
@@ -87,6 +95,9 @@ final class AxoMobileMetadataTests: XCTestCase {
     XCTAssertTrue(app.scrollViews["session-info"].waitForExistence(timeout: 8))
     XCTAssertFalse(app.descendants(matching: .any)["session-info-purpose"].firstMatch.exists)
     XCTAssertFalse(app.descendants(matching: .any)["session-info-current-status"].firstMatch.exists)
+    let agent = app.descendants(matching: .any)["session-info-agent"].firstMatch
+    XCTAssertTrue(agent.exists)
+    XCTAssertTrue(agent.label.contains("Unknown"))
   }
 
   @MainActor

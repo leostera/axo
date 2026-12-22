@@ -22,7 +22,7 @@ public enum ProjectPresentation {
     case "terminal": "terminal"
     case "code": "chevron.left.forwardslash.chevron.right"
     case "branch": "arrow.triangle.branch"
-    case "database": "externaldrive"
+    case "database": "cylinder.split.1x2"
     case "cpu": "cpu"
     case "network": "network"
     case "globe": "globe"

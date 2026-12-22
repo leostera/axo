@@ -29,12 +29,15 @@ struct ToolTranscriptView: View {
 
   private var isRunning: Bool { tool.status == .running && piIsWorking }
   private var symbol: String {
-    switch tool.kind {
+    if ["codemode", "mcpScript"].contains(tool.name.split(separator: ".").last.map(String.init) ?? tool.name) {
+      return "chevron.left.forwardslash.chevron.right"
+    }
+    return switch tool.kind {
     case .shell: "terminal"
-    case .edit: "pencil.line"
+    case .edit: "pencil"
     case .file: "doc.text"
     case .search: "magnifyingglass"
-    case .generic: "wrench.and.screwdriver"
+    case .generic: "wrench"
     }
   }
   private var lineCount: Int { tool.output.isEmpty ? 0 : tool.output.split(separator: "\n", omittingEmptySubsequences: false).count }
@@ -114,7 +117,7 @@ struct ToolTranscriptView: View {
     case .completed:
       Image(systemName: "checkmark").font(.footnote.weight(.semibold)).foregroundStyle(.green).accessibilityLabel("Completed")
     case .failed:
-      Image(systemName: "xmark.circle.fill").foregroundStyle(.red).accessibilityLabel("Failed")
+      Image(systemName: "xmark").foregroundStyle(.red).accessibilityLabel("Failed")
     }
   }
 

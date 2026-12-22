@@ -53,7 +53,7 @@ struct SettingsView: View {
       case .apps: "square.grid.2x2"
       case .providers: "cloud"
       case .appearance: "circle.lefthalf.filled"
-      case .chats: "bubble.left.and.bubble.right"
+      case .chats: "bubble.left"
       case .notifications: "bell"
       }
     }
@@ -235,7 +235,7 @@ struct SettingsView: View {
     ScrollView {
       SettingsCard {
         HStack {
-          Label("Appearance", systemImage: "moon")
+          Label("Appearance", systemImage: "circle.lefthalf.filled")
           Spacer()
           Picker("Appearance", selection: $appearance) {
             ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
@@ -449,7 +449,7 @@ private struct ChatListSettingsSection: View {
       Picker(selection: $preferences.settings.earlierOrder) {
         ForEach(ChatRowOrder.forGroups) { Text($0.title).tag($0) }
       } label: {
-        Label("Sessions", systemImage: "rectangle.stack")
+        Label("Sessions", systemImage: "list.bullet.rectangle")
       }
       Picker(selection: $preferences.settings.earlierCap) {
         let limits = ChatGroupingSettings.earlierLimitChoices.compactMap { $0 }
