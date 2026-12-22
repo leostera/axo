@@ -14,6 +14,7 @@ final class AxoMobileUITests: XCTestCase {
   private func launch(
     _ environment: [String: String] = [:], appearance: String = "light"
   ) -> XCUIApplication {
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1"].merging(environment) { $1 }
     app.launchArguments = ["-appearance", appearance]
@@ -629,7 +630,7 @@ final class AxoMobileUITests: XCTestCase {
 
   @MainActor
   func testToolsUsedOneAfterAnotherAreABlockHeadedByWhatTheyDid() {
-    let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1"])
+    let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1", "AXO_PHONE_PREVIEW_SUCCESSFUL_TOOLS": "1"])
     let header = app.buttons["toolGroupDisclosure"].firstMatch
     XCTAssertTrue(header.waitForExistence(timeout: 10))
     XCTAssertEqual(header.label, "Ran 2 commands, read a file")
@@ -660,6 +661,17 @@ final class AxoMobileUITests: XCTestCase {
     XCTAssertFalse(app.buttons["toolRow"].firstMatch.exists)
     header.tapWhereItIs()
     XCTAssertTrue(app.staticTexts["toolOutput"].waitForExistence(timeout: 5), "Tool output state survives collapsing the group")
+  }
+
+  @MainActor
+  func testFailedToolGroupsStayExpanded() {
+    let app = launch(["AXO_PHONE_PREVIEW_CHAT": "1"])
+    let header = app.buttons["toolGroupDisclosure"].firstMatch
+    XCTAssertTrue(header.waitForExistence(timeout: 10))
+    XCTAssertEqual(header.value as? String, "Expanded")
+    XCTAssertTrue(app.buttons["toolRow"].firstMatch.exists)
+    header.tapWhereItIs()
+    XCTAssertEqual(header.value as? String, "Expanded", "A failed tool remains visible")
   }
 
   @MainActor

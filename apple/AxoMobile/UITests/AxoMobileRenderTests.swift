@@ -10,6 +10,7 @@ final class AxoMobileRenderTests: XCTestCase {
 
   @MainActor
   private func launch(_ environment: [String: String] = [:]) -> XCUIApplication {
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_RENDERS": "1"].merging(environment) { $1 }
     app.launchArguments = ["-appearance", "light"]

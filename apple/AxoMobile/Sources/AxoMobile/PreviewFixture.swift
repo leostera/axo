@@ -226,14 +226,15 @@ enum PreviewFixture {
         ]
       }
       guard session == sessionID(1) else { return [message("user", "Hello"), message("assistant", "Hi! What are we working on?")] }
+      let succeeds = ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_SUCCESSFUL_TOOLS"] == "1"
       return [
         message("user", "Can you make the phone app feel like the old one again?"),
         message("assistant", plan),
         message("user", "Great, go ahead."),
-        #"{"role":"assistant","timestamp":1792810292069,"content":[{"type":"thinking","thinking":"I should check the repository first."},{"type":"text","text":"Let me look at the project."},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"git status --short --branch"}},{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"apple/AxoMobile/README.md"}},{"type":"toolCall","id":"c3","name":"bash","arguments":{"command":"false"}}]}"#,
+        #"{"role":"assistant","timestamp":1792810292069,"content":[{"type":"thinking","thinking":"I should check the repository first."},{"type":"text","text":"Let me look at the project."},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"git status --short --branch"}},{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"apple/AxoMobile/README.md"}},{"type":"toolCall","id":"c3","name":"bash","arguments":{"command":"\#(succeeds ? "true" : "false")"}}]}"#,
         #"{"role":"toolResult","toolCallId":"c1","content":[{"type":"text","text":"On branch main\n M apple/AxoMobile/Sources/AxoMobile/ChatMessageView.swift\n M apple/AxoMobile/Sources/AxoMobile/ConversationView.swift\n?? apple/AxoMobile/Sources/AxoMobile/ToolTranscriptView.swift\n M one\n M two\n M three"}],"isError":false}"#,
         #"{"role":"toolResult","toolCallId":"c2","content":"Axo Phone, the iPhone client.","isError":false}"#,
-        #"{"role":"toolResult","toolCallId":"c3","content":"exit code 1","isError":true}"#,
+        #"{"role":"toolResult","toolCallId":"c3","content":"exit code \#(succeeds ? 0 : 1)","isError":\#(!succeeds)}"#,
         message("assistant", "Done. Open the menu with the button at the top left, or swipe from the left edge."),
       ]
     }
