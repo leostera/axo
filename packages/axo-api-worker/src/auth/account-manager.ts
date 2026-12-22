@@ -32,9 +32,10 @@ import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
 import type { DeviceSignIn } from "../apps/builtin";
 import { googleClient } from "../apps/builtin/google";
-import type { AppLink, AppLinkRequest, AppMacSignIn, AppPhoneSignIn, AppPhoneSignInRequest, CallRecord, AccountApp } from "@axo/protocol";
+import type { AppLink, AppLinkRequest, AppMacSignIn, AppPhoneSignIn, AppPhoneSignInRequest, CallRecord, AccountApp, McpfsServersResponse, McpfsStatus } from "@axo/protocol";
 import type { LinkedDevice } from "@axo/apps";
-import type { ChainCheck } from "../apps/call-log";
+import { CallLog, type ChainCheck } from "../apps/call-log";
+import { McpfsConnection, type McpfsCallRequest, type McpfsOpenedFlow, type McpfsSearchQuery, type McpfsSearchResult } from "../mcpfs/connection";
 
 import type { AccountProfile } from "./account-access";
 type PairingRow = {
@@ -830,7 +831,55 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   /** Worker-internal cloud RPCs. Never expose through HTTP, client or app dispatch. */
   listCloudAppTools() {
-    return this.requireApps().cloudTools();
+    const connectedOnly = Boolean(this.mcpfs()?.isConnected());
+    return this.requireApps().cloudTools(connectedOnly ? { connectedOnly: true } : undefined);
+  }
+
+  /** Worker-internal cloud mcpfs RPCs (RFD0104). */
+  listCloudMcpfsServers(): McpfsServersResponse {
+    return this.requireMcpfs().cloudServers();
+  }
+
+  searchCloudMcpfsTools(query: McpfsSearchQuery): McpfsSearchResult {
+    return this.requireMcpfs().searchCloudTools(query);
+  }
+
+  async callCloudMcpfsTool(input: McpfsCallRequest): Promise<unknown> {
+    return this.requireMcpfs().callCloudTool(input, () => this.cloudToolSource(input));
+  }
+
+  cancelCloudMcpfsTool(callId: string): void {
+    this.mcpfs()?.cancelCloudTool(callId);
+  }
+
+  // ─── First-class mcpfs on the web (RFD0104) ────────────────────
+
+  getMcpfs(): McpfsStatus {
+    return this.requireMcpfs().status();
+  }
+
+  async connectMcpfs(url: string): Promise<{ status: McpfsStatus; signInUrl: string | null }> {
+    return this.requireMcpfs().connect(url);
+  }
+
+  async reconnectMcpfs(): Promise<{ status: McpfsStatus; signInUrl: string }> {
+    return this.requireMcpfs().reconnect();
+  }
+
+  async syncMcpfs(): Promise<McpfsStatus> {
+    return this.requireMcpfs().sync();
+  }
+
+  disconnectMcpfs(): McpfsStatus {
+    return this.requireMcpfs().disconnect();
+  }
+
+  async openMcpfsFlow(nonce: string): Promise<McpfsOpenedFlow | null> {
+    return this.requireMcpfs().openFlow(nonce);
+  }
+
+  async completeMcpfsFlow(nonce: string, code: string): Promise<{ ok: true } | { error: string }> {
+    return this.requireMcpfs().completeFlow(nonce, code);
   }
 
   async callCloudAppTool(input: {
@@ -937,6 +986,41 @@ export class AxoAccountManager extends DurableObject<Env> {
     return apps;
   }
 
+  private callLogState: CallLog | null = null;
+
+  private callLog(): CallLog | null {
+    if (this.callLogState) return this.callLogState;
+    const accountId = this.accountId();
+    const keys = Keyring.parse(this.env as KeyEnvironment);
+    if (!accountId || !keys) return null;
+    this.callLogState = new CallLog(this.ctx.storage.sql, keys, accountId);
+    return this.callLogState;
+  }
+
+  private mcpfsState: McpfsConnection | null = null;
+
+  private mcpfs(): McpfsConnection | null {
+    if (this.mcpfsState) return this.mcpfsState;
+    const accountId = this.accountId();
+    const keys = Keyring.parse(this.env as KeyEnvironment);
+    if (!accountId || !keys) return null;
+    this.mcpfsState = new McpfsConnection({
+      sql: this.ctx.storage.sql,
+      keys,
+      accountId,
+      fetcher: (input, init) => fetch(input, init),
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+      log: this.callLog() ?? undefined,
+    });
+    return this.mcpfsState;
+  }
+
+  private requireMcpfs(): McpfsConnection {
+    const connection = this.mcpfs();
+    if (!connection) throw new Error("mcpfs is unavailable for this account");
+    return connection;
+  }
+
   private appsState: AccountApps | null = null;
 
   private apps(): AccountApps | null {
@@ -961,6 +1045,7 @@ export class AxoAccountManager extends DurableObject<Env> {
       linked: (_app, device) => this.ctx.exports.AxoWhatsAppDO.getByName(`${accountId}:${device}`) as unknown as LinkedDevice,
       assets: accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, accountId),
       notify: (from, input) => this.ctx.exports.AxoPushRegistry.getByName("sandbox-v1").notify({ accountId, ...from }, input),
+      log: this.callLog() ?? undefined,
     });
   }
 

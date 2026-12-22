@@ -101,6 +101,8 @@ export type AppsDeps = {
   /** The account's assets (RFD0030): `codemode.assets`, and where app tools save files they fetch. */
   assets?: AccountAssets;
   notify?: (from: { hostId: string; sessionId: string }, input: z.infer<typeof notifyInputSchema>) => Promise<{ id: string; queued: true }>;
+  /** Optional shared tamper-evident call log so AccountApps and McpfsConnection serialize onto one hash chain. */
+  log?: CallLog;
 };
 
 /** Extra time a `bash` call waits beyond the command's own timeout, for the round trip. */
@@ -150,7 +152,7 @@ export class AccountApps {
   readonly apps: BuiltinApps;
 
   constructor(private readonly deps: AppsDeps) {
-    this.log = new CallLog(deps.sql, deps.keys, deps.accountId);
+    this.log = deps.log ?? new CallLog(deps.sql, deps.keys, deps.accountId);
     this.thirdParty = new ThirdPartyApps({
       sql: deps.sql, keys: deps.keys, accountId: deps.accountId, fetcher: deps.fetcher, waitUntil: deps.waitUntil,
     });
@@ -329,17 +331,17 @@ export class AccountApps {
   }
 
   /** Every tool a script can reach, as `codemode.tools()` shows them. */
-  tools(): ToolDefinition[] {
+  tools(options?: { connectedOnly?: boolean }): ToolDefinition[] {
     return [...(this.deps.notify ? [{ service: "notify", name: "send", title: "Notify the person", call: "codemode.notify",
       description: "Send a concise, bottom-line-first update to this account. Title: the result or decision. Message: one short sentence with the next action, at most 140 characters. No preamble, audit narrative, or repeated context. Opens the originating conversation when tapped. Never approval or an answer. Do not include secrets. Rich lock-screen text depends on the person’s preview preference. Returns queued, not delivery. Use a stable UUID idempotencyKey to reconcile uncertain calls; never retry blindly. At most six new updates per minute and 1,000 retained for seven days.",
       inputSchema: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 48 },
         message: { type: "string", minLength: 1, maxLength: 140 }, idempotencyKey: { type: "string", format: "uuid" } },
-        required: ["title", "message"], additionalProperties: false } }] : []), ...this.hostTools(), ...this.aiTools(), ...(this.deps.assets ? assetToolDefinitions() : []), ...this.thirdParty.tools(), ...this.apps.tools()];
+        required: ["title", "message"], additionalProperties: false } }] : []), ...this.hostTools(), ...this.aiTools(), ...(this.deps.assets ? assetToolDefinitions() : []), ...this.thirdParty.tools(), ...this.apps.tools(options)];
   }
 
   /** Worker-internal cloud surface: no script execution, local bash, host filesystem or local AI. */
-  cloudTools(): ToolDefinition[] {
-    return this.tools().filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE
+  cloudTools(options?: { connectedOnly?: boolean }): ToolDefinition[] {
+    return this.tools(options).filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE
       || BuiltinApps.appOf(tool.service) !== null || this.thirdParty.has(tool.service));
   }
 

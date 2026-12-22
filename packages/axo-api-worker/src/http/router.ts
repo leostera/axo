@@ -13,6 +13,7 @@ import { readWidget } from "../assets/widgets";
 import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { completeConnectionSignIn, serveApps, startConnectionSignIn, type AppsRoute } from "./apps";
+import { completeMcpfsSignIn, serveMcpfs, startMcpfsSignIn, type McpfsRoute } from "./mcpfs";
 import { serveCloudProviders } from "./cloud-providers";
 import {
   exchangeOAuthToken,
@@ -267,6 +268,38 @@ app.all("/api/v1/account/shares/:share/delete", context =>
 
 app.all("/api/v1/account/providers", context =>
   serveCloudProviders(context.req.raw, context.env, authExports(context.executionCtx.exports), { exports: context.executionCtx.exports }),
+);
+
+// First-class account mcpfs integration (RFD0104): single connection + dedicated OAuth 2.1 flow.
+const mcpfsRoute = (route: McpfsRoute) => (context: Context<Api>) =>
+  serveMcpfs(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+    route,
+  );
+app.get("/api/v1/account/mcpfs", mcpfsRoute("status"));
+app.get("/api/v1/account/mcpfs/servers", mcpfsRoute("servers"));
+app.post("/api/v1/account/mcpfs/connect", mcpfsRoute("connect"));
+app.post("/api/v1/account/mcpfs/reconnect", mcpfsRoute("reconnect"));
+app.post("/api/v1/account/mcpfs/sync", mcpfsRoute("sync"));
+app.post("/api/v1/account/mcpfs/disconnect", mcpfsRoute("disconnect"));
+app.all("/api/v1/account/mcpfs/oauth/start", context =>
+  startMcpfsSignIn(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+  ),
+);
+app.all("/api/v1/account/mcpfs/oauth/callback", context =>
+  completeMcpfsSignIn(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    context.executionCtx as ExecutionContext,
+  ),
 );
 
 // Apps (RFD0016): the Apps page, and the browser side of a third-party sign-in.

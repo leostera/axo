@@ -27,6 +27,8 @@ export type Discovery = {
   scopes: string[];
   /** The authorization server's client authentication methods, when it lists them; absent in discoveries stored before. */
   authMethods?: string[];
+  /** The authorization server's advertised grant types (RFC 8414), when listed. */
+  grantTypesSupported?: string[];
 };
 
 export type Client = { clientId: string; clientSecret: string | null };
@@ -57,26 +59,53 @@ export async function discover(serverUrl: string, wwwAuthenticate: string | null
     registrationEndpoint: server.registration_endpoint ?? null,
     scopes: info.resourceMetadata?.scopes_supported ?? [],
     ...(server.token_endpoint_auth_methods_supported ? { authMethods: server.token_endpoint_auth_methods_supported } : {}),
+    ...(server.grant_types_supported ? { grantTypesSupported: server.grant_types_supported } : {}),
   };
+}
+
+/**
+ * Intersects Axo's desired grant types with what the authorization server advertises.
+ * Servers like mcpfs advertise `["authorization_code"]` only and reject `"refresh_token"`.
+ */
+export function registrationGrantTypes(discovery: Pick<Discovery, "grantTypesSupported">): string[] {
+  const advertised = discovery.grantTypesSupported;
+  if (!advertised?.length) return ["authorization_code", "refresh_token"];
+  const supported = ["authorization_code", "refresh_token"].filter((grant) => advertised.includes(grant));
+  return supported.length ? supported : ["authorization_code"];
 }
 
 /** Registers Axo as a public client with the one callback it ever uses. */
 export async function register(discovery: Discovery, fetcher: typeof fetch = fetch): Promise<Client> {
   if (!discovery.registrationEndpoint) throw new OAuthError("the server does not register clients itself; enter a client ID on the Apps page");
-  try {
+  const requested = registrationGrantTypes(discovery);
+  const attempt = async (grantTypes: string[]): Promise<Client> => {
     const client = await registerClient(issuerOf(discovery), {
       metadata: metadataOf(discovery),
       clientMetadata: {
         client_name: "Axo",
         redirect_uris: [CALLBACK_URL],
-        grant_types: ["authorization_code", "refresh_token"],
+        grant_types: grantTypes,
         response_types: ["code"],
         token_endpoint_auth_method: "none",
       },
       fetchFn: timed(fetcher),
     });
     return { clientId: client.client_id, clientSecret: client.client_secret ?? null };
+  };
+  try {
+    return await attempt(requested);
   } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    const shouldFallback = !discovery.grantTypesSupported?.length
+      && requested.includes("refresh_token")
+      && /invalid_client_metadata|grant_type|refresh_token/i.test(text);
+    if (shouldFallback) {
+      try {
+        return await attempt(["authorization_code"]);
+      } catch (retryError) {
+        throw new OAuthError(`client registration failed: ${message(retryError)}`);
+      }
+    }
     throw new OAuthError(`client registration failed: ${message(error)}`);
   }
 }
@@ -151,6 +180,7 @@ function metadataOf(discovery: Discovery): AuthorizationServerMetadata {
     response_types_supported: ["code"],
     ...(discovery.registrationEndpoint ? { registration_endpoint: discovery.registrationEndpoint } : {}),
     ...(discovery.authMethods ? { token_endpoint_auth_methods_supported: discovery.authMethods } : {}),
+    ...(discovery.grantTypesSupported ? { grant_types_supported: discovery.grantTypesSupported } : {}),
   };
 }
 

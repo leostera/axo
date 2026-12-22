@@ -1,12 +1,16 @@
-import type { ToolDefinition } from "@axo/protocol";
+import type { McpfsServersResponse, ToolDefinition } from "@axo/protocol";
 import type { CloudToolDefinition } from "./providers";
 
 export const CLOUD_TOOL_TIMEOUT_MS = 30_000;
+export const CLOUD_MCPFS_TIMEOUT_MS = 120_000;
 export const CLOUD_TOOL_DISCOVERY_TIMEOUT_MS = 3_000;
 export const CLOUD_TOOL_OUTPUT_BYTES = 64 * 1024;
 
 // Provider names are opaque dispatch keys, never parsed back into an app or host.
-type Route = { kind: "fleet"; name: string } | { kind: "app"; service: string; name: string };
+type Route =
+  | { kind: "fleet"; name: string }
+  | { kind: "mcpfs"; name: "mcpfs_servers" | "mcpfs_search" | "mcpfs_call" }
+  | { kind: "app"; service: string; name: string };
 export type CloudToolsOptions = {
   accountId: string;
   sessionId: string;
@@ -44,6 +48,27 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     add(definition.name, definition, { kind: "fleet", name: definition.name });
 
   const account = () => (options.exports.AxoAccountManager ?? options.exports.AxoAccountDirectory).getByName(options.accountId);
+  // First-class account mcpfs integration (RFD0104): expose direct mcpfs tools when connected.
+  let mcpfsConnected = false;
+  try {
+    const manager = account();
+    if (typeof manager.listCloudMcpfsServers === "function") {
+      const mcpfs = await withCloudToolDeadline(
+        options.signal,
+        CLOUD_TOOL_DISCOVERY_TIMEOUT_MS,
+        async () => manager.listCloudMcpfsServers() as Promise<McpfsServersResponse>,
+      );
+      mcpfsConnected = Boolean(mcpfs?.connected);
+    }
+  } catch {
+    options.signal.throwIfAborted();
+  }
+  if (mcpfsConnected) {
+    for (const definition of MCPFS_CLOUD_TOOLS) {
+      add(definition.name, definition, { kind: "mcpfs", name: definition.name as "mcpfs_servers" | "mcpfs_search" | "mcpfs_call" });
+    }
+  }
+
   // An unavailable app directory must not take the entire account/fleet surface down.
   let appTools: ToolDefinition[] = [];
   try {
@@ -61,9 +86,10 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
 
   const appDefinitions = definitions.filter(definition => routes.get(definition.name)?.kind === "app");
   // Keep every route executable, but avoid sending a large account catalog as provider functions.
+  // First-class mcpfs tools stay directly advertised alongside Fleet tools.
   const discovery = definitions.length > 120;
   const advertised = discovery
-    ? [...definitions.filter(definition => routes.get(definition.name)?.kind === "fleet"), ...APP_DISCOVERY_TOOLS]
+    ? [...definitions.filter(definition => routes.get(definition.name)?.kind !== "app"), ...APP_DISCOVERY_TOOLS]
     : definitions;
 
   return {
@@ -89,6 +115,10 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
         }
         if (!route) return output({ error: "Unknown cloud tool" });
         const boundRoute = route;
+        if (boundRoute.kind === "mcpfs") {
+          const result = await dispatchMcpfsTool(boundRoute.name, args, options, account);
+          return output(result);
+        }
         const timeoutMs = boundRoute.kind === "fleet" ? options.fleet.timeoutMs(boundRoute.name, args) : CLOUD_TOOL_TIMEOUT_MS;
         const result = await withCloudToolDeadline(options.signal, timeoutMs, async signal => {
           if (boundRoute.kind === "fleet") return options.fleet.call(boundRoute.name, args, signal);
@@ -115,6 +145,121 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
       }
     },
   };
+}
+
+const MCPFS_CLOUD_TOOLS: CloudToolDefinition[] = [
+  {
+    name: "mcpfs_servers",
+    description: "List the account's connected mcpfs endpoint, dashboard URL, sync freshness, and every upstream MCP server ({ name, state, toolCount, description?, authUrl?, nativeInAxoCloud? }).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mcpfs_search",
+    description: "Search external MCP tools indexed in the account's mcpfs server by optional server name and keyword query (empty string lists all external tools). Excludes the self-mounted Axo Fleet server by default unless server: \"axo\" is passed. Returns up to 10 exact { server, tool, title, description, inputSchema } entries plus total and nextOffset.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", minLength: 1, maxLength: 128 },
+        query: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 10 },
+        offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mcpfs_call",
+    description: "Invoke an external tool on the account's connected mcpfs server. Pass server, tool, arguments (a JSON object matching the tool's inputSchema), and optional timeoutMs (1000..120000, default 120000).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", minLength: 1, maxLength: 128 },
+        tool: { type: "string", minLength: 1, maxLength: 256 },
+        arguments: { type: "object" },
+        timeoutMs: { type: "integer", minimum: 1000, maximum: CLOUD_MCPFS_TIMEOUT_MS },
+      },
+      required: ["server", "tool", "arguments"],
+      additionalProperties: false,
+    },
+  },
+];
+
+async function dispatchMcpfsTool(
+  name: "mcpfs_servers" | "mcpfs_search" | "mcpfs_call",
+  args: Record<string, unknown>,
+  options: CloudToolsOptions,
+  account: () => any,
+): Promise<unknown> {
+  if (name === "mcpfs_servers") {
+    if (Object.keys(args).length > 0) throw new Error("Unknown mcpfs_servers argument");
+    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () => account().listCloudMcpfsServers());
+  }
+  if (name === "mcpfs_search") {
+    if (Object.keys(args).some((key) => !["server", "query", "limit", "offset"].includes(key))) {
+      throw new Error("Unknown mcpfs_search argument");
+    }
+    if (typeof args.query !== "string") throw new Error("query must be a string");
+    if (args.server !== undefined && (typeof args.server !== "string" || !args.server.trim() || args.server.length > 128)) {
+      throw new Error("server must be a non-empty string up to 128 characters");
+    }
+    if (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 10)) {
+      throw new Error("limit must be an integer from 1 to 10");
+    }
+    if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isSafeInteger(args.offset) || args.offset < 0)) {
+      throw new Error("offset must be a nonnegative safe integer");
+    }
+    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
+      account().searchCloudMcpfsTools({
+        ...(typeof args.server === "string" ? { server: args.server } : {}),
+        query: args.query as string,
+        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+        ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
+      }),
+    );
+  }
+  if (Object.keys(args).some((key) => !["server", "tool", "arguments", "timeoutMs"].includes(key))) {
+    throw new Error("Unknown mcpfs_call argument");
+  }
+  if (typeof args.server !== "string" || !args.server.trim() || args.server.length > 128) {
+    throw new Error("server must be a non-empty string up to 128 characters");
+  }
+  if (typeof args.tool !== "string" || !args.tool.trim() || args.tool.length > 256) {
+    throw new Error("tool must be a non-empty string up to 256 characters");
+  }
+  if (!args.arguments || typeof args.arguments !== "object" || Array.isArray(args.arguments)) {
+    throw new Error("arguments must be a JSON object");
+  }
+  const timeoutMs = args.timeoutMs === undefined ? CLOUD_MCPFS_TIMEOUT_MS : args.timeoutMs;
+  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > CLOUD_MCPFS_TIMEOUT_MS) {
+    throw new Error(`timeoutMs must be an integer between 1000 and ${CLOUD_MCPFS_TIMEOUT_MS}`);
+  }
+  return withCloudToolDeadline(options.signal, timeoutMs, async (signal) => {
+    signal.throwIfAborted();
+    const manager = account();
+    const callId = crypto.randomUUID();
+    const cancel = () => {
+      void Promise.resolve().then(() => account().cancelCloudMcpfsTool(callId)).catch(() => undefined);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await manager.callCloudMcpfsTool({
+        hostId: options.hostId,
+        sessionId: options.sessionId,
+        callId,
+        server: args.server as string,
+        tool: args.tool as string,
+        args: args.arguments as Record<string, unknown>,
+        timeoutMs,
+      });
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  });
 }
 
 const APP_DISCOVERY_TOOLS: CloudToolDefinition[] = [

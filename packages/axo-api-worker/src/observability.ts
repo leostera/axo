@@ -39,6 +39,10 @@ type ApiEvent =
   | { event: "host_call"; outcome: "result" | "error" | "offline" | "disconnected" | "timeout" }
   /** One `axo.apps.*` call the account answered; `outcome` is "result" or the error code. */
   | { event: "apps_call"; method: string; outcome: string; durationMs: number }
+  /** Account-level mcpfs OAuth, sync, and cloud tool invocations (RFD0104). */
+  | { event: "mcpfs_oauth"; stage: "connect" | "reconnect" | "callback" | "refresh"; outcome: "ok" | "needs_sign_in" | "refused" | "error" }
+  | { event: "mcpfs_sync"; outcome: "ok" | "needs_sign_in" | "error"; servers?: number; tools?: number; durationMs: number }
+  | { event: "mcpfs_call"; outcome: "ok" | "tool_error" | "auth_required" | "unknown" | "error"; durationMs: number; timeoutMs: number }
   /** OTP supervision lifecycle signal dispatched from a worker agent to a supervisor agent. */
   | { event: "supervision_signal"; kind: "completed" | "blocked" | "failed"; outcome: "delivered" | "queued" | "offline" | "error" };
 

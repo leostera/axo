@@ -33,3 +33,4 @@ export * from "./projects.ts";
 export * from "./assistant.ts";
 export * from "./session-context.ts";
 export * from "./cloud-providers.ts";
+export * from "./mcpfs.ts";

@@ -262,11 +262,12 @@ export class BuiltinApps {
     return this.rows(app).map((row) => ({ account: row.account, state: row.grant_sealed ? "ready" : "needsSignIn", lastError: row.last_error }));
   }
 
-  /** The tools of every app that is set up, signed in or not: a call explains how to sign in. */
-  tools(): ToolDefinition[] {
+  /** The tools of every app that is set up; when `connectedOnly` is true, omits apps with zero signed-in accounts. */
+  tools(options?: { connectedOnly?: boolean }): ToolDefinition[] {
     return this.available().flatMap((app) => {
       const definition = APP_DEFINITIONS[app];
       const accounts = definition.signIn === "mac" ? this.macs() : this.rows(app).filter((r) => r.grant_sealed).map((r) => r.account);
+      if (options?.connectedOnly && accounts.length === 0) return [];
       const signedIn = definition.signIn === "mac"
         ? ` The account is the Mac to run it on: ${accounts.join(", ") || "none is paired yet"}.`
         : accounts.length
