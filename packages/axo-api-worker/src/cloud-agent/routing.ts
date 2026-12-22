@@ -42,11 +42,19 @@ export function cloudRouteChain(snapshot: CloudProvidersSnapshot, selected: { pr
   }).map(target => ({ ...target, thinking: target.thinking ?? policy.thinking ?? cloudThinking(thinking) ?? "off" }));
 }
 
-export function targetUnavailable(snapshot: CloudProvidersSnapshot, target: CloudRouteTarget, now = Date.now()): string | null {
+export function targetUnavailable(
+  snapshot: CloudProvidersSnapshot,
+  target: CloudRouteTarget,
+  now = Date.now(),
+  options: { allowEmptyCatalog?: boolean } = {},
+): string | null {
   const account = snapshot.providers.find(p => p.id === target.provider)?.accounts.find(a => a.accountId === target.accountId);
   if (!account?.connected) return "account disconnected or missing";
-  if (!account.models.some(model => model.id === target.model)) return "model unavailable";
   if (snapshot.cooldowns.some(c => c.targetKey === cloudTargetKey(target) && c.expiresAt > now)) return "cooldown active";
+  if (!account.models.some(model => model.id === target.model)) {
+    if (options.allowEmptyCatalog && account.models.length === 0) return null;
+    return "model unavailable";
+  }
   return null;
 }
 
@@ -74,8 +82,13 @@ export class CloudRunRouter {
   private index = 0;
   private sticky = false;
   private readonly attempts: RouteAttempt[] = [];
-  constructor(private readonly targets: CloudRouteTarget[], private readonly account: CloudRoutingAccount,
-    private readonly snapshot: () => Promise<CloudProvidersSnapshot>, private readonly signal: AbortSignal) {}
+  constructor(
+    private readonly targets: CloudRouteTarget[],
+    private readonly account: CloudRoutingAccount,
+    private readonly snapshot: () => Promise<CloudProvidersSnapshot>,
+    private readonly signal: AbortSignal,
+    private readonly options: { pinned?: boolean } = {},
+  ) {}
 
   async complete(dispatch: (target: CloudRouteTarget, resolved: ResolvedCloudProvider) => Promise<CloudAssistantMessage>,
     onDispatch: (target: CloudRouteTarget) => void = () => {}): Promise<CloudAssistantMessage> {
@@ -87,7 +100,11 @@ export class CloudRunRouter {
       if (!this.sticky) {
         const snapshot = await this.snapshot();
         this.signal.throwIfAborted();
-        const unavailable = targetUnavailable(snapshot, target);
+        // When a user explicitly pinned this target and its catalog transiently failed empty,
+        // still attempt the connected account instead of hard-failing before dispatch.
+        const unavailable = targetUnavailable(snapshot, target, Date.now(), {
+          allowEmptyCatalog: Boolean(this.options.pinned) && this.index === 0,
+        });
         if (unavailable) { this.skip(target, unavailable); continue; }
       }
       let failure: CloudRouteFailure;

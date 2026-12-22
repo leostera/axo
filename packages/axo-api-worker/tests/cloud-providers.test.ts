@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cloudProvidersSnapshotSchema, type CloudProviderLogin, type CloudProvidersSnapshot } from "@axo/protocol";
-import { CloudProviders } from "../src/cloud-providers";
+import { CATALOG_TIMEOUT_MS, CloudProviders } from "../src/cloud-providers";
 import { BuiltinApps } from "../src/apps/builtin";
 import { Keyring } from "../src/auth/keys";
 import { FakeOpenAI } from "./fake-openai";
 import { sqlStorage } from "./sql-storage";
 
-function fixture() {
+function fixture(extraDeps: { catalogTimeoutMs?: number } = {}) {
   const sql = sqlStorage();
   const keys = Keyring.legacy("test-cloud-secret-at-least-thirty-two-bytes");
   const accountId = crypto.randomUUID();
@@ -23,7 +23,7 @@ function fixture() {
     return answer;
   }) as typeof fetch;
   const background: Promise<unknown>[] = [];
-  const deps = { sql, keys, accountId, fetcher, now: () => now, waitUntil: (p: Promise<unknown>) => { background.push(p); } };
+  const deps = { sql, keys, accountId, fetcher, now: () => now, waitUntil: (p: Promise<unknown>) => { background.push(p); }, ...extraDeps };
   const apps = new BuiltinApps(deps);
   const providers = new CloudProviders(deps);
   const tick = (ms: number) => { now += ms; };
@@ -585,24 +585,170 @@ test("reconnecting OpenAI during an in-flight catalog request cannot return or c
   assert.equal(entry(await f.providers.snapshot()).models[0]?.id, "new-owned-model");
 });
 
-test("all four stalled providers run in parallel under one three-second deadline, including non-cooperative fetches", async () => {
-  const f = fixture();
+test("all four stalled providers run in parallel under one bounded deadline, including non-cooperative fetches", async () => {
+  assert.equal(CATALOG_TIMEOUT_MS, 8_000);
+  const f = fixture({ catalogTimeoutMs: 250 });
   f.handle(async request => json(request.url.includes("googleapis") ? { models: [] } : { data: [] }));
   for (const provider of ["openai", "anthropic", "xai", "google"] as const) await f.providers.request({ op: "connectApiKey", provider, apiKey: "deadline-key" });
   f.tick(300_000);
   const started: Request[] = [];
   f.handle(async request => { started.push(request); return new Promise<Response>(() => {}); });
-  const keepAlive = setTimeout(() => {}, 4500);
+  const keepAlive = setTimeout(() => {}, 1000);
   const start = Date.now();
   try {
     const pending = f.providers.snapshot();
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(started.length, 4, "one slow provider must not serialize the other requests");
     const snapshot = await pending;
-    assert.ok(Date.now() - start < 4000, "total catalog wait is bounded, not 4 x 3s");
+    assert.ok(Date.now() - start < 750, "total catalog wait is bounded, not 4 x timeout");
     assert.ok(snapshot.providers.every(p => p.connected && p.models.length === 0));
     assert.ok(started.every(r => r.signal.aborted));
+    for (const provider of snapshot.providers) {
+      assert.equal(f.providers.catalogDiagnostic(provider.accounts[0]!.accountId), "timeout");
+    }
   } finally { clearTimeout(keepAlive); }
+});
+
+test("OAuth token refresh is decoupled from the catalog fetch deadline", async () => {
+  const f = fixture({ catalogTimeoutMs: 180 });
+  f.openai.tokenLifetime = 3600;
+  f.openai.modelCatalog = liveCodex;
+  await f.login();
+  f.tick(59 * 60_000);
+  f.handle(async request => {
+    if (new URL(request.url).pathname === "/oauth/token") {
+      // Deliberately slower than catalogTimeoutMs (180ms) to prove refresh does not starve catalog fetch.
+      await new Promise(resolve => setTimeout(resolve, 260));
+      return (await f.openai.handle(request)) ?? null;
+    }
+    return null;
+  });
+  const snapshot = await f.providers.snapshot();
+  assert.equal(entry(snapshot).connected, true);
+  assert.deepEqual(entry(snapshot).models, [{ id: "gpt-6.3-astra", label: "GPT 6.3 Astra" }, { id: "gpt-6.2-astra", label: "GPT 6.2 Astra" }]);
+  assert.equal(f.providers.catalogDiagnostic(entry(snapshot).accounts[0]!.accountId), null);
+});
+
+test("OAuth catalog HTTP 401 retries ONCE after a forced token refresh without looping or leaking secrets", async () => {
+  const f = fixture({ catalogTimeoutMs: 1000 });
+  f.openai.tokenLifetime = 3600;
+  f.openai.modelCatalog = liveCodex;
+  await f.login();
+  // Token still looks fresh (only 10 min elapsed), but upstream revoked the access token early.
+  f.tick(10 * 60_000);
+  const accountId = entry(await f.providers.snapshot()).accounts[0]!.accountId;
+  // Advance past catalog TTL (still well before token expiry margin).
+  f.tick(5 * 60_000);
+  let catalogAttempts = 0;
+  let refreshCalls = 0;
+  f.handle(async request => {
+    if (new URL(request.url).pathname === "/oauth/token") {
+      refreshCalls++;
+      return (await f.openai.handle(request)) ?? null;
+    }
+    if (request.url.includes("/codex/models")) {
+      catalogAttempts++;
+      if (catalogAttempts === 1) return json({ error: "early-revoked-secret-token" }, 401);
+      return json({ models: [{ slug: "gpt-6.1-sol", display_name: "GPT 6.1 Sol" }] });
+    }
+    return null;
+  });
+  const recovered = await f.providers.snapshot();
+  assert.equal(refreshCalls, 1);
+  assert.equal(catalogAttempts, 2);
+  assert.equal(entry(recovered).connected, true);
+  assert.deepEqual(entry(recovered).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+  assert.equal(f.providers.catalogDiagnostic(accountId), null);
+
+  // If the retried catalog ALSO returns 401, stop after ONE retry and expose safe diagnostic only.
+  f.tick(5 * 60_000);
+  catalogAttempts = 0;
+  refreshCalls = 0;
+  f.handle(async request => {
+    if (new URL(request.url).pathname === "/oauth/token") {
+      refreshCalls++;
+      return (await f.openai.handle(request)) ?? null;
+    }
+    if (request.url.includes("/codex/models")) {
+      catalogAttempts++;
+      return json({ error: "upstream-secret-body" }, 401);
+    }
+    return null;
+  });
+  const still401 = await f.providers.snapshot();
+  assert.equal(refreshCalls, 1, "must retry forced refresh at most once");
+  assert.equal(catalogAttempts, 2, "must retry catalog fetch at most once");
+  assert.equal(entry(still401).connected, true);
+  assert.deepEqual(entry(still401).models, []);
+  assert.equal(f.providers.catalogDiagnostic(accountId), "HTTP 401");
+  assert.equal(JSON.stringify(still401).includes("upstream-secret-body"), false);
+});
+
+test("transient catalog failures serve last-known-good models in memory and across restart without leaking across reconnect", async () => {
+  const f = fixture({ catalogTimeoutMs: 120 });
+  f.openai.modelCatalog = { models: [{ slug: "gpt-6.1-sol", display_name: "GPT 6.1 Sol" }] };
+  await f.login();
+  const initial = await f.providers.snapshot();
+  const accountId = entry(initial).accounts[0]!.accountId;
+  assert.deepEqual(entry(initial).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+
+  for (const failure of [
+    () => json({ error: "upstream-503-secret" }, 503),
+    () => json({ error: "upstream-429-secret" }, 429),
+    () => { throw new Error("ECONNRESET secret-token"); },
+    () => new Promise<Response>(() => {}),
+  ]) {
+    f.tick(300_000);
+    f.handle(async request => request.url.includes("/codex/models") ? failure() : null);
+    const snap = await f.providers.snapshot();
+    assert.equal(entry(snap).connected, true);
+    assert.deepEqual(entry(snap).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+    assert.equal(f.providers.catalogDiagnostic(accountId), null);
+  }
+
+  // Cold Durable Object restart with empty in-memory cache still falls back to persisted last_catalog_json on transient error.
+  const restarted = new CloudProviders(f.deps);
+  f.handle(async request => request.url.includes("/codex/models") ? json({ error: "cold-start-502" }, 502) : null);
+  const coldFallback = await restarted.snapshot();
+  assert.equal(entry(coldFallback).connected, true);
+  assert.deepEqual(entry(coldFallback).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+
+  // Stale fallback is not cached for 5 minutes: the next healthy catalog immediately replaces it.
+  f.handle(async request => request.url.includes("/codex/models") ? json({ models: [{ slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol" }] }) : null);
+  assert.deepEqual(entry(await restarted.snapshot()).models, [{ id: "gpt-6.2-sol", label: "GPT 6.2 Sol" }]);
+
+  // Disconnect + reconnect must never inherit prior last_catalog_json.
+  await restarted.request({ op: "disconnect", provider: "openai", accountId });
+  f.handle(async () => json({ error: "transient-on-brand-new-account" }, 503));
+  const brandNew = await restarted.request({ op: "connectApiKey", provider: "openai", apiKey: "brand-new-secret-key" }) as CloudProvidersSnapshot;
+  assert.equal(entry(brandNew).connected, true);
+  assert.deepEqual(entry(brandNew).models, []);
+  const newAccountId = entry(brandNew).accounts[0]!.accountId;
+  assert.equal(restarted.catalogDiagnostic(newAccountId), "HTTP 503");
+});
+
+test("failed catalogs with no fallback expose safe non-secret diagnostics and clear on recovery", async () => {
+  const f = fixture({ catalogTimeoutMs: 120 });
+  const cases: Array<[string, () => Promise<Response> | Response]> = [
+    ["HTTP 401", () => json({ error: "secret-401-body" }, 401)],
+    ["HTTP 503", () => json({ error: "secret-503-body" }, 503)],
+    ["unavailable", () => { throw new Error("network secret-token"); }],
+    ["timeout", () => new Promise<Response>(() => {})],
+    ["invalid catalog", () => new Response("not-json secret-body")],
+  ];
+  for (const [expected, responder] of cases) {
+    f.handle(async () => responder());
+    const snap = await f.providers.request({ op: "connectApiKey", provider: "xai", apiKey: `diag-secret-${expected.replace(/\s+/g, "-")}` }) as CloudProvidersSnapshot;
+    const accountId = entry(snap, "xai").accounts.at(-1)!.accountId;
+    assert.equal(f.providers.catalogDiagnostic(accountId), expected);
+    assert.equal(JSON.stringify(snap).includes("secret"), false);
+  }
+  f.handle(async () => json({ data: [{ id: "grok-recovered" }] }));
+  const recovered = await f.providers.snapshot();
+  for (const account of entry(recovered, "xai").accounts) {
+    assert.equal(f.providers.catalogDiagnostic(account.accountId), null);
+    assert.deepEqual(account.models, [{ id: "grok-recovered", label: "grok-recovered" }]);
+  }
 });
 
 test("a saved provider disconnected during another provider's final async validation cannot escape in the aggregate snapshot", async () => {

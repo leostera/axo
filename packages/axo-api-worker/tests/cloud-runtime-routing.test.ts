@@ -300,3 +300,21 @@ test("stopping a live stream does not cool or try another account", async t => {
   assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "aborted");
   assert.doesNotMatch(JSON.stringify(f.progress), /partial/);
 });
+
+test("pinned cloud session still completes when connected account catalog transiently fails empty", async t => {
+  const f = fixture();
+  f.snapshot.defaultSelection = { mode: "pinned", ...primary };
+  f.snapshot.fallbackPolicy.enabled = false;
+  const session = await f.runtime.create();
+  f.snapshot.providers[0]!.accounts[0]!.models = [];
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    requests.push(new Headers(init.headers).get("authorization")!);
+    return sse(text("Still works", true) + done);
+  });
+  await f.runtime.prompt(session.sessionId, "Hello despite empty catalog");
+  await f.flush();
+  assert.deepEqual(requests, [`Bearer ${primary.accountId}`]);
+  assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "stop");
+  assert.equal(assistants(f, session.sessionId).at(-1).content[0].text, "Still works");
+});

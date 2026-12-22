@@ -209,3 +209,47 @@ test("status extraction cannot reflect messages, headers, malformed codes or thr
     assert.deepEqual(safeCloudFailure(error), { reason: "provider completion failed" });
   assert.deepEqual(safeCloudFailure({ status: 401, message: "secret" }), { reason: "provider HTTP 401", statusCode: 401 });
 });
+
+test("explicitly pinned target is still attempted when connected account has transiently empty catalog", async () => {
+  const f = fixture();
+  const pinnedTarget = targets[2]!;
+  f.state.providers[2]!.accounts[0]!.models = [];
+  const chain = cloudRouteChain(f.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
+  const router = new CloudRunRouter(chain, f.account, async () => f.state, f.controller.signal, { pinned: true });
+  const result = await router.complete(async () => message());
+  assert.equal(result.accountId, pinnedTarget.accountId);
+  assert.equal(result.model, pinnedTarget.model);
+  assert.deepEqual(f.resolved, [cloudTargetKey(pinnedTarget)]);
+  assert.equal(f.cooled.length, 0);
+});
+
+test("explicitly pinned target still honors cooldowns, disconnection, non-empty catalog mismatch and fallback on error", async () => {
+  // Non-empty catalog that excludes the pinned model still skips as model unavailable.
+  const f1 = fixture();
+  const pinnedTarget = targets[2]!;
+  f1.state.providers[2]!.accounts[0]!.models = [{ id: "different-model", label: "Different" }];
+  const chain1 = cloudRouteChain(f1.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
+  const result1 = await new CloudRunRouter(chain1, f1.account, async () => f1.state, f1.controller.signal, { pinned: true }).complete(async () => message());
+  assert.notEqual(result1.accountId, pinnedTarget.accountId);
+  assert.equal(f1.resolved.includes(cloudTargetKey(pinnedTarget)), false);
+
+  // Cooldown takes precedence even when catalog is empty.
+  const f2 = fixture();
+  f2.state.providers[2]!.accounts[0]!.models = [];
+  f2.state.cooldowns.push({ targetKey: cloudTargetKey(pinnedTarget), reason: "provider HTTP 429", statusCode: 429, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  const chain2 = cloudRouteChain(f2.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
+  const result2 = await new CloudRunRouter(chain2, f2.account, async () => f2.state, f2.controller.signal, { pinned: true }).complete(async () => message());
+  assert.notEqual(result2.accountId, pinnedTarget.accountId);
+  assert.equal(f2.resolved.includes(cloudTargetKey(pinnedTarget)), false);
+
+  // If the pinned empty-catalog attempt actually returns HTTP 400, it cools and falls back cleanly.
+  const f3 = fixture();
+  f3.state.providers[2]!.accounts[0]!.models = [];
+  const chain3 = cloudRouteChain(f3.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
+  let calls = 0;
+  const result3 = await new CloudRunRouter(chain3, f3.account, async () => f3.state, f3.controller.signal, { pinned: true }).complete(async () => ++calls === 1 ? message("error", 400) : message());
+  assert.equal(calls, 2);
+  assert.equal(f3.cooled[0]!.target.accountId, pinnedTarget.accountId);
+  assert.equal(f3.cooled[0]!.failure.statusCode, 400);
+  assert.notEqual(result3.accountId, pinnedTarget.accountId);
+});

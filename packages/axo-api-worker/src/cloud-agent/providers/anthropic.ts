@@ -1,19 +1,64 @@
-import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
+import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, CloudToolDefinition, Adapter, Wire } from "./types";
 import { argumentsJSON, argumentsObject, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
 
-function replay(input: CloudCompletionInput): Wire[] {
+const CLAUDE_CODE_VERSION = "2.1.322";
+const CLAUDE_CODE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_CODE_TOOLS = [
+  "Read", "Write", "Edit", "Bash", "Grep", "Glob", "AskUserQuestion", "EnterPlanMode",
+  "ExitPlanMode", "KillShell", "NotebookEdit", "Skill", "Task", "TaskOutput", "TodoWrite", "WebFetch", "WebSearch",
+] as const;
+const CLAUDE_CODE_TOOL_LOOKUP = new Map<string, string>(CLAUDE_CODE_TOOLS.map(name => [name.toLowerCase(), name]));
+
+const toClaudeCodeName = (name: string) => CLAUDE_CODE_TOOL_LOOKUP.get(name.toLowerCase()) ?? name;
+const fromClaudeCodeName = (name: string, tools: CloudToolDefinition[]) => {
+  const lower = name.toLowerCase();
+  return tools.find(tool => tool.name.toLowerCase() === lower)?.name ?? name;
+};
+const normalizeToolCallId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+
+/** Anthropic rejects top-level anyOf/oneOf/allOf/not on tool input_schema and requires an object schema with properties. */
+function anthropicInputSchema(schema: Record<string, unknown>): Wire {
+  const properties = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+    ? schema.properties
+    : {};
+  return {
+    type: "object",
+    properties,
+    ...(Array.isArray(schema.required) ? { required: schema.required } : {}),
+    ...(schema.additionalProperties !== undefined ? { additionalProperties: schema.additionalProperties } : {}),
+    ...(schema.$defs !== undefined ? { $defs: schema.$defs } : {}),
+    ...(schema.definitions !== undefined ? { definitions: schema.definitions } : {}),
+  };
+}
+
+function anthropicMaxTokens(model: string): number {
+  if (/claude-3-5/.test(model)) return 8_192;
+  if (/claude-3-(?!7)/.test(model)) return 4_096;
+  return 16_384;
+}
+
+function replay(input: CloudCompletionInput, oauth: boolean): Wire[] {
   const messages: Wire[] = [];
   for (const message of input.messages) {
     let role: string, content: Wire[];
-    if (message.role === "user") { role = "user"; content = [{ type: "text", text: message.content }]; }
-    else if (message.role === "toolResult") {
+    if (message.role === "user") {
       role = "user";
-      content = [{ type: "tool_result", tool_use_id: message.toolCallId, content: message.content, is_error: !!message.isError }];
+      content = message.content ? [{ type: "text", text: message.content }] : [];
+    } else if (message.role === "toolResult") {
+      role = "user";
+      content = [{ type: "tool_result", tool_use_id: normalizeToolCallId(message.toolCallId), content: message.content, is_error: !!message.isError }];
     } else {
       role = "assistant";
       content = message.content.flatMap((part): Wire[] => {
         if (part.type === "text") return part.text ? [{ type: "text", text: part.text }] : [];
-        if (part.type === "toolCall") return [{ type: "tool_use", id: part.id, name: part.name, input: part.arguments }];
+        if (part.type === "toolCall") {
+          return [{
+            type: "tool_use",
+            id: normalizeToolCallId(part.id),
+            name: oauth ? toClaudeCodeName(part.name) : part.name,
+            input: part.arguments,
+          }];
+        }
         if (!sameModel(input, message) || !part.thinkingSignature) return [];
         try {
           const native = object(JSON.parse(part.thinkingSignature));
@@ -35,30 +80,45 @@ export function anthropicAdapter(input: CloudCompletionInput, message: CloudAssi
   if (credential.kind !== "apiKey" && credential.kind !== "anthropic") throw new ProviderStreamError("Invalid Anthropic credential");
   const oauth = credential.kind === "anthropic";
   const headers: Record<string, string> = { "anthropic-version": "2023-06-01" };
+  const betas: string[] = [];
   if (oauth) {
+    betas.push("claude-code-20250219", "oauth-2025-04-20");
     headers.Authorization = `Bearer ${credential.accessToken}`;
-    headers["anthropic-beta"] = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14";
-    headers["user-agent"] = "claude-cli/2.1.2 (external, cli)";
+    headers["anthropic-dangerous-direct-browser-access"] = "true";
+    headers["user-agent"] = `claude-cli/${CLAUDE_CODE_VERSION}`;
     headers["x-app"] = "cli";
-  } else if (credential.kind === "apiKey") headers["x-api-key"] = credential.apiKey;
-  const system = [
-    ...(oauth ? [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." }] : []),
-    ...(input.system ? [{ type: "text", text: input.system }] : []),
+  } else if (credential.kind === "apiKey") {
+    headers["x-api-key"] = credential.apiKey;
+  }
+  const system: Wire[] = [
+    ...(oauth ? [{ type: "text", text: CLAUDE_CODE_SYSTEM_PREFIX, cache_control: { type: "ephemeral" } }] : []),
+    ...(input.system.trim() ? [{ type: "text", text: input.system, ...(oauth ? { cache_control: { type: "ephemeral" } } : {}) }] : []),
   ];
+  const maxTokens = anthropicMaxTokens(input.model);
   const body: Wire = {
-    model: input.model, stream: true, max_tokens: 16_384, system, messages: replay(input),
-    ...(input.tools.length ? { tools: input.tools.map(t => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) } : {}),
+    model: input.model, stream: true, max_tokens: maxTokens,
+    ...(system.length ? { system } : {}),
+    messages: replay(input, oauth),
+    ...(input.tools.length ? {
+      tools: input.tools.map(t => ({
+        name: oauth ? toClaudeCodeName(t.name) : t.name,
+        description: t.description,
+        input_schema: anthropicInputSchema(t.inputSchema),
+      })),
+    } : {}),
   };
-  if (input.thinking !== "off" && input.thinking !== "none") {
-    if (/claude-(?:opus|sonnet)-4-[6-9]/.test(input.model)) {
+  const supportsThinking = !/claude-3-(?!7)/.test(input.model);
+  if (supportsThinking && input.thinking !== "off" && input.thinking !== "none") {
+    if (/claude-(?:opus|sonnet)-(?:4-(?:[6-9]|\d{2,})|[5-9]-)/.test(input.model)) {
       body.thinking = { type: "adaptive" };
       body.output_config = { effort: input.thinking === "xhigh" ? /opus/.test(input.model) ? "max" : "high" : input.thinking === "minimal" ? "low" : input.thinking };
     } else {
       const budget = ({ minimal: 1024, low: 2048, medium: 4096, high: 8192, xhigh: 12_288 } as Record<string, number>)[input.thinking] ?? 4096;
-      body.thinking = { type: "enabled", budget_tokens: budget };
-      if (!oauth) headers["anthropic-beta"] = "interleaved-thinking-2025-05-14";
+      body.thinking = { type: "enabled", budget_tokens: Math.min(budget, maxTokens - 1024) };
+      betas.push("interleaved-thinking-2025-05-14");
     }
   }
+  if (betas.length) headers["anthropic-beta"] = betas.join(",");
   const blocks = new Map<number, CloudContent>();
   const args = new Map<number, string>();
   let stopped = false;
@@ -74,8 +134,9 @@ export function anthropicAdapter(input: CloudCompletionInput, message: CloudAssi
     const block = blocks.get(index);
     if (block?.type === "toolCall" && args.has(index)) block.arguments = argumentsJSON(args.get(index)!);
   };
+  const base = input.resolved.baseUrl.replace(/\/$/, "");
   return {
-    url: `${input.resolved.baseUrl.replace(/\/$/, "")}/v1/messages`, headers, body,
+    url: `${base}/v1/messages${oauth ? "?beta=true" : ""}`, headers, body,
     event(event) {
       const e = eventJSON(event);
       switch (e.type ?? event.event) {
@@ -88,7 +149,16 @@ export function anthropicAdapter(input: CloudCompletionInput, message: CloudAssi
             case "text": block = { type: "text", text: string(native.text) }; break;
             case "thinking": block = { type: "thinking", thinking: string(native.thinking), thinkingSignature: string(native.signature) }; break;
             case "redacted_thinking": block = { type: "thinking", thinking: "", thinkingSignature: JSON.stringify({ type: "redacted_thinking", data: string(native.data) }) }; break;
-            case "tool_use": block = { type: "toolCall", id: string(native.id), name: string(native.name), arguments: argumentsObject(native.input) }; break;
+            case "tool_use": {
+              const name = string(native.name);
+              block = {
+                type: "toolCall",
+                id: string(native.id),
+                name: oauth ? fromClaudeCodeName(name, input.tools) : name,
+                arguments: argumentsObject(native.input),
+              };
+              break;
+            }
             default: return false;
           }
           blocks.set(index, block); message.content.push(block);

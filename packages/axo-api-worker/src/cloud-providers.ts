@@ -11,17 +11,37 @@ import { requestDeviceCode, pollDeviceCode, refreshOpenAIGrant, revokeOpenAIGran
 import { startAnthropicLogin, completeAnthropicLogin, startXaiLogin, pollXaiLogin, refreshProviderGrant, type ProviderOAuthGrant } from "./cloud-provider-oauth";
 
 export class CloudProviderRefused extends Error {}
+class CatalogError extends CloudProviderRefused {
+  constructor(
+    message: string,
+    readonly diagnostic: string,
+    readonly transient: boolean,
+    readonly statusCode?: number,
+  ) {
+    super(message);
+  }
+}
 const PURPOSE = "axo-cloud-provider-v1";
 const MARGIN_MS = 5 * 60_000;
 const TTL_MS = 15 * 60_000;
 const CATALOG_TTL_MS = 5 * 60_000;
-const CATALOG_TIMEOUT_MS = 3000;
+export const CATALOG_TIMEOUT_MS = 8_000;
+const RESOLVE_TIMEOUT_MS = 15_000;
 const MAX_MODELS = 2048;
 type CloudModel = CloudProvidersSnapshot["providers"][number]["models"][number];
 type CatalogConnection = { resolved: ResolvedCloudProvider; row: Row; identity: string };
-type CatalogCache = { identity: string; expiresAt: number; models?: CloudModel[]; pending?: Promise<CloudModel[]> };
+type CatalogResult = { models: CloudModel[]; connection: CatalogConnection; diagnostic: string | null };
+type CatalogCache = {
+  identity: string;
+  generation: number;
+  expiresAt: number;
+  models?: CloudModel[];
+  lastKnownGood?: CloudModel[];
+  pending?: Promise<CatalogResult>;
+};
 const modelId = z.string().trim().min(1).max(256).regex(/^[\w./:@+-]+$/);
 const modelLabel = z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/);
+const persistedCatalogSchema = z.array(z.object({ id: modelId, label: modelLabel }).strict()).min(1).max(MAX_MODELS);
 const catalogEnvelope = z.object({
   data: z.array(z.unknown()).max(MAX_MODELS).optional(), models: z.array(z.unknown()).max(MAX_MODELS).optional(),
   has_more: z.boolean().optional(), last_id: z.string().max(1024).optional(), nextPageToken: z.string().max(1024).optional(),
@@ -33,17 +53,20 @@ const geminiModel = z.object({ name: modelId, displayName: modelLabel.optional()
 async function catalogDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     void work.catch(() => undefined);
-    throw new CloudProviderRefused("Model catalog timed out");
+    throw new CatalogError("Model catalog timed out", "timeout", true);
   }
   let abort!: () => void;
-  const aborted = new Promise<never>((_, reject) => { abort = () => reject(new CloudProviderRefused("Model catalog timed out")); signal.addEventListener("abort", abort, { once: true }); });
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(new CatalogError("Model catalog timed out", "timeout", true));
+    signal.addEventListener("abort", abort, { once: true });
+  });
   try { return await Promise.race([work, aborted]); }
   finally { signal.removeEventListener("abort", abort); }
 }
 
 function parseCatalogModels(resolved: ResolvedCloudProvider, body: z.infer<typeof catalogEnvelope>): CloudModel[] {
   const values = resolved.provider === "google" || resolved.credential.kind === "openai" ? body.models : body.data;
-  if (!values) throw new CloudProviderRefused("Invalid model catalog");
+  if (!values) throw new CatalogError("Invalid model catalog", "invalid catalog", false);
   return values.flatMap((value): CloudModel[] => {
     if (resolved.provider === "google") {
       const parsed = geminiModel.safeParse(value);
@@ -89,7 +112,7 @@ type Credential = z.infer<typeof credentialSchema>;
 type LegacyRow = { id: CloudProviderId; generation: number; sealed: string | null; updated_at: number };
 type Row = { id: string; provider: CloudProviderId; generation: number; sealed: string | null; seal_purpose: string;
   label: string; custom_label: number; auth_kind: string; source_key: string | null; app_account: string | null;
-  active: number; created_at: number; updated_at: number; default_model_json: string | null };
+  active: number; created_at: number; updated_at: number; default_model_json: string | null; last_catalog_json: string | null };
 type FlowRow = { account_id: string; seal_purpose: string; id: string; provider: CloudProviderId; generation: number; sealed: string; expires_at: number; next_poll: number; interval_ms: number; status: string };
 const flowSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("openai"), deviceAuthId: secret, userCode: secret, intervalSeconds: z.number().positive() }),
@@ -114,6 +137,7 @@ type Deps = {
   sql: SqlStorage; keys: SealedStorage; accountId: string; fetcher: typeof fetch;
   now?: () => number; waitUntil(promise: Promise<unknown>): void;
   transaction?<T>(work: () => T): T;
+  catalogTimeoutMs?: number;
 };
 export type ChatGPTMigrationResult = { migrated: number; imported: number; cleared: number };
 /** Secrets only cross this boundary to trusted Worker code, never to HTTP or client RPC. */
@@ -123,6 +147,7 @@ import type { ResolvedCloudProvider } from "./cloud-contracts/types";
 export class CloudProviders {
   private readonly refreshing = new Map<string, Promise<{ credential: Credential; sealed: string } | null>>();
   private readonly catalogs = new Map<string, CatalogCache>();
+  private readonly catalogDiagnostics = new Map<string, string>();
   private readonly legacyAppOptOut: boolean;
   private chatgptMigrated = false;
   private migrating: Promise<ChatGPTMigrationResult> | null = null;
@@ -140,13 +165,17 @@ export class CloudProviders {
       id TEXT PRIMARY KEY, provider TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
       sealed TEXT, seal_purpose TEXT NOT NULL, label TEXT NOT NULL, custom_label INTEGER NOT NULL DEFAULT 0,
       auth_kind TEXT NOT NULL, source_key TEXT UNIQUE, app_account TEXT, active INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, default_model_json TEXT)`);
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, default_model_json TEXT, last_catalog_json TEXT)`);
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_provider_settings (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1), selection_json TEXT, policy_json TEXT NOT NULL,
       pending_default_json TEXT, policy_configured INTEGER NOT NULL DEFAULT 0, legacy_app_optout INTEGER NOT NULL DEFAULT 0,
       chatgpt_app_migrated INTEGER NOT NULL DEFAULT 0)`);
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_provider_cooldowns (
       target_key TEXT PRIMARY KEY, provider TEXT NOT NULL, account_id TEXT NOT NULL, model TEXT NOT NULL, cooldown_json TEXT NOT NULL)`);
+    const accountColumns = new Set(deps.sql.exec<{ name: string }>("PRAGMA table_info(cloud_provider_accounts)").toArray().map(c => c.name));
+    if (!accountColumns.has("last_catalog_json")) {
+      deps.sql.exec("ALTER TABLE cloud_provider_accounts ADD COLUMN last_catalog_json TEXT");
+    }
     const legacyAppOptOut = deps.sql.exec<{ sealed: string | null }>("SELECT sealed FROM cloud_providers WHERE id = 'openai'").toArray().some(row => row.sealed === null);
     const settingsColumns = new Set(deps.sql.exec<{ name: string }>("PRAGMA table_info(cloud_provider_settings)").toArray().map(c => c.name));
     if (!settingsColumns.has("legacy_app_optout")) {
@@ -165,6 +194,12 @@ export class CloudProviders {
   }
 
   private now() { return this.deps.now?.() ?? Date.now(); }
+  private catalogTimeoutMs() { return this.deps.catalogTimeoutMs ?? CATALOG_TIMEOUT_MS; }
+
+  /** Safe non-secret status for the last failed catalog fetch with no fallback (e.g. "HTTP 401", "timeout", "unavailable"). */
+  catalogDiagnostic(accountId: string): string | null {
+    return this.catalogDiagnostics.get(accountId) ?? null;
+  }
   private legacyPurpose(provider: CloudProviderId) { return `${PURPOSE}\0${this.deps.accountId}\0${provider}`; }
   private row(id: string) { return this.deps.sql.exec<Row>("SELECT * FROM cloud_provider_accounts WHERE id = ?", id).toArray()[0]; }
   private rows(provider?: CloudProviderId) {
@@ -316,12 +351,13 @@ export class CloudProviders {
       } else {
         const changed = this.deps.sql.exec(
           `UPDATE cloud_provider_accounts
-           SET app_account = NULL, auth_kind = 'deviceCode', updated_at = ?
+           SET app_account = NULL, auth_kind = 'deviceCode', updated_at = ?, last_catalog_json = NULL
            WHERE id = ? AND sealed IS NULL AND generation = ?`,
           this.now(), row.id, row.generation,
         ).rowsWritten;
         if (changed) {
           this.catalogs.delete(row.id);
+          this.catalogDiagnostics.delete(row.id);
           cleared++;
         }
       }
@@ -433,8 +469,6 @@ export class CloudProviders {
 
   async snapshot(): Promise<CloudProvidersSnapshot> {
     await this.ensureMigrated();
-    // A single deadline bounds the entire account fan-out, including non-cooperative fetches.
-    const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
     const rows = this.rows().filter(row => row.active);
     const candidates = await Promise.all(rows.map(async row => {
       let connection: CatalogConnection | null = null;
@@ -444,23 +478,32 @@ export class CloudProviders {
         baseUrl: this.definition(row.provider).baseUrl,
         defaultModel: this.parse(cloudAccountDefaultModelSchema, row.default_model_json), models: [],
       };
+      const applyConnection = (conn: CatalogConnection) => {
+        const { credential, baseUrl } = conn.resolved;
+        const current = conn.row;
+        account = {
+          ...account, connected: true, baseUrl, authKind: this.authKind(current, credential),
+          label: this.publicLabel(current, credential), generation: current.generation, updatedAt: current.updated_at,
+          ...(credential.kind === "apiKey" ? { keyHint: `••••${credential.apiKey.length > 8 ? credential.apiKey.slice(-4) : ""}` } : {}),
+          ...(credential.kind !== "apiKey" && credential.expiresAt ? { expiresAt: credential.expiresAt } : {}),
+        };
+      };
       try {
-        connection = await catalogDeadline(this.catalogConnection(row), signal);
+        // Decouple OAuth token refresh from the catalog fetch deadline so a slow cold-start refresh never starves model discovery.
+        const resolveSignal = AbortSignal.timeout(RESOLVE_TIMEOUT_MS);
+        connection = await catalogDeadline(this.catalogConnection(row), resolveSignal);
         if (connection) {
-          const { credential, baseUrl } = connection.resolved;
-          const current = connection.row;
-          account = {
-            ...account, connected: true, baseUrl, authKind: this.authKind(current, credential),
-            label: this.publicLabel(current, credential), generation: current.generation, updatedAt: current.updated_at,
-            ...(credential.kind === "apiKey" ? { keyHint: `••••${credential.apiKey.length > 8 ? credential.apiKey.slice(-4) : ""}` } : {}),
-            ...(credential.kind !== "apiKey" && credential.expiresAt ? { expiresAt: credential.expiresAt } : {}),
-          };
-          account.models = structuredClone(await catalogDeadline(this.catalog(connection, signal), signal));
+          applyConnection(connection);
+          const catalogSignal = AbortSignal.timeout(this.catalogTimeoutMs());
+          const result = await this.catalog(connection, catalogSignal);
+          connection = result.connection;
+          applyConnection(connection);
+          account.models = structuredClone(result.models);
         }
       } catch { /* Public output never includes provider failure bodies or credentials. */ }
       return { row, account, connection };
     }));
-    const current = await Promise.all(candidates.map(c => c.connection ? this.catalogCurrent(c.connection, signal) : true));
+    const current = await Promise.all(candidates.map(c => c.connection ? this.catalogCurrent(c.connection) : true));
     // No await after the final generation check: another account's validation may have yielded.
     const accounts = candidates.flatMap((candidate, index) => {
       const row = this.row(candidate.row.id);
@@ -501,37 +544,173 @@ export class CloudProviders {
     return parsed.success ? parsed.data : row.label;
   }
 
+  private catalogIdentity(row: Row, credential: Credential): string {
+    return JSON.stringify([this.deps.accountId, row.id, row.generation, row.sealed, credential]);
+  }
   private async catalogConnection(before: Row): Promise<CatalogConnection | null> {
     const resolved = await this.resolve(before.provider, before.id);
     const row = this.row(before.id);
     if (!resolved || !row || !row.active || before.generation !== row.generation) return null;
-    return { resolved, row, identity: JSON.stringify([this.deps.accountId, row.id, row.generation, row.sealed, resolved.credential]) };
+    return { resolved, row, identity: this.catalogIdentity(row, resolved.credential) };
   }
-  private async catalogCurrent(connection: CatalogConnection, _signal: AbortSignal): Promise<boolean> {
+  private async catalogCurrent(connection: CatalogConnection): Promise<boolean> {
     return this.same(connection.row);
   }
-  private async catalog(connection: CatalogConnection, signal: AbortSignal): Promise<CloudModel[]> {
+  private lastKnownGoodCatalog(row: Row, prior?: CatalogCache): CloudModel[] | null {
+    if (prior && prior.generation === row.generation && prior.lastKnownGood && prior.lastKnownGood.length > 0) {
+      return prior.lastKnownGood;
+    }
+    const persisted = this.parse(persistedCatalogSchema, row.last_catalog_json);
+    return persisted && persisted.length > 0 ? persisted : null;
+  }
+  private async retryCatalogAfter401(connection: CatalogConnection): Promise<{ models: CloudModel[]; connection: CatalogConnection } | { connection: CatalogConnection; error: unknown } | null> {
+    const { resolved, row } = connection;
+    if (resolved.credential.kind === "apiKey") return null;
+    const refreshSignal = AbortSignal.timeout(RESOLVE_TIMEOUT_MS);
+    let nextConnection: CatalogConnection | null = null;
+    if (this.same(row)) {
+      const refreshed = await catalogDeadline(this.refresh(row, resolved.credential, { invalidateOnFailure: false }), refreshSignal);
+      if (!refreshed) return null;
+      const updatedRow = this.row(row.id);
+      if (!updatedRow || !updatedRow.active || updatedRow.generation !== row.generation || updatedRow.sealed !== refreshed.sealed) return null;
+      nextConnection = {
+        resolved: { ...resolved, credential: refreshed.credential },
+        row: updatedRow,
+        identity: this.catalogIdentity(updatedRow, refreshed.credential),
+      };
+    } else {
+      const updatedRow = this.row(row.id);
+      if (!updatedRow || !updatedRow.active || updatedRow.generation !== row.generation || !updatedRow.sealed) return null;
+      nextConnection = await catalogDeadline(this.catalogConnection(updatedRow), refreshSignal);
+      if (!nextConnection || nextConnection.row.sealed === row.sealed) return null;
+    }
+    const retrySignal = AbortSignal.timeout(this.catalogTimeoutMs());
+    try {
+      const models = await this.fetchCatalog(nextConnection.resolved, retrySignal);
+      return { models, connection: nextConnection };
+    } catch (error) {
+      return { connection: nextConnection, error };
+    }
+  }
+  private async catalog(connection: CatalogConnection, signal: AbortSignal): Promise<CatalogResult> {
     const id = connection.row.id;
     const cached = this.catalogs.get(id);
     if (cached?.identity === connection.identity) {
-      if (cached.models && cached.expiresAt > this.now()) return cached.models;
-      if (cached.pending) return catalogDeadline(cached.pending, signal);
-    }
-    const slot: CatalogCache = { identity: connection.identity, expiresAt: 0 };
-    this.catalogs.set(id, slot);
-    slot.pending = (async () => {
-      try {
-        const models = await this.fetchCatalog(connection.resolved, signal);
-        if (!signal.aborted && this.catalogs.get(id) === slot && await this.catalogCurrent(connection, signal)) {
-          slot.models = models; slot.expiresAt = this.now() + CATALOG_TTL_MS;
-          return models;
+      if (cached.models && cached.expiresAt > this.now()) {
+        return { models: cached.models, connection, diagnostic: null };
+      }
+      if (cached.pending) {
+        try { return await catalogDeadline(cached.pending, signal); }
+        catch (error) {
+          const fallback = this.same(connection.row) ? this.lastKnownGoodCatalog(connection.row, cached) : null;
+          if (fallback) {
+            this.catalogDiagnostics.delete(id);
+            return { models: fallback, connection, diagnostic: null };
+          }
+          const diagnostic = error instanceof CatalogError ? error.diagnostic : "timeout";
+          this.catalogDiagnostics.set(id, diagnostic);
+          return { models: [], connection, diagnostic };
         }
-      } catch { /* Failed catalogs remain empty, not stale or curated. */ }
+      }
+    }
+    const priorLastKnownGood = this.lastKnownGoodCatalog(connection.row, cached) ?? undefined;
+    const slot: CatalogCache = {
+      identity: connection.identity,
+      generation: connection.row.generation,
+      expiresAt: 0,
+      ...(priorLastKnownGood ? { lastKnownGood: priorLastKnownGood } : {}),
+    };
+    this.catalogs.set(id, slot);
+    slot.pending = (async (): Promise<CatalogResult> => {
+      let activeConnection = connection;
+      let catalogError: CatalogError | null = null;
+      try {
+        const models = await this.fetchCatalog(activeConnection.resolved, signal);
+        return this.commitCatalogSuccess(id, slot, activeConnection, models, signal);
+      } catch (error) {
+        if (error instanceof CatalogError && error.statusCode === 401 && activeConnection.resolved.credential.kind !== "apiKey") {
+          let retried: Awaited<ReturnType<CloudProviders["retryCatalogAfter401"]>> = null;
+          try { retried = await this.retryCatalogAfter401(activeConnection); }
+          catch (retryError) {
+            catalogError = retryError instanceof CatalogError
+              ? retryError
+              : new CatalogError("Model catalog unavailable", "unavailable", true);
+          }
+          if (retried) {
+            activeConnection = retried.connection;
+            if ("models" in retried) {
+              return this.commitCatalogSuccess(id, slot, activeConnection, retried.models, signal, true);
+            }
+            catalogError = retried.error instanceof CatalogError
+              ? retried.error
+              : new CatalogError("Model catalog unavailable", "unavailable", true);
+          } else if (!catalogError) {
+            catalogError = error;
+          }
+        } else {
+          catalogError = error instanceof CatalogError
+            ? error
+            : new CatalogError("Model catalog unavailable", "unavailable", true);
+        }
+      }
+      if (catalogError.transient && this.same(activeConnection.row)) {
+        const fallback = this.lastKnownGoodCatalog(activeConnection.row, slot);
+        if (fallback) {
+          const fallbackSlot: CatalogCache = {
+            identity: activeConnection.identity,
+            generation: activeConnection.row.generation,
+            expiresAt: 0,
+            lastKnownGood: fallback,
+          };
+          if (this.catalogs.get(id) === slot || !this.catalogs.has(id)) {
+            this.catalogs.set(id, fallbackSlot);
+          }
+          this.catalogDiagnostics.delete(id);
+          return { models: fallback, connection: activeConnection, diagnostic: null };
+        }
+      }
       if (this.catalogs.get(id) === slot) this.catalogs.delete(id);
-      return [];
+      if (this.same(activeConnection.row)) {
+        this.catalogDiagnostics.set(id, catalogError.diagnostic);
+      } else {
+        this.catalogDiagnostics.delete(id);
+      }
+      return { models: [], connection: activeConnection, diagnostic: catalogError.diagnostic };
     })();
-    try { return await catalogDeadline(slot.pending, signal); }
+    try { return await slot.pending; }
     finally { slot.pending = undefined; }
+  }
+  private async commitCatalogSuccess(
+    id: string,
+    slot: CatalogCache,
+    activeConnection: CatalogConnection,
+    models: CloudModel[],
+    signal: AbortSignal,
+    fromRefreshRetry = false,
+  ): Promise<CatalogResult> {
+    const stillValid = (!signal.aborted || fromRefreshRetry)
+      && (this.catalogs.get(id) === slot || (fromRefreshRetry && !this.catalogs.has(id)))
+      && await this.catalogCurrent(activeConnection);
+    if (stillValid) {
+      const nextSlot: CatalogCache = {
+        identity: activeConnection.identity,
+        generation: activeConnection.row.generation,
+        expiresAt: this.now() + CATALOG_TTL_MS,
+        models,
+        ...(models.length > 0 ? { lastKnownGood: models } : slot.lastKnownGood ? { lastKnownGood: slot.lastKnownGood } : {}),
+      };
+      this.catalogs.set(id, nextSlot);
+      if (models.length > 0) {
+        this.deps.sql.exec(
+          "UPDATE cloud_provider_accounts SET last_catalog_json = ? WHERE id = ? AND active = 1 AND generation = ? AND sealed = ?",
+          JSON.stringify(models), activeConnection.row.id, activeConnection.row.generation, activeConnection.row.sealed,
+        );
+      }
+      this.catalogDiagnostics.delete(id);
+      return { models, connection: activeConnection, diagnostic: null };
+    }
+    if (this.catalogs.get(id) === slot) this.catalogs.delete(id);
+    return { models: [], connection: activeConnection, diagnostic: null };
   }
 
   async request(input: CloudProviderRequest): Promise<CloudProviderResult> {
@@ -611,17 +790,18 @@ export class CloudProviders {
     const sealed = await this.deps.keys.seal(row.seal_purpose, credential);
     if (flow) this.flow(flow.provider, flow.id);
     const changed = this.deps.sql.exec(`UPDATE cloud_provider_accounts
-      SET sealed = ?, active = 1, generation = generation + 1, auth_kind = ?, label = ?, updated_at = ?
+      SET sealed = ?, active = 1, generation = generation + 1, auth_kind = ?, label = ?, updated_at = ?, last_catalog_json = NULL
       WHERE id = ? AND generation = ? AND sealed IS ?`, sealed, this.authKind(row, credential), this.publicLabel(row, credential), this.now(), row.id, row.generation, row.sealed).rowsWritten;
     if (!changed) throw new CloudProviderRefused("The connection changed. Start again.");
     this.catalogs.delete(row.id);
+    this.catalogDiagnostics.delete(row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE account_id = ?", row.id);
   }
   private async disconnect(row: Row) {
     // Invalidate synchronously, before revocation or any unseal can yield.
     const remove = () => {
       const now = this.now();
-      this.deps.sql.exec("UPDATE cloud_provider_accounts SET active = 0, sealed = NULL, generation = generation + 1, updated_at = ? WHERE id = ?", now, row.id);
+      this.deps.sql.exec("UPDATE cloud_provider_accounts SET active = 0, sealed = NULL, generation = generation + 1, updated_at = ?, last_catalog_json = NULL WHERE id = ?", now, row.id);
       // A rollback to the old runtime must not revive a credential the owner removed.
       if (row.source_key === `legacy:${row.provider}`) {
         this.deps.sql.exec("UPDATE cloud_providers SET sealed = NULL, generation = generation + 1, updated_at = ? WHERE id = ?", now, row.provider);
@@ -629,6 +809,7 @@ export class CloudProviders {
     };
     if (this.deps.transaction) this.deps.transaction(remove); else remove();
     this.catalogs.delete(row.id);
+    this.catalogDiagnostics.delete(row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE account_id = ?", row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_cooldowns WHERE account_id = ?", row.id);
     const selection = this.selection();
@@ -774,7 +955,12 @@ export class CloudProviders {
     return { provider: row.provider, accountId: row.id, credential,
       baseUrl: credential.kind === "openai" ? "https://chatgpt.com/backend-api/codex/responses" : this.definition(row.provider).baseUrl };
   }
-  private refresh(row: Row, credential: Exclude<Credential, { kind: "apiKey" }>) {
+  private refresh(
+    row: Row,
+    credential: Exclude<Credential, { kind: "apiKey" }>,
+    options: { invalidateOnFailure?: boolean } = {},
+  ) {
+    const invalidateOnFailure = options.invalidateOnFailure ?? true;
     const key = JSON.stringify([row.id, row.generation, row.sealed]);
     const running = this.refreshing.get(key);
     if (running) return running;
@@ -789,10 +975,15 @@ export class CloudProviders {
         if (changed) this.catalogs.delete(row.id);
         return changed ? { credential: renewed as Credential, sealed } : null;
       } catch {
-        // A failed rotating-token exchange may have consumed the only usable refresh token.
-        const changed = this.deps.sql.exec(`UPDATE cloud_provider_accounts SET sealed = NULL, generation = generation + 1, updated_at = ?
-          WHERE id = ? AND active = 1 AND generation = ? AND sealed = ?`, this.now(), row.id, row.generation, row.sealed).rowsWritten;
-        if (changed) this.catalogs.delete(row.id);
+        if (invalidateOnFailure) {
+          // A failed rotating-token exchange may have consumed the only usable refresh token.
+          const changed = this.deps.sql.exec(`UPDATE cloud_provider_accounts SET sealed = NULL, generation = generation + 1, updated_at = ?, last_catalog_json = NULL
+            WHERE id = ? AND active = 1 AND generation = ? AND sealed = ?`, this.now(), row.id, row.generation, row.sealed).rowsWritten;
+          if (changed) {
+            this.catalogs.delete(row.id);
+            this.catalogDiagnostics.delete(row.id);
+          }
+        }
         return null;
       } finally { this.refreshing.delete(key); }
     })();
@@ -819,8 +1010,23 @@ export class CloudProviders {
     const models = new Map<string, CloudModel>();
     const seenPages = new Set<string>();
     for (let page = 0; page < 10; page++) {
-      const response = await catalogDeadline(this.deps.fetcher(url.href, { headers, signal, redirect: "manual" }), signal);
-      if (!response.ok || !response.body) { void response.body?.cancel().catch(() => undefined); throw new CloudProviderRefused("Model catalog unavailable"); }
+      let response: Response;
+      try {
+        response = await catalogDeadline(this.deps.fetcher(url.href, { headers, signal, redirect: "manual" }), signal);
+      } catch (error) {
+        if (error instanceof CatalogError) throw error;
+        if (signal.aborted) throw new CatalogError("Model catalog timed out", "timeout", true);
+        throw new CatalogError("Model catalog unavailable", "unavailable", true);
+      }
+      if (!response.ok || !response.body) {
+        void response.body?.cancel().catch(() => undefined);
+        if (!response.ok) {
+          const status = response.status;
+          const transient = status === 408 || status === 429 || (status >= 500 && status <= 599);
+          throw new CatalogError(`Model catalog HTTP ${status}`, `HTTP ${status}`, transient, status);
+        }
+        throw new CatalogError("Model catalog unavailable", "unavailable", true);
+      }
       const reader = response.body.getReader();
       let text = "", bytes = 0;
       const decoder = new TextDecoder();
@@ -829,26 +1035,35 @@ export class CloudProviders {
           const chunk = await catalogDeadline(reader.read(), signal);
           if (chunk.done) break;
           bytes += chunk.value.byteLength;
-          if (bytes > 1_048_576) throw new CloudProviderRefused("Model catalog too large");
+          if (bytes > 1_048_576) throw new CatalogError("Model catalog too large", "invalid catalog", false);
           text += decoder.decode(chunk.value, { stream: true });
         }
         text += decoder.decode();
+      } catch (error) {
+        if (error instanceof CatalogError) throw error;
+        if (signal.aborted) throw new CatalogError("Model catalog timed out", "timeout", true);
+        throw new CatalogError("Model catalog unavailable", "unavailable", true);
       } finally { void reader.cancel().catch(() => undefined); reader.releaseLock(); }
-      const body = catalogEnvelope.parse(JSON.parse(text));
+      let body: z.infer<typeof catalogEnvelope>;
+      try {
+        body = catalogEnvelope.parse(JSON.parse(text));
+      } catch {
+        throw new CatalogError("Invalid model catalog", "invalid catalog", false);
+      }
       for (const model of parseCatalogModels(resolved, body)) {
         models.set(model.id, models.get(model.id) ?? model);
-        if (models.size > MAX_MODELS) throw new CloudProviderRefused("Model catalog too large");
+        if (models.size > MAX_MODELS) throw new CatalogError("Model catalog too large", "invalid catalog", false);
       }
       const next = resolved.provider === "google" ? body.nextPageToken : resolved.provider === "anthropic" && body.has_more ? body.last_id : undefined;
       if (!next) {
-        if (body.has_more) throw new CloudProviderRefused("Invalid model catalog pagination");
+        if (body.has_more) throw new CatalogError("Invalid model catalog pagination", "invalid catalog", false);
         return [...models.values()];
       }
-      if (seenPages.has(next)) throw new CloudProviderRefused("Invalid model catalog pagination");
+      if (seenPages.has(next)) throw new CatalogError("Invalid model catalog pagination", "invalid catalog", false);
       seenPages.add(next);
       url.searchParams.set(resolved.provider === "google" ? "pageToken" : "after_id", next);
     }
-    throw new CloudProviderRefused("Model catalog has too many pages");
+    throw new CatalogError("Model catalog has too many pages", "invalid catalog", false);
   }
 
 

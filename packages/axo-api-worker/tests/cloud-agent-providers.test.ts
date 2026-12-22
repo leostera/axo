@@ -149,12 +149,29 @@ for (const variant of variants) {
     assert.equal(request.headers.get("accept"), "text/event-stream");
     assert.equal(request.headers.get("content-type"), "application/json");
     if (variant.resolved.provider === "anthropic") {
-      assert.equal(request.url, "https://api.anthropic.com/v1/messages");
+      assert.equal(
+        request.url,
+        variant.resolved.credential.kind === "anthropic"
+          ? "https://api.anthropic.com/v1/messages?beta=true"
+          : "https://api.anthropic.com/v1/messages",
+      );
       assert.equal(request.headers.get("anthropic-version"), "2023-06-01");
       assert.deepEqual(request.body.thinking, { type: "adaptive" });
       assert.equal(request.body.tools[0].input_schema.type, "object");
-      if (variant.resolved.credential.kind === "apiKey") assert.equal(request.headers.get("x-api-key"), secret);
-      else { assert.equal(request.headers.get("authorization"), `Bearer ${secret}`); assert.match(request.headers.get("anthropic-beta")!, /oauth-2025-04-20/); assert.match(request.body.system[0].text, /Claude Code/); }
+      if (variant.resolved.credential.kind === "apiKey") {
+        assert.equal(request.headers.get("x-api-key"), secret);
+        assert.equal(request.headers.get("authorization"), null);
+        assert.equal(request.headers.get("anthropic-beta"), null);
+      } else {
+        assert.equal(request.headers.get("authorization"), `Bearer ${secret}`);
+        assert.equal(request.headers.get("x-api-key"), null);
+        assert.equal(request.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20");
+        assert.equal(request.headers.get("anthropic-dangerous-direct-browser-access"), "true");
+        assert.equal(request.headers.get("x-app"), "cli");
+        assert.match(request.headers.get("user-agent")!, /^claude-cli\/\d+\.\d+\.\d+$/);
+        assert.equal(request.body.system[0].text, "You are Claude Code, Anthropic's official CLI for Claude.");
+        assert.deepEqual(request.body.system[0].cache_control, { type: "ephemeral" });
+      }
     } else if (variant.resolved.provider === "openai") {
       assert.equal(request.url, variant.resolved.credential.kind === "openai" ? variant.resolved.baseUrl : "https://api.openai.com/v1/responses");
       assert.equal(request.headers.get("authorization"), `Bearer ${secret}`);
@@ -387,6 +404,136 @@ test("off thinking and tool-free prompts use supported provider settings", async
     if (variant.resolved.provider === "xai") assert.equal(body.reasoning_effort, undefined);
     if (variant.resolved.provider === "google") assert.equal(body.generationConfig.thinkingConfig.thinkingBudget, 0);
   }
+});
+
+test("Anthropic OAuth vs API key framing: ?beta=true, exact betas, system prefix, tool schema sanitization and legacy bounds", async () => {
+  const apiKeyVariant = variants[0]!;
+  const oauthVariant = variants[1]!;
+
+  // 1. OAuth with adaptive thinking (Claude 4.6) & real fleet-style tool with top-level anyOf + $schema.
+  const fleetTool = {
+    name: "agents_create",
+    description: "Create an agent",
+    inputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        idempotencyKey: { type: "string" },
+        harness: { type: "string" },
+        projectId: { type: "string" },
+        purpose: { anyOf: [{ type: "string" }, { type: "null" }] },
+      },
+      required: ["idempotencyKey"],
+      anyOf: [{ required: ["harness"] }, { required: ["projectId"] }],
+      additionalProperties: false,
+    },
+  };
+  const oauthAdaptive = fixture(oauthVariant, minimal("anthropic"));
+  oauthAdaptive.input.model = "claude-opus-4-6";
+  oauthAdaptive.input.thinking = "high";
+  oauthAdaptive.input.tools = [fleetTool];
+  oauthAdaptive.input.system = "You are Axo.";
+  assert.equal((await oauthAdaptive.run()).stopReason, "stop");
+  const req1 = oauthAdaptive.requests[0]!;
+  assert.equal(req1.url, "https://api.anthropic.com/v1/messages?beta=true");
+  assert.equal(req1.headers.get("authorization"), `Bearer ${secret}`);
+  assert.equal(req1.headers.get("x-api-key"), null);
+  assert.equal(req1.headers.get("anthropic-version"), "2023-06-01");
+  assert.equal(req1.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20");
+  assert.equal(req1.headers.get("anthropic-dangerous-direct-browser-access"), "true");
+  assert.equal(req1.headers.get("x-app"), "cli");
+  assert.match(req1.headers.get("user-agent")!, /^claude-cli\/\d+\.\d+\.\d+$/);
+  assert.deepEqual(req1.body.system, [
+    { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } },
+    { type: "text", text: "You are Axo.", cache_control: { type: "ephemeral" } },
+  ]);
+  assert.deepEqual(req1.body.thinking, { type: "adaptive" });
+  assert.deepEqual(req1.body.output_config, { effort: "high" });
+  // Top-level anyOf and $schema are stripped (Anthropic rejects top-level anyOf with HTTP 400); nested property anyOf stays intact.
+  assert.equal(req1.body.tools[0].input_schema.anyOf, undefined);
+  assert.equal(req1.body.tools[0].input_schema.$schema, undefined);
+  assert.equal(req1.body.tools[0].input_schema.type, "object");
+  assert.deepEqual(req1.body.tools[0].input_schema.required, ["idempotencyKey"]);
+  assert.equal(req1.body.tools[0].input_schema.additionalProperties, false);
+  assert.deepEqual(req1.body.tools[0].input_schema.properties.purpose, { anyOf: [{ type: "string" }, { type: "null" }] });
+
+  // 2. OAuth with non-adaptive enabled thinking (Claude 4.5) adds interleaved-thinking beta.
+  const oauthEnabled = fixture(oauthVariant, minimal("anthropic"));
+  oauthEnabled.input.model = "claude-sonnet-4-5";
+  oauthEnabled.input.thinking = "medium";
+  assert.equal((await oauthEnabled.run()).stopReason, "stop");
+  assert.equal(oauthEnabled.requests[0]!.url, "https://api.anthropic.com/v1/messages?beta=true");
+  assert.equal(oauthEnabled.requests[0]!.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14");
+  assert.deepEqual(oauthEnabled.requests[0]!.body.thinking, { type: "enabled", budget_tokens: 4096 });
+
+  // 3. OAuth with thinking off omits interleaved-thinking beta and thinking block, keeps ?beta=true and Claude Code system prefix.
+  const oauthOff = fixture(oauthVariant, minimal("anthropic"));
+  oauthOff.input.model = "claude-sonnet-4-5";
+  oauthOff.input.thinking = "off";
+  oauthOff.input.system = "";
+  assert.equal((await oauthOff.run()).stopReason, "stop");
+  assert.equal(oauthOff.requests[0]!.url, "https://api.anthropic.com/v1/messages?beta=true");
+  assert.equal(oauthOff.requests[0]!.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20");
+  assert.equal(oauthOff.requests[0]!.body.thinking, undefined);
+  assert.deepEqual(oauthOff.requests[0]!.body.system, [
+    { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } },
+  ]);
+
+  // 4. API key with adaptive thinking vs enabled thinking vs empty system prompt.
+  const apiAdaptive = fixture(apiKeyVariant, minimal("anthropic"));
+  apiAdaptive.input.model = "claude-sonnet-4-6";
+  apiAdaptive.input.thinking = "high";
+  apiAdaptive.input.system = "";
+  apiAdaptive.input.tools = [fleetTool];
+  assert.equal((await apiAdaptive.run()).stopReason, "stop");
+  assert.equal(apiAdaptive.requests[0]!.url, "https://api.anthropic.com/v1/messages");
+  assert.equal(apiAdaptive.requests[0]!.headers.get("x-api-key"), secret);
+  assert.equal(apiAdaptive.requests[0]!.headers.get("authorization"), null);
+  assert.equal(apiAdaptive.requests[0]!.headers.get("anthropic-beta"), null);
+  assert.equal(apiAdaptive.requests[0]!.headers.get("x-app"), null);
+  assert.equal(apiAdaptive.requests[0]!.body.system, undefined);
+  assert.equal(apiAdaptive.requests[0]!.body.tools[0].input_schema.anyOf, undefined);
+
+  const apiEnabled = fixture(apiKeyVariant, minimal("anthropic"));
+  apiEnabled.input.model = "claude-sonnet-4-5";
+  apiEnabled.input.thinking = "low";
+  assert.equal((await apiEnabled.run()).stopReason, "stop");
+  assert.equal(apiEnabled.requests[0]!.url, "https://api.anthropic.com/v1/messages");
+  assert.equal(apiEnabled.requests[0]!.headers.get("anthropic-beta"), "interleaved-thinking-2025-05-14");
+  assert.deepEqual(apiEnabled.requests[0]!.body.thinking, { type: "enabled", budget_tokens: 2048 });
+
+  // 5. OAuth maps built-in Claude Code tool names out and back, normalizes tool call IDs, and skips empty user text.
+  const bashToolStream = [
+    e("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "Bash", input: { cmd: "ls" } } }),
+    e("content_block_stop", { index: 0 }),
+    e("message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } }),
+    e("message_stop"),
+  ].map(frame).join("");
+  const oauthTools = fixture(oauthVariant, bashToolStream);
+  oauthTools.input.tools = [{ name: "bash", description: "Run shell", inputSchema: { type: "object", properties: { cmd: { type: "string" } } } }];
+  oauthTools.input.messages = [
+    { role: "user", content: "" },
+    { role: "user", content: "List files" },
+    { role: "assistant", content: [{ type: "toolCall", id: "bad:id.1", name: "bash", arguments: { cmd: "pwd" } }], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }, stopReason: "toolUse", provider: "anthropic", accountId: oauthVariant.resolved.accountId, model: oauthVariant.model, timestamp: 1 },
+    { role: "toolResult", toolCallId: "bad:id.1", toolName: "bash", content: "/tmp" },
+  ];
+  const mappedResult = await oauthTools.run();
+  assert.equal(oauthTools.requests[0]!.body.tools[0].name, "Bash");
+  assert.equal(oauthTools.requests[0]!.body.messages[0].content.length, 1);
+  assert.equal(oauthTools.requests[0]!.body.messages[0].content[0].text, "List files");
+  assert.equal(oauthTools.requests[0]!.body.messages[1].content[0].id, "bad_id_1");
+  assert.equal(oauthTools.requests[0]!.body.messages[1].content[0].name, "Bash");
+  assert.equal(oauthTools.requests[0]!.body.messages[2].content[0].tool_use_id, "bad_id_1");
+  assert.equal(mappedResult.content[0]?.type, "toolCall");
+  assert.equal(mappedResult.content[0]?.type === "toolCall" && mappedResult.content[0].name, "bash");
+
+  // 6. Legacy Claude 3.5 Haiku clamps max_tokens to 8192 and omits thinking.
+  const legacyHaiku = fixture(oauthVariant, minimal("anthropic"));
+  legacyHaiku.input.model = "claude-3-5-haiku-20241022";
+  legacyHaiku.input.thinking = "high";
+  assert.equal((await legacyHaiku.run()).stopReason, "stop");
+  assert.equal(legacyHaiku.requests[0]!.body.max_tokens, 8_192);
+  assert.equal(legacyHaiku.requests[0]!.body.thinking, undefined);
 });
 
 test("OpenAI non-reasoning models omit unsupported effort settings", async () => {

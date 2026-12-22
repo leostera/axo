@@ -136,7 +136,7 @@ export class CloudAgentRuntime {
       const target = selectedTarget(snapshot, { provider: legacy.provider, id: legacy.model }, legacy.thinking);
       return target ? { provider: qualifiedProvider(target), model: legacy.model, thinking: legacy.thinking } : null;
     }
-    const account = snapshot.providers.flatMap(p => p.accounts).find(a => a.connected && a.models.length);
+    const account = snapshot.providers.flatMap(p => p.accounts).find(a => a.connected && (a.models.length || a.defaultModel));
     const model = account?.defaultModel ?? (account?.models[0] ? { model: account.models[0].id, thinking: "off" as const } : null);
     return account && model ? { ...model, provider: qualifiedProvider(account) } : null;
   }
@@ -360,7 +360,8 @@ export class CloudAgentRuntime {
     const pi = this.deps.metadata(id)!.pi!;
     const selected = pi.model!;
     const providerSnapshot = await this.providers();
-    const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), this.deps.account, () => this.providers(), signal);
+    const pinned = !(selected.provider === AUTO_MODEL.provider && selected.id === AUTO_MODEL.id);
+    const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), this.deps.account, () => this.providers(), signal, { pinned });
     for (let round = 0; round < CLOUD_MAX_TOOL_ROUNDS; round++) {
       signal.throwIfAborted();
       await this.injectSteering(id, turn, messages);
