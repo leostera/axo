@@ -5,7 +5,7 @@ import Foundation
 public enum SessionStatusDuration {
   public static func since(_ session: RemoteSession) -> Date? {
     switch session.status {
-    case .working, .ready, nil:
+    case .working, .starting, .ready, nil:
       return session.statusChangedAt
         ?? (try? Date(session.updatedAt, strategy: .iso8601))
         ?? (try? Date(session.updatedAt, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
@@ -14,10 +14,11 @@ public enum SessionStatusDuration {
   }
 
   public static func text(since: Date, now: Date) -> String {
-    let seconds = max(0, Int(now.timeIntervalSince(since)))
-    if seconds < 60 { return "\(seconds)s" }
-    if seconds < 3_600 { return "\(seconds / 60)m \(seconds % 60)s" }
-    if seconds < 86_400 { return "\(seconds / 3_600)h \((seconds % 3_600) / 60)m" }
-    return "\(seconds / 86_400)d \((seconds % 86_400) / 3_600)h"
+    ChatMenu.age(of: since, now: now)
+  }
+
+  public static func description(since: Date, now: Date, working: Bool) -> String {
+    let label = text(since: since, now: now)
+    return "\(working ? "Working" : "Idle") for \(label == "now" ? "<1m" : label)"
   }
 }

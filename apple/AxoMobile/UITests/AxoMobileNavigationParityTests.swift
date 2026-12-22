@@ -5,6 +5,7 @@ final class AxoMobileNavigationParityTests: XCTestCase {
   @MainActor
   func testSidebarHasOneAskAxoAndOneSessionsGroup() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_MENU": "1", "AXO_PHONE_PREVIEW_METADATA": "1"]
     app.launch()
@@ -51,6 +52,7 @@ final class AxoMobileNavigationParityTests: XCTestCase {
   @MainActor
   func testProjectEditorOffersExtendedIconsEmojiAndRoleDefaults() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_MENU": "1"]
     app.launch()

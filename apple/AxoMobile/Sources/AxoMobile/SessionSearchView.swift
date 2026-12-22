@@ -142,8 +142,7 @@ struct SessionSearchView: View {
         }
         Spacer(minLength: 0)
         HStack(spacing: 8) {
-          Text(ChatMenu.age(of: ChatMenu.activity(match.session), now: .now))
-            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+          SessionElapsedTime(session: match.session, fallback: ChatMenu.activity(match.session))
           SessionMarker(busy: activity.working, needs: activity.needsAttention, unread: unread && marker.showsDot, stopped: activity.stopped)
         }.frame(height: 18)
       }

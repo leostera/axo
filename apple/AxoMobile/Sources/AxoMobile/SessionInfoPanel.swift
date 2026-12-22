@@ -100,7 +100,16 @@ private struct SessionFacts: View {
       .padding(.horizontal, 16).padding(.vertical, 11)
       .accessibilityElement(children: .combine)
       .accessibilityIdentifier("session-info-agent")
-      Fact(label: "Status", value: status)
+      HStack(spacing: 8) {
+        Text("Status").foregroundStyle(.secondary)
+        Spacer(minLength: 8)
+        Text(status)
+        SessionElapsedTime(session: session, fallback: ChatMenu.activity(session))
+      }
+      .font(.callout)
+      .padding(.horizontal, 16).padding(.vertical, 11)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("session-info-status")
       Fact(label: ConversationInfo.hostLabel(hosts.first { $0.hostId == session.hostId }),
         value: "\(workbench.hostLabel), \(workbench.status == .online ? "online" : "offline")")
       if let folder = session.folderName { Fact(label: "Folder", value: folder) }

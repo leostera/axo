@@ -20,6 +20,7 @@ final class AxoMobileMetadataTests: XCTestCase {
   @MainActor
   func testCompactHeaderKeepsMetadataButSidebarRowsStaySingleLine() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
       "AXO_PHONE_PREVIEW_METADATA": "1"]
@@ -49,6 +50,7 @@ final class AxoMobileMetadataTests: XCTestCase {
   @MainActor
   func testWorkingAndIdleRowsShowTheirLifecycleElapsedDuration() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
       "AXO_PHONE_PREVIEW_STATUS_CLOCK": "1", "AXO_PHONE_PREVIEW_METADATA": "1"]
@@ -67,6 +69,7 @@ final class AxoMobileMetadataTests: XCTestCase {
   @MainActor
   func testChatInfoShowsFullContextAndCopyableAgentIdentity() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
       "AXO_PHONE_PREVIEW_METADATA": "1"]
@@ -106,6 +109,7 @@ final class AxoMobileMetadataTests: XCTestCase {
   @MainActor
   func testChatInfoHidesAbsentPurposeAndCurrentStatus() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "1"]
     app.launch()
@@ -121,6 +125,7 @@ final class AxoMobileMetadataTests: XCTestCase {
   @MainActor
   func testProjectSessionListShowsMetadataBesideCoordinatorIdentity() {
     continueAfterFailure = false
+    XCUIDevice.shared.orientation = .portrait
     let app = XCUIApplication()
     app.launchEnvironment = ["AXO_PHONE_PREVIEW": "1", "AXO_PHONE_PREVIEW_CHAT": "2",
       "AXO_PHONE_PREVIEW_COORDINATOR": "1", "AXO_PHONE_PREVIEW_METADATA": "1"]
