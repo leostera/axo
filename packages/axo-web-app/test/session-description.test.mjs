@@ -4,13 +4,20 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { chromePath, hostId, listed, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
-for (const width of [1200, 375]) test(`session icons and tweet-sized descriptions align in sidebar, directory and workspace at ${width}px`, {
+for (const width of [1200, 375]) test(`sidebar omits descriptions while directory and workspace keep wrapped descriptions at ${width}px`, {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {
-  const id = sid(1), memberId = sid(2), blankId = sid(3), projectId = sid(74);
-  const sessions = [listed(id, "Blob payload prototype", 1), listed(memberId, "Layout review", 1), listed(blankId, "No description", 1)];
+  const id = sid(1), memberId = sid(2), blankId = sid(3), workingId = sid(4), projectId = sid(74);
+  const sessions = [
+    listed(id, "Blob payload prototype", 1),
+    listed(memberId, "Layout review", 1),
+    listed(blankId, "No description", 1),
+    listed(workingId, "Active rollout", 1),
+  ];
   Object.assign(sessions[0].metadata, { emoji: "👩🏽‍💻", agent: "pi" });
   Object.assign(sessions[1].metadata, { emoji: "🚀", agent: "claude-code" });
+  sessions[3].status = "working";
+  Object.assign(sessions[3].metadata, { emoji: "⚡", agent: "codex", purpose: "Roll out sidebar updates", statusText: "Verifying desktop rows" });
   const cloud = await startCloud(new Map(sessions.map(row => [row.sessionId, [record(1, { role: "user", content: "Review the prototype" })]])), sessions, {
     projects: [{ id: projectId, name: "Web polish", icon: "cube", instructions: "", pinned: true, archived: false,
       sessions: [{ hostId, sessionId: memberId }] }],
@@ -46,7 +53,9 @@ for (const width of [1200, 375]) test(`session icons and tweet-sized description
     const sidebar = page.getByRole("navigation", { name: "Chats" });
     const row = sidebar.locator(".chat-row").filter({ hasText: "Blob payload prototype" });
     const blank = sidebar.locator(".chat-row").filter({ hasText: "No description" });
+    const workingRow = sidebar.locator(".chat-row").filter({ hasText: "Active rollout" });
     await row.waitFor();
+    await workingRow.waitFor();
     await row.locator(".session-icon-emoji").getByText("👩🏽‍💻", { exact: true }).waitFor();
     await blank.locator(".session-icon > .icon").waitFor(); // Unknown agents keep a quiet generic mark.
     for (const agent of ["pi", "codex", "opencode", "claude-code"]) {
@@ -57,39 +66,55 @@ for (const width of [1200, 375]) test(`session icons and tweet-sized description
     const blankHeight = (await blank.boundingBox()).height;
     const headerHeight = (await header.boundingBox()).height;
     cloud.metadata(id, { purpose, statusText });
-    await checkDescription(row);
+    await header.locator(".session-purpose").getByText(purpose, { exact: true }).waitFor();
+    assert.equal(await sidebar.locator(".session-details").count(), 0, "left sidebar never renders session descriptions");
+    assert.equal(await row.locator(".chat-row-name").textContent(), "Blob payload prototype");
+    assert.equal(await workingRow.locator(".chat-row-name").textContent(), "Active rollout");
+    assert.equal((await row.boundingBox()).height, emptyHeight, "sidebar row stays compact single-line when described");
+    assert.equal((await workingRow.boundingBox()).height, emptyHeight, "working sidebar row stays compact single-line when described");
     assert.equal((await blank.boundingBox()).height, blankHeight);
     assert.equal((await header.boundingBox()).height, headerHeight);
+    const checkCentered = async (row, markerSelector, copySelector) => {
+      const marker = await row.locator(markerSelector).boundingBox();
+      const copy = await row.locator(copySelector).boundingBox();
+      const markerCenter = marker.y + marker.height / 2;
+      const copyCenter = copy.y + copy.height / 2;
+      assert.ok(Math.abs(markerCenter - copyCenter) < 3, "metadata stays vertically centered on single-line row");
+    };
     const checkTopAligned = async (row, markerSelector, copySelector) => {
       const marker = await row.locator(markerSelector).boundingBox();
       const copy = await row.locator(copySelector).boundingBox();
       assert.ok(Math.abs(marker.y - copy.y) < 4, "metadata stays on the title line");
     };
-    const checkLeadingIcon = async (row, copySelector) => {
-      await checkTopAligned(row, ".session-icon", copySelector);
+    const checkLeadingIcon = async (row, copySelector, align = checkTopAligned) => {
+      await align(row, ".session-icon", copySelector);
       const icon = row.locator(".session-icon");
       const box = await icon.boundingBox();
-      const copy = await row.locator(copySelector).boundingBox();
+      const copyEl = row.locator(copySelector);
+      const copy = await copyEl.boundingBox();
+      const copyPaddingLeft = await copyEl.evaluate(el => parseFloat(getComputedStyle(el).paddingLeft) || 0);
       assert.equal(box.width, 18);
       assert.equal(box.height, 18);
-      assert.ok(box.x + box.width < copy.x, "session mark is to the left of the title");
+      assert.ok(box.x + box.width <= copy.x && box.x + box.width < copy.x + copyPaddingLeft,
+        "session mark is to the left of the title");
       assert.equal(await icon.getAttribute("aria-hidden"), "true", "decorative marks never change row names");
     };
-    await checkTopAligned(row, ".chat-row-marker", ".chat-row-name");
-    await checkLeadingIcon(row, ".chat-row-title");
+    await checkCentered(row, ".chat-row-marker", ".chat-row-name");
+    await checkLeadingIcon(row, ".chat-row-name", checkCentered);
+    await checkCentered(workingRow, ".chat-row-marker", ".chat-row-name");
+    await checkLeadingIcon(workingRow, ".chat-row-name", checkCentered);
     const fallbackColor = await blank.locator(".session-icon").evaluate(el => getComputedStyle(el).color);
-    const wrappedHeight = (await row.boundingBox()).height;
     await row.hover();
-    assert.equal((await row.boundingBox()).height, wrappedHeight, "hover actions never reflow descriptions");
+    assert.equal((await row.boundingBox()).height, emptyHeight, "hover actions never reflow single-line sidebar rows");
     await page.mouse.move(width - 1, 843);
     await screenshot("sidebar");
-    // Selecting another row leaves a real unread dot on the described row, also on its title line.
+    // Selecting another row leaves a real unread dot on the described row, still centered on one line.
     await blank.click();
     await page.getByRole("heading", { name: "No description", exact: true }).waitFor();
     cloud.activity(id, Math.floor(Date.now() / 1000) + 60);
     if (width < 900) await page.getByRole("button", { name: "Chats menu", exact: true }).click();
     await row.getByRole("img", { name: "New activity", exact: true }).waitFor();
-    await checkTopAligned(row, ".chat-row-marker", ".chat-row-name");
+    await checkCentered(row, ".chat-row-marker", ".chat-row-name");
     await sidebar.getByRole("link", { name: "Sessions", exact: true }).click();
     const directory = page.locator(".sessions-row").filter({ hasText: "Blob payload prototype" });
     await checkDescription(directory);
@@ -136,8 +161,9 @@ for (const width of [1200, 375]) test(`session icons and tweet-sized description
     if (width < 900) await workspace.getByRole("button", { name: "Close workspace", exact: true }).click();
     await page.goto(`${base}/${hostId}/${id}`, { waitUntil: "networkidle" });
     cloud.metadata(id, { purpose: undefined, statusText: undefined });
+    await header.locator(".session-details").waitFor({ state: "hidden" });
     if (width < 900) await page.getByRole("button", { name: "Chats menu", exact: true }).click();
-    await row.locator(".session-details").waitFor({ state: "hidden" });
+    assert.equal(await row.locator(".session-details").count(), 0);
     assert.equal((await row.boundingBox()).height, emptyHeight);
   } finally { await app.close(); }
 });

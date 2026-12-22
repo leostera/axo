@@ -25,11 +25,13 @@ test("working sidebar rows stay alphabetical through activity updates while idle
     const names = () => rows.evaluateAll(rows => rows.map(row => row.title.trim()));
     assert.deepEqual(await names(), expected);
     for (const id of [sid(3), sid(1), sid(2)]) {
-      cloud.metadata(id, { lastMessageAt: Math.floor(Date.now() / 1000), statusText: "Activity tick" });
-      await page.locator(".chat-row").filter({ has: page.getByText("Activity tick", { exact: true }) }).waitFor();
+      cloud.metadata(id, { lastMessageAt: Math.floor(Date.now() / 1000), statusText: "Activity tick", emoji: "⚡" });
+      await page.locator(".chat-row .session-icon-emoji").getByText("⚡", { exact: true }).waitFor();
+      assert.equal(await page.locator(".chat-row .session-details").count(), 0);
+      assert.equal(await page.locator(".chat-row").getByText("Activity tick", { exact: true }).count(), 0);
       assert.deepEqual(await names(), expected);
-      cloud.metadata(id, { statusText: undefined });
-      await page.getByText("Activity tick", { exact: true }).waitFor({ state: "hidden" });
+      cloud.metadata(id, { statusText: undefined, emoji: null });
+      await page.locator(".chat-row .session-icon-emoji").getByText("⚡", { exact: true }).waitFor({ state: "hidden" });
     }
   } finally { await app.close(); }
 });

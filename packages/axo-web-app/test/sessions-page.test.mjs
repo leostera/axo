@@ -91,13 +91,12 @@ test("optional purpose and status text render live without replacing names or ac
       assert.equal(await surface.locator(".session-status-text").getAttribute("title"), `Status: ${statusText}`);
       assert.equal(await surface.locator("checks").count(), 0, "context renders as text, never markup");
     }
-    await row.getByText(`${purpose} · ${statusText}`, { exact: true }).waitFor();
-    assert.ok((await row.boundingBox()).height > rowHeight);
+    assert.equal(await row.locator(".session-details").count(), 0);
+    assert.equal(await row.locator(".chat-row-name").textContent(), "Release");
+    assert.equal((await row.boundingBox()).height, rowHeight);
     assert.equal((await header.boundingBox()).height, headerHeight);
     await page.getByRole("heading", { name: "Release", exact: true }).waitFor();
     assert.equal(await row.locator(".chat-row-marker").count(), 1);
-    assert.ok(await row.locator(".session-details").evaluate(el => el.clientHeight > 14
-      && getComputedStyle(el).whiteSpace === "normal" && el.scrollWidth <= el.clientWidth));
 
     cloud.metadata(id, { statusText: "Ready for review" });
     await header.getByText("Ready for review", { exact: true }).waitFor();
@@ -109,7 +108,7 @@ test("optional purpose and status text render live without replacing names or ac
     await directoryRow.getByText(purpose, { exact: true }).waitFor();
     cloud.metadata(id, { purpose: undefined, statusText: undefined });
     await directoryRow.locator(".session-details").waitFor({ state: "hidden" });
-    await row.locator(".session-details").waitFor({ state: "hidden" });
+    assert.equal(await row.locator(".session-details").count(), 0);
     assert.equal((await row.boundingBox()).height, rowHeight);
     await directoryRow.getByRole("link").click();
     await header.locator(".session-details").waitFor({ state: "hidden" });

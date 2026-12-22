@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
-import { SessionDetails } from "./session-details.tsx";
 import { SessionIcon } from "./session-icon.tsx";
 import { followInApp } from "./route.ts";
 import {
@@ -393,7 +392,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
         <SessionIcon session={session} />
-        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}><span className="chat-row-title">{chatTitle(session)}</span><SessionDetails session={session} wrap /></span>
+        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
         <span className="chat-row-marker">
           <SessionMarker activity={sessionActivity(entry, asking, working)} unread={dot}
             fallback={<span className="chat-row-age">{age}</span>} />
