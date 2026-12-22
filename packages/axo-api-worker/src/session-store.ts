@@ -14,7 +14,7 @@ import {
 } from "@axo/protocol";
 import type { EntryRecord, TranscriptHeader } from "@leostera/atxf";
 import { addColumns, migrate, type SchemaStep } from "./schema";
-import { ATXF_CONVERTER, AtxfTranslator, storedForm, withNative } from "./session-atxf";
+import { ATXF_CONVERTER, AtxfTranslator, SqliteAtxfTranslator, storedForm, withNative } from "./session-atxf";
 import { createUsageTables, readUsage } from "./session-usage";
 import {
   SEGMENT_BYTES,
@@ -79,7 +79,13 @@ export type ReadRequest = {
 // ReadResult is shared with in-worker transcript writers without importing this DO.
 
 type Transcript = { header: string; header_hash: string; epoch: number };
-type Translation = { atxf_through: number; atxf_error: string | null };
+type Translation = {
+  atxf_through: number;
+  atxf_error: string | null;
+  atxf_state_through: number;
+  atxf_state_epoch: number;
+  atxf_first_context: number | null;
+};
 
 /** A Session's ATXF so far (RFD0035): the header, and records `from` on with `native` restored. */
 export type AtxfRead = {
@@ -99,8 +105,6 @@ const encoder = new TextEncoder();
 /** At most this many records, or about this many bytes of lines, are translated in one alarm. */
 const TRANSLATE_RECORDS = 2048;
 const TRANSLATE_BYTES = 16 * 1_048_576;
-/** Lines read back per query when rebuilding the stream. */
-const REPLAY_PAGE = 256;
 /**
  * The most a SessionDO keeps of what cuts deleted and R2 has not given back. A cut that would
  * keep more is refused, deleting nothing: past this the object nears its storage limit, and a
@@ -204,11 +208,40 @@ const SESSION_SCHEMA: readonly SchemaStep[] = [
     addColumns(sql, "storage_epochs", { header: "TEXT", header_hash: "TEXT" });
   },
   createUsageTables,
+  (sql) => {
+    // Partial covering index so `head()` reads only unreferenced/null-id heads instead of scanning `records`.
+    sql.exec("CREATE INDEX IF NOT EXISTS records_heads ON records(hash) WHERE referenced = 0 OR id IS NULL");
+    // Persistent O(1)-per-record ATXF translator state so cold wake-ups never replay 1..atxf_through.
+    addColumns(sql, "transcript", {
+      atxf_state_through: "INTEGER NOT NULL DEFAULT 0",
+      atxf_state_epoch: "INTEGER NOT NULL DEFAULT 0",
+      atxf_first_context: "INTEGER",
+    });
+    sql.exec(`CREATE TABLE IF NOT EXISTS atxf_records (
+      atxf_id TEXT PRIMARY KEY,
+      cursor INTEGER NOT NULL,
+      parent_id TEXT,
+      type TEXT NOT NULL,
+      hash TEXT NOT NULL)`);
+    sql.exec("CREATE INDEX IF NOT EXISTS atxf_records_by_cursor ON atxf_records(cursor)");
+    sql.exec(`CREATE TABLE IF NOT EXISTS atxf_aliases (
+      native_id TEXT NOT NULL,
+      cursor INTEGER NOT NULL,
+      atxf_id TEXT,
+      PRIMARY KEY (native_id, cursor))`);
+    sql.exec("CREATE INDEX IF NOT EXISTS atxf_aliases_by_cursor ON atxf_aliases(cursor)");
+    sql.exec(`CREATE TABLE IF NOT EXISTS atxf_tool_calls (
+      tool_call_id TEXT PRIMARY KEY,
+      cursor INTEGER NOT NULL)`);
+    sql.exec("CREATE INDEX IF NOT EXISTS atxf_tool_calls_by_cursor ON atxf_tool_calls(cursor)");
+  },
 ];
 
 export class AxoSessionDO extends DurableObject<Env> {
-  /** The stream that translated records 1..`through` of `epoch`, while this object is in memory. */
-  private translator: { epoch: number; through: number; read: AtxfTranslator } | undefined;
+  /** Immutable binding cached once loaded from `session_identity`. */
+  private boundIdentity: SessionBinding | undefined;
+  /** Validated ATXF header cached while warm so incremental appends skip re-parsing the header line. */
+  private validatedAtxfHeader: { header: string; converter: string; parsed: TranscriptHeader } | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -234,14 +267,15 @@ export class AxoSessionDO extends DurableObject<Env> {
     if (!this.owns(binding)) throw new Error("Session identity conflict");
     const transcript = this.transcript();
     if (!transcript) return null;
-    await this.catchUp();
+    const count = this.count();
+    await this.catchUp(count);
     const sql = this.ctx.storage.sql;
     return {
       epoch: transcript.epoch,
-      count: this.count(),
-      chain: this.chainAt(this.count(), transcript)!,
+      count,
+      chain: this.chainAt(count, transcript)!,
       heads: sql.exec<{ hash: string }>("SELECT hash FROM records WHERE referenced = 0 OR id IS NULL ORDER BY hash").toArray().map((row) => row.hash),
-      ...this.storedField(),
+      ...this.storedField(transcript, count),
     };
   }
 
@@ -265,7 +299,8 @@ export class AxoSessionDO extends DurableObject<Env> {
       outcome, epoch: transcript?.epoch ?? null, count: this.count(), chain: transcript ? this.chainAt(this.count(), transcript)! : null, fence: this.fence(),
     });
     if (this.fenced(fence)) return reject("fenced");
-    if (params.records.some((record) => encoder.encode(record.line).byteLength > PI3_MAX_LINE_BYTES)) return reject("invalid");
+    const byteLengths = params.records.map((record) => encoder.encode(record.line).byteLength);
+    if (byteLengths.some((length) => length > PI3_MAX_LINE_BYTES)) return reject("invalid");
     if (!transcript || (params.header !== undefined && params.header !== transcript.header && this.count() === 0 && params.from === 1)) {
       if (params.header === undefined || pi3Entry(params.header) === null) return reject(params.header === undefined ? "gap" : "invalid");
       if (params.epoch !== (transcript?.epoch ?? 1)) return reject("epoch");
@@ -284,21 +319,34 @@ export class AxoSessionDO extends DurableObject<Env> {
     }
 
     // Hash the new tail against what is stored and the batch so far.
-    const batchIds = new Map<string, string>();
-    const hashOf = (id: string) => batchIds.get(id) ?? sql.exec<{ hash: string }>(
-      "SELECT hash FROM records WHERE id = ? ORDER BY cursor DESC LIMIT 1", id).toArray()[0]?.hash;
+    const knownHashes = new Map<string, string | undefined>();
+    const hashOf = (id: string) => {
+      if (knownHashes.has(id)) return knownHashes.get(id);
+      const found = sql.exec<{ hash: string }>(
+        "SELECT hash FROM records WHERE id = ? ORDER BY cursor DESC LIMIT 1", id).toArray()[0]?.hash;
+      knownHashes.set(id, found);
+      return found;
+    };
     let chain = this.chainAt(count, transcript)!;
-    const rows: Array<{ id: string | null; hash: string; chain: string; refs: string[]; line: string }> = [];
+    const rows: Array<{ id: string | null; hash: string; chain: string; refs: string[]; line: string; bytes: number }> = [];
     const cleared = new Set<string>();
-    for (const record of params.records.slice(overlap)) {
+    for (let i = overlap; i < params.records.length; i++) {
+      const record = params.records[i]!;
       const entry = pi3Entry(record.line);
       if (!entry) return reject("invalid");
       if (entry.id !== record.id) return reject("conflict");
       const hash = await pi3RecordHash(transcript.header_hash, record.line, entry, hashOf);
       if (hash !== record.hash) return reject("conflict");
       chain = await pi3FoldChain(chain, hash);
-      rows.push({ id: entry.id, hash, chain, refs: entry.refs.flatMap(([, id]) => (id !== null && hashOf(id) !== undefined ? [id] : [])), line: record.line });
-      if (entry.id !== null) batchIds.set(entry.id, hash);
+      rows.push({
+        id: entry.id,
+        hash,
+        chain,
+        refs: entry.refs.flatMap(([, id]) => (id !== null && hashOf(id) !== undefined ? [id] : [])),
+        line: record.line,
+        bytes: byteLengths[i]!,
+      });
+      if (entry.id !== null) knownHashes.set(entry.id, hash);
       const slot = clearedSlot(record.line);
       if (slot) cleared.add(slot);
     }
@@ -312,29 +360,39 @@ export class AxoSessionDO extends DurableObject<Env> {
       const now = this.transcript();
       if (this.count() !== count || (now ? now.epoch !== committed.epoch || (count > 0 && now.header !== committed.header) : !before))
         return reject("gap");
+      const headerChanged = !now || now.header !== committed.header;
+      if (headerChanged) {
+        sql.exec("DELETE FROM atxf_records");
+        sql.exec("DELETE FROM atxf_aliases");
+        sql.exec("DELETE FROM atxf_tool_calls");
+        this.validatedAtxfHeader = undefined;
+      }
       // A new header (only ever on an empty transcript) starts the translation over.
-      sql.exec(`INSERT INTO transcript (singleton, header, header_hash, epoch) VALUES (1, ?, ?, ?)
+      sql.exec(`INSERT INTO transcript (singleton, header, header_hash, epoch, atxf_state_epoch) VALUES (1, ?, ?, ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET header = excluded.header, header_hash = excluded.header_hash,
           atxf_header = CASE WHEN header = excluded.header THEN atxf_header END,
           atxf_converter = CASE WHEN header = excluded.header THEN atxf_converter END,
           atxf_through = CASE WHEN header = excluded.header THEN atxf_through ELSE 0 END,
+          atxf_state_through = CASE WHEN header = excluded.header THEN atxf_state_through ELSE 0 END,
+          atxf_state_epoch = CASE WHEN header = excluded.header THEN atxf_state_epoch ELSE excluded.epoch END,
+          atxf_first_context = CASE WHEN header = excluded.header THEN atxf_first_context ELSE NULL END,
           atxf_error = CASE WHEN header = excluded.header THEN atxf_error END`,
-        committed.header, committed.header_hash, committed.epoch);
+        committed.header, committed.header_hash, committed.epoch, committed.epoch);
       rows.forEach((row, index) => {
         const cursor = count + index + 1;
-        const bytes = encoder.encode(row.line).byteLength;
         const inline = row.line.length <= PART_CHARS;
         sql.exec("INSERT INTO records (cursor, id, hash, chain, refs, bytes, line) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          cursor, row.id, row.hash, row.chain, JSON.stringify(row.refs), bytes, inline ? row.line : null);
+          cursor, row.id, row.hash, row.chain, JSON.stringify(row.refs), row.bytes, inline ? row.line : null);
         if (!inline) splitParts(row.line).forEach((data, idx) =>
           sql.exec("INSERT INTO record_parts (cursor, idx, data) VALUES (?, ?, ?)", cursor, idx, data));
         for (const id of row.refs) sql.exec("UPDATE records SET referenced = 1 WHERE id = ? AND referenced = 0", id);
       });
       this.ensureEpoch(committed.epoch);
       this.armStore();
-      return { outcome: "committed", epoch: committed.epoch, count: count + rows.length, chain, added: rows.length, cleared: [...cleared], ...this.storedField(), fence: this.fence() };
+      const nextCount = count + rows.length;
+      return { outcome: "committed", epoch: committed.epoch, count: nextCount, chain, added: rows.length, cleared: [...cleared], ...this.storedField(committed, nextCount), fence: this.fence() };
     });
-    if (result.outcome === "committed") await this.translateAfterAppend(count);
+    if (result.outcome === "committed") await this.translateAfterAppend(count, committed.epoch, result.count);
     return result;
   }
 
@@ -369,18 +427,39 @@ export class AxoSessionDO extends DurableObject<Env> {
       sql.exec("DELETE FROM record_parts WHERE cursor > ?", keep);
       sql.exec("DELETE FROM usage_rollups");
       sql.exec("DELETE FROM usage_calls");
-      // The translations of the cut rows went with them; the stream read them, so it starts over.
+      // The translations of the cut rows went with them; trim incremental ATXF state to the cut.
       sql.exec("DELETE FROM atxf_parts WHERE cursor > ?", keep);
-      sql.exec("UPDATE transcript SET atxf_through = MIN(atxf_through, ?), atxf_error = NULL", keep);
-      this.translator = undefined;
+      const state = this.translation();
+      if (!state || state.atxf_state_epoch !== transcript.epoch) {
+        sql.exec("DELETE FROM atxf_records");
+        sql.exec("DELETE FROM atxf_aliases");
+        sql.exec("DELETE FROM atxf_tool_calls");
+        sql.exec(
+          "UPDATE transcript SET epoch = ?, atxf_through = MIN(atxf_through, ?), atxf_state_through = 0, atxf_state_epoch = ?, atxf_first_context = NULL, atxf_error = NULL",
+          epoch, keep, epoch,
+        );
+      } else {
+        sql.exec("DELETE FROM atxf_records WHERE cursor > ?", keep);
+        sql.exec("DELETE FROM atxf_aliases WHERE cursor > ?", keep);
+        sql.exec("DELETE FROM atxf_tool_calls WHERE cursor > ?", keep);
+        sql.exec(
+          `UPDATE transcript SET epoch = ?,
+             atxf_through = MIN(atxf_through, ?),
+             atxf_state_through = MIN(atxf_state_through, ?),
+             atxf_state_epoch = ?,
+             atxf_first_context = CASE WHEN atxf_first_context <= ? THEN atxf_first_context ELSE NULL END,
+             atxf_error = NULL`,
+          epoch, keep, keep, epoch, keep,
+        );
+      }
+      this.validatedAtxfHeader = undefined;
       sql.exec(`UPDATE records SET referenced = (id IS NOT NULL AND id IN (
         SELECT value FROM records AS later, json_each(later.refs)))`);
-      sql.exec("UPDATE transcript SET epoch = ?", epoch);
       sql.exec("INSERT INTO cuts (epoch, keep) VALUES (?, ?)", epoch, keep);
       return { outcome: "truncated", epoch, count: keep, chain: expectedChain, fence: this.fence() };
     });
     // The cut cleared any stop, since the line that caused it may be gone: try again if records wait.
-    if (result.outcome === "truncated") await this.scheduleAlarm();
+    if (result.outcome === "truncated") await this.scheduleAlarm(result.count);
     return result;
   }
 
@@ -406,21 +485,27 @@ export class AxoSessionDO extends DurableObject<Env> {
       const end = request.before !== undefined ? Math.min(count, request.before - 1) : count;
       range = { from: Math.max(1, end - (request.last ?? limit) + 1), to: end };
     }
-    const sizes = sql.exec<{ cursor: number; bytes: number }>(
-      "SELECT cursor, bytes FROM records WHERE cursor BETWEEN ? AND ? ORDER BY cursor", range.from, range.to).toArray();
-    // Keep the end nearest the reader's cursor: the start for `after`, the end otherwise.
-    const kept = request.after !== undefined ? sizes : sizes.reverse();
-    let bytes = 0;
-    const chosen: number[] = [];
-    for (const row of kept) {
-      if (chosen.length > 0 && bytes + row.bytes > SYNC.clientBytes) break;
-      bytes += row.bytes;
-      chosen.push(row.cursor);
+    const picked: Array<RecordRow & { bytes: number }> = [];
+    if (range.from <= range.to) {
+      let bytes = 0;
+      const order = request.after !== undefined ? "ASC" : "DESC";
+      for (const row of sql.exec<RecordRow & { bytes: number }>(
+        `SELECT cursor, id, hash, chain, format, bytes, line FROM records WHERE cursor BETWEEN ? AND ? ORDER BY cursor ${order}`,
+        range.from, range.to,
+      )) {
+        if (picked.length > 0 && bytes + row.bytes > SYNC.clientBytes) break;
+        bytes += row.bytes;
+        picked.push(row);
+      }
+      if (request.after === undefined) picked.reverse();
     }
-    chosen.sort((a, b) => a - b);
-    const records = chosen.length === 0 ? [] : sql.exec<RecordRow>(
-      "SELECT cursor, id, hash, chain, format, line FROM records WHERE cursor BETWEEN ? AND ? ORDER BY cursor", chosen[0]!, chosen.at(-1)!,
-    ).toArray().map((row) => ({ cursor: row.cursor, id: row.id, format: row.format as typeof PI3_FORMAT, line: row.line ?? this.parts(row.cursor), hash: row.hash }) satisfies ClientRecord);
+    const records = picked.map((row) => ({
+      cursor: row.cursor,
+      id: row.id,
+      format: row.format as typeof PI3_FORMAT,
+      line: row.line ?? this.parts(row.cursor),
+      hash: row.hash,
+    }) satisfies ClientRecord);
     const first = records[0]?.cursor ?? (request.after !== undefined ? request.after + 1 : range.from);
     await this.catchUp(count);
     return { kind: "records", epoch: transcript.epoch, count, records, older: first > 1 ? first : null, header: transcript.header };
@@ -434,15 +519,21 @@ export class AxoSessionDO extends DurableObject<Env> {
       "SELECT epoch, atxf_header, atxf_through, atxf_converter, atxf_error FROM transcript WHERE singleton = 1").toArray()[0];
     if (!row) return { epoch: null, count: 0, through: 0, converter: null, error: null, header: null, records: [] };
     // About `SYNC.clientBytes` of lines a page, as `read` sends; a larger record comes alone.
-    const records: EntryRecord[] = [];
-    let bytes = 0;
-    for (const record of sql.exec<{ cursor: number; bytes: number }>(
-      "SELECT cursor, bytes FROM records WHERE cursor >= ? AND cursor <= ? ORDER BY cursor LIMIT ?", from, row.atxf_through, limit).toArray()) {
-      if (records.length > 0 && bytes + record.bytes > SYNC.clientBytes) break;
-      bytes += record.bytes;
-      const stored = sql.exec<{ line: string | null; atxf: string | null }>("SELECT line, atxf FROM records WHERE cursor = ?", record.cursor).one();
-      records.push(withNative(stored.atxf ?? this.parts(record.cursor, "atxf_parts"), stored.line ?? this.parts(record.cursor)));
+    const picked: Array<{ cursor: number; line: string | null; atxf: string | null }> = [];
+    if (limit > 0 && from <= row.atxf_through) {
+      let bytes = 0;
+      for (const record of sql.exec<{ cursor: number; bytes: number; line: string | null; atxf: string | null }>(
+        "SELECT cursor, bytes, line, atxf FROM records WHERE cursor >= ? AND cursor <= ? ORDER BY cursor LIMIT ?",
+        from, row.atxf_through, limit,
+      )) {
+        if (picked.length > 0 && bytes + record.bytes > SYNC.clientBytes) break;
+        bytes += record.bytes;
+        picked.push({ cursor: record.cursor, line: record.line, atxf: record.atxf });
+      }
     }
+    const records = picked.map((record) =>
+      withNative(record.atxf ?? this.parts(record.cursor, "atxf_parts"), record.line ?? this.parts(record.cursor)),
+    );
     return {
       epoch: row.epoch, count: this.count(), through: row.atxf_through, converter: row.atxf_converter, error: row.atxf_error,
       header: row.atxf_header === null ? null : (JSON.parse(row.atxf_header) as TranscriptHeader), records,
@@ -515,8 +606,8 @@ export class AxoSessionDO extends DurableObject<Env> {
   }
 
   /** `stored` for an answer: absent without a bucket, since then R2 holds nothing to restore from. */
-  private storedField(): { stored?: number } {
-    return this.segments() ? { stored: this.storedCount() } : {};
+  private storedField(transcript?: Transcript, count?: number): { stored?: number } {
+    return this.segments() ? { stored: this.storedCount(transcript, count) } : {};
   }
 
   /**
@@ -524,8 +615,7 @@ export class AxoSessionDO extends DurableObject<Env> {
    * is stored and every epoch it keeps records of gave those back too; otherwise none, since a
    * restore of it would fail.
    */
-  private storedCount(): number {
-    const transcript = this.transcript();
+  private storedCount(transcript = this.transcript(), count?: number): number {
     if (!transcript) return 0;
     const sql = this.ctx.storage.sql;
     const row = (epoch: number) => sql.exec<StorageEpoch>("SELECT * FROM storage_epochs WHERE epoch = ?", epoch).toArray()[0];
@@ -536,7 +626,7 @@ export class AxoSessionDO extends DurableObject<Env> {
       if (!parent || parent.header_saved === 0 || parent.verified < child.keep) return 0;
       child = parent;
     }
-    return Math.min(current.verified, this.count());
+    return Math.min(current.verified, count ?? this.count());
   }
 
   private storageRow(): StorageRow {
@@ -719,9 +809,10 @@ export class AxoSessionDO extends DurableObject<Env> {
    */
   private async store(): Promise<void> {
     const bucket = this.segments();
+    if (!bucket) return;
     const sql = this.ctx.storage.sql;
     const state = this.storageRow();
-    if (!bucket || state.refused !== null || state.due_at === null || state.due_at > Date.now()) return;
+    if (state.refused !== null || state.due_at === null || state.due_at > Date.now()) return;
     const binding = this.identity();
     const transcript = this.transcript();
     if (!binding || !transcript) {
@@ -813,12 +904,12 @@ export class AxoSessionDO extends DurableObject<Env> {
    * Sets the one alarm to the earliest job (RFD0044, oneAlarm): now if translation waits, or when
    * R2 is due. Nothing else sets it, since setting it replaces the other job's time.
    */
-  private async scheduleAlarm(): Promise<void> {
+  private async scheduleAlarm(count?: number): Promise<void> {
     const state = this.translation();
     const now = Date.now();
     const due = this.segments() ? this.storageRow() : undefined;
     const times: number[] = [];
-    if (state && state.atxf_error === null && state.atxf_through < this.count()) times.push(now);
+    if (state && state.atxf_error === null && state.atxf_through < (count ?? this.count())) times.push(now);
     if (due && due.refused === null && due.due_at !== null) times.push(Math.max(now, due.due_at));
     if (times.length === 0) return;
     const at = Math.min(...times);
@@ -829,29 +920,35 @@ export class AxoSessionDO extends DurableObject<Env> {
   }
 
   private identity(): SessionBinding | undefined {
+    if (this.boundIdentity) return this.boundIdentity;
     const row = this.ctx.storage.sql.exec<{ account_id: string; host_id: string; session_id: string }>(
       "SELECT account_id, host_id, session_id FROM session_identity WHERE singleton = 1").toArray()[0];
-    return row && { accountId: row.account_id, hostId: row.host_id, sessionId: row.session_id };
+    if (!row) return undefined;
+    this.boundIdentity = { accountId: row.account_id, hostId: row.host_id, sessionId: row.session_id };
+    return this.boundIdentity;
   }
 
   /**
-   * Translates a batch just committed after `before` records, in this call when the stream is in
-   * memory and caught up; otherwise, or for what remains, an alarm does it.
+   * Translates a batch just committed after `before` records inline whenever persistent ATXF state
+   * is caught up (warm or cold after DO eviction), avoiding a separate alarm wake-up; legacy DOs
+   * needing a one-time state backfill, or anything that exceeds the batch budget, finish in an alarm.
    */
-  private async translateAfterAppend(before: number): Promise<void> {
+  private async translateAfterAppend(before: number, epoch: number, count: number): Promise<void> {
     const behind = this.translation();
-    if (behind && behind.atxf_error === null) {
-      const warm = this.translator !== undefined && this.translator.through === before;
-      if (behind.atxf_through === before && (warm || before === 0)) this.translate(SYNC.appendRecords, TRANSLATE_BYTES);
+    if (behind && behind.atxf_error === null && behind.atxf_through === before) {
+      const ready = before === 0 || (behind.atxf_state_through === before && behind.atxf_state_epoch === epoch);
+      if (ready) this.translate(SYNC.appendRecords, TRANSLATE_BYTES);
     }
-    await this.scheduleAlarm();
+    await this.scheduleAlarm(count);
   }
 
   /**
    * Translates records after `atxf_through`, in cursor order, up to `records` records or about
-   * `bytes` bytes of lines, rebuilding the stream first if this object lost it. Returns whether
-   * more remain. Writes nothing but the ATXF columns, and stops for good, with `atxf_error`, at a
-   * line the stream refuses or a stored translation it can't reproduce.
+   * `bytes` bytes of lines, using persistent indexed SQLite state in O(delta) time and rowsRead.
+   * For pre-existing DOs upgraded from older schemas (`atxf_state_through < atxf_through`),
+   * backfills the lookup tables once from stored ATXF metadata without rehashing. Returns whether
+   * more remain. Writes nothing but the ATXF columns and state tables, and stops for good, with
+   * `atxf_error`, at a line the translator refuses.
    */
   private translate(records: number, bytes: number): boolean {
     const sql = this.ctx.storage.sql;
@@ -861,29 +958,90 @@ export class AxoSessionDO extends DurableObject<Env> {
     const count = this.count();
     if (state.atxf_through >= count) return false;
     const stop = (at: number, error: unknown) => {
-      this.translator = undefined;
+      this.validatedAtxfHeader = undefined;
       const message = error instanceof Error ? error.message : String(error);
       sql.exec("UPDATE transcript SET atxf_error = ?", `record ${at}: ${message}`);
       console.error(JSON.stringify({ event: "session.atxf_stopped", cursor: at, error: message }));
       return false;
     };
 
-    let read: AtxfTranslator;
+    let header: TranscriptHeader;
     try {
-      read = this.resume(transcript, state.atxf_through);
+      header = this.ensureAtxfHeader(transcript, state.atxf_through);
     } catch (error) {
       return stop(state.atxf_through, error);
     }
-    let cursor = state.atxf_through;
+
+    let stateThrough = state.atxf_state_through;
+    let firstContext = state.atxf_first_context;
+    if (state.atxf_through === 0 || state.atxf_state_epoch !== transcript.epoch) {
+      if (stateThrough > 0 || state.atxf_state_epoch !== transcript.epoch) {
+        this.ctx.storage.transactionSync(() => {
+          sql.exec("DELETE FROM atxf_records");
+          sql.exec("DELETE FROM atxf_aliases");
+          sql.exec("DELETE FROM atxf_tool_calls");
+          sql.exec("UPDATE transcript SET atxf_state_through = 0, atxf_state_epoch = ?, atxf_first_context = NULL", transcript.epoch);
+        });
+      }
+      stateThrough = 0;
+      firstContext = null;
+    } else if (stateThrough > state.atxf_through) {
+      this.ctx.storage.transactionSync(() => {
+        sql.exec("DELETE FROM atxf_records WHERE cursor > ?", state.atxf_through);
+        sql.exec("DELETE FROM atxf_aliases WHERE cursor > ?", state.atxf_through);
+        sql.exec("DELETE FROM atxf_tool_calls WHERE cursor > ?", state.atxf_through);
+        sql.exec(
+          `UPDATE transcript SET atxf_state_through = ?,
+             atxf_first_context = CASE WHEN atxf_first_context <= ? THEN atxf_first_context ELSE NULL END`,
+          state.atxf_through, state.atxf_through,
+        );
+      });
+      stateThrough = state.atxf_through;
+      if (firstContext !== null && firstContext > state.atxf_through) firstContext = null;
+    }
+
+    const translator = new SqliteAtxfTranslator(sql, header, firstContext);
+    let remainingRecords = records;
     let spent = 0;
+
+    if (stateThrough < state.atxf_through) {
+      let backfillError: { at: number; error: unknown } | undefined;
+      this.ctx.storage.transactionSync(() => {
+        for (const row of sql.exec<{ cursor: number; id: string | null; atxf_hash: string | null; atxf: string | null; line: string | null; bytes: number }>(
+          "SELECT cursor, id, atxf_hash, atxf, line, bytes FROM records WHERE cursor > ? AND cursor <= ? ORDER BY cursor LIMIT ?",
+          stateThrough, state.atxf_through, remainingRecords,
+        )) {
+          if (spent > 0 && spent + row.bytes > bytes) break;
+          try {
+            const storedAtxf = row.atxf ?? this.parts(row.cursor, "atxf_parts");
+            translator.backfill(row.cursor, row.id, row.atxf_hash, storedAtxf, () => row.line ?? this.parts(row.cursor));
+          } catch (error) {
+            backfillError = { at: row.cursor, error };
+            break;
+          }
+          stateThrough = row.cursor;
+          spent += row.bytes;
+          remainingRecords -= 1;
+        }
+        sql.exec(
+          "UPDATE transcript SET atxf_state_through = ?, atxf_state_epoch = ?, atxf_first_context = ?",
+          stateThrough, transcript.epoch, translator.firstContext,
+        );
+      });
+      if (backfillError) return stop(backfillError.at, backfillError.error);
+      if (stateThrough < state.atxf_through) return true;
+      if (remainingRecords <= 0 || spent >= bytes) return state.atxf_through < count;
+    }
+
+    let cursor = state.atxf_through;
     let refused: { at: number; error: unknown } | undefined;
     this.ctx.storage.transactionSync(() => {
       for (const row of sql.exec<{ cursor: number; line: string | null; bytes: number }>(
-        "SELECT cursor, line, bytes FROM records WHERE cursor > ? ORDER BY cursor LIMIT ?", cursor, records).toArray()) {
+        "SELECT cursor, line, bytes FROM records WHERE cursor > ? ORDER BY cursor LIMIT ?", cursor, remainingRecords)) {
         if (spent > 0 && spent + row.bytes > bytes) break;
         let record: EntryRecord & { hash: string };
         try {
-          record = read.next(row.line ?? this.parts(row.cursor));
+          record = translator.next(row.cursor, row.line ?? this.parts(row.cursor));
         } catch (error) {
           refused = { at: row.cursor, error };
           break;
@@ -891,51 +1049,50 @@ export class AxoSessionDO extends DurableObject<Env> {
         const stored = storedForm(record);
         const inline = stored.length <= PART_CHARS;
         sql.exec("UPDATE records SET atxf_hash = ?, atxf = ? WHERE cursor = ?", record.hash, inline ? stored : null, row.cursor);
-        sql.exec("DELETE FROM atxf_parts WHERE cursor = ?", row.cursor);
-        if (!inline) splitParts(stored).forEach((data, idx) =>
-          sql.exec("INSERT INTO atxf_parts (cursor, idx, data) VALUES (?, ?, ?)", row.cursor, idx, data));
+        if (!inline) {
+          sql.exec("DELETE FROM atxf_parts WHERE cursor = ?", row.cursor);
+          splitParts(stored).forEach((data, idx) =>
+            sql.exec("INSERT INTO atxf_parts (cursor, idx, data) VALUES (?, ?, ?)", row.cursor, idx, data));
+        }
         cursor = row.cursor;
         spent += row.bytes;
       }
-      sql.exec("UPDATE transcript SET atxf_through = ?", cursor);
+      sql.exec(
+        "UPDATE transcript SET atxf_through = ?, atxf_state_through = ?, atxf_state_epoch = ?, atxf_first_context = ?",
+        cursor, cursor, transcript.epoch, translator.firstContext,
+      );
     });
     if (refused) return stop(refused.at, refused.error);
-    this.translator = { epoch: transcript.epoch, through: cursor, read };
     return cursor < count;
   }
 
   /** Sets an alarm to translate, if records wait for it (RFD0035): a Session stored before, or one that fell behind. */
   private async catchUp(count = this.count()): Promise<void> {
     const state = this.translation();
-    if (state && state.atxf_error === null && state.atxf_through < count) await this.scheduleAlarm();
+    if (state && state.atxf_error === null && state.atxf_through < count) await this.scheduleAlarm(count);
   }
 
-  /**
-   * The stream that has read records 1..`through`: the one in memory, or a new one that reads them
-   * back and must give the hashes stored for them. Starts the ATXF header on a fresh translation.
-   */
-  private resume(transcript: Transcript, through: number): AtxfTranslator {
-    const held = this.translator;
-    if (held && held.epoch === transcript.epoch && held.through === through) return held.read;
-    this.translator = undefined;
+  /** Validates or initializes the ATXF header line in O(1) without replaying any transcript records. */
+  private ensureAtxfHeader(transcript: Transcript, through: number): TranscriptHeader {
+    const cached = this.validatedAtxfHeader;
+    if (through > 0 && cached && cached.header === transcript.header && cached.converter === ATXF_CONVERTER) {
+      return cached.parsed;
+    }
     const sql = this.ctx.storage.sql;
-    const read = new AtxfTranslator();
-    const header = read.start(transcript.header);
+    const header = new AtxfTranslator().start(transcript.header);
+    const headerJson = JSON.stringify(header);
     if (through === 0) {
-      sql.exec("UPDATE transcript SET atxf_header = ?, atxf_converter = ?", JSON.stringify(header), ATXF_CONVERTER);
-      return read;
+      sql.exec("UPDATE transcript SET atxf_header = ?, atxf_converter = ?", headerJson, ATXF_CONVERTER);
+      this.validatedAtxfHeader = { header: transcript.header, converter: ATXF_CONVERTER, parsed: header };
+      return header;
     }
-    const stored = sql.exec<{ atxf_header: string | null; atxf_converter: string | null }>("SELECT atxf_header, atxf_converter FROM transcript").one();
+    const stored = sql.exec<{ atxf_header: string | null; atxf_converter: string | null }>(
+      "SELECT atxf_header, atxf_converter FROM transcript WHERE singleton = 1",
+    ).one();
     if (stored.atxf_converter !== ATXF_CONVERTER) throw new Error(`translated with ${stored.atxf_converter}, not ${ATXF_CONVERTER}`);
-    if (stored.atxf_header !== JSON.stringify(header)) throw new Error("the ATXF header no longer matches its line");
-    for (let after = 0; after < through; after += REPLAY_PAGE) {
-      for (const row of sql.exec<{ cursor: number; line: string | null; atxf_hash: string | null }>(
-        "SELECT cursor, line, atxf_hash FROM records WHERE cursor > ? AND cursor <= ? ORDER BY cursor",
-        after, Math.min(through, after + REPLAY_PAGE)).toArray()) {
-        if (read.next(row.line ?? this.parts(row.cursor)).hash !== row.atxf_hash) throw new Error(`record ${row.cursor} no longer translates to its stored ATXF record`);
-      }
-    }
-    return read;
+    if (stored.atxf_header !== headerJson) throw new Error("the ATXF header no longer matches its line");
+    this.validatedAtxfHeader = { header: transcript.header, converter: ATXF_CONVERTER, parsed: header };
+    return header;
   }
 
   /** The highest fence a head read carried; 0 before any. */
@@ -951,7 +1108,9 @@ export class AxoSessionDO extends DurableObject<Env> {
   }
 
   private translation(): Translation | undefined {
-    return this.ctx.storage.sql.exec<Translation>("SELECT atxf_through, atxf_error FROM transcript WHERE singleton = 1").toArray()[0];
+    return this.ctx.storage.sql.exec<Translation>(
+      "SELECT atxf_through, atxf_error, atxf_state_through, atxf_state_epoch, atxf_first_context FROM transcript WHERE singleton = 1",
+    ).toArray()[0];
   }
 
   private parts(cursor: number, table: "record_parts" | "atxf_parts" = "record_parts"): string {
@@ -974,15 +1133,16 @@ export class AxoSessionDO extends DurableObject<Env> {
 
   /** Whether this object belongs to `binding`; with `bind`, an unbound object takes it. */
   private owns(binding: SessionBinding, bind = false): boolean {
-    const sql = this.ctx.storage.sql;
-    const identity = sql.exec<{ account_id: string; host_id: string; session_id: string }>(
-      "SELECT account_id, host_id, session_id FROM session_identity WHERE singleton = 1").toArray()[0];
+    const identity = this.identity();
     if (!identity) {
-      if (bind) sql.exec("INSERT INTO session_identity (singleton, account_id, host_id, session_id) VALUES (1, ?, ?, ?)",
-        binding.accountId, binding.hostId, binding.sessionId);
+      if (bind) {
+        this.ctx.storage.sql.exec("INSERT INTO session_identity (singleton, account_id, host_id, session_id) VALUES (1, ?, ?, ?)",
+          binding.accountId, binding.hostId, binding.sessionId);
+        this.boundIdentity = { ...binding };
+      }
       return true;
     }
-    return identity.account_id === binding.accountId && identity.host_id === binding.hostId && identity.session_id === binding.sessionId;
+    return identity.accountId === binding.accountId && identity.hostId === binding.hostId && identity.sessionId === binding.sessionId;
   }
 }
 

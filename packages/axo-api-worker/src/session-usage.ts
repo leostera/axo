@@ -60,18 +60,12 @@ export function readUsage(
   if (totals.through === head) return result(state);
   totals.head = head;
 
-  let end = totals.through;
-  let bytes = 0;
-  for (const row of sql.exec<{ cursor: number; bytes: number }>(
-    "SELECT cursor, bytes FROM records WHERE cursor > ? ORDER BY cursor LIMIT ?", totals.through, PAGE_RECORDS)) {
-    if (bytes && bytes + row.bytes > PAGE_BYTES) break;
-    end = row.cursor;
-    bytes += row.bytes;
-  }
-
   const calls = new Set<string>();
-  for (const row of sql.exec<{ cursor: number; line: string | null }>(
-    "SELECT cursor, line FROM records WHERE cursor BETWEEN ? AND ? ORDER BY cursor", totals.through + 1, end)) {
+  let bytes = 0;
+  for (const row of sql.exec<{ cursor: number; bytes: number; line: string | null }>(
+    "SELECT cursor, bytes, line FROM records WHERE cursor > ? ORDER BY cursor LIMIT ?", totals.through, PAGE_RECORDS)) {
+    if (bytes && bytes + row.bytes > PAGE_BYTES) break;
+    bytes += row.bytes;
     addEntry(state, calls, row.line ?? parts(row.cursor), row.cursor <= after);
     totals.through = row.cursor;
   }
