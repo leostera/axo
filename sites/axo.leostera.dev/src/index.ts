@@ -111,6 +111,7 @@ export default {
         pathname === "/.well-known/oauth-protected-resource" ||
         pathname.startsWith("/.well-known/oauth-protected-resource/") ||
         pathname === "/.well-known/oauth-authorization-server" ||
+        pathname === "/.well-known/mcp-webhook-receiver.json" ||
         pathname === "/api/v1/host-pairings/redeem")
       return await api.fetch(request, env, executionContext);
     if (pathname === "/api" || pathname.startsWith("/api/"))

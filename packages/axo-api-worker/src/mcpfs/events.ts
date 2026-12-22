@@ -1,20 +1,46 @@
 import { z } from "zod";
+import { addColumns } from "../schema";
+import { MCP_EVENTS_ERROR_CODES, McpfsTransportError, type McpfsEventOccurrence } from "./client";
 
 /**
- * MCP Events (RFD0105): signed `mcpfs` webhooks, bounded idempotency dedup,
- * per-agent event subscriptions with in-memory write-through caching, and
- * durable wake prompt formatting.
+ * MCP Events (RFD0105, SEP-3415 `io.modelcontextprotocol/events` Beta):
+ * Standard Webhooks multi-signature verification (`whsec_<base64>` + `v1,<base64>`),
+ * SEP-3415 control & occurrence envelopes, bounded idempotency dedup,
+ * per-agent event subscriptions with in-memory write-through caching,
+ * and durable wake prompt formatting.
  */
 
-export const MCPFS_EVENT_TOPICS = ["upstream", "resources", "servers", "elicitations"] as const;
+export const MCPFS_CORE_EVENT_NAMES = [
+  "upstream.event",
+  "resource.changed",
+  "server.changed",
+  "elicitation.requested",
+  "elicitation.resolved",
+  "workspace.changed",
+] as const;
+export type McpfsCoreEventName = (typeof MCPFS_CORE_EVENT_NAMES)[number];
+
+export const MCPFS_CORE_EVENT_NAME_SET = new Set<string>(MCPFS_CORE_EVENT_NAMES);
+
+export const MCPFS_EVENT_TOPICS = [
+  "upstream",
+  "resources",
+  "servers",
+  "elicitations",
+  "workspaces",
+] as const;
 export type McpfsEventTopic = (typeof MCPFS_EVENT_TOPICS)[number];
 
 export const MCPFS_EVENT_DELIVERY_MODES = ["followUp", "steer"] as const;
 export type McpfsEventDeliveryMode = (typeof MCPFS_EVENT_DELIVERY_MODES)[number];
 
 export const MCPFS_WEBHOOK_PATH_PREFIX = "/api/v1/webhooks/mcpfs";
+export const MCP_WEBHOOK_RECEIVER_DOCUMENT = {
+  receivers: [`${MCPFS_WEBHOOK_PATH_PREFIX}/`],
+} as const;
 export const MCPFS_WEBHOOK_MAX_BYTES = 256 * 1024;
 export const MCPFS_WEBHOOK_TIMESTAMP_SKEW_SECONDS = 300;
+export const MCPFS_WEBHOOK_SECRET_BYTES = 32;
 export const MCPFS_WEBHOOK_DEDUP_MAX_ROWS = 2_000;
 export const MCPFS_WEBHOOK_DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MCPFS_MAX_AGENT_SUBSCRIPTIONS = 128;
@@ -31,47 +57,73 @@ export const MCPFS_EVENT_TOOL_NAMES = new Set<string>([
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// ─── Strict Zod Schemas ──────────────────────────────────────────────────────
+export function topicForEventName(name: string): McpfsEventTopic | null {
+  const lower = name.trim().toLowerCase();
+  if (lower === "upstream.event" || lower.startsWith("upstream.")) return "upstream";
+  if (lower === "resource.changed" || lower.startsWith("resource.") || lower.startsWith("resources.")) return "resources";
+  if (lower === "server.changed" || lower.startsWith("server.") || lower.startsWith("servers.")) return "servers";
+  if (
+    lower === "elicitation.requested"
+    || lower === "elicitation.resolved"
+    || lower.startsWith("elicitation.")
+    || lower.startsWith("elicitations.")
+  ) {
+    return "elicitations";
+  }
+  if (lower === "workspace.changed" || lower.startsWith("workspace.") || lower.startsWith("workspaces.")) return "workspaces";
+  return null;
+}
+
+// ─── Strict Zod Schemas (SEP-3415 Envelopes & Agent Tool Inputs) ─────────────
 
 export const mcpfsEventTopicSchema = z.enum(MCPFS_EVENT_TOPICS);
 export const mcpfsEventDeliveryModeSchema = z.enum(MCPFS_EVENT_DELIVERY_MODES);
 
-export const mcpfsEventEnvelopeSchema = z.object({
-  version: z.literal(1),
-  id: z.string().min(1).max(128),
-  seq: z.number().int().nonnegative(),
-  accountId: z.string().min(1).max(128).optional().nullable(),
-  subscriptionId: z.string().min(1).max(128),
-  occurredAt: z.string().min(1).max(128),
-  topic: z.string().min(1).max(64),
-  type: z.string().min(1).max(128),
-  server: z.string().min(1).max(128).optional().nullable(),
-  eventType: z.string().min(1).max(128).optional().nullable(),
-  resourceUri: z.string().min(1).max(2048).optional().nullable(),
-  event: z.unknown().optional(),
+export const mcpEventsVerificationEnvelopeSchema = z.object({
+  type: z.literal("verification"),
+  challenge: z.string().min(1).max(512),
 });
 
-export type McpfsEventEnvelope = z.infer<typeof mcpfsEventEnvelopeSchema>;
+export type McpEventsVerificationEnvelope = z.infer<typeof mcpEventsVerificationEnvelopeSchema>;
 
-export const mcpfsOutboundSubscriptionResponseSchema = z.object({
-  id: z.string().min(1).max(128),
-  callbackUrl: z.string().optional(),
-  secret: z.string().min(1).max(256).optional(),
-  topics: z.array(z.string()).optional(),
-  filters: z.unknown().optional(),
-  label: z.string().optional().nullable(),
-  active: z.boolean().optional(),
-  lastDeliveredSeq: z.number().int().nonnegative().optional(),
-  createdAt: z.string().optional(),
+export const mcpEventsGapEnvelopeSchema = z.object({
+  type: z.literal("gap"),
+  cursor: z.string().min(1).max(512).nullable().optional(),
+  name: z.string().min(1).max(256).optional(),
+  reason: z.string().max(512).optional(),
 });
 
-export type McpfsOutboundSubscriptionResponse = z.infer<typeof mcpfsOutboundSubscriptionResponseSchema>;
+export type McpEventsGapEnvelope = z.infer<typeof mcpEventsGapEnvelopeSchema>;
+
+export const mcpEventsTerminatedEnvelopeSchema = z.object({
+  type: z.literal("terminated"),
+  error: z.union([
+    z.string().max(1024),
+    z.object({
+      code: z.number().int().optional(),
+      message: z.string().max(1024).optional(),
+      data: z.unknown().optional(),
+    }).loose(),
+  ]).nullable().optional(),
+  reason: z.string().max(1024).optional(),
+});
+
+export type McpEventsTerminatedEnvelope = z.infer<typeof mcpEventsTerminatedEnvelopeSchema>;
+
+export const mcpEventsOccurrenceSchema = z.object({
+  eventId: z.string().min(1).max(256),
+  name: z.string().min(1).max(256),
+  timestamp: z.string().min(1).max(128),
+  data: z.unknown().optional(),
+  cursor: z.string().min(1).max(512).nullable().optional(),
+});
 
 const nonEmptyTrimmedString = (max: number) =>
   z.string().trim().min(1).max(max);
 
 export const mcpfsEventsSubscribeInputSchema = z.object({
   agentId: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
+  events: z.array(nonEmptyTrimmedString(256)).min(1).max(16).optional(),
   topics: z.array(mcpfsEventTopicSchema).min(1).max(16).optional(),
   servers: z.array(nonEmptyTrimmedString(128)).min(1).max(32).optional(),
   eventTypes: z.array(nonEmptyTrimmedString(128)).min(1).max(32).optional(),
@@ -100,11 +152,36 @@ export const mcpfsWebhookHookIdSchema = z.string().regex(/^[A-Za-z0-9_-]{16,128}
 
 // ─── Subscription & Webhook Domain Types ─────────────────────────────────────
 
+export type StoredRemoteEventSubscription = {
+  subscriptionId: string;
+  cursor: string | null;
+  refreshBefore: string | null;
+  active: boolean;
+  lastError: string | null;
+  updatedAt: number;
+};
+
+export type StoredRemoteEventSubscriptions = Record<string, StoredRemoteEventSubscription>;
+
+export type McpfsWebhookSummary = {
+  registered: boolean;
+  activeCount: number;
+  webhookId: string | null;
+  subscriptions: Record<string, {
+    subscriptionId: string;
+    cursor: string | null;
+    refreshBefore: string | null;
+    active: boolean;
+    lastError: string | null;
+  }>;
+};
+
 export type StoredMcpfsEventSubscription = {
   id: string;
   agentId: string;
   hostId: string;
   sessionId: string;
+  events: string[] | null;
   topics: McpfsEventTopic[];
   servers: string[] | null;
   eventTypes: string[] | null;
@@ -120,7 +197,8 @@ export type StoredMcpfsEventSubscription = {
 export type WireMcpfsEventSubscription = {
   id: string;
   agentId: string;
-  topics: McpfsEventTopic[];
+  events?: string[];
+  topics?: McpfsEventTopic[];
   servers?: string[];
   eventTypes?: string[];
   uriPrefixes?: string[];
@@ -135,11 +213,10 @@ export type WireMcpfsEventSubscription = {
 export type McpfsWebhookStatus = "active" | "unsupported" | "pending";
 
 export type McpfsWebhookHeaders = {
-  eventId: string | null;
-  seq: string | null;
-  timestamp: string | null;
+  webhookId: string | null;
+  webhookTimestamp: string | null;
+  webhookSignature: string | null;
   subscriptionId: string | null;
-  signature: string | null;
 };
 
 export type McpfsWebhookResult = {
@@ -164,10 +241,109 @@ export type McpfsCatchUpResult = {
   fetched: number;
   processed: number;
   delivered: number;
-  lastDeliveredSeq: number;
+  cursors: Record<string, string | null>;
 };
 
-// ─── Crypto & Signing Helpers ────────────────────────────────────────────────
+export type McpEventsErrorClassification = {
+  kind:
+    | "method_not_found"
+    | "invalid_params"
+    | "unknown_event"
+    | "subscription_not_found"
+    | "delivery_failed"
+    | "cursor_expired"
+    | "limit_exceeded"
+    | "other";
+  summary: string;
+};
+
+export function classifyMcpEventsError(code: number): McpEventsErrorClassification {
+  switch (code) {
+    case MCP_EVENTS_ERROR_CODES.METHOD_NOT_FOUND:
+      return { kind: "method_not_found", summary: "MCP Events method not supported (-32601)" };
+    case MCP_EVENTS_ERROR_CODES.INVALID_PARAMS:
+      return { kind: "invalid_params", summary: "Invalid MCP Events parameters (-32602)" };
+    case MCP_EVENTS_ERROR_CODES.UNKNOWN_EVENT:
+      return { kind: "unknown_event", summary: "Unknown MCP event name (-32023)" };
+    case MCP_EVENTS_ERROR_CODES.SUBSCRIPTION_NOT_FOUND:
+      return { kind: "subscription_not_found", summary: "MCP event subscription not found (-32024)" };
+    case MCP_EVENTS_ERROR_CODES.DELIVERY_FAILED:
+      return { kind: "delivery_failed", summary: "Webhook delivery or verification failed (-32025)" };
+    case MCP_EVENTS_ERROR_CODES.CURSOR_EXPIRED:
+      return { kind: "cursor_expired", summary: "MCP event cursor expired or invalid (-32026)" };
+    case MCP_EVENTS_ERROR_CODES.LIMIT_EXCEEDED:
+      return { kind: "limit_exceeded", summary: "MCP event subscription limit exceeded (-32027)" };
+    default:
+      return { kind: "other", summary: `MCP Events error (${code})` };
+  }
+}
+
+export function isEventsUnsupportedError(error: unknown): boolean {
+  if (!(error instanceof McpfsTransportError)) return false;
+  if (error.code === MCP_EVENTS_ERROR_CODES.METHOD_NOT_FOUND) return true;
+  return error.httpStatus === 404 || error.httpStatus === 405 || error.httpStatus === 501;
+}
+
+export function parseRemoteSubscriptions(json: string | null): StoredRemoteEventSubscriptions {
+  if (!json) return {};
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!isRecord(parsed)) return {};
+    const result: StoredRemoteEventSubscriptions = {};
+    for (const [name, value] of Object.entries(parsed)) {
+      if (!isRecord(value) || typeof value.subscriptionId !== "string" || !value.subscriptionId) continue;
+      result[name] = {
+        subscriptionId: value.subscriptionId,
+        cursor: typeof value.cursor === "string" && value.cursor.length > 0 ? value.cursor : null,
+        refreshBefore: typeof value.refreshBefore === "string" && value.refreshBefore.length > 0 ? value.refreshBefore : null,
+        active: value.active !== false,
+        lastError: typeof value.lastError === "string" && value.lastError.length > 0 ? value.lastError : null,
+        updatedAt: typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : 0,
+      };
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function findRemoteSubscriptionById(
+  subscriptionsJson: string | null,
+  rawHeader: string | null,
+): { eventName: string; subscription: StoredRemoteEventSubscription } | null {
+  const candidate = rawHeader?.trim() ?? "";
+  if (!candidate) return null;
+  const subs = parseRemoteSubscriptions(subscriptionsJson);
+  let matched: { eventName: string; subscription: StoredRemoteEventSubscription } | null = null;
+  for (const [eventName, subscription] of Object.entries(subs)) {
+    if (constantTimeEqual(subscription.subscriptionId, candidate)) {
+      matched = { eventName, subscription };
+    }
+  }
+  return matched;
+}
+
+export function safeEventErrorText(text: string): string {
+  return text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim().slice(0, 512);
+}
+
+export function extractSafeTerminatedError(envelope: McpEventsTerminatedEnvelope): string {
+  if (typeof envelope.error === "string" && envelope.error.trim().length > 0) {
+    return safeEventErrorText(envelope.error);
+  }
+  if (isRecord(envelope.error)) {
+    const code = typeof envelope.error.code === "number" ? `(${envelope.error.code}) ` : "";
+    const message = typeof envelope.error.message === "string" ? envelope.error.message.trim() : "";
+    if (message) return safeEventErrorText(`${code}${message}`);
+    if (code) return safeEventErrorText(`Subscription terminated ${code.trim()}`);
+  }
+  if (typeof envelope.reason === "string" && envelope.reason.trim().length > 0) {
+    return safeEventErrorText(envelope.reason);
+  }
+  return "Subscription terminated by mcpfs";
+}
+
+// ─── Crypto & Standard Webhooks Signing Helpers ──────────────────────────────
 
 function toHex(bytes: Uint8Array): string {
   let out = "";
@@ -177,12 +353,39 @@ function toHex(bytes: Uint8Array): string {
   return out;
 }
 
-function toBase64Url(bytes: Uint8Array): string {
+function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) {
     binary += String.fromCharCode(byte);
   }
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  return btoa(binary);
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+/**
+ * Decodes a Standard Webhooks secret (`whsec_<base64>`) into its raw HMAC key bytes.
+ * Returns `null` if the prefix is missing, base64 is malformed, or the decoded key is empty.
+ */
+export function decodeWebhookSecretKey(secret: string): Uint8Array<ArrayBuffer> | null {
+  if (!secret.startsWith("whsec_")) return null;
+  const b64 = secret.slice(6);
+  if (!b64 || b64.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    return null;
+  }
+  try {
+    const binary = atob(b64);
+    if (binary.length === 0) return null;
+    const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
 }
 
 export function constantTimeEqual(left: string, right: string): boolean {
@@ -195,8 +398,9 @@ export function constantTimeEqual(left: string, right: string): boolean {
   return difference === 0;
 }
 
+/** Generates a Standard Webhooks signing secret: `"whsec_" + base64(32 random bytes)`. */
 export function generateWebhookSecret(): string {
-  return `whsec_${toHex(crypto.getRandomValues(new Uint8Array(24)))}`;
+  return `whsec_${toBase64(crypto.getRandomValues(new Uint8Array(MCPFS_WEBHOOK_SECRET_BYTES)))}`;
 }
 
 export function generateWebhookHookId(): string {
@@ -207,31 +411,58 @@ export function generateEventSubscriptionId(): string {
   return `sub_evt_${toHex(crypto.getRandomValues(new Uint8Array(12)))}`;
 }
 
-/** Computes `sha256=<hex>` for `HMAC-SHA256(secret, "${timestamp}.${rawBody}")`. */
-export async function signMcpfsWebhook(secret: string, timestamp: string, rawBody: string): Promise<string> {
+/**
+ * Computes Standard Webhooks `v1,<base64>` signature:
+ * `HMAC-SHA256(base64Decode(secret.slice(6)), "${webhookId}.${timestamp}.${rawBody}")`.
+ */
+export async function signStandardWebhook(
+  secret: string,
+  webhookId: string,
+  timestamp: string,
+  rawBody: string,
+): Promise<string> {
+  const keyBytes = decodeWebhookSecretKey(secret);
+  if (!keyBytes) {
+    throw new Error("Invalid Standard Webhooks secret: expected whsec_<base64>");
+  }
   const key = await crypto.subtle.importKey(
     "raw",
-    encoder.encode(secret),
+    keyBytes,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(`${timestamp}.${rawBody}`)));
-  return `sha256=${toHex(mac)}`;
+  const payload = encoder.encode(`${webhookId}.${timestamp}.${rawBody}`);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
+  return `v1,${toBase64(mac)}`;
 }
 
-/** Constant-time verification of `X-Mcpfs-Signature: sha256=<hex>`. */
-export async function verifyMcpfsWebhookSignature(
+/**
+ * Constant-time Standard Webhooks verification of space-delimited `webhook-signature` tokens.
+ * Supports multi-signature headers (`"v1,<sig1> v1,<sig2>"`) for secret rotation grace windows,
+ * matching ANY `v1,<base64>` token against the expected HMAC-SHA256 digest.
+ */
+export async function verifyStandardWebhookSignature(
   secret: string,
+  webhookId: string,
   timestamp: string,
   rawBody: string,
   headerValue: string,
 ): Promise<boolean> {
-  const match = /^sha256=([0-9a-f]{64})$/i.exec(headerValue.trim());
-  const hex = match?.[1];
-  if (!hex) return false;
-  const expected = await signMcpfsWebhook(secret, timestamp, rawBody);
-  return constantTimeEqual(expected, `sha256=${hex.toLowerCase()}`);
+  if (!decodeWebhookSecretKey(secret)) return false;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return false;
+
+  const expected = await signStandardWebhook(secret, webhookId, timestamp, rawBody);
+  const tokens = trimmed.split(/\s+/);
+  let matched = false;
+  for (const token of tokens) {
+    if (!token.startsWith("v1,") || token.length <= 3) continue;
+    if (constantTimeEqual(expected, token)) {
+      matched = true;
+    }
+  }
+  return matched;
 }
 
 /**
@@ -249,19 +480,77 @@ export async function mcpfsEventRequestId(subscriptionId: string, eventId: strin
   return `mcpfs-evt:${safeSub}:${toHex(digest.subarray(0, 16))}`;
 }
 
-// ─── Filter Matching & Prompt Formatting ─────────────────────────────────────
+// ─── Occurrence Field Extraction, Matching & Prompt Formatting ───────────────
+
+export type ExtractedOccurrenceFields = {
+  topic: McpfsEventTopic | null;
+  server: string | null;
+  eventType: string | null;
+  resourceUri: string | null;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+/** Cleanly extracts filterable routing fields (`topic`, `server`, `eventType`, `resourceUri`) from `name` + `data`. */
+export function extractOccurrenceFields(occurrence: McpfsEventOccurrence): ExtractedOccurrenceFields {
+  const dataObj = isRecord(occurrence.data) ? occurrence.data : null;
+  const nestedEvent = dataObj && isRecord(dataObj.event) ? dataObj.event : null;
+  const nestedResource = dataObj && isRecord(dataObj.resource) ? dataObj.resource : null;
+
+  const topic = topicForEventName(occurrence.name);
+  const server =
+    asNonEmptyString(dataObj?.server)
+    ?? asNonEmptyString(dataObj?.serverName)
+    ?? (occurrence.name === "server.changed" ? asNonEmptyString(dataObj?.name) : null)
+    ?? asNonEmptyString(nestedEvent?.server)
+    ?? null;
+
+  const eventType =
+    asNonEmptyString(dataObj?.eventType)
+    ?? asNonEmptyString(dataObj?.type)
+    ?? asNonEmptyString(nestedEvent?.eventType)
+    ?? asNonEmptyString(nestedEvent?.type)
+    ?? null;
+
+  const resourceUri =
+    asNonEmptyString(dataObj?.resourceUri)
+    ?? asNonEmptyString(dataObj?.uri)
+    ?? asNonEmptyString(dataObj?.resource)
+    ?? asNonEmptyString(nestedResource?.uri)
+    ?? asNonEmptyString(nestedEvent?.resourceUri)
+    ?? asNonEmptyString(nestedEvent?.uri)
+    ?? null;
+
+  return { topic, server, eventType, resourceUri };
+}
 
 export function matchesMcpfsEvent(
-  subscription: Pick<StoredMcpfsEventSubscription, "topics" | "servers" | "eventTypes" | "uriPrefixes">,
-  envelope: McpfsEventEnvelope,
+  subscription: Pick<StoredMcpfsEventSubscription, "events" | "topics" | "servers" | "eventTypes" | "uriPrefixes">,
+  occurrence: McpfsEventOccurrence,
 ): boolean {
-  const topic = envelope.topic.toLowerCase();
-  if (!subscription.topics.some((allowed) => allowed.toLowerCase() === topic)) {
-    return false;
+  const fields = extractOccurrenceFields(occurrence);
+  const lowerName = occurrence.name.trim().toLowerCase();
+
+  if (subscription.events && subscription.events.length > 0) {
+    if (!subscription.events.some((allowed) => allowed.toLowerCase() === lowerName)) {
+      return false;
+    }
+  }
+
+  if (subscription.topics.length > 0) {
+    if (!fields.topic || !subscription.topics.some((allowed) => allowed === fields.topic)) {
+      return false;
+    }
   }
 
   if (subscription.servers && subscription.servers.length > 0) {
-    const server = envelope.server?.trim().toLowerCase() ?? "";
+    const server = fields.server?.toLowerCase() ?? "";
     if (!server || !subscription.servers.some((allowed) => allowed.toLowerCase() === server)) {
       return false;
     }
@@ -269,7 +558,7 @@ export function matchesMcpfsEvent(
 
   if (subscription.eventTypes && subscription.eventTypes.length > 0) {
     const allowedEventTypes = subscription.eventTypes;
-    const candidates = [envelope.eventType, envelope.type]
+    const candidates = [fields.eventType, occurrence.name]
       .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
       .map((value) => value.trim());
     if (candidates.length === 0 || !candidates.some((candidate) => allowedEventTypes.includes(candidate))) {
@@ -278,7 +567,7 @@ export function matchesMcpfsEvent(
   }
 
   if (subscription.uriPrefixes && subscription.uriPrefixes.length > 0) {
-    const uri = typeof envelope.resourceUri === "string" ? envelope.resourceUri : "";
+    const uri = fields.resourceUri ?? "";
     if (!uri || !subscription.uriPrefixes.some((prefix) => uri.startsWith(prefix))) {
       return false;
     }
@@ -309,26 +598,33 @@ export function boundedJsonExcerpt(value: unknown, maxBytes = MCPFS_EVENT_PAYLOA
 }
 
 export function formatMcpfsEventPrompt(
-  envelope: McpfsEventEnvelope,
+  occurrence: McpfsEventOccurrence,
   subscription: Pick<StoredMcpfsEventSubscription, "id" | "label">,
 ): string {
-  const serverLabel = envelope.server ? ` (${collapseInline(envelope.server)})` : "";
+  const fields = extractOccurrenceFields(occurrence);
+  const serverLabel = fields.server ? ` (${collapseInline(fields.server)})` : "";
   const lines: string[] = [
-    `[mcpfs event: ${collapseInline(envelope.topic)}/${collapseInline(envelope.type)}${serverLabel}]`,
+    `[mcpfs event: ${collapseInline(occurrence.name)}${serverLabel}]`,
   ];
-  const meta: string[] = [`id=${collapseInline(envelope.id)}`, `seq=${envelope.seq}`, `sub=${subscription.id}`];
+  const meta: string[] = [
+    `id=${collapseInline(occurrence.eventId)}`,
+    `sub=${subscription.id}`,
+  ];
+  if (occurrence.cursor) {
+    meta.push(`cursor=${collapseInline(occurrence.cursor)}`);
+  }
   if (subscription.label) meta.push(`label=${collapseInline(subscription.label)}`);
-  if (envelope.eventType && envelope.eventType !== envelope.type) {
-    meta.push(`eventType=${collapseInline(envelope.eventType)}`);
+  if (fields.eventType && fields.eventType !== occurrence.name) {
+    meta.push(`eventType=${collapseInline(fields.eventType)}`);
   }
-  if (envelope.resourceUri) {
-    meta.push(`uri=${collapseInline(envelope.resourceUri).slice(0, 512)}`);
+  if (fields.resourceUri) {
+    meta.push(`uri=${collapseInline(fields.resourceUri).slice(0, 512)}`);
   }
-  meta.push(`occurredAt=${collapseInline(envelope.occurredAt)}`);
+  meta.push(`timestamp=${collapseInline(occurrence.timestamp)}`);
   lines.push(meta.join(" | "));
-  if (envelope.event !== undefined) {
+  if (occurrence.data !== undefined) {
     lines.push("```json");
-    lines.push(boundedJsonExcerpt(envelope.event, MCPFS_EVENT_PAYLOAD_EXCERPT_BYTES));
+    lines.push(boundedJsonExcerpt(occurrence.data, MCPFS_EVENT_PAYLOAD_EXCERPT_BYTES));
     lines.push("```");
   }
   return lines.join("\n");
@@ -341,7 +637,8 @@ export function formatWireSubscription(
   return {
     id: sub.id,
     agentId: agentIdOverride ?? sub.agentId,
-    topics: [...sub.topics],
+    ...(sub.events ? { events: [...sub.events] } : {}),
+    ...(sub.topics.length > 0 ? { topics: [...sub.topics] } : {}),
     ...(sub.servers ? { servers: [...sub.servers] } : {}),
     ...(sub.eventTypes ? { eventTypes: [...sub.eventTypes] } : {}),
     ...(sub.uriPrefixes ? { uriPrefixes: [...sub.uriPrefixes] } : {}),
@@ -361,6 +658,7 @@ type SubscriptionRow = {
   agent_id: string;
   host_id: string;
   session_id: string;
+  events_json: string | null;
   topics_json: string;
   servers_json: string | null;
   event_types_json: string | null;
@@ -374,14 +672,17 @@ type SubscriptionRow = {
 };
 
 function rowToSubscription(row: SubscriptionRow): StoredMcpfsEventSubscription {
+  const events = row.events_json ? parseStringArray(row.events_json) : null;
   const topics = parseStringArray(row.topics_json)
     .filter((t): t is McpfsEventTopic => (MCPFS_EVENT_TOPICS as readonly string[]).includes(t));
+  const normalizedEvents = events && events.length > 0 ? events : null;
   return {
     id: row.id,
     agentId: row.agent_id,
     hostId: row.host_id,
     sessionId: row.session_id,
-    topics: topics.length > 0 ? topics : [...MCPFS_EVENT_TOPICS],
+    events: normalizedEvents,
+    topics: topics.length > 0 ? topics : normalizedEvents ? [] : [...MCPFS_EVENT_TOPICS],
     servers: row.servers_json ? parseStringArray(row.servers_json) : null,
     eventTypes: row.event_types_json ? parseStringArray(row.event_types_json) : null,
     uriPrefixes: row.uri_prefixes_json ? parseStringArray(row.uri_prefixes_json) : null,
@@ -429,6 +730,7 @@ export class McpfsEventSubscriptionStore {
       agent_id TEXT NOT NULL,
       host_id TEXT NOT NULL,
       session_id TEXT NOT NULL,
+      events_json TEXT,
       topics_json TEXT NOT NULL,
       servers_json TEXT,
       event_types_json TEXT,
@@ -440,6 +742,9 @@ export class McpfsEventSubscriptionStore {
       last_triggered_at REAL,
       trigger_count INTEGER NOT NULL DEFAULT 0
     )`);
+    addColumns(sql, "mcpfs_event_subscriptions", {
+      events_json: "TEXT",
+    });
     sql.exec(`CREATE INDEX IF NOT EXISTS mcpfs_event_subscriptions_by_agent
       ON mcpfs_event_subscriptions(host_id, session_id)`);
   }
@@ -464,12 +769,12 @@ export class McpfsEventSubscriptionStore {
     return all.filter((sub) => sub.hostId === filter.hostId && sub.sessionId === filter.sessionId);
   }
 
-  matching(envelope: McpfsEventEnvelope): StoredMcpfsEventSubscription[] {
+  matching(occurrence: McpfsEventOccurrence): StoredMcpfsEventSubscription[] {
     const map = this.ensureLoaded();
     if (map.size === 0) return [];
     const matched: StoredMcpfsEventSubscription[] = [];
     for (const sub of map.values()) {
-      if (matchesMcpfsEvent(sub, envelope)) matched.push(sub);
+      if (matchesMcpfsEvent(sub, occurrence)) matched.push(sub);
     }
     return matched;
   }
@@ -478,6 +783,7 @@ export class McpfsEventSubscriptionStore {
     agentId: string;
     hostId: string;
     sessionId: string;
+    events?: readonly string[];
     topics?: readonly McpfsEventTopic[];
     servers?: readonly string[];
     eventTypes?: readonly string[];
@@ -491,10 +797,13 @@ export class McpfsEventSubscriptionStore {
     if (map.size >= MCPFS_MAX_AGENT_SUBSCRIPTIONS) {
       throw new Error(`Account reached the maximum of ${MCPFS_MAX_AGENT_SUBSCRIPTIONS} mcpfs event subscriptions.`);
     }
+    const events = dedupeStrings(input.events);
     const requestedTopics = input.topics;
     const topics: McpfsEventTopic[] = requestedTopics && requestedTopics.length > 0
       ? MCPFS_EVENT_TOPICS.filter((topic) => requestedTopics.includes(topic))
-      : [...MCPFS_EVENT_TOPICS];
+      : events
+        ? []
+        : [...MCPFS_EVENT_TOPICS];
     const servers = dedupeStrings(input.servers);
     const eventTypes = dedupeStrings(input.eventTypes);
     const uriPrefixes = dedupeStrings(input.uriPrefixes);
@@ -507,6 +816,7 @@ export class McpfsEventSubscriptionStore {
       agentId: input.agentId,
       hostId: input.hostId,
       sessionId: input.sessionId,
+      events,
       topics,
       servers,
       eventTypes,
@@ -521,13 +831,14 @@ export class McpfsEventSubscriptionStore {
 
     this.sql.exec(
       `INSERT INTO mcpfs_event_subscriptions (
-        id, agent_id, host_id, session_id, topics_json, servers_json, event_types_json,
+        id, agent_id, host_id, session_id, events_json, topics_json, servers_json, event_types_json,
         uri_prefixes_json, delivery_mode, one_shot, label, created_at, last_triggered_at, trigger_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)`,
       record.id,
       record.agentId,
       record.hostId,
       record.sessionId,
+      record.events ? JSON.stringify(record.events) : null,
       JSON.stringify(record.topics),
       record.servers ? JSON.stringify(record.servers) : null,
       record.eventTypes ? JSON.stringify(record.eventTypes) : null,
@@ -621,7 +932,7 @@ export class McpfsEventSubscriptionStore {
 }
 
 /**
- * Bounded SQLite deduplication table for inbound `X-Mcpfs-Event-Id` values.
+ * Bounded SQLite deduplication ring for SEP-3415 `eventId` values (shared across webhook and `events/poll`).
  * Prunes entries older than 7 days and caps table size at 2,000 rows.
  */
 export class McpfsEventDedupStore {
@@ -642,7 +953,6 @@ export class McpfsEventDedupStore {
    * or `false` if it was already processed within the retention window.
    */
   claim(eventId: string, now: number): boolean {
-    // Prune expired entries whenever enough time has elapsed (keeps TTL exact even in simulated-clock tests).
     if (this.lastTtlPruneAt === 0 || now - this.lastTtlPruneAt >= 60_000 || now < this.lastTtlPruneAt) {
       const deleted = this.sql.exec(
         "DELETE FROM mcpfs_event_dedup WHERE received_at < ?",
@@ -709,8 +1019,8 @@ export function mcpfsEventToolDefinitions(mode: "cloud" | "fleet"): Array<{
     {
       name: "mcpfs_events_subscribe",
       description: isCloud
-        ? "Subscribe an agent to live mcpfs events (upstream webhooks, resource updates, server changes, elicitations) so it wakes up automatically via followUp or steer. Defaults agentId to the current Axo Cloud session when omitted, and ensures the account's mcpfs webhook subscription is active."
-        : "Subscribe an agent (<host>:<sessionId>) to live mcpfs events (upstream webhooks, resource updates, server changes, elicitations) so it wakes up automatically via followUp or steer. Requires explicit agentId (<host>:<sessionId>) and ensures the account's mcpfs webhook subscription is active.",
+        ? "Subscribe an agent to live SEP-3415 mcpfs events (upstream.event, resource.changed, server.changed, elicitation.requested, elicitation.resolved, workspace.changed) so it wakes up automatically via followUp or steer. Defaults agentId to the current Axo Cloud session when omitted, and ensures the account's mcpfs webhook subscriptions are active."
+        : "Subscribe an agent (<host>:<sessionId>) to live SEP-3415 mcpfs events (upstream.event, resource.changed, server.changed, elicitation.requested, elicitation.resolved, workspace.changed) so it wakes up automatically via followUp or steer. Requires explicit agentId (<host>:<sessionId>) and ensures the account's mcpfs webhook subscriptions are active.",
       inputSchema: {
         type: "object",
         properties: {
@@ -720,33 +1030,40 @@ export function mcpfsEventToolDefinitions(mode: "cloud" | "fleet"): Array<{
               ? "Target agent ID (<host>:<sessionId>). Defaults to the calling Cloud session when omitted."
               : "Target agent ID (<host>:<sessionId>) to wake when matching events arrive.",
           },
+          events: {
+            type: "array",
+            minItems: 1,
+            maxItems: 16,
+            items: { type: "string", minLength: 1, maxLength: 256 },
+            description: 'Optional SEP-3415 event names to match (e.g. ["upstream.event", "resource.changed", "server.changed", "elicitation.requested", "elicitation.resolved", "workspace.changed"]).',
+          },
           topics: {
             type: "array",
             minItems: 1,
             maxItems: 16,
             items: { type: "string", enum: [...MCPFS_EVENT_TOPICS] },
-            description: 'Event topics to match (default: ["upstream", "resources", "servers", "elicitations"]).',
+            description: 'Event topic aliases to match (default when neither events nor topics is set: ["upstream", "resources", "servers", "elicitations", "workspaces"]).',
           },
           servers: {
             type: "array",
             minItems: 1,
             maxItems: 32,
             items: { type: "string", minLength: 1, maxLength: 128 },
-            description: "Optional list of mcpfs server names to filter on (e.g. [\"clankmail\", \"linear\"]).",
+            description: 'Optional list of mcpfs server names to filter on (e.g. ["clankmail", "linear"]).',
           },
           eventTypes: {
             type: "array",
             minItems: 1,
             maxItems: 32,
             items: { type: "string", minLength: 1, maxLength: 128 },
-            description: "Optional list of event types to filter on (e.g. [\"message.received\", \"server.changed\"]).",
+            description: 'Optional list of event types to filter on (e.g. ["message.received", "server.changed"]).',
           },
           uriPrefixes: {
             type: "array",
             minItems: 1,
             maxItems: 32,
             items: { type: "string", minLength: 1, maxLength: 512 },
-            description: "Optional list of resource URI prefixes to filter on (e.g. [\"clankmail://inbox/\"]).",
+            description: 'Optional list of resource URI prefixes to filter on (e.g. ["clankmail://inbox/"]).',
           },
           deliveryMode: {
             type: "string",

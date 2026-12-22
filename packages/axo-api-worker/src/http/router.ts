@@ -14,7 +14,7 @@ import { serveAccountAssets, serveHostAssets, type AssetRoute } from "./assets";
 import { revokeHostCredential } from "./host-credential";
 import { serveActivity, serveRetiredApps, type ActivityRoute } from "./activity";
 import { completeMcpfsSignIn, serveMcpfs, startMcpfsSignIn, type McpfsRoute } from "./mcpfs";
-import { receiveMcpfsWebhook } from "../mcpfs/webhook";
+import { receiveMcpfsWebhook, serveMcpWebhookReceiverWellKnown } from "../mcpfs/webhook";
 import { serveCloudProviders } from "./cloud-providers";
 import { serveProjectDefaults } from "./project-defaults";
 import {
@@ -84,6 +84,8 @@ app.get("/api/health", () => Response.json({ ok: true, build: BUILD }, { headers
 app.all("/.well-known/oauth-protected-resource", context => serveOAuthProtectedResource(context.req.raw));
 app.all("/.well-known/oauth-protected-resource/*", context => serveOAuthProtectedResource(context.req.raw));
 app.all("/.well-known/oauth-authorization-server", context => serveOAuthAuthorizationServer(context.req.raw));
+// SEP-3415 MCP Events webhook receiver discovery document (RFD0105).
+app.all("/.well-known/mcp-webhook-receiver.json", context => serveMcpWebhookReceiverWellKnown(context.req.raw));
 app.all("/oauth/register", context =>
   registerOAuthClient(
     context.req.raw,

@@ -5,41 +5,58 @@ import { addColumns } from "../schema";
 import {
   callMcpfsTool,
   initializeMcpfs,
+  listMcpfsEvents,
   listMcpfsTools,
+  MCP_EVENTS_ERROR_CODES,
   MCPFS_CALL_DEFAULT_TIMEOUT_MS,
   MCPFS_CALL_MAX_TIMEOUT_MS,
   MCPFS_SYNC_TIMEOUT_MS,
   McpfsAuthRequired,
   McpfsOutcomeUnknown,
   McpfsTransportError,
+  pollMcpfsEvents,
+  subscribeMcpfsEvent,
+  unsubscribeMcpfsEvent,
+  type McpfsEventOccurrence,
   type McpfsSession,
   type McpfsUpstreamTool,
 } from "./client";
 import {
+  classifyMcpEventsError,
   constantTimeEqual,
+  decodeWebhookSecretKey,
+  extractSafeTerminatedError,
+  findRemoteSubscriptionById,
   formatMcpfsEventPrompt,
   generateWebhookHookId,
   generateWebhookSecret,
-  MCPFS_EVENT_TOPICS,
+  isEventsUnsupportedError,
+  MCPFS_CORE_EVENT_NAME_SET,
   MCPFS_SERVER_SYNC_DEBOUNCE_MS,
   MCPFS_WEBHOOK_PATH_PREFIX,
+  MCPFS_WEBHOOK_SECRET_BYTES,
   MCPFS_WEBHOOK_TIMESTAMP_SKEW_SECONDS,
-  mcpfsEventEnvelopeSchema,
+  mcpEventsGapEnvelopeSchema,
+  mcpEventsOccurrenceSchema,
+  mcpEventsTerminatedEnvelopeSchema,
+  mcpEventsVerificationEnvelopeSchema,
   McpfsEventDedupStore,
   mcpfsEventRequestId,
   McpfsEventSubscriptionStore,
-  mcpfsOutboundSubscriptionResponseSchema,
-  verifyMcpfsWebhookSignature,
+  parseRemoteSubscriptions,
+  safeEventErrorText,
+  verifyStandardWebhookSignature,
   type McpfsCatchUpResult,
   type McpfsEventDeliveryMode,
-  type McpfsEventEnvelope,
   type McpfsEventTopic,
   type McpfsEventWake,
   type McpfsEventWakeOutcome,
   type McpfsWebhookHeaders,
   type McpfsWebhookResult,
   type McpfsWebhookStatus,
+  type McpfsWebhookSummary,
   type StoredMcpfsEventSubscription,
+  type StoredRemoteEventSubscriptions,
 } from "./events";
 import {
   createMcpfsPkceVerifier,
@@ -93,6 +110,7 @@ type ConnectionRow = {
   webhook_id: string | null;
   webhook_hook_id: string | null;
   webhook_secret_sealed: string | null;
+  webhook_subscriptions_json: string | null;
   last_delivered_seq: number;
   created_at: number;
   updated_at: number;
@@ -187,6 +205,7 @@ export type McpfsConnectionDeps = {
 };
 
 const WEBHOOK_HTTP_TIMEOUT_MS = 15_000;
+const MAX_EVENTS_POLL_PAGES = 10;
 
 /**
  * Owns the single account-level `mcpfs` connection inside `AxoAccountManager` (RFD0104)
@@ -205,6 +224,7 @@ export class McpfsConnection {
   private serverSyncPending: Promise<void> | null = null;
   private serverSyncStarted = false;
   private serverSyncDirty = false;
+  private readonly gapPollsInFlight = new Map<string, Promise<void>>();
   private readonly pendingTasks = new Set<Promise<unknown>>();
   private readonly activeCalls = new Map<string, AbortController>();
   private readonly subscriptions: McpfsEventSubscriptionStore;
@@ -227,6 +247,7 @@ export class McpfsConnection {
       webhook_id TEXT,
       webhook_hook_id TEXT,
       webhook_secret_sealed TEXT,
+      webhook_subscriptions_json TEXT,
       last_delivered_seq INTEGER NOT NULL DEFAULT 0,
       created_at REAL NOT NULL,
       updated_at REAL NOT NULL
@@ -235,6 +256,7 @@ export class McpfsConnection {
       webhook_id: "TEXT",
       webhook_hook_id: "TEXT",
       webhook_secret_sealed: "TEXT",
+      webhook_subscriptions_json: "TEXT",
       last_delivered_seq: "INTEGER NOT NULL DEFAULT 0",
     });
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS mcpfs_oauth_flows (
@@ -328,8 +350,11 @@ export class McpfsConnection {
     const { endpointUrl, dashboardUrl } = normalizeMcpfsEndpoint(rawUrl);
     const now = this.now();
     const prior = this.readRow();
-    if (prior?.webhook_id && prior.endpoint_url !== endpointUrl) {
-      this.scheduleWebhookDelete(prior.endpoint_url, prior.webhook_id, prior.grant_sealed);
+    if (prior?.webhook_hook_id && prior.endpoint_url !== endpointUrl) {
+      const priorSubs = parseRemoteSubscriptions(prior.webhook_subscriptions_json);
+      if (Object.keys(priorSubs).length > 0) {
+        this.scheduleEventsUnsubscribe(prior.endpoint_url, prior.webhook_hook_id, Object.keys(priorSubs), prior.grant_sealed);
+      }
     }
     const nextGeneration = (prior?.grant_generation ?? 0) + 1;
 
@@ -339,9 +364,9 @@ export class McpfsConnection {
       `INSERT INTO mcpfs_connection (
         singleton, endpoint_url, dashboard_url, discovery_json, client_sealed, grant_sealed,
         grant_generation, servers_json, tools_cache_json, synced_at, last_error, needs_sign_in,
-        webhook_id, webhook_hook_id, webhook_secret_sealed, last_delivered_seq,
+        webhook_id, webhook_hook_id, webhook_secret_sealed, webhook_subscriptions_json, last_delivered_seq,
         created_at, updated_at
-      ) VALUES (1, ?, ?, NULL, NULL, NULL, ?, '[]', NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, ?, ?)
+      ) VALUES (1, ?, ?, NULL, NULL, NULL, ?, '[]', NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, 0, ?, ?)
       ON CONFLICT(singleton) DO UPDATE SET
         endpoint_url = excluded.endpoint_url,
         dashboard_url = excluded.dashboard_url,
@@ -357,6 +382,7 @@ export class McpfsConnection {
         webhook_id = NULL,
         webhook_hook_id = NULL,
         webhook_secret_sealed = NULL,
+        webhook_subscriptions_json = NULL,
         last_delivered_seq = 0,
         updated_at = excluded.updated_at`,
       endpointUrl,
@@ -431,11 +457,14 @@ export class McpfsConnection {
     }
   }
 
-  /** Disconnects `mcpfs`, best-effort deletes the remote webhook, and wipes all local credentials & webhook state. */
+  /** Disconnects `mcpfs`, best-effort sends `events/unsubscribe`, and wipes all local credentials & webhook state. */
   disconnect(): McpfsStatus {
     const prior = this.readRow();
-    if (prior?.webhook_id) {
-      this.scheduleWebhookDelete(prior.endpoint_url, prior.webhook_id, prior.grant_sealed);
+    if (prior?.webhook_hook_id) {
+      const priorSubs = parseRemoteSubscriptions(prior.webhook_subscriptions_json);
+      if (Object.keys(priorSubs).length > 0) {
+        this.scheduleEventsUnsubscribe(prior.endpoint_url, prior.webhook_hook_id, Object.keys(priorSubs), prior.grant_sealed);
+      }
     }
     this.deps.sql.exec("DELETE FROM mcpfs_connection");
     this.deps.sql.exec("DELETE FROM mcpfs_oauth_flows");
@@ -445,6 +474,7 @@ export class McpfsConnection {
     this.refreshInFlight = null;
     this.webhookEnsureInFlight = null;
     this.serverSyncDirty = false;
+    this.gapPollsInFlight.clear();
     for (const controller of this.activeCalls.values()) {
       controller.abort(new Error("mcpfs disconnected"));
     }
@@ -786,13 +816,18 @@ export class McpfsConnection {
     }
   }
 
-  // ─── MCP Events: Outbound Webhook, Inbound Receiver & Agent Subscriptions ──
+  // ─── MCP Events (SEP-3415): Outbound RPC, Standard Webhooks Receiver & Subscriptions ──
 
   /**
-   * Registers or upserts the single account-level webhook subscription on `mcpfs`.
-   * Gracefully returns `"unsupported"` on HTTP 404/405/501 without failing connect/sync.
+   * Discovers SEP-3415 (`io.modelcontextprotocol/events`) support via `initialize` capabilities +
+   * `events/list`, persists `hookId` + AES-GCM sealed `whsec_<base64>` secret BEFORE calling
+   * `events/subscribe` (so inline verification challenges succeed), and saves each returned `sub_...`
+   * subscription immediately.
+   *
+   * Gracefully returns `"unsupported"` when the server does not advertise `io.modelcontextprotocol/events`
+   * or returns `-32601` / HTTP 404/405/501 without failing connect/sync.
    */
-  async ensureWebhookSubscription(): Promise<McpfsWebhookStatus> {
+  async ensureWebhookSubscription(providedSession?: McpfsSession): Promise<McpfsWebhookStatus> {
     const row = this.readRow();
     if (!row || deriveState(row) !== "ready") return "pending";
 
@@ -801,7 +836,7 @@ export class McpfsConnection {
       return this.webhookEnsureInFlight.promise;
     }
 
-    const promise = this.performEnsureWebhookSubscription(generation).finally(() => {
+    const promise = this.performEnsureWebhookSubscription(generation, providedSession).finally(() => {
       if (this.webhookEnsureInFlight?.generation === generation) {
         this.webhookEnsureInFlight = null;
       }
@@ -810,99 +845,223 @@ export class McpfsConnection {
     return promise;
   }
 
-  private async performEnsureWebhookSubscription(generation: number): Promise<McpfsWebhookStatus> {
+  private callbackUrlFor(hookId: string): string {
+    const axoOrigin = (this.deps.axoOrigin ?? new URL(MCPFS_CALLBACK_URL).origin).replace(/\/+$/, "");
+    return `${axoOrigin}${MCPFS_WEBHOOK_PATH_PREFIX}/${this.deps.accountId}/${hookId}`;
+  }
+
+  private async persistHookCredentialsBeforeSubscribe(
+    generation: number,
+    hookId: string,
+    secret: string,
+  ): Promise<boolean> {
+    const sealedSecret = await this.seal("webhook-secret", { secret });
+    const latest = this.readRow();
+    if (!latest || latest.grant_generation !== generation) return false;
+    const written = this.deps.sql.exec(
+      `UPDATE mcpfs_connection
+       SET webhook_hook_id = ?, webhook_secret_sealed = ?, updated_at = ?
+       WHERE singleton = 1 AND grant_generation = ?`,
+      hookId,
+      sealedSecret,
+      this.now(),
+      generation,
+    ).rowsWritten;
+    this.invalidateCache();
+    return written > 0;
+  }
+
+  private saveRemoteSubscriptions(
+    generation: number,
+    subscriptions: StoredRemoteEventSubscriptions,
+    nowMs: number,
+  ): boolean {
+    const entries = Object.values(subscriptions);
+    const primary = entries.find((entry) => entry.active)?.subscriptionId ?? entries[0]?.subscriptionId ?? null;
+    const written = this.deps.sql.exec(
+      `UPDATE mcpfs_connection
+       SET webhook_subscriptions_json = ?, webhook_id = ?, updated_at = ?
+       WHERE singleton = 1 AND grant_generation = ?`,
+      JSON.stringify(subscriptions),
+      primary,
+      nowMs,
+      generation,
+    ).rowsWritten;
+    this.invalidateCache();
+    return written > 0;
+  }
+
+  private async performEnsureWebhookSubscription(
+    generation: number,
+    providedSession?: McpfsSession,
+  ): Promise<McpfsWebhookStatus> {
+    const initialRow = this.readRow();
+    if (!initialRow || initialRow.grant_generation !== generation || deriveState(initialRow) !== "ready") {
+      return "pending";
+    }
+
+    const hasActiveExisting = () => {
+      const current = this.readRow();
+      if (!current) return false;
+      return Object.values(parseRemoteSubscriptions(current.webhook_subscriptions_json)).some((sub) => sub.active);
+    };
+
+    let session: McpfsSession;
+    try {
+      session = providedSession ?? await this.acquireSession(this.sessionCache?.eventsCapability === null);
+    } catch (error) {
+      if (error instanceof McpfsAuthRequired) {
+        const renewed = await this.renewGrant(true);
+        if (!renewed) return hasActiveExisting() ? "active" : "pending";
+        try {
+          session = await this.acquireSession(true);
+        } catch {
+          return hasActiveExisting() ? "active" : "pending";
+        }
+      } else {
+        return hasActiveExisting() ? "active" : "pending";
+      }
+    }
+
+    if (!session.eventsCapability) {
+      return "unsupported";
+    }
+
+    let listed: Awaited<ReturnType<typeof listMcpfsEvents>>;
+    try {
+      listed = await this.withSessionAuthRetry(session, (active) => listMcpfsEvents(active, WEBHOOK_HTTP_TIMEOUT_MS));
+    } catch (error) {
+      if (isEventsUnsupportedError(error)) return "unsupported";
+      return hasActiveExisting() ? "active" : "pending";
+    }
+    session = this.sessionCache ?? session;
+
+    const targetEventNames: string[] = [];
+    const seen = new Set<string>();
+    for (const evt of listed) {
+      if (!MCPFS_CORE_EVENT_NAME_SET.has(evt.name) || seen.has(evt.name)) continue;
+      if (Array.isArray(evt.deliveryModes) && !evt.deliveryModes.includes("webhook")) continue;
+      seen.add(evt.name);
+      targetEventNames.push(evt.name);
+    }
+    if (targetEventNames.length === 0) {
+      return "unsupported";
+    }
+
     const row = this.readRow();
     if (!row || row.grant_generation !== generation || deriveState(row) !== "ready") {
       return "pending";
     }
-
+    const existingRemoteSubs = parseRemoteSubscriptions(row.webhook_subscriptions_json);
     const existingSecret = row.webhook_secret_sealed ? await this.openWebhookSecret(row.webhook_secret_sealed) : null;
+    const decodedExisting = existingSecret ? decodeWebhookSecretKey(existingSecret) : null;
+    const reusableSecret =
+      existingSecret && decodedExisting && (Object.keys(existingRemoteSubs).length > 0 || decodedExisting.byteLength === MCPFS_WEBHOOK_SECRET_BYTES)
+        ? existingSecret
+        : null;
+
     const hookId = row.webhook_hook_id ?? generateWebhookHookId();
-    const secret = existingSecret ?? generateWebhookSecret();
-    const mcpfsOrigin = new URL(row.endpoint_url).origin;
-    const axoOrigin = (this.deps.axoOrigin ?? new URL(MCPFS_CALLBACK_URL).origin).replace(/\/+$/, "");
-    const callbackUrl = `${axoOrigin}${MCPFS_WEBHOOK_PATH_PREFIX}/${this.deps.accountId}/${hookId}`;
+    const secret = reusableSecret ?? generateWebhookSecret();
 
-    const payload = JSON.stringify({
-      externalId: `axo:${this.deps.accountId}`,
-      callbackUrl,
-      secret,
-      topics: [...MCPFS_EVENT_TOPICS],
-      label: "axo-cloud",
-    });
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const grant = await this.renewGrant(attempt > 0);
-      const token = grant?.accessToken ?? null;
-      let response: Response;
-      try {
-        response = await this.deps.fetcher(`${mcpfsOrigin}/api/events/subscriptions`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: payload,
-          redirect: "manual",
-          signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
-        });
-      } catch {
-        return row.webhook_id ? "active" : "pending";
-      }
-
-      if (response.status === 401 && attempt === 0) {
-        await response.body?.cancel();
-        const refreshed = await this.renewGrant(true);
-        if (refreshed) continue;
-        return row.webhook_id ? "active" : "pending";
-      }
-      if (response.status === 404 || response.status === 405 || response.status === 501) {
-        await response.body?.cancel();
-        return "unsupported";
-      }
-      if (response.status !== 200 && response.status !== 201) {
-        await response.body?.cancel();
-        return row.webhook_id ? "active" : "pending";
-      }
-
-      let parsedBody: unknown;
-      try {
-        parsedBody = await response.json();
-      } catch {
-        return row.webhook_id ? "active" : "pending";
-      }
-      const parsed = mcpfsOutboundSubscriptionResponseSchema.safeParse(parsedBody);
-      if (!parsed.success) {
-        return row.webhook_id ? "active" : "pending";
-      }
-
-      const effectiveSecret = parsed.data.secret ?? secret;
-      const sealedSecret = await this.seal("webhook-secret", { secret: effectiveSecret });
-      const nextSeq = Math.max(row.last_delivered_seq ?? 0, parsed.data.lastDeliveredSeq ?? 0);
-      const latest = this.readRow();
-      if (!latest || latest.grant_generation !== generation) return "pending";
-
-      this.deps.sql.exec(
-        `UPDATE mcpfs_connection
-         SET webhook_id = ?, webhook_hook_id = ?, webhook_secret_sealed = ?,
-             last_delivered_seq = MAX(COALESCE(last_delivered_seq, 0), ?), updated_at = ?
-         WHERE singleton = 1 AND grant_generation = ?`,
-        parsed.data.id,
-        hookId,
-        sealedSecret,
-        nextSeq,
-        this.now(),
-        generation,
-      );
-      this.invalidateCache();
-      return "active";
+    // CRITICAL ORDERING (SEP-3415): persist hookId + sealed whsec_<base64> secret BEFORE calling
+    // `events/subscribe`, because `mcpfs` sends `{ type: "verification", challenge }` inline during
+    // `events/subscribe` before returning `sub_<hex>`.
+    if (!row.webhook_hook_id || !row.webhook_secret_sealed || secret !== existingSecret) {
+      const persisted = await this.persistHookCredentialsBeforeSubscribe(generation, hookId, secret);
+      if (!persisted) return "pending";
     }
-    return "pending";
+
+    const callbackUrl = this.callbackUrlFor(hookId);
+
+    for (const eventName of targetEventNames) {
+      const currentRow = this.readRow();
+      if (!currentRow || currentRow.grant_generation !== generation || deriveState(currentRow) !== "ready") {
+        return "pending";
+      }
+      const currentSubs = parseRemoteSubscriptions(currentRow.webhook_subscriptions_json);
+      const existingSub = currentSubs[eventName];
+      let cursorToSend: string | null = existingSub?.cursor ?? null;
+
+      for (let cursorAttempt = 0; cursorAttempt < 2; cursorAttempt++) {
+        try {
+          const result = await this.withSessionAuthRetry(session, (active) =>
+            subscribeMcpfsEvent(
+              active,
+              {
+                name: eventName,
+                arguments: {},
+                callbackUrl,
+                secret,
+                cursor: cursorToSend,
+                ttlMs: null,
+              },
+              WEBHOOK_HTTP_TIMEOUT_MS,
+            ),
+          );
+          session = this.sessionCache ?? session;
+
+          // Re-read after await so any concurrent inbound webhook cursor update is preserved.
+          const latestRow = this.readRow();
+          if (!latestRow || latestRow.grant_generation !== generation) return "pending";
+          const latestSubs = parseRemoteSubscriptions(latestRow.webhook_subscriptions_json);
+          const priorEntry = latestSubs[eventName];
+          const nowMs = this.now();
+          latestSubs[eventName] = {
+            subscriptionId: result.id,
+            cursor: result.cursor ?? priorEntry?.cursor ?? null,
+            refreshBefore: result.refreshBefore,
+            active: true,
+            lastError: null,
+            updatedAt: nowMs,
+          };
+          this.saveRemoteSubscriptions(generation, latestSubs, nowMs);
+          break;
+        } catch (error) {
+          if (isEventsUnsupportedError(error)) {
+            return hasActiveExisting() ? "active" : "unsupported";
+          }
+          if (error instanceof McpfsTransportError) {
+            const classified = classifyMcpEventsError(error.code);
+            if (classified.kind === "cursor_expired" && cursorToSend !== null && cursorAttempt === 0) {
+              cursorToSend = null;
+              continue;
+            }
+            if (classified.kind === "unknown_event") {
+              break;
+            }
+            const latestRow = this.readRow();
+            if (latestRow && latestRow.grant_generation === generation) {
+              const latestSubs = parseRemoteSubscriptions(latestRow.webhook_subscriptions_json);
+              const priorEntry = latestSubs[eventName];
+              if (priorEntry) {
+                const nowMs = this.now();
+                latestSubs[eventName] = {
+                  ...priorEntry,
+                  lastError: safeEventErrorText(`${classified.summary}: ${error.message}`),
+                  updatedAt: nowMs,
+                };
+                this.saveRemoteSubscriptions(generation, latestSubs, nowMs);
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    return hasActiveExisting() ? "active" : "pending";
   }
 
   /**
-   * Verifies and processes one inbound signed webhook from `mcpfs`.
-   * Dispatches agent wakes via `waitUntil` and returns promptly (`202 Accepted`).
+   * Verifies and processes one inbound Standard Webhooks + SEP-3415 delivery from `mcpfs`.
+   *
+   * - Accepts `{ type: "verification", challenge }` as soon as `hookId` + Standard Webhooks
+   *   signature match (even before `sub_<hex>` is stored in SQLite) and returns `200 { challenge }`.
+   * - For all non-verification envelopes, verifies `X-MCP-Subscription-Id` matches one of this
+   *   account's stored `sub_...` IDs.
+   * - Handles `gap` (background `events/poll` catch-up via `waitUntil`), `terminated` (marks
+   *   subscription inactive with safe `lastError`), and `EventOccurrence` (dedup, cursor advance,
+   *   debounced `server.changed` sync, and agent wake dispatch returning `202 Accepted`).
    */
   async receiveWebhook(input: {
     hookId: string;
@@ -912,7 +1071,6 @@ export class McpfsConnection {
     const row = this.readRow();
     if (
       !row
-      || !row.webhook_id
       || !row.webhook_hook_id
       || !row.webhook_secret_sealed
       || !constantTimeEqual(row.webhook_hook_id, input.hookId)
@@ -920,43 +1078,40 @@ export class McpfsConnection {
       return { status: 410, body: { error: "Webhook subscription is no longer active" } };
     }
 
-    const { eventId, seq: seqHeader, timestamp, subscriptionId, signature } = input.headers;
-    if (!timestamp || !/^\d+$/.test(timestamp.trim())) {
-      return { status: 401, body: { error: "Missing or invalid X-Mcpfs-Timestamp header" } };
+    const webhookId = input.headers.webhookId?.trim() ?? "";
+    if (!webhookId || webhookId.length > 128) {
+      return { status: 401, body: { error: "Missing or invalid webhook-id header" } };
     }
-    const timestampSec = Number(timestamp.trim());
+
+    const rawTimestamp = input.headers.webhookTimestamp?.trim() ?? "";
+    if (!/^\d+$/.test(rawTimestamp)) {
+      return { status: 401, body: { error: "Missing or invalid webhook-timestamp header" } };
+    }
+    const timestampSec = Number(rawTimestamp);
     const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1000);
     if (!Number.isSafeInteger(timestampSec) || Math.abs(nowSec - timestampSec) > MCPFS_WEBHOOK_TIMESTAMP_SKEW_SECONDS) {
       return { status: 401, body: { error: "Webhook timestamp outside allowed skew window" } };
     }
 
-    if (!subscriptionId || !constantTimeEqual(subscriptionId.trim(), row.webhook_id)) {
-      return { status: 401, body: { error: "Webhook subscription ID mismatch" } };
+    const signatureHeader = input.headers.webhookSignature?.trim() ?? "";
+    if (!signatureHeader) {
+      return { status: 401, body: { error: "Missing webhook-signature header" } };
     }
 
-    if (!signature) {
-      return { status: 401, body: { error: "Missing X-Mcpfs-Signature header" } };
-    }
     const secret = await this.openWebhookSecret(row.webhook_secret_sealed);
     if (!secret) {
       return { status: 410, body: { error: "Webhook subscription is no longer active" } };
     }
-    const validSignature = await verifyMcpfsWebhookSignature(secret, timestamp.trim(), input.rawBody, signature);
+    const validSignature = await verifyStandardWebhookSignature(
+      secret,
+      webhookId,
+      rawTimestamp,
+      input.rawBody,
+      signatureHeader,
+    );
     if (!validSignature) {
       return { status: 401, body: { error: "Invalid webhook signature" } };
-    }
-
-    const cleanEventId = eventId?.trim() ?? "";
-    if (!cleanEventId || cleanEventId.length > 128) {
-      return { status: 400, body: { error: "Missing or invalid X-Mcpfs-Event-Id header" } };
-    }
-    if (!seqHeader || !/^\d+$/.test(seqHeader.trim())) {
-      return { status: 400, body: { error: "Missing or invalid X-Mcpfs-Seq header" } };
-    }
-    const headerSeq = Number(seqHeader.trim());
-    if (!Number.isSafeInteger(headerSeq) || headerSeq < 0) {
-      return { status: 400, body: { error: "Invalid X-Mcpfs-Seq value" } };
     }
 
     let parsedJson: unknown;
@@ -965,19 +1120,63 @@ export class McpfsConnection {
     } catch {
       return { status: 400, body: { error: "Invalid JSON webhook payload" } };
     }
-    const envelopeResult = mcpfsEventEnvelopeSchema.safeParse(parsedJson);
-    if (!envelopeResult.success) {
-      return { status: 400, body: { error: "Invalid mcpfs v1 event envelope" } };
-    }
-    const envelope = envelopeResult.data;
-    if (!constantTimeEqual(envelope.subscriptionId, row.webhook_id)) {
-      return { status: 401, body: { error: "Webhook subscription ID mismatch" } };
-    }
-    if (envelope.id !== cleanEventId) {
-      return { status: 400, body: { error: "Webhook event ID header does not match payload id" } };
+    if (!isRecord(parsedJson)) {
+      return { status: 400, body: { error: "Webhook payload must be a JSON object" } };
     }
 
-    const processed = this.ingestVerifiedEvent(envelope, cleanEventId, Math.max(headerSeq, envelope.seq), nowMs);
+    // Control envelopes have a top-level `type` field.
+    if ("type" in parsedJson) {
+      if (parsedJson.type === "verification") {
+        const parsedVerification = mcpEventsVerificationEnvelopeSchema.safeParse(parsedJson);
+        if (!parsedVerification.success) {
+          return { status: 400, body: { error: "Invalid verification control envelope" } };
+        }
+        return { status: 200, body: { challenge: parsedVerification.data.challenge } };
+      }
+
+      const matchedSub = findRemoteSubscriptionById(row.webhook_subscriptions_json, input.headers.subscriptionId);
+      if (!matchedSub) {
+        return { status: 401, body: { error: "Missing or unknown X-MCP-Subscription-Id header" } };
+      }
+
+      if (parsedJson.type === "gap") {
+        const parsedGap = mcpEventsGapEnvelopeSchema.safeParse(parsedJson);
+        if (!parsedGap.success) {
+          return { status: 400, body: { error: "Invalid gap control envelope" } };
+        }
+        this.scheduleGapPoll(matchedSub.eventName, parsedGap.data.cursor ?? null);
+        return { status: 200, body: { ok: true } };
+      }
+
+      if (parsedJson.type === "terminated") {
+        const parsedTerminated = mcpEventsTerminatedEnvelopeSchema.safeParse(parsedJson);
+        if (!parsedTerminated.success) {
+          return { status: 400, body: { error: "Invalid terminated control envelope" } };
+        }
+        this.markRemoteSubscriptionTerminated(
+          row.grant_generation,
+          matchedSub.eventName,
+          extractSafeTerminatedError(parsedTerminated.data),
+          nowMs,
+        );
+        return { status: 200, body: { ok: true } };
+      }
+
+      return { status: 400, body: { error: "Unsupported control envelope type" } };
+    }
+
+    // Event Occurrence envelope (no top-level `type` field).
+    const matchedSub = findRemoteSubscriptionById(row.webhook_subscriptions_json, input.headers.subscriptionId);
+    if (!matchedSub) {
+      return { status: 401, body: { error: "Missing or unknown X-MCP-Subscription-Id header" } };
+    }
+
+    const parsedOccurrence = mcpEventsOccurrenceSchema.safeParse(parsedJson);
+    if (!parsedOccurrence.success) {
+      return { status: 400, body: { error: "Invalid SEP-3415 EventOccurrence payload" } };
+    }
+
+    const processed = this.ingestVerifiedOccurrence(parsedOccurrence.data, nowMs);
     if (processed.duplicate) {
       return { status: 200, body: { ok: true, duplicate: true } };
     }
@@ -985,90 +1184,166 @@ export class McpfsConnection {
   }
 
   /**
-   * Optional event history catch-up via `GET <mcpfsOrigin>/api/events/history?afterSeq=<lastSeq>&limit=<limit>`.
-   * Gracefully no-ops if `mcpfs` returns `404`/`405`/`501`.
+   * Replays missed events via SEP-3415 `events/poll` across all subscribed event names
+   * (or a specific `eventName` when provided). Gracefully no-ops if events are unsupported.
    */
-  async catchUpEvents(limit = 50): Promise<McpfsCatchUpResult> {
+  async catchUpEvents(limit = 50, eventName?: string): Promise<McpfsCatchUpResult> {
     const row = this.readRow();
-    const lastSeq = row?.last_delivered_seq ?? 0;
+    const initialSubs = parseRemoteSubscriptions(row?.webhook_subscriptions_json ?? null);
+    const snapshotCursors = (): Record<string, string | null> => {
+      const latestSubs = parseRemoteSubscriptions(this.readRow()?.webhook_subscriptions_json ?? null);
+      const out: Record<string, string | null> = {};
+      for (const [name, entry] of Object.entries(latestSubs)) {
+        out[name] = entry.cursor;
+      }
+      return out;
+    };
+
     if (!row || deriveState(row) !== "ready") {
-      return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: lastSeq };
+      return { supported: false, fetched: 0, processed: 0, delivered: 0, cursors: snapshotCursors() };
     }
+
+    const namesToPoll = eventName
+      ? (initialSubs[eventName] ? [eventName] : [eventName])
+      : Object.entries(initialSubs)
+          .filter(([, sub]) => sub.active)
+          .map(([name]) => name);
+
+    if (namesToPoll.length === 0) {
+      return { supported: false, fetched: 0, processed: 0, delivered: 0, cursors: snapshotCursors() };
+    }
+
     const boundedLimit = Math.min(100, Math.max(1, Math.floor(limit)));
-    const mcpfsOrigin = new URL(row.endpoint_url).origin;
-    const url = `${mcpfsOrigin}/api/events/history?afterSeq=${lastSeq}&limit=${boundedLimit}`;
+    let supported = false;
+    let totalFetched = 0;
+    let totalProcessed = 0;
+    let totalDelivered = 0;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const grant = await this.renewGrant(attempt > 0);
-      const token = grant?.accessToken ?? null;
-      let response: Response;
+    for (const name of namesToPoll) {
+      const outcome = await this.pollEventCatchUp(name, null, boundedLimit);
+      if (outcome.supported) supported = true;
+      totalFetched += outcome.fetched;
+      totalProcessed += outcome.processed;
+      totalDelivered += outcome.delivered;
+    }
+
+    return {
+      supported,
+      fetched: totalFetched,
+      processed: totalProcessed,
+      delivered: totalDelivered,
+      cursors: snapshotCursors(),
+    };
+  }
+
+  private scheduleGapPoll(eventName: string, fallbackCursor: string | null): void {
+    if (this.gapPollsInFlight.has(eventName)) return;
+    const task = this.pollEventCatchUp(eventName, fallbackCursor, 50)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.gapPollsInFlight.get(eventName) === task) {
+          this.gapPollsInFlight.delete(eventName);
+        }
+      });
+    this.gapPollsInFlight.set(eventName, task);
+    this.trackBackgroundTask(task);
+  }
+
+  private async pollEventCatchUp(
+    eventName: string,
+    fallbackCursor: string | null,
+    maxEvents: number,
+  ): Promise<{ supported: boolean; fetched: number; processed: number; delivered: number }> {
+    const startRow = this.readRow();
+    if (!startRow || deriveState(startRow) !== "ready") {
+      return { supported: false, fetched: 0, processed: 0, delivered: 0 };
+    }
+    const generation = startRow.grant_generation;
+
+    let session: McpfsSession;
+    try {
+      session = await this.acquireSession(false);
+    } catch {
+      return { supported: false, fetched: 0, processed: 0, delivered: 0 };
+    }
+    if (!session.eventsCapability) {
+      return { supported: false, fetched: 0, processed: 0, delivered: 0 };
+    }
+
+    let currentCursor: string | null = parseRemoteSubscriptions(startRow.webhook_subscriptions_json)[eventName]?.cursor ?? null;
+    let fetched = 0;
+    let processed = 0;
+    let delivered = 0;
+    let supported = false;
+    let retriedExpiredCursor = false;
+
+    for (let page = 0; page < MAX_EVENTS_POLL_PAGES; page++) {
+      let pollResult: Awaited<ReturnType<typeof pollMcpfsEvents>>;
       try {
-        response = await this.deps.fetcher(url, {
-          method: "GET",
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          redirect: "manual",
-          signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
-        });
-      } catch {
-        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+        pollResult = await this.withSessionAuthRetry(session, (active) =>
+          pollMcpfsEvents(
+            active,
+            {
+              name: eventName,
+              arguments: {},
+              cursor: currentCursor,
+              maxEvents,
+            },
+            WEBHOOK_HTTP_TIMEOUT_MS,
+          ),
+        );
+        session = this.sessionCache ?? session;
+      } catch (error) {
+        if (isEventsUnsupportedError(error)) {
+          return { supported, fetched, processed, delivered };
+        }
+        if (error instanceof McpfsTransportError) {
+          const classified = classifyMcpEventsError(error.code);
+          if (classified.kind === "cursor_expired" && !retriedExpiredCursor) {
+            retriedExpiredCursor = true;
+            currentCursor = fallbackCursor && fallbackCursor !== currentCursor ? fallbackCursor : null;
+            page -= 1;
+            continue;
+          }
+          this.recordRemoteSubscriptionError(generation, eventName, safeEventErrorText(`${classified.summary}: ${error.message}`), this.now());
+        }
+        return { supported, fetched, processed, delivered };
       }
 
-      if (response.status === 401 && attempt === 0) {
-        await response.body?.cancel();
-        const refreshed = await this.renewGrant(true);
-        if (refreshed) continue;
-        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
-      }
-      if (response.status === 404 || response.status === 405 || response.status === 501) {
-        await response.body?.cancel();
-        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
-      }
-      if (!response.ok) {
-        await response.body?.cancel();
-        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
-      }
-
-      let raw: unknown;
-      try {
-        raw = await response.json();
-      } catch {
-        return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
-      }
-
-      const items = Array.isArray(raw)
-        ? raw
-        : isRecord(raw) && Array.isArray(raw.events)
-          ? raw.events
-          : [];
+      supported = true;
+      fetched += pollResult.events.length;
       const nowMs = this.now();
-      let processed = 0;
-      let delivered = 0;
-      for (const item of items) {
-        const parsed = mcpfsEventEnvelopeSchema.safeParse(item);
-        if (!parsed.success) continue;
-        const outcome = this.ingestVerifiedEvent(parsed.data, parsed.data.id, parsed.data.seq, nowMs);
+      let lastOccurrenceCursor: string | null = null;
+      for (const occurrence of pollResult.events) {
+        const outcome = this.ingestVerifiedOccurrence(occurrence, nowMs);
         if (!outcome.duplicate) {
           processed += 1;
           delivered += outcome.matched;
         }
+        if (occurrence.cursor) lastOccurrenceCursor = occurrence.cursor;
       }
-      return {
-        supported: true,
-        fetched: items.length,
-        processed,
-        delivered,
-        lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq,
-      };
+
+      const nextCursor = pollResult.cursor ?? lastOccurrenceCursor;
+      if (nextCursor && nextCursor !== currentCursor) {
+        this.advanceRemoteCursor(generation, eventName, nextCursor, nowMs);
+      }
+
+      if (!pollResult.hasMore || pollResult.events.length === 0 || !nextCursor || nextCursor === currentCursor) {
+        break;
+      }
+      currentCursor = nextCursor;
     }
 
-    return { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: this.readRow()?.last_delivered_seq ?? lastSeq };
+    return { supported, fetched, processed, delivered };
   }
 
-  /** Creates a durable agent event subscription and ensures the account webhook is registered on `mcpfs`. */
+  /** Creates a durable agent event subscription and ensures the account's SEP-3415 webhook subscriptions are active. */
   async subscribeEvents(input: {
     agentId: string;
     hostId: string;
     sessionId: string;
+    events?: readonly string[];
     topics?: readonly McpfsEventTopic[];
     servers?: readonly string[];
     eventTypes?: readonly string[];
@@ -1108,41 +1383,101 @@ export class McpfsConnection {
     return this.subscriptions.removeForHost(hostId);
   }
 
-  /** Secret-free webhook registration state for diagnostics and tests. */
-  webhookSummary(): { registered: boolean; webhookId: string | null; lastDeliveredSeq: number } {
+  /** Secret-free SEP-3415 webhook registration state for diagnostics and tests. */
+  webhookSummary(): McpfsWebhookSummary {
     const row = this.readRow();
+    const remoteSubs = parseRemoteSubscriptions(row?.webhook_subscriptions_json ?? null);
+    const subscriptions: McpfsWebhookSummary["subscriptions"] = {};
+    let activeCount = 0;
+    let firstActiveId: string | null = null;
+    for (const [name, entry] of Object.entries(remoteSubs)) {
+      if (entry.active) {
+        activeCount += 1;
+        if (!firstActiveId) firstActiveId = entry.subscriptionId;
+      }
+      subscriptions[name] = {
+        subscriptionId: entry.subscriptionId,
+        cursor: entry.cursor,
+        refreshBefore: entry.refreshBefore,
+        active: entry.active,
+        lastError: entry.lastError,
+      };
+    }
     return {
-      registered: Boolean(row?.webhook_id && row.webhook_hook_id && row.webhook_secret_sealed),
-      webhookId: row?.webhook_id ?? null,
-      lastDeliveredSeq: row?.last_delivered_seq ?? 0,
+      registered: Boolean(row?.webhook_hook_id && row.webhook_secret_sealed && activeCount > 0),
+      activeCount,
+      webhookId: firstActiveId ?? row?.webhook_id ?? null,
+      subscriptions,
     };
   }
 
-  private ingestVerifiedEvent(
-    envelope: McpfsEventEnvelope,
-    eventId: string,
-    seq: number,
+  private advanceRemoteCursor(generation: number, eventName: string, cursor: string, nowMs: number): void {
+    const row = this.readRow();
+    if (!row || row.grant_generation !== generation) return;
+    const subs = parseRemoteSubscriptions(row.webhook_subscriptions_json);
+    const existing = subs[eventName];
+    if (!existing || existing.cursor === cursor) return;
+    subs[eventName] = { ...existing, cursor, updatedAt: nowMs };
+    this.saveRemoteSubscriptions(generation, subs, nowMs);
+  }
+
+  private markRemoteSubscriptionTerminated(
+    generation: number,
+    eventName: string,
+    safeError: string,
+    nowMs: number,
+  ): void {
+    const row = this.readRow();
+    if (!row || row.grant_generation !== generation) return;
+    const subs = parseRemoteSubscriptions(row.webhook_subscriptions_json);
+    const existing = subs[eventName];
+    if (!existing) return;
+    subs[eventName] = {
+      ...existing,
+      active: false,
+      lastError: safeError,
+      updatedAt: nowMs,
+    };
+    this.saveRemoteSubscriptions(generation, subs, nowMs);
+  }
+
+  private recordRemoteSubscriptionError(
+    generation: number,
+    eventName: string,
+    safeError: string,
+    nowMs: number,
+  ): void {
+    const row = this.readRow();
+    if (!row || row.grant_generation !== generation) return;
+    const subs = parseRemoteSubscriptions(row.webhook_subscriptions_json);
+    const existing = subs[eventName];
+    if (!existing) return;
+    subs[eventName] = {
+      ...existing,
+      lastError: safeError,
+      updatedAt: nowMs,
+    };
+    this.saveRemoteSubscriptions(generation, subs, nowMs);
+  }
+
+  private ingestVerifiedOccurrence(
+    occurrence: McpfsEventOccurrence,
     nowMs: number,
   ): { duplicate: boolean; matched: number } {
-    if (!this.dedup.claim(eventId, nowMs)) {
+    if (!this.dedup.claim(occurrence.eventId, nowMs)) {
       return { duplicate: true, matched: 0 };
     }
 
     const row = this.readRow();
-    if (row && seq > (row.last_delivered_seq ?? 0)) {
-      this.deps.sql.exec(
-        "UPDATE mcpfs_connection SET last_delivered_seq = MAX(COALESCE(last_delivered_seq, 0), ?), updated_at = ? WHERE singleton = 1",
-        seq,
-        nowMs,
-      );
-      this.invalidateCache();
+    if (row && typeof occurrence.cursor === "string" && occurrence.cursor.length > 0) {
+      this.advanceRemoteCursor(row.grant_generation, occurrence.name, occurrence.cursor, nowMs);
     }
 
-    if (envelope.topic === "servers" && envelope.type === "server.changed") {
+    if (occurrence.name === "server.changed") {
       this.scheduleDebouncedServerSync();
     }
 
-    const matched = this.subscriptions.matching(envelope);
+    const matched = this.subscriptions.matching(occurrence);
     if (matched.length === 0) {
       return { duplicate: false, matched: 0 };
     }
@@ -1157,11 +1492,11 @@ export class McpfsConnection {
       const dispatch = this.deps.dispatchWake;
       const task = Promise.allSettled(
         triggered.map(async (sub) => {
-          const requestId = await mcpfsEventRequestId(sub.id, eventId);
-          const text = formatMcpfsEventPrompt(envelope, sub);
+          const requestId = await mcpfsEventRequestId(sub.id, occurrence.eventId);
+          const text = formatMcpfsEventPrompt(occurrence, sub);
           const outcome = await dispatch({
             subscriptionId: sub.id,
-            eventId,
+            eventId: occurrence.eventId,
             hostId: sub.hostId,
             sessionId: sub.sessionId,
             deliveryMode: sub.deliveryMode,
@@ -1216,24 +1551,61 @@ export class McpfsConnection {
     this.deps.waitUntil(run);
   }
 
-  private scheduleWebhookDelete(endpointUrl: string, webhookId: string, grantSealed: string | null): void {
+  private scheduleEventsUnsubscribe(
+    endpointUrl: string,
+    hookId: string,
+    eventNames: readonly string[],
+    grantSealed: string | null,
+  ): void {
+    const callbackUrl = this.callbackUrlFor(hookId);
     const task = (async () => {
       try {
-        const origin = new URL(endpointUrl).origin;
         const grant = grantSealed ? await this.openGrant(grantSealed) : null;
         const token = grant?.accessToken ?? null;
-        const res = await this.deps.fetcher(`${origin}/api/events/subscriptions/${encodeURIComponent(webhookId)}`, {
-          method: "DELETE",
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          redirect: "manual",
-          signal: AbortSignal.timeout(10_000),
-        });
-        await res.body?.cancel();
+        const session = await initializeMcpfs(endpointUrl, token, this.deps.fetcher, 10_000);
+        for (const name of eventNames) {
+          try {
+            await unsubscribeMcpfsEvent(session, { name, arguments: {}, callbackUrl }, 10_000);
+          } catch (error) {
+            if (error instanceof McpfsTransportError && error.code === MCP_EVENTS_ERROR_CODES.SUBSCRIPTION_NOT_FOUND) {
+              continue;
+            }
+          }
+        }
       } catch {
         // Best-effort cleanup on disconnect; stale hook deliveries also get 410 Gone.
       }
     })();
     this.trackBackgroundTask(task);
+  }
+
+  private async withSessionAuthRetry<T>(
+    initialSession: McpfsSession,
+    operation: (session: McpfsSession) => Promise<T>,
+  ): Promise<T> {
+    let session = initialSession;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await operation(session);
+      } catch (error) {
+        const sessionLost = error instanceof McpfsTransportError && error.httpStatus === 404;
+        if (attempt === 0 && sessionLost) {
+          this.sessionCache = null;
+          session = await this.acquireSession(true);
+          continue;
+        }
+        if (attempt === 0 && error instanceof McpfsAuthRequired) {
+          const renewed = await this.renewGrant(true);
+          if (renewed) {
+            this.sessionCache = null;
+            session = await this.acquireSession(true);
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+    throw new McpfsTransportError(-32603, "mcpfs events request exhausted retries");
   }
 
   private trackBackgroundTask(promise: Promise<unknown>): void {
@@ -1326,8 +1698,8 @@ export class McpfsConnection {
         );
         this.invalidateCache();
         if (!options?.skipWebhookEnsure) {
-          // Best-effort outbound webhook registration/upsert; degrades gracefully on 404/405/501.
-          await this.ensureWebhookSubscription().catch(() => "pending");
+          // Best-effort SEP-3415 outbound webhook registration; degrades gracefully when unsupported.
+          await this.ensureWebhookSubscription(session).catch(() => "pending");
         }
         return;
       } catch (error) {

@@ -1,5 +1,6 @@
 import { uuid } from "@axo/protocol";
 import {
+  MCP_WEBHOOK_RECEIVER_DOCUMENT,
   MCPFS_WEBHOOK_MAX_BYTES,
   mcpfsWebhookHookIdSchema,
   type McpfsWebhookHeaders,
@@ -10,6 +11,8 @@ const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
   "Content-Type": "application/json; charset=utf-8",
 };
+
+const WELL_KNOWN_RECEIVER_BODY = JSON.stringify(MCP_WEBHOOK_RECEIVER_DOCUMENT);
 
 type WebhookAccountStub = {
   receiveMcpfsWebhook(input: {
@@ -27,11 +30,29 @@ function jsonResponse(body: Record<string, unknown>, status: number, extra: Reco
 }
 
 /**
+ * Public SEP-3415 receiver discovery document: `GET /.well-known/mcp-webhook-receiver.json`.
+ * Public, cacheable JSON advertising `{ "receivers": ["/api/v1/webhooks/mcpfs/"] }`.
+ */
+export function serveMcpWebhookReceiverWellKnown(request: Request): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return jsonResponse({ error: "Method not allowed" }, 405, { Allow: "GET, HEAD" });
+  }
+  return new Response(request.method === "HEAD" ? null : WELL_KNOWN_RECEIVER_BODY, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=3600",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+/**
  * Public inbound webhook endpoint: `POST /api/v1/webhooks/mcpfs/:accountId/:hookId`.
  *
  * No user session cookie is used; requests are authenticated strictly inside `AxoAccountManager`
- * via the unguessable `hookId` + `X-Mcpfs-Subscription-Id` + timestamp freshness (<= 300s) +
- * constant-time HMAC-SHA256 signature verification.
+ * via the unguessable `hookId` + Standard Webhooks (`webhook-id`, `webhook-timestamp` <= 300s,
+ * multi-signature `webhook-signature: v1,<base64>`) + `X-MCP-Subscription-Id` for non-verification envelopes.
  *
  * Non-existent accounts and disconnected/stale hooks both return `410 Gone` so `mcpfs`
  * self-cleans without exposing an account-existence oracle.
@@ -67,11 +88,10 @@ export async function receiveMcpfsWebhook(
   }
 
   const headers: McpfsWebhookHeaders = {
-    eventId: request.headers.get("X-Mcpfs-Event-Id"),
-    seq: request.headers.get("X-Mcpfs-Seq"),
-    timestamp: request.headers.get("X-Mcpfs-Timestamp"),
-    subscriptionId: request.headers.get("X-Mcpfs-Subscription-Id"),
-    signature: request.headers.get("X-Mcpfs-Signature"),
+    webhookId: request.headers.get("webhook-id"),
+    webhookTimestamp: request.headers.get("webhook-timestamp"),
+    webhookSignature: request.headers.get("webhook-signature"),
+    subscriptionId: request.headers.get("X-MCP-Subscription-Id"),
   };
 
   const stub = ctx.exports.AxoAccountDirectory.getByName(parsedAccount.data) as unknown as WebhookAccountStub;

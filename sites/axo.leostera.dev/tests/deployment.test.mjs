@@ -101,6 +101,11 @@ test("single site serves landing/app assets and keeps account APIs fail-closed",
   });
   assert.equal(mcpfsWebhook.status, 410);
   assert.doesNotMatch(await mcpfsWebhook.text(), /not enabled yet/);
+  // SEP-3415 webhook receiver discovery document reaches the Worker as public cacheable JSON.
+  const receiverDiscovery = await fetch(`${url}/.well-known/mcp-webhook-receiver.json`);
+  assert.equal(receiverDiscovery.status, 200);
+  assert.match(receiverDiscovery.headers.get("Content-Type") ?? "", /^application\/json/i);
+  assert.deepEqual(await receiverDiscovery.json(), { receivers: ["/api/v1/webhooks/mcpfs/"] });
   const legacyProductApi = await fetch(`${url}/api/v1/hosts`);
   assert.equal(legacyProductApi.status, 503);
   assert.match(await legacyProductApi.text(), /not enabled yet/);

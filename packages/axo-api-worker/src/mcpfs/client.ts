@@ -21,8 +21,54 @@ export const MCPFS_SYNC_TIMEOUT_MS = 15_000;
 export const MCPFS_CALL_DEFAULT_TIMEOUT_MS = 120_000;
 export const MCPFS_CALL_MAX_TIMEOUT_MS = 120_000;
 export const MCPFS_MAX_RESPONSE_BYTES = 4 * 1_048_576;
+export const MCP_EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 const MAX_TOOL_PAGES = 20;
+const MAX_EVENT_LIST_PAGES = 20;
 const REQUEST_META_KEY = "dev.leostera.axo.mcpfs.request";
+
+export const MCP_EVENTS_ERROR_CODES = {
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  UNKNOWN_EVENT: -32023,
+  SUBSCRIPTION_NOT_FOUND: -32024,
+  DELIVERY_FAILED: -32025,
+  CURSOR_EXPIRED: -32026,
+  LIMIT_EXCEEDED: -32027,
+} as const;
+
+export type McpfsEventType = {
+  name: string;
+  title?: string;
+  description?: string;
+  argumentsSchema?: Record<string, unknown>;
+  payloadSchema?: Record<string, unknown>;
+  deliveryModes?: string[];
+};
+
+export type McpfsEventOccurrence = {
+  eventId: string;
+  name: string;
+  timestamp: string;
+  data?: unknown;
+  cursor?: string | null;
+};
+
+export type McpfsEventsSubscribeResult = {
+  resultType: "complete";
+  id: string;
+  refreshBefore: string | null;
+  cursor: string | null;
+  truncated: boolean;
+  deliveryStatus?: unknown;
+};
+
+export type McpfsEventsPollResult = {
+  resultType: "complete";
+  events: McpfsEventOccurrence[];
+  cursor: string | null;
+  hasMore: boolean;
+  truncated: boolean;
+};
 
 export type McpfsUpstreamTool = {
   name: string;
@@ -46,6 +92,7 @@ export class McpfsTransportError extends Error {
     readonly code: number,
     message: string,
     readonly httpStatus?: number,
+    readonly data?: unknown,
   ) {
     super(message);
   }
@@ -61,6 +108,7 @@ export type McpfsSession = {
   token: string | null;
   client: Client;
   budgets: Map<string, RequestBudget>;
+  eventsCapability: Record<string, unknown> | null;
 };
 
 export type ParsedMcpfsToolResult =
@@ -68,6 +116,32 @@ export type ParsedMcpfsToolResult =
   | { isError: true; errorText: string; output: unknown };
 
 const anyResult = z.looseObject({});
+
+const mcpEventsSubscribeResultSchema = z.object({
+  resultType: z.literal("complete").optional(),
+  id: z.string().min(1).max(256),
+  refreshBefore: z.string().min(1).max(128).nullable().optional(),
+  cursor: z.string().min(1).max(512).nullable().optional(),
+  truncated: z.boolean().optional(),
+  deliveryStatus: z.unknown().optional(),
+});
+
+const mcpEventOccurrenceWireSchema = z.object({
+  eventId: z.string().min(1).max(256),
+  name: z.string().min(1).max(256),
+  timestamp: z.string().min(1).max(128),
+  data: z.unknown().optional(),
+  cursor: z.string().min(1).max(512).nullable().optional(),
+});
+
+const mcpEventsPollResultSchema = z.object({
+  resultType: z.literal("complete").optional(),
+  events: z.array(mcpEventOccurrenceWireSchema).default([]),
+  cursor: z.string().min(1).max(512).nullable().optional(),
+  nextCursor: z.string().min(1).max(512).nullable().optional(),
+  hasMore: z.boolean().optional(),
+  truncated: z.boolean().optional(),
+});
 
 export async function initializeMcpfs(
   url: string,
@@ -77,14 +151,156 @@ export async function initializeMcpfs(
 ): Promise<McpfsSession> {
   const client = new Client(
     { name: "Axo", version: "1" },
-    { capabilities: {}, jsonSchemaValidator: new CfWorkerJsonSchemaValidator() },
+    {
+      capabilities: {
+        extensions: {
+          [MCP_EVENTS_EXTENSION_ID]: {},
+        },
+      },
+      jsonSchemaValidator: new CfWorkerJsonSchemaValidator(),
+    },
   );
   const budgets = new Map<string, RequestBudget>();
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     fetch: guardedFetch(token, fetcher, budgets, timeoutMs),
   });
   await runSdk("initialize", () => client.connect(transport, { timeout: timeoutMs }));
-  return { url, token, client, budgets };
+  const rawEventsCap = client.getServerCapabilities()?.extensions?.[MCP_EVENTS_EXTENSION_ID];
+  const eventsCapability =
+    typeof rawEventsCap === "object" && rawEventsCap !== null && !Array.isArray(rawEventsCap)
+      ? (rawEventsCap as Record<string, unknown>)
+      : null;
+  return { url, token, client, budgets, eventsCapability };
+}
+
+/** Lists available SEP-3415 event types via `events/list`. */
+export async function listMcpfsEvents(
+  session: McpfsSession,
+  timeoutMs = MCPFS_SYNC_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<McpfsEventType[]> {
+  const events: McpfsEventType[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_EVENT_LIST_PAGES; page++) {
+    const result = (await sendRequest(
+      session,
+      "events/list",
+      cursor ? { cursor } : {},
+      timeoutMs,
+      signal,
+    )) as { resultType?: string; events?: McpfsEventType[]; nextCursor?: string };
+    for (const item of Array.isArray(result.events) ? result.events : []) {
+      if (typeof item?.name === "string" && item.name.trim().length > 0) {
+        events.push(item);
+      }
+    }
+    cursor = typeof result.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
+    if (!cursor) break;
+  }
+  return events;
+}
+
+/** Subscribes to a SEP-3415 event type in webhook delivery mode via `events/subscribe`. */
+export async function subscribeMcpfsEvent(
+  session: McpfsSession,
+  params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    callbackUrl: string;
+    secret: string;
+    cursor?: string | null;
+    ttlMs?: number | null;
+  },
+  timeoutMs = MCPFS_SYNC_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<McpfsEventsSubscribeResult> {
+  const payload: Record<string, unknown> = {
+    name: params.name,
+    arguments: params.arguments ?? {},
+    delivery: {
+      mode: "webhook",
+      url: params.callbackUrl,
+      secret: params.secret,
+    },
+    ttlMs: params.ttlMs ?? null,
+  };
+  if (params.cursor !== undefined && params.cursor !== null) {
+    payload.cursor = params.cursor;
+  }
+  const raw = await sendRequest(session, "events/subscribe", payload, timeoutMs, signal);
+  const parsed = mcpEventsSubscribeResultSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new McpfsTransportError(-32603, "events/subscribe: invalid SEP-3415 response payload");
+  }
+  return {
+    resultType: "complete",
+    id: parsed.data.id,
+    refreshBefore: parsed.data.refreshBefore ?? null,
+    cursor: parsed.data.cursor ?? null,
+    truncated: parsed.data.truncated ?? false,
+    ...(parsed.data.deliveryStatus !== undefined ? { deliveryStatus: parsed.data.deliveryStatus } : {}),
+  };
+}
+
+/** Unsubscribes a webhook delivery endpoint for a SEP-3415 event type via `events/unsubscribe`. */
+export async function unsubscribeMcpfsEvent(
+  session: McpfsSession,
+  params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    callbackUrl: string;
+  },
+  timeoutMs = MCPFS_SYNC_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<void> {
+  await sendRequest(
+    session,
+    "events/unsubscribe",
+    {
+      name: params.name,
+      arguments: params.arguments ?? {},
+      delivery: { url: params.callbackUrl },
+    },
+    timeoutMs,
+    signal,
+  );
+}
+
+/** Polls missed SEP-3415 event occurrences via `events/poll`. */
+export async function pollMcpfsEvents(
+  session: McpfsSession,
+  params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    cursor: string | null;
+    maxEvents?: number;
+  },
+  timeoutMs = MCPFS_SYNC_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<McpfsEventsPollResult> {
+  const raw = await sendRequest(
+    session,
+    "events/poll",
+    {
+      name: params.name,
+      arguments: params.arguments ?? {},
+      cursor: params.cursor,
+      maxEvents: params.maxEvents ?? 50,
+    },
+    timeoutMs,
+    signal,
+  );
+  const parsed = mcpEventsPollResultSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new McpfsTransportError(-32603, "events/poll: invalid SEP-3415 response payload");
+  }
+  return {
+    resultType: "complete",
+    events: parsed.data.events,
+    cursor: parsed.data.cursor ?? parsed.data.nextCursor ?? null,
+    hasMore: parsed.data.hasMore ?? false,
+    truncated: parsed.data.truncated ?? false,
+  };
 }
 
 export async function listMcpfsTools(
@@ -194,7 +410,7 @@ async function runSdk<T>(method: string, call: () => Promise<T>): Promise<T> {
       if (error.code === ErrorCode.RequestTimeout) {
         throw new McpfsOutcomeUnknown(`${method}: mcpfs did not respond in time`);
       }
-      throw new McpfsTransportError(error.code, error.message.replace(/^MCP error -?\d+: /, ""));
+      throw new McpfsTransportError(error.code, error.message.replace(/^MCP error -?\d+: /, ""), undefined, error.data);
     }
     throw new McpfsTransportError(-32603, `${method}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 512));
   }

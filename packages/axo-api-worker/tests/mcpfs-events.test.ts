@@ -1,25 +1,35 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { cloudProvidersSnapshotSchema, type ClientRecord } from "@axo/protocol";
 import { Keyring } from "../src/auth/keys";
 import { cloudHostId } from "../src/cloud-host";
 import { createCloudTools } from "../src/mcp/cloud-tools-bridge";
+import {
+  MCP_EVENTS_ERROR_CODES,
+  MCP_EVENTS_EXTENSION_ID,
+  type McpfsEventOccurrence,
+} from "../src/mcpfs/client";
 import { McpfsConnection } from "../src/mcpfs/connection";
 import {
   boundedJsonExcerpt,
+  classifyMcpEventsError,
+  decodeWebhookSecretKey,
+  extractOccurrenceFields,
   formatMcpfsEventPrompt,
+  generateWebhookSecret,
   matchesMcpfsEvent,
+  MCPFS_CORE_EVENT_NAMES,
   MCPFS_EVENT_PAYLOAD_EXCERPT_BYTES,
   MCPFS_MAX_AGENT_SUBSCRIPTIONS,
   MCPFS_WEBHOOK_DEDUP_MAX_ROWS,
   MCPFS_WEBHOOK_DEDUP_TTL_MS,
   MCPFS_WEBHOOK_MAX_BYTES,
+  MCPFS_WEBHOOK_SECRET_BYTES,
   McpfsEventDedupStore,
   mcpfsEventRequestId,
-  signMcpfsWebhook,
-  verifyMcpfsWebhookSignature,
-  type McpfsEventEnvelope,
+  signStandardWebhook,
+  verifyStandardWebhookSignature,
   type McpfsEventWake,
   type McpfsEventWakeOutcome,
 } from "../src/mcpfs/events";
@@ -46,26 +56,41 @@ type FakeToolDef = {
   _meta?: Record<string, unknown>;
 };
 
-type RegisteredWebhook = {
+type RegisteredEventSubscription = {
   id: string;
-  externalId: string;
+  name: string;
+  arguments: Record<string, unknown>;
   callbackUrl: string;
   secret: string;
-  topics: string[];
-  label: string;
+  cursor: string | null;
+  ttlMs: number | null;
   token: string | null;
+  verifiedChallenge: string | null;
 };
 
-class FakeMcpfsEventsServer {
+type VerifyCallback = (input: {
+  callbackUrl: string;
+  rawBody: string;
+  headers: Record<string, string>;
+}) => Promise<{ status: number; body: unknown }>;
+
+class FakeSep3415McpfsServer {
   readonly origin: string;
   readonly url: string;
   requireAuth = true;
   eventsSupported = true;
-  historySupported = true;
+  advertisedEvents: string[] = [...MCPFS_CORE_EVENT_NAMES];
   toolsListCalls = 0;
-  historyEvents: McpfsEventEnvelope[] = [];
-  readonly subscriptionsCreated: RegisteredWebhook[] = [];
-  readonly subscriptionsDeleted: Array<{ id: string; token: string | null }> = [];
+  eventsListCalls = 0;
+  pollCalls: Array<{ name: string; cursor: string | null; maxEvents: number }> = [];
+  pollEventsByName = new Map<string, McpfsEventOccurrence[]>();
+  failSubscribeErrorByName = new Map<string, { code: number; message: string; once?: boolean }>();
+  failPollErrorByName = new Map<string, { code: number; message: string; once?: boolean }>();
+  verifyCallback: VerifyCallback | null = null;
+  nowSec: () => number = () => Math.floor(Date.now() / 1000);
+  readonly subscriptionsByName = new Map<string, RegisteredEventSubscription>();
+  readonly subscribeHistory: RegisteredEventSubscription[] = [];
+  readonly unsubscribed: Array<{ name: string; url: string; token: string | null }> = [];
   tools: FakeToolDef[] = [
     {
       name: "clankmail__list_messages",
@@ -84,8 +109,8 @@ class FakeMcpfsEventsServer {
     this.url = `${this.origin}/mcp`;
   }
 
-  latestWebhook(): RegisteredWebhook | undefined {
-    return this.subscriptionsCreated.at(-1);
+  subscriptionFor(name: string): RegisteredEventSubscription | undefined {
+    return this.subscriptionsByName.get(name);
   }
 
   approve(authorizeUrl: string): URL {
@@ -172,147 +197,297 @@ class FakeMcpfsEventsServer {
           { "WWW-Authenticate": `Bearer resource_metadata="${this.origin}/.well-known/oauth-protected-resource/mcp"` },
         );
       }
-      const message = (await request.json()) as { id?: number; method: string };
+      const message = (await request.json()) as { id?: number; method: string; params?: Wire };
       if (message.id === undefined) return new Response(null, { status: 202 });
+
       if (message.method === "initialize") {
+        const capabilities: Wire = { tools: {} };
+        if (this.eventsSupported) {
+          capabilities.extensions = {
+            [MCP_EVENTS_EXTENSION_ID]: { webhook: true, poll: true },
+          };
+        }
         return json(
-          { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "mcpfs", version: "1.0.0" } } },
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities,
+              serverInfo: { name: "mcpfs", version: "2.0.0" },
+            },
+          },
           200,
-          { "Mcp-Session-Id": "mcpfs-events-session" },
+          { "Mcp-Session-Id": "mcpfs-sep3415-session" },
         );
       }
+
       if (message.method === "tools/list") {
         this.toolsListCalls += 1;
         return json({ jsonrpc: "2.0", id: message.id, result: { tools: this.tools } });
       }
-      return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
-    }
 
-    if (url.pathname === "/api/events/subscriptions" && request.method === "POST") {
-      if (!isAuthed) return json({ error: "unauthorized" }, 401);
-      if (!this.eventsSupported) return json({ error: "not found" }, 404);
-      const body = (await request.json()) as {
-        externalId: string;
-        callbackUrl: string;
-        secret: string;
-        topics: string[];
-        label: string;
-      };
-      const existing = this.subscriptionsCreated.find((entry) => entry.externalId === body.externalId && entry.callbackUrl === body.callbackUrl);
-      const id = existing?.id ?? `esub_${this.nextSubNumber++}`;
-      const record: RegisteredWebhook = {
-        id,
-        externalId: body.externalId,
-        callbackUrl: body.callbackUrl,
-        secret: body.secret,
-        topics: body.topics,
-        label: body.label,
-        token,
-      };
-      this.subscriptionsCreated.push(record);
-      return json(
-        {
+      if (message.method === "events/list") {
+        this.eventsListCalls += 1;
+        if (!this.eventsSupported) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+        }
+        return json({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            resultType: "complete",
+            events: this.advertisedEvents.map((name) => ({
+              name,
+              description: `MCP event ${name}`,
+              deliveryModes: ["webhook", "poll"],
+            })),
+          },
+        });
+      }
+
+      if (message.method === "events/subscribe") {
+        if (!this.eventsSupported) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+        }
+        const params = message.params ?? {};
+        const name = String(params.name ?? "");
+        const delivery = (params.delivery ?? {}) as { mode?: string; url?: string; secret?: string };
+        if (!name || delivery.mode !== "webhook" || !delivery.url || !delivery.secret) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: MCP_EVENTS_ERROR_CODES.INVALID_PARAMS, message: "Invalid subscribe params" } });
+        }
+
+        const forcedError = this.failSubscribeErrorByName.get(name);
+        if (forcedError) {
+          if (forcedError.once) this.failSubscribeErrorByName.delete(name);
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: forcedError.code, message: forcedError.message } });
+        }
+
+        // SEP-3415 inline verification challenge handshake DURING `events/subscribe` before returning 200!
+        let verifiedChallenge: string | null = null;
+        if (this.verifyCallback) {
+          const challenge = `ch_${randomBytes(12).toString("hex")}`;
+          const rawBody = JSON.stringify({ type: "verification", challenge });
+          const webhookId = `msg_verify_${randomBytes(6).toString("hex")}`;
+          const timestamp = String(this.nowSec());
+          const signature = await signStandardWebhook(delivery.secret, webhookId, timestamp, rawBody);
+          const verifyRes = await this.verifyCallback({
+            callbackUrl: delivery.url,
+            rawBody,
+            headers: {
+              "Content-Type": "application/json",
+              "webhook-id": webhookId,
+              "webhook-timestamp": timestamp,
+              "webhook-signature": signature,
+            },
+          });
+          if (verifyRes.status !== 200 || (verifyRes.body as { challenge?: string } | null)?.challenge !== challenge) {
+            return json({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: { code: MCP_EVENTS_ERROR_CODES.DELIVERY_FAILED, message: `Webhook verification failed (HTTP ${verifyRes.status})` },
+            });
+          }
+          verifiedChallenge = challenge;
+        }
+
+        const existing = this.subscriptionsByName.get(name);
+        const id = existing && existing.callbackUrl === delivery.url
+          ? existing.id
+          : `sub_${(this.nextSubNumber++).toString(16).padStart(8, "0")}`;
+        const record: RegisteredEventSubscription = {
           id,
-          callbackUrl: body.callbackUrl,
-          topics: body.topics,
-          filters: {},
-          label: body.label,
-          active: true,
-          lastDeliveredSeq: 0,
-          createdAt: new Date().toISOString(),
-        },
-        201,
-      );
-    }
+          name,
+          arguments: (params.arguments ?? {}) as Record<string, unknown>,
+          callbackUrl: delivery.url,
+          secret: delivery.secret,
+          cursor: typeof params.cursor === "string" ? params.cursor : null,
+          ttlMs: typeof params.ttlMs === "number" ? params.ttlMs : null,
+          token,
+          verifiedChallenge,
+        };
+        this.subscriptionsByName.set(name, record);
+        this.subscribeHistory.push(record);
 
-    if (url.pathname.startsWith("/api/events/subscriptions/") && request.method === "DELETE") {
-      if (!isAuthed) return json({ error: "unauthorized" }, 401);
-      if (!this.eventsSupported) return json({ error: "not found" }, 404);
-      const id = decodeURIComponent(url.pathname.slice("/api/events/subscriptions/".length));
-      this.subscriptionsDeleted.push({ id, token });
-      return json({ ok: true, deleted: true });
-    }
+        return json({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            resultType: "complete",
+            id,
+            refreshBefore: "2027-01-01T00:00:00.000Z",
+            cursor: record.cursor ?? "seq:0",
+            truncated: false,
+            deliveryStatus: "verified",
+          },
+        });
+      }
 
-    if (url.pathname === "/api/events/history" && request.method === "GET") {
-      if (!isAuthed) return json({ error: "unauthorized" }, 401);
-      if (!this.historySupported) return json({ error: "not found" }, 404);
-      const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0");
-      const limit = Number(url.searchParams.get("limit") ?? "50");
-      const events = this.historyEvents.filter((evt) => evt.seq > afterSeq).slice(0, limit);
-      return json({ events });
+      if (message.method === "events/unsubscribe") {
+        const params = message.params ?? {};
+        const name = String(params.name ?? "");
+        const deliveryUrl = String((params.delivery as { url?: string } | undefined)?.url ?? "");
+        this.unsubscribed.push({ name, url: deliveryUrl, token });
+        this.subscriptionsByName.delete(name);
+        return json({ jsonrpc: "2.0", id: message.id, result: { resultType: "complete" } });
+      }
+
+      if (message.method === "events/poll") {
+        if (!this.eventsSupported) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+        }
+        const params = message.params ?? {};
+        const name = String(params.name ?? "");
+        const cursor = typeof params.cursor === "string" ? params.cursor : null;
+        const maxEvents = typeof params.maxEvents === "number" ? params.maxEvents : 50;
+        this.pollCalls.push({ name, cursor, maxEvents });
+
+        const forcedError = this.failPollErrorByName.get(name);
+        if (forcedError) {
+          if (forcedError.once) this.failPollErrorByName.delete(name);
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: forcedError.code, message: forcedError.message } });
+        }
+
+        const all = this.pollEventsByName.get(name) ?? [];
+        const startIdx = cursor ? all.findIndex((evt) => evt.cursor === cursor) + 1 : 0;
+        const slice = all.slice(startIdx, startIdx + maxEvents);
+        const lastCursor = slice.at(-1)?.cursor ?? cursor;
+        return json({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            resultType: "complete",
+            events: slice,
+            cursor: lastCursor,
+            hasMore: startIdx + slice.length < all.length,
+            truncated: false,
+          },
+        });
+      }
+
+      return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
     }
 
     return json({ error: "not found" }, 404);
   }
 }
 
-function makeEnvelope(overrides: Partial<McpfsEventEnvelope> = {}): McpfsEventEnvelope {
+function makeOccurrence(overrides: Partial<McpfsEventOccurrence> = {}): McpfsEventOccurrence {
   return {
-    version: 1,
-    id: `evt_${randomBytes(6).toString("hex")}`,
-    seq: 1,
-    accountId: ACCOUNT,
-    subscriptionId: "esub_1",
-    occurredAt: "2026-12-22T20:00:00.000Z",
-    topic: "upstream",
-    type: "upstream.event",
-    server: "clankmail",
-    eventType: "message.received",
-    resourceUri: "clankmail://inbox/msg_42",
-    event: { from: "alice@clank.im", subject: "Build green" },
+    eventId: `evt_${randomBytes(6).toString("hex")}`,
+    name: "upstream.event",
+    timestamp: "2026-12-22T20:00:00.000Z",
+    cursor: "seq:1",
+    data: {
+      server: "clankmail",
+      eventType: "message.received",
+      resourceUri: "clankmail://inbox/msg_42",
+      from: "alice@clank.im",
+      subject: "Build green",
+    },
     ...overrides,
   };
 }
 
-async function signedWebhookDelivery(
-  webhook: Pick<RegisteredWebhook, "id" | "secret" | "callbackUrl">,
-  envelope: McpfsEventEnvelope,
+async function signedStandardWebhookDelivery(
+  sub: Pick<RegisteredEventSubscription, "id" | "secret" | "callbackUrl">,
+  payload: unknown,
   timestampSec: number,
-  options?: { overrideSignature?: string; overrideSubId?: string; overrideEventId?: string; overrideSeq?: string; rawBodyOverride?: string },
+  options?: {
+    webhookId?: string;
+    overrideSignature?: string;
+    extraSignatureTokens?: string[];
+    overrideSubId?: string | null;
+    rawBodyOverride?: string;
+  },
 ) {
-  const rawBody = options?.rawBodyOverride ?? JSON.stringify(envelope);
-  const timestamp = String(timestampSec);
-  const signature = options?.overrideSignature ?? await signMcpfsWebhook(webhook.secret, timestamp, rawBody);
-  const hookId = new URL(webhook.callbackUrl).pathname.split("/").at(-1)!;
+  const rawBody = options?.rawBodyOverride ?? JSON.stringify(payload);
+  const webhookId = options?.webhookId ?? `msg_${randomBytes(6).toString("hex")}`;
+  const webhookTimestamp = String(timestampSec);
+  const computedSig = await signStandardWebhook(sub.secret, webhookId, webhookTimestamp, rawBody);
+  const webhookSignature = options?.overrideSignature
+    ?? (options?.extraSignatureTokens?.length
+      ? [...options.extraSignatureTokens, computedSig].join(" ")
+      : computedSig);
+  const hookId = new URL(sub.callbackUrl).pathname.split("/").at(-1) ?? "";
   return {
     hookId,
     rawBody,
     headers: {
-      eventId: options?.overrideEventId ?? envelope.id,
-      seq: options?.overrideSeq ?? String(envelope.seq),
-      timestamp,
-      subscriptionId: options?.overrideSubId ?? webhook.id,
-      signature,
+      webhookId,
+      webhookTimestamp,
+      webhookSignature,
+      subscriptionId: options && "overrideSubId" in options ? (options.overrideSubId ?? null) : sub.id,
+    },
+    httpHeaders: {
+      "Content-Type": "application/json",
+      "webhook-id": webhookId,
+      "webhook-timestamp": webhookTimestamp,
+      "webhook-signature": webhookSignature,
+      ...(options && "overrideSubId" in options
+        ? (options.overrideSubId ? { "X-MCP-Subscription-Id": options.overrideSubId } : {})
+        : { "X-MCP-Subscription-Id": sub.id }),
     },
   };
 }
 
-// ─── Unit Tests: Crypto, Matching, Formatting, Dedup ─────────────────────────
+// ─── Unit Tests: Standard Webhooks Crypto, Extraction, Matching, Dedup ───────
 
-test("HMAC-SHA256 signing & verification, deterministic requestId, and 4 KiB UTF-8 safe excerpt", async () => {
-  const secret = "whsec_0123456789abcdef0123456789abcdef0123456789abcdef";
+test("Standard Webhooks HMAC-SHA256 (decoded whsec_<base64> key, multi-sig v1,<base64>), requestId, and 4 KiB UTF-8 excerpt", async () => {
+  const generated = generateWebhookSecret();
+  assert.ok(generated.startsWith("whsec_"));
+  const decoded = decodeWebhookSecretKey(generated);
+  assert.ok(decoded, "generated secret must decode as valid base64");
+  assert.equal(decoded.byteLength, MCPFS_WEBHOOK_SECRET_BYTES);
+
+  assert.equal(decodeWebhookSecretKey("not_whsec_abcd"), null);
+  assert.equal(decodeWebhookSecretKey("whsec_"), null);
+  assert.equal(decodeWebhookSecretKey("whsec_!!!not-base64!!!"), null);
+
+  const msgId = "msg_0196abc";
   const ts = "1735000000";
-  const body = JSON.stringify({ hello: "world" });
-  const sig = await signMcpfsWebhook(secret, ts, body);
-  assert.match(sig, /^sha256=[0-9a-f]{64}$/);
-  assert.equal(await verifyMcpfsWebhookSignature(secret, ts, body, sig), true);
-  assert.equal(await verifyMcpfsWebhookSignature(secret, ts, body, sig.toUpperCase().replace("SHA256=", "sha256=")), true);
-  assert.equal(await verifyMcpfsWebhookSignature(secret, ts, body + " ", sig), false);
-  assert.equal(await verifyMcpfsWebhookSignature(secret, "1735000001", body, sig), false);
-  assert.equal(await verifyMcpfsWebhookSignature("whsec_wrong", ts, body, sig), false);
-  assert.equal(await verifyMcpfsWebhookSignature(secret, ts, body, "not-a-sig"), false);
+  const body = JSON.stringify({ eventId: "evt_1", name: "upstream.event" });
+  const sig = await signStandardWebhook(generated, msgId, ts, body);
+  assert.match(sig, /^v1,[A-Za-z0-9+/]+=*$/);
+
+  // Independently verify against Node's native createHmac using raw base64-decoded key bytes!
+  const expectedMac = createHmac("sha256", Buffer.from(generated.slice(6), "base64"))
+    .update(`${msgId}.${ts}.${body}`)
+    .digest("base64");
+  assert.equal(sig, `v1,${expectedMac}`);
+
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, ts, body, sig), true);
+  // Multi-signature rotation grace window: ANY matching `v1,<sig>` token succeeds!
+  const staleSecret = generateWebhookSecret();
+  const staleSig = await signStandardWebhook(staleSecret, msgId, ts, body);
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, ts, body, `${staleSig} ${sig}`), true);
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, ts, body, `v2,ignored ${sig} ${staleSig}`), true);
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, ts, body, `${staleSig} v1,invalid`), false);
+  // Tampering any signed field fails verification.
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, ts, `${body} `, sig), false);
+  assert.equal(await verifyStandardWebhookSignature(generated, "msg_other", ts, body, sig), false);
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, "1735000001", body, sig), false);
+  assert.equal(await verifyStandardWebhookSignature(staleSecret, msgId, ts, body, sig), false);
+  assert.equal(await verifyStandardWebhookSignature(generated, msgId, ts, body, `sha256=${"0".repeat(64)}`), false);
 
   // Deterministic requestId uses exact mcpfs-evt:<subId>:<eventId> format when within token bounds.
   assert.equal(
     await mcpfsEventRequestId("sub_evt_abc123", "evt_0196xyz"),
     "mcpfs-evt:sub_evt_abc123:evt_0196xyz",
   );
-  // Oversized or weird-character event IDs still produce deterministic valid requestIds <= 128 chars.
-  const longId = "evt_" + "x".repeat(200) + " with spaces";
+  const longId = `evt_${"x".repeat(200)} with spaces`;
   const hashed1 = await mcpfsEventRequestId("sub_evt_abc123", longId);
   const hashed2 = await mcpfsEventRequestId("sub_evt_abc123", longId);
   assert.equal(hashed1, hashed2);
   assert.match(hashed1, /^[A-Za-z0-9_.:-]{8,128}$/);
+
+  // SEP-3415 error code classification covers all spec codes.
+  assert.equal(classifyMcpEventsError(-32602).kind, "invalid_params");
+  assert.equal(classifyMcpEventsError(-32023).kind, "unknown_event");
+  assert.equal(classifyMcpEventsError(-32024).kind, "subscription_not_found");
+  assert.equal(classifyMcpEventsError(-32025).kind, "delivery_failed");
+  assert.equal(classifyMcpEventsError(-32026).kind, "cursor_expired");
+  assert.equal(classifyMcpEventsError(-32027).kind, "limit_exceeded");
 
   // 4 KiB excerpt caps UTF-8 bytes cleanly without splitting multi-byte characters.
   const huge = { note: "🚀".repeat(3000) };
@@ -321,33 +496,57 @@ test("HMAC-SHA256 signing & verification, deterministic requestId, and 4 KiB UTF
   assert.match(excerpt, /\.\.\. \[truncated\]$/);
   assert.ok(!excerpt.includes("\uFFFD"));
 
-  const env = makeEnvelope();
-  const prompt = formatMcpfsEventPrompt(env, { id: "sub_evt_1", label: "inbox watcher" });
-  assert.ok(prompt.startsWith("[mcpfs event: upstream/upstream.event (clankmail)]"));
+  const occurrence = makeOccurrence();
+  const prompt = formatMcpfsEventPrompt(occurrence, { id: "sub_evt_1", label: "inbox watcher" });
+  assert.ok(prompt.startsWith("[mcpfs event: upstream.event (clankmail)]"));
+  assert.ok(prompt.includes("cursor=seq:1"));
   assert.ok(prompt.includes("label=inbox watcher"));
   assert.ok(prompt.includes("eventType=message.received"));
   assert.ok(prompt.includes("uri=clankmail://inbox/msg_42"));
-  assert.ok(prompt.includes("\"subject\": \"Build green\""));
+  assert.ok(prompt.includes('"subject": "Build green"'));
 });
 
-test("matchesMcpfsEvent filters by topics, servers, eventTypes (both eventType and type), and uriPrefixes", () => {
-  const envelope = makeEnvelope({
+test("extractOccurrenceFields & matchesMcpfsEvent filter by events, topics, servers, eventTypes, and uriPrefixes", () => {
+  const occurrence = makeOccurrence({
+    name: "upstream.event",
+    data: {
+      server: "ClankMail",
+      eventType: "message.received",
+      resourceUri: "clankmail://inbox/42",
+    },
+  });
+  assert.deepEqual(extractOccurrenceFields(occurrence), {
     topic: "upstream",
-    type: "upstream.event",
     server: "ClankMail",
     eventType: "message.received",
     resourceUri: "clankmail://inbox/42",
   });
 
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: null, eventTypes: null, uriPrefixes: null }, envelope), true);
-  assert.equal(matchesMcpfsEvent({ topics: ["resources"], servers: null, eventTypes: null, uriPrefixes: null }, envelope), false);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: ["clankmail"], eventTypes: null, uriPrefixes: null }, envelope), true);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: ["linear"], eventTypes: null, uriPrefixes: null }, envelope), false);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: null, eventTypes: ["message.received"], uriPrefixes: null }, envelope), true);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: null, eventTypes: ["upstream.event"], uriPrefixes: null }, envelope), true);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: null, eventTypes: ["issue.created"], uriPrefixes: null }, envelope), false);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: null, eventTypes: null, uriPrefixes: ["clankmail://inbox/"] }, envelope), true);
-  assert.equal(matchesMcpfsEvent({ topics: ["upstream"], servers: null, eventTypes: null, uriPrefixes: ["clankmail://sent/"] }, envelope), false);
+  // Event name filter vs topic filter
+  assert.equal(matchesMcpfsEvent({ events: ["upstream.event"], topics: [], servers: null, eventTypes: null, uriPrefixes: null }, occurrence), true);
+  assert.equal(matchesMcpfsEvent({ events: ["resource.changed"], topics: [], servers: null, eventTypes: null, uriPrefixes: null }, occurrence), false);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: null, eventTypes: null, uriPrefixes: null }, occurrence), true);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["resources"], servers: null, eventTypes: null, uriPrefixes: null }, occurrence), false);
+
+  // Server, eventType, and uriPrefix filters
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: ["clankmail"], eventTypes: null, uriPrefixes: null }, occurrence), true);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: ["linear"], eventTypes: null, uriPrefixes: null }, occurrence), false);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: null, eventTypes: ["message.received"], uriPrefixes: null }, occurrence), true);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: null, eventTypes: ["upstream.event"], uriPrefixes: null }, occurrence), true);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: null, eventTypes: ["issue.created"], uriPrefixes: null }, occurrence), false);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: null, eventTypes: null, uriPrefixes: ["clankmail://inbox/"] }, occurrence), true);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["upstream"], servers: null, eventTypes: null, uriPrefixes: ["clankmail://sent/"] }, occurrence), false);
+
+  // Elicitation event-name precision: `elicitation.requested` matches only requested, not resolved.
+  const elicitReq = makeOccurrence({ name: "elicitation.requested", data: { server: "linear", uri: "linear://elicit/1" } });
+  const elicitRes = makeOccurrence({ name: "elicitation.resolved", data: { server: "linear", uri: "linear://elicit/1" } });
+  assert.equal(matchesMcpfsEvent({ events: ["elicitation.requested"], topics: [], servers: null, eventTypes: null, uriPrefixes: null }, elicitReq), true);
+  assert.equal(matchesMcpfsEvent({ events: ["elicitation.requested"], topics: [], servers: null, eventTypes: null, uriPrefixes: null }, elicitRes), false);
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["elicitations"], servers: null, eventTypes: null, uriPrefixes: null }, elicitRes), true);
+
+  // Workspace event maps to `workspaces` topic and extracts `uri`.
+  const workspaceEvt = makeOccurrence({ name: "workspace.changed", data: { uri: "workspace://main/file.ts" } });
+  assert.equal(matchesMcpfsEvent({ events: null, topics: ["workspaces"], servers: null, eventTypes: null, uriPrefixes: ["workspace://main/"] }, workspaceEvt), true);
 });
 
 test("McpfsEventDedupStore rejects duplicates, prunes expired (>7d) entries, and caps at 2,000 rows", () => {
@@ -372,16 +571,18 @@ test("McpfsEventDedupStore rejects duplicates, prunes expired (>7d) entries, and
   assert.equal(count, MCPFS_WEBHOOK_DEDUP_MAX_ROWS);
 });
 
-// ─── Unit Tests: McpfsConnection Outbound/Inbound/Dedup/Debounce/CatchUp ─────
+// ─── Unit Tests: McpfsConnection SEP-3415 Lifecycle, Verification, Gap, Terminated ─
 
-test("McpfsConnection registers webhook, verifies signatures/skew/subId, deduplicates, cleans oneShot & stale agents, and disconnects with 410", async () => {
-  const server = new FakeMcpfsEventsServer("leostera.mcpfs.xyz");
+test("McpfsConnection persists hookId/secret BEFORE events/subscribe for inline verification handshake, verifies multi-sig Standard Webhooks, handles gap/terminated/errors, and unsubscribes on disconnect", async () => {
+  const server = new FakeSep3415McpfsServer("leostera.mcpfs.xyz");
   server.requireAuth = false;
   const sql = sqlStorage();
   const keys = Keyring.legacy(SECRET);
   let now = 1_735_000_000_000;
+  server.nowSec = () => Math.floor(now / 1000);
   const wakes: McpfsEventWake[] = [];
   const staleSessions = new Set<string>();
+  let verificationCount = 0;
 
   const connection = new McpfsConnection({
     sql,
@@ -397,24 +598,53 @@ test("McpfsConnection registers webhook, verifies signatures/skew/subId, dedupli
     },
   });
 
+  // Wire inline verification callback DIRECTLY into connection.receiveWebhook DURING events/subscribe!
+  server.verifyCallback = async ({ callbackUrl, rawBody, headers }) => {
+    verificationCount += 1;
+    const hookId = new URL(callbackUrl).pathname.split("/").at(-1) ?? "";
+    const res = await connection.receiveWebhook({
+      hookId,
+      rawBody,
+      headers: {
+        webhookId: headers["webhook-id"] ?? null,
+        webhookTimestamp: headers["webhook-timestamp"] ?? null,
+        webhookSignature: headers["webhook-signature"] ?? null,
+        subscriptionId: headers["X-MCP-Subscription-Id"] ?? null,
+      },
+    });
+    return res;
+  };
+
   await connection.connect(server.url);
-  const registered = server.latestWebhook();
-  assert.ok(registered, "connect must automatically register account webhook on mcpfs");
-  assert.equal(registered.externalId, `axo:${ACCOUNT}`);
-  assert.equal(registered.label, "axo-cloud");
-  assert.ok(registered.secret.startsWith("whsec_") && registered.secret.length >= 38);
-  assert.deepEqual(registered.topics, ["upstream", "resources", "servers", "elicitations"]);
+  assert.equal(server.eventsListCalls, 1, "connect must discover event types via events/list");
+  assert.equal(verificationCount, MCPFS_CORE_EVENT_NAMES.length, "every events/subscribe must complete inline verification challenge");
+  assert.equal(wakes.length, 0, "verification control envelopes must never wake agents");
 
-  // Secret is sealed in SQLite (never stored in plaintext).
+  // All 6 core event names were subscribed reusing the exact same callbackUrl and whsec_<base64> secret.
+  const upstreamSub = server.subscriptionFor("upstream.event");
+  const serverChangedSub = server.subscriptionFor("server.changed");
+  const workspaceSub = server.subscriptionFor("workspace.changed");
+  assert.ok(upstreamSub && serverChangedSub && workspaceSub);
+  for (const name of MCPFS_CORE_EVENT_NAMES) {
+    const sub = server.subscriptionFor(name);
+    assert.ok(sub, `expected remote subscription for ${name}`);
+    assert.equal(sub.callbackUrl, upstreamSub.callbackUrl, "must reuse single account hookId");
+    assert.equal(sub.secret, upstreamSub.secret, "must reuse single account secret");
+    assert.equal(decodeWebhookSecretKey(sub.secret)?.byteLength, MCPFS_WEBHOOK_SECRET_BYTES);
+    assert.equal(sub.ttlMs, null);
+    assert.ok(sub.verifiedChallenge);
+  }
+
+  // Secret is AES-GCM sealed in SQLite (never plaintext).
   const rawConn = JSON.stringify(sql.exec("SELECT * FROM mcpfs_connection WHERE singleton = 1").toArray());
-  assert.equal(rawConn.includes(registered.secret), false, "webhook secret must be AES-GCM sealed");
+  assert.equal(rawConn.includes(upstreamSub.secret), false, "webhook secret must be AES-GCM sealed");
 
-  // Subscribe 3 agents: persistent clankmail watcher, oneShot watcher, and an agent we will mark stale.
+  // Subscribe 3 agents: persistent clankmail watcher, oneShot watcher, and stale/archived agent.
   const subPersistent = await connection.subscribeEvents({
     agentId: `studio:${SESSION}`,
     hostId: HOST,
     sessionId: SESSION,
-    topics: ["upstream"],
+    events: ["upstream.event"],
     servers: ["clankmail"],
     eventTypes: ["message.received"],
     uriPrefixes: ["clankmail://inbox/"],
@@ -446,34 +676,40 @@ test("McpfsConnection registers webhook, verifies signatures/skew/subId, dedupli
   staleSessions.add(archivedSession);
 
   const nowSec = Math.floor(now / 1000);
-  const env1 = makeEnvelope({ id: "evt_001", seq: 10, subscriptionId: registered.id });
+  const occ1 = makeOccurrence({ eventId: "evt_001", cursor: "seq:10" });
 
   // Bad signature -> 401
-  const badSig = await signedWebhookDelivery(registered, env1, nowSec, {
-    overrideSignature: `sha256=${"0".repeat(64)}`,
+  const badSig = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec, {
+    overrideSignature: "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
   });
   assert.equal((await connection.receiveWebhook(badSig)).status, 401);
 
   // Expired timestamp (> 300s old) -> 401
-  const expired = await signedWebhookDelivery(registered, env1, nowSec - 301);
+  const expired = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec - 301);
   assert.equal((await connection.receiveWebhook(expired)).status, 401);
 
   // Future timestamp (> 300s ahead) -> 401
-  const future = await signedWebhookDelivery(registered, env1, nowSec + 301);
+  const future = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec + 301);
   assert.equal((await connection.receiveWebhook(future)).status, 401);
 
-  // Subscription ID mismatch -> 401
-  const wrongSub = await signedWebhookDelivery(registered, env1, nowSec, { overrideSubId: "esub_wrong" });
+  // Missing or mismatched X-MCP-Subscription-Id -> 401
+  const missingSub = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec, { overrideSubId: null });
+  assert.equal((await connection.receiveWebhook(missingSub)).status, 401);
+  const wrongSub = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec, { overrideSubId: "sub_deadbeef" });
   assert.equal((await connection.receiveWebhook(wrongSub)).status, 401);
 
   // Unknown hookId -> 410 Gone
-  const wrongHook = await signedWebhookDelivery(registered, env1, nowSec);
+  const wrongHook = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec);
   assert.equal((await connection.receiveWebhook({ ...wrongHook, hookId: "wrong_hook_id_1234567890" })).status, 410);
 
   assert.equal(wakes.length, 0, "rejected webhooks must never wake any agent");
 
-  // Valid signed webhook -> 202 Accepted and wakes all 3 matching subscriptions.
-  const valid = await signedWebhookDelivery(registered, env1, nowSec);
+  // Valid multi-signature webhook (secret rotation grace window!) -> 202 Accepted and wakes all 3 matching subscriptions!
+  const rotatedOldSig = await signStandardWebhook(generateWebhookSecret(), "msg_rot_1", String(nowSec), JSON.stringify(occ1));
+  const valid = await signedStandardWebhookDelivery(upstreamSub, occ1, nowSec, {
+    webhookId: "msg_rot_1",
+    extraSignatureTokens: [rotatedOldSig],
+  });
   const accepted = await connection.receiveWebhook(valid);
   assert.equal(accepted.status, 202);
   assert.deepEqual(accepted.body, { ok: true, delivered: 3 });
@@ -484,18 +720,18 @@ test("McpfsConnection registers webhook, verifies signatures/skew/subId, dedupli
   assert.ok(wakePersistent);
   assert.equal(wakePersistent.deliveryMode, "followUp");
   assert.equal(wakePersistent.requestId, `mcpfs-evt:${subPersistent.subscription.id}:evt_001`);
-  assert.ok(wakePersistent.text.includes("[mcpfs event: upstream/upstream.event (clankmail)]"));
+  assert.ok(wakePersistent.text.includes("[mcpfs event: upstream.event (clankmail)]"));
 
   const wakeOneShot = wakes.find((w) => w.sessionId === oneShotSession);
   assert.ok(wakeOneShot);
   assert.equal(wakeOneShot.deliveryMode, "steer");
   assert.equal(wakeOneShot.requestId, `mcpfs-evt:${subOneShot.subscription.id}:evt_001`);
 
-  // Both oneShot and stale/archived subscriptions are now automatically removed; only persistent remains!
+  // Both oneShot and stale/archived subscriptions are now removed; stored cursor advanced to seq:10!
   const remaining = connection.listEventSubscriptions();
   assert.deepEqual(remaining.map((s) => s.id), [subPersistent.subscription.id]);
-  assert.equal(remaining[0]!.triggerCount, 1);
-  assert.equal(connection.webhookSummary().lastDeliveredSeq, 10);
+  assert.equal(remaining[0]?.triggerCount, 1);
+  assert.equal(connection.webhookSummary().subscriptions["upstream.event"]?.cursor, "seq:10");
 
   // Duplicate retry of evt_001 -> 200 { ok: true, duplicate: true }, NO extra wakes!
   const dup = await connection.receiveWebhook(valid);
@@ -503,26 +739,72 @@ test("McpfsConnection registers webhook, verifies signatures/skew/subId, dedupli
   assert.deepEqual(dup.body, { ok: true, duplicate: true });
   await connection.settled();
   assert.equal(wakes.length, 3);
-  assert.equal(connection.listEventSubscriptions()[0]!.triggerCount, 1);
 
-  // Disconnect sends best-effort DELETE, wipes local webhook state, and returns 410 Gone on old hook URL.
+  // Gap control envelope -> 200 { ok: true } and triggers background `events/poll` catch-up from stored cursor `seq:10`!
+  server.pollEventsByName.set("upstream.event", [
+    occ1, // seq:10 (cursor boundary)
+    makeOccurrence({ eventId: "evt_gap_11", cursor: "seq:11", data: { server: "clankmail", eventType: "message.received", resourceUri: "clankmail://inbox/11" } }),
+    makeOccurrence({ eventId: "evt_gap_12", cursor: "seq:12", data: { server: "clankmail", eventType: "message.received", resourceUri: "clankmail://inbox/12" } }),
+  ]);
+  const gapDelivery = await signedStandardWebhookDelivery(
+    upstreamSub,
+    { type: "gap", cursor: "seq:12" },
+    nowSec,
+  );
+  const gapRes = await connection.receiveWebhook(gapDelivery);
+  assert.equal(gapRes.status, 200);
+  assert.deepEqual(gapRes.body, { ok: true });
+  await connection.settled();
+
+  assert.equal(server.pollCalls.at(-1)?.name, "upstream.event");
+  assert.equal(server.pollCalls.at(-1)?.cursor, "seq:10");
+  assert.equal(wakes.length, 5, "gap poll must deliver both missed events");
+  assert.equal(connection.webhookSummary().subscriptions["upstream.event"]?.cursor, "seq:12");
+
+  // Expired cursor (-32026) during events/poll recovers automatically by retrying without stale cursor!
+  server.failPollErrorByName.set("upstream.event", { code: MCP_EVENTS_ERROR_CODES.CURSOR_EXPIRED, message: "cursor expired", once: true });
+  server.pollEventsByName.set("upstream.event", [
+    makeOccurrence({ eventId: "evt_gap_12", cursor: "seq:12", data: { server: "clankmail", eventType: "message.received", resourceUri: "clankmail://inbox/12" } }),
+    makeOccurrence({ eventId: "evt_recover_13", cursor: "seq:13", data: { server: "clankmail", eventType: "message.received", resourceUri: "clankmail://inbox/13" } }),
+  ]);
+  const catchUp = await connection.catchUpEvents(50, "upstream.event");
+  await connection.settled();
+  assert.equal(catchUp.supported, true);
+  assert.equal(catchUp.processed, 1, "evt_gap_12 deduped, evt_recover_13 processed");
+  assert.equal(catchUp.cursors["upstream.event"], "seq:13");
+  assert.equal(wakes.length, 6);
+
+  // Terminated control envelope -> marks that event subscription inactive + records safe lastError!
+  const termDelivery = await signedStandardWebhookDelivery(
+    workspaceSub,
+    { type: "terminated", error: { code: -32025, message: "delivery endpoint permanently disabled" } },
+    nowSec,
+  );
+  const termRes = await connection.receiveWebhook(termDelivery);
+  assert.equal(termRes.status, 200);
+  assert.deepEqual(termRes.body, { ok: true });
+  const workspaceSummary = connection.webhookSummary().subscriptions["workspace.changed"];
+  assert.equal(workspaceSummary?.active, false);
+  assert.match(workspaceSummary?.lastError ?? "", /delivery endpoint permanently disabled/);
+
+  // Disconnect sends best-effort `events/unsubscribe` for subscribed event names and old hook returns 410 Gone!
   connection.disconnect();
   await connection.settled();
-  assert.equal(server.subscriptionsDeleted.length, 1);
-  assert.equal(server.subscriptionsDeleted[0]!.id, registered.id);
+  assert.equal(server.unsubscribed.length, MCPFS_CORE_EVENT_NAMES.length);
+  assert.ok(server.unsubscribed.every((entry) => entry.url === upstreamSub.callbackUrl));
 
   const afterDisconnect = await connection.receiveWebhook(valid);
   assert.equal(afterDisconnect.status, 410);
 });
 
-test("McpfsConnection degrades gracefully on 404 during rollout, debounces server.changed syncs, and catches up via /api/events/history", async () => {
-  const server = new FakeMcpfsEventsServer("rollout.mcpfs.xyz");
+test("McpfsConnection degrades gracefully without io.modelcontextprotocol/events capability, handles SEP-3415 error codes, debounces server.changed syncs, and enforces 128 cap", async () => {
+  const server = new FakeSep3415McpfsServer("rollout.mcpfs.xyz");
   server.requireAuth = false;
   server.eventsSupported = false;
-  server.historySupported = false;
   const sql = sqlStorage();
   const keys = Keyring.legacy(SECRET);
   let now = 1_735_000_000_000;
+  server.nowSec = () => Math.floor(now / 1000);
   const wakes: McpfsEventWake[] = [];
 
   const connection = new McpfsConnection({
@@ -539,14 +821,14 @@ test("McpfsConnection degrades gracefully on 404 during rollout, debounces serve
     },
   });
 
-  // 1. Connect succeeds cleanly even when mcpfs returns 404 on /api/events/subscriptions.
+  // 1. Connect succeeds cleanly when server does NOT advertise `io.modelcontextprotocol/events`.
   const connected = await connection.connect(server.url);
   assert.equal(connected.status.connected, true);
   assert.equal(connected.status.state, "ready");
   assert.equal(connected.status.lastError, null);
   assert.equal(connection.webhookSummary().registered, false);
+  assert.equal(server.eventsListCalls, 0, "must not call events/list when capability is absent");
 
-  // Subscribing degrades gracefully with webhookStatus: "unsupported".
   const sub = await connection.subscribeEvents({
     agentId: `studio:${SESSION}`,
     hostId: HOST,
@@ -555,18 +837,21 @@ test("McpfsConnection degrades gracefully on 404 during rollout, debounces serve
   });
   assert.equal(sub.webhookStatus, "unsupported");
 
-  // Catch-up no-ops gracefully on 404.
-  const noHistory = await connection.catchUpEvents(50);
-  assert.deepEqual(noHistory, { supported: false, fetched: 0, processed: 0, delivered: 0, lastDeliveredSeq: 0 });
+  const noPoll = await connection.catchUpEvents(50);
+  assert.equal(noPoll.supported, false);
 
-  // 2. Once mcpfs enables events, sync() registers the webhook automatically!
+  // 2. Enable capability + test SEP-3415 error handling (-32023 unknown event, -32027 limit exceeded) during sync!
   server.eventsSupported = true;
+  server.failSubscribeErrorByName.set("workspace.changed", { code: MCP_EVENTS_ERROR_CODES.UNKNOWN_EVENT, message: "unknown event" });
+  server.failSubscribeErrorByName.set("elicitation.resolved", { code: MCP_EVENTS_ERROR_CODES.LIMIT_EXCEEDED, message: "limit reached" });
   const synced = await connection.sync();
   assert.equal(synced.connected, true);
   assert.equal(connection.webhookSummary().registered, true);
-  const webhook = server.latestWebhook()!;
+  assert.equal(connection.webhookSummary().activeCount, 4, "other 4 core events succeed cleanly");
+  const serverChangedSub = server.subscriptionFor("server.changed");
+  assert.ok(serverChangedSub);
 
-  // 3. Burst of 3 `servers` / `server.changed` webhooks coalesces into ONE background sync.
+  // 3. Burst of 3 `server.changed` occurrences coalesces into ONE debounced background sync.
   server.tools.push({
     name: "linear__list_issues",
     description: "List Linear issues.",
@@ -576,41 +861,20 @@ test("McpfsConnection degrades gracefully on 404 during rollout, debounces serve
   const listCallsBefore = server.toolsListCalls;
   const nowSec = Math.floor(now / 1000);
   for (let i = 1; i <= 3; i++) {
-    const evt = makeEnvelope({
-      id: `evt_srv_${i}`,
-      seq: 20 + i,
-      subscriptionId: webhook.id,
-      topic: "servers",
-      type: "server.changed",
-      server: "linear",
-      eventType: "server.changed",
-      resourceUri: null,
-      event: { server: "linear", action: "added" },
+    const evt = makeOccurrence({
+      eventId: `evt_srv_${i}`,
+      name: "server.changed",
+      cursor: `srv:${i}`,
+      data: { server: "linear", action: "added" },
     });
-    const res = await connection.receiveWebhook(await signedWebhookDelivery(webhook, evt, nowSec));
+    const res = await connection.receiveWebhook(await signedStandardWebhookDelivery(serverChangedSub, evt, nowSec));
     assert.equal(res.status, 202);
   }
   await connection.settled();
   assert.equal(server.toolsListCalls - listCallsBefore, 1, "burst of server.changed events must coalesce into a single debounced sync");
   assert.ok(connection.status().servers.some((s) => s.name === "linear"), "debounced sync refreshed server inventory");
 
-  // 4. Optional history catch-up processes missed events with dedup and advances lastDeliveredSeq.
-  server.historySupported = true;
-  server.historyEvents = [
-    makeEnvelope({ id: "evt_srv_3", seq: 23, subscriptionId: webhook.id, topic: "servers", type: "server.changed" }), // already seen (seq <= 23 filtered by afterSeq)
-    makeEnvelope({ id: "evt_hist_1", seq: 30, subscriptionId: webhook.id, topic: "upstream", type: "upstream.event", server: "clankmail" }),
-    makeEnvelope({ id: "evt_hist_2", seq: 31, subscriptionId: webhook.id, topic: "upstream", type: "upstream.event", server: "clankmail" }),
-  ];
-  const wakesBeforeCatchup = wakes.length;
-  const caughtUp = await connection.catchUpEvents(50);
-  await connection.settled();
-  assert.equal(caughtUp.supported, true);
-  assert.equal(caughtUp.processed, 2);
-  assert.equal(caughtUp.delivered, 2);
-  assert.equal(caughtUp.lastDeliveredSeq, 31);
-  assert.equal(wakes.length - wakesBeforeCatchup, 2);
-
-  // Per-account subscription cap (128) is strictly enforced.
+  // 4. Per-account subscription cap (128) is strictly enforced.
   for (let i = connection.listEventSubscriptions().length; i < MCPFS_MAX_AGENT_SUBSCRIPTIONS; i++) {
     await connection.subscribeEvents({
       agentId: `studio:${SESSION}`,
@@ -632,7 +896,7 @@ test("McpfsConnection degrades gracefully on 404 during rollout, debounces serve
   now += 1000;
 });
 
-test("Cloud tools expose mcpfs_events_* only when mcpfs is connected and bind caller session as default agentId", async () => {
+test("Cloud tools expose mcpfs_events_* only when mcpfs is connected, support events & topics filters, and bind caller session as default agentId", async () => {
   const subscribeCalls: Array<{ input: unknown; source: unknown }> = [];
   const unsubscribeCalls: Array<{ input: unknown; source: unknown }> = [];
   const listCalls: Array<{ input: unknown; source: unknown }> = [];
@@ -661,7 +925,7 @@ test("Cloud tools expose mcpfs_events_* only when mcpfs is connected and bind ca
       },
       cloudMcpfsEventsList: async (input: unknown, source: unknown) => {
         listCalls.push({ input, source });
-        return { subscriptions: [], webhook: { registered: true, webhookId: "esub_1", lastDeliveredSeq: 0 } };
+        return { subscriptions: [], webhook: { registered: true, activeCount: 6, webhookId: "sub_00000001", subscriptions: {} } };
       },
     };
     return createCloudTools({
@@ -691,12 +955,12 @@ test("Cloud tools expose mcpfs_events_* only when mcpfs is connected and bind ca
   assert.equal(connectedNames.filter((n) => n === "mcpfs_events_list").length, 1);
 
   const subRes = JSON.parse(await connectedTools.call("mcpfs_events_subscribe", {
-    topics: ["upstream"],
+    events: ["upstream.event"],
     servers: ["clankmail"],
   })) as { webhookStatus: string };
   assert.equal(subRes.webhookStatus, "active");
   assert.deepEqual(subscribeCalls.at(-1), {
-    input: { topics: ["upstream"], servers: ["clankmail"] },
+    input: { events: ["upstream.event"], servers: ["clankmail"] },
     source: { hostId: HOST, sessionId: SESSION },
   });
 
@@ -774,8 +1038,8 @@ async function mcpToolCall(
   return (await res.json()) as { result?: { isError?: boolean; structuredContent?: Wire }; error?: Wire };
 }
 
-test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, deduplicates retries, cleans archived agent, refreshes servers, and enforces 413/410", async (t: TestContext) => {
-  const mcpfsServer = new FakeMcpfsEventsServer("leostera.mcpfs.xyz");
+test("Miniflare workerd E2E: well-known receiver doc, inline verification during events/subscribe, Standard Webhooks multi-sig waking axo_cloud, gap->events/poll catch-up, terminated, server.changed debounce, and 410 teardown", async (t: TestContext) => {
+  const mcpfsServer = new FakeSep3415McpfsServer("leostera.mcpfs.xyz");
   const anthropic = new FakeAnthropic();
 
   const h = await harness({
@@ -789,6 +1053,33 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
     },
   });
   t.after(() => h.close());
+
+  // Wire LIVE inline verification callback into the running Miniflare Worker!
+  // This exercises the exact re-entrant DO handshake DURING `events/subscribe` before `sub_...` is returned!
+  let e2eVerifications = 0;
+  mcpfsServer.verifyCallback = async ({ callbackUrl, rawBody, headers }) => {
+    e2eVerifications += 1;
+    const path = new URL(callbackUrl).pathname;
+    const res = await fetch(new URL(path, h.url), {
+      method: "POST",
+      headers,
+      body: rawBody,
+    });
+    const body = await res.json().catch(() => null);
+    return { status: res.status, body };
+  };
+
+  // 0. Public cacheable SEP-3415 well-known receiver discovery document.
+  const wellKnownRes = await fetch(new URL("/.well-known/mcp-webhook-receiver.json", h.url));
+  assert.equal(wellKnownRes.status, 200);
+  assert.match(wellKnownRes.headers.get("Content-Type") ?? "", /^application\/json/i);
+  assert.match(wellKnownRes.headers.get("Cache-Control") ?? "", /public/);
+  assert.deepEqual(await wellKnownRes.json(), { receivers: ["/api/v1/webhooks/mcpfs/"] });
+
+  const wellKnownHead = await fetch(new URL("/.well-known/mcp-webhook-receiver.json", h.url), { method: "HEAD" });
+  assert.equal(wellKnownHead.status, 200);
+  const wellKnownPost = await fetch(new URL("/.well-known/mcp-webhook-receiver.json", h.url), { method: "POST" });
+  assert.equal(wellKnownPost.status, 405);
 
   const session = await signIn(h, "mcpfs-events-e2e");
   const { client } = await connectClient(h, session);
@@ -812,7 +1103,7 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   const cloudSessionId = created.session.sessionId as string;
   const compositeAgentId = `axo_cloud:${cloudSessionId}`;
 
-  // 2. Verify /mcp/managed-agents stays 100% standalone (zero mcpfs_events_* tools), while /mcp exposes them.
+  // 2. Verify /mcp/managed-agents stays 100% standalone, while /mcp exposes mcpfs_events_*.
   const managedToolsRes = await fetch(new URL("/mcp/managed-agents", h.url), {
     method: "POST",
     headers: { ...session.headers, "Content-Type": "application/json" },
@@ -831,7 +1122,7 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
     assert.ok(allTools.some((tool) => tool.name === expected), `expected ${expected} on /mcp`);
   }
 
-  // 3. Connect mcpfs via OAuth PKCE S256 -> automatically registers account webhook on mcpfs!
+  // 3. Connect mcpfs via OAuth PKCE S256 -> runs events/list + events/subscribe with LIVE inline verification handshake!
   const connectRes = await fetch(new URL("api/v1/account/mcpfs/connect", h.url), {
     method: "POST",
     headers: { ...session.headers, "Content-Type": "application/json" },
@@ -847,7 +1138,9 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   assert.equal(startRes.status, 302);
   const flowCookie = (startRes.headers.get("Set-Cookie") ?? "").split(";")[0] ?? "";
   assert.ok(flowCookie.startsWith(`${MCPFS_FLOW_COOKIE}=`));
-  const callback = mcpfsServer.approve(startRes.headers.get("Location")!);
+  const location = startRes.headers.get("Location");
+  assert.ok(location);
+  const callback = mcpfsServer.approve(location);
   const cbRes = await fetch(new URL(`${callback.pathname}${callback.search}`, h.url), {
     headers: { Cookie: `${session.headers.Cookie ?? ""}; ${flowCookie}` },
     redirect: "manual",
@@ -855,15 +1148,18 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   assert.equal(cbRes.status, 302);
   assert.equal(cbRes.headers.get("Location"), "https://axo.leostera.dev/app/settings/integrations?mcpfs=connected");
 
-  const webhook = mcpfsServer.latestWebhook();
-  assert.ok(webhook, "OAuth completion must register webhook subscription on mcpfs");
-  const webhookPath = new URL(webhook.callbackUrl).pathname;
+  assert.equal(e2eVerifications, MCPFS_CORE_EVENT_NAMES.length, "live Miniflare DO must answer every verification challenge during events/subscribe");
+  const upstreamSub = mcpfsServer.subscriptionFor("upstream.event");
+  const serverChangedSub = mcpfsServer.subscriptionFor("server.changed");
+  const workspaceSub = mcpfsServer.subscriptionFor("workspace.changed");
+  assert.ok(upstreamSub && serverChangedSub && workspaceSub);
+  const webhookPath = new URL(upstreamSub.callbackUrl).pathname;
   assert.ok(webhookPath.startsWith(`/api/v1/webhooks/mcpfs/${session.accountId}/`));
 
-  // 4. Subscribe the axo_cloud agent via Fleet MCP `mcpfs_events_subscribe`.
+  // 4. Subscribe the axo_cloud agent via Fleet MCP `mcpfs_events_subscribe` using SEP-3415 `events` filter!
   const subCall = await mcpToolCall(h, session, "mcpfs_events_subscribe", {
     agentId: compositeAgentId,
-    topics: ["upstream"],
+    events: ["upstream.event"],
     servers: ["clankmail"],
     eventTypes: ["message.received"],
     deliveryMode: "followUp",
@@ -874,7 +1170,7 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   assert.ok(subId.startsWith("sub_evt_"));
   assert.equal(subCall.result?.structuredContent?.webhookStatus, "active");
 
-  // 5. Public webhook endpoint rejects > 256 KiB payload with 413, bad method with 405, bad params with 400, non-existent account UUID with 410, and bad sig with 401.
+  // 5. Public webhook endpoint enforces 413 (body cap + streamed), 405, 400, 410 (anti-oracle), and 401.
   const oversizedRes = await h.mf.dispatchFetch(new URL(webhookPath, h.url), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -913,54 +1209,43 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   assert.equal(nonExistentAccountRes.status, 410);
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const mailEnvelope = makeEnvelope({
-    id: "evt_e2e_mail_1",
-    seq: 42,
-    accountId: session.accountId,
-    subscriptionId: webhook.id,
-    topic: "upstream",
-    type: "upstream.event",
-    server: "clankmail",
-    eventType: "message.received",
-    resourceUri: "clankmail://inbox/e2e_1",
-    event: { from: "ops@clank.im", subject: "Release green", body: "All tests passed." },
+  const mailOccurrence = makeOccurrence({
+    eventId: "evt_e2e_mail_1",
+    name: "upstream.event",
+    cursor: "seq:42",
+    data: {
+      server: "clankmail",
+      eventType: "message.received",
+      resourceUri: "clankmail://inbox/e2e_1",
+      from: "ops@clank.im",
+      subject: "Release green",
+      body: "All tests passed.",
+    },
   });
 
-  const badSigBody = JSON.stringify(mailEnvelope);
+  const badSigDelivery = await signedStandardWebhookDelivery(upstreamSub, mailOccurrence, nowSec, {
+    overrideSignature: "v1,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+  });
   const badSigRes = await fetch(new URL(webhookPath, h.url), {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Mcpfs-Event-Id": mailEnvelope.id,
-      "X-Mcpfs-Seq": String(mailEnvelope.seq),
-      "X-Mcpfs-Timestamp": String(nowSec),
-      "X-Mcpfs-Subscription-Id": webhook.id,
-      "X-Mcpfs-Signature": `sha256=${"f".repeat(64)}`,
-    },
-    body: badSigBody,
+    headers: badSigDelivery.httpHeaders,
+    body: badSigDelivery.rawBody,
   });
   assert.equal(badSigRes.status, 401);
 
-  // 6. Send valid signed webhook -> 202 Accepted and wakes axo_cloud agent via followUp!
+  // 6. Send valid multi-sig Standard Webhooks EventOccurrence -> 202 Accepted and wakes axo_cloud agent via followUp!
   anthropic.replies.push(sseAnswer("Handled Clankmail release notification!"));
-  const validSig = await signMcpfsWebhook(webhook.secret, String(nowSec), badSigBody);
-  const postHeaders = {
-    "Content-Type": "application/json",
-    "X-Mcpfs-Event-Id": mailEnvelope.id,
-    "X-Mcpfs-Seq": String(mailEnvelope.seq),
-    "X-Mcpfs-Timestamp": String(nowSec),
-    "X-Mcpfs-Subscription-Id": webhook.id,
-    "X-Mcpfs-Signature": validSig,
-  };
+  const validDelivery = await signedStandardWebhookDelivery(upstreamSub, mailOccurrence, nowSec, {
+    extraSignatureTokens: ["v1,oldRotatedSignatureTokenThatDoesNotMatch="],
+  });
   const webhookRes = await fetch(new URL(webhookPath, h.url), {
     method: "POST",
-    headers: postHeaders,
-    body: badSigBody,
+    headers: validDelivery.httpHeaders,
+    body: validDelivery.rawBody,
   });
   assert.equal(webhookRes.status, 202, await webhookRes.clone().text());
   assert.deepEqual(await webhookRes.json(), { ok: true, delivered: 1 });
 
-  // Wait for the real CloudAgentRuntime turn to finish and verify exact event summary message!
   const transcriptMessages = await eventually(async () => {
     const page = await rpcCall<{ records: ClientRecord[] }>(client, "axo.client.session.open", {
       hostId: cloudHost,
@@ -978,90 +1263,116 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   const wakeText = Array.isArray(wakeUserMsg.content)
     ? wakeUserMsg.content.map((b: Wire) => b.text ?? "").join("")
     : String(wakeUserMsg.content ?? "");
-  assert.ok(wakeText.includes("[mcpfs event: upstream/upstream.event (clankmail)]"), wakeText);
+  assert.ok(wakeText.includes("[mcpfs event: upstream.event (clankmail)]"), wakeText);
+  assert.ok(wakeText.includes("cursor=seq:42"), wakeText);
   assert.ok(wakeText.includes("Release green"), wakeText);
   assert.ok(wakeText.includes(`sub=${subId}`), wakeText);
   assert.equal(anthropic.requests.length, 1);
 
-  // 7. Replay exact same signed webhook -> 200 duplicate, NO second LLM turn!
+  // 7. Replay exact same occurrence -> 200 { ok: true, duplicate: true }, NO second LLM turn!
   const dupRes = await fetch(new URL(webhookPath, h.url), {
     method: "POST",
-    headers: postHeaders,
-    body: badSigBody,
+    headers: validDelivery.httpHeaders,
+    body: validDelivery.rawBody,
   });
   assert.equal(dupRes.status, 200);
   assert.deepEqual(await dupRes.json(), { ok: true, duplicate: true });
   assert.equal(anthropic.requests.length, 1);
 
-  // 8. Archive the axo_cloud session -> next matching webhook auto-removes stale subscription cleanly!
+  // 8. Send `gap` control envelope -> 200 { ok: true } -> triggers background `events/poll` catch-up -> wakes axo_cloud!
+  anthropic.replies.push(sseAnswer("Caught up on missed Clankmail event!"));
+  mcpfsServer.pollEventsByName.set("upstream.event", [
+    mailOccurrence,
+    makeOccurrence({
+      eventId: "evt_e2e_gap_43",
+      name: "upstream.event",
+      cursor: "seq:43",
+      data: {
+        server: "clankmail",
+        eventType: "message.received",
+        resourceUri: "clankmail://inbox/e2e_gap",
+        subject: "Gap recovered",
+      },
+    }),
+  ]);
+  const gapDelivery = await signedStandardWebhookDelivery(upstreamSub, { type: "gap", cursor: "seq:43" }, nowSec);
+  const gapRes = await fetch(new URL(webhookPath, h.url), {
+    method: "POST",
+    headers: gapDelivery.httpHeaders,
+    body: gapDelivery.rawBody,
+  });
+  assert.equal(gapRes.status, 200);
+  assert.deepEqual(await gapRes.json(), { ok: true });
+
+  await eventually(
+    async () => anthropic.requests.length,
+    (count) => count >= 2,
+  );
+  assert.equal(mcpfsServer.pollCalls.at(-1)?.name, "upstream.event");
+  assert.equal(mcpfsServer.pollCalls.at(-1)?.cursor, "seq:42");
+
+  // 9. Send `terminated` control envelope -> 200 { ok: true } -> marks workspace.changed inactive with safe lastError!
+  const termDelivery = await signedStandardWebhookDelivery(
+    workspaceSub,
+    { type: "terminated", error: { code: -32025, message: "webhook target rejected" } },
+    nowSec,
+  );
+  const termRes = await fetch(new URL(webhookPath, h.url), {
+    method: "POST",
+    headers: termDelivery.httpHeaders,
+    body: termDelivery.rawBody,
+  });
+  assert.equal(termRes.status, 200);
+  assert.deepEqual(await termRes.json(), { ok: true });
+
+  const listedAfterTerm = await mcpToolCall(h, session, "mcpfs_events_list", {});
+  const workspaceRemote = listedAfterTerm.result?.structuredContent?.webhook?.subscriptions?.["workspace.changed"] as Wire;
+  assert.equal(workspaceRemote?.active, false);
+  assert.match(String(workspaceRemote?.lastError ?? ""), /webhook target rejected/);
+
+  // 10. Archive axo_cloud session -> next event auto-removes stale agent subscription!
   await rpcCall(client, "axo.client.command", {
     hostId: cloudHost,
     method: "axo.remote.session.close",
     params: { target: { hostId: cloudHost, hostGeneration: cloudHost }, sessionId: cloudSessionId },
   });
-  const mail2 = makeEnvelope({
-    id: "evt_e2e_mail_2",
-    seq: 43,
-    accountId: session.accountId,
-    subscriptionId: webhook.id,
-    topic: "upstream",
-    type: "upstream.event",
-    server: "clankmail",
-    eventType: "message.received",
+  const mail2 = makeOccurrence({
+    eventId: "evt_e2e_mail_44",
+    name: "upstream.event",
+    cursor: "seq:44",
+    data: { server: "clankmail", eventType: "message.received" },
   });
-  const mail2Body = JSON.stringify(mail2);
-  const mail2Sig = await signMcpfsWebhook(webhook.secret, String(nowSec), mail2Body);
+  const mail2Delivery = await signedStandardWebhookDelivery(upstreamSub, mail2, nowSec);
   const mail2Res = await fetch(new URL(webhookPath, h.url), {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Mcpfs-Event-Id": mail2.id,
-      "X-Mcpfs-Seq": String(mail2.seq),
-      "X-Mcpfs-Timestamp": String(nowSec),
-      "X-Mcpfs-Subscription-Id": webhook.id,
-      "X-Mcpfs-Signature": mail2Sig,
-    },
-    body: mail2Body,
+    headers: mail2Delivery.httpHeaders,
+    body: mail2Delivery.rawBody,
   });
   assert.equal(mail2Res.status, 202);
 
-  // Wait for waitUntil wake cleanup to auto-remove the stale subscription.
   await eventually(async () => {
     const listed = await mcpToolCall(h, session, "mcpfs_events_list", {});
     return (listed.result?.structuredContent?.subscriptions as unknown[]) ?? [];
   }, (subs) => subs.length === 0);
 
-  // 9. Signed `servers`/`server.changed` webhook triggers background sync to pick up new mcpfs servers.
+  // 11. Signed `server.changed` occurrence triggers debounced background sync to pick up new mcpfs servers!
   mcpfsServer.tools.push({
     name: "github__list_prs",
     description: "List GitHub PRs.",
     inputSchema: { type: "object", properties: {} },
     _meta: { mcpfs: { server: "github", url: "https://api.githubcopilot.com/mcp" } },
   });
-  const serverChanged = makeEnvelope({
-    id: "evt_e2e_srv_1",
-    seq: 44,
-    accountId: session.accountId,
-    subscriptionId: webhook.id,
-    topic: "servers",
-    type: "server.changed",
-    server: "github",
-    eventType: "server.changed",
-    resourceUri: null,
+  const srvOccurrence = makeOccurrence({
+    eventId: "evt_e2e_srv_1",
+    name: "server.changed",
+    cursor: "srv:1",
+    data: { server: "github", action: "added" },
   });
-  const srvBody = JSON.stringify(serverChanged);
-  const srvSig = await signMcpfsWebhook(webhook.secret, String(nowSec), srvBody);
+  const srvDelivery = await signedStandardWebhookDelivery(serverChangedSub, srvOccurrence, nowSec);
   const srvRes = await fetch(new URL(webhookPath, h.url), {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Mcpfs-Event-Id": serverChanged.id,
-      "X-Mcpfs-Seq": String(serverChanged.seq),
-      "X-Mcpfs-Timestamp": String(nowSec),
-      "X-Mcpfs-Subscription-Id": webhook.id,
-      "X-Mcpfs-Signature": srvSig,
-    },
-    body: srvBody,
+    headers: srvDelivery.httpHeaders,
+    body: srvDelivery.rawBody,
   });
   assert.equal(srvRes.status, 202);
 
@@ -1071,22 +1382,22 @@ test("Miniflare workerd E2E: signed webhook wakes axo_cloud agent via followUp, 
   }, (servers) => servers.some((s) => s.name === "github"));
   assert.ok(refreshedServers.some((s) => s.name === "github"));
 
-  // 10. Disconnect mcpfs -> best-effort DELETE called and subsequent delivery to old hook URL returns 410 Gone!
+  // 12. Disconnect mcpfs -> best-effort `events/unsubscribe` called and old hook URL returns 410 Gone!
   const discRes = await fetch(new URL("api/v1/account/mcpfs/disconnect", h.url), {
     method: "POST",
     headers: session.headers,
   });
   assert.equal(discRes.status, 200);
   await eventually(
-    async () => mcpfsServer.subscriptionsDeleted.length,
-    (count) => count >= 1,
+    async () => mcpfsServer.unsubscribed.length,
+    (count) => count >= MCPFS_CORE_EVENT_NAMES.length,
   );
-  assert.equal(mcpfsServer.subscriptionsDeleted.at(-1)?.id, webhook.id);
+  assert.ok(mcpfsServer.unsubscribed.every((entry) => entry.url === upstreamSub.callbackUrl));
 
   const staleDeliveryRes = await fetch(new URL(webhookPath, h.url), {
     method: "POST",
-    headers: postHeaders,
-    body: badSigBody,
+    headers: validDelivery.httpHeaders,
+    body: validDelivery.rawBody,
   });
   assert.equal(staleDeliveryRes.status, 410);
 });

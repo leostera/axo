@@ -55,6 +55,7 @@ import {
   type McpfsWebhookHeaders,
   type McpfsWebhookResult,
   type McpfsWebhookStatus,
+  type McpfsWebhookSummary,
   type WireMcpfsEventSubscription,
 } from "../mcpfs/events";
 import { enqueueOfflinePrompt, hasKeystone, type KeystoneEnv } from "../mcp/inbox";
@@ -972,8 +973,8 @@ export class AxoAccountManager extends DurableObject<Env> {
     return connection.receiveWebhook(input);
   }
 
-  async catchUpMcpfsEvents(limit?: number): Promise<McpfsCatchUpResult> {
-    return this.requireMcpfs().catchUpEvents(limit);
+  async catchUpMcpfsEvents(limit?: number, eventName?: string): Promise<McpfsCatchUpResult> {
+    return this.requireMcpfs().catchUpEvents(limit, eventName);
   }
 
   async mcpfsEventsSubscribe(rawInput: unknown): Promise<{
@@ -990,7 +991,7 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   mcpfsEventsList(rawInput?: unknown): {
     subscriptions: WireMcpfsEventSubscription[];
-    webhook: { registered: boolean; webhookId: string | null; lastDeliveredSeq: number };
+    webhook: McpfsWebhookSummary;
   } {
     return this.performMcpfsEventsList(rawInput ?? {});
   }
@@ -1015,7 +1016,7 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   async cloudMcpfsEventsList(rawInput: unknown, source: Reference): Promise<{
     subscriptions: WireMcpfsEventSubscription[];
-    webhook: { registered: boolean; webhookId: string | null; lastDeliveredSeq: number };
+    webhook: McpfsWebhookSummary;
   }> {
     if (!await this.cloudToolSource(source)) throw new Error("Invalid cloud tool source");
     return this.performMcpfsEventsList(rawInput ?? {});
@@ -1111,6 +1112,7 @@ export class AxoAccountManager extends DurableObject<Env> {
       agentId: target.canonicalAgentId,
       hostId: target.hostId,
       sessionId: target.sessionId,
+      events: input.events,
       topics: input.topics,
       servers: input.servers,
       eventTypes: input.eventTypes,
@@ -1120,9 +1122,9 @@ export class AxoAccountManager extends DurableObject<Env> {
       label: input.label,
     });
     const warning = webhookStatus === "unsupported"
-      ? "Saved subscription, but your mcpfs server does not expose /api/events/subscriptions yet; events will flow once mcpfs events are enabled."
+      ? "Saved subscription, but your mcpfs server does not advertise the io.modelcontextprotocol/events extension yet; events will flow once MCP Events are enabled."
       : webhookStatus === "pending"
-        ? "Saved subscription, but registering the account webhook on mcpfs failed; it will retry on next sync."
+        ? "Saved subscription, but registering the account webhook via events/subscribe failed; it will retry on next sync."
         : undefined;
     return {
       subscription: formatWireSubscription(subscription, target.canonicalAgentId),
@@ -1152,7 +1154,7 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   private performMcpfsEventsList(rawInput: unknown): {
     subscriptions: WireMcpfsEventSubscription[];
-    webhook: { registered: boolean; webhookId: string | null; lastDeliveredSeq: number };
+    webhook: McpfsWebhookSummary;
   } {
     const parsed = mcpfsEventsListInputSchema.safeParse(rawInput ?? {});
     if (!parsed.success) {
