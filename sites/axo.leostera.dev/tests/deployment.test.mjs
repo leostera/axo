@@ -93,6 +93,14 @@ test("single site serves landing/app assets and keeps account APIs fail-closed",
   const mcpfsSignIn = await fetch(`${url}/api/v1/account/mcpfs/oauth/start?flow=00000000-0000-4000-8000-000000000000`);
   assert.equal(mcpfsSignIn.status, 401);
   assert.doesNotMatch(await mcpfsSignIn.text(), /not enabled yet/);
+  // An inbound mcpfs Events webhook reaches the Worker (anti-oracle 410 or 503 JSON when unconfigured, never the site 503 stub).
+  const mcpfsWebhook = await fetch(`${url}/api/v1/webhooks/mcpfs/00000000-0000-4000-8000-000000000000/test_hook_id_1234567890`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(mcpfsWebhook.status, 410);
+  assert.doesNotMatch(await mcpfsWebhook.text(), /not enabled yet/);
   const legacyProductApi = await fetch(`${url}/api/v1/hosts`);
   assert.equal(legacyProductApi.status, 503);
   assert.match(await legacyProductApi.text(), /not enabled yet/);

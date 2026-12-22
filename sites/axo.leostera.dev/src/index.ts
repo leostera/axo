@@ -102,6 +102,8 @@ export default {
     if (pathname === "/api/health" || pathname === AUTH_PATH || pathname.startsWith(`${AUTH_PATH}/`) ||
         pathname.startsWith("/api/v1/account/") ||
         pathname.startsWith("/api/v1/accounts/") ||
+        // Signed inbound MCP Events webhooks from mcpfs (RFD0105).
+        pathname.startsWith("/api/v1/webhooks/mcpfs/") ||
         // Account-wide MCP mount point + profile endpoints + OAuth 2.1 discovery (RFD0101).
         pathname === "/mcp" ||
         pathname.startsWith("/mcp/") ||
