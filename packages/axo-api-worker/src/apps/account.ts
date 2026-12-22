@@ -331,17 +331,17 @@ export class AccountApps {
   }
 
   /** Every tool a script can reach, as `codemode.tools()` shows them. */
-  tools(options?: { connectedOnly?: boolean }): ToolDefinition[] {
+  tools(options?: { connectedOnly?: boolean; excludeNeedsSignIn?: boolean }): ToolDefinition[] {
     return [...(this.deps.notify ? [{ service: "notify", name: "send", title: "Notify the person", call: "codemode.notify",
       description: "Send a concise, bottom-line-first update to this account. Title: the result or decision. Message: one short sentence with the next action, at most 140 characters. No preamble, audit narrative, or repeated context. Opens the originating conversation when tapped. Never approval or an answer. Do not include secrets. Rich lock-screen text depends on the person’s preview preference. Returns queued, not delivery. Use a stable UUID idempotencyKey to reconcile uncertain calls; never retry blindly. At most six new updates per minute and 1,000 retained for seven days.",
       inputSchema: { type: "object", properties: { title: { type: "string", minLength: 1, maxLength: 48 },
         message: { type: "string", minLength: 1, maxLength: 140 }, idempotencyKey: { type: "string", format: "uuid" } },
-        required: ["title", "message"], additionalProperties: false } }] : []), ...this.hostTools(), ...this.aiTools(), ...(this.deps.assets ? assetToolDefinitions() : []), ...this.thirdParty.tools(), ...this.apps.tools(options)];
+        required: ["title", "message"], additionalProperties: false } }] : []), ...this.hostTools(), ...this.aiTools(), ...(this.deps.assets ? assetToolDefinitions() : []), ...this.thirdParty.tools({ excludeNeedsSignIn: Boolean(options?.excludeNeedsSignIn || options?.connectedOnly) }), ...this.apps.tools(options)];
   }
 
-  /** Worker-internal cloud surface: no script execution, local bash, host filesystem or local AI. */
+  /** Worker-internal cloud surface: no script execution, local bash, host filesystem, local AI, or stale needsSignIn third-party tools. */
   cloudTools(options?: { connectedOnly?: boolean }): ToolDefinition[] {
-    return this.tools(options).filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE
+    return this.tools({ ...options, excludeNeedsSignIn: true }).filter(tool => tool.service === "notify" || tool.service === ASSETS_NAMESPACE
       || BuiltinApps.appOf(tool.service) !== null || this.thirdParty.has(tool.service));
   }
 

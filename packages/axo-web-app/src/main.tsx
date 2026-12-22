@@ -32,7 +32,7 @@ createRoot(document.getElementById("root")!).render(
       : sharedSessionId
         ? <SharedSession shareId={sharedSessionId} />
         : isChatTestPath
-        ? <React.Suspense fallback={null}><ChatApp accountId="fixture-browser-account" onSignOut={() => {}} profile={{ name: "Fixture", email: "fixture@example.test" }} pairingUrl="/api/v1/account/host-pairings" mcpfsUrl="/api/v1/account/mcpfs" providersUrl="/api/v1/account/providers" basePath={chatTestPath} /></React.Suspense>
+        ? <React.Suspense fallback={null}><ChatApp accountId="fixture-browser-account" onSignOut={() => {}} profile={{ name: "Fixture", email: "fixture@example.test" }} pairingUrl="/api/v1/account/host-pairings" appsUrl="/api/v1/account/apps" mcpfsUrl="/api/v1/account/mcpfs" providersUrl="/api/v1/account/providers" basePath={chatTestPath} /></React.Suspense>
         : <LandingPage />}
   </React.StrictMode>,
 );

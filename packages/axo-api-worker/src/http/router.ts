@@ -281,6 +281,7 @@ const mcpfsRoute = (route: McpfsRoute) => (context: Context<Api>) =>
   );
 app.get("/api/v1/account/mcpfs", mcpfsRoute("status"));
 app.get("/api/v1/account/mcpfs/servers", mcpfsRoute("servers"));
+app.get("/api/v1/account/mcpfs/legacy", mcpfsRoute("legacy"));
 app.post("/api/v1/account/mcpfs/connect", mcpfsRoute("connect"));
 app.post("/api/v1/account/mcpfs/reconnect", mcpfsRoute("reconnect"));
 app.post("/api/v1/account/mcpfs/sync", mcpfsRoute("sync"));
@@ -316,6 +317,9 @@ app.get("/api/v1/account/apps", appsRoute("list"));
 app.post("/api/v1/account/apps", appsRoute("add"));
 app.get("/api/v1/account/apps/log", appsRoute("log"));
 app.get("/api/v1/account/apps/log/integrity", appsRoute("integrity"));
+// Activity aliases (RFD0104) so the 30-day call audit log survives legacy Apps retirement.
+app.get("/api/v1/account/activity", appsRoute("log"));
+app.get("/api/v1/account/activity/integrity", appsRoute("integrity"));
 app.post("/api/v1/account/apps/:name/remove", appsRoute("remove"));
 app.post("/api/v1/account/apps/:name/client", appsRoute("client"));
 app.post("/api/v1/account/apps/:name/sign-in", appsRoute("signIn"));

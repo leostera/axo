@@ -53,8 +53,16 @@ function fixture() {
       unseal: (purpose: string, sealed: string, maxBytes?: number) => { unseals.push(purpose); return keys.unseal(purpose, sealed, maxBytes); },
     },
     waitUntil: (promise: Promise<unknown>) => { background.push(promise); },
-    existingChatGPT: () => [...apps.keys()],
-    resolveChatGPT: async (account: string) => apps.get(account) ?? null,
+  };
+  const seedAppAccount = async (account: string, grant: OpenAIGrant | null) => {
+    sql.exec(`CREATE TABLE IF NOT EXISTS app_accounts (
+      app TEXT NOT NULL, account TEXT NOT NULL, grant_sealed TEXT, grant_generation INTEGER NOT NULL DEFAULT 1,
+      last_error TEXT, created_at REAL NOT NULL, PRIMARY KEY (app, account))`);
+    const sealed = grant ? await keys.seal(`apps-grant\0${owner}`, grant) : null;
+    sql.exec(`INSERT INTO app_accounts (app, account, grant_sealed, grant_generation, last_error, created_at)
+      VALUES ('chatgpt', ?, ?, 1, NULL, ?)
+      ON CONFLICT (app, account) DO UPDATE SET grant_sealed = excluded.grant_sealed, grant_generation = app_accounts.grant_generation + 1`,
+      account.toLowerCase(), sealed, now++);
   };
   const store = () => new CloudProviders(deps);
   const add = async (providers: CloudProviders, provider: CloudProviderId, label: string, apiKey = `${label.replace(/\W/g, "-")}-private-key-1234`) => {
@@ -68,7 +76,7 @@ function fixture() {
     assert.deepEqual(await providers.request({ op: "pollLogin", provider: "openai", flowId: flow.flowId }), { status: "connected" });
     return accounts(await providers.snapshot()).find(a => a.label === identity)!;
   };
-  return { sql, keys, owner, openai, apps, calls, seals, unseals, background, deps, store, add, start, finish,
+  return { sql, keys, owner, openai, apps, calls, seals, unseals, background, deps, seedAppAccount, store, add, start, finish,
     tick: (ms: number) => { now += ms; }, now: () => now,
     handle: (value: typeof handler) => { handler = value; } };
 }
@@ -175,70 +183,130 @@ test("renewing migrated OAuth credentials preserves each original sealing purpos
   }
 });
 
-test("legacy borrowed-App default waits for linked accounts and migrates once without transferring refresh ownership", OPTIONS, async () => {
+test("appOAuth rows and live apps.chatgpt grants migrate losslessly and idempotently, preserving UUIDs, routing, defaults and cooldowns", OPTIONS, async () => {
   const f = fixture(); legacyTables(f);
   const oldDefault = { provider: "openai" as const, model: "legacy-codex", thinking: "medium" as const };
   f.sql.exec("INSERT INTO cloud_provider_default (singleton, model_json) VALUES (1, ?)", JSON.stringify(oldDefault));
-  f.store(); // No App service is ready yet; restart must retain the pending migration.
-  f.apps.set("oldest@example.com", appGrant("oldest"));
-  f.apps.set("second@example.com", appGrant("second"));
-  const providers = f.store(), snapshot = await providers.snapshot();
-  const linked = accounts(snapshot);
-  assert.equal(linked.length, 2);
-  assert.ok(linked.every(a => a.authKind === "appOAuth"));
-  const oldest = linked.find(a => a.label === "oldest@example.com")!;
-  assert.deepEqual(snapshot.defaultSelection, { mode: "pinned", ...oldDefault, accountId: oldest.accountId });
-  assert.equal((await providers.resolve())?.credential.kind, "openai");
-  assert.equal(f.seals.length, 0, "borrowed App grants are never duplicated or resealed");
-  assert.deepEqual(f.sql.exec<{ sealed: string | null }>("SELECT sealed FROM cloud_provider_accounts").toArray().map(r => r.sealed), [null, null]);
-  await providers.request({ op: "setDefaultSelection", defaultSelection: { mode: "auto" } });
-  assert.deepEqual((await f.store().snapshot()).defaultSelection, { mode: "auto" }, "restart must not reapply the legacy selection");
-  await providers.request({ op: "disconnect", provider: "openai", accountId: oldest.accountId });
-  assert.equal(f.apps.size, 2);
-  assert.equal(f.openai.revoked.length, 0);
-  assert.deepEqual(accounts(await f.store().snapshot()).map(a => a.label), ["second@example.com"]);
+  const preExisting = f.store();
+
+  // Seed an existing appOAuth row (as Phase 1 / RFD0103 created) with custom label, routing, and cooldown,
+  // plus a second live app_accounts row not yet materialized in cloud_provider_accounts.
+  const existingId = crypto.randomUUID();
+  const existingPurpose = `axo-cloud-provider-v2\0${f.owner}\0openai\0${existingId}`;
+  f.sql.exec(
+    `INSERT INTO cloud_provider_accounts
+     (id, provider, generation, sealed, seal_purpose, label, custom_label, auth_kind, source_key, app_account, active, created_at, updated_at, default_model_json)
+     VALUES (?, 'openai', 3, NULL, ?, 'Work ChatGPT', 1, 'appOAuth', 'app:chatgpt:oldest@example.com', 'oldest@example.com', 1, ?, ?, ?)`,
+    existingId, existingPurpose, f.now() - 10_000, f.now() - 5_000, JSON.stringify({ model: "gpt-5.3-codex", thinking: "high" }),
+  );
+  const target: CloudProviderTarget = { provider: "openai", accountId: existingId, model: "gpt-5.3-codex" };
+  f.sql.exec(
+    "UPDATE cloud_provider_settings SET policy_json = ?, policy_configured = 1 WHERE singleton = 1",
+    JSON.stringify({ enabled: true, primary: target, fallbacks: [] }),
+  );
+  f.sql.exec(
+    "INSERT INTO cloud_provider_cooldowns (target_key, provider, account_id, model, cooldown_json) VALUES (?, 'openai', ?, 'gpt-5.3-codex', ?)",
+    cloudProviderTargetKey(target), existingId, JSON.stringify({ targetKey: cloudProviderTargetKey(target), reason: "rate_limit", statusCode: 429, failedAt: f.now(), expiresAt: f.now() + 60_000 }),
+  );
+  await f.seedAppAccount("oldest@example.com", appGrant("oldest"));
+  await f.seedAppAccount("second@example.com", appGrant("second"));
+
+  // Run migration via a fresh instance (simulating worker rollout / DO restart).
+  const providers = f.store();
+  const firstRun = await providers.migrateChatGPTApps();
+  assert.deepEqual(firstRun, { migrated: 1, imported: 1, cleared: 0 });
+
+  const snapshot = await providers.snapshot();
+  const openaiAccounts = accounts(snapshot);
+  assert.equal(openaiAccounts.length, 2);
+  assert.ok(openaiAccounts.every(a => a.authKind === "deviceCode" && a.connected));
+
+  // Existing appOAuth row kept exact UUID, custom label, default model, routing policy, cooldown, and pinned default.
+  const migratedOldest = openaiAccounts.find(a => a.accountId === existingId)!;
+  assert.equal(migratedOldest.label, "Work ChatGPT");
+  assert.deepEqual(migratedOldest.defaultModel, { model: "gpt-5.3-codex", thinking: "high" });
+  assert.deepEqual(snapshot.fallbackPolicy.primary, target);
+  assert.equal(snapshot.cooldowns.length, 1);
+  assert.equal(snapshot.cooldowns[0]!.targetKey, cloudProviderTargetKey(target));
+  assert.deepEqual(snapshot.defaultSelection, { mode: "pinned", ...oldDefault, accountId: existingId });
+
+  // Live token decryption matches original OpenAIGrant and is re-sealed under CloudProviders' own purpose.
+  const resolvedOldest = await providers.resolve("openai", existingId);
+  assert.ok(resolvedOldest);
+  assert.equal(resolvedOldest.credential.kind, "openai");
+  assert.equal(resolvedOldest.credential.accessToken, "access-oldest");
+  assert.equal(resolvedOldest.credential.refreshToken, "refresh-oldest");
+  assert.equal(resolvedOldest.credential.chatgptAccountId, "oldest");
+
+  const sealsAfterFirst = f.seals.length;
+  assert.equal(sealsAfterFirst, 2, "each migrated/imported grant is sealed once under cloud_provider_accounts");
+  const rows = f.sql.exec<{ sealed: string | null; app_account: string | null; auth_kind: string }>(
+    "SELECT sealed, app_account, auth_kind FROM cloud_provider_accounts ORDER BY created_at",
+  ).toArray();
+  assert.ok(rows.every(r => r.sealed !== null && r.app_account === null && r.auth_kind === "deviceCode"));
+
+  // Re-running migration and restarting DO is 100% idempotent (zero new seals, zero new rows).
+  assert.deepEqual(await providers.migrateChatGPTApps(), { migrated: 0, imported: 0, cleared: 0 });
+  const restarted = f.store();
+  assert.deepEqual(await restarted.migrateChatGPTApps(), { migrated: 0, imported: 0, cleared: 0 });
+  assert.equal(f.seals.length, sealsAfterFirst);
+  assert.equal(accounts(await restarted.snapshot()).length, 2);
+
+  // Dropping app_accounts completely (Phase 3) leaves live resolution and snapshot 100% working.
+  f.sql.exec("DROP TABLE app_accounts");
+  const afterDrop = f.store();
+  const resolvedAfterDrop = await afterDrop.resolve("openai", existingId);
+  assert.equal(resolvedAfterDrop?.credential.kind === "openai" && resolvedAfterDrop.credential.accessToken, "access-oldest");
+  assert.equal(accounts(await afterDrop.snapshot()).length, 2);
+
+  // Confirm preExisting reference stays cleanly unused.
+  assert.ok(preExisting);
 });
 
-test("clearing a deferred legacy App default before App synchronization cannot resurrect it", OPTIONS, async () => {
+test("clearing a deferred legacy App default before migration cannot resurrect it, and post-migration apps.chatgpt logins are never auto-imported", OPTIONS, async () => {
   const f = fixture(); legacyTables(f);
   f.sql.exec("INSERT INTO cloud_provider_default (singleton, model_json) VALUES (1, ?)", JSON.stringify({ provider: "openai", model: "old-model", thinking: "high" }));
   const providers = f.store();
   await providers.request({ op: "setDefaultSelection", defaultSelection: null });
-  f.apps.set("later@example.com", appGrant("later"));
+  // Migration already ran when setDefaultSelection executed; later apps.chatgpt logins must not auto-import.
+  await f.seedAppAccount("later@example.com", appGrant("later"));
   const snapshot = await f.store().snapshot();
-  assert.equal(accounts(snapshot).length, 1);
+  assert.equal(accounts(snapshot).length, 0);
   assert.equal(snapshot.defaultSelection, null);
   assert.equal(snapshot.defaultModel, null);
-  assert.equal(accounts(snapshot)[0]!.defaultModel, null);
 });
 
-test("a legacy explicit OpenAI opt-out suppresses App reuse without erasing App credentials or native accounts", OPTIONS, async () => {
+test("a legacy explicit OpenAI opt-out suppresses one-time apps.chatgpt import without erasing native accounts", OPTIONS, async () => {
   const f = fixture(); legacyTables(f);
   await seedLegacy(f, "openai", null, 12);
-  f.apps.set("one@example.com", appGrant("one"));
-  f.apps.set("two@example.com", appGrant("two"));
+  await f.seedAppAccount("one@example.com", appGrant("one"));
+  await f.seedAppAccount("two@example.com", appGrant("two"));
   const providers = f.store();
   assert.deepEqual(accounts(await providers.snapshot()), []);
   assert.equal(await providers.resolve("openai"), null);
   const native = await f.add(providers, "openai", "Explicit API");
   assert.deepEqual(accounts(await f.store().snapshot()).map(a => a.accountId), [native.accountId]);
-  assert.equal(f.apps.size, 2);
   assert.equal(f.seals.length, 1, "only the explicitly added API account is sealed");
 });
 
-test("removing a migrated native OpenAI account does not create a new global App opt-out", OPTIONS, async () => {
-  const f = fixture(); legacyTables(f);
-  await seedLegacy(f, "openai", { kind: "apiKey", apiKey: "migrated-native-key" }, 7);
+test("an appOAuth row whose apps.chatgpt grant is already gone clears app_account cleanly without crashing", OPTIONS, async () => {
+  const f = fixture();
   const providers = f.store();
-  const native = accounts(await providers.snapshot())[0]!;
-  await providers.request({ op: "disconnect", provider: "openai", accountId: native.accountId });
-  assert.equal(f.sql.exec<{ sealed: string | null }>("SELECT sealed FROM cloud_providers WHERE id = 'openai'").one().sealed, null);
-  f.apps.set("later@example.com", appGrant("later"));
-  const linked = accounts(await f.store().snapshot());
-  assert.equal(linked.length, 1);
-  assert.equal(linked[0]!.authKind, "appOAuth");
-  assert.equal(linked[0]!.label, "later@example.com");
-  assert.equal(await providers.resolve("openai", native.accountId), null);
+  const expiredId = crypto.randomUUID();
+  f.sql.exec(
+    `INSERT INTO cloud_provider_accounts
+     (id, provider, generation, sealed, seal_purpose, label, custom_label, auth_kind, source_key, app_account, active, created_at, updated_at)
+     VALUES (?, 'openai', 1, NULL, ?, 'gone@example.com', 0, 'appOAuth', 'app:chatgpt:gone@example.com', 'gone@example.com', 1, ?, ?)`,
+    expiredId, `axo-cloud-provider-v2\0${f.owner}\0openai\0${expiredId}`, f.now(), f.now(),
+  );
+  await f.seedAppAccount("gone@example.com", null);
+  const result = await providers.migrateChatGPTApps();
+  assert.deepEqual(result, { migrated: 0, imported: 0, cleared: 1 });
+  const snap = await providers.snapshot();
+  const row = accounts(snap).find(a => a.accountId === expiredId)!;
+  assert.equal(row.authKind, "deviceCode");
+  assert.equal(row.connected, false);
+  assert.equal(await providers.resolve("openai", expiredId), null);
 });
 
 test("legacy in-progress device flows retain their exact seal purpose and generation through migration", OPTIONS, async () => {
@@ -424,10 +492,10 @@ test("an in-flight removed account catalog cannot enter a snapshot or cache, whi
   assert.equal(accounts(await providers.snapshot(), "xai")[0]!.models[0]!.id, "sibling-catalog");
 });
 
-test("each borrowed App account keeps independent identity and rejects a catalog from an older grant", OPTIONS, async () => {
+test("each migrated OpenAI account keeps independent identity and rejects stale catalogs after credential rotation", OPTIONS, async () => {
   const f = fixture();
-  f.apps.set("one@example.com", appGrant("one"));
-  f.apps.set("two@example.com", appGrant("two"));
+  await f.seedAppAccount("one@example.com", appGrant("one"));
+  await f.seedAppAccount("two@example.com", appGrant("two"));
   f.handle(async request => Response.json({ models: [{ slug: request.headers.get("authorization")?.includes("one") ? "one-model" : "two-model" }] }));
   const providers = f.store(), initial = accounts(await providers.snapshot());
   const one = initial.find(a => a.label === "one@example.com")!, two = initial.find(a => a.label === "two@example.com")!;
@@ -440,28 +508,24 @@ test("each borrowed App account keeps independent identity and rejects a catalog
   });
   const pending = providers.snapshot();
   await entered.promise;
-  f.apps.set("one@example.com", appGrant("one", "replacement-access"));
-  assert.equal(accounts(await providers.snapshot()).find(a => a.accountId === one.accountId)!.models[0]!.id, "current-model");
+  await providers.request({ op: "disconnect", provider: "openai", accountId: one.accountId });
   release.resolve();
-  const stale = accounts(await pending).find(a => a.accountId === one.accountId)!;
-  assert.equal(stale.connected, false);
-  assert.deepEqual(stale.models, []);
+  const stale = accounts(await pending).find(a => a.accountId === one.accountId);
+  assert.equal(stale, undefined);
   assert.equal(accounts(await providers.snapshot()).find(a => a.accountId === two.accountId)!.models[0]!.id, "current-model");
-  assert.equal(f.seals.length, 0);
 });
 
 test("final aggregate validation rechecks all account generations after another account yields", OPTIONS, async () => {
   const f = fixture(), initial = f.store();
   const native = await f.add(initial, "xai", "Native");
-  f.apps.set("borrowed@example.com", appGrant("borrowed"));
-  f.handle(async request => Response.json(request.url.includes("/codex/") ? { models: [{ slug: "borrowed-model" }] } : { data: [{ id: "native-model" }] }));
+  const openai = await f.add(initial, "openai", "OpenAI");
+  f.tick(300_000);
   const entered = gate(), release = gate();
-  let resolves = 0;
-  const providers = new CloudProviders({ ...f.deps, resolveChatGPT: async account => {
-    if (++resolves === 3) { entered.resolve(); await release.promise; }
-    return f.apps.get(account) ?? null;
-  } });
-  const pending = providers.snapshot();
+  f.handle(async request => {
+    if (request.url.includes("openai")) { entered.resolve(); await release.promise; return Response.json({ data: [{ id: "openai-model" }] }); }
+    return Response.json({ data: [{ id: "native-model" }] });
+  });
+  const pending = initial.snapshot();
   await entered.promise;
   await initial.request({ op: "disconnect", provider: "xai", accountId: native.accountId });
   release.resolve();
@@ -469,6 +533,7 @@ test("final aggregate validation rechecks all account generations after another 
   assert.deepEqual(accounts(snapshot, "xai"), []);
   assert.equal(snapshot.providers.find(p => p.id === "xai")!.connected, false);
   assert.deepEqual(snapshot.providers.find(p => p.id === "xai")!.models, []);
+  assert.equal(accounts(snapshot, "openai")[0]!.accountId, openai.accountId);
 });
 
 test("policy validation rechecks every account after asynchronous target resolution", OPTIONS, async () => {

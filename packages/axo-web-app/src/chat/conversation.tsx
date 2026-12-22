@@ -912,7 +912,7 @@ function AddMenu({ disabled, plugins, onPick }: { disabled: boolean; plugins: bo
     ...(touchTyping() ? [{ id: "camera" as const, label: "Camera", icon: "camera" as const }] : []),
     { id: "photos", label: "Photos", icon: "photo" },
     { id: "files", label: "Files", icon: "folder" },
-    ...(plugins ? [{ id: "plugins" as const, label: "Plugins", icon: "plug" as const }] : []),
+    ...(plugins ? [{ id: "plugins" as const, label: "Integrations", icon: "plug" as const }] : []),
   ];
   useEffect(() => {
     if (!open) return;

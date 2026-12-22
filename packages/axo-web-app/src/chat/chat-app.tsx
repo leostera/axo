@@ -7,7 +7,7 @@ import { ComposerFocusProvider } from "./composer-focus.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
 import { installAssistantVoice } from "./assistant-voice.ts";
 import { DraftDictation } from "./draft-dictation.ts";
-import { AppsSettings, signInNotice, signInPage } from "./apps.tsx";
+import { AppsSettings, signInNotice } from "./apps.tsx";
 import { chatList, ChatList, ChatListSettings, MarkAllRead, SessionMarker, useChatListStore, useClock, type ChatRowAction } from "./chat-list.tsx";
 import { sessionActivity, sessionStatusNames } from "./sidebar.ts";
 import { HideSidebar, SidebarContext, useSidebar } from "./sidebar-toggle.tsx";
@@ -188,13 +188,12 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const [infoOpen, setInfoOpen] = useState(false);
   const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<SettingsSection | "pair" | "search" | null>(null);
-  // Settings › Apps is a page with its own URL. A sign-in comes back to an app's page (or, from
-  // before, to `<base>/apps`) with how it went in the query, which is then dropped.
+  // Settings pages own their URL. Legacy /settings/apps* and /apps routes redirect cleanly to Integrations.
   const [settings, setSettings] = useState<SettingsRoute | null>(() => {
     const route = parseSettingsRoute(basePath, window.location.pathname);
     if (!route) return null;
     if (route.kind === "providers" ? !providersUrl : route.kind === "integrations" ? !mcpfsUrl : !appsUrl) return null;
-    return window.location.pathname.replace(/\/+$/, "") === `${basePath}/apps` ? signInPage(window.location.search) : route;
+    return route;
   });
   const [settingsNotice] = useState(() => (settings ? (settings.kind === "integrations" ? mcpfsNotice(window.location.search) : signInNotice(window.location.search)) : null));
   useEffect(() => {
@@ -240,6 +239,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     setSettings(route);
   }, [basePath]);
   const openApps = useCallback(() => openSettings({ kind: "apps" }), [openSettings]);
+  const openIntegrations = useCallback(() => openSettings({ kind: "integrations" }), [openSettings]);
   // Closing settings goes back to the chat that was open: the chats put it in the URL.
   const closeSettings = () => setSettings(null);
   const openSessions = useCallback(() => {
@@ -382,7 +382,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   const chatProps = {
     workbench, basePath, dictation, wide, visible: !settings && !sheet && (wide || layer === "conversation"),
     focusBlocked: !!action || infoVisible,
-    onShowChats: pageProps.onShowChats, onToggleInfo: toggleInfo, onApps: appsUrl ? openApps : undefined,
+    onShowChats: pageProps.onShowChats, onToggleInfo: toggleInfo, onApps: mcpfsUrl ? openIntegrations : appsUrl ? openApps : undefined,
   };
 
   return (
@@ -414,7 +414,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
             onNewChat={handleNewChat}
             profile={profile}
             onMachines={handleOpenMachines}
-            onApps={appsUrl ? openApps : undefined}
+            onIntegrations={mcpfsUrl ? openIntegrations : undefined}
+            onApps={!mcpfsUrl && appsUrl ? openApps : undefined}
             onSearch={handleOpenSearch}
             onSettings={handleOpenSettings}
           />
@@ -466,15 +467,24 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         <SettingsSheet section={sheet} onSection={setSheet} profile={profile} appearance={appearance} onAppearance={setAppearance}
           onClose={() => setSheet(null)}
           onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
-          onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined}
-          onIntegrations={mcpfsUrl ? () => { setSheet(null); openSettings({ kind: "integrations" }); } : undefined}
+          onApps={!mcpfsUrl && appsUrl ? () => { setSheet(null); openApps(); } : undefined}
+          onIntegrations={mcpfsUrl ? () => { setSheet(null); openIntegrations(); } : undefined}
           onProviders={providersUrl ? () => { setSheet(null); openSettings({ kind: "providers" }); } : undefined}>
           <MachineSettings workbench={workbench} onOpen={openMac} onPair={pairMac} />
         </SettingsSheet>
       ) : null}
       {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={handleOpenMachines} /> : null}
       {settings?.kind === "providers" && providersUrl ? <ProvidersSettings url={providersUrl} onClose={closeSettings} /> : null}
-      {settings?.kind === "integrations" && mcpfsUrl ? <IntegrationsSettings mcpfsUrl={mcpfsUrl} initialNotice={settingsNotice} onClose={closeSettings} /> : null}
+      {settings?.kind === "integrations" && mcpfsUrl ? (
+        <IntegrationsSettings
+          mcpfsUrl={mcpfsUrl}
+          appsUrl={appsUrl}
+          initialNotice={settingsNotice}
+          defaultLegacyOpen={settings.legacyApps}
+          onOpenActivity={appsUrl ? () => openSettings({ kind: "activity" }) : undefined}
+          onClose={closeSettings}
+        />
+      ) : null}
       {settings && settings.kind !== "providers" && settings.kind !== "integrations" && appsUrl ? (
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
       ) : null}
@@ -490,7 +500,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
 const ChatsPanel = memo(function ChatsPanel({
   assistant, assistantOpen, assistantHref, onAssistant,
   workbench, entries, hostsCount, hostsPhase, failure, openHostId, selectedSessionId, asking, working, navigationEnabled,
-  onSelect, onAction, onNewChat, profile, onMachines, onApps, onSearch, onSettings, sessionsOpen, projectsOpen, sessionsHref, onShowAll,
+  onSelect, onAction, onNewChat, profile, onMachines, onIntegrations, onApps, onSearch, onSettings, sessionsOpen, projectsOpen, sessionsHref, onShowAll,
 }: {
   assistant: ChatMenuEntry | null;
   assistantOpen: boolean;
@@ -515,6 +525,7 @@ const ChatsPanel = memo(function ChatsPanel({
   onNewChat: () => void;
   profile?: AccountProfile;
   onMachines: () => void;
+  onIntegrations?: () => void;
   onApps?: () => void;
   onSearch: () => void;
   onSettings: () => void;
@@ -579,7 +590,7 @@ const ChatsPanel = memo(function ChatsPanel({
           <Icon name="sessions" /> Sessions
         </a>
         <ElicitationInbox workbench={workbench} />
-        {onApps ? <button onClick={onApps}><Icon name="apps" /> Apps</button> : null}
+        {onIntegrations ? <button onClick={onIntegrations}><Icon name="plug" /> Integrations</button> : onApps ? <button onClick={onApps}><Icon name="apps" /> Apps</button> : null}
       </div>
       <div className="panel-scroll">
         {failure ? <p className="panel-warning">{failure}</p> : null}

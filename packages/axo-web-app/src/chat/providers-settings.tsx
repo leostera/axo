@@ -130,8 +130,7 @@ function AccountRow({ account, cooldowns, client, onSnapshot }: Shared & { accou
     setNotice({ error: false, text: "Account default saved." });
   });
   function remove() {
-    const consequence = account.authKind === "appOAuth" ? " Your ChatGPT App stays connected in Settings → Apps." : " Its saved credential will be removed.";
-    if (!window.confirm(`Remove ${account.label}? Cloud Ask Axo can no longer use this account. Any routing choices using it will be removed.${consequence}`)) return;
+    if (!window.confirm(`Remove ${account.label}? Cloud Ask Axo can no longer use this account. Any routing choices using it will be removed. Its saved credential will be removed.`)) return;
     void act(signal => client.change({ op: "disconnect", ...identity }, signal), onSnapshot);
   }
   return <div className="provider-account" role="group" aria-label={account.label} aria-busy={busy}>
@@ -149,7 +148,6 @@ function AccountRow({ account, cooldowns, client, onSnapshot }: Shared & { accou
       void act(signal => client.change({ op: "rename", ...identity, label: label.trim() }, signal), snapshot => { onSnapshot(snapshot); setRenaming(false); });
     }}><label>Account name<input autoFocus required maxLength={128} value={label} disabled={busy} onChange={event => setLabel(event.target.value)} /></label><div className="provider-actions"><button className="pill-button primary" disabled={busy || !label.trim()}>Save name</button><button className="pill-button" type="button" onClick={() => setRenaming(false)}>Cancel</button></div></form> : null}
     {account.expiresAt ? <p className="sheet-note">{account.expiresAt <= Date.now() ? "Sign-in expired" : `Expires ${new Date(account.expiresAt).toLocaleString()}`}</p> : null}
-    {account.authKind === "appOAuth" ? <p className="sheet-note">Removing here only removes Cloud Ask Axo access. Your ChatGPT App stays connected in Settings → Apps.</p> : null}
     <details className="provider-account-default"><summary>Account default{account.defaultModel ? ` · ${account.defaultModel.model}${account.defaultModel.thinking ? ` · ${account.defaultModel.thinking}` : ""}` : " · Provider default"}</summary>
       <form className="provider-form" onSubmit={event => { event.preventDefault(); if (parsed.success) void saveDefault(); }}>
         <ModelFields models={account.models} model={model} thinking={thinking} onModel={setModel} onThinking={setThinking} disabled={busy || !account.connected} />

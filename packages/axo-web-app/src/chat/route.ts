@@ -63,38 +63,35 @@ export function routePath(base: string, hostId: string | null, selection: Select
 }
 
 /**
- * Settings pages, over the chats: `<base>/settings/apps` lists the apps, `<base>/settings/apps/<app>`
- * is one app (`gmail` for `apps.gmail`), `<base>/settings/apps/mcp` the MCP servers and
- * `<base>/settings/apps/mcp/<server>` a known MCP server (servers.ts), `<base>/settings/apps/activity` everything Sessions used. `<base>/apps`, where sign-ins
- * used to come back, is Apps.
+ * Settings pages, over the chats: `<base>/settings/providers` for Cloud Ask Axo providers,
+ * `<base>/settings/integrations` for first-class `mcpfs` (RFD0104), and
+ * `<base>/settings/integrations/activity` for the 30-day call audit log. Legacy `/settings/apps*`
+ * and `/apps` URLs route cleanly to Integrations with the legacy migration checklist expanded.
  */
-export type SettingsRoute = { kind: "providers" } | { kind: "integrations" } | { kind: "apps" } | { kind: "app"; app: string } | { kind: "servers" } | { kind: "server"; server: string } | { kind: "activity" };
+export type SettingsRoute = { kind: "providers" } | { kind: "integrations"; legacyApps?: boolean } | { kind: "apps" } | { kind: "app"; app: string } | { kind: "servers" } | { kind: "server"; server: string } | { kind: "activity" };
 
 export function parseSettingsRoute(base: string, pathname: string): SettingsRoute | null {
   if (!pathname.startsWith(`${base}/`)) return null;
   const rest = pathname.slice(base.length).replace(/\/+$/, "");
   if (rest === "/settings/providers") return { kind: "providers" };
   if (rest === "/settings/integrations") return { kind: "integrations" };
-  if (rest === "/settings" || rest === "/settings/apps" || rest === "/apps") return { kind: "apps" };
-  const server = /^\/settings\/apps\/mcp\/([a-z][a-z0-9-]{0,47})$/.exec(rest)?.[1];
-  if (server) return { kind: "server", server };
-  const page = /^\/settings\/apps\/([a-z][a-z0-9_]{0,31})$/.exec(rest)?.[1];
-  if (!page) return null;
-  if (page === "mcp") return { kind: "servers" };
-  if (page === "activity") return { kind: "activity" };
-  return { kind: "app", app: page };
+  if (rest === "/settings/integrations/activity" || rest === "/settings/apps/activity") return { kind: "activity" };
+  if (rest === "/settings" || rest === "/settings/apps" || rest === "/apps") return { kind: "integrations", legacyApps: true };
+  if (/^\/settings\/apps\/mcp(?:\/[a-z][a-z0-9-]{0,47})?$/.test(rest)) return { kind: "integrations", legacyApps: true };
+  if (/^\/settings\/apps\/[a-z][a-z0-9_]{0,31}$/.test(rest)) return { kind: "integrations", legacyApps: true };
+  return null;
 }
 
 export function settingsPath(base: string, route: SettingsRoute): string {
-  const apps = `${base}/settings/apps`;
   switch (route.kind) {
     case "providers": return `${base}/settings/providers`;
     case "integrations": return `${base}/settings/integrations`;
-    case "apps": return apps;
-    case "app": return `${apps}/${encodeURIComponent(route.app)}`;
-    case "servers": return `${apps}/mcp`;
-    case "server": return `${apps}/mcp/${encodeURIComponent(route.server)}`;
-    case "activity": return `${apps}/activity`;
+    case "activity": return `${base}/settings/integrations/activity`;
+    case "apps":
+    case "app":
+    case "servers":
+    case "server":
+      return `${base}/settings/integrations`;
   }
 }
 

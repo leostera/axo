@@ -25,10 +25,7 @@ function fixture() {
   const background: Promise<unknown>[] = [];
   const deps = { sql, keys, accountId, fetcher, now: () => now, waitUntil: (p: Promise<unknown>) => { background.push(p); } };
   const apps = new BuiltinApps(deps);
-  const providers = new CloudProviders({ ...deps,
-    existingChatGPT: () => apps.accounts("chatgpt").filter(a => a.state === "ready").map(a => a.account),
-    resolveChatGPT: account => apps.resolveChatGPT(account),
-  });
+  const providers = new CloudProviders(deps);
   const tick = (ms: number) => { now += ms; };
   const login = async () => {
     const flow = await providers.request({ op: "startLogin", provider: "openai" }) as Extract<CloudProviderLogin, { kind: "deviceCode" }>;
@@ -219,18 +216,45 @@ test("a completed exchange cannot resurrect credentials after disconnect, and pa
   assert.equal(await f.providers.resolve("openai"), null);
 });
 
-test("existing ChatGPT App grant stays with its refresh owner; provider disconnect preserves the App", async () => {
+test("existing ChatGPT App grant migrates losslessly into an owned deviceCode credential and survives app_accounts removal", async () => {
   const f = fixture();
   const login = await f.apps.startDevice("chatgpt");
   f.openai.approve(login.userCode, "existing@example.com", "acct-existing");
   f.tick(5000);
   assert.equal((await f.apps.pollDevice("chatgpt", login.flow)).state, "done");
-  assert.equal(entry(await f.providers.snapshot()).authKind, "appOAuth");
-  assert.equal((await f.providers.resolve("openai"))?.credential.kind, "openai");
+
+  const snap = await f.providers.snapshot();
+  assert.equal(entry(snap).authKind, "deviceCode");
+  assert.equal(entry(snap).connected, true);
+  assert.equal(entry(snap).accountLabel, "existing@example.com");
+  const migratedAccountId = entry(snap).accounts[0]!.accountId;
+  const row = f.sql.exec<{ sealed: string | null; auth_kind: string; app_account: string | null }>(
+    "SELECT sealed, auth_kind, app_account FROM cloud_provider_accounts WHERE id = ?",
+    migratedAccountId,
+  ).one();
+  assert.ok(row.sealed, "migrated credential is sealed directly in cloud_provider_accounts");
+  assert.equal(row.auth_kind, "deviceCode");
+  assert.equal(row.app_account, null);
+
+  // Idempotent re-run does not duplicate or re-seal.
+  assert.deepEqual(await f.providers.migrateChatGPTApps(), { migrated: 0, imported: 0, cleared: 0 });
+  const rowAfter = f.sql.exec<{ sealed: string | null }>("SELECT sealed FROM cloud_provider_accounts WHERE id = ?", migratedAccountId).one();
+  assert.equal(rowAfter.sealed, row.sealed);
+
+  // Retiring app_accounts (Phase 3 simulation) must not break OpenAI Codex / Cloud Ask Axo.
+  f.sql.exec("DROP TABLE app_accounts");
+  const resolved = await f.providers.resolve("openai");
+  assert.ok(resolved);
+  assert.equal(resolved.accountId, migratedAccountId);
+  assert.equal(resolved.credential.kind, "openai");
+  assert.equal(resolved.credential.email, "existing@example.com");
+  assert.equal(resolved.credential.chatgptAccountId, "acct-existing");
+
+  // Disconnecting in CloudProviders removes and revokes the owned credential.
   await f.providers.request({ op: "disconnect", provider: "openai" });
+  await Promise.all(f.background);
   assert.equal(entry(await f.providers.snapshot()).connected, false);
-  assert.equal(f.apps.accounts("chatgpt")[0]?.state, "ready");
-  assert.equal(f.openai.revoked.length, 0);
+  assert.equal(f.openai.revoked.length, 1);
 });
 
 test("Anthropic PKCE verifier is not public; exchange, refresh, and stale state remain account-scoped", async () => {
@@ -526,7 +550,7 @@ test("disconnect/reconnect invalidates cached and in-flight catalogs, even reusi
   assert.equal(f.calls.length, count);
 });
 
-test("different accounts and changed borrowed ChatGPT credentials never share model caches", async () => {
+test("different accounts and replaced owned OpenAI credentials never share model caches", async () => {
   const a = fixture(), b = fixture();
   for (const [f, id] of [[a, "account-a-model"], [b, "account-b-model"]] as const) {
     f.handle(async () => json({ data: [{ id }] }));
@@ -534,30 +558,31 @@ test("different accounts and changed borrowed ChatGPT credentials never share mo
   }
   assert.equal(entry(await a.providers.snapshot()).models[0]?.id, "account-a-model");
   assert.equal(entry(await b.providers.snapshot()).models[0]?.id, "account-b-model");
+
   const f = fixture();
-  let grant = { kind: "openai" as const, accessToken: "borrowed-a", refreshToken: "refresh", email: "same@example.com", chatgptAccountId: "acct-same", plan: null, expiresAt: null };
-  const providers = new CloudProviders({ ...f.deps, existingChatGPT: () => "same@example.com", resolveChatGPT: async () => grant });
-  f.handle(async request => json({ models: [{ slug: request.headers.get("Authorization") === "Bearer borrowed-a" ? "borrowed-model-a" : "borrowed-model-b" }] }));
-  assert.equal(entry(await providers.snapshot()).models[0]?.id, "borrowed-model-a");
-  grant = { ...grant, accessToken: "borrowed-b" };
-  assert.equal(entry(await providers.snapshot()).models[0]?.id, "borrowed-model-b");
+  f.handle(async request => json({ data: [{ id: request.headers.get("Authorization") === "Bearer key-v1" ? "model-v1" : "model-v2" }] }));
+  await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "key-v1" });
+  assert.equal(entry(await f.providers.snapshot()).models[0]?.id, "model-v1");
+  await f.providers.request({ op: "disconnect", provider: "openai" });
+  await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "key-v2" });
+  assert.equal(entry(await f.providers.snapshot()).models[0]?.id, "model-v2");
   assert.equal(f.calls.length, 2);
 });
 
-test("borrowed ChatGPT reconnect during a catalog request cannot return/cache the prior grant", async () => {
+test("reconnecting OpenAI during an in-flight catalog request cannot return or cache the prior grant", async () => {
   const f = fixture();
-  let grant = { kind: "openai" as const, accessToken: "old-borrowed", refreshToken: "refresh", email: "same@example.com", chatgptAccountId: "same-acct", plan: null, expiresAt: null };
-  const providers = new CloudProviders({ ...f.deps, existingChatGPT: () => "same@example.com", resolveChatGPT: async () => grant });
+  await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "old-key" });
   const gate = deferred<Response>(), entered = deferred<void>();
   f.handle(async () => { entered.resolve(); return gate.promise; });
-  const pending = providers.snapshot();
+  const pending = f.providers.snapshot();
   await entered.promise;
-  grant = { ...grant, accessToken: "new-borrowed" };
-  f.handle(async () => json({ models: [{ slug: "new-borrowed-model" }] }));
-  assert.equal(entry(await providers.snapshot()).models[0]?.id, "new-borrowed-model");
-  gate.resolve(json({ models: [{ slug: "old-borrowed-model" }] }));
+  await f.providers.request({ op: "disconnect", provider: "openai" });
+  await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "new-key" });
+  f.handle(async () => json({ data: [{ id: "new-owned-model" }] }));
+  assert.equal(entry(await f.providers.snapshot()).models[0]?.id, "new-owned-model");
+  gate.resolve(json({ data: [{ id: "old-owned-model" }] }));
   assert.deepEqual(entry(await pending).models, []);
-  assert.equal(entry(await providers.snapshot()).models[0]?.id, "new-borrowed-model");
+  assert.equal(entry(await f.providers.snapshot()).models[0]?.id, "new-owned-model");
 });
 
 test("all four stalled providers run in parallel under one three-second deadline, including non-cooperative fetches", async () => {
@@ -582,16 +607,16 @@ test("all four stalled providers run in parallel under one three-second deadline
 
 test("a saved provider disconnected during another provider's final async validation cannot escape in the aggregate snapshot", async () => {
   const f = fixture();
-  f.handle(async request => json(request.url.includes("/codex/") ? liveCodex : { data: [{ id: "grok-current" }] }));
+  f.handle(async request => json(request.url.includes("openai") ? { data: [{ id: "openai-current" }] } : { data: [{ id: "grok-current" }] }));
   await f.providers.request({ op: "connectApiKey", provider: "xai", apiKey: "aggregate-race-key" });
-  const grant = { kind: "openai" as const, accessToken: "borrowed", refreshToken: "refresh", email: "borrowed@example.com", chatgptAccountId: "borrowed-acct", plan: null, expiresAt: null };
+  await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "openai-race-key" });
+  f.tick(300_000);
   const entered = deferred<void>(), gate = deferred<void>();
-  let resolves = 0;
-  const providers = new CloudProviders({ ...f.deps, existingChatGPT: () => "borrowed@example.com", resolveChatGPT: async () => {
-    if (++resolves === 3) { entered.resolve(); await gate.promise; }
-    return grant;
-  } });
-  const pending = providers.snapshot();
+  f.handle(async request => {
+    if (request.url.includes("openai")) { entered.resolve(); await gate.promise; return json({ data: [{ id: "openai-current" }] }); }
+    return json({ data: [{ id: "grok-current" }] });
+  });
+  const pending = f.providers.snapshot();
   await entered.promise;
   await f.providers.request({ op: "disconnect", provider: "xai" });
   gate.resolve();

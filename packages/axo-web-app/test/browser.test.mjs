@@ -214,6 +214,64 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
       json(response, { code: "B26A-NRKT", expiresAt: new Date(Date.now() + 600_000).toISOString() }, origin);
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/v1/account/mcpfs") {
+      json(response, {
+        connected: true,
+        endpointUrl: "https://leostera.mcpfs.xyz/mcp",
+        dashboardUrl: "https://leostera.mcpfs.xyz/mcp_servers",
+        state: "ready",
+        servers: [
+          { name: "axo", state: "ready", toolCount: 62, nativeInAxoCloud: true },
+          { name: "linear", state: "ready", toolCount: 24, description: "Issues, projects and cycles" },
+        ],
+        toolCount: 86,
+        syncedAt: now,
+        lastError: null,
+      }, origin);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/v1/account/mcpfs/legacy") {
+      const items = [
+        ...apps.filter((c) => c.kind === "app" && c.signIn?.kind !== "mac").flatMap((app) =>
+          app.accounts.map((acct) => ({
+            kind: "app",
+            service: app.name,
+            title: app.title,
+            account: acct.account,
+            url: null,
+            state: acct.state,
+            lastError: acct.lastError,
+          })),
+        ),
+        ...apps.filter((c) => c.kind === "thirdParty").map((srv) => ({
+          kind: "thirdParty",
+          service: srv.name,
+          title: srv.title ?? srv.name,
+          account: null,
+          url: srv.url,
+          state: srv.state,
+          lastError: srv.lastError,
+        })),
+      ];
+      json(response, { items, dashboardUrl: "https://leostera.mcpfs.xyz/mcp_servers" }, origin);
+      return;
+    }
+    if (request.method === "POST" && /^\/api\/v1\/account\/apps\/[^/]+\/remove$/.test(url.pathname)) {
+      const service = decodeURIComponent(url.pathname.split("/").slice(-2, -1)[0]);
+      let body = "";
+      request.on("data", (chunk) => { body += chunk; });
+      request.on("end", () => {
+        const parsed = body ? JSON.parse(body) : {};
+        const app = apps.find((c) => c.name === service);
+        if (app?.kind === "app") app.accounts = app.accounts.filter((a) => a.account !== parsed.account);
+        else {
+          const idx = apps.findIndex((c) => c.kind === "thirdParty" && c.name === service);
+          if (idx >= 0) apps.splice(idx, 1);
+        }
+        json(response, { removed: true }, origin);
+      });
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/v1/account/apps") {
       json(response, { apps }, origin);
       return;
@@ -754,13 +812,12 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await box.fill("x".repeat(16_001));
     await expect(page.getByText("Too long to send", { exact: false }));
     assert.equal(await page.getByRole("button", { name: "Send" }).isDisabled(), true);
-    // The box's +: Photos and Files (no camera to point on a desktop; Plugins once the account's
-    // apps are reachable, which this fixture leaves out), by keyboard too.
+    // The box's +: Photos, Files, and Integrations (RFD0104 cutover), by keyboard too.
     await box.fill("");
     const add = page.getByRole("button", { name: "Add photos, files and more" });
     await add.click();
     const addMenu = page.getByRole("menu", { name: "Add" });
-    assert.deepEqual(await addMenu.getByRole("menuitem").allTextContents(), ["Photos", "Files"]);
+    assert.deepEqual(await addMenu.getByRole("menuitem").allTextContents(), ["Photos", "Files", "Integrations"]);
     assert.equal(await addMenu.getByRole("menuitem", { name: "Photos" }).evaluate(item => item === document.activeElement), true, "focus starts on the first");
     await page.keyboard.press("ArrowDown");
     assert.equal(await addMenu.getByRole("menuitem", { name: "Files" }).evaluate(item => item === document.activeElement), true);
@@ -1147,119 +1204,41 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.ok(await machines.evaluate(el => el.scrollWidth <= el.clientWidth));
     await expect(preferences.getByRole("button", { name: "Pair a Mac" }));
     await page.setViewportSize({ width: 1440, height: 960 });
-    await sections.getByRole("button", { name: "Apps" }).click();
+    assert.equal(await sections.getByRole("button", { name: "Apps", exact: true }).count(), 0);
+    await sections.getByRole("button", { name: "Integrations" }).click();
     await preferences.waitFor({ state: "hidden" });
-    await expect(page.getByRole("region", { name: "Apps", exact: true }));
+    await expect(page.getByRole("region", { name: "Integrations", exact: true }));
     await page.getByRole("button", { name: "Close settings" }).click();
 
-    // The direct sidebar action opens the account's existing Apps page.
-    await chats.getByRole("button", { name: "Apps", exact: true }).click();
-    await expect(page.getByRole("region", { name: "Apps", exact: true }));
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps");
+    // The direct sidebar action opens Settings → Integrations (no top-level Apps button).
+    assert.equal(await chats.getByRole("button", { name: "Apps", exact: true }).count(), 0);
+    await chats.getByRole("button", { name: "Integrations", exact: true }).click();
+    await expect(page.getByRole("region", { name: "Integrations", exact: true }));
+    assert.equal(new URL(page.url()).pathname, "/app/settings/integrations");
     await page.getByRole("button", { name: "Close settings" }).click();
     await expect(chats.getByRole("button", { name: /^Browser Agent/ }));
 
-    // A server's sign-in comes back to Settings › Apps › MCP servers, which says how it went
-    // and drops the query from the URL.
+    // Legacy /app/settings/apps* and /app/apps routes redirect cleanly to Settings → Integrations
+    // with the read-only Legacy Apps Migration Checklist expanded and query notice preserved.
     await page.goto(`${appUrl}/app/settings/apps/mcp?signedIn=linear`, { waitUntil: "networkidle" });
-    const servers = page.getByRole("region", { name: "MCP servers" });
-    await expect(servers.getByText("Signed in to linear."));
-    assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/app/settings/apps/mcp");
-    await expect(servers.locator(".connection-row strong", { hasText: "notion" }));
-    assert.deepEqual(await servers.locator(".connection-row strong").allTextContents(), ["linear", "notion"]);
-    assert.equal(await servers.getByRole("button", { name: "Sign in" }).count(), 1, "only the server that needs it offers sign-in");
-    await servers.getByRole("button", { name: "Add server" }).click();
-    await servers.getByLabel("Name").fill("Docs: work");
-    await servers.getByLabel("Server URL").fill("https://docs.example.com/mcp");
-    await servers.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(servers.getByText("Added Docs: work."));
-    await expect(servers.locator(".connection-row strong", { hasText: "Docs: work" }));
-    await expect(servers.getByText("codemode.docs_work", { exact: true }));
-    await shot("apps-servers");
+    const integrations = page.getByRole("region", { name: "Integrations", exact: true });
+    await expect(integrations.getByText("Signed in to linear."));
+    assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/app/settings/integrations");
+    const legacyDetails = integrations.locator("details.integrations-legacy");
+    await expect(legacyDetails);
+    assert.equal(await legacyDetails.getAttribute("open"), "");
+    await expect(legacyDetails.getByText("Gmail", { exact: true }).first());
+    await expect(legacyDetails.getByText("linear", { exact: true }));
+    assert.equal(await integrations.getByRole("button", { name: "Add server" }).count(), 0);
+    assert.equal(await integrations.getByRole("button", { name: "Add account" }).count(), 0);
+    await shot("integrations");
 
-    // Apps: a grid of every app and server, with filters and what Sessions used lately.
-    await servers.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "Apps" }).click();
-    const apps = page.getByRole("region", { name: "Apps" });
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps");
-    await expect(apps.getByRole("link", { name: /Gmail/ }).getByText("2 accounts"));
-    const cards = () => apps.locator(".app-card strong").allTextContents();
-    assert.deepEqual(await cards(), ["Gmail", "Google Calendar", "Google Drive", "Hetzner", "ChatGPT", "1Password", "Octopus Energy", "Wise", "Telegram", "Kraken", "GitHub", "Spotify", "Withings", "WhatsApp", "Discord", "UniFi",
-      "GitHub MCP", "Cloudflare", "Cloudflare Docs", "Cloudflare Observability", "Cloudflare Browser", "Cloudflare Containers", "Cloudflare Radar", "Hugging Face", "Ahrefs", "Strava", "Stripe", "PayPal",
-      "linear", "notion", "Docs: work", "Add MCP server"]);
-    await expect(apps.getByText("Log intact · 6 entries"));
-    await expect(apps.getByLabel("Recent activity").locator(".call-row strong", { hasText: "Gmail · Search messages" }));
-    await page.waitForFunction(() => [...document.querySelectorAll(".app-card img")].every((img) => img.complete && img.naturalWidth > 0));
-    assert.equal(await apps.locator(".app-card img").count(), 29, "every app and known server has its maker's logo, and linear its site's icon");
-    await shot("apps");
-    await apps.getByRole("radio", { name: /^Connected/ }).click();
-    assert.deepEqual(await cards(), ["Gmail", "1Password", "Spotify", "linear", "Docs: work"], "only what is connected");
-    await apps.getByRole("radio", { name: /^All/ }).first().click();
-    await apps.getByRole("radio", { name: /^Files/ }).click();
-    assert.deepEqual(await cards(), ["Google Drive"]);
-    await apps.getByRole("radio", { name: /^All/ }).last().click();
-    await apps.getByLabel("Search apps").fill("cal");
-    assert.deepEqual(await cards(), ["Google Calendar"]);
-    await apps.getByLabel("Search apps").fill("");
-    // A known server has its own page, and is added there as many times as there are accounts, each under a name of the person's.
-    await apps.getByRole("link", { name: /Strava/ }).click();
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps/mcp/strava");
-    const strava = page.getByRole("region", { name: "Strava" });
-    await expect(strava.getByRole("heading", { name: "Strava" }));
-    await strava.getByRole("button", { name: "Add account" }).click();
-    assert.equal(await strava.getByLabel("Name").inputValue(), "Strava", "the first is named for the server");
-    await strava.getByRole("button", { name: "Add and sign in" }).click();
-    await expect(strava.getByText("Added Strava."));
-    await strava.getByRole("button", { name: "Add account" }).click();
-    await strava.getByLabel("Name").fill("Strava: Mariana");
-    await strava.getByRole("button", { name: "Add and sign in" }).click();
-    await expect(strava.locator(".connection-row strong", { hasText: "Strava: Mariana" }));
-    assert.deepEqual(await strava.locator(".connection-row strong").allTextContents(), ["Strava", "Strava: Mariana"]);
-    await expect(strava.getByText("codemode.strava_mariana", { exact: true }));
-    await shot("apps-server-strava");
-    await page.goBack();
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps");
-    assert.equal(await apps.getByRole("link", { name: /Strava/ }).locator("small").textContent(), "2 accounts");
-    // Every app is a link to its page: ⌘-click opens it in a new tab and leaves this one on Apps.
-    assert.equal(await apps.getByRole("link", { name: /Gmail/ }).getAttribute("href"), "/app/settings/apps/gmail");
-    assert.equal(await apps.getByRole("link", { name: "See all" }).getAttribute("href"), "/app/settings/apps/activity");
-    const opened = page.context().waitForEvent("page");
-    await apps.getByRole("link", { name: /Gmail/ }).click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] });
-    const tab = await opened;
-    await tab.waitForLoadState();
-    assert.equal(new URL(tab.url()).pathname, "/app/settings/apps/gmail");
-    await tab.close();
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps");
-    await apps.getByRole("link", { name: /Gmail/ }).click();
-    const gmail = page.getByRole("region", { name: "Gmail" });
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps/gmail");
-    await expect(gmail.getByRole("heading", { name: "Gmail" }));
-    assert.deepEqual(await gmail.locator(".connection-row strong").allTextContents(), ["ada@example.com", "grace@example.com"]);
-    assert.equal(await gmail.getByRole("button", { name: "Sign in" }).count(), 1, "the account whose grant was refused offers sign-in");
-    assert.equal(await gmail.getByRole("button", { name: "Add account" }).count(), 1);
-    assert.equal(await gmail.getByRole("button", { name: "Remove ada@example.com" }).count(), 1);
-    assert.equal(await gmail.locator(".permissions li").count(), 3, "the page says what Gmail lets Axo do");
-    await expect(gmail.locator(".call-row strong", { hasText: "Search messages" }));
-    assert.deepEqual(await gmail.locator(".call-row strong").allTextContents(), ["Search messages"], "only Gmail's activity");
-    assert.deepEqual(await gmail.locator(".call-row small").first().textContent(), "ada@example.com · is:unread");
-    await shot("apps-gmail");
-    await page.emulateMedia({ colorScheme: "dark" });
-    await shot("apps-gmail-dark");
-    await page.emulateMedia({ colorScheme: "light" });
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    await shot("apps-gmail-phone");
-    await page.goBack();
-    await expect(page.getByRole("region", { name: "Apps" }).getByRole("link", { name: /Gmail/ }).getByText("2 accounts"));
-    await shot("apps-phone");
-    await page.setViewportSize({ width: 1440, height: 960 });
-    await page.goForward();
-    await expect(page.getByRole("region", { name: "Gmail" }).getByRole("heading", { name: "Gmail" }));
-
-    // The browser's Back goes back a page; a reload stays on it.
-    await page.goBack();
-    await expect(page.getByRole("region", { name: "Apps" }).getByRole("link", { name: /Gmail/ }).getByText("2 accounts"));
-    await page.getByRole("region", { name: "Apps" }).getByRole("link", { name: "See all" }).click();
+    // Activity & log integrity stays reachable from Integrations (and legacy /settings/apps/activity)
+    // and survives page reload.
+    await integrations.getByRole("button", { name: "View activity", exact: true }).click();
     const activityPage = page.getByRole("region", { name: "Activity" });
+    assert.equal(new URL(page.url()).pathname, "/app/settings/integrations/activity");
+    await expect(activityPage.getByText("Log intact · 6 entries"));
     await expect(activityPage.locator(".call-row strong", { hasText: "linear · List issues" }));
     assert.deepEqual(await activityPage.locator(".call-row strong").allTextContents(), ["Gmail · Search messages", "linear · List issues", "browser_fixture_mac · Bash"]);
     await page.reload({ waitUntil: "networkidle" });
@@ -1269,168 +1248,10 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(await page.getByRole("region", { name: "Activity" }).count(), 0);
     assert.ok(!new URL(page.url()).pathname.startsWith("/app/settings"), page.url());
 
-    // A token app: Add account asks for a name and the token, and the token is never shown again.
-    await page.goto(`${appUrl}/app/settings/apps/hetzner`, { waitUntil: "networkidle" });
-    const hetzner = page.getByRole("region", { name: "Hetzner" });
-    await hetzner.getByRole("button", { name: "Add account" }).click();
-    await expect(hetzner.getByRole("link", { name: "Open Hetzner" }));
-    await hetzner.getByLabel("Account name").fill("Personal");
-    await hetzner.getByLabel("API token").fill("hz-bad-token");
-    assert.equal(await hetzner.getByLabel("API token").getAttribute("type"), "password");
-    await shot("apps-hetzner-add");
-    await hetzner.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(hetzner.getByText("Hetzner did not accept this token"));
-    await hetzner.getByLabel("API token").fill("hz-good-token");
-    await hetzner.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(hetzner.getByText("Added personal."));
-    assert.deepEqual(await hetzner.locator(".connection-row strong").allTextContents(), ["personal"]);
-    assert.equal(await hetzner.getByLabel("API token").count(), 0, "the form is gone, and the token with it");
-    assert.deepEqual(tokenRequests.map((r) => r.account), ["personal", "personal"]);
-    assert.equal((await page.content()).includes("hz-good-token"), false);
-    await shot("apps-hetzner");
-
-    // Kraken signs in on a Mac: choose what Axo may do and the Mac, then finish in the browser there.
-    await page.goto(`${appUrl}/app/settings/apps/kraken`, { waitUntil: "networkidle" });
-    const kraken = page.getByRole("region", { name: "Kraken" });
-    await kraken.getByRole("button", { name: "Add account" }).click();
-    await kraken.getByLabel("Account name").fill("Main");
-    await kraken.getByLabel("Read and trade").check();
-    assert.equal(await kraken.getByLabel("Mac").inputValue(), "browser_fixture_mac");
-    await shot("apps-kraken-signin");
-    await kraken.getByRole("button", { name: "Sign in with Kraken" }).click();
-    await expect(kraken.getByText("Finish in the browser on browser_fixture_mac"));
-    await shot("apps-kraken-waiting");
-    await expect(kraken.getByText("Added main."));
-    assert.deepEqual(macSignIns, [{ mac: "browser_fixture_mac", preset: "trade", account: "main" }]);
-    assert.deepEqual(await kraken.locator(".connection-row strong").allTextContents(), ["main"]);
-    await kraken.getByRole("button", { name: "Add account" }).click();
-    await kraken.getByRole("button", { name: "Paste a key instead" }).click();
-    await expect(kraken.getByLabel("Private key"));
-
-    // An OAuth app of the person's own: set up its client first, then add accounts.
-    await page.goto(`${appUrl}/app/settings/apps/github`, { waitUntil: "networkidle" });
-    const github = page.getByRole("region", { name: "GitHub" });
-    await expect(github.getByRole("heading", { name: "Set up GitHub" }));
-    assert.equal(await github.getByRole("button", { name: "Add account" }).count(), 0, "no account before the client");
-    assert.equal(await github.getByLabel("Redirect URI").textContent(), "https://axo.leostera.dev/api/v1/connections/oauth/callback");
-    assert.equal(await github.getByRole("link", { name: "Open GitHub" }).getAttribute("href"), "https://github.com/settings/developers");
-    await github.getByLabel("Client ID").fill(" Ov23liClient ");
-    await github.getByLabel("Client secret").fill("gh-client-secret");
-    assert.equal(await github.getByLabel("Client secret").getAttribute("type"), "password");
-    await shot("apps-github-setup");
-    await github.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(github.getByText("GitHub is set up. Add an account."));
-    assert.deepEqual(clientRequests, [{ clientId: "Ov23liClient", clientSecret: "gh-client-secret" }]);
-    assert.equal(await github.getByLabel("Client secret").count(), 0, "the form is gone, and the secret with it");
-    assert.equal((await page.content()).includes("gh-client-secret"), false);
-    await expect(github.getByRole("button", { name: "Add account" }));
-    await expect(github.getByText("Signs in with your own GitHub OAuth app."));
-    await shot("apps-github");
-    await github.getByRole("button", { name: "Change client" }).click();
-    await expect(github.getByRole("heading", { name: "Change GitHub client" }));
-    await github.getByRole("button", { name: "Cancel" }).click();
-    await expect(github.getByRole("button", { name: "Add account" }));
-    await github.getByRole("button", { name: "Add account" }).click();
-    await page.waitForURL(/signedIn=apps\.github/);
-
-    // A phone app: the person's own API ID first, then their number, the code and their password.
-    await page.goto(`${appUrl}/app/settings/apps/telegram`, { waitUntil: "networkidle" });
-    const telegram = page.getByRole("region", { name: "Telegram" });
-    await expect(telegram.getByRole("heading", { name: "Set up Telegram" }));
-    assert.equal(await telegram.getByRole("link", { name: "Open Telegram" }).getAttribute("href"), "https://my.telegram.org/apps");
-    await telegram.getByLabel("api_id").fill("1234567");
-    await telegram.getByLabel("api_hash").fill("0123456789abcdef0123456789abcdef");
-    await shot("apps-telegram-setup");
-    await telegram.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(telegram.getByText("Telegram is set up. Add an account."));
-    assert.deepEqual(clientRequests.at(-1), { clientId: "1234567", clientSecret: "0123456789abcdef0123456789abcdef" });
-    await telegram.getByRole("button", { name: "Add account" }).click();
-    await telegram.getByLabel("Phone number").fill("+44 7700 900123");
-    await telegram.getByRole("button", { name: "Send code" }).click();
-    await expect(telegram.getByText("Telegram sent a code to your Telegram app on another device."));
-    await telegram.getByLabel("Code").fill("11111");
-    await telegram.getByRole("button", { name: "Continue" }).click();
-    await expect(telegram.getByText("That code is not right."));
-    await telegram.getByLabel("Code").fill("12345");
-    await telegram.getByRole("button", { name: "Continue" }).click();
-    await expect(telegram.getByText("Hint: pet."));
-    assert.equal(await telegram.getByLabel("Password").getAttribute("type"), "password");
-    await shot("apps-telegram-password");
-    await telegram.getByLabel("Password").fill("hunter2");
-    await telegram.getByRole("button", { name: "Continue" }).click();
-    await expect(telegram.getByText("Added @ada."));
-    assert.deepEqual(await telegram.locator(".connection-row strong").allTextContents(), ["@ada"]);
-    assert.deepEqual(phoneSteps, [
-      { step: "start", phone: "+44 7700 900123" },
-      { step: "code", flow: "telegram-flow-0001", code: "11111" },
-      { step: "code", flow: "telegram-flow-0001", code: "12345" },
-      { step: "password", flow: "telegram-flow-0001", password: "hunter2" },
-    ]);
-
-    // WhatsApp links as a device: a QR code to scan, which the phone approves; or a pairing code for a number.
-    await page.goto(`${appUrl}/app/settings/apps/whatsapp`, { waitUntil: "networkidle" });
-    const whatsapp = page.getByRole("region", { name: "WhatsApp" });
-    await whatsapp.getByRole("button", { name: "Link account" }).click();
-    await whatsapp.getByRole("button", { name: /Use a pairing code/ }).click();
-    await whatsapp.getByLabel("Phone number").fill("+44 7700 900123");
-    await whatsapp.getByRole("button", { name: "Get a code" }).click();
-    await expect(whatsapp.getByLabel("Pairing code").getByText("ABCD-EFGH"));
-    await shot("apps-whatsapp-code");
-    await whatsapp.getByRole("button", { name: "Cancel" }).click();
-    await whatsapp.getByRole("button", { name: "Link account" }).click();
-    await shot("apps-whatsapp-choose");
-    await whatsapp.getByRole("button", { name: /Scan a QR code/ }).click();
-    await page.waitForFunction(() => document.querySelector("img.link-qr")?.naturalWidth > 0);
-    await shot("apps-whatsapp-qr");
-    await expect(whatsapp.getByText("Linked +447700900123."));
-    assert.deepEqual(await whatsapp.locator(".connection-row strong").allTextContents(), ["+447700900123"]);
-    assert.deepEqual(linkSteps.map((step) => step.step), ["code", "cancel", "qr", "poll"]);
-    assert.deepEqual(linkSteps[0], { step: "code", phone: "+44 7700 900123" });
-
-    // An OAuth app of another provider, set up: its own logo and maker, and Add account as Google's.
-    await page.goto(`${appUrl}/app/settings/apps/spotify`, { waitUntil: "networkidle" });
-    const spotify = page.getByRole("region", { name: "Spotify" });
-    await expect(spotify.getByRole("heading", { name: "Spotify" }));
-    assert.equal(await spotify.locator(".app-meta").textContent(), "Spotify · Media");
-    assert.deepEqual(await spotify.locator(".connection-row strong").allTextContents(), ["ada.l"]);
-    assert.equal(await spotify.getByRole("button", { name: "Add account" }).count(), 1);
-    await page.waitForFunction(() => [...document.querySelectorAll(".app-info img")].every((img) => img.complete && img.naturalWidth > 0));
-    await shot("apps-spotify");
-
-    await page.goto(`${appUrl}/app/settings/apps/withings`, { waitUntil: "networkidle" });
-    const withingsPage = page.getByRole("region", { name: "Withings" });
-    await expect(withingsPage.getByRole("heading", { name: "Set up Withings" }));
-    assert.equal(await withingsPage.locator(".app-meta").textContent(), "Withings · Health");
-    await page.waitForFunction(() => [...document.querySelectorAll(".app-info img")].every((img) => img.complete && img.naturalWidth > 0));
-    await shot("apps-withings");
-
-    // A device sign-in: the code to enter at OpenAI, until the person has.
-    await page.goto(`${appUrl}/app/settings/apps/chatgpt`, { waitUntil: "networkidle" });
-    const chatgpt = page.getByRole("region", { name: "ChatGPT" });
-    await chatgpt.getByRole("button", { name: "Add account" }).click();
-    await expect(chatgpt.getByLabel("Sign-in code").getByText("ABCD-1234"));
-    assert.equal(await chatgpt.getByRole("link", { name: "Open OpenAI" }).getAttribute("href"), "https://auth.openai.com/codex/device");
-    await shot("apps-chatgpt-code");
-    await page.waitForFunction(() => true, null, { timeout: 100 });
-    device.entered = true;
-    await expect(chatgpt.getByText("Added ada@example.com."));
-    assert.deepEqual(await chatgpt.locator(".connection-row strong").allTextContents(), ["ada@example.com"]);
-    assert.equal(await chatgpt.getByLabel("Sign-in code").count(), 0);
-    await shot("apps-chatgpt");
-
-    // A Mac app: its accounts are the Macs, with no Add account, and what to set up on a Mac.
-    await page.goto(`${appUrl}/app/settings/apps/onepassword`, { waitUntil: "networkidle" });
-    const onepassword = page.getByRole("region", { name: "1Password" });
-    await expect(onepassword.getByText("Your Macs are its accounts."));
-    assert.deepEqual(await onepassword.locator(".connection-row strong").allTextContents(), ["browser_fixture_mac"]);
-    assert.equal(await onepassword.getByRole("button", { name: "Add account" }).count(), 0);
-    assert.equal(await onepassword.getByRole("button", { name: /^Remove/ }).count(), 0);
-    await shot("apps-onepassword");
-
-    // Where sign-ins used to come back still works: on the app's page.
+    // Where sign-ins used to come back still redirects cleanly to Integrations.
     await page.goto(`${appUrl}/app/apps?signedIn=apps.gmail`, { waitUntil: "networkidle" });
-    await expect(page.getByRole("region", { name: "Gmail" }).getByText("Account added."));
-    assert.equal(new URL(page.url()).pathname, "/app/settings/apps/gmail");
+    await expect(page.getByRole("region", { name: "Integrations" }).getByText("Account updated."));
+    assert.equal(new URL(page.url()).pathname, "/app/settings/integrations");
     await page.getByRole("button", { name: "Close settings" }).click();
 
     await page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: "Settings" }).click();

@@ -30,9 +30,9 @@ import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, type HostModel
 import { constantTimeEqual } from "./crypto";
 import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
-import type { DeviceSignIn } from "../apps/builtin";
+import { APP_DEFINITIONS, type DeviceSignIn } from "../apps/builtin";
 import { googleClient } from "../apps/builtin/google";
-import type { AppLink, AppLinkRequest, AppMacSignIn, AppPhoneSignIn, AppPhoneSignInRequest, CallRecord, AccountApp, McpfsServersResponse, McpfsStatus } from "@axo/protocol";
+import type { AppLink, AppLinkRequest, AppMacSignIn, AppName, AppPhoneSignIn, AppPhoneSignInRequest, CallRecord, AccountApp, McpfsLegacyChecklist, McpfsLegacyItem, McpfsServersResponse, McpfsStatus } from "@axo/protocol";
 import type { LinkedDevice } from "@axo/apps";
 import { CallLog, type ChainCheck } from "../apps/call-log";
 import { McpfsConnection, type McpfsCallRequest, type McpfsOpenedFlow, type McpfsSearchQuery, type McpfsSearchResult } from "../mcpfs/connection";
@@ -809,8 +809,6 @@ export class AxoAccountManager extends DurableObject<Env> {
       fetcher: (input, init) => fetch(input, init),
       waitUntil: promise => this.ctx.waitUntil(promise),
       transaction: work => this.ctx.storage.transactionSync(work),
-      existingChatGPT: () => this.requireApps().apps.accounts("chatgpt").filter(a => a.state === "ready").map(a => a.account),
-      resolveChatGPT: account => this.requireApps().apps.resolveChatGPT(account),
     });
   }
 
@@ -856,6 +854,54 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   getMcpfs(): McpfsStatus {
     return this.requireMcpfs().status();
+  }
+
+  /** Read-only checklist of still-connected legacy built-in apps & third-party MCP servers (RFD0104 Phase 2). */
+  getLegacyAppsChecklist(): McpfsLegacyChecklist {
+    const sql = this.ctx.storage.sql;
+    const existingTables = new Set(
+      sql.exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('app_accounts', 'third_party_connections', 'mcpfs_connection')",
+      ).toArray().map((row) => row.name),
+    );
+    const items: McpfsLegacyItem[] = [];
+    if (existingTables.has("app_accounts")) {
+      const appRows = sql.exec<{ app: string; account: string; grant_sealed: string | null; last_error: string | null }>(
+        "SELECT app, account, grant_sealed, last_error FROM app_accounts ORDER BY app, created_at, account",
+      ).toArray();
+      for (const row of appRows) {
+        const definition = APP_DEFINITIONS[row.app as AppName];
+        items.push({
+          kind: "app",
+          service: `apps.${row.app}`,
+          title: definition?.title ?? row.app,
+          account: row.account,
+          url: null,
+          state: row.grant_sealed ? "ready" : "needsSignIn",
+          lastError: row.last_error,
+        });
+      }
+    }
+    if (existingTables.has("third_party_connections")) {
+      const serverRows = sql.exec<{ name: string; title: string | null; url: string; needs_sign_in: number; synced_at: number | null; last_error: string | null }>(
+        "SELECT name, title, url, needs_sign_in, synced_at, last_error FROM third_party_connections ORDER BY created_at, name",
+      ).toArray();
+      for (const row of serverRows) {
+        items.push({
+          kind: "thirdParty",
+          service: row.name,
+          title: row.title ?? row.name,
+          account: null,
+          url: row.url,
+          state: row.needs_sign_in ? "needsSignIn" : row.last_error && row.synced_at === null ? "error" : "ready",
+          lastError: row.last_error,
+        });
+      }
+    }
+    const dashboardUrl = existingTables.has("mcpfs_connection")
+      ? (sql.exec<{ dashboard_url: string }>("SELECT dashboard_url FROM mcpfs_connection WHERE singleton = 1").toArray()[0]?.dashboard_url ?? null)
+      : null;
+    return { items, dashboardUrl };
   }
 
   async connectMcpfs(url: string): Promise<{ status: McpfsStatus; signInUrl: string | null }> {

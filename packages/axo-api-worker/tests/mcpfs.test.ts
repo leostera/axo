@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
-import { mcpfsStatusSchema } from "@axo/protocol";
+import { cloudProvidersSnapshotSchema, mcpfsLegacyChecklistSchema, mcpfsStatusSchema } from "@axo/protocol";
 import { Keyring } from "../src/auth/keys";
 import { formatSessionToken, newSessionToken } from "../src/auth/session";
+import { FakeMcp } from "./fake-mcp";
+import { FakeOpenAI } from "./fake-openai";
 import { harness, signIn } from "./harness";
 import { CallLog } from "../src/apps/call-log";
 import { discover as discoverLegacyOAuth, register as registerLegacyOAuth } from "../src/apps/oauth";
@@ -749,6 +751,268 @@ test("real Worker + AxoAccountManager DO round-trips /api/v1/account/mcpfs/* wit
       headers: accountA.headers,
     })).json());
     assert.equal(disconnectedA.state, "disconnected");
+  } finally {
+    await h.close();
+  }
+});
+
+test("Phase 2A: AccountApps.cloudTools filters needsSignIn third-party tools, while cloud-tools keeps notify/assets/mcpfs/fleet direct under overflow", async () => {
+  const readyRemote = new FakeMcp();
+  readyRemote.requireAuth = false;
+  const staleRemote = new FakeMcp("stale.example.test");
+  staleRemote.requireAuth = false;
+  const sql = sqlStorage();
+  const keys = Keyring.legacy(SECRET);
+  const background: Promise<unknown>[] = [];
+  const apps = new AccountApps({
+    sql,
+    keys,
+    accountId: ACCOUNT,
+    loader: {} as never,
+    hosts: () => [{ hostId: HOST, hostGeneration: GENERATION, label: "Studio", linkedAt: 1 }],
+    presence: async () => ({ online: true, hostGeneration: GENERATION }),
+    callHost: async () => { throw new Error("No host calls expected"); },
+    google: { clientId: "google-id", clientSecret: "google-secret" },
+    fetcher: (async (input, init) => {
+      const request = new Request(input, init);
+      const res = (await readyRemote.handle(request)) ?? (await staleRemote.handle(request));
+      return res ?? new Response("not found", { status: 404 });
+    }) as typeof fetch,
+    waitUntil: (promise) => { background.push(promise); },
+    assets: { list: async () => ({ assets: [], next: null, usage: { bytes: 0, count: 0 } }) } as never,
+    notify: async () => ({ id: "n1", queued: true }),
+  });
+
+  await apps.thirdParty.add("ready_srv", readyRemote.url);
+  await apps.thirdParty.add("stale_srv", staleRemote.url);
+  // Simulate stale_srv token expiry: cached tools_json stays on disk, but needs_sign_in = 1.
+  sql.exec("UPDATE third_party_connections SET needs_sign_in = 1, last_error = 'token expired' WHERE name = 'stale_srv'");
+
+  const cloudTools = apps.cloudTools({ connectedOnly: true });
+  assert.ok(cloudTools.some((t) => t.service === "ready_srv"), "connected third-party server remains callable");
+  assert.equal(cloudTools.some((t) => t.service === "stale_srv"), false, "needsSignIn third-party tools are excluded");
+  assert.ok(cloudTools.some((t) => t.service === "notify" && t.name === "send"), "notify stays native");
+  assert.ok(cloudTools.some((t) => t.service === "assets" && t.name === "list"), "assets stay native");
+  assert.equal(cloudTools.some((t) => t.service === "apps.gmail"), false, "unsigned-in built-in apps are excluded when mcpfs is connected");
+
+  // Under >120 overflow with mcpfs connected, notify, assets, mcpfs_*, and Fleet tools stay direct;
+  // stale needsSignIn legacy tools are filtered out of apps_tools_search.
+  const overflowApps = [
+    ...cloudTools,
+    ...Array.from({ length: 140 }, (_, idx) => ({
+      service: "legacy_ready",
+      name: `tool_${idx}`,
+      title: `tool_${idx}`,
+      description: `Connected legacy tool ${idx}`,
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      call: `codemode.legacy_ready.tool_${idx}`,
+    })),
+    {
+      service: "apps.gmail",
+      name: "search_messages",
+      title: "search_messages",
+      description: "Search Gmail messages. Every call names its account. No account is signed in yet: a call returns a sign-in link to give the person.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      call: "codemode.apps.gmail.search_messages",
+    },
+  ];
+  const controller = new AbortController();
+  const manager = {
+    clientHosts: async () => [{ hostId: HOST, hostGeneration: GENERATION, label: "Studio", hostKind: "macos" }],
+    listCloudMcpfsServers: async () => ({
+      connected: true,
+      endpointUrl: "https://leostera.mcpfs.xyz/mcp",
+      dashboardUrl: "https://leostera.mcpfs.xyz/mcp_servers",
+      state: "ready",
+      servers: [{ name: "linear", state: "ready", toolCount: 10 }],
+      syncedAt: new Date().toISOString(),
+      lastError: null,
+    }),
+    searchCloudMcpfsTools: async () => ({ tools: [], total: 0 }),
+    callCloudMcpfsTool: async () => ({ ok: true }),
+    cancelCloudMcpfsTool: async () => undefined,
+    listCloudAppTools: async () => overflowApps,
+    callCloudAppTool: async (input: { service: string; tool: string }) => ({ service: input.service, tool: input.tool }),
+    cancelCloudAppTool: async () => undefined,
+    supervisionsUpsert: async () => ({}),
+    supervisionsRemove: async () => ({ removed: false }),
+    supervisionsList: async () => [],
+    coordinatorProject: async () => null,
+  };
+  const tools = await createCloudTools({
+    accountId: ACCOUNT,
+    hostId: HOST,
+    sessionId: SESSION,
+    env: {} as Env,
+    exports: {
+      AxoAccountDirectory: { getByName: () => manager },
+      AxoHostDO: { getByName: () => ({ presence: async () => ({ online: true, hostGeneration: GENERATION }) }) },
+      AxoAssetsDO: { getByName: () => ({ list: async () => ({ assets: [], next: null, usage: { bytes: 0, count: 0 } }), head: async () => null }) },
+    },
+    signal: controller.signal,
+  });
+
+  const advertisedNames = new Set(tools.definitions.map((d) => d.name));
+  assert.ok(advertisedNames.has("mcpfs_servers"));
+  assert.ok(advertisedNames.has("mcpfs_search"));
+  assert.ok(advertisedNames.has("mcpfs_call"));
+  assert.ok(advertisedNames.has("app_notify_send"), "notify_send stays direct even under discovery overflow");
+  assert.ok(advertisedNames.has("app_assets_list"), "assets tools stay direct even under discovery overflow");
+  assert.ok(advertisedNames.has("hosts_list"), "Fleet tools stay direct");
+  assert.ok(advertisedNames.has("apps_tools_search"));
+  const searchDef = tools.definitions.find((d) => d.name === "apps_tools_search")!;
+  assert.match(searchDef.description, /prefer mcpfs_servers/i);
+
+  const staleSearch = JSON.parse(await tools.call("apps_tools_search", { query: "gmail" })) as { tools: unknown[]; total: number };
+  assert.equal(staleSearch.total, 0, "stale needsSignIn legacy tools are excluded from apps_tools_search");
+  const readySearch = JSON.parse(await tools.call("apps_tools_search", { query: "ready_srv" })) as { tools: Array<{ name: string }>; total: number };
+  assert.ok(readySearch.total > 0, "connected legacy third-party tools remain discoverable during Phase 2");
+  await Promise.allSettled(background);
+});
+
+test("Phase 2A real Worker + DO E2E: legacy migration checklist API, activity aliases, and lossless ChatGPT migration survive apps.chatgpt removal", async () => {
+  const mcpfsServer = new FakeMcpfsServer("leostera.mcpfs.xyz");
+  const legacyMcp = new FakeMcp("legacy-mcp.example.test");
+  legacyMcp.requireAuth = false;
+  const openai = new FakeOpenAI();
+
+  const h = await harness({
+    outbound: async (request) => {
+      const req = request as unknown as Request;
+      const answer = (await mcpfsServer.handle(req))
+        ?? (await legacyMcp.handle(req))
+        ?? (await openai.handle(req));
+      if (answer) return answer as never;
+      return undefined as never;
+    },
+  });
+
+  try {
+    const accountA = await signIn(h, "phase2a-a");
+    const accountB = await signIn(h, "phase2a-b");
+
+    // 1. Clean account has empty legacy checklist & unauthenticated calls are rejected.
+    assert.equal((await fetch(new URL("api/v1/account/mcpfs/legacy", h.url))).status, 401);
+    const emptyChecklist = mcpfsLegacyChecklistSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/legacy", h.url), { headers: accountA.headers })).json(),
+    );
+    assert.deepEqual(emptyChecklist, { items: [], dashboardUrl: null });
+
+    // 2. Connect a legacy third-party MCP server AND complete a legacy apps.chatgpt device login.
+    const addLegacyRes = await fetch(new URL("api/v1/account/apps", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Legacy Docs", url: legacyMcp.url }),
+    });
+    assert.equal(addLegacyRes.status, 200);
+
+    const startDeviceRes = await fetch(new URL("api/v1/account/apps/apps.chatgpt/device", h.url), {
+      method: "POST",
+      headers: accountA.headers,
+    });
+    assert.equal(startDeviceRes.status, 200);
+    const deviceFlow = (await startDeviceRes.json()) as { flow: string; userCode: string };
+    openai.approve(deviceFlow.userCode, "migrated@example.com", "acct-migrated");
+    const pollDeviceRes = await fetch(new URL("api/v1/account/apps/apps.chatgpt/device/poll", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ flow: deviceFlow.flow }),
+    });
+    assert.equal(pollDeviceRes.status, 200);
+    assert.deepEqual(await pollDeviceRes.json(), { state: "done", account: "migrated@example.com" });
+
+    // 3. /api/v1/account/mcpfs/legacy lists both the built-in ChatGPT account and Legacy Docs (read-only, zero secrets), isolated from Account B.
+    const checklistA = mcpfsLegacyChecklistSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/legacy", h.url), { headers: accountA.headers })).json(),
+    );
+    assert.equal(checklistA.items.length, 2);
+    assert.equal(openai.leaks(JSON.stringify(checklistA)), false);
+    const legacyApp = checklistA.items.find((i) => i.kind === "app")!;
+    assert.equal(legacyApp.service, "apps.chatgpt");
+    assert.equal(legacyApp.title, "ChatGPT");
+    assert.equal(legacyApp.account, "migrated@example.com");
+    assert.equal(legacyApp.state, "ready");
+    const legacyServer = checklistA.items.find((i) => i.kind === "thirdParty")!;
+    assert.equal(legacyServer.service, "legacy_docs");
+    assert.equal(legacyServer.title, "Legacy Docs");
+    assert.equal(legacyServer.url, legacyMcp.url);
+    assert.equal(legacyServer.state, "ready");
+
+    const checklistB = mcpfsLegacyChecklistSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/legacy", h.url), { headers: accountB.headers })).json(),
+    );
+    assert.deepEqual(checklistB.items, []);
+
+    // 4. Providers endpoint losslessly migrates apps.chatgpt -> owned deviceCode credential in cloud_provider_accounts.
+    const providersFirst = cloudProvidersSnapshotSchema.parse(
+      await (await fetch(new URL("api/v1/account/providers", h.url), {
+        method: "POST",
+        headers: { ...accountA.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ op: "get" }),
+      })).json(),
+    );
+    const openaiProvider = providersFirst.providers.find((p) => p.id === "openai")!;
+    assert.equal(openaiProvider.connected, true);
+    assert.equal(openaiProvider.accounts.length, 1);
+    const migratedAccount = openaiProvider.accounts[0]!;
+    assert.equal(migratedAccount.authKind, "deviceCode");
+    assert.equal(migratedAccount.label, "migrated@example.com");
+    assert.equal(openai.leaks(JSON.stringify(providersFirst)), false);
+
+    // 5. Connect mcpfs on Account A so /legacy includes dashboardUrl.
+    const connectRes = await fetch(new URL("api/v1/account/mcpfs/connect", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "https://leostera.mcpfs.xyz" }),
+    });
+    assert.equal(connectRes.status, 200);
+    const checklistWithDashboard = mcpfsLegacyChecklistSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/legacy", h.url), { headers: accountA.headers })).json(),
+    );
+    assert.equal(checklistWithDashboard.dashboardUrl, "https://leostera.mcpfs.xyz/mcp_servers");
+
+    // 6. Remove both legacy items (apps.chatgpt AND legacy_docs) via POST /api/v1/account/apps/:service/remove.
+    const removeAppRes = await fetch(new URL("api/v1/account/apps/apps.chatgpt/remove", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ account: "migrated@example.com" }),
+    });
+    assert.equal(removeAppRes.status, 200);
+    const removeServerRes = await fetch(new URL("api/v1/account/apps/legacy_docs/remove", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(removeServerRes.status, 200);
+
+    const afterRemove = mcpfsLegacyChecklistSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/legacy", h.url), { headers: accountA.headers })).json(),
+    );
+    assert.deepEqual(afterRemove.items, []);
+
+    // 7. After removing apps.chatgpt from app_accounts, CloudProviders still owns the migrated OpenAI credential (idempotent & live!).
+    const providersAfterRemoval = cloudProvidersSnapshotSchema.parse(
+      await (await fetch(new URL("api/v1/account/providers", h.url), {
+        method: "POST",
+        headers: { ...accountA.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ op: "get" }),
+      })).json(),
+    );
+    const openaiAfter = providersAfterRemoval.providers.find((p) => p.id === "openai")!;
+    assert.equal(openaiAfter.connected, true);
+    assert.equal(openaiAfter.accounts.length, 1);
+    assert.equal(openaiAfter.accounts[0]!.accountId, migratedAccount.accountId, "exact provider UUID preserved across removal & re-runs");
+    assert.equal(openaiAfter.accounts[0]!.authKind, "deviceCode");
+
+    // 8. Activity & integrity aliases (/api/v1/account/activity*) work end-to-end.
+    const activityRes = await fetch(new URL("api/v1/account/activity", h.url), { headers: accountA.headers });
+    assert.equal(activityRes.status, 200);
+    const activityJson = (await activityRes.json()) as { records: unknown[] };
+    assert.ok(Array.isArray(activityJson.records));
+    const integrityRes = await fetch(new URL("api/v1/account/activity/integrity", h.url), { headers: accountA.headers });
+    assert.equal(integrityRes.status, 200);
+    const integrityJson = (await integrityRes.json()) as { verified: boolean; events: number };
+    assert.equal(integrityJson.verified, true);
   } finally {
     await h.close();
   }

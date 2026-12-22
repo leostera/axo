@@ -417,13 +417,12 @@ test("Routing keeps custom editors attached to models when accounts match and pr
 
 test("Account cooldowns expire live and disconnected credentials can be tested again", browserOptions, async () => {
   await fixture(async ({ app, page, state }) => {
-    const account = state.addAccount("openai", "Retry account", "appOAuth"); account.connected = false;
+    const account = state.addAccount("openai", "Retry account", "deviceCode"); account.connected = false;
     state.snapshot.cooldowns = [{ targetKey: `openai:${account.accountId}:openai-model`, reason: "Rate limited", failedAt: Date.now(), expiresAt: Date.now() + 3000 }];
     await page.goto(app.appUrl + providersPath, { waitUntil: "networkidle" });
     await openProvider(page, "OpenAI");
     const row = accountGroup(page, "Retry account");
     await row.getByText(/^Cooling down/).waitFor();
-    await row.getByText(/Your ChatGPT App stays connected/).waitFor();
     await row.getByText(/^Cooling down/).waitFor({ state: "detached" });
     await page.getByRole("region", { name: "Model cooldowns", exact: true }).waitFor({ state: "detached" });
     assert.equal(await row.getByRole("button", { name: "Test", exact: true }).isEnabled(), true);
@@ -433,7 +432,7 @@ test("Account cooldowns expire live and disconnected credentials can be tested a
     let confirmation;
     page.once("dialog", dialog => { confirmation = dialog.message(); return dialog.dismiss(); });
     await row.getByRole("button", { name: "Remove Retry account", exact: true }).click();
-    assert.match(confirmation, /ChatGPT App stays connected in Settings → Apps/);
+    assert.match(confirmation, /Its saved credential will be removed/);
     assert.equal(state.snapshot.providers.find(item => item.id === "openai").accounts.length, 1);
   });
 });

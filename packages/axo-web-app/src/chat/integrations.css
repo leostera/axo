@@ -311,6 +311,102 @@
   line-height: 1.5;
 }
 
+.integrations-legacy {
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.integrations-legacy-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.integrations-legacy-summary::-webkit-details-marker {
+  display: none;
+}
+
+.integrations-legacy-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  min-width: 0;
+}
+
+.integrations-legacy-heading svg {
+  transition: transform 0.15s ease;
+  flex: none;
+  color: var(--secondary);
+}
+
+.integrations-legacy[open] .integrations-legacy-heading svg {
+  transform: rotate(90deg);
+}
+
+.integrations-legacy-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.integrations-pill.deprecated {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--orange) 40%, var(--separator));
+  background: color-mix(in srgb, var(--orange) 12%, transparent);
+}
+
+.integrations-legacy-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--separator);
+  padding-top: 12px;
+}
+
+.integrations-legacy-remove {
+  min-height: 28px;
+  height: auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.integrations-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--separator);
+  border-radius: 12px;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.integrations-footer strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.integrations-footer .bordered-button {
+  flex: none;
+  white-space: nowrap;
+}
+
 @media (min-width: 900px) {
   .integrations-input-row input { font-size: 13.5px; }
 }
@@ -324,4 +420,14 @@
     gap: 8px;
   }
   .integrations-server-tags { justify-content: flex-start; }
+  .integrations-legacy-summary {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .integrations-legacy-badges { justify-content: flex-start; }
+  .integrations-footer {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }

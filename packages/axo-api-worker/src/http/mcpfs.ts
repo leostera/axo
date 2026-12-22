@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { mcpfsConnectRequestSchema, type McpfsServersResponse, type McpfsStatus } from "@axo/protocol";
+import { mcpfsConnectRequestSchema, type McpfsLegacyChecklist, type McpfsServersResponse, type McpfsStatus } from "@axo/protocol";
 import { json, requireAccount, type AuthExports } from "../auth/account-access";
 import { parseAuthConfiguration, type AuthEnvironment } from "../auth/config";
 import { clearCookie, cookieValue, setCookie } from "../auth/session";
@@ -18,6 +18,7 @@ const PRIVATE_HEADERS = { "Cache-Control": "private, no-store", Pragma: "no-cach
 
 type McpfsStub = {
   getMcpfs(): Promise<McpfsStatus>;
+  getLegacyAppsChecklist(): Promise<McpfsLegacyChecklist>;
   listCloudMcpfsServers(): Promise<McpfsServersResponse>;
   connectMcpfs(url: string): Promise<{ status: McpfsStatus; signInUrl: string | null }>;
   reconnectMcpfs(): Promise<{ status: McpfsStatus; signInUrl: string }>;
@@ -27,7 +28,7 @@ type McpfsStub = {
   completeMcpfsFlow(nonce: string, code: string): Promise<{ ok: true } | { error: string }>;
 };
 
-export type McpfsRoute = "status" | "servers" | "connect" | "reconnect" | "sync" | "disconnect";
+export type McpfsRoute = "status" | "servers" | "legacy" | "connect" | "reconnect" | "sync" | "disconnect";
 
 function accountStub(ctx: ExecutionContext, accountId: string): McpfsStub {
   return ctx.exports.AxoAccountDirectory.getByName(accountId) as unknown as McpfsStub;
@@ -40,7 +41,7 @@ export async function serveMcpfs(
   ctx: ExecutionContext,
   route: McpfsRoute,
 ): Promise<Response> {
-  const isRead = route === "status" || route === "servers";
+  const isRead = route === "status" || route === "servers" || route === "legacy";
   const expectedMethod = isRead ? "GET" : "POST";
   if (request.method !== expectedMethod) {
     return json({ error: "Method not allowed" }, 405, { Allow: expectedMethod });
@@ -55,6 +56,8 @@ export async function serveMcpfs(
         return json(plain(await stub.getMcpfs()));
       case "servers":
         return json(plain(await stub.listCloudMcpfsServers()));
+      case "legacy":
+        return json(plain(await stub.getLegacyAppsChecklist()));
       case "connect": {
         const parsed = mcpfsConnectRequestSchema.safeParse(await request.json().catch(() => null));
         if (!parsed.success) {

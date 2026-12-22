@@ -10,6 +10,7 @@ export const CLOUD_TOOL_OUTPUT_BYTES = 64 * 1024;
 type Route =
   | { kind: "fleet"; name: string }
   | { kind: "mcpfs"; name: "mcpfs_servers" | "mcpfs_search" | "mcpfs_call" }
+  | { kind: "nativeAccount"; service: string; name: string }
   | { kind: "app"; service: string; name: string };
 export type CloudToolsOptions = {
   accountId: string;
@@ -81,15 +82,19 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     const identity = `${tool.service}\0${tool.name}`;
     if (seen.has(identity)) continue;
     seen.add(identity);
-    add(`app_${tool.service}_${tool.name}`, tool, { kind: "app", service: tool.service, name: tool.name });
+    const isNativeAccount = tool.service === "notify" || tool.service === "assets";
+    // When mcpfs is connected, keep discovery crisp by skipping stale unsigned-in legacy tools.
+    if (mcpfsConnected && !isNativeAccount && isNeedsSignInTool(tool)) continue;
+    add(`app_${tool.service}_${tool.name}`, tool, { kind: isNativeAccount ? "nativeAccount" : "app", service: tool.service, name: tool.name });
   }
 
   const appDefinitions = definitions.filter(definition => routes.get(definition.name)?.kind === "app");
   // Keep every route executable, but avoid sending a large account catalog as provider functions.
-  // First-class mcpfs tools stay directly advertised alongside Fleet tools.
-  const discovery = definitions.length > 120;
+  // Fleet, native account (notify/assets), and first-class mcpfs tools stay directly advertised.
+  const discovery = definitions.length > 120 && appDefinitions.length > 0;
+  const discoveryTools = mcpfsConnected ? LEGACY_APP_DISCOVERY_TOOLS : APP_DISCOVERY_TOOLS;
   const advertised = discovery
-    ? [...definitions.filter(definition => routes.get(definition.name)?.kind !== "app"), ...APP_DISCOVERY_TOOLS]
+    ? [...definitions.filter(definition => routes.get(definition.name)?.kind !== "app"), ...discoveryTools]
     : definitions;
 
   return {
@@ -261,6 +266,33 @@ async function dispatchMcpfsTool(
     }
   });
 }
+
+function isNeedsSignInTool(tool: ToolDefinition): boolean {
+  const description = typeof tool.description === "string" ? tool.description : "";
+  return /No account is (signed in|added) yet:/i.test(description) || /\bneeds sign-in\b/i.test(description);
+}
+
+const LEGACY_APP_DISCOVERY_TOOLS: CloudToolDefinition[] = [
+  {
+    name: "apps_tools_search",
+    description: "Find remaining connected legacy Axo app tools (prefer mcpfs_servers, mcpfs_search, and mcpfs_call for external integrations). Returns up to five opaque tool names, descriptions and complete input schemas, plus total and nextOffset for deterministic paging. Execute a selected name with apps_tools_call.",
+    inputSchema: {
+      type: "object", properties: {
+        query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 5 },
+        offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+      },
+      required: ["query"], additionalProperties: false,
+    },
+  },
+  {
+    name: "apps_tools_call",
+    description: "Execute a remaining legacy app tool selected by apps_tools_search. Prefer mcpfs_call for external MCP servers connected in mcpfs. Pass the opaque name and a JSON object string matching its input schema as argumentsJson.",
+    inputSchema: {
+      type: "object", properties: { name: { type: "string", minLength: 1, maxLength: 64 }, argumentsJson: { type: "string" } },
+      required: ["name", "argumentsJson"], additionalProperties: false,
+    },
+  },
+];
 
 const APP_DISCOVERY_TOOLS: CloudToolDefinition[] = [
   {

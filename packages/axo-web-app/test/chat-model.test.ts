@@ -706,22 +706,23 @@ test("chat URLs name the open chat on its Mac, and unknown URLs start a new chat
   assert.equal(routePath("/app", null, null), "/app");
 });
 
-test("settings pages have their own URLs: Apps, each app, MCP servers and activity", () => {
-  const pages: Array<[string, SettingsRoute]> = [
+test("settings pages have their own URLs: Providers, Integrations, Activity, and backwards-compatible /settings/apps* redirects", () => {
+  const canonical: Array<[string, SettingsRoute]> = [
     ["/app/settings/providers", { kind: "providers" }],
-    ["/app/settings/apps", { kind: "apps" }],
-    ["/app/settings/apps/gmail", { kind: "app", app: "gmail" }],
-    ["/app/settings/apps/mcp", { kind: "servers" }],
-    ["/app/settings/apps/activity", { kind: "activity" }],
+    ["/app/settings/integrations", { kind: "integrations" }],
+    ["/app/settings/integrations/activity", { kind: "activity" }],
   ];
-  for (const [path, route] of pages) {
+  for (const [path, route] of canonical) {
     assert.deepEqual(parseSettingsRoute("/app", path), route, path);
     assert.deepEqual(parseSettingsRoute("/app", `${path}/`), route, `${path}/`);
     assert.equal(settingsPath("/app", route), path);
     assert.deepEqual(parseRoute("/app", path), { kind: "new" }, "a settings page is not a chat");
   }
-  assert.deepEqual(parseSettingsRoute("/app", "/app/apps"), { kind: "apps" }, "where sign-ins used to come back");
-  assert.deepEqual(parseSettingsRoute("/app", "/app/settings"), { kind: "apps" });
+  assert.deepEqual(parseSettingsRoute("/app", "/app/settings/apps/activity"), { kind: "activity" });
+  for (const legacy of ["/app/settings", "/app/settings/apps", "/app/apps", "/app/settings/apps/gmail", "/app/settings/apps/mcp", "/app/settings/apps/mcp/strava"]) {
+    assert.deepEqual(parseSettingsRoute("/app", legacy), { kind: "integrations", legacyApps: true }, legacy);
+    assert.deepEqual(parseSettingsRoute("/app", `${legacy}/`), { kind: "integrations", legacyApps: true }, `${legacy}/`);
+  }
   for (const path of ["/app", `/app/${hostId}/${sid(1)}`, "/app/settings/apps/Gmail", "/app/settings/apps/gmail/more", "/elsewhere/settings/apps"]) {
     assert.equal(parseSettingsRoute("/app", path), null, path);
   }

@@ -114,9 +114,8 @@ type Deps = {
   sql: SqlStorage; keys: SealedStorage; accountId: string; fetcher: typeof fetch;
   now?: () => number; waitUntil(promise: Promise<unknown>): void;
   transaction?<T>(work: () => T): T;
-  existingChatGPT?: () => string | string[] | null;
-  resolveChatGPT?: (account: string) => Promise<OpenAIGrant | null>;
 };
+export type ChatGPTMigrationResult = { migrated: number; imported: number; cleared: number };
 /** Secrets only cross this boundary to trusted Worker code, never to HTTP or client RPC. */
 export type { ResolvedCloudProvider } from "./cloud-contracts/types";
 import type { ResolvedCloudProvider } from "./cloud-contracts/types";
@@ -125,6 +124,8 @@ export class CloudProviders {
   private readonly refreshing = new Map<string, Promise<{ credential: Credential; sealed: string } | null>>();
   private readonly catalogs = new Map<string, CatalogCache>();
   private readonly legacyAppOptOut: boolean;
+  private chatgptMigrated = false;
+  private migrating: Promise<ChatGPTMigrationResult> | null = null;
 
   constructor(private readonly deps: Deps) {
     // Migration preserves legacy ciphertext and sealing purposes; explicit removal erases both copies.
@@ -142,7 +143,8 @@ export class CloudProviders {
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, default_model_json TEXT)`);
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_provider_settings (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1), selection_json TEXT, policy_json TEXT NOT NULL,
-      pending_default_json TEXT, policy_configured INTEGER NOT NULL DEFAULT 0, legacy_app_optout INTEGER NOT NULL DEFAULT 0)`);
+      pending_default_json TEXT, policy_configured INTEGER NOT NULL DEFAULT 0, legacy_app_optout INTEGER NOT NULL DEFAULT 0,
+      chatgpt_app_migrated INTEGER NOT NULL DEFAULT 0)`);
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_provider_cooldowns (
       target_key TEXT PRIMARY KEY, provider TEXT NOT NULL, account_id TEXT NOT NULL, model TEXT NOT NULL, cooldown_json TEXT NOT NULL)`);
     const legacyAppOptOut = deps.sql.exec<{ sealed: string | null }>("SELECT sealed FROM cloud_providers WHERE id = 'openai'").toArray().some(row => row.sealed === null);
@@ -153,6 +155,7 @@ export class CloudProviders {
     }
     if (!settingsColumns.has("pending_default_json")) deps.sql.exec("ALTER TABLE cloud_provider_settings ADD COLUMN pending_default_json TEXT");
     if (!settingsColumns.has("policy_configured")) deps.sql.exec("ALTER TABLE cloud_provider_settings ADD COLUMN policy_configured INTEGER NOT NULL DEFAULT 0");
+    if (!settingsColumns.has("chatgpt_app_migrated")) deps.sql.exec("ALTER TABLE cloud_provider_settings ADD COLUMN chatgpt_app_migrated INTEGER NOT NULL DEFAULT 0");
     const columns = new Set(deps.sql.exec<{ name: string }>("PRAGMA table_info(cloud_provider_flows)").toArray().map(c => c.name));
     for (const column of ["account_id", "seal_purpose"]) {
       if (!columns.has(column)) deps.sql.exec(`ALTER TABLE cloud_provider_flows ADD COLUMN ${column} TEXT`);
@@ -215,39 +218,158 @@ export class CloudProviders {
     }
   }
 
-  private createRow(provider: CloudProviderId, label: string | undefined, authKind: string, sourceKey?: string, appAccount?: string) {
+  private createRow(provider: CloudProviderId, label: string | undefined, authKind: string, sourceKey?: string) {
     if (this.rows(provider).filter(r => r.active || this.hasFlow(r.id)).length >= 64) throw new CloudProviderRefused("Too many accounts for this provider");
     const id = crypto.randomUUID();
     const now = this.now();
     this.deps.sql.exec(`INSERT INTO cloud_provider_accounts
       (id, provider, label, custom_label, auth_kind, source_key, app_account, seal_purpose, active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, provider, label ?? appAccount ?? this.definition(provider).label,
-      label ? 1 : 0, authKind, sourceKey ?? null, appAccount ?? null,
-      sourceKey === `legacy:${provider}` ? this.legacyPurpose(provider) : `axo-cloud-provider-v2\0${this.deps.accountId}\0${provider}\0${id}`, appAccount ? 1 : 0, now, now);
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`, id, provider, label ?? this.definition(provider).label,
+      label ? 1 : 0, authKind, sourceKey ?? null,
+      sourceKey === `legacy:${provider}` ? this.legacyPurpose(provider) : `axo-cloud-provider-v2\0${this.deps.accountId}\0${provider}\0${id}`, now, now);
     return this.row(id)!;
   }
-  private appAccounts() {
-    const value = this.deps.existingChatGPT?.();
-    return [...new Set(Array.isArray(value) ? value : value ? [value] : [])];
+
+  private async unsealLegacyAppChatGPT(sealed: string): Promise<Extract<Credential, { kind: "openai" }> | null> {
+    const value = await this.deps.keys.unseal(`apps-grant\0${this.deps.accountId}`, sealed, 65_536);
+    const parsed = credentialSchema.safeParse(value);
+    return parsed.success && parsed.data.kind === "openai" ? parsed.data : null;
   }
-  private syncAccounts() {
-    // Import legacy state once at construction, not on every resolver call.
-    // A legacy null OpenAI row was an intentional provider-level App opt-out.
-    if (!this.legacyAppOptOut) for (const account of this.appAccounts()) {
-      if (!this.rows("openai").some(r => r.source_key === `app:chatgpt:${account}`)) {
-        this.createRow("openai", undefined, "appOAuth", `app:chatgpt:${account}`, account);
+
+  /**
+   * Lossless, idempotent pre-Phase-3 migration (RFD0104): copies any live `apps.chatgpt` grant
+   * out of `app_accounts` into an owned `deviceCode` credential sealed under `cloud_provider_accounts`,
+   * preserving UUIDs, routing chains, cooldowns, and defaults so retiring `app_accounts` never
+   * breaks OpenAI Codex / Cloud Ask Axo.
+   */
+  async migrateChatGPTApps(): Promise<ChatGPTMigrationResult> {
+    if (this.migrating) return this.migrating;
+    const work = this.runChatGPTMigration().finally(() => {
+      if (this.migrating === work) this.migrating = null;
+    });
+    this.migrating = work;
+    return work;
+  }
+
+  private async ensureMigrated(): Promise<void> {
+    if (this.chatgptMigrated) return;
+    await this.migrateChatGPTApps();
+  }
+
+  private async runChatGPTMigration(): Promise<ChatGPTMigrationResult> {
+    const settings = this.settings();
+    const pendingAppRows = this.deps.sql.exec<Row>(
+      "SELECT * FROM cloud_provider_accounts WHERE provider = 'openai' AND (app_account IS NOT NULL OR auth_kind = 'appOAuth') ORDER BY created_at, rowid",
+    ).toArray();
+    if (settings.chatgpt_app_migrated && pendingAppRows.length === 0) {
+      this.chatgptMigrated = true;
+      return { migrated: 0, imported: 0, cleared: 0 };
+    }
+
+    const hasAppAccounts = this.deps.sql.exec(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_accounts'",
+    ).toArray().length > 0;
+    const appGrants = new Map<string, string>();
+    if (hasAppAccounts) {
+      const legacyRows = this.deps.sql.exec<{ account: string; grant_sealed: string }>(
+        "SELECT account, grant_sealed FROM app_accounts WHERE app = 'chatgpt' AND grant_sealed IS NOT NULL ORDER BY created_at, account",
+      ).toArray();
+      for (const legacy of legacyRows) appGrants.set(legacy.account.toLowerCase(), legacy.grant_sealed);
+    }
+
+    let migrated = 0;
+    let imported = 0;
+    let cleared = 0;
+
+    // Step 1: Migrate existing cloud_provider_accounts rows that previously borrowed apps.chatgpt.
+    for (const row of pendingAppRows) {
+      if (!row.active) {
+        this.deps.sql.exec(
+          "UPDATE cloud_provider_accounts SET app_account = NULL, auth_kind = 'deviceCode' WHERE id = ? AND active = 0",
+          row.id,
+        );
+        continue;
+      }
+      if (row.sealed) {
+        this.deps.sql.exec(
+          "UPDATE cloud_provider_accounts SET app_account = NULL, auth_kind = 'deviceCode', updated_at = ? WHERE id = ? AND active = 1 AND generation = ?",
+          this.now(), row.id, row.generation,
+        );
+        continue;
+      }
+      const appAccount = (row.app_account
+        ?? (row.source_key?.startsWith("app:chatgpt:") ? row.source_key.slice("app:chatgpt:".length) : null))?.toLowerCase() ?? null;
+      const legacySealed = appAccount ? appGrants.get(appAccount) : undefined;
+      const credential = legacySealed ? await this.unsealLegacyAppChatGPT(legacySealed) : null;
+      if (credential) {
+        const sealed = await this.deps.keys.seal(row.seal_purpose, credential);
+        const changed = this.deps.sql.exec(
+          `UPDATE cloud_provider_accounts
+           SET sealed = ?, auth_kind = 'deviceCode', app_account = NULL, updated_at = ?
+           WHERE id = ? AND active = 1 AND sealed IS NULL AND generation = ?`,
+          sealed, this.now(), row.id, row.generation,
+        ).rowsWritten;
+        if (changed) {
+          this.catalogs.delete(row.id);
+          migrated++;
+        }
+      } else {
+        const changed = this.deps.sql.exec(
+          `UPDATE cloud_provider_accounts
+           SET app_account = NULL, auth_kind = 'deviceCode', updated_at = ?
+           WHERE id = ? AND sealed IS NULL AND generation = ?`,
+          this.now(), row.id, row.generation,
+        ).rowsWritten;
+        if (changed) {
+          this.catalogs.delete(row.id);
+          cleared++;
+        }
       }
     }
-    const pending = this.parse(defaultCloudModelSchema, this.settings().pending_default_json);
-    if (pending && !this.selection()) {
-      // Legacy provider-only App selection used the oldest ready App account.
-      const account = this.rows(pending.provider).find(row => row.active && !!row.app_account && this.appAccounts().includes(row.app_account));
-      if (account) {
-        const { provider: _, ...model } = pending;
-        this.deps.sql.exec("UPDATE cloud_provider_accounts SET default_model_json = COALESCE(default_model_json, ?) WHERE id = ?", JSON.stringify(model), account.id);
-        this.persistSelection({ mode: "pinned", ...pending, accountId: account.id });
+
+    // Step 2: One-time lossless import of any live apps.chatgpt rows not yet materialized in cloud_provider_accounts.
+    if (!this.legacyAppOptOut && !settings.chatgpt_app_migrated) {
+      const existingSourceKeys = new Set(
+        this.rows("openai").map(r => r.source_key).filter((key): key is string => Boolean(key)),
+      );
+      for (const [account, legacySealed] of appGrants) {
+        const sourceKey = `app:chatgpt:${account}`;
+        if (existingSourceKeys.has(sourceKey)) continue;
+        if (this.rows("openai").filter(r => r.active || this.hasFlow(r.id)).length >= 64) break;
+        const credential = await this.unsealLegacyAppChatGPT(legacySealed);
+        if (!credential) continue;
+        const id = crypto.randomUUID();
+        const now = this.now();
+        const sealPurpose = `axo-cloud-provider-v2\0${this.deps.accountId}\0openai\0${id}`;
+        const sealed = await this.deps.keys.seal(sealPurpose, credential);
+        const inserted = this.deps.sql.exec(
+          `INSERT OR IGNORE INTO cloud_provider_accounts
+           (id, provider, generation, sealed, seal_purpose, label, custom_label, auth_kind, source_key, app_account, active, created_at, updated_at)
+           VALUES (?, 'openai', 0, ?, ?, ?, 0, 'deviceCode', ?, NULL, 1, ?, ?)`,
+          id, sealed, sealPurpose, account, sourceKey, now, now,
+        ).rowsWritten;
+        if (inserted) {
+          existingSourceKeys.add(sourceKey);
+          imported++;
+        }
+      }
+
+      const pending = this.parse(defaultCloudModelSchema, this.settings().pending_default_json);
+      if (pending && !this.selection()) {
+        const account = this.rows(pending.provider).find(row => row.active && !!row.sealed && !!row.source_key?.startsWith("app:chatgpt:"));
+        if (account) {
+          const { provider: _, ...model } = pending;
+          this.deps.sql.exec("UPDATE cloud_provider_accounts SET default_model_json = COALESCE(default_model_json, ?) WHERE id = ?", JSON.stringify(model), account.id);
+          this.persistSelection({ mode: "pinned", ...pending, accountId: account.id });
+        } else {
+          this.deps.sql.exec("UPDATE cloud_provider_settings SET pending_default_json = NULL WHERE singleton = 1");
+        }
       }
     }
+
+    this.deps.sql.exec("UPDATE cloud_provider_settings SET chatgpt_app_migrated = 1 WHERE singleton = 1");
+    this.chatgptMigrated = true;
+    return { migrated, imported, cleared };
   }
   private hasFlow(accountId: string) {
     return !!this.deps.sql.exec("SELECT id FROM cloud_provider_flows WHERE account_id = ? AND expires_at > ? LIMIT 1", accountId, this.now()).toArray().length;
@@ -283,13 +405,13 @@ export class CloudProviders {
     return parsed.data;
   }
   private settings() {
-    return this.deps.sql.exec<{ selection_json: string | null; policy_json: string; pending_default_json: string | null; policy_configured: number; legacy_app_optout: number }>("SELECT * FROM cloud_provider_settings WHERE singleton = 1").one();
+    return this.deps.sql.exec<{ selection_json: string | null; policy_json: string; pending_default_json: string | null; policy_configured: number; legacy_app_optout: number; chatgpt_app_migrated: number }>("SELECT * FROM cloud_provider_settings WHERE singleton = 1").one();
   }
   private selection() { return this.parse(cloudDefaultSelectionSchema, this.settings().selection_json); }
   private policy(): CloudFallbackPolicy {
     const settings = this.settings();
     const policy = this.parse(cloudFallbackPolicySchema, settings.policy_json) ?? { enabled: false, primary: null, fallbacks: [] };
-    if (!settings.policy_configured) policy.enabled = this.rows().some(row => row.active && (!!row.sealed || !!row.app_account && this.appAccounts().includes(row.app_account)));
+    if (!settings.policy_configured) policy.enabled = this.rows().some(row => row.active && !!row.sealed);
     return policy;
   }
   private persistSelection(selection: CloudDefaultSelection | null) {
@@ -310,7 +432,7 @@ export class CloudProviders {
   }
 
   async snapshot(): Promise<CloudProvidersSnapshot> {
-    this.syncAccounts();
+    await this.ensureMigrated();
     // A single deadline bounds the entire account fan-out, including non-cooperative fetches.
     const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
     const rows = this.rows().filter(row => row.active);
@@ -368,12 +490,11 @@ export class CloudProviders {
       defaultModel: selection?.mode === "pinned" ? { provider: selection.provider, model: selection.model, ...(selection.thinking ? { thinking: selection.thinking } : {}) } : null };
   }
   private authKind(row: Row, credential?: Credential): CloudProviderAccount["authKind"] {
-    if (row.app_account) return "appOAuth";
     if (credential) return credential.kind === "apiKey" ? "apiKey" : credential.kind === "anthropic" ? "oauthCode" : "deviceCode";
     return row.auth_kind === "deviceCode" || row.auth_kind === "oauthCode" ? row.auth_kind : "apiKey";
   }
   private publicLabel(row: Row, credential?: Credential) {
-    if (row.custom_label || row.app_account) return row.label;
+    if (row.custom_label) return row.label;
     const label = credential?.kind === "openai" ? credential.email ?? credential.chatgptAccountId
       : credential && credential.kind !== "apiKey" ? credential.accountLabel : null;
     const parsed = cloudProviderAccountSchema.shape.label.safeParse(label);
@@ -386,15 +507,8 @@ export class CloudProviders {
     if (!resolved || !row || !row.active || before.generation !== row.generation) return null;
     return { resolved, row, identity: JSON.stringify([this.deps.accountId, row.id, row.generation, row.sealed, resolved.credential]) };
   }
-  private async catalogCurrent(connection: CatalogConnection, signal: AbortSignal): Promise<boolean> {
-    const { row, resolved } = connection;
-    if (!this.same(row)) return false;
-    if (!row.app_account) return true;
-    if (!this.appAccounts().includes(row.app_account)) return false;
-    try {
-      const latest = await catalogDeadline(Promise.resolve(this.deps.resolveChatGPT?.(row.app_account)), signal);
-      return this.same(row) && this.appAccounts().includes(row.app_account) && JSON.stringify(latest) === JSON.stringify(resolved.credential);
-    } catch { return false; }
+  private async catalogCurrent(connection: CatalogConnection, _signal: AbortSignal): Promise<boolean> {
+    return this.same(connection.row);
   }
   private async catalog(connection: CatalogConnection, signal: AbortSignal): Promise<CloudModel[]> {
     const id = connection.row.id;
@@ -423,7 +537,7 @@ export class CloudProviders {
   async request(input: CloudProviderRequest): Promise<CloudProviderResult> {
     const parsed = cloudProviderRequestSchema.safeParse(input);
     if (!parsed.success) throw new CloudProviderRefused("Invalid provider request");
-    this.syncAccounts();
+    await this.ensureMigrated();
     const request = parsed.data;
     switch (request.op) {
       case "get": return this.snapshot();
@@ -524,7 +638,7 @@ export class CloudProviders {
       const next = { ...policy, primary: policy.primary?.accountId === row.id ? null : policy.primary, fallbacks: policy.fallbacks.filter(t => t.accountId !== row.id) };
       this.deps.sql.exec("UPDATE cloud_provider_settings SET policy_json = ? WHERE singleton = 1", JSON.stringify(next));
     }
-    if (!row.app_account) this.deps.waitUntil((async () => {
+    this.deps.waitUntil((async () => {
       const credential = await this.open(row);
       if (credential?.kind === "openai") await revokeOpenAIGrant(credential, this.deps.fetcher);
     })().catch(() => undefined));
@@ -635,7 +749,7 @@ export class CloudProviders {
 
   /** Worker-only. An explicit account mismatch is never reinterpreted as a provider default. */
   async resolve(provider?: CloudProviderId, accountId?: string): Promise<ResolvedCloudProvider | null> {
-    this.syncAccounts();
+    await this.ensureMigrated();
     if (provider !== undefined && !cloudProviderIdSchema.safeParse(provider).success) return null;
     let row: Row | undefined;
     if (accountId !== undefined) {
@@ -649,20 +763,13 @@ export class CloudProviders {
       row = this.account(id, selection?.mode === "pinned" && selection.provider === id ? selection.accountId : undefined);
     }
     if (!row?.active || !this.owns(row)) return null;
-    let credential: Credential | null;
-    if (row.app_account) {
-      if (!this.appAccounts().includes(row.app_account)) return null;
-      credential = await this.deps.resolveChatGPT?.(row.app_account) ?? null;
-      if (!credential || !this.same(row) || !this.appAccounts().includes(row.app_account)) return null;
-    } else {
-      credential = await this.open(row);
-      if (!credential || !this.same(row)) return null;
-      if (credential.kind !== "apiKey" && credential.expiresAt !== null && credential.expiresAt - this.now() < MARGIN_MS) {
-        const refreshed = await this.refresh(row, credential);
-        const current = this.row(row.id);
-        if (!refreshed || !current?.active || current.generation !== row.generation || current.sealed !== refreshed.sealed) return null;
-        credential = refreshed.credential;
-      }
+    let credential = await this.open(row);
+    if (!credential || !this.same(row)) return null;
+    if (credential.kind !== "apiKey" && credential.expiresAt !== null && credential.expiresAt - this.now() < MARGIN_MS) {
+      const refreshed = await this.refresh(row, credential);
+      const current = this.row(row.id);
+      if (!refreshed || !current?.active || current.generation !== row.generation || current.sealed !== refreshed.sealed) return null;
+      credential = refreshed.credential;
     }
     return { provider: row.provider, accountId: row.id, credential,
       baseUrl: credential.kind === "openai" ? "https://chatgpt.com/backend-api/codex/responses" : this.definition(row.provider).baseUrl };
@@ -696,7 +803,7 @@ export class CloudProviders {
   async recordCooldown(input: CloudProviderTarget, failure: { reason: string; statusCode?: number }): Promise<void> {
     const target = cloudProviderTargetSchema.parse(input);
     const parsed = z.object({ reason: z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/), statusCode: z.number().int().min(100).max(599).optional() }).strict().parse(failure);
-    this.syncAccounts();
+    await this.ensureMigrated();
     if (!this.account(target.provider, target.accountId)) return; // A late failure cannot recreate removed state.
     const failedAt = this.now();
     const duration = Math.max(this.policy().cooldownMs ?? 300_000, parsed.statusCode === 401 || parsed.statusCode === 403 ? TTL_MS : 0);

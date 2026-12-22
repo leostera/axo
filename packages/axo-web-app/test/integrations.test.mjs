@@ -9,9 +9,11 @@ const browserOptions = { skip: !existsSync(chromePath) && "Set CHROME_PATH to ru
 const base = "/__tests__/chat";
 const integrationsPath = `${base}/settings/integrations`;
 
-async function mockMcpfs(page, initialStatus) {
+async function mockMcpfs(page, initialStatus, initialLegacyItems = []) {
   const state = {
     requests: [],
+    removedLegacy: [],
+    legacyItems: structuredClone(initialLegacyItems),
     status: structuredClone(initialStatus ?? {
       connected: false,
       endpointUrl: null,
@@ -38,6 +40,9 @@ async function mockMcpfs(page, initialStatus) {
 
     if (request.method() === "GET" && subpath === "/") {
       return respond(state.status);
+    }
+    if (request.method() === "GET" && subpath === "/legacy") {
+      return respond({ items: state.legacyItems, dashboardUrl: state.status.dashboardUrl });
     }
     if (request.method() === "POST" && subpath === "/connect") {
       const endpointUrl = String(body?.url ?? "").replace(/\/+$/, "").endsWith("/mcp")
@@ -83,6 +88,17 @@ async function mockMcpfs(page, initialStatus) {
     }
     return respond({ error: "unexpected mcpfs route" }, 404);
   });
+
+  await page.route("**/api/v1/account/apps/*/remove", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const service = decodeURIComponent(url.pathname.split("/").slice(-2, -1)[0]);
+    const body = request.postDataJSON() ?? {};
+    state.removedLegacy.push({ service, account: body.account ?? null });
+    state.legacyItems = state.legacyItems.filter((item) => !(item.service === service && (item.kind !== "app" || item.account === body.account)));
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ removed: true }) });
+  });
+
   return state;
 }
 
@@ -95,12 +111,22 @@ test("Settings → Integrations connects mcpfs, shows connected server preview o
     page.on("pageerror", (error) => errors.push(error.message));
     const state = await mockMcpfs(page);
 
-    // Open from Settings sheet and preserve chat draft.
+    // Sidebar promotes Integrations as the primary nav item (no top-level Apps entry).
     await page.goto(app.appUrl + base, { waitUntil: "networkidle" });
+    const sidebar = page.getByRole("navigation", { name: "Chats" });
+    await sidebar.getByRole("button", { name: "Integrations", exact: true }).waitFor();
+    assert.equal(await sidebar.getByRole("button", { name: "Apps", exact: true }).count(), 0);
+
+    // Settings sheet exposes Integrations and Providers without a duplicate top-level Apps row.
     await page.getByRole("button", { name: "Settings", exact: true }).click();
-    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Integrations", exact: true }).click();
+    const nav = page.getByRole("navigation", { name: "Settings sections" });
+    assert.equal(await nav.getByRole("button", { name: "Apps", exact: true }).count(), 0);
+    await nav.getByRole("button", { name: "Integrations", exact: true }).click();
     await page.getByRole("heading", { name: "Integrations", exact: true }).waitFor();
     assert.equal(new URL(page.url()).pathname, integrationsPath);
+
+    // With zero legacy apps, the Legacy Apps Migration Checklist stays hidden.
+    assert.equal(await page.getByText("Legacy Apps Migration Checklist").count(), 0);
 
     // Disconnected state shows placeholder and Connect button.
     const urlInput = page.getByLabel("mcpfs endpoint URL");
@@ -140,6 +166,73 @@ test("Settings → Integrations connects mcpfs, shows connected server preview o
     assert.ok(state.requests.some((req) => req.subpath === "/connect"));
     assert.ok(state.requests.some((req) => req.subpath === "/sync"));
     assert.ok(state.requests.some((req) => req.subpath === "/disconnect"));
+    assert.deepEqual(errors, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test("Legacy /settings/apps redirects to Integrations with collapsible read-only Legacy Apps Migration Checklist on desktop + mobile", browserOptions, async () => {
+  const cloud = await startCloud(new Map(), []);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const state = await mockMcpfs(page, {
+      connected: true,
+      endpointUrl: "https://leostera.mcpfs.xyz/mcp",
+      dashboardUrl: "https://leostera.mcpfs.xyz/mcp_servers",
+      state: "ready",
+      servers: [
+        { name: "axo", state: "ready", toolCount: 62, nativeInAxoCloud: true },
+        { name: "linear", state: "ready", toolCount: 24, description: "Issues, projects and cycles" },
+      ],
+      toolCount: 86,
+      syncedAt: new Date().toISOString(),
+      lastError: null,
+    }, [
+      { kind: "app", service: "apps.gmail", title: "Gmail", account: "ada@example.com", url: null, state: "ready", lastError: null },
+      { kind: "thirdParty", service: "legacy_linear", title: "Linear (legacy)", account: null, url: "https://mcp.linear.app/mcp", state: "needsSignIn", lastError: "token expired" },
+    ]);
+
+    // Legacy /settings/apps redirects cleanly to /settings/integrations and expands the checklist.
+    await page.goto(app.appUrl + `${base}/settings/apps`, { waitUntil: "networkidle" });
+    await page.getByRole("heading", { name: "Integrations", exact: true }).waitFor();
+    assert.equal(new URL(page.url()).pathname, integrationsPath);
+
+    const checklist = page.locator("details.integrations-legacy");
+    await checklist.waitFor();
+    assert.equal(await checklist.getAttribute("open"), "");
+    await checklist.getByText("Gmail", { exact: true }).waitFor();
+    await checklist.getByText("Linear (legacy)", { exact: true }).waitFor();
+    assert.equal(await checklist.getByRole("link", { name: /Move to mcpfs/ }).count(), 2);
+    // Read-only: no legacy "Add account" or "Add server" forms exist.
+    assert.equal(await page.getByRole("button", { name: "Add account" }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Add server" }).count(), 0);
+
+    // Desktop + mobile screenshots with expanded Legacy Apps Migration Checklist and zero overflow.
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
+    await page.screenshot({ path: join(tmpdir(), "axo-integrations-legacy-checklist-desktop.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
+    await page.screenshot({ path: join(tmpdir(), "axo-integrations-legacy-checklist-mobile.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    // One-click Sign out / Remove clears both legacy items and hides the checklist.
+    page.once("dialog", (dialog) => dialog.accept());
+    await checklist.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.getByText("Signed out Gmail (ada@example.com).", { exact: true }).waitFor();
+    assert.equal(await checklist.getByText("Gmail", { exact: true }).count(), 0);
+
+    page.once("dialog", (dialog) => dialog.accept());
+    await checklist.getByRole("button", { name: "Remove", exact: true }).click();
+    await page.getByText("Removed Linear (legacy).", { exact: true }).waitFor();
+    assert.equal(await page.locator("details.integrations-legacy").count(), 0);
+    assert.deepEqual(state.removedLegacy, [
+      { service: "apps.gmail", account: "ada@example.com" },
+      { service: "legacy_linear", account: null },
+    ]);
     assert.deepEqual(errors, []);
   } finally {
     await app.close();

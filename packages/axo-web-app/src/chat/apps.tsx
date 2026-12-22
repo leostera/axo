@@ -98,7 +98,7 @@ export function AppsSettings({ appsUrl, route, initialNotice, onNavigate, onClos
     setNotice(null);
     onNavigate(next);
   };
-  const back = () => (route.kind === "apps" ? onClose() : go({ kind: "apps" }));
+  const back = () => (route.kind === "apps" ? onClose() : go({ kind: "integrations" }));
   const link = linkTo(go, hrefOf);
 
   useEffect(() => {
@@ -141,7 +141,7 @@ export function AppsSettings({ appsUrl, route, initialNotice, onNavigate, onClos
         <nav className="settings-crumbs" aria-label="Breadcrumb">
           <span>Settings</span>
           <Icon name="chevronRight" size={12} />
-          {route.kind === "apps" ? <span aria-current="page">Apps</span> : <a className="link" {...link({ kind: "apps" })}>Apps</a>}
+          {route.kind === "apps" ? <span aria-current="page">Apps</span> : <a className="link" {...link({ kind: "integrations" })}>Integrations</a>}
           {route.kind !== "apps" ? <><Icon name="chevronRight" size={12} /><span aria-current="page">{title}</span></> : null}
         </nav>
         <button className="circle-button" onClick={onClose} aria-label="Close settings"><Icon name="close" size={16} /></button>
