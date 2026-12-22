@@ -82,6 +82,11 @@ public struct RelayEndpoint: Equatable, Sendable {
     return components.url!
   }
 
+  /// Settings › Integrations' API: `/api/v1/account/mcpfs` and the routes under it (RFD0104).
+  public func mcpfsURL(_ path: String = "") -> URL {
+    url("/api/v1/account/mcpfs" + path)
+  }
+
   /// One of the account's assets (RFD0030), by the 64 hex digits of its SHA-256.
   public func assetURL(hex: String) -> URL { url("/api/v1/account/assets/\(hex)") }
 

@@ -81,10 +81,13 @@ struct AppSetupView: View {
               model.openPairing()
             }
           }
+          Divider()
+          McpfsStatusRow(snapshot: model.mcpfs)
         }
         .padding(24).frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
         .task { await model.observeConnection() }
+        .task { await model.refreshMcpfs() }
         .onDisappear { model.leaveConnectionStep() }
       case .ready:
         Image(systemName: model.connection?.health.ready == true ? "checkmark.circle" : "sparkles")

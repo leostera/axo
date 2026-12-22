@@ -151,4 +151,6 @@ struct AppSetupEffects {
   let openTerminal: () -> Void
   let restartDaemon: () -> Void
   var openPairing: () -> Void = {}
+  /// Local mcpfs health. Default does not touch the person's machine; live setup supplies the probe.
+  var mcpfsStatus: () async -> McpfsLocalSnapshot = { .notProbed }
 }

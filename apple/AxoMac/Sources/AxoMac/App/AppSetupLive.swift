@@ -20,7 +20,8 @@ enum AppSetupLive {
         executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/axod"),
         recheck: recheck, granted: granted)
     }, openTerminal: { QuickOpen.shared.show() },
-      restartDaemon: { daemon?.restartDaemon() }, openPairing: { PairingLinkRouter.shared.showSettings() })
+      restartDaemon: { daemon?.restartDaemon() }, openPairing: { PairingLinkRouter.shared.showSettings() },
+      mcpfsStatus: { await McpfsLocalProbe.live.snapshot() })
   }
 
   static func check() async -> SetupSnapshot {

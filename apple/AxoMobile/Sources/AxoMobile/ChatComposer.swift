@@ -27,7 +27,7 @@ struct ChatComposer: View {
   var retryAttachment: (UUID) -> Void = { _ in }
   let voice: VoicePrompt?
   var voiceDestination: PhoneWorkbench.Selection?
-  /// Settings › Apps, from the + menu's Plugins.
+  /// Settings › Integrations, from the + menu. The closure name stays for the callers that already pass it.
   var showApps: (() -> Void)?
   /// Destination selectors share the bottom toolbar; nil only for isolated previews.
   var phone: PhoneWorkbench?
@@ -674,7 +674,7 @@ private struct AddMenu: View {
       if camera { row(.camera, "Camera", "camera") }
       row(.photos, "Photos", "photo")
       row(.files, "Files", "folder")
-      if plugins { row(.plugins, "Plugins", "powerplug") }
+      if plugins { row(.plugins, "Integrations", "powerplug") }
     }
     .padding(8)
     .frame(width: 240)

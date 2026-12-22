@@ -9,6 +9,7 @@ struct SettingsView: View {
   let account: AccountSession
   let hosts: HostsModel
   let apps: AppsModel
+  let mcpfs: McpfsModel
   let chatList: ChatListPreferences
   let workbench: PhoneWorkbench
   let pair: () -> Void
@@ -27,17 +28,18 @@ struct SettingsView: View {
   @State private var confirmingSignOut = false
 
   enum Opening: String, Identifiable {
-    case settings, apps, machines, providers
+    case settings, integrations, apps, machines, providers
     var id: String { rawValue }
   }
 
   private enum Page: String, CaseIterable {
-    case account, machines, apps, providers, appearance, chats, notifications
+    case account, machines, integrations, apps, providers, appearance, chats, notifications
 
     var title: String {
       switch self {
       case .account: "Profile"
       case .machines: "Machines"
+      case .integrations: "Integrations"
       case .apps: "Apps"
       case .providers: "Providers"
       case .appearance: "Appearance"
@@ -50,6 +52,7 @@ struct SettingsView: View {
       switch self {
       case .account: "person.crop.circle"
       case .machines: "desktopcomputer"
+      case .integrations: "powerplug"
       case .apps: "square.grid.2x2"
       case .providers: "cloud"
       case .appearance: "circle.lefthalf.filled"
@@ -69,6 +72,9 @@ struct SettingsView: View {
     case .machines:
       let online = hosts.metadata.filter { $0.status == .online }.count
       return hosts.metadata.isEmpty ? "" : "\(online) of \(hosts.metadata.count) online"
+    case .integrations:
+      guard let status = mcpfs.status else { return "" }
+      return McpfsModel.connectionLabel(status.state)
     case .apps:
       guard apps.phase == .loaded else { return "" }
       let count = apps.apps.filter(\.isConnected).count + apps.servers.filter { $0.state == .ready }.count
@@ -111,6 +117,7 @@ struct SettingsView: View {
     .onAppear {
       switch opening {
       case .machines: select(.machines)
+      case .integrations: select(.integrations)
       case .apps: select(.apps)
       case .providers: select(.providers)
       case .settings: break
@@ -153,6 +160,8 @@ struct SettingsView: View {
     case .machines:
       MachinesSettings(workbench: workbench,
         pair: pair, startChat: startChat)
+    case .integrations:
+      IntegrationsView(model: mcpfs, apps: apps, openLegacyApps: { select(.apps) })
     case .apps: AppsView(model: apps)
     case .providers:
       ProvidersSettingsView(account: account, endpoint: providerEndpoint)

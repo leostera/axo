@@ -473,11 +473,11 @@ final class AxoMobileUITests: XCTestCase {
     let photos = app.buttons["add-photos"]
     XCTAssertTrue(photos.waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["add-files"].exists)
-    XCTAssertTrue(app.buttons["add-plugins"].exists)
+    XCTAssertTrue(app.buttons["add-integrations"].exists)
     XCTAssertLessThan(photos.frame.maxY, add.frame.minY, "above the +")
     capture(app, named: "composer-add-menu-light")
-    app.buttons["add-plugins"].tap()
-    XCTAssertTrue(app.navigationBars["Apps"].waitForExistence(timeout: 5), "Plugins opens Settings › Apps")
+    app.buttons["add-integrations"].tap()
+    XCTAssertTrue(app.navigationBars["Integrations"].waitForExistence(timeout: 5), "Integrations opens Settings › Integrations")
   }
 
   @MainActor

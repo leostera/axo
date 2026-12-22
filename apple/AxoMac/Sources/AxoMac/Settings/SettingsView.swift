@@ -108,8 +108,10 @@ struct SettingsView: View {
               Spacer()
               Button("Run Setup Again…") { AppSetupModel.shared.show(tour: true) }
             }
+            McpfsStatusRow(snapshot: AppSetupModel.shared.mcpfs)
             SetupPermissionsPane(model: AppSetupModel.shared)
           }
+          .task { await AppSetupModel.shared.refreshMcpfs() }
           .onChange(of: daemon.status) { _, _ in Task { await AppSetupModel.shared.refresh(force: true) } }
         case .sessions:
           Form { IdlePiLimitsSection(daemon: daemon, client: settingsClient) }.formStyle(.grouped)
@@ -152,7 +154,9 @@ private struct AgentSettingsView: View {
   let settingsClient: AxodSettingsClient?
 
   var body: some View {
-    Form {
+    VStack(alignment: .leading, spacing: 16) {
+      McpfsStatusRow(snapshot: AppSetupModel.shared.mcpfs)
+      Form {
       SystemPromptSection()
 
       Section("Default Agent") {
@@ -171,7 +175,9 @@ private struct AgentSettingsView: View {
           .font(.caption).foregroundStyle(.secondary)
       }
       .task(id: daemon.status) { await sessions.refreshAvailableCodingAgents() }
+      }
+      .formStyle(.grouped)
     }
-    .formStyle(.grouped)
+    .task { await AppSetupModel.shared.refreshMcpfs() }
   }
 }

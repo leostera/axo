@@ -52,6 +52,7 @@ struct WorkbenchView: View {
     PreviewFixture.hostsOpen ? .machines : PreviewFixture.settingsOpen ? .settings : nil
   /// Settings › Apps: what the account's Sessions can use.
   @State private var apps: AppsModel
+  @State private var mcpfs: McpfsModel
   @State private var showingRequests = false
   @State private var notificationUnavailable = false
   @State private var showingSearch = false
@@ -95,6 +96,7 @@ struct WorkbenchView: View {
         assetLoader = AssetLoader { _ in PreviewFixture.picture }
         pairingIssuer = PreviewPairing()
         _apps = State(initialValue: AppsModel(service: PreviewApps()))
+        _mcpfs = State(initialValue: McpfsModel(service: PreviewMcpfs()))
         let feed = AccountConnection(transport: PreviewTransport(), clientID: .random())
         let uploads = PreviewAttachmentUploads(mode: ProcessInfo.processInfo.environment["AXO_MOBILE_PREVIEW_UPLOAD"])
         _workbench = State(initialValue: PhoneWorkbench(
@@ -113,6 +115,7 @@ struct WorkbenchView: View {
     #endif
     pairingIssuer = client
     _apps = State(initialValue: AppsModel(service: AppsClient(endpoint: endpoint, tokens: account.tokens)))
+    _mcpfs = State(initialValue: McpfsModel(service: McpfsClient(endpoint: endpoint, tokens: account.tokens)))
     // One socket for the whole account, as this install's client (RFD0018).
     let feed = AccountConnection(endpoint: endpoint, clientID: .installed(), tokens: account.tokens, prefetchProjects: true)
     // Photos and files go to the account's assets before the message that carries them (RFD0030).
@@ -304,7 +307,7 @@ struct WorkbenchView: View {
       if pendingPairing { pendingPairing = false; showingPairing = true }
       Task { await workbench.refreshCloudModels() }
     }) { opening in
-      SettingsView(account: environment.account, hosts: workbench.hosts, apps: apps, chatList: chatPrefs,
+      SettingsView(account: environment.account, hosts: workbench.hosts, apps: apps, mcpfs: mcpfs, chatList: chatPrefs,
         workbench: workbench, pair: { pendingPairing = true; settings = nil }, startChat: { host in
           settings = nil
           workbench.select(host: host, session: nil)
@@ -521,7 +524,7 @@ struct WorkbenchView: View {
         }
       },
       voice: voice,
-      showApps: openApps,
+      showApps: { settings = .integrations },
       showProviders: { settings = .providers },
       showRequests: detail == .conversation && (horizontalSizeClass == .regular || layer == .conversation)
         ? { showingRequests = true } : nil,

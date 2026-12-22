@@ -17,11 +17,13 @@ final class AppSetupModel {
   private(set) var connection: SetupConnectionStatus?
   private(set) var connectionFailure: String?
   private(set) var failure: String?
+  private(set) var mcpfs: McpfsLocalSnapshot = .checking
   @ObservationIgnored private let logger = Logger(subsystem: "dev.leostera.axo", category: "setup")
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private let effects: AppSetupEffects
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var connectionGeneration = 0
+  @ObservationIgnored private var mcpfsGeneration = 0
   @ObservationIgnored private var observer: NSObjectProtocol?
   @ObservationIgnored private var window: AppSetupWindowController?
   @ObservationIgnored private var automaticConsidered = false
@@ -58,6 +60,15 @@ final class AppSetupModel {
   }
 
   func status(_ item: SetupItem) -> SetupStatus { snapshot?.status(item) ?? .checking }
+
+  /// Local mcpfs mount health. The probe runs off the main actor and never gates axod or Sessions.
+  func refreshMcpfs() async {
+    mcpfsGeneration += 1
+    let generation = mcpfsGeneration
+    let next = await effects.mcpfsStatus()
+    guard generation == mcpfsGeneration else { return }
+    if mcpfs != next { mcpfs = next }
+  }
   var readyCount: Int { SetupItem.allCases.filter { status($0).isReady }.count }
   var issueFingerprints: Set<String> {
     Set(SetupItem.allCases.compactMap { item in
