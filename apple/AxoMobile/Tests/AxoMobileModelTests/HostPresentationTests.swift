@@ -11,7 +11,7 @@ final class HostPresentationTests: XCTestCase {
   func testOSMarksTakePrecedenceAndMacsKeepHardwareSymbols() {
     XCTAssertEqual(HostPresentation.logoName(host(kind: "linux")), "host-linux")
     XCTAssertEqual(HostPresentation.logoName(host(kind: "windows")), "host-windows")
-    XCTAssertNil(HostPresentation.logoName(host(kind: "cloud")))
+    XCTAssertEqual(HostPresentation.logoName(host(kind: "cloud")), "host-cloud")
     XCTAssertEqual(HostPresentation.symbol(host(kind: "cloud")), "cloud")
     XCTAssertNil(HostPresentation.logoName(host(model: HostModel(identifier: "Mac13,2"))))
   }

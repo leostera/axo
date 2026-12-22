@@ -267,7 +267,7 @@ struct MobileSessionDirectory: View {
           workbench.openCoordinator(project)
           open()
         } label: {
-          HStack(spacing: 6) { ProjectIcon(project: project); Text("Coordinator") }
+          Label("Coordinator", systemImage: "circle.dotted.circle")
             .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
         }.disabled(!workbench.canOpenCoordinator(project))
         Spacer()
@@ -386,14 +386,14 @@ struct MobileSessionDirectory: View {
     .accessibilityAddTraits(selection.contains(ref) ? .isSelected : [])
     .contextMenu {
       if mode == .browse {
-        Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.slash" : "pin") {
+        Button(pinned ? "Unpin" : "Pin to the top", systemImage: pinned ? "pin.fill" : "pin") {
           prefs.togglePin(ref.sessionId)
         }
         if !coordinator {
           Button("Move to project", systemImage: "folder") { move = .move([ref]) }
         }
         if let owner, !coordinator, !owner.archived {
-          Button("Make coordinator", systemImage: "person.badge.key") { confirmPromotion(entry, in: owner) }
+          Button("Make coordinator", systemImage: "circle.dotted.circle") { confirmPromotion(entry, in: owner) }
             .disabled(workbench.projects.saving)
         }
         SessionActions(workbench: workbench, entry: entry)

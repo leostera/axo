@@ -56,9 +56,9 @@ struct ProjectDirectoryRow: View {
       ProjectMenu(workbench: workbench, project: project) { edit($0) }
     }
     .swipeActions(allowsFullSwipe: false) {
-      Button("Sessions", systemImage: "list.bullet") { inspect(project.id) }.tint(.blue)
+      Button("Sessions", systemImage: "list.bullet.rectangle") { inspect(project.id) }.tint(.blue)
       if !project.archived {
-        Button(project.pinned ? "Unpin" : "Pin", systemImage: project.pinned ? "pin.slash" : "pin") {
+        Button(project.pinned ? "Unpin" : "Pin", systemImage: project.pinned ? "pin.fill" : "pin") {
           workbench.updateProject(project) { $0.pinned.toggle() }
         }.tint(.orange)
       }

@@ -52,7 +52,7 @@ struct AgentPicker: View {
       if let agent {
         Image(agent.logoName).resizable().scaledToFit().frame(width: 14, height: 14)
       } else {
-        Image(systemName: "person.crop.square")
+        Image(systemName: "sparkles")
       }
       if showName || sizeClass == .regular {
         Text(agent?.displayName ?? "Agent").lineLimit(1).composerLabelWidth(100)

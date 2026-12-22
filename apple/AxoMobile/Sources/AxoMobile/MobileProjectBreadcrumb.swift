@@ -63,17 +63,17 @@ struct MobileProjectBreadcrumb: View {
         .accessibilityIdentifier("conversation-project-usage")
         Menu {
           if !project.archived {
-            Button("Coordinator", systemImage: "person.badge.key") { workbench.openCoordinator(project) }
+            Button("Coordinator", systemImage: "circle.dotted.circle") { workbench.openCoordinator(project) }
               .disabled(lead || !workbench.canOpenCoordinator(project))
             Button("New session", systemImage: "square.and.pencil") { workbench.beginNewChat(in: project.id) }
               .disabled(workbench.hosts.metadata.isEmpty)
             Button("Add sessions", systemImage: "plus") { editor = .add(project) }
           }
           ProjectSwitches(workbench: workbench, project: project)
-          Button("All project sessions", systemImage: "list.bullet") { open(project.id) }
+          Button("All project sessions", systemImage: "list.bullet.rectangle") { open(project.id) }
           ProjectArchiveButton(workbench: workbench, project: project)
         } label: {
-          Image(systemName: "rectangle.stack").frame(width: 40, height: 36).contentShape(Rectangle())
+          Image(systemName: "list.bullet.rectangle").frame(width: 40, height: 36).contentShape(Rectangle())
         }
         .accessibilityLabel("Switch project session")
       }
@@ -203,7 +203,7 @@ private struct MobileProjectRail: View {
     VStack(spacing: 0) {
       HStack(spacing: 4) {
         Button { openDirectory(project.id) } label: {
-          Label("Sessions · \(directory.summary(project.id).count)", systemImage: "rectangle.stack")
+          Label("Sessions · \(directory.summary(project.id).count)", systemImage: "list.bullet.rectangle")
             .lineLimit(1).font(.subheadline.weight(.semibold)).labelStyle(.titleAndIcon)
         }
         Spacer(minLength: 0)
@@ -324,7 +324,8 @@ private struct MobileProjectRail: View {
     .buttonStyle(.plain).padding(.horizontal, 4)
     .accessibilityAddTraits(selected == entry.projectRef ? .isSelected : [])
     .contextMenu {
-      Button(prefs.pins.contains(entry.session.sessionId) ? "Unpin" : "Pin to the top", systemImage: "pin") {
+      Button(prefs.pins.contains(entry.session.sessionId) ? "Unpin" : "Pin to the top",
+             systemImage: prefs.pins.contains(entry.session.sessionId) ? "pin.fill" : "pin") {
         prefs.togglePin(entry.session.sessionId)
       }
       SessionActions(workbench: workbench, entry: entry)

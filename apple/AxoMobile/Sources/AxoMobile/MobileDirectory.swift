@@ -109,7 +109,7 @@ struct ProjectArchiveButton: View {
 
   var body: some View {
     Button(project.archived ? "Restore project" : "Archive project",
-           systemImage: project.archived ? "arrow.uturn.backward" : "archivebox") {
+           systemImage: project.archived ? "clock.arrow.circlepath" : "archivebox") {
       workbench.updateProject(project) { $0.archived = !project.archived }
     }
     .disabled(workbench.projects.saving)
@@ -126,7 +126,7 @@ struct ProjectMenu: View {
     Button("Usage", systemImage: "chart.bar") { usage(project.id) }
     Group {
       if !project.archived {
-        Button(project.pinned ? "Unpin project" : "Pin project", systemImage: project.pinned ? "pin.slash" : "pin") {
+        Button(project.pinned ? "Unpin project" : "Pin project", systemImage: project.pinned ? "pin.fill" : "pin") {
           workbench.updateProject(project) { $0.pinned.toggle() }
         }
         Button("Edit project", systemImage: "pencil") { editor(.edit(project)) }

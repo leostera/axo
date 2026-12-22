@@ -54,14 +54,14 @@ struct ChatMessageView: View {
             .accessibilityActions { messageActions }
             .simultaneousGesture(TapGesture().onEnded { tapped.toggle() })
           if hovering || tapped {
-            HStack(spacing: 10) {
+            HStack(spacing: 2) {
               if !message.text.isEmpty { copyButton }
-              Menu { messageActions } label: {
-                Image(systemName: "ellipsis").frame(width: 44, height: 36).contentShape(Rectangle())
-              }.accessibilityLabel("Message actions")
+              branchActions.labelStyle(.iconOnly)
               if let timestamp = message.timestamp { MessageTimestamp(milliseconds: timestamp) }
             }
-            .font(.footnote).foregroundStyle(.secondary).buttonStyle(.plain)
+            .font(.footnote).foregroundStyle(.secondary).buttonStyle(MessageFooterButtonStyle())
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("message-footer")
           }
         }
         .onHover { hovering = $0 }
@@ -129,22 +129,26 @@ struct ChatMessageView: View {
     }
   }
 
-  @ViewBuilder private var messageActions: some View {
+  /// The same order as Web's inline row. A saved version supplies only its fork callback;
+  /// a live branch source is required before offering either mutating action.
+  @ViewBuilder private var branchActions: some View {
     if let forkSaved, message.checkpoint != nil {
       Button("Fork from here", systemImage: "arrow.triangle.branch", action: forkSaved)
-      Divider()
-    }
-    if let actions, let phone = actions.phone, let point = message.checkpoint,
+    } else if let actions, let phone = actions.phone, let point = message.checkpoint,
       let source = phone.branchSource, point.cursor <= source.head {
+      if message.canEdit {
+        Button("Edit & resend", systemImage: "pencil") { actions.choose(.edit, for: message) }
+      }
       Button("Fork from here", systemImage: "arrow.triangle.branch") { actions.choose(.fork, for: message) }
       if point.cursor < source.head {
         Button("Backtrack to here", systemImage: "arrow.uturn.backward") { actions.choose(.backtrack, for: message) }
       }
-      if message.canEdit {
-        Button("Edit & resend", systemImage: "pencil") { actions.choose(.edit, for: message) }
-      }
-      Divider()
     }
+  }
+
+  @ViewBuilder private var messageActions: some View {
+    branchActions
+    Divider()
     if !message.text.isEmpty {
       Button("Copy message", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
       ShareLink(item: message.text)
@@ -158,7 +162,10 @@ struct ChatMessageView: View {
     Button {
       UIPasteboard.general.string = message.text
       copied = true
-    } label: { Image(systemName: copied ? "checkmark" : "square.on.square") }
+    } label: {
+      Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
       .accessibilityLabel(copied ? "Copied response" : "Copy response")
   }
 }
@@ -231,9 +238,9 @@ struct QueuedPromptView: View {
 
   static func icon(_ delivery: PromptDelivery) -> String {
     switch delivery {
-    case .interrupt: "bolt"
+    case .interrupt: "arrow.up"
     case .steer: "arrow.turn.down.right"
-    case .followUp: "clock"
+    case .followUp: "text.append"
     }
   }
 
@@ -470,7 +477,7 @@ struct ElicitationCard: View {
     VStack(alignment: .leading, spacing: 8) {
       AskedHeader(
         title: RequestPresentation.heading(for: question.elicitation, inline: inline),
-        symbol: inline ? "" : question.elicitation.askedBy == .computerUse ? "laptopcomputer" : "questionmark.circle",
+        symbol: inline ? "" : question.elicitation.askedBy == .computerUse ? "laptopcomputer" : "questionmark.bubble",
         answering: question.answering != nil)
       VStack(alignment: .leading, spacing: 4) {
         if inline {
@@ -699,7 +706,7 @@ struct FormElicitationCard: View {
     VStack(alignment: .leading, spacing: 10) {
       AskedHeader(
         title: RequestPresentation.heading(for: question.elicitation),
-        symbol: "questionmark.circle",
+        symbol: "questionmark.bubble",
         answering: question.answering != nil)
       Text(question.elicitation.message)
         .font(.subheadline)
@@ -865,7 +872,7 @@ struct UrlElicitationCard: View {
     VStack(alignment: .leading, spacing: 10) {
       AskedHeader(
         title: RequestPresentation.heading(for: question.elicitation),
-        symbol: "questionmark.circle",
+        symbol: "questionmark.bubble",
         answering: question.answering != nil)
       Text(question.elicitation.message)
         .font(.subheadline)
