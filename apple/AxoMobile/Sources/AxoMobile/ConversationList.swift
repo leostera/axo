@@ -89,6 +89,7 @@ struct ConversationList: UIViewRepresentable {
     /// The feed the snapshot lists, and whether a change to its rows is waiting to be applied.
     private weak var listed: ConversationFeed?
     private var changeWaiting = false
+    private var olderHistory = OlderHistoryDemand()
 
     init(scroll: ConversationScroll) { self.scroll = scroll }
 
@@ -174,6 +175,7 @@ struct ConversationList: UIViewRepresentable {
           self.rowsChanged(feed, grew: grew)
         }
         scroll.follow = ScrollFollow()
+        olderHistory = OlderHistoryDemand()
         apply(feed, to: dataSource, reset: true)
         view.pinToEnd()
       } else if let before = shown, !before.sameInputs(as: content) {
@@ -205,7 +207,17 @@ struct ConversationList: UIViewRepresentable {
       if reset {
         dataSource.applySnapshotUsingReloadData(snapshot)
       } else {
-        dataSource.apply(snapshot, animatingDifferences: false)
+        let existing = Set(listed)
+        let firstSurvivor = rows.firstIndex(where: { existing.contains($0) })
+        if let firstSurvivor, firstSurvivor > 0, let view {
+          // Capture an actual surviving message BEFORE diffable updates remap index paths or
+          // UIKit adjusts its offset. The history header itself does not move on a prepend.
+          view.preservingReader(among: Set(rows)) {
+            dataSource.apply(snapshot, animatingDifferences: false)
+          }
+        } else {
+          dataSource.apply(snapshot, animatingDifferences: false)
+        }
       }
     }
 
@@ -228,6 +240,7 @@ struct ConversationList: UIViewRepresentable {
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
       scroll.readerMoved = true
+      olderHistory.beganDragging(at: scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
       scroll.pull.touching = true
       (scrollView as? ConversationCollectionView)?.readerTookOver()
       _ = scroll.follow.scrollingChanged(to: .byReader, atEnd: (scrollView as? ConversationCollectionView)?.isAtEnd ?? true)
@@ -264,8 +277,11 @@ struct ConversationList: UIViewRepresentable {
       pull.state.armTravel = content.feed.items.isEmpty ? PullToRefresh.longPull : PullToRefresh.shortPull
       pull.state.pulled(to: max(0, -top), height: scrollView.bounds.height, touching: scrollView.isTracking)
       // Older history, once the reader scrolls up to within a screen of the top; never by itself.
-      if scrollView.isDragging || scrollView.isDecelerating, top < scrollView.bounds.height,
-        case .loaded(_, true) = content.chat?.history
+      let hasOlder: Bool
+      if case .loaded(_, true) = content.chat?.history { hasOlder = true } else { hasOlder = false }
+      let preserving = (scrollView as? ConversationCollectionView)?.isPreservingReader ?? false
+      if olderHistory.scrolled(to: top, viewport: scrollView.bounds.height,
+        readerScrolling: !preserving && (scrollView.isDragging || scrollView.isDecelerating), hasOlder: hasOlder)
       {
         content.loadOlder()
       }
@@ -339,6 +355,18 @@ final class ConversationScroll {
 /// The list's view, which owns the scroll position: after each layout pass it puts the end in
 /// view while following, and otherwise keeps the reader's row where it was (RFD0039).
 final class ConversationCollectionView: UICollectionView {
+  #if DEBUG && targetEnvironment(simulator)
+  /// UI tests read the real layout, not a second scrolling implementation. Never enabled on a device.
+  override var accessibilityValue: String? {
+    get {
+      guard PreviewHistory.enabled else { return super.accessibilityValue }
+      let rows = numberOfSections > 1 ? numberOfItems(inSection: 1) : 0
+      return "rows=\(rows) top=\(contentOffset.y + contentInset.top)"
+    }
+    set { super.accessibilityValue = newValue }
+  }
+  #endif
+
   weak var scroll: ConversationScroll? {
     didSet {
       scroll?.goToEnd = { [weak self] in self?.goToEnd() }
@@ -355,12 +383,33 @@ final class ConversationCollectionView: UICollectionView {
   var animatingToEnd = false
   /// The reader's row, by its place in the content, as of the last layout pass.
   private var anchor: (entry: ConversationList.Entry, minY: CGFloat)?
+  /// A structural prepend owns only this synchronous snapshot/layout transaction, not the
+  /// reader's gesture or subsequent streaming. Its message and pixel offset precede the mutation.
+  private var prependAnchor: (entry: ConversationList.Entry, onScreen: CGFloat)?
+  var isPreservingReader: Bool { prependAnchor != nil }
+
   /// A row the reader opened or folded, by where it was on screen and how tall it was: layouts
   /// keep it there until its new size is laid out (SwiftUI draws it anew a pass or two later), or
   /// a moment passes.
   private var holding: (entry: ConversationList.Entry, onScreen: CGFloat, height: CGFloat, until: Date)?
   /// Told, after a held row was laid out, whether the end is in view.
   private var rowResized: (Bool) -> Void = { _ in }
+
+  func preservingReader(among entries: Set<ConversationList.Entry>, update: () -> Void) {
+    layoutIfNeeded()
+    guard let row = readerRow(among: entries) else { update(); return }
+    prependAnchor = (row.entry, row.minY - contentOffset.y)
+    defer {
+      prependAnchor = nil
+      anchor = readerRow()
+    }
+    UIView.performWithoutAnimation {
+      update()
+      // Size and compensate before the prepended snapshot can be drawn, including when the
+      // fetch completes in the middle of dragging/deceleration. No async scroll-to-ID jump.
+      layoutIfNeeded()
+    }
+  }
 
   /// Keeps `entry` where it is on screen through the next layout, whatever it is following: the
   /// reader opened or folded it, and it opens downwards from under their finger.
@@ -410,6 +459,14 @@ final class ConversationCollectionView: UICollectionView {
   override func layoutSubviews() {
     let before = contentOffset.y
     super.layoutSubviews()
+    if let prependAnchor, let path = indexPathOf(prependAnchor.entry),
+      let frame = layoutAttributesForItem(at: path)?.frame
+    {
+      let offset = max(-contentInset.top, min(end, frame.minY - prependAnchor.onScreen))
+      if abs(contentOffset.y - offset) > 0.01 { contentOffset.y = offset }
+      anchor = readerRow()
+      return
+    }
     // Dragging, tracking and deceleration belong to UIKit/the reader. Anchor compensation in
     // this branch used to write contentOffset on every streamed resize and fight the gesture.
     guard !held else {
@@ -497,10 +554,15 @@ final class ConversationCollectionView: UICollectionView {
   }
 
   /// The first row whose top is in view, or the first in view at all.
-  private func readerRow() -> (entry: ConversationList.Entry, minY: CGFloat)? {
+  private func readerRow(among retained: Set<ConversationList.Entry>? = nil) -> (entry: ConversationList.Entry, minY: CGFloat)? {
     let top = contentOffset.y + contentInset.top
+    let bottom = contentOffset.y + bounds.height - contentInset.bottom
     let visible = indexPathsForVisibleItems.sorted()
-    let attributes = visible.compactMap { layoutAttributesForItem(at: $0) }
+    let attributes = visible.compactMap { path -> UICollectionViewLayoutAttributes? in
+      guard let entry = entryAt(path), case .row = entry, retained?.contains(entry) != false,
+        let frame = layoutAttributesForItem(at: path), frame.frame.maxY > top, frame.frame.minY < bottom else { return nil }
+      return frame
+    }
     guard let chosen = attributes.first(where: { $0.frame.minY >= top }) ?? attributes.first,
       let entry = entryAt(chosen.indexPath)
     else { return nil }

@@ -131,6 +131,19 @@ final class ConversationFeedTests: XCTestCase {
     XCTAssertEqual(feed.items.first?.id, "e1")
   }
 
+  func testSeveralEarlierPagesKeepTheSameMessageObjectsAndTheirOpenState() {
+    var (feed, transcript) = opened([user(7, "seventh"), reply(8, "eighth")])
+    let held = feed.visibleItems
+    feed.toggleOpen("e8")
+    for start in [Int64(5), 3, 1] {
+      transcript.prepend(older: ChatTranscript(records: [user(start, "older question"), reply(start + 1, "older reply")]))
+      feed.update(transcript: transcript, pending: [])
+      XCTAssertEqual(Array(feed.visibleItems.suffix(2)).map(ObjectIdentifier.init), held.map(ObjectIdentifier.init))
+      XCTAssertEqual(feed.visibleItems.map(\.id), (start...8).map { "e\($0)" })
+      XCTAssertEqual(feed.item("e8")?.open, true)
+    }
+  }
+
   func testQueueShelfReconcilesLocalAcknowledgementWithTheLogAndRetiresOnDelivery() {
     var (feed, transcript) = opened([user(1, "hi")])
     let sent = HostWorkbenchModel.PendingPrompt(id: UUID(), text: "later", delivery: .steer, state: .queued, behindReply: true)

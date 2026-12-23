@@ -1193,8 +1193,10 @@ extension ClientID {
           }
         case "axo.client.session.open":
           (params?["sessionId"] as? String).flatMap(SessionID.init(rawValue:)).map { id in
-            lock.withLock { previewBranches.opened(id) } ?? PreviewFixture.opened(id)
+            PreviewHistory.shared.opened(id) ?? lock.withLock { previewBranches.opened(id) } ?? PreviewFixture.opened(id)
           }
+        case "axo.client.session.older":
+          await PreviewHistory.shared.older(params)
         case "axo.client.projects.v4":
           lock.withLock { previewProjects.respond(params ?? [:]) }
         case "axo.client.projects.usage":

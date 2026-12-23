@@ -58,6 +58,7 @@ final class AxoMobileRenderTests: XCTestCase {
     let app = launch(["AXO_PHONE_PREVIEW_CHAT": "2"])
     XCTAssertTrue(app.staticTexts["Fix the sidebar spacing"].waitForExistence(timeout: 5))
     let before = counts(app)
+    var previous = before
     for _ in 0..<3 {
       let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
       start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.5)))
@@ -65,13 +66,17 @@ final class AxoMobileRenderTests: XCTestCase {
       let back = app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
       back.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)))
       XCTAssertTrue(hittable(app.buttons["Chats menu"]))
+      let now = counts(app)
+      XCTAssertLessThanOrEqual(now["Workbench", default: 0] - previous["Workbench", default: 0], 2,
+        "At most one root redraw to open and one to close, never one per drag frame")
+      previous = now
     }
     let moved = delta(before, counts(app))
     print("RENDERS drag menu x3:", moved.sorted { $0.key < $1.key })
     // Only the sliding follows the finger; what slides redraws once as the menu opens or closes.
     XCTAssertGreaterThan(moved["Layers", default: 0], 30, "the drag was followed")
     XCTAssertLessThanOrEqual(moved["Conversation", default: 0], 6, "twice per open and close, not every frame")
-    XCTAssertLessThanOrEqual(moved["Transcript", default: 0], 6)
+    XCTAssertEqual(moved["Transcript", default: 0], 0)
     XCTAssertLessThanOrEqual(moved["Composer", default: 0], 6)
     XCTAssertLessThanOrEqual(moved["Menu", default: 0], 6)
     XCTAssertEqual(moved["Message", default: 0], 0, "no message redraws")
@@ -109,9 +114,10 @@ final class AxoMobileRenderTests: XCTestCase {
     XCTAssertLessThanOrEqual(streamed["Growing", default: 0], 120)
     XCTAssertLessThanOrEqual(streamed["Markdown", default: 0], 90)
     XCTAssertLessThanOrEqual(streamed["Conversation", default: 0], 6, "only as Pi starts and stops")
-    // The list of rows redraws only as a row is added (the reply's first words, its record), not
-    // with every word: the reply's row reads its words itself.
-    XCTAssertLessThanOrEqual(streamed["Transcript", default: 0], 3, "the list redraws only when a row is added")
+    // The retained feed installs rows directly; neither streaming nor pagination should require
+    // rebuilding the transcript bridge or its enclosing workbench.
+    XCTAssertEqual(streamed["Transcript", default: 0], 0)
+    XCTAssertLessThanOrEqual(streamed["Workbench", default: 0], 2)
   }
 
   @MainActor
