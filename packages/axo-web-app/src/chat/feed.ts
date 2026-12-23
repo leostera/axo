@@ -85,11 +85,19 @@ export class ConversationFeed {
     this.rebuild();
   }
 
-  /** Snapshots, reconnect catch-up and older pages are history, never new arrivals. */
+  /** Snapshots, reconnect catch-up and initial loads are history, never new arrivals. */
   restoreHistory(transcript: ChatTranscript | null, waiting: readonly WaitingPrompt[]): void {
     this.transcript = transcript;
     this.waiting = waiting;
     this.reveal.captureHistory(transcript?.messages ?? [], transcript?.live ?? []);
+    this.rebuild();
+  }
+
+  /** Older pages prepended above the current window are history without disturbing active tail reveals. */
+  prependHistory(transcript: ChatTranscript | null, waiting: readonly WaitingPrompt[]): void {
+    this.transcript = transcript;
+    this.waiting = waiting;
+    this.reveal.markHistory(transcript?.messages ?? []);
     this.rebuild();
   }
 
@@ -458,6 +466,11 @@ class RevealState {
       this.historyLive.add(message.key);
       this.progress.set(message.key, message.text.length);
     }
+  }
+
+  /** Marks prepended history messages as known without clearing in-flight reveals at the tail. */
+  markHistory(messages: readonly ChatMessage[]): void {
+    for (const message of messages) this.known.add(message.key);
   }
 
   get hasEntries(): boolean { return this.entering.size > 0; }

@@ -49,6 +49,7 @@ export function SystemEventPill({ event, message, enter = false, renderMarkdown 
       data-event-category={event.category}
       data-event-tone={event.tone}
       data-record={message.at?.cursor}
+      data-row-id={message.key}
     >
       <button
         type="button"

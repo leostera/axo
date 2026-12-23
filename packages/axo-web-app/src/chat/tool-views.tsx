@@ -29,8 +29,8 @@ const FOLDED_OUTPUT_LINES = 20;
  * far, still coming in; "See full output" shows that output on its own, as big as the window.
  * What came back starts folded once it is done.
  */
-export function ToolCard({ tool, working, enter, group }: {
-  tool: ToolActivity; working: boolean; enter: boolean; group: ToolGroupPlace | null;
+export function ToolCard({ tool, working, enter, group, rowId }: {
+  tool: ToolActivity; working: boolean; enter: boolean; group: ToolGroupPlace | null; rowId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [viewing, setViewing] = useState(false);
@@ -87,7 +87,7 @@ export function ToolCard({ tool, working, enter, group }: {
   if (isMultiGroup && !groupExpanded && group) {
     return (
       <div ref={card} className={`tool-card tool-${group.status}${place}${enter ? " message-enter" : ""}`}
-        data-testid="tool-card">
+        data-testid="tool-card" data-row-id={rowId}>
         {groupHeader}
         {group.images?.length ? (
           <div className="tool-group-images">
@@ -100,7 +100,7 @@ export function ToolCard({ tool, working, enter, group }: {
 
   return (
     <div ref={card} className={`tool-card tool-${tool.status} tool-kind-${tool.kind}${place}${open ? " tool-open" : ""}${enter ? " message-enter" : ""}`}
-      data-testid="tool-card">
+      data-testid="tool-card" data-row-id={rowId}>
       {groupHeader}
       <button type="button" className="tool-row" aria-expanded={open} onClick={toggle} title={tool.name}
         aria-label={`${label}${preview ? ` ${preview}` : ""}${running ? ", running" : ""}`}>

@@ -110,7 +110,7 @@ function WidgetSurface({ page, source, near = true }: { page: WebviewDetails; so
     <iframe ref={frame} title={page.alt} sandbox="allow-scripts" referrerPolicy="no-referrer" style={standalone ? undefined : { height }} />;
 }
 
-export function WidgetFrame({ page, openHref, shareId }: { page: WebviewDetails; openHref?: string; shareId?: string }) {
+export function WidgetFrame({ page, openHref, shareId, rowId }: { page: WebviewDetails; openHref?: string; shareId?: string; rowId?: string }) {
   const box = useRef<HTMLElement>(null);
   const [near, setNear] = useState(false);
   useEffect(() => {
@@ -118,7 +118,7 @@ export function WidgetFrame({ page, openHref, shareId }: { page: WebviewDetails;
     observer.observe(box.current!);
     return () => observer.disconnect();
   }, []);
-  return <figure ref={box} className="agent-page" data-testid="agent-page">
+  return <figure ref={box} className="agent-page" data-testid="agent-page" data-row-id={rowId}>
     <figcaption>Widget by agent · {page.title}</figcaption>
     {openHref ? <a className="agent-page-open" href={openHref}>Open</a> : null}
     <WidgetSurface key={page.asset} page={page} near={near} source={shareId ? { shareId } : "account"} />

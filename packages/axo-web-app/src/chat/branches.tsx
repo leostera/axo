@@ -318,7 +318,7 @@ export function BranchMessage({ message, className, children, controls, time }: 
   };
   const active = scope && action && action.source.sessionId === scope.workbench.selectedSession?.sessionId;
   if (active && action.kind === "edit") return <EditMessage action={action} scope={scope} close={close} />;
-  return <div className={className} data-record={message.at?.cursor}>
+  return <div className={className} data-record={message.at?.cursor} data-row-id={message.key}>
     {children}
     {(controls || available || time) && <div className="message-actions">
       {controls}

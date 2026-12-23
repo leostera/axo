@@ -30,7 +30,7 @@ import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from 
 import { matchingCommands, slashQuery, withCommand } from "./pi-controls.ts";
 import { canAnswerQuestionHere, type Delivery } from "./transcript.ts";
 import { noteRender } from "./render-count.ts";
-import { canLeaveEndOnTouch, canLeaveEndOnWheel, followsAfterScroll, isAtScrollEnd } from "./scroll-follow.ts";
+import { canLeaveEndOnTouch, canLeaveEndOnWheel, computeAnchorShift, followsAfterScroll, isAtScrollEnd, shouldLoadOlderOnScroll, type AnchorCandidate, type ScrollAnchorSnapshot } from "./scroll-follow.ts";
 
 /** How close to the top starts reading the page before. */
 const OLDER_SLACK_PX = 400;
@@ -132,15 +132,45 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   useLayoutEffect(() => {
     if (needsWindowSync) setTailWindow({ sessionId: sessionKey, cached: isCached, seeded: nextSeeded, hiddenTop });
   }, [needsWindowSync, sessionKey, isCached, nextSeeded, hiddenTop]);
+  const scroller = useRef<HTMLDivElement>(null);
+  /** The row the reader just opened or folded, where it was: the next layout keeps it there. */
+  const held = useRef<HeldAnchor | null>(null);
+  const holdRow = useCallback((row: Element) => {
+    const element = scroller.current;
+    if (!element) return;
+    held.current = { element: row, offset: row.getBoundingClientRect().top - element.getBoundingClientRect().top };
+  }, []);
+  const following = useRef(true);
+  const lastScrollTop = useRef(0);
+  const lastMaxScrollTop = useRef(0);
+  /**
+   * The visible rows at the top of the view and their document-space offsets. Whatever goes in
+   * above them (an older page, a loading note) shifts scrollTop by the exact layout delta so what
+   * is being read stays pixel-locked.
+   */
+  const anchor = useRef<ScrollAnchor | null>(null);
+  /** Fresh anchor captured synchronously right before prepended rows commit to the DOM. */
+  const prependAnchor = useRef<ScrollAnchor | null>(null);
+  /** True from pre-commit prepend capture until synchronous layout restoration finishes. */
+  const pendingPrepend = useRef(false);
+  /** ScrollTop written programmatically by anchor restoration so its queued scroll event never cascades loads. */
+  const programmaticScrollTop = useRef<number | null>(null);
   const hiddenTopRef = useRef(hiddenTop);
   hiddenTopRef.current = hiddenTop;
   const revealOlder = useCallback(() => {
     if (hiddenTopRef.current > 0) {
+      const element = scroller.current;
+      if (element && !following.current && !held.current && !pendingPrepend.current) {
+        prependAnchor.current = findAnchor(element) ?? anchor.current;
+        pendingPrepend.current = true;
+      }
+      const nextHiddenTop = Math.max(0, hiddenTopRef.current - REVEAL_OLDER_STEP);
+      hiddenTopRef.current = nextHiddenTop;
       setTailWindow(prev => ({
         sessionId: sessionKey,
         cached: isCached,
         seeded: true,
-        hiddenTop: Math.max(0, Math.min(prev.sessionId === sessionKey ? prev.hiddenTop : hiddenTopRef.current, hiddenTopRef.current) - REVEAL_OLDER_STEP),
+        hiddenTop: Math.max(0, Math.min(prev.sessionId === sessionKey ? prev.hiddenTop : nextHiddenTop, nextHiddenTop)),
       }));
       return true;
     }
@@ -153,58 +183,96 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   const dismiss = useCallback((id: string) => {
     if (sessionRef.current) workbench.dismissPending(sessionRef.current, id);
   }, [workbench]);
-  const scroller = useRef<HTMLDivElement>(null);
-  /** The row the reader just opened or folded, where it was: the next layout keeps it there. */
-  const held = useRef<ScrollAnchor | null>(null);
-  const holdRow = useCallback((row: Element) => {
-    const element = scroller.current;
-    if (!element) return;
-    held.current = { element: row, offset: row.getBoundingClientRect().top - element.getBoundingClientRect().top };
-  }, []);
-  const following = useRef(true);
-  const lastScrollTop = useRef(0);
-  const lastMaxScrollTop = useRef(0);
   const followEnd = (element: HTMLDivElement) => {
     scrollToEnd(element);
     // Record commanded movement now, not when its delayed scroll event arrives.
     lastScrollTop.current = element.scrollTop;
     lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+    programmaticScrollTop.current = null;
   };
+  const applyAnchorRestore = useCallback((element: HTMLDivElement, allowHeightFallback: boolean) => {
+    const targetAnchor = prependAnchor.current ?? anchor.current;
+    const moved = restoreScrollAnchor(element, targetAnchor, allowHeightFallback);
+    if (moved) {
+      programmaticScrollTop.current = element.scrollTop;
+      lastScrollTop.current = element.scrollTop;
+    }
+    lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+    prependAnchor.current = null;
+    pendingPrepend.current = false;
+    anchor.current = findAnchor(element);
+  }, []);
   /**
-   * Runs synchronously in layout effects after transcript/row commits so clamped shrinks
-   * (e.g. a completed tool card collapsing its running preview) update tracked bounds before
-   * subsequent growth or a delayed scroll event can mistake the clamp for upward reader scroll.
+   * Runs synchronously in layout effects after transcript/row commits:
+   * - When following the end, keeps tracked bounds in sync across clamped shrinks (e.g. a completed
+   *   tool card collapsing its running preview) and pins to bottom.
+   * - When scrolled up in history, synchronously restores the scroll anchor BEFORE paint,
+   *   ResizeObserver, or any queued scroll event can observe prepended rows at the old scrollTop.
    */
   const syncLayout = useCallback(() => {
     const element = scroller.current;
-    if (!element || !following.current || held.current) return;
-    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-    if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
+    if (!element) return;
+    if (held.current) {
+      const opened = held.current;
+      held.current = null;
+      const moved = restoreHeldAnchor(element, opened);
+      if (moved) programmaticScrollTop.current = element.scrollTop;
       lastScrollTop.current = element.scrollTop;
-      lastMaxScrollTop.current = maxTop;
-    } else if (element.scrollTop < lastScrollTop.current - 0.5 && maxTop >= lastMaxScrollTop.current - 0.5 && !isAtScrollEnd(maxTop - element.scrollTop)) {
+      lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+      following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
+      setShowJump(!following.current);
+      prependAnchor.current = null;
+      pendingPrepend.current = false;
+      anchor.current = findAnchor(element);
       return;
-    } else {
-      followEnd(element);
     }
-  }, []);
+    if (following.current) {
+      const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+      if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
+        lastScrollTop.current = element.scrollTop;
+        lastMaxScrollTop.current = maxTop;
+      } else if (element.scrollTop < lastScrollTop.current - 0.5 && maxTop >= lastMaxScrollTop.current - 0.5 && !isAtScrollEnd(maxTop - element.scrollTop)) {
+        return;
+      } else {
+        followEnd(element);
+      }
+      anchor.current = findAnchor(element);
+      return;
+    }
+    applyAnchorRestore(element, pendingPrepend.current);
+  }, [applyAnchorRestore]);
   const [showJump, setShowJump] = useState(false);
   const [hasNew, setHasNew] = useState(false);
-  /**
-   * The message at the top of the view and how far down the view it sat. Whatever goes in above it
-   * (an older page, a loading note) moves the scroll by as much, so what is read stays put.
-   */
-  const anchor = useRef<ScrollAnchor | null>(null);
   const messageCount = transcript?.messages.length ?? 0;
   /** The newest row as of the last layout: a different one is something new below. */
   const seenLastRow = useRef<string | undefined>(undefined);
   const seenLastMessage = useRef<string | undefined>(undefined);
+
+  // Capture live DOM geometry synchronously BEFORE React renders/commits prepended feed rows
+  // (e.g. when loadOlderHistory finishes) so the anchor reflects the exact pre-prepend viewport.
+  useLayoutEffect(() => {
+    let prevFirstId = feed.items[0]?.id ?? null;
+    return feed.subscribe(() => {
+      const didPrepend = hasPrependedBefore(feed.items, prevFirstId);
+      prevFirstId = feed.items[0]?.id ?? null;
+      const element = scroller.current;
+      if (!didPrepend || !element || following.current || held.current) return;
+      if (!pendingPrepend.current) {
+        prependAnchor.current = findAnchor(element) ?? anchor.current;
+        pendingPrepend.current = true;
+      }
+    });
+  }, [feed]);
 
   // A new chat on screen starts at its newest message; before it is drawn, so it never shows
   // anywhere else first.
   useLayoutEffect(() => {
     following.current = true;
     anchor.current = null;
+    prependAnchor.current = null;
+    pendingPrepend.current = false;
+    programmaticScrollTop.current = null;
+    held.current = null;
     seenLastRow.current = feed.items.at(-1)?.id;
     seenLastMessage.current = feed.lastMessageId;
     setShowJump(false);
@@ -255,11 +323,13 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
       if (opened) {
         // A row the reader opened or folded stays where it is; the end is followed again only if
         // it is still in view.
-        restoreAnchor(element, opened);
+        const moved = restoreHeldAnchor(element, opened);
+        if (moved) programmaticScrollTop.current = element.scrollTop;
         lastScrollTop.current = element.scrollTop;
         lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
         following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
         setShowJump(!following.current);
+        anchor.current = findAnchor(element);
       } else if (following.current) {
         // Respect an upward scroll whose scroll event has not been dispatched yet, while still
         // following across layout shrinks and sub-pixel zoom rounding.
@@ -273,36 +343,49 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
         } else {
           followEnd(element);
         }
+        anchor.current = findAnchor(element);
       } else {
-        restoreAnchor(element, anchor.current);
-        lastScrollTop.current = element.scrollTop;
-        lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+        applyAnchorRestore(element, pendingPrepend.current);
         if (added) setHasNew(true);
       }
-      anchor.current = findAnchor(element);
     });
     observer.observe(column);
     observer.observe(element); // Viewport/keyboard resizing can hide the tail without changing rows.
     return () => observer.disconnect();
-  }, []);
+  }, [applyAnchorRestore]);
 
   const onScroll = () => {
     const element = scroller.current;
     if (!element || !session) return;
-    // Near the end follows again, unless the view is on its way up from there.
+    const top = element.scrollTop;
     const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-    const fromEnd = maxTop - element.scrollTop;
+    const fromEnd = maxTop - top;
+    const isProgrammatic = programmaticScrollTop.current !== null && Math.abs(top - programmaticScrollTop.current) < 1;
+    programmaticScrollTop.current = null;
+    const previousTop = lastScrollTop.current;
     const clampedShrink = maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(fromEnd);
-    following.current = followsAfterScroll({
-      wasFollowing: following.current, previousTop: lastScrollTop.current,
-      top: element.scrollTop, fromEnd, clampedShrink,
-    });
-    lastScrollTop.current = element.scrollTop;
+    if (!isProgrammatic) {
+      // Near the end follows again, unless the view is on its way up from there.
+      following.current = followsAfterScroll({
+        wasFollowing: following.current, previousTop,
+        top, fromEnd, clampedShrink,
+      });
+    }
+    lastScrollTop.current = top;
     lastMaxScrollTop.current = maxTop;
     setShowJump(!following.current);
     if (following.current) setHasNew(false);
-    anchor.current = findAnchor(element);
-    if (element.scrollTop < OLDER_SLACK_PX && !following.current) {
+    if (!pendingPrepend.current) {
+      anchor.current = findAnchor(element);
+    }
+    if (shouldLoadOlderOnScroll({
+      following: following.current,
+      pendingPrepend: pendingPrepend.current,
+      previousTop,
+      top,
+      slackPx: OLDER_SLACK_PX,
+      programmatic: isProgrammatic,
+    })) {
       if (!revealOlder() && chat?.history.kind === "loaded" && chat.history.hasOlder) {
         void workbench.loadOlderHistory(session.sessionId);
       }
@@ -316,6 +399,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     if (!following.current || !element) return;
     if (element.scrollTop <= 0.5 || element.scrollHeight <= element.clientHeight + 1) return;
     following.current = false;
+    anchor.current = findAnchor(element);
     setShowJump(true);
   };
   const onWheel = (event: WheelEvent<HTMLDivElement>) => {
@@ -357,6 +441,9 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     setHasNew(false);
     held.current = null;
     anchor.current = null;
+    prependAnchor.current = null;
+    pendingPrepend.current = false;
+    programmaticScrollTop.current = null;
     // Commit all revealed rows before measuring the destination; never scroll to yesterday's tail.
     flushSync(() => { if (session) void workbench.jumpToLatest(session.sessionId); });
     followEnd(element);
@@ -368,6 +455,9 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     setHasNew(false);
     held.current = null;
     anchor.current = null;
+    prependAnchor.current = null;
+    pendingPrepend.current = false;
+    programmaticScrollTop.current = null;
     if (scroller.current) followEnd(scroller.current);
     await workbench.send(delivery);
   };
@@ -420,12 +510,15 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     const split = element.querySelector<HTMLElement>(`[data-split="${focus.cursor}"]`);
     const target = split ?? element.querySelector<HTMLElement>(`[data-record="${focus.cursor}"]`);
     const y = focus.offset ?? (element.getBoundingClientRect().top + element.clientHeight * 0.38);
-    setScrollTop(element, target ? element.scrollTop + target.getBoundingClientRect().top - y : 0);
+    const moved = setScrollTop(element, target ? element.scrollTop + target.getBoundingClientRect().top - y : 0);
     placed.current = focus;
     following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
     setShowJump(!following.current);
+    if (moved) programmaticScrollTop.current = element.scrollTop;
     lastScrollTop.current = element.scrollTop;
     lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+    prependAnchor.current = null;
+    pendingPrepend.current = false;
     anchor.current = findAnchor(element);
   }, [scope, session, focus, feed, chat?.cached, transcript, history, hiddenTop, workbench]);
 
@@ -433,17 +526,18 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   const answers = session && !chat?.cached ? workbench.answers : undefined;
   const empty = !session || (requests.length === 0 && !answers?.entries.length && messageCount === 0 && !transcript?.live.length && !chat?.waiting.length);
   // Keep commanded scroll tracking in sync across layout shrinks (e.g. activity row unmounting
-  // before a queued scroll event fires) and sync seen-row markers when initial short history loads
-  // without resizing the min-height: 100% column.
+  // before a queued scroll event fires), restore prepend/history-note anchors synchronously, and
+  // sync seen-row markers when initial short history loads without resizing the min-height: 100% column.
+  const hasOlderHistory = history.kind === "loaded" ? history.hasOlder : null;
   useLayoutEffect(() => {
     const element = scroller.current;
-    if (!element || !following.current) return;
-    if (history.kind === "loaded" && element.scrollHeight <= element.clientHeight + 2) {
+    if (!element) return;
+    if (following.current && history.kind === "loaded" && element.scrollHeight <= element.clientHeight + 2) {
       seenLastRow.current = feed.items.at(-1)?.id;
       seenLastMessage.current = feed.lastMessageId;
     }
     syncLayout();
-  }, [session?.sessionId, history.kind, working, awaitingReply, requests.length, empty, hiddenTop, showJump, hasQueuedBacklog, syncLayout]);
+  }, [session?.sessionId, history.kind, hasOlderHistory, working, awaitingReply, requests.length, empty, hiddenTop, showJump, hasQueuedBacklog, syncLayout]);
   const trouble = !host ? null
     : workbench.hostsPhase === "cached" ? `Connecting to ${host.label}…`
     : host.status !== "online" ? `${host.label} is offline`
@@ -478,6 +572,12 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
           {hiddenTop > 0 || (history.kind === "loaded" && history.hasOlder) ? (
             <button className="history-note link" onClick={() => {
               if (!session) return;
+              const element = scroller.current;
+              if (element) {
+                following.current = false;
+                setShowJump(true);
+                anchor.current = findAnchor(element);
+              }
               if (!revealOlder()) void workbench.loadOlderHistory(session.sessionId);
             }}>Load earlier messages</button>
           ) : null}
@@ -1178,9 +1278,11 @@ function AgentPicker({ workbench }: { workbench: ChatWorkbench }) {
  * Scrolls only when the view is not there already. Setting the scroll position at all, even to
  * where it is, ends the momentum of a fling on macOS and iOS, so the view would stop dead.
  */
-function setScrollTop(scroller: HTMLElement, top: number): void {
+function setScrollTop(scroller: HTMLElement, top: number): boolean {
   const target = Math.max(0, Math.min(top, scroller.scrollHeight - scroller.clientHeight));
-  if (Math.abs(scroller.scrollTop - target) >= 1) scroller.scrollTop = target;
+  if (Math.abs(scroller.scrollTop - target) < 1) return false;
+  scroller.scrollTop = target;
+  return true;
 }
 
 function scrollToEnd(scroller: HTMLElement): void {
@@ -1200,26 +1302,96 @@ function hasNestedUpwardScroller(target: EventTarget | null, scroller: HTMLEleme
   return false;
 }
 
-type ScrollAnchor = { element: Element; offset: number };
+type HeldAnchor = { element: Element; offset: number };
 
-/** The first message still showing at the top of the transcript; notes come and go, so never one. */
+interface DomAnchorCandidate extends AnchorCandidate {
+  element: Element;
+}
+
+type ScrollAnchor = ScrollAnchorSnapshot<DomAnchorCandidate>;
+
+/** Keep enough visible fallback rows to survive top tool-group merges/collapses during prepend. */
+const MAX_ANCHOR_CANDIDATES = 8;
+
+function rowIdentity(element: Element): string | null {
+  return element.getAttribute("data-row-id") ?? element.getAttribute("data-record");
+}
+
+/** Whether `items` now has older rows prepended ahead of the previously first row id. */
+function hasPrependedBefore(items: readonly FeedItem[], prevFirstId: string | null): boolean {
+  if (prevFirstId === null || items[0]?.id === prevFirstId) return false;
+  for (let index = 1; index < items.length; index++) {
+    if (items[index]?.id === prevFirstId) return true;
+  }
+  return false;
+}
+
+/** The visible non-note rows starting at the top of the transcript, with document-space offsets. */
 function findAnchor(scroller: HTMLElement): ScrollAnchor | null {
   const top = scroller.getBoundingClientRect().top;
   const column = scroller.firstElementChild;
   if (!column) return null;
+  const scrollTop = scroller.scrollTop;
+  const candidates: DomAnchorCandidate[] = [];
   for (const element of Array.from(column.children)) {
     if (element.classList.contains("history-note")) continue;
     const box = element.getBoundingClientRect();
-    if (box.bottom > top) return { element, offset: box.top - top };
+    if (box.height <= 0 || box.bottom <= top) continue;
+    const offset = box.top - top;
+    candidates.push({
+      element,
+      rowId: rowIdentity(element),
+      offset,
+      docTop: scrollTop + offset,
+    });
+    if (candidates.length >= MAX_ANCHOR_CANDIDATES) break;
   }
-  return null;
+  if (!candidates.length) return null;
+  return { candidates, scrollTop, scrollHeight: scroller.scrollHeight };
 }
 
-/** Scrolls so the anchor sits where it was, whatever went in or came out above it. */
-function restoreAnchor(scroller: HTMLElement, anchor: ScrollAnchor | null): void {
-  if (!anchor || !anchor.element.isConnected) return;
-  const offset = anchor.element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  setScrollTop(scroller, scroller.scrollTop + offset - anchor.offset);
+/** Restores a reader's scroll position after rows or notes change above the viewport. */
+function restoreScrollAnchor(scroller: HTMLElement, anchor: ScrollAnchor | null, allowHeightFallback: boolean): boolean {
+  const column = scroller.firstElementChild;
+  if (!anchor || !column) return false;
+  const scrollerTop = scroller.getBoundingClientRect().top;
+  let byRowId: Map<string, Element> | null = null;
+  const shift = computeAnchorShift(
+    anchor,
+    scroller.scrollTop,
+    scroller.scrollHeight,
+    candidate => {
+      if (candidate.element.isConnected && column.contains(candidate.element)) {
+        const box = candidate.element.getBoundingClientRect();
+        if (box.height > 0) return box.top - scrollerTop;
+      }
+      if (candidate.rowId !== null) {
+        if (!byRowId) {
+          byRowId = new Map();
+          for (const child of Array.from(column.children)) {
+            const id = rowIdentity(child);
+            if (id !== null && !byRowId.has(id)) byRowId.set(id, child);
+          }
+        }
+        const replacement = byRowId.get(candidate.rowId);
+        if (replacement) {
+          const box = replacement.getBoundingClientRect();
+          if (box.height > 0) return box.top - scrollerTop;
+        }
+      }
+      return null;
+    },
+    allowHeightFallback,
+  );
+  if (Math.abs(shift) < 1) return false;
+  return setScrollTop(scroller, scroller.scrollTop + shift);
+}
+
+/** Keeps an explicitly toggled row pinned to its exact viewport Y position (HoldRow). */
+function restoreHeldAnchor(scroller: HTMLElement, held: HeldAnchor | null): boolean {
+  if (!held || !held.element.isConnected) return false;
+  const offset = held.element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  return setScrollTop(scroller, scroller.scrollTop + offset - held.offset);
 }
 
 /** The rows of a chat that does not exist yet: none. */

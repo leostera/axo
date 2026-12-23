@@ -2069,7 +2069,7 @@ export class ChatWorkbench {
       if (page.epoch === chat.epoch && chat.older === before) {
         chat.older = page.older;
         this.changeChat(sessionId, transcript => transcript.prepend(page.records));
-        chat.feed.restoreHistory(chat.transcript, chat.feedPending);
+        chat.feed.prependHistory(chat.transcript, chat.feedPending);
       }
       chat.history = { kind: "loaded", records: chat.transcript?.records.length ?? 0, hasOlder: chat.older !== null };
     } catch (error) {

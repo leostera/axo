@@ -77,6 +77,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const uploads = fakeAssetUploads();
   const modelSets = [];
   const prompts = [];
+  const olderCalls = [];
   let skipPromptReply = false;
   let missingProviderOnPrompt = false;
   let rejectNextModel = false;
@@ -274,9 +275,11 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
         if (result.error) return socket.send(JSON.stringify({ jsonrpc: "2.0", id: call.id, error: result.error }));
         return reply(result);
       }
-      if (call.method === "axo.client.session.older" && branches) {
+      if (call.method === "axo.client.session.older") {
+        olderCalls.push(call.params);
+        http.emit("session-older", call.params);
         const { sessionId, before, limit } = call.params;
-        const records = transcripts.get(sessionId).filter(line => line.cursor < before).slice(-limit);
+        const records = (transcripts.get(sessionId) ?? []).filter(line => line.cursor < before).slice(-limit);
         return reply({ epoch: 1, records, older: records[0]?.cursor > 1 ? records[0].cursor : null });
       }
       if (call.method === QUEUE_METHOD) {
@@ -374,7 +377,7 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
     });
   });
   return {
-    http, wss, modelSets, prompts, answers, uploads, projectState, projectDefaults: defaultsState, assistant,
+    http, wss, modelSets, prompts, olderCalls, answers, uploads, projectState, projectDefaults: defaultsState, assistant,
     holdReplies(method) { heldReplies.set(method, []); },
     repliesHeld(method) { return heldReplies.get(method)?.length ?? 0; },
     releaseReplies(method, error) {

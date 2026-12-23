@@ -266,14 +266,14 @@ export const MessageView = memo(function MessageView({ message, working, live = 
       );
     case "thinking":
       return (
-        <div className={`message thinking-message${entering}`}>
+        <div className={`message thinking-message${entering}`} data-row-id={message.key}>
           {text(true)}
         </div>
       );
     case "share": {
       const share = message.share;
       if (!share) return null;
-      return <section className="share-status" aria-label="Session share" aria-live="polite">
+      return <section className="share-status" aria-label="Session share" aria-live="polite" data-row-id={message.key}>
         <strong>{share.label}</strong>
         <span>{share.redacted ? "With redaction" : "Without redaction"}</span>
         {share.error && <p>{share.error}</p>}
@@ -282,12 +282,12 @@ export const MessageView = memo(function MessageView({ message, working, live = 
     }
     case "notice":
     case "warning":
-      return <div className={`message transcript-notice${message.role === "warning" ? " transcript-warning" : ""}${entering}`}>{message.text}</div>;
+      return <div className={`message transcript-notice${message.role === "warning" ? " transcript-warning" : ""}${entering}`} data-row-id={message.key}>{message.text}</div>;
     case "tool":
       if (message.tool?.page && message.tool.status === "completed") {
-        return <WidgetFrame page={message.tool.page} openHref={webviewRoute(message.tool.page.asset) ?? undefined} />;
+        return <WidgetFrame page={message.tool.page} openHref={webviewRoute(message.tool.page.asset) ?? undefined} rowId={message.key} />;
       }
-      return message.tool ? <ToolCard tool={message.tool} working={working} enter={enter} group={group} /> : null;
+      return message.tool ? <ToolCard tool={message.tool} working={working} enter={enter} group={group} rowId={message.key} /> : null;
   }
 });
 
@@ -296,7 +296,7 @@ export function PendingView({ prompt, onDismiss }: { prompt: WaitingPrompt; onDi
   const blocks = useMemo(() => parseMarkdown(prompt.text), [prompt.text]);
   const optimistic = prompt.state === "sending" || prompt.state === "sent";
   return (
-    <div className={optimistic ? "message user-message" : `message user-message pending pending-${prompt.state}`} data-testid="pending-prompt">
+    <div className={optimistic ? "message user-message" : `message user-message pending pending-${prompt.state}`} data-testid="pending-prompt" data-row-id={`pending:${prompt.id}`}>
       {prompt.files.length ? (
         <div className="pending-files">
           {prompt.files.map((name, index) => <span key={`${index}:${name}`} className="pending-file"><Icon name="paperclip" size={13} />{name}</span>)}
