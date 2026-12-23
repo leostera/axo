@@ -2,6 +2,7 @@ import { mentionsSkill, skillPrompt, validSkillName } from "./skill-mention.ts";
 import { z } from "zod";
 import { uuid } from "./identity.ts";
 import { attachmentsSchema } from "./assets.ts";
+import { messageOriginSchema } from "./message-origin.ts";
 import { commandIdSchema, sessionIdSchema } from "./v1.ts";
 
 /** An account client talks to Axo here. None of these operations go to the harness. */
@@ -18,6 +19,7 @@ const prompt = {
   text: z.string().max(QUEUE_MAX_TEXT),
   skill: z.string().max(256).regex(validSkillName).optional(),
   attachments: attachmentsSchema,
+  origin: messageOriginSchema.optional(),
 };
 export const queueRequestSchema = z.discriminatedUnion("op", [
   z.object({ ...target, op: z.literal("list") }).strict(),
@@ -63,6 +65,7 @@ export function changeQueue(current: QueueSnapshot, request: QueueRequest): Queu
     if (item || items.length >= QUEUE_LIMIT) return null;
     const next = revisedQueueItem({
       id: request.id, text: request.text, skill: request.skill, attachments: request.attachments,
+      ...(request.origin ? { origin: request.origin } : {}),
       state: "queued", editing: false, delivery: "followUp",
     }, request.text);
     if (!next || next.skill !== request.skill) return null;

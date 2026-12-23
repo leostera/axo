@@ -24,7 +24,7 @@ import type {
   SessionStatus,
 } from "@axo/app";
 import { AxoRpcError, sealInput, type DeviceProof } from "@axo/app";
-import { ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type ElicitationContent, type HostMethodParams, type HostModel, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
+import { ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type ElicitationContent, type HostMethodParams, type HostModel, type MessageOrigin, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
 import { AssetTransfer, assetSizeError } from "./asset-transfer.ts";
 import { safeFileName, type UploadAsset } from "./assets.ts";
 
@@ -247,6 +247,8 @@ export interface WaitingPrompt {
   readonly state: PendingState;
   /** Sent from this tab: it can be taken off the screen once its fate is unknown. */
   readonly mine: boolean;
+  /** Optional first-class structured origin carried from queued host entries. */
+  readonly origin?: MessageOrigin;
 }
 
 /** A new model, thinking level, or both, for a Session's Pi. */
@@ -316,8 +318,15 @@ export class Chat {
     const rows = (this.transcript?.queued ?? []).map((prompt): WaitingPrompt => {
       const original = mine.get(prompt.commandId);
       mine.delete(prompt.commandId);
-      return { id: prompt.commandId, text: original?.text ?? prompt.text, files: original?.attachments.map(f => f.name) ?? prompt.files,
-        delivery: prompt.delivery, state: "queued", mine: !!original };
+      return {
+        id: prompt.commandId,
+        text: original?.text ?? prompt.text,
+        files: original?.attachments.map(f => f.name) ?? prompt.files,
+        delivery: prompt.delivery,
+        state: "queued",
+        mine: !!original,
+        ...(prompt.origin ? { origin: prompt.origin } : {}),
+      };
     });
     for (const prompt of mine.values()) {
       rows.push({ id: prompt.id, text: prompt.text, files: prompt.attachments.map(file => file.name),

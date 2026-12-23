@@ -132,7 +132,14 @@ test("cloudMcpCall persists structured axoOrigin for mcpfs_event, timer, and def
 
   await f.flush();
   const recs = await f.runtime.transcripts.records(session.sessionId);
-  const userEntries = recs.map(r => JSON.parse(r.line)).filter(e => e.type === "message" && e.message?.role === "user");
+  const parsed = recs.map(r => JSON.parse(r.line));
+  const queuedEntries = parsed.filter(e => e.type === "custom" && e.customType === "axo.command.queued");
+  assert.equal(queuedEntries.length, 3);
+  assert.deepEqual(queuedEntries[0].data.axoOrigin, mcpfsOrigin);
+  assert.deepEqual(queuedEntries[1].data.axoOrigin, timerOrigin);
+  assert.deepEqual(queuedEntries[2].data.axoOrigin, { kind: "agent" });
+
+  const userEntries = parsed.filter(e => e.type === "message" && e.message?.role === "user");
   assert.equal(userEntries.length, 3);
   assert.deepEqual(userEntries[0].axoOrigin, mcpfsOrigin);
   assert.deepEqual(userEntries[1].axoOrigin, timerOrigin);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { chromePath, hostId, listed, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
@@ -401,6 +401,193 @@ test("reorder queued messages by mouse and touch drag without disturbing a draft
     await page.reload({ waitUntil: "networkidle" });
     await order([second, first, third]);
     assert.equal(cloud.prompts.length, 0);
+  } finally {
+    if (app) await app.close();
+    else { cloud.wss.close(); cloud.http.close(); }
+  }
+});
+
+test("queued machine/event prompts render as semantic category-tinted pills while human queued rows stay plain", {
+  skip: !existsSync(chromePath) && "Chrome/Chromium is required",
+  timeout: 90_000,
+}, async () => {
+  const history = [
+    record(1, { role: "user", timestamp: 1_735_000_000_000, content: [{ type: "text", text: "Keep an eye on Clankmail and the workers while tests run." }] }),
+    record(2, { role: "assistant", timestamp: 1_735_000_001_000, content: [{ type: "text", text: "Running the full validation suite now — any incoming wakeups will queue cleanly below." }] }),
+  ];
+  const cloud = await startCloud(new Map([[chat, history]]), [{ ...listed(chat, "Pretty queue events", history.length), status: "working" }]);
+  const shots = process.env.AXO_WEB_SHOTS;
+  if (shots) mkdirSync(shots, { recursive: true });
+  let app;
+  try {
+    app = await startApp(cloud);
+    const page = await app.browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chat}`, { waitUntil: "networkidle" });
+    await page.getByTestId("agent-activity").waitFor();
+
+    const clankmailText = [
+      "[From a local program]",
+      "",
+      "[mcpfs event: upstream.event (clankmail)]",
+      "id=evt_q_clank_1 | sub=sub_evt_clank1 | cursor=seq:88 | label=inbox watcher | eventType=mail.received | timestamp=2026-12-23T03:10:00.000Z",
+      "```json",
+      JSON.stringify({
+        server: "clankmail",
+        eventType: "mail.received",
+        deliveryId: "evt_q_clank_1",
+        payload: { address: "leo@clank.im", count: 1 },
+      }, null, 2),
+      "```",
+    ].join("\n");
+
+    const supervisionText = [
+      "[Supervision: completed] 🧪 API Tests (macbook:sess-123) — supervision sup_abc123",
+      "Final message: All 42 tests passed.",
+      'Use agents_history(agentId: "macbook:sess-123") if you need full output.',
+    ].join("\n");
+
+    // 1. Host-accepted raw `[mcpfs event: upstream.event (clankmail)]` prompt.
+    cloud.custom(chat, "axo.command.queued", {
+      commandId: "q-clankmail",
+      delivery: "followUp",
+      text: clankmailText,
+      attachments: [],
+    });
+
+    // 2. Host-accepted clean-prose prompt with structured `axoOrigin` (e.g. Axo Cloud `agents_prompt`).
+    cloud.custom(chat, "axo.command.queued", {
+      commandId: "q-coord-host",
+      delivery: "followUp",
+      text: "Share the green commit SHA once checks finish.",
+      attachments: [],
+      axoOrigin: {
+        kind: "agent",
+        sender: { id: "cloudflare_macbook_pro:9de4ba07-c886-45d8-b515-2daae7f5a293", name: "Axo Coordinator", emoji: "🧭" },
+      },
+    });
+
+    // 3. Host-accepted `[Supervision: completed]` prompt.
+    cloud.custom(chat, "axo.command.queued", {
+      commandId: "q-supervision",
+      delivery: "followUp",
+      text: supervisionText,
+      attachments: [],
+    });
+
+    // 4. Held `QueueItem` with structured `origin` (account-side follow-up queue).
+    cloud.enqueueFollowUp(chat, {
+      id: "44444444-4444-4444-8444-444444444444",
+      text: "Verify mobile queue layout too.",
+      origin: {
+        kind: "agent",
+        sender: { id: "axo_cloud:coord-2", name: "Axo Coordinator", emoji: "🧭" },
+      },
+    });
+
+    // 5. Ordinary human-typed queued follow-up (via composer Alt+Enter).
+    const input = page.getByRole("textbox", { name: "Message", exact: true });
+    const humanText = "Also check the build artifact size.";
+    await input.fill(humanText);
+    await input.press("Alt+Enter");
+
+    const rows = queuedRows(page);
+    await rows.nth(4).waitFor();
+    assert.equal(await rows.count(), 5);
+
+    // Zero raw `[mcpfs event:` / `id=evt_` / `[Supervision:` / `[From a local program]` leaked in visible queue text!
+    const shelfText = await page.locator(".queue-shelf").innerText();
+    for (const forbidden of ["[mcpfs event:", "id=evt_", "[Supervision:", "[From a local program]", '"deliveryId"']) {
+      assert.ok(!shelfText.includes(forbidden), `Queue shelf leaked raw event markup (${forbidden}): ${shelfText}`);
+    }
+
+    // Verify all 4 event rows render semantic icons, titles, details, and category/tone classes.
+    const eventBadges = page.locator(".queue-shelf").getByTestId("queue-event");
+    assert.equal(await eventBadges.count(), 4);
+
+    const expectedEvents = [
+      { kind: "mcpfs", category: "mail", tone: "neutral", icon: "mail", title: "Clankmail: You got mail!", detail: "leo@clank.im" },
+      { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from 🧭 Axo Coordinator", detail: "Share the green commit SHA once checks finish." },
+      { kind: "supervision", category: "supervision", tone: "success", icon: "check", title: "🧪 API Tests finished", detail: "All 42 tests passed." },
+      { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from 🧭 Axo Coordinator", detail: "Verify mobile queue layout too." },
+    ];
+    for (const [index, want] of expectedEvents.entries()) {
+      const badge = eventBadges.nth(index);
+      assert.equal(await badge.getAttribute("data-event-kind"), want.kind);
+      assert.equal(await badge.getAttribute("data-event-category"), want.category);
+      assert.equal(await badge.getAttribute("data-event-tone"), want.tone);
+      assert.equal(await badge.locator(".queue-event-icon > svg.icon").getAttribute("data-icon"), want.icon);
+      assert.equal(await badge.getByTestId("queue-event-title").innerText(), want.title);
+      assert.equal(await badge.getByTestId("queue-event-detail").innerText(), want.detail);
+    }
+
+    // Ordinary human row keeps `.queue-text` and full edit/delete behavior untouched!
+    const humanRow = rows.nth(4);
+    assert.equal(await humanRow.locator(".queue-text").innerText(), humanText);
+    assert.equal(await humanRow.getByTestId("queue-event").count(), 0);
+    assert.equal(await humanRow.getByRole("button", { name: "Delete", exact: true }).count(), 1);
+    assert.equal(await humanRow.getByRole("button", { name: "More actions", exact: true }).count(), 1);
+
+    // Capture desktop (1280x860) and mobile (390x844) screenshots in light & dark mode + assert zero overflow.
+    for (const [label, viewport] of [
+      ["desktop-1280x860", { width: 1280, height: 860 }],
+      ["mobile-390x844", { width: 390, height: 844 }],
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.waitForFunction(wide => document.querySelector(".stack")?.classList.contains("wide") === wide, viewport.width >= 900);
+      if (shots) {
+        for (const mode of ["light", "dark"]) {
+          await page.evaluate(appearance => document.documentElement.setAttribute("data-appearance", appearance), mode);
+          await page.screenshot({ path: resolve(shots, `pretty-queue-${label}-${mode}.png`) });
+        }
+        await page.evaluate(() => document.documentElement.removeAttribute("data-appearance"));
+      }
+      const layout = await page.evaluate(() => {
+        const shelf = document.querySelector(".queue-shelf");
+        const shelfRect = shelf.getBoundingClientRect();
+        const overflow = [...document.querySelectorAll(".queue-row, .queue-event, .queue-event-header")]
+          .filter(el => el.scrollWidth > el.clientWidth + 1)
+          .map(el => ({ class: el.className, scroll: el.scrollWidth, client: el.clientWidth }));
+        const outOfBounds = [...document.querySelectorAll(".queue-row")].filter(row => {
+          const r = row.getBoundingClientRect();
+          return r.left < shelfRect.left - 1 || r.right > shelfRect.right + 1;
+        }).length;
+        return {
+          overflow,
+          outOfBounds,
+          pageFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        };
+      });
+      assert.deepEqual(layout.overflow, [], `${label}: ${JSON.stringify(layout)}`);
+      assert.equal(layout.outOfBounds, 0, `${label}: rows must stay within queue shelf`);
+      assert.equal(layout.pageFits, true, `${label}: page must not overflow horizontally`);
+    }
+
+    // Expanding a queued event reveals clean prose / metadata without raw `[mcpfs event:` brackets.
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await eventBadges.nth(0).click();
+    const mailExpanded = await eventBadges.nth(0).getByTestId("queue-event-expanded").innerText();
+    assert.ok(mailExpanded.includes("clankmail") && mailExpanded.includes("mail.received"));
+    assert.ok(!mailExpanded.includes("[mcpfs event:"));
+    await eventBadges.nth(1).click();
+    assert.equal(
+      await eventBadges.nth(1).getByTestId("queue-event-expanded").innerText(),
+      "Share the green commit SHA once checks finish.",
+    );
+
+    // Editing and deleting the human queued message still work identically.
+    await humanRow.getByRole("button", { name: "More actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit message", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "Edit queued message", exact: true });
+    await editor.fill("Check both desktop and mobile bundle sizes.");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.locator(".queue-text").filter({ hasText: "Check both desktop and mobile bundle sizes." }).waitFor();
+    await humanRow.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.locator(".queue-text").filter({ hasText: "Check both desktop and mobile bundle sizes." }).waitFor({ state: "detached" });
+    assert.equal(await rows.count(), 4);
+
+    assert.deepEqual(errors, []);
   } finally {
     if (app) await app.close();
     else { cloud.wss.close(); cloud.http.close(); }

@@ -1,15 +1,22 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Attachment } from "@axo/protocol";
 import { revisedFollowUp, type FollowUp } from "./follow-ups.ts";
 import { Alert } from "./alert.tsx";
 import { Icon } from "./icons.tsx";
 import { pendingLabel } from "./pi-controls.ts";
+import { parseSystemEventMessage, type SystemEvent } from "./system-events.ts";
 import type { ChatWorkbench } from "./workbench.ts";
 
 export type QueuePreference = { enabled: boolean; toggle: () => void };
 
-function MessageText({ text, files, preview }: { text: string; files: readonly string[]; preview?: Attachment }) {
+function isCompactMetaTag(event: SystemEvent): boolean {
+  const detail = event.detail;
+  if (!detail || detail.length > 36) return false;
+  return !/\s/.test(detail) || (event.category === "mail" && detail.includes("@") && !detail.includes(" · "));
+}
+
+function PlainMessageText({ text, files, preview }: { text: string; files: readonly string[]; preview?: Attachment }) {
   const [expanded, expand] = useState(false);
   const [missing, setMissing] = useState(false);
   const thumbnail = preview && !missing && preview.mimeType.startsWith("image/") && preview.size <= 4 * 1024 * 1024;
@@ -24,6 +31,82 @@ function MessageText({ text, files, preview }: { text: string; files: readonly s
       <span>{text || names}{expanded && text && files.length ? <small>{names}</small> : null}</span>
     </button>
   );
+}
+
+function QueuedEventText({ event, files, preview }: { event: SystemEvent; files: readonly string[]; preview?: Attachment }) {
+  const [expanded, expand] = useState(false);
+  const [missing, setMissing] = useState(false);
+  const thumbnail = preview && !missing && preview.mimeType.startsWith("image/") && preview.size <= 4 * 1024 * 1024;
+  const names = files.join(", ");
+  const summary = event.detail ? `${event.title} · ${event.detail}` : event.title;
+  const detailIsTag = isCompactMetaTag(event);
+  const expandedDetail = event.bodyText
+    || event.metadata.map(item => `${item.label}: ${item.value}`).join(" · ")
+    || null;
+  return (
+    <button
+      type="button"
+      className={`queue-event system-event-cat-${event.category} system-event-tone-${event.tone}`}
+      data-testid="queue-event"
+      data-event-kind={event.kind}
+      data-event-category={event.category}
+      data-event-tone={event.tone}
+      title={[summary, names].filter(Boolean).join("\n")}
+      aria-expanded={expanded}
+      onClick={() => expand(!expanded)}
+    >
+      <span className="queue-event-header">
+        {event.iconEmoji ? (
+          <span
+            className="queue-event-icon queue-event-icon-emoji"
+            aria-hidden="true"
+            data-testid="queue-event-emoji"
+            data-icon-emoji={event.iconEmoji}
+          >
+            {event.iconEmoji}
+          </span>
+        ) : (
+          <span className="queue-event-icon" aria-hidden="true">
+            <Icon name={event.icon} size={12} />
+          </span>
+        )}
+        <span className="queue-event-title" data-testid="queue-event-title">{event.title}</span>
+        {event.detail ? (
+          detailIsTag ? (
+            <span className="queue-event-detail queue-event-detail-tag" data-testid="queue-event-detail">
+              {event.detail}
+            </span>
+          ) : (
+            <>
+              <span className="queue-event-sep" aria-hidden="true">·</span>
+              <span className="queue-event-detail" data-testid="queue-event-detail">{event.detail}</span>
+            </>
+          )
+        ) : null}
+        {files.length > 0 && (thumbnail
+          ? <img className="queue-event-thumb" alt={names} draggable={false} loading="lazy" onError={() => setMissing(true)}
+              src={new URL("/api/v1/account/assets/" + preview.asset.slice(7), import.meta.env.VITE_AXO_API_BASE_URL || location.origin).href} />
+          : <span className="queue-event-file" aria-label={names}><Icon name="paperclip" size={13} /></span>)}
+      </span>
+      {expanded && (expandedDetail || names) ? (
+        <span className="queue-event-expanded" data-testid="queue-event-expanded">
+          {expandedDetail}
+          {names ? <small>{names}</small> : null}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
+function MessageText({ text, files, preview, systemEvent }: {
+  text: string;
+  files: readonly string[];
+  preview?: Attachment;
+  systemEvent?: SystemEvent | null;
+}) {
+  return systemEvent
+    ? <QueuedEventText event={systemEvent} files={files} preview={preview} />
+    : <PlainMessageText text={text} files={files} preview={preview} />;
 }
 
 function movable(row?: FollowUp): boolean {
@@ -97,6 +180,10 @@ function FollowUpRow({ rows, index, drag, workbench, preference }: {
   const menuId = useId();
   const editing = item.editing;
   const files = item.attachments.map(f => f.name);
+  const systemEvent = useMemo(
+    () => (item.skill ? null : parseSystemEventMessage(item.text, { structuredOrigin: item.origin })),
+    [item.skill, item.text, item.origin],
+  );
   const save = () => void workbench.changeFollowUp(item, "save", value);
   const cancel = () => void workbench.changeFollowUp(item, "cancel");
   useLayoutEffect(() => {
@@ -114,7 +201,7 @@ function FollowUpRow({ rows, index, drag, workbench, preference }: {
     box.querySelector("button")?.focus({ preventScroll: true });
   };
   return (
-    <li className="queue-row" data-testid="pending-prompt" draggable={draggable} data-queue-id={item.id}
+    <li className={systemEvent && !editing ? "queue-row queue-row-event" : "queue-row"} data-testid="pending-prompt" draggable={draggable} data-queue-id={item.id}
       data-drop={drag.target?.id === item.id ? drag.target.edge : undefined}
       onDragStart={event => {
         if (!draggable) return;
@@ -138,12 +225,12 @@ function FollowUpRow({ rows, index, drag, workbench, preference }: {
       }}>
       {item.state === "sending" ? (
         <>
-          <MessageText text={item.text} files={files} preview={item.attachments[0]} />
+          <MessageText text={item.text} files={files} preview={item.attachments[0]} systemEvent={systemEvent} />
           <span className="queue-status" role="status">Sending…</span>
         </>
       ) : item.state === "uncertain" ? (
         <>
-          <MessageText text={item.text} files={files} preview={item.attachments[0]} />
+          <MessageText text={item.text} files={files} preview={item.attachments[0]} systemEvent={systemEvent} />
           <span className="queue-status" role="status">Unconfirmed</span>
           <button type="button" className="queue-action" title="Retry with the same message ID"
             onClick={() => void workbench.retryFollowUp(item)}>Retry</button>
@@ -174,23 +261,25 @@ function FollowUpRow({ rows, index, drag, workbench, preference }: {
         </div>
       ) : (
         <>
-          <span className="queue-symbol" title={draggable ? "Drag to reorder" : "Queued for the next reply"}
-            onPointerDown={event => {
-              if (!draggable || !event.isPrimary || event.pointerType === "mouse") return;
-              event.preventDefault();
-              event.currentTarget.setPointerCapture(event.pointerId);
-              drag.source.current = item;
-            }}
-            onPointerMove={event => {
-              if (drag.source.current?.id === item.id && event.currentTarget.hasPointerCapture(event.pointerId)) drag.over(touchTarget(event));
-            }}
-            onPointerUp={event => {
-              if (drag.source.current?.id === item.id && event.currentTarget.hasPointerCapture(event.pointerId)) drag.drop(touchTarget(event));
-            }}
-            onLostPointerCapture={drag.end}>
-            <Icon name={draggable ? "grip" : "queued"} size={16} />
-          </span>
-          <MessageText text={item.text} files={files} preview={item.attachments[0]} />
+          {draggable || !systemEvent ? (
+            <span className="queue-symbol" title={draggable ? "Drag to reorder" : "Queued for the next reply"}
+              onPointerDown={event => {
+                if (!draggable || !event.isPrimary || event.pointerType === "mouse") return;
+                event.preventDefault();
+                event.currentTarget.setPointerCapture(event.pointerId);
+                drag.source.current = item;
+              }}
+              onPointerMove={event => {
+                if (drag.source.current?.id === item.id && event.currentTarget.hasPointerCapture(event.pointerId)) drag.over(touchTarget(event));
+              }}
+              onPointerUp={event => {
+                if (drag.source.current?.id === item.id && event.currentTarget.hasPointerCapture(event.pointerId)) drag.drop(touchTarget(event));
+              }}
+              onLostPointerCapture={drag.end}>
+              <Icon name={draggable ? "grip" : "queued"} size={16} />
+            </span>
+          ) : null}
+          <MessageText text={item.text} files={files} preview={item.attachments[0]} systemEvent={systemEvent} />
           {item.state === "failed" ? (
             <button type="button" className="queue-action" onClick={() => void workbench.changeFollowUp(item, "retry")}>
               <Icon name="warning" size={15} />Retry
@@ -242,16 +331,21 @@ export function QueuedMessages({ workbench, preference }: { workbench: ChatWorkb
   return (
     <div className="queue-shelf">
       <ol className="queue-list" aria-label="Queued messages">
-        {accepted.map(prompt => (
-          <li className="queue-row" key={prompt.id} data-testid="pending-prompt">
-            <span className="queue-symbol"><Icon name={prompt.delivery === "steer" ? "steer" : "queued"} size={16} /></span>
-            <MessageText text={prompt.text} files={prompt.files} />
-            <span className="queue-status" title={pendingLabel(prompt)}>
-              <span className="visually-hidden">{pendingLabel(prompt)}</span>
-              {prompt.delivery === "steer" ? "Steering" : prompt.delivery === "interrupt" ? "Interrupting" : "On host"}
-            </span>
-          </li>
-        ))}
+        {accepted.map(prompt => {
+          const systemEvent = parseSystemEventMessage(prompt.text, { structuredOrigin: prompt.origin });
+          return (
+            <li className={systemEvent ? "queue-row queue-row-event" : "queue-row"} key={prompt.id} data-testid="pending-prompt">
+              {systemEvent ? null : (
+                <span className="queue-symbol"><Icon name={prompt.delivery === "steer" ? "steer" : "queued"} size={16} /></span>
+              )}
+              <MessageText text={prompt.text} files={prompt.files} systemEvent={systemEvent} />
+              <span className="queue-status" title={pendingLabel(prompt)}>
+                <span className="visually-hidden">{pendingLabel(prompt)}</span>
+                {prompt.delivery === "steer" ? "Steering" : prompt.delivery === "interrupt" ? "Interrupting" : "On host"}
+              </span>
+            </li>
+          );
+        })}
         {held.map((item, index) => waitingIds.has(item.id) ? null : (
           <FollowUpRow key={item.id} rows={held} index={index} drag={drag} workbench={workbench} preference={preference} />
         ))}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { messageOriginSchema, sharedMessageSchema } from "../src/index.ts";
+import { changeQueue, messageOriginSchema, queueItemSchema, queueRequestSchema, sharedMessageSchema } from "../src/index.ts";
 
 test("messageOriginSchema validates all structured origin variants and enforces bounds", () => {
   const mcpfsEvent = messageOriginSchema.parse({
@@ -105,4 +105,73 @@ test("sharedMessageSchema accepts optional structured origin while keeping absen
     },
   });
   assert.equal(withOrigin.origin?.kind, "agent");
+});
+
+test("queueItemSchema and changeQueue carry optional structured origin while omitting it for human follow-ups", () => {
+  const hostId = "0b8f4e2a-7c1d-4e6b-9a3f-5d2c8e1b7a49";
+  const sessionId = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+  const origin = {
+    kind: "agent" as const,
+    sender: { id: "macbook:coord-1", name: "Axo Coordinator", emoji: "🧭" },
+  };
+
+  const humanReq = queueRequestSchema.parse({
+    op: "enqueue",
+    hostId,
+    sessionId,
+    revision: 0,
+    id: "11111111-1111-4111-8111-111111111111",
+    text: "Check the logs next.",
+    attachments: [],
+  });
+  const afterHuman = changeQueue({ revision: 0, items: [] }, humanReq);
+  assert.ok(afterHuman);
+  const [humanItem] = afterHuman.items;
+  assert.ok(humanItem);
+  assert.equal("origin" in humanItem, false);
+  assert.equal(queueItemSchema.parse(humanItem).origin, undefined);
+
+  const agentReq = queueRequestSchema.parse({
+    op: "enqueue",
+    hostId,
+    sessionId,
+    revision: 1,
+    id: "22222222-2222-4222-8222-222222222222",
+    text: "Please report test results.",
+    attachments: [],
+    origin,
+  });
+  const afterAgent = changeQueue(afterHuman, agentReq);
+  assert.ok(afterAgent);
+  const agentItem = afterAgent.items[1];
+  assert.ok(agentItem);
+  assert.deepEqual(agentItem.origin, origin);
+  assert.deepEqual(queueItemSchema.parse(agentItem).origin, origin);
+
+  // Editing, saving, and moving preserve origin cleanly.
+  const editing = changeQueue(afterAgent, {
+    op: "edit", hostId, sessionId, revision: 2, id: "22222222-2222-4222-8222-222222222222",
+  });
+  assert.ok(editing);
+  const saved = changeQueue(editing, {
+    op: "save", hostId, sessionId, revision: 3, id: "22222222-2222-4222-8222-222222222222",
+    text: "Please report full test results.",
+  });
+  assert.ok(saved);
+  assert.deepEqual(saved.items[1]?.origin, origin);
+
+  // Invalid origin is rejected by queue schemas.
+  assert.equal(
+    queueRequestSchema.safeParse({
+      op: "enqueue",
+      hostId,
+      sessionId,
+      revision: 0,
+      id: "33333333-3333-4333-8333-333333333333",
+      text: "Invalid origin",
+      attachments: [],
+      origin: { kind: "unknown" },
+    }).success,
+    false,
+  );
 });

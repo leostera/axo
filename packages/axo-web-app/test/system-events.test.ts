@@ -686,3 +686,77 @@ test("legacy fallback handles historical bracketed coordinator headers and bare 
     assert.equal(parseSystemEventMessage(human), null, `human prose must stay blue bubble: ${JSON.stringify(human)}`);
   }
 });
+
+test("queued host entries (axo.command.queued) carry structured axoOrigin and parse cleanly alongside raw event text", () => {
+  const queuedRecord = (cursor: number, data: Record<string, unknown>): TranscriptRecord => ({
+    cursor,
+    id: `q${cursor}`,
+    format: "pi/3",
+    line: JSON.stringify({
+      type: "custom",
+      id: `q${cursor}`,
+      parentId: null,
+      timestamp: "2026-12-23T03:00:00.000Z",
+      customType: "axo.command.queued",
+      data,
+    }),
+  });
+
+  const transcript = new ChatTranscript();
+  transcript.append([
+    queuedRecord(1, {
+      commandId: "cmd-mail",
+      delivery: "followUp",
+      text: [
+        "[mcpfs event: upstream.event (clankmail)]",
+        "id=evt_q1 | sub=sub_1 | cursor=seq:99 | eventType=mail.received | timestamp=2026-12-23T03:00:00.000Z",
+        "```json",
+        JSON.stringify({ server: "clankmail", eventType: "mail.received", payload: { address: "leo@clank.im", count: 1 } }),
+        "```",
+      ].join("\n"),
+      attachments: [],
+    }),
+    queuedRecord(2, {
+      commandId: "cmd-coord",
+      delivery: "followUp",
+      text: "Please report status once tests finish.",
+      attachments: [],
+      axoOrigin: {
+        kind: "agent",
+        sender: { id: "macbook:coord-1", name: "Axo Coordinator", emoji: "🧭" },
+      },
+    }),
+    queuedRecord(3, {
+      commandId: "cmd-human",
+      delivery: "followUp",
+      text: "Check the screenshot after that.",
+      attachments: [],
+    }),
+  ]);
+
+  assert.equal(transcript.queued.length, 3);
+  const [firstQueued, secondQueued, thirdQueued] = transcript.queued;
+  assert.ok(firstQueued && secondQueued && thirdQueued);
+  assert.equal(firstQueued.origin, undefined);
+  assert.deepEqual(secondQueued.origin, {
+    kind: "agent",
+    sender: { id: "macbook:coord-1", name: "Axo Coordinator", emoji: "🧭" },
+  });
+  assert.equal(thirdQueued.origin, undefined);
+
+  const mailEvent = parseSystemEventMessage(firstQueued.text, { structuredOrigin: firstQueued.origin });
+  assert.ok(mailEvent);
+  assert.equal(mailEvent.category, "mail");
+  assert.equal(mailEvent.icon, "mail");
+  assert.equal(mailEvent.title, "Clankmail: You got mail!");
+  assert.equal(mailEvent.detail, "leo@clank.im");
+
+  const coordEvent = parseSystemEventMessage(secondQueued.text, { structuredOrigin: secondQueued.origin });
+  assert.ok(coordEvent);
+  assert.equal(coordEvent.category, "agent");
+  assert.equal(coordEvent.icon, "arrowLeft");
+  assert.equal(coordEvent.title, "Message from 🧭 Axo Coordinator");
+  assert.equal(coordEvent.detail, "Please report status once tests finish.");
+
+  assert.equal(parseSystemEventMessage(thirdQueued.text, { structuredOrigin: thirdQueued.origin }), null);
+});

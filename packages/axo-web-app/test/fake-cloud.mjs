@@ -422,6 +422,24 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
       lines.push(next);
       send("axo.client.session.records", { sessionId, epoch: 1, records: [next], cursor: next.cursor });
     },
+    /** Enqueues a held follow-up directly into the host's account-side queue (including optional structured origin). */
+    enqueueFollowUp(sessionId, { id = crypto.randomUUID(), text, attachments = [], origin }) {
+      const session = sessions.find(s => s.sessionId === sessionId);
+      const current = queueOf(sessionId);
+      const next = changeQueue(current, {
+        op: "enqueue",
+        hostId: session.hostId,
+        sessionId,
+        revision: current.revision,
+        id,
+        text,
+        attachments,
+        ...(origin ? { origin } : {}),
+      });
+      if (!next) throw new Error("Failed to enqueue fixture follow-up");
+      saveQueue(session, next);
+      return next;
+    },
     progress(sessionId, snapshot) { send("axo.client.session.progress", { sessionId, slot: "message", snapshot }); },
     /** A running tool's output so far, as Pi sends it: by its call id. */
     toolProgress(sessionId, callId, snapshot) { send("axo.client.session.progress", { sessionId, slot: callId, snapshot }); },

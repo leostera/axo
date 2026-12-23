@@ -375,6 +375,7 @@ function sameRow(a: FeedRow, b: FeedRow): boolean {
     if (a.kind !== "waiting" || b.kind !== "waiting") return false;
     const x = a.prompt, y = b.prompt;
     return x === y || (x.id === y.id && x.text === y.text && x.state === y.state && x.delivery === y.delivery
+      && sameStructuredOrigin(x.origin, y.origin)
       && x.files.length === y.files.length && x.files.every((file, index) => file === y.files[index]));
   }
   return a.live === b.live && a.enter === b.enter && a.working === b.working

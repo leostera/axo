@@ -161,6 +161,8 @@ export interface QueuedPrompt {
   readonly text: string;
   /** The names of the files that go with it. */
   readonly files: readonly string[];
+  /** Optional first-class structured origin carried by `axo.command.queued`. */
+  readonly origin?: MessageOrigin;
 }
 
 /** A record as the conversation sees it: a message, a client's receipt or queued prompt, or nothing to show. */
@@ -198,6 +200,9 @@ export function entryOf(record: TranscriptRecord): Entry {
     if (typeof data?.commandId !== "string") return { kind: "other" };
     const files = (Array.isArray(data.attachments) ? data.attachments : [])
       .map(raw => asObject(raw)?.name).filter((name): name is string => typeof name === "string");
+    const rawOrigin = data.axoOrigin ?? data.origin;
+    const parsedOrigin = rawOrigin !== undefined ? messageOriginSchema.safeParse(rawOrigin) : null;
+    const origin = parsedOrigin?.success ? parsedOrigin.data : undefined;
     return {
       kind: "queued",
       prompt: {
@@ -205,6 +210,7 @@ export function entryOf(record: TranscriptRecord): Entry {
         delivery: data.delivery === "steer" || data.delivery === "interrupt" ? data.delivery : "followUp",
         text: typeof data.text === "string" ? data.text : "",
         files,
+        ...(origin ? { origin } : {}),
       },
     };
   }

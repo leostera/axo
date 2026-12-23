@@ -279,13 +279,19 @@ export class CloudAgentRuntime {
       entries.push({ type: "model_change", provider: selected.provider, modelId: selected.id });
     }
     this.deps.sql.exec("INSERT INTO cloud_prompts VALUES(?,?,?,?,?,?,?)", commandId, id, text, delivery, "accepting", crypto.randomUUID(), Date.now());
+    let parsedOrigin: MessageOrigin | undefined;
     if (origin) {
-      const parsedOrigin = messageOriginSchema.safeParse(origin);
-      if (parsedOrigin.success) {
-        this.deps.sql.exec("INSERT OR REPLACE INTO cloud_prompt_origins (id, origin_json) VALUES (?, ?)", commandId, JSON.stringify(parsedOrigin.data));
+      const checked = messageOriginSchema.safeParse(origin);
+      if (checked.success) {
+        parsedOrigin = checked.data;
+        this.deps.sql.exec("INSERT OR REPLACE INTO cloud_prompt_origins (id, origin_json) VALUES (?, ?)", commandId, JSON.stringify(parsedOrigin));
       }
     }
-    entries.push({ type: "custom", customType: "axo.command.queued", data: { commandId, delivery, text, attachments: [] } });
+    entries.push({
+      type: "custom",
+      customType: "axo.command.queued",
+      data: { commandId, delivery, text, attachments: [], ...(parsedOrigin ? { axoOrigin: parsedOrigin } : {}) },
+    });
     const accepting = this.transcripts.append(id, entries)
       .then(() => { this.deps.sql.exec("UPDATE cloud_prompts SET state='queued' WHERE id=? AND state='accepting'", commandId); })
       .catch(error => {
