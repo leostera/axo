@@ -233,6 +233,9 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
   public fileprivate(set) var endsRecord = false
   public fileprivate(set) var canEdit = false
   public fileprivate(set) var skill: String?
+  /// Typed pi/3 metadata and its cached presentation, distinct from ordinary human turns.
+  public fileprivate(set) var axoOrigin: MessageOrigin?
+  public fileprivate(set) var systemEvent: SystemEvent?
 
   /// Who this message is to the conversation on screen: the reply it is part of, or its record.
   public var key: String { replyKey ?? id }
@@ -485,7 +488,7 @@ public struct ChatTranscript: Equatable, Sendable {
       messages.append(ChatMessage(id: id, role: .notice, text: "Context compacted.", blocks: [], timestamp: nil, tool: nil))
       return
     }
-    guard case .message(let id, let message) = entry, let role = message["role"]?.stringValue else {
+    guard case .message(let id, let message, let origin) = entry, let role = message["role"]?.stringValue else {
       return
     }
     // The person's message sent by a client: keyed as its pending row was (see `PendingPrompt.key`).
@@ -534,6 +537,7 @@ public struct ChatTranscript: Equatable, Sendable {
       if let callID = tool?.callID {
         if let result = results[callID] { tool?.fill(result) } else if let output = toolOutput[callID] { tool?.output = output }
       }
+      let event = role == "user" ? SystemEvent.parse(piece.text, origin: origin, legacyOrigin: message["origin"]?.stringValue) : nil
       messages.append(
         ChatMessage(
           id: index == 0 ? id : "\(id)#\(index)", role: piece.role, text: piece.text,
@@ -542,7 +546,7 @@ public struct ChatTranscript: Equatable, Sendable {
           replyKey: role == "assistant"
             ? ChatMessage.replyKey(timestamp: timestamp, index: index) : index == 0 ? promptKey : promptKey.map { "\($0)#\(index)" },
           checkpoint: BranchPoint(cursor: record.cursor, hash: record.hash), endsRecord: index == recorded.count - 1,
-          canEdit: editable, skill: piece.skill))
+          canEdit: editable && event == nil, skill: piece.skill, axoOrigin: role == "user" ? origin : nil, systemEvent: event))
     }
     if role == "assistant" {
       let reason = message["stopReason"]?.stringValue
@@ -559,7 +563,7 @@ public struct ChatTranscript: Equatable, Sendable {
   private static func mayFollowReceipt(_ entry: Entry) -> Bool {
     switch entry {
     case .other, .compaction: true
-    case .message(_, let message): ["user", "system"].contains(message["role"]?.stringValue)
+    case .message(_, let message, _): ["user", "system"].contains(message["role"]?.stringValue)
     case .receipt, .queued, .share: false
     }
   }
@@ -571,7 +575,7 @@ public struct ChatTranscript: Equatable, Sendable {
 
   /// A record as the conversation sees it: a message, a client's receipt, or nothing to show.
   private enum Entry {
-    case message(id: String, JSONValue)
+    case message(id: String, JSONValue, MessageOrigin?)
     case receipt(commandId: String)
     case share(ShareStatus)
     case queued(QueuedPrompt)
@@ -605,7 +609,9 @@ public struct ChatTranscript: Equatable, Sendable {
     }
     guard value["type"]?.stringValue == "message", let message = value["message"], case .object = message
     else { return .other }
-    return .message(id: value["id"]?.stringValue ?? "#\(record.cursor)", message)
+    let rawOrigin = value["axoOrigin"].flatMap { $0 == .null ? nil : $0 } ?? message["axoOrigin"]
+    let origin = rawOrigin.flatMap { MessageOrigin($0) }
+    return .message(id: value["id"]?.stringValue ?? "#\(record.cursor)", message, origin)
   }
 
   private mutating func recordResult(of message: JSONValue) {

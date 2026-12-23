@@ -209,6 +209,7 @@ enum PreviewFixture {
         return #"{"role":"\#(role)","content":"\#(escaped)"}"#
       }
       let plan = "Yes. Here is the plan:\n\n# Plan\n1. Bring back the sliding **chats** menu\n2. Chat-first layout\n   - a rounded composer\n   - nothing else on screen\n3. Ship it\n\n> The old app is the reference.\n\n| Part | State |\n|---|---|\n| Menu | done |\n| Composer | in progress |\n\n---\n\nThe message box looks like this:\n\n```swift\nTextField(\"Message Axo\", text: $draft)\n    .padding(18)\n```\n\nI'll start with the menu."
+      if session == sessionID(2), ProcessInfo.processInfo.environment["AXO_PHONE_PREVIEW_ALIVE"] == "1" { return PreviewAliveEvents.messages }
       if session == sessionID(2) { return [message("user", "What's the plan?"), message("assistant", plan)] }
       if session == sessionID(3) {
         // Wider than the screen if laid out in one row: four pictures and a long command.

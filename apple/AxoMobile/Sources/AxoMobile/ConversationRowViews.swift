@@ -17,7 +17,12 @@ struct ConversationItemView: View {
 
   var body: some View {
     VStack(spacing: 0) { content }
-      .padding(.bottom, item.disclosure?.expanded == false ? Self.gap : item.group.map { !$0.last } == true ? 0 : Self.gap)
+      .padding(.bottom, bottomGap)
+  }
+
+  private var bottomGap: CGFloat {
+    if case .message(let shown) = item.row, shown.message.systemEvent != nil { return 8 }
+    return item.disclosure?.expanded == false ? Self.gap : item.group.map { !$0.last } == true ? 0 : Self.gap
   }
 
   @ViewBuilder private var content: some View {
@@ -33,7 +38,9 @@ struct ConversationItemView: View {
           }
         }
       }
-      if item.disclosure?.expanded != false {
+      if let event = shown.message.systemEvent {
+        SystemEventPill(event: event, message: shown.message, open: item.open) { feed.toggleOpen(item.id) }
+      } else if item.disclosure?.expanded != false {
         ChatMessageView(
           message: shown.message,
           // Only a tool's row asks whether Pi is working, so only tools redraw when it starts or stops.

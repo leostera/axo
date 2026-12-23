@@ -10,6 +10,7 @@ What changed in each published version of Axo. Every publish raises the minor ve
 
 ## 0.131 (phone build 109, Mac app build 400; axod 143 unchanged)
 
+- Render structured `axoOrigin` alive event and agent badges on iPhone/iPad, matching Web categories with expandable metadata and payloads; retain historical transcript fallbacks and ordinary human bubbles.
 - Match native and web icons, tighten the left sidebar, and group tool calls into semantic, collapsible blocks. Keep archived sessions in their projects and show working/idle elapsed durations.
 - Make mcpfs the first-class Integrations page on iPhone/iPad and show local mount health in Mac setup and settings. Retire legacy Apps and per-server sign-in UI; keep Activity Log on the account activity endpoints.
 

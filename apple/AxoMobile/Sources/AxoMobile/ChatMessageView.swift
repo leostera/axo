@@ -91,6 +91,7 @@ struct ChatMessageView: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .trailing)
+      .accessibilityIdentifier("human-message-\(message.id)")
     case .assistant:
       VStack(alignment: .leading, spacing: 16) {
         if !message.images.isEmpty { ChatImagesView(images: message.images, alignment: .leading) }
