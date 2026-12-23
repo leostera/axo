@@ -11,7 +11,10 @@ final class AxoMobilePrependAnchorTests: XCTestCase {
       "AXO_PHONE_PREVIEW_HISTORY": "1", "AXO_PHONE_PREVIEW_HISTORY_GATE": gate]
     app.launchArguments = ["-appearance", "light"]
     app.launch()
-    XCTAssertTrue(app.collectionViews["conversation-list"].waitForExistence(timeout: 20))
+    let list = app.collectionViews["conversation-list"]
+    XCTAssertTrue(list.waitForExistence(timeout: 20))
+    XCTAssertTrue(wait { metric("rows", in: list) == 12 && metric("older", in: list) == 1 },
+      "The initial open must finish before exercising an available-history gesture")
     return app
   }
 
@@ -113,12 +116,23 @@ final class AxoMobilePrependAnchorTests: XCTestCase {
   @MainActor
   func testAnImmediatelyReturningPageDoesNotCascadeDuringOneFling() throws {
     let gate = NSTemporaryDirectory() + "axo-history-fling-" + UUID().uuidString
-    for page in 1...3 { try Data().write(to: URL(fileURLWithPath: gate + "-\(page)")) }
     let app = launch(gate: gate)
     let list = app.collectionViews["conversation-list"]
-    XCTAssertTrue(wait { metric("rows", in: list) == 12 })
+    // Start just outside the prefetch band. A fling from the very end can stop short on a
+    // compact phone as variable-height cells replace estimates, never exercising pagination.
+    for _ in 0..<8 {
+      let gap = metric("top", in: list) - metric("viewport", in: list)
+      if gap <= 400 { break }
+      let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+      let finish = start.withOffset(CGVector(dx: 0, dy: min(gap - 350 + 15, list.frame.height * 0.4)))
+      start.press(forDuration: 0.05, thenDragTo: finish, withVelocity: .fast, thenHoldForDuration: 0.1)
+    }
+    XCTAssertEqual(requests(gate), 0, "Positioning must stay outside the prefetch band")
+    for page in 1...3 { try Data().write(to: URL(fileURLWithPath: gate + "-\(page)")) }
     list.swipeDown(velocity: .fast)
-    XCTAssertTrue(wait { requests(gate) > 0 })
+    let requested = wait { requests(gate) > 0 }
+    print("FLING ARRIVAL:", list.value ?? "nil", "requests:", requests(gate))
+    XCTAssertTrue(requested)
     RunLoop.current.run(until: Date().addingTimeInterval(2))
     XCTAssertEqual(requests(gate), 1, "One gesture authorizes one earlier page, not the entire transcript")
     XCTAssertEqual(metric("rows", in: list), 24)

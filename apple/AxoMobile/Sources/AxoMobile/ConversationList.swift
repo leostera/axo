@@ -105,6 +105,9 @@ struct ConversationList: UIViewRepresentable {
       view.scroll = scroll
       view.entryAt = { [weak self] indexPath in self?.dataSource?.itemIdentifier(for: indexPath) }
       view.indexPathOf = { [weak self] entry in self?.dataSource?.indexPath(for: entry) }
+      #if DEBUG && targetEnvironment(simulator)
+      view.historyReady = { [weak self] in self?.hasOlder ?? false }
+      #endif
       if #available(iOS 26, *) {
         view.topEdgeEffect.style = .soft
         view.bottomEdgeEffect.style = .soft
@@ -251,7 +254,7 @@ struct ConversationList: UIViewRepresentable {
     func scrollViewWillEndDragging(
       _ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>
     ) {
-      deceleratingEarlier = targetContentOffset.pointee.y < scrollView.contentOffset.y
+      deceleratingEarlier = velocity.y < 0
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -292,10 +295,12 @@ struct ConversationList: UIViewRepresentable {
       // Older history, once the reader scrolls up to within a screen of the top; never by itself.
       let preserving = (scrollView as? ConversationCollectionView)?.isPreservingReader ?? false
       // Self-sizing and UIKit's offset compensation also call didScroll during a gesture. Only
-      // the finger's direction (or its release target) represents the reader asking for history.
-      let readingEarlier = scrollView.isDragging
-        ? scrollView.panGestureRecognizer.velocity(in: scrollView).y > 0
-        : scrollView.isDecelerating && deceleratingEarlier
+      // the finger's direction (or its release velocity) represents the reader asking for history.
+      // UIKit can still report dragging during deceleration, after the pan's velocity stops
+      // updating. Momentum must use the release velocity, not that stale touch sample.
+      let readingEarlier = scrollView.isDecelerating
+        ? deceleratingEarlier
+        : scrollView.isDragging && scrollView.panGestureRecognizer.velocity(in: scrollView).y > 0
       if olderHistory.scrolled(to: top, viewport: scrollView.bounds.height,
         readingEarlier: !preserving && readingEarlier, hasOlder: hasOlder)
       {
@@ -372,12 +377,13 @@ final class ConversationScroll {
 /// view while following, and otherwise keeps the reader's row where it was (RFD0039).
 final class ConversationCollectionView: UICollectionView {
   #if DEBUG && targetEnvironment(simulator)
+  var historyReady: () -> Bool = { false }
   /// UI tests read the real layout, not a second scrolling implementation. Never enabled on a device.
   override var accessibilityValue: String? {
     get {
       guard PreviewHistory.enabled else { return super.accessibilityValue }
       let rows = numberOfSections > 1 ? numberOfItems(inSection: 1) : 0
-      return "rows=\(rows) top=\(contentOffset.y + contentInset.top)"
+      return "rows=\(rows) top=\(contentOffset.y + contentInset.top) older=\(historyReady() ? 1 : 0) viewport=\(bounds.height)"
     }
     set { super.accessibilityValue = newValue }
   }
