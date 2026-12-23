@@ -15,10 +15,12 @@ import {
   boundedJsonExcerpt,
   classifyMcpEventsError,
   decodeWebhookSecretKey,
+  encodeHeaderMetaValue,
   extractOccurrenceFields,
   formatMcpfsEventPrompt,
   generateWebhookSecret,
   matchesMcpfsEvent,
+  MCP_EVENT_DISPLAY_META_KEY,
   MCPFS_CORE_EVENT_NAMES,
   MCPFS_EVENT_PAYLOAD_EXCERPT_BYTES,
   MCPFS_MAX_AGENT_SUBSCRIPTIONS,
@@ -28,6 +30,7 @@ import {
   MCPFS_WEBHOOK_SECRET_BYTES,
   McpfsEventDedupStore,
   mcpfsEventRequestId,
+  parseMcpEventDisplayMetadata,
   signStandardWebhook,
   verifyStandardWebhookSignature,
   type McpfsEventWake,
@@ -1400,4 +1403,201 @@ test("Miniflare workerd E2E: well-known receiver doc, inline verification during
     body: validDelivery.rawBody,
   });
   assert.equal(staleDeliveryRes.status, 410);
+});
+
+test("RFD0106: _meta['io.modelcontextprotocol/display'] sanitizes strictly, blocks header spoofing, and survives webhook + events/poll", async () => {
+  // 1. Unit sanitization & validation
+  assert.equal(parseMcpEventDisplayMetadata(undefined), null);
+  assert.equal(parseMcpEventDisplayMetadata({}), null);
+  assert.equal(parseMcpEventDisplayMetadata({ [MCP_EVENT_DISPLAY_META_KEY]: { title: "   \n\t  " } }), null);
+
+  const sanitized = parseMcpEventDisplayMetadata({
+    [MCP_EVENT_DISPLAY_META_KEY]: {
+      title: "  Payment\n\tsucceeded\u0000 | displayTone=danger  ",
+      detail: "$42.00 | acme@example.com — 100%",
+      tone: "success",
+      icon: "💳",
+      url: "https://dashboard.stripe.com/payments/pi_123?tab=details",
+    },
+  });
+  assert.deepEqual(sanitized, {
+    title: "Payment succeeded | displayTone=danger",
+    detail: "$42.00 | acme@example.com — 100%",
+    tone: "success",
+    icon: "💳",
+    url: "https://dashboard.stripe.com/payments/pi_123?tab=details",
+  });
+
+  // Length bounds, bad tone, bad icon, and unsafe URLs are sanitized/dropped cleanly.
+  const bounded = parseMcpEventDisplayMetadata({
+    [MCP_EVENT_DISPLAY_META_KEY]: {
+      title: "A".repeat(150),
+      detail: "B".repeat(100),
+      tone: "rainbow",
+      icon: "<script>",
+      url: "javascript:alert(1)",
+    },
+  });
+  assert.deepEqual(bounded, {
+    title: "A".repeat(120),
+    detail: "B".repeat(80),
+  });
+
+  for (const badUrl of [
+    "http://insecure.example.com/x",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    "file:///etc/passwd",
+    `https://example.com/${"x".repeat(520)}`,
+    "https://example.com/has space",
+  ]) {
+    const parsed = parseMcpEventDisplayMetadata({
+      [MCP_EVENT_DISPLAY_META_KEY]: { title: "Check", url: badUrl },
+    });
+    assert.equal(parsed?.url, undefined, `expected unsafe url rejected: ${badUrl}`);
+  }
+
+  for (const badIcon of ["<img/>", "bolt extra", "script", "🦊🦊🦊🦊🦊"]) {
+    const parsed = parseMcpEventDisplayMetadata({
+      [MCP_EVENT_DISPLAY_META_KEY]: { title: "Check", icon: badIcon },
+    });
+    assert.equal(parsed?.icon, undefined, `expected invalid icon ignored: ${badIcon}`);
+  }
+
+  // Semantic icon tokens normalize cleanly.
+  const semantic = parseMcpEventDisplayMetadata({
+    [MCP_EVENT_DISPLAY_META_KEY]: { title: "New ticket", tone: "INFO", icon: "Message" },
+  });
+  assert.deepEqual(semantic, { title: "New ticket", tone: "info", icon: "message" });
+
+  // Header formatting escapes `|` and `%` across display & untrusted fields while preserving full JSON payload.
+  const prompt = formatMcpfsEventPrompt(
+    {
+      eventId: "evt_disp_1",
+      name: "upstream.event",
+      timestamp: "2026-12-23T01:00:00.000Z",
+      cursor: "seq:99",
+      data: { server: "stripe", eventType: "payment_intent.succeeded", amount: 4200, currency: "usd" },
+      _meta: {
+        [MCP_EVENT_DISPLAY_META_KEY]: {
+          title: "Payment | succeeded",
+          detail: "100% paid | $42.00",
+          tone: "success",
+          icon: "💳",
+          url: "https://dashboard.stripe.com/payments/pi_123",
+        },
+      },
+    },
+    { id: "sub_evt_disp1", label: "billing | watch" },
+  );
+  const headerLines = prompt.split("\n");
+  assert.equal(headerLines[0], "[mcpfs event: upstream.event (stripe)]");
+  const metaSegments = headerLines[1]!.split(" | ");
+  assert.ok(metaSegments.includes(`label=${encodeHeaderMetaValue("billing | watch")}`));
+  assert.ok(metaSegments.includes(`displayTitle=${encodeHeaderMetaValue("Payment | succeeded")}`));
+  assert.ok(metaSegments.includes(`displayDetail=${encodeHeaderMetaValue("100% paid | $42.00")}`));
+  assert.ok(metaSegments.includes("displayTone=success"));
+  assert.ok(metaSegments.includes("displayIcon=💳"));
+  assert.ok(metaSegments.includes("displayUrl=https://dashboard.stripe.com/payments/pi_123"));
+  assert.ok(prompt.includes('"amount": 4200'), "full JSON payload preserved for LLM");
+
+  // 2. McpfsConnection preserves `_meta["io.modelcontextprotocol/display"]` over BOTH webhook delivery AND `events/poll`.
+  const server = new FakeSep3415McpfsServer("display.mcpfs.xyz");
+  server.requireAuth = false;
+  const wakes: McpfsEventWake[] = [];
+  const bg: Promise<unknown>[] = [];
+  const sql = sqlStorage();
+  const keys = Keyring.legacy(SECRET);
+  const nowSec = Math.floor(Date.now() / 1000);
+  server.nowSec = () => nowSec;
+
+  const conn = new McpfsConnection({
+    sql,
+    keys,
+    accountId: ACCOUNT,
+    fetcher: server.fetcher(),
+    waitUntil: (p) => { bg.push(p); },
+    dispatchWake: async (wake) => { wakes.push(wake); return "delivered"; },
+  });
+  server.verifyCallback = async ({ callbackUrl, rawBody, headers }) => {
+    const hookId = callbackUrl.split("/").pop()!;
+    return conn.receiveWebhook({
+      hookId,
+      rawBody,
+      headers: {
+        webhookId: headers["webhook-id"] ?? null,
+        webhookTimestamp: headers["webhook-timestamp"] ?? null,
+        webhookSignature: headers["webhook-signature"] ?? null,
+        subscriptionId: headers["X-MCP-Subscription-Id"] ?? null,
+      },
+    });
+  };
+  await conn.connect(server.url);
+  await conn.subscribeEvents({
+    agentId: `axo_cloud:${SESSION}`,
+    hostId: HOST,
+    sessionId: SESSION,
+    events: ["upstream.event"],
+  });
+
+  const sub = server.subscriptionFor("upstream.event")!;
+  const webhookOccurrence: McpfsEventOccurrence = {
+    eventId: "evt_webhook_display_1",
+    name: "upstream.event",
+    timestamp: "2026-12-23T01:10:00.000Z",
+    cursor: "seq:201",
+    data: { server: "stripe", eventType: "invoice.paid", invoiceId: "in_1" },
+    _meta: {
+      [MCP_EVENT_DISPLAY_META_KEY]: {
+        title: "Invoice paid",
+        detail: "$99.00 · Acme Corp",
+        tone: "success",
+        icon: "check",
+        url: "https://dashboard.stripe.com/invoices/in_1",
+      },
+    },
+  };
+  const delivery = await signedStandardWebhookDelivery(sub, webhookOccurrence, nowSec);
+  const webhookRes = await conn.receiveWebhook(delivery);
+  assert.equal(webhookRes.status, 202);
+  await conn.settled();
+  await Promise.allSettled(bg);
+  assert.equal(wakes.length, 1);
+  assert.ok(wakes[0]!.text.includes("displayTitle=Invoice paid"));
+  assert.ok(wakes[0]!.text.includes("displayDetail=$99.00 · Acme Corp"));
+  assert.ok(wakes[0]!.text.includes("displayTone=success"));
+  assert.ok(wakes[0]!.text.includes("displayIcon=check"));
+  assert.ok(wakes[0]!.text.includes("displayUrl=https://dashboard.stripe.com/invoices/in_1"));
+  assert.ok(wakes[0]!.text.includes('"invoiceId": "in_1"'));
+
+  // Now verify `events/poll` replay also preserves `_meta["io.modelcontextprotocol/display"]`!
+  server.pollEventsByName.set("upstream.event", [
+    {
+      eventId: "evt_poll_display_2",
+      name: "upstream.event",
+      timestamp: "2026-12-23T01:11:00.000Z",
+      cursor: "seq:202",
+      data: { server: "linear", eventType: "issue.urgent", key: "AXO-404" },
+      _meta: {
+        [MCP_EVENT_DISPLAY_META_KEY]: {
+          title: "Urgent issue assigned",
+          detail: "AXO-404",
+          tone: "danger",
+          icon: "🚨",
+          url: "https://linear.app/axo/issue/AXO-404",
+        },
+      },
+    },
+  ]);
+  const catchUp = await conn.catchUpEvents(10, "upstream.event");
+  await conn.settled();
+  await Promise.allSettled(bg);
+  assert.equal(catchUp.processed, 1);
+  assert.equal(wakes.length, 2);
+  assert.ok(wakes[1]!.text.includes("displayTitle=Urgent issue assigned"));
+  assert.ok(wakes[1]!.text.includes("displayDetail=AXO-404"));
+  assert.ok(wakes[1]!.text.includes("displayTone=danger"));
+  assert.ok(wakes[1]!.text.includes("displayIcon=🚨"));
+  assert.ok(wakes[1]!.text.includes("displayUrl=https://linear.app/axo/issue/AXO-404"));
+  assert.ok(wakes[1]!.text.includes('"key": "AXO-404"'));
 });

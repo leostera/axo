@@ -254,6 +254,9 @@ Gives an agent a message.
 | `requestId` | string, REQUIRED | §7. 8 to 128 characters, at least 96 bits of randomness. |
 | `text` | string, REQUIRED | 1 to 100,000 characters. |
 | `delivery` | `Delivery` | §6. Default `followUp`. |
+| `sender` | `PromptSender` | Optional sender attribution (`{ id?, name?, emoji? }`). |
+
+When `sender` is supplied, it MUST be an object containing at least one of `id` (`Id`, 1–128 characters) or `name` (trimmed single-line plain text, 1–120 characters, no control characters), and MAY include `emoji` (trimmed single-line token without whitespace or control characters, 1–16 characters). Unknown fields inside `sender` MUST be rejected. Servers MAY use `sender` to attribute the prompt in conversation history or UI display, and MUST include `sender` in the §7.2 idempotency fingerprint when present.
 
 Output: `{ "submission": Submission, "duplicate"?: true }`.
 

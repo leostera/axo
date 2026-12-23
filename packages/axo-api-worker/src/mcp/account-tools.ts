@@ -132,7 +132,7 @@ const PER_HOST_MANAGED_AGENT_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<s
   agents_sessions: new Set(["agentId", "limit", "cursor"]),
   agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "purpose", "statusText", "sessionId", "model", "instructions", "workspace"]),
   agents_update: new Set(["agentId", "name", "emoji", "purpose", "statusText"]),
-  agents_prompt: new Set(["agentId", "requestId", "text", "delivery"]),
+  agents_prompt: new Set(["agentId", "requestId", "text", "delivery", "sender"]),
   agents_submission: new Set(["agentId", "submissionId", "waitMs"]),
   agents_history: new Set(["agentId", "from", "cursor", "limit", "format"]),
   agents_cancel: new Set(["agentId", "submissionId"]),
@@ -586,12 +586,21 @@ export async function serveHostManagedAgentsMcp(
       // Old daemons know neither cloud-owned fields nor metadata-only updates. Advertise the
       // Worker contract, which this endpoint executes, without upgrading the daemon.
       const tools = resp.result.tools.filter(tool => !isRecord(tool) || (tool.name !== "agents_update" && tool.name !== "agents_sessions")).map(tool => {
-        if (!isRecord(tool) || tool.name !== "agents_create" || !isRecord(tool.inputSchema)) return tool;
-        return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
-          ...(isRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {}),
-          purpose: agentTextProperty, statusText: agentTextProperty,
-          sessionId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" },
-        } } };
+        if (!isRecord(tool) || !isRecord(tool.inputSchema)) return tool;
+        if (tool.name === "agents_create") {
+          return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
+            ...(isRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {}),
+            purpose: agentTextProperty, statusText: agentTextProperty,
+            sessionId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" },
+          } } };
+        }
+        if (tool.name === "agents_prompt") {
+          return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
+            ...(isRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {}),
+            sender: promptSenderProperty,
+          } } };
+        }
+        return tool;
       });
       const update = fleetProtocolToolDefinitions().find(tool => tool.name === "agents_update");
       if (update) tools.push(update);
@@ -1521,12 +1530,34 @@ async function executeManagedAgentToolOnHost(input: {
     }
   }
 
+  // 0. Validate protocol-native `sender` on `agents_prompt` (RFD0106) and fold it into a canonical
+  // single-line `[From agent: ...]` header before forwarding or queueing so all existing daemons
+  // work immediately with zero daemon upgrade.
+  let effectiveArgs = rawArgs;
+  if (toolName === "agents_prompt" && rawArgs.sender !== undefined) {
+    const parsedSender = parsePromptSender(rawArgs.sender);
+    if (!parsedSender.ok) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("unsupported", parsedSender.message, "never"),
+      );
+    }
+    const { sender: _strippedSender, ...rest } = rawArgs;
+    effectiveArgs = rest;
+    if (parsedSender.sender && typeof rest.text === "string" && rest.text.length > 0) {
+      effectiveArgs = {
+        ...rest,
+        text: applyPromptSenderToText(rest.text, parsedSender.sender),
+      };
+    }
+  }
+
   // 1. Offline durable inbox + read receipts for `agents_prompt`.
   if (toolName === "agents_prompt" && keystoneEnabled) {
-    const agentId = typeof rawArgs.agentId === "string" ? rawArgs.agentId : "";
-    const requestId = typeof rawArgs.requestId === "string" ? rawArgs.requestId : "";
-    const text = typeof rawArgs.text === "string" ? rawArgs.text : "";
-    const delivery = typeof rawArgs.delivery === "string" ? rawArgs.delivery : "followUp";
+    const agentId = typeof effectiveArgs.agentId === "string" ? effectiveArgs.agentId : "";
+    const requestId = typeof effectiveArgs.requestId === "string" ? effectiveArgs.requestId : "";
+    const text = typeof effectiveArgs.text === "string" ? effectiveArgs.text : "";
+    const delivery = typeof effectiveArgs.delivery === "string" ? effectiveArgs.delivery : "followUp";
 
     // Check if this (clientId, agentId, requestId) was previously queued in KeystoneDB.
     const existingInbox =
@@ -1562,7 +1593,7 @@ async function executeManagedAgentToolOnHost(input: {
       jsonrpc: "2.0",
       id: body.id,
       method: "tools/call",
-      params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: rawArgs },
+      params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: effectiveArgs },
     };
     const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
     if ("error" in outcome && (outcome.error.code === -32005 || outcome.error.code === -32002)) {
@@ -1796,7 +1827,7 @@ async function executeManagedAgentToolOnHost(input: {
   const forwardedParams: Record<string, unknown> = {
     ...(isRecord(body.params) ? body.params : {}),
     name: toolName,
-    arguments: rawArgs,
+    arguments: effectiveArgs,
   };
   const frame: JsonRpcRequest = {
     jsonrpc: "2.0",
@@ -2295,6 +2326,117 @@ function extractHostToolPayload(
   };
 }
 
+// ─── Protocol-native `sender` on `agents_prompt` (RFD0106) ──────────────────
+
+export type SanitizedPromptSender = {
+  id?: string;
+  name?: string;
+  emoji?: string;
+};
+
+const PROMPT_SENDER_ALLOWED_KEYS = new Set(["id", "name", "emoji"]);
+const PROMPT_SENDER_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const PROMPT_SENDER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+const promptSenderProperty = {
+  type: "object",
+  description: "Optional sender attribution for agent-to-agent prompts ({ id?, name?, emoji? }).",
+  properties: {
+    id: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" },
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    emoji: { type: "string", minLength: 1, maxLength: 16 },
+  },
+  anyOf: [{ required: ["id"] }, { required: ["name"] }],
+  additionalProperties: false,
+} as const;
+
+function sanitizeSenderHeaderPart(value: string): string {
+  return value.replace(/[[\]]/g, " ").replace(/\s{2,}/g, " ").trim();
+}
+
+export function parsePromptSender(
+  raw: unknown,
+): { ok: true; sender: SanitizedPromptSender | null } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, sender: null };
+  if (!isRecord(raw)) {
+    return { ok: false, message: "sender must be an object with at least id or name." };
+  }
+  const unknown = Object.keys(raw).filter((key) => !PROMPT_SENDER_ALLOWED_KEYS.has(key));
+  if (unknown.length > 0) {
+    return { ok: false, message: `Unknown sender field(s): ${unknown.join(", ")}. Allowed fields: id, name, emoji.` };
+  }
+
+  let id: string | undefined;
+  if (raw.id !== undefined) {
+    if (typeof raw.id !== "string" || PROMPT_SENDER_CONTROL_RE.test(raw.id)) {
+      return { ok: false, message: "sender.id must be a single-line identifier (1..128 characters)." };
+    }
+    const trimmed = raw.id.trim();
+    if (!PROMPT_SENDER_ID_RE.test(trimmed)) {
+      return { ok: false, message: "sender.id must match ^[A-Za-z0-9_.:-]{1,128}$." };
+    }
+    id = trimmed;
+  }
+
+  let name: string | undefined;
+  if (raw.name !== undefined) {
+    if (typeof raw.name !== "string" || PROMPT_SENDER_CONTROL_RE.test(raw.name)) {
+      return { ok: false, message: "sender.name must be single-line plain text without control characters." };
+    }
+    const trimmed = raw.name.trim();
+    if (trimmed.length < 1 || trimmed.length > 120) {
+      return { ok: false, message: "sender.name must be 1..120 characters." };
+    }
+    const safe = sanitizeSenderHeaderPart(trimmed);
+    if (!safe) {
+      return { ok: false, message: "sender.name must contain visible non-bracket text." };
+    }
+    name = safe;
+  }
+
+  let emoji: string | undefined;
+  if (raw.emoji !== undefined) {
+    if (typeof raw.emoji !== "string" || PROMPT_SENDER_CONTROL_RE.test(raw.emoji)) {
+      return { ok: false, message: "sender.emoji must be single-line text without control characters." };
+    }
+    const trimmed = raw.emoji.trim();
+    if (trimmed.length < 1 || trimmed.length > 16 || /\s/.test(trimmed) || /[[\]]/.test(trimmed)) {
+      return { ok: false, message: "sender.emoji must be 1..16 characters with no whitespace or brackets." };
+    }
+    emoji = trimmed;
+  }
+
+  if (!id && !name) {
+    return { ok: false, message: "sender must include at least id or name." };
+  }
+
+  return {
+    ok: true,
+    sender: {
+      ...(id ? { id } : {}),
+      ...(name ? { name } : {}),
+      ...(emoji ? { emoji } : {}),
+    },
+  };
+}
+
+export function formatPromptSenderHeader(sender: SanitizedPromptSender): string {
+  const safeName = sender.name ? sanitizeSenderHeaderPart(sender.name) : "";
+  const safeEmoji = sender.emoji ? sanitizeSenderHeaderPart(sender.emoji).replace(/\s+/g, "") : "";
+  const safeId = sender.id?.trim() ?? "";
+
+  if (safeName) {
+    const label = safeEmoji ? `${safeEmoji} ${safeName}` : safeName;
+    return safeId ? `[From agent: ${label} (${safeId})]` : `[From agent: ${label}]`;
+  }
+  const idLabel = safeEmoji ? `${safeEmoji} ${safeId}` : safeId;
+  return `[From agent: ${idLabel}]`;
+}
+
+export function applyPromptSenderToText(text: string, sender: SanitizedPromptSender): string {
+  return `${formatPromptSenderHeader(sender)}\n\n${text}`;
+}
+
 // ─── Tool schemas (strict dev.leostera.mcp/managed-agents + hosts_list) ──────
 
 export function fleetToolDefinitions(profile: McpProfile = "all") {
@@ -2434,6 +2576,7 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
           requestId: keySchema,
           text: { type: "string", minLength: 1, maxLength: 100_000 },
           delivery: { type: "string", enum: ["followUp", "steer", "turn", "interrupt"] },
+          sender: promptSenderProperty,
         },
         required: ["agentId", "requestId", "text"],
         additionalProperties: false,

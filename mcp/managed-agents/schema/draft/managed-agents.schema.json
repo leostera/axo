@@ -203,6 +203,56 @@
       "maxLength": 200,
       "pattern": "\\S"
     },
+    "PromptSender": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "allOf": [
+            {
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            },
+            {
+              "pattern": "\\S"
+            }
+          ]
+        },
+        "emoji": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "allOf": [
+            {
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            },
+            {
+              "pattern": "^\\S+$"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "id"
+          ]
+        },
+        {
+          "required": [
+            "name"
+          ]
+        }
+      ]
+    },
     "AgentStatus": {
       "type": "string",
       "enum": [
@@ -1552,6 +1602,56 @@
             "steer",
             "turn",
             "interrupt"
+          ]
+        },
+        "sender": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120,
+              "allOf": [
+                {
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                {
+                  "pattern": "\\S"
+                }
+              ]
+            },
+            "emoji": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16,
+              "allOf": [
+                {
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                {
+                  "pattern": "^\\S+$"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "id"
+              ]
+            },
+            {
+              "required": [
+                "name"
+              ]
+            }
           ]
         }
       },

@@ -34,6 +34,42 @@ export type McpfsEventTopic = (typeof MCPFS_EVENT_TOPICS)[number];
 export const MCPFS_EVENT_DELIVERY_MODES = ["followUp", "steer"] as const;
 export type McpfsEventDeliveryMode = (typeof MCPFS_EVENT_DELIVERY_MODES)[number];
 
+export const MCP_EVENT_DISPLAY_META_KEY = "io.modelcontextprotocol/display" as const;
+
+export const MCP_EVENT_DISPLAY_TONES = ["neutral", "info", "success", "warning", "danger"] as const;
+export type McpEventDisplayTone = (typeof MCP_EVENT_DISPLAY_TONES)[number];
+
+export const MCP_EVENT_DISPLAY_ICONS = [
+  "mail",
+  "bell",
+  "check",
+  "warning",
+  "clock",
+  "bolt",
+  "doc",
+  "folder",
+  "message",
+] as const;
+export type McpEventDisplaySemanticIcon = (typeof MCP_EVENT_DISPLAY_ICONS)[number];
+
+const MCP_EVENT_DISPLAY_TONE_SET = new Set<string>(MCP_EVENT_DISPLAY_TONES);
+const MCP_EVENT_DISPLAY_ICON_SET = new Set<string>(MCP_EVENT_DISPLAY_ICONS);
+
+export const MCP_EVENT_DISPLAY_LIMITS = {
+  titleMaxLength: 120,
+  detailMaxLength: 80,
+  emojiMaxLength: 8,
+  urlMaxLength: 512,
+} as const;
+
+export type McpfsEventDisplayMetadata = {
+  title: string;
+  detail?: string;
+  tone?: McpEventDisplayTone;
+  icon?: string;
+  url?: string;
+};
+
 export const MCPFS_WEBHOOK_PATH_PREFIX = "/api/v1/webhooks/mcpfs";
 export const MCP_WEBHOOK_RECEIVER_DOCUMENT = {
   receivers: [`${MCPFS_WEBHOOK_PATH_PREFIX}/`],
@@ -116,6 +152,7 @@ export const mcpEventsOccurrenceSchema = z.object({
   timestamp: z.string().min(1).max(128),
   data: z.unknown().optional(),
   cursor: z.string().min(1).max(512).nullable().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
 const nonEmptyTrimmedString = (max: number) =>
@@ -577,7 +614,95 @@ export function matchesMcpfsEvent(
 }
 
 function collapseInline(text: string): string {
-  return text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  return text
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function sliceSafeCodeUnits(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  let end = maxLength;
+  const last = text.charCodeAt(end - 1);
+  // Avoid cutting a UTF-16 surrogate pair in half.
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return text.slice(0, Math.max(0, end)).trimEnd();
+}
+
+function sanitizeDisplayText(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = sliceSafeCodeUnits(collapseInline(value), maxLength);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeDisplayIcon(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = collapseInline(value);
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (MCP_EVENT_DISPLAY_ICON_SET.has(lower)) return lower;
+  if (
+    cleaned.length <= MCP_EVENT_DISPLAY_LIMITS.emojiMaxLength
+    && !/\s/.test(cleaned)
+    && !/[A-Za-z0-9<>"'`\\|=[\]]/.test(cleaned)
+    && /\p{Extended_Pictographic}/u.test(cleaned)
+  ) {
+    return cleaned;
+  }
+  return null;
+}
+
+function sanitizeDisplayUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MCP_EVENT_DISPLAY_LIMITS.urlMaxLength) return null;
+  if (/[\u0000-\u0020\u007f-\u009f\u2028\u2029]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+    const normalized = parsed.toString();
+    return normalized.length <= MCP_EVENT_DISPLAY_LIMITS.urlMaxLength ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses and strictly sanitizes SEP-3415 `EventOccurrence._meta["io.modelcontextprotocol/display"]`
+ * (RFD0106). Returns `null` when absent or missing a valid non-empty `title`.
+ */
+export function parseMcpEventDisplayMetadata(meta: unknown): McpfsEventDisplayMetadata | null {
+  if (!isRecord(meta)) return null;
+  const raw = meta[MCP_EVENT_DISPLAY_META_KEY];
+  if (!isRecord(raw)) return null;
+
+  const title = sanitizeDisplayText(raw.title, MCP_EVENT_DISPLAY_LIMITS.titleMaxLength);
+  if (!title) return null;
+
+  const detail = sanitizeDisplayText(raw.detail, MCP_EVENT_DISPLAY_LIMITS.detailMaxLength);
+  const rawTone = typeof raw.tone === "string" ? raw.tone.trim().toLowerCase() : "";
+  const tone = MCP_EVENT_DISPLAY_TONE_SET.has(rawTone)
+    ? (rawTone as McpEventDisplayTone)
+    : undefined;
+  const icon = sanitizeDisplayIcon(raw.icon);
+  const url = sanitizeDisplayUrl(raw.url);
+
+  return {
+    title,
+    ...(detail ? { detail } : {}),
+    ...(tone ? { tone } : {}),
+    ...(icon ? { icon } : {}),
+    ...(url ? { url } : {}),
+  };
+}
+
+/**
+ * Escapes `%` and `|` inside single-line `key=value | key=value` header values so untrusted
+ * server text can never inject sibling metadata keys or break header framing.
+ */
+export function encodeHeaderMetaValue(value: string): string {
+  return collapseInline(value).replaceAll("%", "%25").replaceAll("|", "%7C");
 }
 
 /** UTF-8 byte-bounded JSON excerpt that never splits multi-byte code points. */
@@ -602,25 +727,33 @@ export function formatMcpfsEventPrompt(
   subscription: Pick<StoredMcpfsEventSubscription, "id" | "label">,
 ): string {
   const fields = extractOccurrenceFields(occurrence);
-  const serverLabel = fields.server ? ` (${collapseInline(fields.server)})` : "";
+  const serverLabel = fields.server ? ` (${collapseInline(fields.server).replace(/[[\]()]/g, "")})` : "";
   const lines: string[] = [
-    `[mcpfs event: ${collapseInline(occurrence.name)}${serverLabel}]`,
+    `[mcpfs event: ${collapseInline(occurrence.name).replace(/[[\]]/g, "")}${serverLabel}]`,
   ];
   const meta: string[] = [
-    `id=${collapseInline(occurrence.eventId)}`,
-    `sub=${subscription.id}`,
+    `id=${encodeHeaderMetaValue(occurrence.eventId)}`,
+    `sub=${encodeHeaderMetaValue(subscription.id)}`,
   ];
   if (occurrence.cursor) {
-    meta.push(`cursor=${collapseInline(occurrence.cursor)}`);
+    meta.push(`cursor=${encodeHeaderMetaValue(occurrence.cursor)}`);
   }
-  if (subscription.label) meta.push(`label=${collapseInline(subscription.label)}`);
+  if (subscription.label) meta.push(`label=${encodeHeaderMetaValue(subscription.label)}`);
   if (fields.eventType && fields.eventType !== occurrence.name) {
-    meta.push(`eventType=${collapseInline(fields.eventType)}`);
+    meta.push(`eventType=${encodeHeaderMetaValue(fields.eventType)}`);
   }
   if (fields.resourceUri) {
-    meta.push(`uri=${collapseInline(fields.resourceUri).slice(0, 512)}`);
+    meta.push(`uri=${encodeHeaderMetaValue(sliceSafeCodeUnits(collapseInline(fields.resourceUri), 512))}`);
   }
-  meta.push(`timestamp=${collapseInline(occurrence.timestamp)}`);
+  const display = parseMcpEventDisplayMetadata(occurrence._meta);
+  if (display) {
+    meta.push(`displayTitle=${encodeHeaderMetaValue(display.title)}`);
+    if (display.detail) meta.push(`displayDetail=${encodeHeaderMetaValue(display.detail)}`);
+    if (display.tone) meta.push(`displayTone=${display.tone}`);
+    if (display.icon) meta.push(`displayIcon=${encodeHeaderMetaValue(display.icon)}`);
+    if (display.url) meta.push(`displayUrl=${encodeHeaderMetaValue(display.url)}`);
+  }
+  meta.push(`timestamp=${encodeHeaderMetaValue(occurrence.timestamp)}`);
   lines.push(meta.join(" | "));
   if (occurrence.data !== undefined) {
     lines.push("```json");

@@ -58,9 +58,20 @@ export function SystemEventPill({ event, message, enter = false, renderMarkdown 
         onClick={toggle}
         data-testid="system-event-toggle"
       >
-        <span className="system-event-icon" aria-hidden="true">
-          <Icon name={event.icon} size={13} />
-        </span>
+        {event.iconEmoji ? (
+          <span
+            className="system-event-icon system-event-icon-emoji"
+            aria-hidden="true"
+            data-testid="system-event-emoji"
+            data-icon-emoji={event.iconEmoji}
+          >
+            {event.iconEmoji}
+          </span>
+        ) : (
+          <span className="system-event-icon" aria-hidden="true">
+            <Icon name={event.icon} size={13} />
+          </span>
+        )}
         <span
           className={hasDetail ? "system-event-title" : "system-event-title system-event-title-solo"}
           data-testid="system-event-title"
@@ -188,15 +199,29 @@ function SystemEventBody({ event, message, renderMarkdown }: {
         {event.wrappedByLocalProgram ? (
           <span className="system-event-note">Delivered via local program</span>
         ) : null}
-        <button
-          type="button"
-          className="system-event-copy"
-          onClick={copyRaw}
-          aria-label={copied ? "Copied raw event" : "Copy raw event"}
-        >
-          <Icon name={copied ? "check" : "copy"} size={13} />
-          <span>{copied ? "Copied" : "Copy raw"}</span>
-        </button>
+        <div className="system-event-actions">
+          {event.url ? (
+            <a
+              className="system-event-link"
+              href={event.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="system-event-link"
+            >
+              <span>Open</span>
+              <Icon name="northEast" size={12} />
+            </a>
+          ) : null}
+          <button
+            type="button"
+            className="system-event-copy"
+            onClick={copyRaw}
+            aria-label={copied ? "Copied raw event" : "Copy raw event"}
+          >
+            <Icon name={copied ? "check" : "copy"} size={13} />
+            <span>{copied ? "Copied" : "Copy raw"}</span>
+          </button>
+        </div>
       </div>
     </div>
   );

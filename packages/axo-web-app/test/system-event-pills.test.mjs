@@ -60,6 +60,35 @@ function mcpfsLinearIssuePrompt() {
   ].join("\n");
 }
 
+function mcpfsStripeDisplayPrompt() {
+  return [
+    "[mcpfs event: upstream.event (stripe)]",
+    "id=evt_str_99 | sub=sub_evt_str1 | cursor=seq:46 | eventType=payment_intent.succeeded | displayTitle=Payment succeeded | displayDetail=$42.00 | displayTone=success | displayIcon=💳 | displayUrl=https://dashboard.stripe.com/payments/pi_99 | timestamp=2026-12-23T01:05:00.000Z",
+    "```json",
+    JSON.stringify({
+      server: "stripe",
+      eventType: "payment_intent.succeeded",
+      amount: 4200,
+      currency: "usd",
+    }, null, 2),
+    "```",
+  ].join("\n");
+}
+
+function mcpfsLinearDisplayPrompt() {
+  return [
+    "[mcpfs event: upstream.event (linear)]",
+    "id=evt_lin_10 | sub=sub_evt_lin1 | cursor=seq:47 | eventType=issue.urgent | displayTitle=Linear: Incident AXO-911 | displayDetail=P0 | displayTone=danger | displayIcon=warning | displayUrl=https://linear.app/axo/issue/AXO-911 | timestamp=2026-12-23T01:06:00.000Z",
+    "```json",
+    JSON.stringify({
+      server: "linear",
+      eventType: "issue.urgent",
+      identifier: "AXO-911",
+    }, null, 2),
+    "```",
+  ].join("\n");
+}
+
 function transcript() {
   const messages = [
     { role: "user", timestamp: 1_735_000_000_000, content: [{ type: "text", text: "Keep an eye on Clankmail and the workers while I grab coffee." }] },
@@ -68,6 +97,7 @@ function transcript() {
     { role: "user", timestamp: 1_735_000_011_000, content: [{ type: "text", text: mcpfsMailPrompt("evt_o-1002", "seq:42", "leo@clank.im", 3) }] },
     { role: "user", timestamp: 1_735_000_012_000, content: [{ type: "text", text: mcpfsMailPrompt("evt_o-1003", "seq:43", "leo@clank.im", undefined, "mail.held") }] },
     { role: "user", timestamp: 1_735_000_013_000, content: [{ type: "text", text: "[From a local program]\n\n[From mcpfs Coordinator (958775a4)]\nPlease verify the new event badges across desktop and mobile." }] },
+    { role: "user", timestamp: 1_735_000_013_500, content: [{ type: "text", text: "[From agent: 🦊 Ask Axo (axo_cloud:550e8400-e29b-41d4-a716-446655440000)]\n\nCan you verify the Stripe payment event?" }] },
     { role: "user", timestamp: 1_735_000_014_000, content: [{ type: "text", text: "[From a local program]\n\nPlease summarize **status** for the coordinator." }] },
     { role: "assistant", timestamp: 1_735_000_015_000, content: [{ type: "text", text: "Checked the inbox and synced with the mcpfs Coordinator — everything looks good." }] },
     { role: "user", timestamp: 1_735_000_020_000, content: [{ type: "text", text: [
@@ -90,6 +120,8 @@ function transcript() {
     { role: "user", timestamp: 1_735_000_030_000, content: [{ type: "text", text: "[Timer: Check CI]\nVerify the production deploy finished cleanly." }] },
     { role: "user", timestamp: 1_735_000_035_000, content: [{ type: "text", text: mcpfsServerChangedPrompt() }] },
     { role: "user", timestamp: 1_735_000_036_000, content: [{ type: "text", text: mcpfsLinearIssuePrompt() }] },
+    { role: "user", timestamp: 1_735_000_037_000, content: [{ type: "text", text: mcpfsStripeDisplayPrompt() }] },
+    { role: "user", timestamp: 1_735_000_038_000, content: [{ type: "text", text: mcpfsLinearDisplayPrompt() }] },
     { role: "user", timestamp: 1_735_000_050_000, content: [{ type: "text", text: "Love how alive this feed looks! Also explain why [mcpfs event: upstream.event (clankmail)] showed up earlier." }] },
     { role: "assistant", timestamp: 1_735_000_055_000, content: [{ type: "text", text: "Those were the live Clankmail wakeups — now shown as expressive collapsible badges." }] },
   ];
@@ -102,7 +134,7 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
 }, async () => {
   const cloud = await startCloud(
     new Map([[chat, transcript()]]),
-    [{ ...listed(chat, "Alive event badges", 16), status: "ready" }],
+    [{ ...listed(chat, "Alive event badges", 19), status: "ready" }],
   );
   const shots = process.env.AXO_WEB_SHOTS;
   if (shots) mkdirSync(shots, { recursive: true });
@@ -118,8 +150,8 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
     const pills = page.getByTestId("system-event-pill");
     await pills.first().waitFor();
 
-    // Exactly 11 machine-originated rows become expressive badges; the 2 human prompts stay blue bubbles.
-    assert.equal(await pills.count(), 11);
+    // Exactly 14 machine-originated rows become expressive badges; the 2 human prompts stay blue bubbles.
+    assert.equal(await pills.count(), 14);
     assert.equal(await page.locator(".user-bubble").count(), 2);
 
     // Every badge defaults to collapsed: zero raw JSON blocks or expanded bodies in the DOM.
@@ -128,7 +160,7 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
     const expandedStates = await page.getByTestId("system-event-toggle").evaluateAll(
       nodes => nodes.map(node => node.getAttribute("aria-expanded")),
     );
-    assert.deepEqual(expandedStates, Array(11).fill("false"));
+    assert.deepEqual(expandedStates, Array(14).fill("false"));
 
     // Verify zero raw JSON braces leaked into visible collapsed badge text.
     const collapsedTexts = await pills.allInnerTexts();
@@ -137,12 +169,13 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
       assert.ok(!text.includes("{"), `collapsed badge leaked braces: ${text}`);
     }
 
-    // Verify expected categories, tones, icons, titles, and details.
+    // Verify expected categories, tones, icons/emojis, titles, and details.
     const expected = [
       { kind: "mcpfs", category: "mail", tone: "neutral", icon: "mail", title: "Clankmail: You got mail!", detail: "leo@clank.im" },
       { kind: "mcpfs", category: "mail", tone: "neutral", icon: "mail", title: "Clankmail: You got 3 new emails!", detail: "leo@clank.im" },
       { kind: "mcpfs", category: "mail", tone: "warning", icon: "mail", title: "Clankmail: Mail waiting for approval", detail: "leo@clank.im" },
       { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from mcpfs Coordinator", detail: "Please verify the new event badges across desktop and mobile." },
+      { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from 🦊 Ask Axo", detail: "Can you verify the Stripe payment event?" },
       { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from another agent", detail: "Please summarize status for the coordinator." },
       { kind: "supervision", category: "supervision", tone: "success", icon: "check", title: "🧪 API Tests finished", detail: "All 42 tests passed." },
       { kind: "supervision", category: "supervision", tone: "warning", icon: "warning", title: "🚀 Deploy Worker needs input", detail: "Waiting on confirmation (Deploy): Proceed with rollout?" },
@@ -150,13 +183,19 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
       { kind: "timer", category: "timer", tone: "neutral", icon: "clock", title: "Timer: Check CI", detail: "Verify the production deploy finished cleanly." },
       { kind: "mcpfs", category: "mcp", tone: "neutral", icon: "apps", title: "mcpfs: Tools synced", detail: "Linear" },
       { kind: "mcpfs", category: "mcp", tone: "neutral", icon: "bolt", title: "Linear: Issue created", detail: "Alive event badges" },
+      { kind: "mcpfs", category: "mcp", tone: "success", emoji: "💳", title: "Stripe: Payment succeeded", detail: "$42.00" },
+      { kind: "mcpfs", category: "mcp", tone: "error", icon: "warning", title: "Linear: Incident AXO-911", detail: "P0" },
     ];
     for (const [index, want] of expected.entries()) {
       const pill = pills.nth(index);
       assert.equal(await pill.getAttribute("data-event-kind"), want.kind);
       assert.equal(await pill.getAttribute("data-event-category"), want.category);
       assert.equal(await pill.getAttribute("data-event-tone"), want.tone);
-      assert.equal(await pill.locator(".system-event-icon > svg.icon").getAttribute("data-icon"), want.icon);
+      if (want.emoji) {
+        assert.equal(await pill.getByTestId("system-event-emoji").innerText(), want.emoji);
+      } else {
+        assert.equal(await pill.locator(".system-event-icon > svg.icon").getAttribute("data-icon"), want.icon);
+      }
       assert.equal(await pill.getByTestId("system-event-title").innerText(), want.title);
       assert.equal(await pill.getByTestId("system-event-detail").innerText(), want.detail);
       // Zero inline Copy/Edit/Fork/Backtrack footer buttons on collapsed badges.
@@ -227,6 +266,21 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
     assert.ok(agentBody.includes("958775a4"));
     assert.ok(agentBody.includes("Please verify the new event badges"));
 
+    // Expand the canonical `[From agent: 🦊 Ask Axo (axo_cloud:...)]` badge and verify emoji + Agent ID metadata.
+    await pills.nth(4).getByTestId("system-event-toggle").click();
+    const askAxoBody = await pills.nth(4).getByTestId("system-event-body").innerText();
+    assert.ok(askAxoBody.includes("🦊 Ask Axo"));
+    assert.ok(askAxoBody.includes("axo_cloud:550e8400-e29b-41d4-a716-446655440000"));
+    assert.ok(askAxoBody.includes("Can you verify the Stripe payment event?"));
+
+    // Expand the Stripe server-display badge and verify safe https:// Open link button + JSON payload.
+    await pills.nth(12).getByTestId("system-event-toggle").click();
+    const stripeLink = pills.nth(12).getByTestId("system-event-link");
+    assert.equal(await stripeLink.getAttribute("href"), "https://dashboard.stripe.com/payments/pi_99");
+    assert.equal(await stripeLink.getAttribute("target"), "_blank");
+    assert.equal(await stripeLink.getAttribute("rel"), "noopener noreferrer");
+    assert.ok((await pills.nth(12).getByTestId("system-event-json").innerText()).includes('"amount": 4200'));
+
     if (shots) {
       await page.evaluate(() => document.documentElement.setAttribute("data-appearance", "light"));
       await page.setViewportSize({ width: 1280, height: 860 });
@@ -274,8 +328,9 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
     // Collapsing again hides the expanded body and JSON block completely.
     await pills.first().getByTestId("system-event-toggle").click();
     assert.equal(await pills.first().getByTestId("system-event-toggle").getAttribute("aria-expanded"), "false");
-    assert.equal(await pills.first().getByTestId("system-event-body").count(), 0);
     await pills.nth(3).getByTestId("system-event-toggle").click();
+    await pills.nth(4).getByTestId("system-event-toggle").click();
+    await pills.nth(12).getByTestId("system-event-toggle").click();
     assert.equal(await page.getByTestId("system-event-body").count(), 0);
 
     assert.deepEqual(errors, []);

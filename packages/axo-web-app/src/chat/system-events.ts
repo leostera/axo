@@ -2,7 +2,16 @@ import type { IconName } from "./icons.tsx";
 
 export type SystemEventKind = "mcpfs" | "supervision" | "timer" | "localProgram";
 export type SystemEventCategory = "mail" | "agent" | "supervision" | "timer" | "mcp";
-export type SystemEventTone = "neutral" | "success" | "warning" | "error";
+export type SystemEventTone = "neutral" | "info" | "success" | "warning" | "error";
+export type McpfsEventDisplayTone = "neutral" | "info" | "success" | "warning" | "danger";
+
+export interface McpfsEventDisplayFields {
+  readonly title: string;
+  readonly detail: string | null;
+  readonly tone: McpfsEventDisplayTone;
+  readonly icon: string | null;
+  readonly url: string | null;
+}
 
 export interface SystemEventMetaItem {
   readonly label: string;
@@ -21,6 +30,7 @@ export interface McpfsEventFields {
   readonly resourceUri: string | null;
   readonly timestamp: string | null;
   readonly payloadSummary: string | null;
+  readonly display?: McpfsEventDisplayFields | null;
 }
 
 export interface SupervisionEventFields {
@@ -36,6 +46,7 @@ export interface TimerEventFields {
 
 export interface AgentEventFields {
   readonly senderName: string | null;
+  readonly senderEmoji: string | null;
   readonly senderId: string | null;
 }
 
@@ -43,11 +54,15 @@ export interface SystemEvent {
   readonly kind: SystemEventKind;
   readonly category: SystemEventCategory;
   readonly icon: IconName;
+  /** Optional sanitized emoji icon supplied by `_meta["io.modelcontextprotocol/display"].icon`. */
+  readonly iconEmoji?: string | null;
   readonly tone: SystemEventTone;
   /** Primary 1-line human label shown in the collapsed badge (e.g. "Clankmail: You got mail!"). */
   readonly title: string;
   /** Concise secondary 1-line meta/preview without raw JSON braces, or null when nothing extra applies. */
   readonly detail: string | null;
+  /** Optional safe https:// deep link supplied by server display metadata. */
+  readonly url?: string | null;
   /** True when the event arrived wrapped inside an outer `[From a local program]` prefix. */
   readonly wrappedByLocalProgram: boolean;
   /** Structured key/value metadata shown when the badge is expanded. */
@@ -81,6 +96,18 @@ const SKIP_PAYLOAD_KEYS = new Set([
   "server", "serverName", "eventType", "type", "deliveryId", "eventId", "id",
   "timestamp", "cursor", "sub", "subscriptionId",
 ]);
+
+const DISPLAY_SEMANTIC_ICON_MAP: Readonly<Record<string, IconName>> = {
+  mail: "mail",
+  bell: "bell",
+  check: "check",
+  warning: "warning",
+  clock: "clock",
+  bolt: "bolt",
+  doc: "doc",
+  folder: "folder",
+  message: "chat",
+};
 
 const MACHINE_ORIGINS = new Set([
   "mcpfs", "supervision", "timer", "local_program", "localProgram",
@@ -133,7 +160,7 @@ export function parseSystemEventMessage(
 
   let body = trimmed;
   let wrappedByLocalProgram = false;
-  let explicitSender: { name: string; id: string | null } | null = null;
+  let explicitSender: { name: string; emoji: string | null; id: string | null } | null = null;
 
   const localMatch = LOCAL_PROGRAM_PREFIX.exec(body);
   if (localMatch) {
@@ -146,15 +173,19 @@ export function parseSystemEventMessage(
     const senderId = (sessionMatch[1] ?? "").trim() || null;
     const rawName = (sessionMatch[2] ?? "").replace(/\\(["\\])/g, "$1").trim();
     if (rawName) {
-      explicitSender = { name: rawName, id: senderId };
+      explicitSender = { name: rawName, emoji: null, id: senderId };
     }
     body = body.slice(sessionMatch[0].length).trim();
   } else {
     const agentHeaderMatch = AGENT_HEADER_PREFIX.exec(body);
     if (agentHeaderMatch) {
-      const parsed = splitNameAndId(agentHeaderMatch[1] ?? "");
-      if (parsed.name) {
-        explicitSender = parsed;
+      const parsed = parseAgentSenderHeader(agentHeaderMatch[1] ?? "");
+      if (parsed.name || parsed.id) {
+        explicitSender = {
+          name: parsed.name ?? parsed.id ?? "",
+          emoji: parsed.emoji,
+          id: parsed.id,
+        };
       }
       body = body.slice(agentHeaderMatch[0].length).trim();
     }
@@ -174,7 +205,14 @@ export function parseSystemEventMessage(
   }
 
   if (explicitSender) {
-    return buildAgentMessageEvent(body, text, wrappedByLocalProgram, explicitSender.name, explicitSender.id);
+    return buildAgentMessageEvent(
+      body,
+      text,
+      wrappedByLocalProgram,
+      explicitSender.name,
+      explicitSender.id,
+      explicitSender.emoji,
+    );
   }
 
   if (wrappedByLocalProgram) {
@@ -212,7 +250,7 @@ function parseMcpfsEvent(
       const eq = segment.indexOf("=");
       if (eq <= 0) continue;
       const key = segment.slice(0, eq).trim();
-      const value = segment.slice(eq + 1).trim();
+      const value = decodeHeaderMetaValue(segment.slice(eq + 1).trim());
       if (key && value) metaMap.set(key, value);
     }
   }
@@ -279,17 +317,20 @@ function parseMcpfsEvent(
   const payloadObjects = [nestedPayload, nestedEvent, parsedJson].filter(
     (obj): obj is Record<string, unknown> => obj !== null,
   );
+  const display = extractServerDisplayMetadata(metaMap);
   const payloadSummary = summarizeMcpfsPayload(payloadObjects, server);
-  const presentation = presentMcpfsEvent({
-    server,
-    eventName,
-    displayEventType,
-    payloadObjects,
-    payloadSummary,
-    resourceUri,
-    label,
-    proseBody,
-  });
+  const presentation = display
+    ? presentServerDisplayEvent({ server, eventName, displayEventType, display })
+    : presentMcpfsEvent({
+        server,
+        eventName,
+        displayEventType,
+        payloadObjects,
+        payloadSummary,
+        resourceUri,
+        label,
+        proseBody,
+      });
 
   const metadata: SystemEventMetaItem[] = [];
   if (server) metadata.push({ label: "Server", value: server });
@@ -306,9 +347,11 @@ function parseMcpfsEvent(
     kind: "mcpfs",
     category: presentation.category,
     icon: presentation.icon,
+    iconEmoji: presentation.iconEmoji ?? null,
     tone: presentation.tone,
     title: presentation.title,
     detail: presentation.detail,
+    url: presentation.url ?? null,
     wrappedByLocalProgram,
     metadata,
     jsonText,
@@ -325,6 +368,7 @@ function parseMcpfsEvent(
       resourceUri,
       timestamp,
       payloadSummary: presentation.detail,
+      display,
     },
   };
 }
@@ -332,9 +376,144 @@ function parseMcpfsEvent(
 interface McpfsPresentation {
   readonly category: SystemEventCategory;
   readonly icon: IconName;
+  readonly iconEmoji?: string | null;
   readonly tone: SystemEventTone;
   readonly title: string;
   readonly detail: string | null;
+  readonly url?: string | null;
+}
+
+function parseDisplayTone(raw: string | undefined): McpfsEventDisplayTone {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "info": return "info";
+    case "success": return "success";
+    case "warning": return "warning";
+    case "danger": return "danger";
+    default: return "neutral";
+  }
+}
+
+function extractServerDisplayMetadata(metaMap: ReadonlyMap<string, string>): McpfsEventDisplayFields | null {
+  const title = sanitizeDisplayString(metaMap.get("displayTitle"), 120);
+  if (!title) return null;
+
+  const detail = sanitizeDisplayString(metaMap.get("displayDetail"), 80);
+  const tone = parseDisplayTone(metaMap.get("displayTone"));
+  const icon = sanitizeDisplayIconToken(metaMap.get("displayIcon"));
+  const url = sanitizeSafeHttpsUrl(metaMap.get("displayUrl"));
+
+  return { title, detail, tone, icon, url };
+}
+
+function presentServerDisplayEvent(input: {
+  server: string | null;
+  eventName: string;
+  displayEventType: string;
+  display: McpfsEventDisplayFields;
+}): McpfsPresentation {
+  const { server, eventName, displayEventType, display } = input;
+  const serverLabel = server ? formatServerName(server) : null;
+  const title = serverLabel && !titleStartsWithServer(display.title, serverLabel, server)
+    ? `${serverLabel}: ${display.title}`
+    : display.title;
+
+  let icon: IconName = isMailEvent(server, displayEventType, eventName) ? "mail" : "bolt";
+  let iconEmoji: string | null = null;
+  if (display.icon) {
+    const mapped = DISPLAY_SEMANTIC_ICON_MAP[display.icon];
+    if (mapped) {
+      icon = mapped;
+    } else {
+      iconEmoji = display.icon;
+    }
+  }
+
+  const tone: SystemEventTone =
+    display.tone === "danger" ? "error"
+      : display.tone === "info" ? "info"
+        : display.tone === "success" ? "success"
+          : display.tone === "warning" ? "warning"
+            : "neutral";
+
+  const category: SystemEventCategory =
+    display.icon === "mail" || isMailEvent(server, displayEventType, eventName)
+      ? "mail"
+      : "mcp";
+
+  return {
+    category,
+    icon,
+    iconEmoji,
+    tone,
+    title,
+    detail: display.detail,
+    url: display.url,
+  };
+}
+
+function titleStartsWithServer(title: string, serverLabel: string, rawServer: string | null): boolean {
+  const lowerTitle = title.toLowerCase();
+  const candidates = [serverLabel.toLowerCase()];
+  if (rawServer) {
+    const lowerRaw = rawServer.trim().toLowerCase();
+    if (lowerRaw && !candidates.includes(lowerRaw)) candidates.push(lowerRaw);
+  }
+  for (const prefix of candidates) {
+    if (!lowerTitle.startsWith(prefix)) continue;
+    const next = lowerTitle.slice(prefix.length, prefix.length + 1);
+    if (!next || /^[:\s—–-]$/.test(next)) return true;
+  }
+  return false;
+}
+
+function decodeHeaderMetaValue(value: string): string {
+  return value.replace(/%(7C|25)/gi, (_match, hex: string) =>
+    hex.toUpperCase() === "7C" ? "|" : "%",
+  );
+}
+
+function sanitizeDisplayString(value: string | undefined, maxChars: number): string | null {
+  if (!value) return null;
+  const cleaned = collapseInline(value);
+  if (!cleaned) return null;
+  if (cleaned.length <= maxChars) return cleaned;
+  let end = maxChars;
+  const last = cleaned.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  const sliced = cleaned.slice(0, Math.max(0, end)).trimEnd();
+  return sliced || null;
+}
+
+function sanitizeDisplayIconToken(value: string | undefined): string | null {
+  if (!value) return null;
+  const cleaned = collapseInline(value);
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (Object.hasOwn(DISPLAY_SEMANTIC_ICON_MAP, lower)) return lower;
+  if (
+    cleaned.length <= 8
+    && !/\s/.test(cleaned)
+    && !/[A-Za-z0-9<>"'`\\|=[\]]/.test(cleaned)
+    && /\p{Extended_Pictographic}/u.test(cleaned)
+  ) {
+    return cleaned;
+  }
+  return null;
+}
+
+function sanitizeSafeHttpsUrl(value: string | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  if (/[\u0000-\u0020\u007f-\u009f\u2028\u2029]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+    const normalized = parsed.toString();
+    return normalized.length <= 512 ? normalized : null;
+  } catch {
+    return null;
+  }
 }
 
 function presentMcpfsEvent(input: {
@@ -741,6 +920,7 @@ function buildLocalProgramEvent(
     wrappedByLocalProgram,
     extracted.senderName,
     extracted.senderId,
+    extracted.senderEmoji,
   );
 }
 
@@ -750,13 +930,19 @@ function buildAgentMessageEvent(
   wrappedByLocalProgram: boolean,
   senderName: string | null,
   senderId: string | null,
+  senderEmoji: string | null = null,
 ): SystemEvent {
   const preview = body ? previewLine(body, 90) : null;
-  const title = senderName ? `Message from ${senderName}` : "Message from another agent";
+  const displaySender = senderName
+    ? (senderEmoji ? `${senderEmoji} ${senderName}` : senderName)
+    : senderId
+      ? (senderEmoji ? `${senderEmoji} ${senderId}` : senderId)
+      : null;
+  const title = displaySender ? `Message from ${displaySender}` : "Message from another agent";
 
   const metadata: SystemEventMetaItem[] = [];
-  if (senderName) {
-    metadata.push({ label: "From", value: senderName });
+  if (displaySender) {
+    metadata.push({ label: "From", value: displaySender });
   } else {
     metadata.push({ label: "Source", value: "Agent message" });
   }
@@ -778,6 +964,7 @@ function buildAgentMessageEvent(
     rawText,
     agent: {
       senderName,
+      senderEmoji,
       senderId,
     },
   };
@@ -785,6 +972,7 @@ function buildAgentMessageEvent(
 
 function extractSenderFromAgentBody(body: string): {
   senderName: string | null;
+  senderEmoji: string | null;
   senderId: string | null;
   cleanBody: string;
 } {
@@ -793,10 +981,11 @@ function extractSenderFromAgentBody(body: string): {
   if (innerFrom) {
     const inside = (innerFrom[1] ?? "").trim();
     if (inside && inside.toLowerCase() !== "a local program") {
-      const parsed = splitNameAndId(inside);
-      if (parsed.name) {
+      const parsed = parseAgentSenderHeader(inside);
+      if (parsed.name || parsed.id) {
         return {
-          senderName: parsed.name,
+          senderName: parsed.name ?? parsed.id,
+          senderEmoji: parsed.emoji,
           senderId: parsed.id,
           cleanBody: body.slice(innerFrom[0].length).trim(),
         };
@@ -805,12 +994,14 @@ function extractSenderFromAgentBody(body: string): {
   }
 
   // 2. Leading `From: <Name>` or `Sender: <Name>` metadata line.
-  const fromLine = /^(?:From|Sender):[ \t]+([^\n]{2,72}?)(?:\r?\n|$)/i.exec(body);
+  const fromLine = /^(?:From|Sender):[ \t]+([^\n]{2,120}?)(?:\r?\n|$)/i.exec(body);
   if (fromLine) {
-    const parsed = splitNameAndId(fromLine[1] ?? "");
-    if (parsed.name && !/[.!?]$/.test(parsed.name)) {
+    const parsed = parseAgentSenderHeader(fromLine[1] ?? "");
+    const resolvedName = parsed.name ?? parsed.id;
+    if (resolvedName && !/[.!?]$/.test(resolvedName)) {
       return {
-        senderName: parsed.name,
+        senderName: resolvedName,
+        senderEmoji: parsed.emoji,
         senderId: parsed.id,
         cleanBody: body.slice(fromLine[0].length).trim(),
       };
@@ -823,15 +1014,17 @@ function extractSenderFromAgentBody(body: string): {
     const head = firstLine.slice(0, 200);
     const intro = extractConversationalSender(head);
     if (intro) {
+      const split = splitLeadingEmoji(intro.name);
       return {
-        senderName: intro.name,
+        senderName: split.name,
+        senderEmoji: split.emoji,
         senderId: intro.id,
         cleanBody: body,
       };
     }
   }
 
-  return { senderName: null, senderId: null, cleanBody: body };
+  return { senderName: null, senderEmoji: null, senderId: null, cleanBody: body };
 }
 
 function extractConversationalSender(firstLine: string): { name: string; id: string | null } | null {
@@ -867,13 +1060,46 @@ function extractConversationalSender(firstLine: string): { name: string; id: str
 
 function splitNameAndId(raw: string): { name: string; id: string | null } {
   const trimmed = collapseInline(raw);
-  const paren = /^(.+?)\s*\(([^()]{2,64})\)\s*$/.exec(trimmed);
+  const paren = /^(.+?)\s*\(([^()]{1,128})\)\s*$/.exec(trimmed);
   if (paren) {
     const name = (paren[1] ?? "").trim();
     const id = (paren[2] ?? "").trim();
-    if (name) return { name, id: id || null };
+    if (name && id && /^[A-Za-z0-9_.:-]+$/.test(id)) {
+      return { name, id };
+    }
   }
   return { name: trimmed, id: null };
+}
+
+function splitLeadingEmoji(raw: string): { emoji: string | null; name: string } {
+  const trimmed = collapseInline(raw);
+  const space = trimmed.indexOf(" ");
+  if (space > 0) {
+    const head = trimmed.slice(0, space);
+    const tail = trimmed.slice(space + 1).trim();
+    if (
+      tail.length > 0
+      && head.length <= 16
+      && !/[A-Za-z0-9]/.test(head)
+      && /\p{Extended_Pictographic}/u.test(head)
+    ) {
+      return { emoji: head, name: tail };
+    }
+  }
+  return { emoji: null, name: trimmed };
+}
+
+function parseAgentSenderHeader(raw: string): {
+  emoji: string | null;
+  name: string | null;
+  id: string | null;
+} {
+  const { name: rawName, id: parenId } = splitNameAndId(raw);
+  const { emoji, name } = splitLeadingEmoji(rawName);
+  if (!parenId && name && /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.:-]+$/.test(name)) {
+    return { emoji, name, id: name };
+  }
+  return { emoji, name: name || null, id: parenId };
 }
 
 function fallbackOriginEvent(origin: string, rawText: string): SystemEvent {
@@ -946,7 +1172,11 @@ function asNonEmptyString(value: unknown): string | null {
 }
 
 function collapseInline(text: string): string {
-  return text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  return text
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 function truncateInline(text: string, maxChars: number): string {

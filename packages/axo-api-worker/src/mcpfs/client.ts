@@ -51,6 +51,7 @@ export type McpfsEventOccurrence = {
   timestamp: string;
   data?: unknown;
   cursor?: string | null;
+  _meta?: Record<string, unknown>;
 };
 
 export type McpfsEventsSubscribeResult = {
@@ -132,6 +133,7 @@ const mcpEventOccurrenceWireSchema = z.object({
   timestamp: z.string().min(1).max(128),
   data: z.unknown().optional(),
   cursor: z.string().min(1).max(512).nullable().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
 const mcpEventsPollResultSchema = z.object({

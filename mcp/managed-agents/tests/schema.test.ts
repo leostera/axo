@@ -11,8 +11,10 @@ import {
   AgentsSessionsOutputSchema,
   SESSION_TOOL_NAMES,
   AgentsCreateInputSchema,
+  AgentsPromptInputSchema,
   AgentsUpdateInputSchema,
   AgentsUpdateOutputSchema,
+  PromptSenderSchema,
   buildJsonSchema,
   CORE_TOOL_NAMES,
   LIMITS,
@@ -47,6 +49,7 @@ test("JSON Schema bundle defines every reserved tool input and output", () => {
     "Agent",
     "AgentSessionRole",
     "AgentSessionLink",
+    "PromptSender",
     "Submission",
     "HistoryItem",
     "SupervisionEvent",
@@ -300,4 +303,51 @@ test("JSON examples in specification/draft/managed-agents.md validate against sc
   // 4. agents_history call + result
   TOOLS.agents_history.input.parse(messages[6].params.arguments);
   TOOLS.agents_history.output.parse(messages[7].result.structuredContent);
+});
+
+test("agents_prompt accepts optional sender with strict plain-text bounds and rejects malformed sender", () => {
+  const base = {
+    agentId: "agent-1",
+    requestId: "req-12345678",
+    text: "Please review the latest patch.",
+  };
+  assert.deepEqual(AgentsPromptInputSchema.parse(base), base);
+
+  assert.deepEqual(
+    AgentsPromptInputSchema.parse({
+      ...base,
+      sender: { id: "host:agent-2", name: "  Ask Axo  ", emoji: " 🦊 " },
+    }).sender,
+    { id: "host:agent-2", name: "Ask Axo", emoji: "🦊" },
+  );
+  assert.deepEqual(PromptSenderSchema.parse({ name: "Coordinator" }), { name: "Coordinator" });
+  assert.deepEqual(PromptSenderSchema.parse({ id: "agent_2" }), { id: "agent_2" });
+  assert.deepEqual(PromptSenderSchema.parse({ id: "agent_2", emoji: "🤖" }), { id: "agent_2", emoji: "🤖" });
+  assert.equal(PromptSenderSchema.parse({ name: "x".repeat(120) }).name, "x".repeat(120));
+
+  for (const bad of [
+    {},
+    { emoji: "🦊" },
+    { name: "" },
+    { name: "   " },
+    { name: "line1\nline2" },
+    { name: "bad\rtab" },
+    { name: "bad\u0000char" },
+    { name: "x".repeat(121) },
+    { id: "bad/id" },
+    { id: "x".repeat(129) },
+    { name: "Ask Axo", emoji: "" },
+    { name: "Ask Axo", emoji: "🦊 bot" },
+    { name: "Ask Axo", emoji: "🦊\n" },
+    { name: "Ask Axo", emoji: "x".repeat(17) },
+    { name: "Ask Axo", unknown: "nope" },
+    null,
+    "Ask Axo",
+  ]) {
+    assert.equal(
+      AgentsPromptInputSchema.safeParse({ ...base, sender: bad }).success,
+      false,
+      `expected sender to fail: ${JSON.stringify(bad)}`,
+    );
+  }
 });

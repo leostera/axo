@@ -18,6 +18,10 @@ export const LIMITS = {
   keyMaxLength: 128,
   nameMinLength: 1,
   nameMaxLength: 80,
+  senderNameMinLength: 1,
+  senderNameMaxLength: 120,
+  senderEmojiMinLength: 1,
+  senderEmojiMaxLength: 16,
   purposeMinLength: 1,
   purposeMaxLength: 200,
   statusTextMinLength: 1,
@@ -68,6 +72,38 @@ export const AgentStatusTextSchema = z
   .min(LIMITS.statusTextMinLength)
   .max(LIMITS.statusTextMaxLength)
   .regex(/\S/, "must contain non-whitespace text");
+
+const SINGLE_LINE_PLAIN_TEXT_REGEX = /^[^\x00-\x1f\x7f]+$/;
+
+export const PromptSenderNameSchema = z
+  .string()
+  .regex(SINGLE_LINE_PLAIN_TEXT_REGEX, "must be single-line plain text without control characters")
+  .trim()
+  .min(LIMITS.senderNameMinLength)
+  .max(LIMITS.senderNameMaxLength)
+  .regex(/\S/, "must contain non-whitespace text");
+
+export const PromptSenderEmojiSchema = z
+  .string()
+  .regex(SINGLE_LINE_PLAIN_TEXT_REGEX, "must be single-line plain text without control characters")
+  .trim()
+  .min(LIMITS.senderEmojiMinLength)
+  .max(LIMITS.senderEmojiMaxLength)
+  .regex(/^\S+$/, "must not contain whitespace");
+
+export const PromptSenderSchema = z
+  .strictObject({
+    id: IdSchema.optional(),
+    name: PromptSenderNameSchema.optional(),
+    emoji: PromptSenderEmojiSchema.optional(),
+  })
+  .refine((sender) => sender.id !== undefined || sender.name !== undefined, {
+    message: "sender must include at least id or name",
+  })
+  .meta({
+    anyOf: [{ required: ["id"] }, { required: ["name"] }],
+  });
+export type PromptSender = z.infer<typeof PromptSenderSchema>;
 
 export const TimestampSchema = z.iso.datetime();
 
@@ -384,6 +420,7 @@ export const AgentsPromptInputSchema = z.object({
   requestId: KeySchema,
   text: z.string().min(LIMITS.textMinLength).max(LIMITS.textMaxLength),
   delivery: DeliverySchema.optional(),
+  sender: PromptSenderSchema.optional(),
 });
 export const AgentsPromptOutputSchema = z.object({
   submission: SubmissionSchema,
@@ -654,6 +691,7 @@ export function buildJsonSchema(): Record<string, unknown> {
     },
     AgentPurpose: toDef(AgentPurposeSchema),
     AgentStatusText: toDef(AgentStatusTextSchema),
+    PromptSender: toDef(PromptSenderSchema),
     AgentStatus: toDef(AgentStatusSchema),
     Agent: toDef(AgentSchema),
     AgentSessionRole: toDef(AgentSessionRoleSchema),

@@ -26,6 +26,12 @@ type Route =
   | { kind: "fleet"; name: string }
   | { kind: "mcpfs"; name: McpfsCloudToolName }
   | { kind: "nativeAccount"; service: string; name: string };
+export type CloudToolsSender = {
+  id?: string;
+  name?: string;
+  emoji?: string;
+};
+
 export type CloudToolsOptions = {
   accountId: string;
   sessionId: string;
@@ -33,6 +39,8 @@ export type CloudToolsOptions = {
   env: Env;
   exports: any;
   signal: AbortSignal;
+  /** Optional synchronous resolver for this Cloud agent's sender identity (RFD0106). */
+  callerSender?(): CloudToolsSender | null | undefined;
   elicitation?(args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
 };
 export type CloudFleetTools = {
@@ -103,6 +111,19 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     add(`app_${tool.service}_${tool.name}`, tool, { kind: "nativeAccount", service: tool.service, name: tool.name });
   }
 
+  let cachedCallerSender: Promise<CloudToolsSender | null> | null = null;
+  const resolveCallerSender = async (signal: AbortSignal): Promise<CloudToolsSender | null> => {
+    if (typeof options.callerSender === "function") {
+      return sanitizeCloudCallerSender(options.callerSender(), options);
+    }
+    if (!cachedCallerSender) {
+      cachedCallerSender = fetchCloudCallerSender(options, signal).catch(() => ({
+        id: `${options.hostId}:${options.sessionId}`,
+      }));
+    }
+    return cachedCallerSender;
+  };
+
   return {
     definitions,
     async call(name, args) {
@@ -117,7 +138,20 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
         }
         const timeoutMs = route.kind === "fleet" ? options.fleet.timeoutMs(route.name, args) : CLOUD_TOOL_TIMEOUT_MS;
         const result = await withCloudToolDeadline(options.signal, timeoutMs, async signal => {
-          if (route.kind === "fleet") return options.fleet.call(route.name, args, signal);
+          if (route.kind === "fleet") {
+            let effectiveArgs = args;
+            if (route.name === "agents_prompt" && args.sender === undefined) {
+              const sender = await resolveCallerSender(signal);
+              if (sender) {
+                effectiveArgs = { ...args, sender };
+              }
+            }
+            const res = await options.fleet.call(route.name, effectiveArgs, signal);
+            if (route.name === "agents_update") {
+              cachedCallerSender = null;
+            }
+            return res;
+          }
           signal.throwIfAborted();
           const manager = account();
           const callId = crypto.randomUUID();
@@ -326,4 +360,74 @@ function output(value: unknown): string {
   let end = limit;
   while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end--;
   return new TextDecoder().decode(encoded.subarray(0, end)) + marker;
+}
+
+const SENDER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function cleanSenderInline(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069[\]]/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  let end = Math.min(cleaned.length, maxLength);
+  if (end > 0 && end < cleaned.length) {
+    const last = cleaned.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+  }
+  const sliced = cleaned.slice(0, end).trim();
+  return sliced.length > 0 ? sliced : undefined;
+}
+
+function cleanSenderEmoji(value: unknown): string | undefined {
+  const cleaned = cleanSenderInline(value, 16);
+  if (!cleaned || /\s/.test(cleaned)) return undefined;
+  return cleaned;
+}
+
+function sanitizeCloudCallerSender(
+  raw: CloudToolsSender | null | undefined,
+  options: Pick<CloudToolsOptions, "hostId" | "sessionId">,
+): CloudToolsSender | null {
+  const fallbackId = `${options.hostId}:${options.sessionId}`;
+  const rawId = typeof raw?.id === "string" ? raw.id.trim() : "";
+  const id = SENDER_ID_RE.test(rawId) ? rawId : SENDER_ID_RE.test(fallbackId) ? fallbackId : undefined;
+  const name = cleanSenderInline(raw?.name, 120);
+  const emoji = cleanSenderEmoji(raw?.emoji);
+  if (!id && !name) return null;
+  return {
+    ...(id ? { id } : {}),
+    ...(name ? { name } : {}),
+    ...(emoji ? { emoji } : {}),
+  };
+}
+
+async function fetchCloudCallerSender(
+  options: CloudToolsOptions & { fleet: CloudFleetTools },
+  signal: AbortSignal,
+): Promise<CloudToolsSender | null> {
+  const result = await withCloudToolDeadline(signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, (lookupSignal) =>
+    options.fleet.call("agents_get", { agentId: `${options.hostId}:${options.sessionId}` }, lookupSignal),
+  );
+  const record = result && typeof result === "object" && !Array.isArray(result)
+    ? (result as Record<string, unknown>)
+    : null;
+  const structured = record?.structuredContent && typeof record.structuredContent === "object" && !Array.isArray(record.structuredContent)
+    ? (record.structuredContent as Record<string, unknown>)
+    : record;
+  const agent = structured?.agent && typeof structured.agent === "object" && !Array.isArray(structured.agent)
+    ? (structured.agent as Record<string, unknown>)
+    : null;
+  return sanitizeCloudCallerSender(
+    agent
+      ? {
+          id: typeof agent.id === "string" ? agent.id : undefined,
+          name: typeof agent.name === "string" ? agent.name : undefined,
+          emoji: typeof agent.emoji === "string" ? agent.emoji : undefined,
+        }
+      : undefined,
+    options,
+  );
 }

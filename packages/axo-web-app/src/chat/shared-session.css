@@ -127,6 +127,7 @@
   padding: 10px 13px 12px; border-top: 1px solid var(--badge-divider, var(--separator));
   background: var(--badge-body-bg, var(--bg));
 }
+.share-system-event .system-event-icon-emoji { font-size: 12.5px; line-height: 1; }
 .share-steps > summary { border-radius: 12px; font-size: 14px; }
 .share-steps[open] > summary { border-radius: 12px 12px 0 0; }
 .share-steps-title { flex: none; font-weight: 600; }

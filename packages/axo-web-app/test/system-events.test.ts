@@ -393,3 +393,109 @@ test("never misclassifies ordinary human messages and respects structured machin
   transcript.append([userRecord(1, "Health check fired", { origin: "timer" })]);
   assert.equal(transcript.messages[0]?.origin, "timer");
 });
+
+test("RFD0106: prefers server-provided _meta['io.modelcontextprotocol/display'] for arbitrary MCP servers with safe URL/icon/tone/escaping", () => {
+  // 1. Arbitrary unknown server ("stripe") with emoji icon, success tone, detail, and https URL.
+  const stripePrompt = [
+    "[mcpfs event: upstream.event (stripe)]",
+    "id=evt_str_1 | sub=sub_evt_s1 | cursor=seq:101 | eventType=payment_intent.succeeded | displayTitle=Payment succeeded | displayDetail=$42.00 · acme@example.com | displayTone=success | displayIcon=💳 | displayUrl=https://dashboard.stripe.com/payments/pi_123 | timestamp=2026-12-23T01:00:00.000Z",
+    "```json",
+    JSON.stringify({ server: "stripe", eventType: "payment_intent.succeeded", amount: 4200 }, null, 2),
+    "```",
+  ].join("\n");
+  const stripe = parseSystemEventMessage(stripePrompt);
+  assert.ok(stripe);
+  assert.equal(stripe.kind, "mcpfs");
+  assert.equal(stripe.category, "mcp");
+  assert.equal(stripe.tone, "success");
+  assert.equal(stripe.iconEmoji, "💳");
+  assert.equal(stripe.title, "Stripe: Payment succeeded");
+  assert.equal(stripe.detail, "$42.00 · acme@example.com");
+  assert.equal(stripe.url, "https://dashboard.stripe.com/payments/pi_123");
+  assert.equal(stripe.mcpfs?.display?.tone, "success");
+  assert.ok(stripe.jsonText?.includes('"amount": 4200'));
+
+  // 2. Server title that already starts with the server name is NOT double-prefixed; danger maps to error tone; semantic icon maps cleanly.
+  const linearPrompt = [
+    "[mcpfs event: upstream.event (linear)]",
+    "id=evt_lin_2 | sub=sub_evt_l1 | displayTitle=Linear: Production incident opened | displayDetail=AXO-911 | displayTone=danger | displayIcon=warning | displayUrl=https://linear.app/axo/issue/AXO-911 | timestamp=2026-12-23T01:02:00.000Z",
+    "```json",
+    JSON.stringify({ server: "linear", key: "AXO-911" }),
+    "```",
+  ].join("\n");
+  const linear = parseSystemEventMessage(linearPrompt);
+  assert.ok(linear);
+  assert.equal(linear.title, "Linear: Production incident opened");
+  assert.equal(linear.detail, "AXO-911");
+  assert.equal(linear.tone, "error");
+  assert.equal(linear.icon, "warning");
+  assert.equal(linear.iconEmoji, null);
+  assert.equal(linear.url, "https://linear.app/axo/issue/AXO-911");
+  assert.equal(linear.mcpfs?.display?.tone, "danger");
+
+  // 3. `tone: "info"` + semantic icon `"message"` -> `"chat"` + escaped `%7C` / `%25` decoding + unsafe URL dropped.
+  const infoPrompt = [
+    "[mcpfs event: upstream.event (pagerduty)]",
+    "id=evt_pd_1 | sub=sub_evt_p1 | displayTitle=100%25 ack %7C Primary on-call | displayTone=info | displayIcon=message | displayUrl=javascript:alert(1) | timestamp=2026-12-23T01:03:00.000Z",
+    "```json",
+    "{}",
+    "```",
+  ].join("\n");
+  const info = parseSystemEventMessage(infoPrompt);
+  assert.ok(info);
+  assert.equal(info.title, "Pagerduty: 100% ack | Primary on-call");
+  assert.equal(info.detail, null);
+  assert.equal(info.tone, "info");
+  assert.equal(info.icon, "chat");
+  assert.equal(info.url, null, "javascript: URL must be rejected");
+
+  // 4. Server display metadata with `icon: "mail"` classifies as mail category even for arbitrary mail servers.
+  const mailDisplay = parseSystemEventMessage([
+    "[mcpfs event: upstream.event (fastmail)]",
+    "id=evt_fm_1 | sub=sub_evt_f1 | displayTitle=New reply from Alice | displayDetail=alice@example.com | displayIcon=mail | timestamp=2026-12-23T01:04:00.000Z",
+    "```json",
+    "{}",
+    "```",
+  ].join("\n"));
+  assert.ok(mailDisplay);
+  assert.equal(mailDisplay.category, "mail");
+  assert.equal(mailDisplay.icon, "mail");
+  assert.equal(mailDisplay.title, "Fastmail: New reply from Alice");
+});
+
+test("RFD0106: parses canonical [From agent: <emoji> <name> (<id>)] headers with emoji and long fleet IDs", () => {
+  const fullId = "axo_cloud:550e8400-e29b-41d4-a716-446655440000";
+  const withAll = parseSystemEventMessage(
+    `[From a local program]\n\n[From agent: 🦊 Ask Axo (${fullId})]\n\nPlease inspect the Stripe payment event.`,
+  );
+  assert.ok(withAll);
+  assert.equal(withAll.kind, "localProgram");
+  assert.equal(withAll.category, "agent");
+  assert.equal(withAll.icon, "arrowLeft");
+  assert.equal(withAll.title, "Message from 🦊 Ask Axo");
+  assert.equal(withAll.detail, "Please inspect the Stripe payment event.");
+  assert.equal(withAll.agent?.senderEmoji, "🦊");
+  assert.equal(withAll.agent?.senderName, "Ask Axo");
+  assert.equal(withAll.agent?.senderId, fullId);
+  assert.deepEqual(withAll.metadata, [
+    { label: "From", value: "🦊 Ask Axo" },
+    { label: "Agent ID", value: fullId, mono: true },
+  ]);
+
+  const idOnly = parseSystemEventMessage(
+    `[From agent: ${fullId}]\n\nPing from cloud.`,
+  );
+  assert.ok(idOnly);
+  assert.equal(idOnly.title, `Message from ${fullId}`);
+  assert.equal(idOnly.agent?.senderId, fullId);
+  assert.equal(idOnly.agent?.senderEmoji, null);
+
+  const nameOnly = parseSystemEventMessage(
+    "[From agent: Release Coordinator]\n\nDeploy is live.",
+  );
+  assert.ok(nameOnly);
+  assert.equal(nameOnly.title, "Message from Release Coordinator");
+  assert.equal(nameOnly.agent?.senderName, "Release Coordinator");
+  assert.equal(nameOnly.agent?.senderEmoji, null);
+  assert.equal(nameOnly.agent?.senderId, null);
+});
