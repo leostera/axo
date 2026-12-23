@@ -44,8 +44,8 @@ export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 /** Pi's line at `cursor`: a message entry. */
-export function record(cursor, message) {
-  const entry = { type: "message", id: `entry-${cursor}`, parentId: cursor > 1 ? `entry-${cursor - 1}` : null, timestamp: now, message };
+export function record(cursor, message, extra = undefined) {
+  const entry = { type: "message", id: `entry-${cursor}`, parentId: cursor > 1 ? `entry-${cursor - 1}` : null, timestamp: now, ...(extra ?? {}), message };
   return { cursor, id: entry.id, format: "pi/3", hash: `sha256:${cursor.toString(16).padStart(64, "0")}`, line: JSON.stringify(entry) };
 }
 

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cloudProvidersSnapshotSchema } from "@axo/protocol";
+import { cloudProvidersSnapshotSchema, type MessageOrigin } from "@axo/protocol";
 import { AgentsCreateOutputSchema, AgentsListOutputSchema, AgentsSubmissionOutputSchema,
   AgentsCancelOutputSchema, AgentsHistoryOutputSchema } from "../../../mcp/managed-agents/schema/draft/schema";
 import { cloudMcpCall } from "../src/cloud-agent/mcp";
 import { cloudRuntimeFixture } from "./cloud-runtime-fixture";
 
-async function call(f: ReturnType<typeof cloudRuntimeFixture>, name: string, args: Record<string, unknown>) {
-  const outcome = await cloudMcpCall(f.runtime, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+async function call(f: ReturnType<typeof cloudRuntimeFixture>, name: string, args: Record<string, unknown>, origin?: MessageOrigin) {
+  const outcome = await cloudMcpCall(f.runtime, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, undefined, () => true, origin);
   assert.ok("result" in outcome, JSON.stringify(outcome));
   const reply = (outcome.result as any).response.result;
   assert.notEqual(reply.isError, true, JSON.stringify(reply));
@@ -82,4 +82,61 @@ test("cloud history returns normalized latest items and reverse cursors, not raw
   assert.ok(latest.nextCursor);
   const older = await call(f, "agents_history", { agentId: session.sessionId, cursor: latest.nextCursor, limit: 1 });
   assert.equal(older.items[0].text, "First answer");
+});
+
+test("cloudMcpCall persists structured axoOrigin for mcpfs_event, timer, and default agent prompts onto pi/3 records", async () => {
+  const f = cloudRuntimeFixture();
+  const session = await f.runtime.create("Origin Test");
+  const accountId = crypto.randomUUID();
+  f.deps.account.cloudProviderRequest = async () => cloudProvidersSnapshotSchema.parse({
+    providers: [{
+      id: "openai", label: "OpenAI", connected: true,
+      supportsDeviceLogin: true, supportsOAuthCodeLogin: false, supportsApiKey: true,
+      models: [{ id: "live-model", label: "Live model" }],
+      accounts: [{
+        provider: "openai", accountId, label: "Personal",
+        connected: true, authKind: "apiKey", generation: 1, createdAt: 1, updatedAt: 1, defaultModel: null,
+        models: [{ id: "live-model", label: "Live model" }],
+      }],
+    }],
+    defaultModel: null,
+  });
+  await call(f, "agents_configure", { agentId: session.sessionId, provider: `openai:${accountId}`, modelId: "live-model", thinkingLevel: "low" });
+
+  // Prevent background provider network call while inspecting delivered transcript records.
+  (f.runtime as any).run = async () => "completed";
+
+  const mcpfsOrigin: MessageOrigin = {
+    kind: "mcpfs_event",
+    server: "stripe",
+    eventName: "upstream.event",
+    eventType: "payment_intent.succeeded",
+    eventId: "evt_str_1",
+    cursor: "seq:101",
+    display: {
+      title: "Payment succeeded",
+      detail: "$42.00",
+      tone: "success",
+      icon: "💳",
+      url: "https://dashboard.stripe.com/payments/pi_1",
+    },
+    payload: { amount: 4200, currency: "usd" },
+  };
+  await call(f, "agents_prompt", { agentId: session.sessionId, requestId: "req-mcpfs-1234", text: "[mcpfs event: upstream.event (stripe)]\nid=evt_str_1", delivery: "followUp" }, mcpfsOrigin);
+
+  const timerOrigin: MessageOrigin = { kind: "timer", timerId: "tmr_ci_1", label: "Check CI" };
+  await call(f, "agents_prompt", { agentId: session.sessionId, requestId: "req-timer-1234", text: "Verify deploy health.", delivery: "followUp" }, timerOrigin);
+
+  // Direct agents_prompt without explicit origin still defaults to `{ kind: "agent" }`.
+  await call(f, "agents_prompt", { agentId: session.sessionId, requestId: "req-anon-1234", text: "Ping from external MCP.", delivery: "followUp" });
+
+  await f.flush();
+  const recs = await f.runtime.transcripts.records(session.sessionId);
+  const userEntries = recs.map(r => JSON.parse(r.line)).filter(e => e.type === "message" && e.message?.role === "user");
+  assert.equal(userEntries.length, 3);
+  assert.deepEqual(userEntries[0].axoOrigin, mcpfsOrigin);
+  assert.deepEqual(userEntries[1].axoOrigin, timerOrigin);
+  assert.equal(userEntries[1].message.content[0].text, "Verify deploy health.");
+  assert.deepEqual(userEntries[2].axoOrigin, { kind: "agent" });
+  assert.equal(userEntries[2].message.content[0].text, "Ping from external MCP.");
 });

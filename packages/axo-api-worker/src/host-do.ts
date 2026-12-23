@@ -57,6 +57,7 @@ import {
   type ElicitationResolved,
   type HostSyncResult,
   type JSONRPCServer,
+  type MessageOrigin,
   type Reply,
   type SessionMetadata,
   type SessionStatus,
@@ -70,6 +71,7 @@ import {
   drainHostInbox,
   enqueueOfflinePrompt,
   hasKeystone,
+  inboxRecordOrigin,
   isPermanentRefusalCode,
   type DrainSendOutcome,
   type InboxSubmissionRecord,
@@ -78,6 +80,7 @@ import type { WorkerSupervisionsRoute } from "./auth/account-manager";
 import type { SupervisionDelivery, SupervisionEvent } from "./supervision-store";
 import {
   SUPERVISION_NOTIFY_CLIENT_ID,
+  buildSupervisionOrigin,
   extractAssistantTextSnippet,
   extractQuestionProgressDetail,
   formatSupervisionSignal,
@@ -1415,6 +1418,7 @@ export class AxoHostDO extends AxoHostRelay {
     frame: unknown;
     deadlineMs: number;
     access?: "all" | "owned";
+    origin?: MessageOrigin;
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
     if (!identity || identity.account_id !== input.accountId)
@@ -1454,6 +1458,7 @@ export class AxoHostDO extends AxoHostRelay {
     frame: unknown;
     deadlineMs: number;
     access?: "all" | "owned";
+    origin?: MessageOrigin;
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
     if (identity && this.isCloud()) {
@@ -1468,7 +1473,7 @@ export class AxoHostDO extends AxoHostRelay {
           return { error: { code: -32602, message: "Choose another coordinator in Projects before archiving this session." } };
       }
       return cloudMcpCall(runtime, frame, args => this.cloudElicitation(args),
-        id => input.access === "all" || this.agentMetadata.visible(input.clientId, id));
+        id => input.access === "all" || this.agentMetadata.visible(input.clientId, id), input.origin);
     }
     const active = identity ? this.active(identity.host_id) : undefined;
     if (!identity || !active || !active.route.ready || !active.route.generation) {
@@ -1553,10 +1558,12 @@ export class AxoHostDO extends AxoHostRelay {
       accountId: identity.account_id,
       hostId: identity.host_id,
       sendToHost: async (record: InboxSubmissionRecord): Promise<DrainSendOutcome> => {
+        const recordOrigin = inboxRecordOrigin(record);
         const outcome = await this.mcpCall({
           accountId: identity.account_id,
           clientId: record.clientId,
           access: record.access ?? "owned",
+          ...(recordOrigin ? { origin: recordOrigin } : {}),
           frame: {
             jsonrpc: "2.0",
             id: 1,
@@ -1993,6 +2000,13 @@ export class AxoHostDO extends AxoHostRelay {
             workerCompositeId,
             workerLabel,
           });
+          const origin = buildSupervisionOrigin({
+            supervisionId: sup.id,
+            event,
+            workerCompositeId,
+            metadata,
+            sessionId,
+          });
           const requestId = await supervisionRequestId(dedupKey);
           const targetHost = sup.supervisor.hostId === identity.host_id
             ? this
@@ -2006,6 +2020,7 @@ export class AxoHostDO extends AxoHostRelay {
             text,
             delivery: sup.delivery,
             eventKind: event.kind,
+            origin,
           });
         }),
       );
@@ -2027,6 +2042,7 @@ export class AxoHostDO extends AxoHostRelay {
     text: string;
     delivery: SupervisionDelivery;
     eventKind: SupervisionEvent;
+    origin?: MessageOrigin;
   }): Promise<{ outcome: "delivered" | "queued" | "offline" | "error" }> {
     try {
       const identity = this.identity();
@@ -2048,6 +2064,7 @@ export class AxoHostDO extends AxoHostRelay {
           accountId: input.accountId,
           clientId: SUPERVISION_NOTIFY_CLIENT_ID,
           access: "all",
+          ...(input.origin ? { origin: input.origin } : {}),
           frame: {
             jsonrpc: "2.0",
             id: 1,
@@ -2087,6 +2104,7 @@ export class AxoHostDO extends AxoHostRelay {
           requestId: input.requestId,
           text: input.text,
           delivery: input.delivery,
+          ...(input.origin ? { origin: input.origin } : {}),
         });
         const outcome = queued.ok ? "queued" : "error";
         recordApiEvent({ event: "supervision_signal", kind: input.eventKind, outcome });

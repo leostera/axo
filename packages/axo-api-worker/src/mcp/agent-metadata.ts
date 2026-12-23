@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ClientSession } from "@axo/protocol";
+import type { ClientSession, MessageOrigin } from "@axo/protocol";
 import type { HostCommandOutcome } from "../host-do";
 import type { SchemaStep } from "../schema";
 import { parseAgentSortSeconds } from "./fleet-pagination";
@@ -19,7 +19,7 @@ const updateSchema = z.object({
 const createTextSchema = z.object({ purpose: agentTextSchema.optional(), statusText: agentTextSchema.optional() });
 type TextPatch = z.infer<typeof createTextSchema> | { purpose?: string | null; statusText?: string | null };
 type MetadataRow = { session_id: string; purpose: string | null; status_text: string | null; updated_at: string | null; agent_json: string | null };
-type McpInput = { accountId: string; clientId: string; frame: unknown; deadlineMs: number; access?: "all" | "owned" };
+type McpInput = { accountId: string; clientId: string; frame: unknown; deadlineMs: number; access?: "all" | "owned"; origin?: MessageOrigin };
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);

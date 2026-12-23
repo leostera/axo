@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { uuid, thinkingLevelSchema } from "@axo/protocol";
+import { uuid, thinkingLevelSchema, type MessageOrigin } from "@axo/protocol";
 import { CloudAgentError, type CloudAgentRuntime } from "./runtime";
 import { textContent } from "./transcript";
 import { readCloudHistory } from "./history";
@@ -17,7 +17,8 @@ const success = (value: Record<string, unknown>) => ({ content: [{ type: "text",
 /** The virtual daemon side of the existing fleet MCP bridge; account-wide routing stays shared. */
 export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
   elicit?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>,
-  visible: (sessionId: string) => boolean = () => true): Promise<HostCommandOutcome> {
+  visible: (sessionId: string) => boolean = () => true,
+  origin?: MessageOrigin): Promise<HostCommandOutcome> {
   const parsed = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number(), z.null()]).optional(), method: z.string(), params: object.optional() }).safeParse(frame);
   if (!parsed.success) return { error: { code: -32602, message: "Invalid MCP frame" } };
   const call = parsed.data;
@@ -37,11 +38,11 @@ export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
       }
     }
     if (name === "elicitation_create" && elicit) return reply(success(await elicit(args)));
-    return reply(success(await tool(runtime, name, args, visible)));
+    return reply(success(await tool(runtime, name, args, visible, origin)));
   } catch (error) { return reply(errorResult(error)); }
 }
 
-async function tool(runtime: CloudAgentRuntime, name: string, args: Record<string, unknown>, visible: (sessionId: string) => boolean): Promise<Record<string, unknown>> {
+async function tool(runtime: CloudAgentRuntime, name: string, args: Record<string, unknown>, visible: (sessionId: string) => boolean, origin?: MessageOrigin): Promise<Record<string, unknown>> {
   switch (name) {
     case "agents_list":
     case "sessions_list": {
@@ -83,7 +84,7 @@ async function tool(runtime: CloudAgentRuntime, name: string, args: Record<strin
     case "agents_prompt": {
       const input = idArgs.extend({ requestId: z.string().regex(/^[A-Za-z0-9_.:-]{8,128}$/), text: z.string().min(1).max(16_000),
         delivery: z.enum(["turn", "steer", "followUp", "interrupt"]).default("followUp") }).parse(args);
-      await runtime.prompt(input.agentId, input.text, input.requestId, input.delivery);
+      await runtime.prompt(input.agentId, input.text, input.requestId, input.delivery, origin ?? { kind: "agent" });
       return { submission: runtime.submission(input.agentId, input.requestId) };
     }
     case "agents_submission": {

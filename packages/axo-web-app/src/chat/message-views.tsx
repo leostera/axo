@@ -212,9 +212,9 @@ export const MessageView = memo(function MessageView({ message, working, live = 
   const entering = enter ? " message-enter" : "";
   const systemEvent = useMemo(
     () => (message.role === "user" && !message.skill
-      ? parseSystemEventMessage(message.text, { origin: message.origin })
+      ? parseSystemEventMessage(message.text, { origin: message.origin, structuredOrigin: message.structuredOrigin })
       : null),
-    [message.role, message.skill, message.text, message.origin],
+    [message.role, message.skill, message.text, message.origin, message.structuredOrigin],
   );
   const text = (thinking: boolean) => revealed !== null
     ? <RevealedMarkdown text={message.text.slice(0, revealed)} thinking={thinking} fade={fade} />

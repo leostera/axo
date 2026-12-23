@@ -128,6 +128,59 @@ function transcript() {
   return messages.map((message, index) => record(index + 1, message));
 }
 
+function structuredOriginTranscript() {
+  const entries = [
+    { message: { role: "user", timestamp: 1_735_000_100_000, content: [{ type: "text", text: "Hello from human composer." }] } },
+    { message: { role: "assistant", timestamp: 1_735_000_101_000, content: [{ type: "text", text: "Standing by on Axo Cloud." }] } },
+    {
+      axoOrigin: { kind: "agent" },
+      message: { role: "user", timestamp: 1_735_000_102_000, content: [{ type: "text", text: "Acknowledged — Clankmail Coordinator standing by." }] },
+    },
+    {
+      axoOrigin: { kind: "agent", sender: { id: "axo_cloud:550e8400-e29b-41d4-a716-446655440000", name: "Cloud Helper", emoji: "☁️" } },
+      message: { role: "user", timestamp: 1_735_000_103_000, content: [{ type: "text", text: "Cloud worker finished triage cleanly." }] },
+    },
+    {
+      axoOrigin: {
+        kind: "mcpfs_event",
+        server: "stripe",
+        eventName: "upstream.event",
+        eventType: "invoice.paid",
+        eventId: "evt_str_structured",
+        display: {
+          title: "Invoice paid",
+          detail: "$99.00",
+          tone: "success",
+          icon: "💳",
+          url: "https://dashboard.stripe.com/invoices/in_structured",
+        },
+        payload: { invoiceId: "in_structured", amount: 9900 },
+      },
+      message: { role: "user", timestamp: 1_735_000_104_000, content: [{ type: "text", text: "[mcpfs event: upstream.event (stripe)]\nid=evt_str_structured" }] },
+    },
+    {
+      axoOrigin: {
+        kind: "supervision",
+        event: "completed",
+        workerId: "axo_cloud:worker-42",
+        workerName: "API Worker",
+        workerEmoji: "🧪",
+        supervisionId: "sup_cloud_1",
+        reason: "All 42 tests passed.",
+      },
+      message: { role: "user", timestamp: 1_735_000_105_000, content: [{ type: "text", text: "Final message: All 42 tests passed." }] },
+    },
+    {
+      axoOrigin: { kind: "timer", timerId: "tmr_cloud_1", label: "Check CI" },
+      message: { role: "user", timestamp: 1_735_000_106_000, content: [{ type: "text", text: "Verify deploy health." }] },
+    },
+    { message: { role: "user", timestamp: 1_735_000_107_000, content: [{ type: "text", text: "Second human bubble stays blue." }] } },
+  ];
+  return entries.map((item, index) => (
+    item.axoOrigin ? record(index + 1, item.message, { axoOrigin: item.axoOrigin }) : record(index + 1, item.message)
+  ));
+}
+
 test("machine-originated wakeups render as expressive category-tinted badges while human messages stay blue bubbles", {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to Chrome/Chromium",
   timeout: 120_000,
@@ -332,6 +385,62 @@ test("machine-originated wakeups render as expressive category-tinted badges whi
     await pills.nth(4).getByTestId("system-event-toggle").click();
     await pills.nth(12).getByTestId("system-event-toggle").click();
     assert.equal(await page.getByTestId("system-event-body").count(), 0);
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await app?.close();
+  }
+});
+
+test("first-class structured axoOrigin records render as alive badges with zero text prefixes in browser", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to Chrome/Chromium",
+  timeout: 120_000,
+}, async () => {
+  const structuredChat = sid(8);
+  const cloud = await startCloud(
+    new Map([[structuredChat, structuredOriginTranscript()]]),
+    [{ ...listed(structuredChat, "Structured axoOrigin badges", 8), status: "ready" }],
+  );
+
+  let app;
+  try {
+    app = await startApp(cloud);
+    const page = await app.browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${structuredChat}`, { waitUntil: "networkidle" });
+    const pills = page.getByTestId("system-event-pill");
+    await pills.first().waitFor();
+
+    assert.equal(await pills.count(), 5);
+    assert.equal(await page.locator(".user-bubble").count(), 2);
+
+    const expected = [
+      { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from another agent", detail: "Acknowledged — Clankmail Coordinator standing by." },
+      { kind: "localProgram", category: "agent", tone: "neutral", icon: "arrowLeft", title: "Message from ☁️ Cloud Helper", detail: "Cloud worker finished triage cleanly." },
+      { kind: "mcpfs", category: "mcp", tone: "success", emoji: "💳", title: "Stripe: Invoice paid", detail: "$99.00" },
+      { kind: "supervision", category: "supervision", tone: "success", icon: "check", title: "🧪 API Worker finished", detail: "All 42 tests passed." },
+      { kind: "timer", category: "timer", tone: "neutral", icon: "clock", title: "Timer: Check CI", detail: "Verify deploy health." },
+    ];
+    for (const [index, want] of expected.entries()) {
+      const pill = pills.nth(index);
+      assert.equal(await pill.getAttribute("data-event-kind"), want.kind);
+      assert.equal(await pill.getAttribute("data-event-category"), want.category);
+      assert.equal(await pill.getAttribute("data-event-tone"), want.tone);
+      if (want.emoji) {
+        assert.equal(await pill.getByTestId("system-event-emoji").innerText(), want.emoji);
+      } else {
+        assert.equal(await pill.locator(".system-event-icon > svg.icon").getAttribute("data-icon"), want.icon);
+      }
+      assert.equal(await pill.getByTestId("system-event-title").innerText(), want.title);
+      assert.equal(await pill.getByTestId("system-event-detail").innerText(), want.detail);
+    }
+
+    // Expand the structured Stripe mcpfs_event pill and verify safe https:// link + JSON payload.
+    await pills.nth(2).getByTestId("system-event-toggle").click();
+    assert.equal(await pills.nth(2).getByTestId("system-event-link").getAttribute("href"), "https://dashboard.stripe.com/invoices/in_structured");
+    assert.ok((await pills.nth(2).getByTestId("system-event-json").innerText()).includes('"invoiceId": "in_structured"'));
 
     assert.deepEqual(errors, []);
   } finally {

@@ -1,4 +1,4 @@
-import type { SessionMetadata } from "@axo/protocol";
+import type { MessageOrigin, SessionMetadata } from "@axo/protocol";
 import type { SupervisionEvent } from "./supervision-store";
 
 export const SUPERVISION_NOTIFY_CLIENT_ID = "axo-supervision";
@@ -168,6 +168,56 @@ export function formatSupervisionSignal(input: {
   }
 
   return lines.join("\n");
+}
+
+/** Builds the first-class structured `MessageOrigin` for an OTP supervision wakeup. */
+export function buildSupervisionOrigin(input: {
+  supervisionId: string;
+  event: WorkerLifecycleSignal;
+  workerCompositeId: string;
+  metadata: SessionMetadata | null;
+  sessionId: string;
+}): Extract<MessageOrigin, { kind: "supervision" }> {
+  const workerName = (
+    input.metadata?.name ? collapseInline(input.metadata.name)
+    : input.metadata?.folderName ? collapseInline(input.metadata.folderName)
+    : input.sessionId.slice(0, 8)
+  ).slice(0, 120);
+  const workerEmoji = input.metadata?.emoji ? collapseInline(input.metadata.emoji).slice(0, 16) : undefined;
+  let reason: string | undefined;
+  switch (input.event.kind) {
+    case "completed":
+      reason = input.event.snippet ? truncateTail(input.event.snippet, 256) : undefined;
+      break;
+    case "blocked": {
+      const kindLabel = elicitationKindLabel(input.event.elicitationKind);
+      const title = input.event.title ? truncateHead(input.event.title, MAX_TITLE_CHARS) : null;
+      const message = input.event.message ? truncateHead(input.event.message, 200) : null;
+      const raw = title && message
+        ? `Waiting on ${kindLabel} (${title}): ${message}`
+        : message
+          ? `Waiting on ${kindLabel}: ${message}`
+          : title
+            ? `Waiting on ${kindLabel}: ${title}`
+            : `Waiting on ${kindLabel}.`;
+      reason = truncateHead(raw, 256);
+      break;
+    }
+    case "failed": {
+      const raw = input.event.errorMessage ?? input.event.detail;
+      reason = raw ? truncateHead(raw, 256) : undefined;
+      break;
+    }
+  }
+  return {
+    kind: "supervision",
+    event: input.event.kind,
+    workerId: input.workerCompositeId.slice(0, 256),
+    ...(workerName ? { workerName } : {}),
+    ...(workerEmoji ? { workerEmoji } : {}),
+    supervisionId: input.supervisionId.slice(0, 128),
+    ...(reason ? { reason } : {}),
+  };
 }
 
 /** Deterministic 36-char idempotency key accepted by both `axod` and KeystoneDB (`^[A-Za-z0-9_.:-]{8,128}$`). */

@@ -392,12 +392,19 @@ function sameGroup(a: ToolGroupPlace | null, b: ToolGroupPlace | null): boolean 
     && (a.images ?? []).every((tool, index) => tool === b.images?.[index]);
 }
 
+function sameStructuredOrigin(a: ChatMessage["structuredOrigin"], b: ChatMessage["structuredOrigin"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && JSON.stringify(a) === JSON.stringify(b);
+}
+
 function sameMessage(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) return true;
   // A cached preview can look identical to the verified record that gives it branch actions.
   return a.at?.cursor === b.at?.cursor && a.at?.hash === b.at?.hash
     && a.key === b.key && a.id === b.id && a.role === b.role && a.share === b.share && a.text === b.text && a.timestamp === b.timestamp
     && a.origin === b.origin
+    && sameStructuredOrigin(a.structuredOrigin, b.structuredOrigin)
     && a.images.length === b.images.length && a.images.every((image, index) => image.src === b.images[index]?.src)
     && (a.files?.length ?? 0) === (b.files?.length ?? 0)
     && (a.tool === b.tool || (a.tool !== null && b.tool !== null && a.tool.callId === b.tool.callId

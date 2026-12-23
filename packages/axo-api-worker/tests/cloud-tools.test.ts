@@ -559,3 +559,52 @@ test("RFD0106: Cloud agents auto-populate sender on agents_prompt, preserve expl
     `[From agent: 🦉 Triage Lead (studio:${SESSION})]\n\nFresh status check.`,
   );
 });
+
+test("structured origin: agents_prompt targeting Axo Cloud preserves clean prose and forwards typed MessageOrigin", async () => {
+  const f = fixture();
+  const cloudId = await cloudHostId(ACCOUNT);
+  const targetSession = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const cloudCalls: Array<{ name: string; args: Record<string, unknown>; origin?: unknown }> = [];
+  f.manager.clientHosts = async () => [
+    { hostId: HOST, hostGeneration: GENERATION, label: "Studio", hostKind: "macos" },
+    { hostId: cloudId, hostGeneration: cloudId, label: "Axo Cloud", hostKind: "cloud" },
+  ];
+  const cloudHost = {
+    presence: async () => ({ online: true, hostGeneration: cloudId }),
+    mcpCall: async (input: any): Promise<unknown> => {
+      const { name, arguments: args } = input.frame.params;
+      cloudCalls.push({ name, args, origin: input.origin });
+      const data = { submission: { id: "sub_cloud_1", agentId: args.agentId, requestId: args.requestId, delivery: args.delivery ?? "followUp", state: "queued" } };
+      return {
+        result: {
+          response: {
+            jsonrpc: "2.0",
+            id: input.frame.id,
+            result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data },
+          },
+        },
+      };
+    },
+  };
+  const origGetByName = f.options.exports.AxoHostDO.getByName;
+  f.options.exports.AxoHostDO.getByName = (name: string) =>
+    name === `${ACCOUNT}:${cloudId}` ? cloudHost : origGetByName(name);
+
+  const tools = await createCloudTools({
+    ...f.options,
+    callerSender: () => ({ id: `axo_cloud:${SESSION}`, name: "Ask Axo", emoji: "🦊" }),
+  });
+
+  data(await tools.call("agents_prompt", {
+    agentId: `axo_cloud:${targetSession}`,
+    requestId: "req-cloud-origin-1",
+    text: "Please review the latest invoice.",
+  }));
+  const sent = cloudCalls.at(-1)!;
+  assert.equal(sent.args.text, "Please review the latest invoice.", "Cloud target keeps clean prose without [From agent] text prefix");
+  assert.equal("sender" in sent.args, false);
+  assert.deepEqual(sent.origin, {
+    kind: "agent",
+    sender: { id: `axo_cloud:${SESSION}`, name: "Ask Axo", emoji: "🦊" },
+  });
+});

@@ -39,7 +39,7 @@ import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, sessionIdSchem
 import { constantTimeEqual } from "./crypto";
 import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
-import type { CallRecord, McpfsServersResponse, McpfsStatus } from "@axo/protocol";
+import type { CallRecord, McpfsServersResponse, McpfsStatus, MessageOrigin } from "@axo/protocol";
 import { CallLog, type ChainCheck } from "../audit/call-log";
 import { retireLegacyAppTables } from "./retire-legacy-apps";
 import { McpfsConnection, type McpfsCallRequest, type McpfsOpenedFlow, type McpfsSearchQuery, type McpfsSearchResult } from "../mcpfs/connection";
@@ -105,6 +105,7 @@ type HostStub = {
     frame: unknown;
     deadlineMs: number;
     access?: "all" | "owned";
+    origin?: MessageOrigin;
   }): Promise<CallOutcome>;
 };
 type ClientStub = {
@@ -1190,12 +1191,14 @@ export class AxoAccountManager extends DurableObject<Env> {
       const isCloud = hostRow.host_kind === CLOUD_HOST_KIND;
       const presence = isCloud ? { online: true, hostGeneration: hostRow.host_generation } : await host.presenceOf().catch(() => null);
       const online = isCloud || Boolean(presence?.online);
+      const wakeText = isCloud ? (wake.cloudText ?? wake.text) : wake.text;
 
       if (online) {
         const call = await host.mcpCall({
           accountId,
           clientId: MCPFS_EVENTS_NOTIFY_CLIENT_ID,
           access: "all",
+          ...(wake.origin ? { origin: wake.origin } : {}),
           frame: {
             jsonrpc: "2.0",
             id: 1,
@@ -1205,7 +1208,7 @@ export class AxoAccountManager extends DurableObject<Env> {
               arguments: {
                 agentId: wake.sessionId,
                 requestId: wake.requestId,
-                text: wake.text,
+                text: wakeText,
                 delivery: wake.deliveryMode,
               },
             },
@@ -1239,8 +1242,9 @@ export class AxoAccountManager extends DurableObject<Env> {
           access: "all",
           agentId: wake.sessionId,
           requestId: wake.requestId,
-          text: wake.text,
+          text: wakeText,
           delivery: wake.deliveryMode,
+          ...(wake.origin ? { origin: wake.origin } : {}),
         });
         return queued.ok ? "queued" : "error";
       }

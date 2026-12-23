@@ -115,7 +115,7 @@ function turnsOf(messages: readonly SharedMessage[], shareId: string): Turn[] {
       if (last?.kind === "steps") last.tools.push(step);
       else turns.push({ kind: "steps", key, tools: [step] });
     } else if (role === "user") {
-      const event = parseSystemEventMessage(text);
+      const event = parseSystemEventMessage(text, { structuredOrigin: message.origin });
       if (event) {
         turns.push({ kind: "systemEvent", key, event, blocks: event.bodyText ? parseMarkdown(event.bodyText) : [], timestamp, media });
       } else {

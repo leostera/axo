@@ -15,6 +15,7 @@
  *   ["h", hostId, "drain-lock"]                            -> { owner, at } (30s TTL single-flight lease)
  */
 
+import { messageOriginSchema, type MessageOrigin } from "@axo/protocol";
 import type { JsonValue, LamportVersion, TupleKey } from "keystonedb";
 import type {
   GetResult,
@@ -59,6 +60,7 @@ export type InboxSubmissionRecord = {
   readonly fingerprint: string;
   readonly delivery: DeliveryMode;
   readonly text: string;
+  readonly originJson?: string;
   readonly state: InboxSubmissionState;
   readonly createdAt: string;
   readonly createdAtMs: number;
@@ -355,6 +357,7 @@ export async function enqueueOfflinePrompt(
     readonly requestId: string;
     readonly text: string;
     readonly delivery: string;
+    readonly origin?: MessageOrigin;
   },
 ): Promise<EnqueueResult> {
   if (!KEY_REGEX.test(input.requestId)) {
@@ -400,6 +403,7 @@ export async function enqueueOfflinePrompt(
       fingerprint,
       delivery,
       text: input.text,
+      ...(input.origin ? { originJson: JSON.stringify(input.origin) } : {}),
       state: "queued",
       createdAt,
       createdAtMs,
@@ -952,6 +956,16 @@ async function settleInboxItem(
     if (txRes.committed) return true;
   }
   return false;
+}
+
+export function inboxRecordOrigin(record: InboxSubmissionRecord): MessageOrigin | undefined {
+  if (!record.originJson) return undefined;
+  try {
+    const parsed = messageOriginSchema.safeParse(JSON.parse(record.originJson));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function isPermanentRefusalCode(code: string): boolean {

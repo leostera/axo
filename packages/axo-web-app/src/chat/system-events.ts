@@ -1,3 +1,4 @@
+import type { MessageOrigin } from "@axo/protocol";
 import type { IconName } from "./icons.tsx";
 
 export type SystemEventKind = "mcpfs" | "supervision" | "timer" | "localProgram";
@@ -81,11 +82,15 @@ export interface SystemEvent {
 
 export interface ParseSystemEventOptions {
   readonly origin?: string | null;
+  readonly structuredOrigin?: MessageOrigin | null;
 }
 
 const LOCAL_PROGRAM_PREFIX = /^\[From a local program\](?:[ \t]*\r?\n\s*|[ \t]+|$)/;
 const AXO_SESSION_PREFIX = /^\[From Axo Session\s+([^\s\]]+)\s+"((?:[^"\\]|\\.)*)"\](?:[ \t]*\r?\n\s*|[ \t]+|$)/;
 const AGENT_HEADER_PREFIX = /^\[From agent:\s*([^\]]+)\](?:[ \t]*\r?\n\s*|[ \t]+|$)/i;
+const BARE_AGENT_PREFIX = /^\[From agent\](?:[ \t]*\r?\n\s*|[ \t]+|$)/i;
+const LEGACY_LINE_FROM_PREFIX = /^\[From[ \t]+([^\]\n]{2,120})\][ \t]*\r?\n/;
+const LEGACY_FROM_HUMAN_PREFIX = /^(?:my|our|your|his|her|their|this|that|these|those|the|a|an|here|there)\b/i;
 const INNER_FROM_PREFIX = /^\[From\s+([^\]]+)\](?:[ \t]*\r?\n\s*|[ \t]+|$)/;
 const MCPFS_HEADER = /^\[mcpfs event:\s*([^\]]+)\]/;
 const SUPERVISION_HEADER = /^\[Supervision:\s*([a-zA-Z0-9_-]+)\][ \t]*(.*)$/;
@@ -148,6 +153,11 @@ export function parseSystemEventMessage(
   text: string,
   options?: ParseSystemEventOptions,
 ): SystemEvent | null {
+  // Prefer first-class structured origin metadata (`axoOrigin` on `pi/3` records) — zero regex parsing.
+  if (options?.structuredOrigin) {
+    return buildStructuredOriginEvent(options.structuredOrigin, text);
+  }
+
   const trimmed = text.trim();
   const origin = typeof options?.origin === "string" ? options.origin.trim() : "";
 
@@ -160,6 +170,7 @@ export function parseSystemEventMessage(
 
   let body = trimmed;
   let wrappedByLocalProgram = false;
+  let wrappedByBareAgent = false;
   let explicitSender: { name: string; emoji: string | null; id: string | null } | null = null;
 
   const localMatch = LOCAL_PROGRAM_PREFIX.exec(body);
@@ -188,6 +199,12 @@ export function parseSystemEventMessage(
         };
       }
       body = body.slice(agentHeaderMatch[0].length).trim();
+    } else {
+      const bareAgentMatch = BARE_AGENT_PREFIX.exec(body);
+      if (bareAgentMatch) {
+        wrappedByBareAgent = true;
+        body = body.slice(bareAgentMatch[0].length).trim();
+      }
     }
   }
 
@@ -215,8 +232,27 @@ export function parseSystemEventMessage(
     );
   }
 
-  if (wrappedByLocalProgram) {
-    return buildLocalProgramEvent(body, text, true);
+  if (wrappedByLocalProgram || wrappedByBareAgent) {
+    return buildLocalProgramEvent(body, text, wrappedByLocalProgram);
+  }
+
+  // Legacy pre-structured transcripts where an external coordinator wrote `[From <SenderName>]\n...` on line 1.
+  const legacyFromMatch = LEGACY_LINE_FROM_PREFIX.exec(body);
+  if (legacyFromMatch) {
+    const inside = (legacyFromMatch[1] ?? "").trim();
+    if (inside && !LEGACY_FROM_HUMAN_PREFIX.test(inside)) {
+      const parsed = parseAgentSenderHeader(inside);
+      if (parsed.name || parsed.id) {
+        return buildAgentMessageEvent(
+          body.slice(legacyFromMatch[0].length).trim(),
+          text,
+          false,
+          parsed.name ?? parsed.id,
+          parsed.id,
+          parsed.emoji,
+        );
+      }
+    }
   }
 
   if (origin && MACHINE_ORIGINS.has(origin)) {
@@ -224,6 +260,271 @@ export function parseSystemEventMessage(
   }
 
   return null;
+}
+
+function buildStructuredOriginEvent(origin: MessageOrigin, rawText: string): SystemEvent {
+  switch (origin.kind) {
+    case "mcpfs_event":
+      return buildStructuredMcpfsEvent(origin, rawText);
+    case "agent": {
+      const trimmed = rawText.trim();
+      const sender = origin.sender;
+      const senderName = sender?.name ? collapseInline(sender.name) : null;
+      const senderEmoji = sender?.emoji ? collapseInline(sender.emoji) : null;
+      const senderId = sender?.id ? collapseInline(sender.id) : null;
+      if (senderName || senderId) {
+        return buildAgentMessageEvent(trimmed, rawText, false, senderName, senderId, senderEmoji);
+      }
+      return buildLocalProgramEvent(trimmed, rawText, false);
+    }
+    case "supervision":
+      return buildStructuredSupervisionEvent(origin, rawText);
+    case "timer":
+      return buildStructuredTimerEvent(origin, rawText);
+  }
+}
+
+function buildStructuredMcpfsEvent(
+  origin: Extract<MessageOrigin, { kind: "mcpfs_event" }>,
+  rawText: string,
+): SystemEvent {
+  const trimmed = rawText.trim();
+  const eventName = collapseInline(origin.eventName) || "event";
+  const display: McpfsEventDisplayFields | null = origin.display
+    ? (() => {
+        const title = sanitizeDisplayString(origin.display.title, 120);
+        if (!title) return null;
+        return {
+          title,
+          detail: sanitizeDisplayString(origin.display.detail, 80),
+          tone: parseDisplayTone(origin.display.tone),
+          icon: sanitizeDisplayIconToken(origin.display.icon),
+          url: sanitizeSafeHttpsUrl(origin.display.url),
+        };
+      })()
+    : null;
+
+  let jsonText: string | null = null;
+  let proseBody = "";
+  if (origin.payload !== undefined) {
+    try {
+      jsonText = JSON.stringify(origin.payload, null, 2) ?? null;
+    } catch {
+      jsonText = null;
+    }
+  }
+  if (!jsonText && trimmed) {
+    const fenceMatch = FENCED_JSON.exec(trimmed);
+    if (fenceMatch) {
+      jsonText = (fenceMatch[1] ?? "").trim() || null;
+    }
+  }
+  if (trimmed && !trimmed.startsWith("[mcpfs event:")) {
+    proseBody = trimmed;
+  }
+
+  const parsedJson = isRecord(origin.payload)
+    ? origin.payload
+    : (jsonText ? safeParseJsonObject(jsonText) : null);
+  const nestedEvent = parsedJson && isRecord(parsedJson.event) ? parsedJson.event : null;
+  const nestedPayload = parsedJson && isRecord(parsedJson.payload)
+    ? parsedJson.payload
+    : nestedEvent && isRecord(nestedEvent.payload)
+      ? nestedEvent.payload
+      : null;
+
+  const server =
+    asNonEmptyString(origin.server)
+    ?? asNonEmptyString(parsedJson?.server)
+    ?? asNonEmptyString(parsedJson?.serverName)
+    ?? (eventName === "server.changed" ? asNonEmptyString(parsedJson?.name) : null)
+    ?? asNonEmptyString(nestedEvent?.server)
+    ?? null;
+
+  const extractedEventType =
+    asNonEmptyString(origin.eventType)
+    ?? asNonEmptyString(parsedJson?.eventType)
+    ?? asNonEmptyString(parsedJson?.type)
+    ?? asNonEmptyString(nestedEvent?.eventType)
+    ?? asNonEmptyString(nestedEvent?.type)
+    ?? asNonEmptyString(nestedPayload?.eventType)
+    ?? null;
+
+  const displayEventType =
+    extractedEventType && extractedEventType !== eventName
+      ? extractedEventType
+      : eventName;
+
+  const eventId = asNonEmptyString(origin.eventId) ?? asNonEmptyString(parsedJson?.eventId) ?? asNonEmptyString(parsedJson?.deliveryId) ?? null;
+  const subscriptionId = asNonEmptyString(origin.subscriptionId) ?? null;
+  const cursor = asNonEmptyString(origin.cursor) ?? null;
+  const label = asNonEmptyString(origin.label) ?? null;
+  const resourceUri =
+    asNonEmptyString(origin.resourceUri)
+    ?? asNonEmptyString(parsedJson?.resourceUri)
+    ?? asNonEmptyString(parsedJson?.uri)
+    ?? asNonEmptyString(nestedPayload?.uri)
+    ?? null;
+  const timestamp = asNonEmptyString(origin.timestamp) ?? null;
+
+  const payloadObjects = [nestedPayload, nestedEvent, parsedJson].filter(
+    (obj): obj is Record<string, unknown> => obj !== null,
+  );
+  const payloadSummary = summarizeMcpfsPayload(payloadObjects, server);
+  const presentation = display
+    ? presentServerDisplayEvent({ server, eventName, displayEventType, display })
+    : presentMcpfsEvent({
+        server,
+        eventName,
+        displayEventType,
+        payloadObjects,
+        payloadSummary,
+        resourceUri,
+        label,
+        proseBody,
+      });
+
+  const metadata: SystemEventMetaItem[] = [];
+  if (server) metadata.push({ label: "Server", value: server });
+  if (displayEventType) metadata.push({ label: "Event", value: displayEventType, mono: true });
+  if (eventName && eventName !== displayEventType) metadata.push({ label: "Topic", value: eventName, mono: true });
+  if (label) metadata.push({ label: "Label", value: label });
+  if (eventId) metadata.push({ label: "Event ID", value: eventId, mono: true });
+  if (cursor) metadata.push({ label: "Cursor", value: cursor, mono: true });
+  if (subscriptionId) metadata.push({ label: "Subscription", value: subscriptionId, mono: true });
+  if (resourceUri) metadata.push({ label: "URI", value: resourceUri, mono: true });
+  if (timestamp) metadata.push({ label: "Timestamp", value: timestamp, mono: true });
+
+  return {
+    kind: "mcpfs",
+    category: presentation.category,
+    icon: presentation.icon,
+    iconEmoji: presentation.iconEmoji ?? null,
+    tone: presentation.tone,
+    title: presentation.title,
+    detail: presentation.detail,
+    url: presentation.url ?? null,
+    wrappedByLocalProgram: false,
+    metadata,
+    jsonText,
+    bodyText: proseBody,
+    rawText,
+    mcpfs: {
+      eventName,
+      server,
+      eventType: extractedEventType ?? eventName,
+      eventId,
+      subscriptionId,
+      cursor,
+      label,
+      resourceUri,
+      timestamp,
+      payloadSummary: presentation.detail,
+      display,
+    },
+  };
+}
+
+function buildStructuredSupervisionEvent(
+  origin: Extract<MessageOrigin, { kind: "supervision" }>,
+  rawText: string,
+): SystemEvent {
+  const status = origin.event;
+  const baseName = asNonEmptyString(origin.workerName) ?? asNonEmptyString(origin.workerId) ?? "Worker";
+  const emoji = asNonEmptyString(origin.workerEmoji);
+  const workerName = emoji && !baseName.startsWith(emoji) ? `${emoji} ${baseName}` : baseName;
+  const workerId = asNonEmptyString(origin.workerId);
+  const supervisionId = asNonEmptyString(origin.supervisionId);
+
+  const lines = rawText.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const restLines = lines[0]?.startsWith("[Supervision:") ? lines.slice(1) : lines;
+  const bodyText = restLines.join("\n\n") || asNonEmptyString(origin.reason) || rawText.trim();
+  const detailSource = asNonEmptyString(origin.reason)
+    ?? restLines.find(line => !line.startsWith("Use agents_"))
+    ?? null;
+  const detail = detailSource
+    ? truncateInline(
+        detailSource
+          .replace(/^(?:Final message|Reason|Last output):\s*/i, "")
+          .replace(/\s*\[elicitation\s+[^\]]+\]\s*$/, ""),
+        110,
+      )
+    : null;
+
+  let icon: IconName = "eye";
+  let tone: SystemEventTone = "neutral";
+  let title = `${workerName} ${humanizeEventType(status).toLowerCase()}`;
+  if (status === "completed") {
+    icon = "check";
+    tone = "success";
+    title = `${workerName} finished`;
+  } else if (status === "blocked") {
+    icon = "warning";
+    tone = "warning";
+    title = `${workerName} needs input`;
+  } else if (status === "failed") {
+    icon = "close";
+    tone = "error";
+    title = `${workerName} failed`;
+  }
+
+  const metadata: SystemEventMetaItem[] = [
+    { label: "Status", value: status },
+    { label: "Worker", value: workerName },
+  ];
+  if (workerId) metadata.push({ label: "Agent ID", value: workerId, mono: true });
+  if (supervisionId) metadata.push({ label: "Supervision", value: supervisionId, mono: true });
+
+  return {
+    kind: "supervision",
+    category: "supervision",
+    icon,
+    tone,
+    title,
+    detail,
+    wrappedByLocalProgram: false,
+    metadata,
+    jsonText: null,
+    bodyText,
+    rawText,
+    supervision: {
+      status,
+      workerName,
+      workerId,
+      supervisionId,
+    },
+  };
+}
+
+function buildStructuredTimerEvent(
+  origin: Extract<MessageOrigin, { kind: "timer" }>,
+  rawText: string,
+): SystemEvent {
+  const label = origin.label ? collapseInline(origin.label) : null;
+  const timerId = asNonEmptyString(origin.timerId);
+  const trimmed = rawText.trim();
+  const preview = trimmed ? previewLine(trimmed, 110) : null;
+  const title = label ? `Timer: ${label}` : preview ? `Timer: ${preview}` : "Timer";
+  const detail = label && preview && preview !== label ? preview : null;
+
+  const metadata: SystemEventMetaItem[] = [{ label: "Source", value: "Timer" }];
+  if (label) metadata.push({ label: "Label", value: label });
+  if (timerId) metadata.push({ label: "Timer ID", value: timerId, mono: true });
+
+  return {
+    kind: "timer",
+    category: "timer",
+    icon: "clock",
+    tone: "neutral",
+    title,
+    detail,
+    wrappedByLocalProgram: false,
+    metadata,
+    jsonText: null,
+    bodyText: trimmed || (label ?? ""),
+    rawText,
+    timer: { label },
+  };
 }
 
 function parseMcpfsEvent(
@@ -1060,7 +1361,7 @@ function extractConversationalSender(firstLine: string): { name: string; id: str
 
 function splitNameAndId(raw: string): { name: string; id: string | null } {
   const trimmed = collapseInline(raw);
-  const paren = /^(.+?)\s*\(([^()]{1,128})\)\s*$/.exec(trimmed);
+  const paren = /^(.+?)\s*\(([^()]{1,128})\)(?:\s+[—–-]\s+.+)?\s*$/.exec(trimmed);
   if (paren) {
     const name = (paren[1] ?? "").trim();
     const id = (paren[2] ?? "").trim();

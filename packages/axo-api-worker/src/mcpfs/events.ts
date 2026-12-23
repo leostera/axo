@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { MessageOrigin } from "@axo/protocol";
 import { addColumns } from "../schema";
 import { MCP_EVENTS_ERROR_CODES, McpfsTransportError, type McpfsEventOccurrence } from "./client";
 
@@ -269,6 +270,10 @@ export type McpfsEventWake = {
   deliveryMode: McpfsEventDeliveryMode;
   requestId: string;
   text: string;
+  /** Concise LLM context without redundant `displayTitle=...` header keys for Axo Cloud. */
+  cloudText?: string;
+  /** First-class structured origin metadata persisted on Axo Cloud `pi/3` records. */
+  origin?: Extract<MessageOrigin, { kind: "mcpfs_event" }>;
 };
 
 export type McpfsEventWakeOutcome = "delivered" | "queued" | "stale" | "offline" | "error";
@@ -722,9 +727,55 @@ export function boundedJsonExcerpt(value: unknown, maxBytes = MCPFS_EVENT_PAYLOA
   return decoder.decode(bytes.subarray(0, end)) + marker;
 }
 
+function boundedOriginPayload(value: unknown, maxBytes = MCPFS_EVENT_PAYLOAD_EXCERPT_BYTES): unknown {
+  if (value === undefined) return undefined;
+  try {
+    const raw = JSON.stringify(value);
+    if (raw === undefined) return undefined;
+    if (encoder.encode(raw).byteLength > maxBytes) return undefined;
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Builds first-class structured `MessageOrigin` metadata for an incoming SEP-3415 mcpfs event. */
+export function buildMcpfsEventOrigin(
+  occurrence: McpfsEventOccurrence,
+  subscription: Pick<StoredMcpfsEventSubscription, "id" | "label">,
+): Extract<MessageOrigin, { kind: "mcpfs_event" }> {
+  const fields = extractOccurrenceFields(occurrence);
+  const display = parseMcpEventDisplayMetadata(occurrence._meta);
+  const eventName = sliceSafeCodeUnits(collapseInline(occurrence.name), 160) || "event";
+  const server = fields.server ? sliceSafeCodeUnits(collapseInline(fields.server), 120) : undefined;
+  const eventType = fields.eventType ? sliceSafeCodeUnits(collapseInline(fields.eventType), 160) : undefined;
+  const eventId = occurrence.eventId ? sliceSafeCodeUnits(collapseInline(occurrence.eventId), 256) : undefined;
+  const cursor = occurrence.cursor ? sliceSafeCodeUnits(collapseInline(occurrence.cursor), 256) : undefined;
+  const label = subscription.label ? sliceSafeCodeUnits(collapseInline(subscription.label), 160) : undefined;
+  const resourceUri = fields.resourceUri ? sliceSafeCodeUnits(collapseInline(fields.resourceUri), 512) : undefined;
+  const subscriptionId = subscription.id ? sliceSafeCodeUnits(collapseInline(subscription.id), 128) : undefined;
+  const timestamp = occurrence.timestamp ? sliceSafeCodeUnits(collapseInline(occurrence.timestamp), 64) : undefined;
+  const payload = boundedOriginPayload(occurrence.data);
+  return {
+    kind: "mcpfs_event",
+    ...(server ? { server } : {}),
+    eventName,
+    ...(eventType ? { eventType } : {}),
+    ...(eventId ? { eventId } : {}),
+    ...(cursor ? { cursor } : {}),
+    ...(label ? { label } : {}),
+    ...(resourceUri ? { resourceUri } : {}),
+    ...(subscriptionId ? { subscriptionId } : {}),
+    ...(timestamp ? { timestamp } : {}),
+    ...(display ? { display } : {}),
+    ...(payload !== undefined ? { payload } : {}),
+  };
+}
+
 export function formatMcpfsEventPrompt(
   occurrence: McpfsEventOccurrence,
   subscription: Pick<StoredMcpfsEventSubscription, "id" | "label">,
+  options?: { includeDisplayHeader?: boolean },
 ): string {
   const fields = extractOccurrenceFields(occurrence);
   const serverLabel = fields.server ? ` (${collapseInline(fields.server).replace(/[[\]()]/g, "")})` : "";
@@ -745,13 +796,15 @@ export function formatMcpfsEventPrompt(
   if (fields.resourceUri) {
     meta.push(`uri=${encodeHeaderMetaValue(sliceSafeCodeUnits(collapseInline(fields.resourceUri), 512))}`);
   }
-  const display = parseMcpEventDisplayMetadata(occurrence._meta);
-  if (display) {
-    meta.push(`displayTitle=${encodeHeaderMetaValue(display.title)}`);
-    if (display.detail) meta.push(`displayDetail=${encodeHeaderMetaValue(display.detail)}`);
-    if (display.tone) meta.push(`displayTone=${display.tone}`);
-    if (display.icon) meta.push(`displayIcon=${encodeHeaderMetaValue(display.icon)}`);
-    if (display.url) meta.push(`displayUrl=${encodeHeaderMetaValue(display.url)}`);
+  if (options?.includeDisplayHeader !== false) {
+    const display = parseMcpEventDisplayMetadata(occurrence._meta);
+    if (display) {
+      meta.push(`displayTitle=${encodeHeaderMetaValue(display.title)}`);
+      if (display.detail) meta.push(`displayDetail=${encodeHeaderMetaValue(display.detail)}`);
+      if (display.tone) meta.push(`displayTone=${display.tone}`);
+      if (display.icon) meta.push(`displayIcon=${encodeHeaderMetaValue(display.icon)}`);
+      if (display.url) meta.push(`displayUrl=${encodeHeaderMetaValue(display.url)}`);
+    }
   }
   meta.push(`timestamp=${encodeHeaderMetaValue(occurrence.timestamp)}`);
   lines.push(meta.join(" | "));

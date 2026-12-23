@@ -1,4 +1,4 @@
-import { webviewDetailsSchema, type WebviewDetails } from "@axo/protocol";
+import { messageOriginSchema, webviewDetailsSchema, type MessageOrigin, type WebviewDetails } from "@axo/protocol";
 import { expandedSkill } from "./skills.ts";
 import { parseShareStatus, type ShareStatus } from "./share-status.ts";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
@@ -88,6 +88,8 @@ export interface ChatMessage {
   readonly hasAttachments?: boolean;
   /** Optional structured origin recorded on machine-originated turns (e.g. mcpfs, supervision, timer). */
   readonly origin?: string;
+  /** First-class structured origin persisted as `axoOrigin` on `pi/3` records (zero regex parsing). */
+  readonly structuredOrigin?: MessageOrigin;
 }
 
 export type QuestionKind = "confirm" | "input" | "select" | "editor" | "custom";
@@ -163,7 +165,7 @@ export interface QueuedPrompt {
 
 /** A record as the conversation sees it: a message, a client's receipt or queued prompt, or nothing to show. */
 type Entry =
-  | { kind: "message"; id: string; message: Record<string, unknown> }
+  | { kind: "message"; id: string; message: Record<string, unknown>; axoOrigin?: MessageOrigin }
   | { kind: "share"; status: ShareStatus }
   | { kind: "receipt"; commandId: string }
   | { kind: "cancelled"; commandId: string }
@@ -208,7 +210,15 @@ export function entryOf(record: TranscriptRecord): Entry {
   }
   const message = asObject(entry?.message);
   if (entry?.type !== "message" || !message) return { kind: "other" };
-  return { kind: "message", id: typeof entry.id === "string" ? entry.id : `#${record.cursor}`, message };
+  const rawOrigin = entry.axoOrigin ?? message.axoOrigin;
+  const parsedOrigin = rawOrigin !== undefined ? messageOriginSchema.safeParse(rawOrigin) : null;
+  const axoOrigin = parsedOrigin?.success ? parsedOrigin.data : undefined;
+  return {
+    kind: "message",
+    id: typeof entry.id === "string" ? entry.id : `#${record.cursor}`,
+    message,
+    ...(axoOrigin ? { axoOrigin } : {}),
+  };
 }
 
 export class ChatTranscript {
@@ -442,6 +452,7 @@ export class ChatTranscript {
         ...(piece.files?.length ? { files: piece.files } : {}),
         ...(piece.hasAttachments ? { hasAttachments: true } : {}),
         ...(piece.origin ? { origin: piece.origin } : {}),
+        ...(role === "user" && entry.axoOrigin ? { structuredOrigin: entry.axoOrigin } : {}),
       }));
     });
     if (role === "assistant") {

@@ -27,6 +27,7 @@ import {
   decodeWebhookSecretKey,
   extractSafeTerminatedError,
   findRemoteSubscriptionById,
+  buildMcpfsEventOrigin,
   formatMcpfsEventPrompt,
   generateWebhookHookId,
   generateWebhookSecret,
@@ -1494,6 +1495,8 @@ export class McpfsConnection {
         triggered.map(async (sub) => {
           const requestId = await mcpfsEventRequestId(sub.id, occurrence.eventId);
           const text = formatMcpfsEventPrompt(occurrence, sub);
+          const cloudText = formatMcpfsEventPrompt(occurrence, sub, { includeDisplayHeader: false });
+          const origin = buildMcpfsEventOrigin(occurrence, sub);
           const outcome = await dispatch({
             subscriptionId: sub.id,
             eventId: occurrence.eventId,
@@ -1502,6 +1505,8 @@ export class McpfsConnection {
             deliveryMode: sub.deliveryMode,
             requestId,
             text,
+            cloudText,
+            origin,
           });
           if (outcome === "stale" && !sub.oneShot) {
             this.subscriptions.removeById(sub.id);

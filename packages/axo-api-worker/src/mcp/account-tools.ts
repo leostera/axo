@@ -1,4 +1,4 @@
-import type { ProjectModel } from "@axo/protocol";
+import type { MessageOrigin, ProjectModel } from "@axo/protocol";
 import { agentSessions, agentSessionsTool } from "./agent-sessions";
 import { IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
 import { CLOUD_HOST_KIND } from "../cloud-host";
@@ -200,6 +200,7 @@ type McpHostStub = {
     frame: unknown;
     deadlineMs: number;
     access?: AgentAccessLevel;
+    origin?: MessageOrigin;
   }): Promise<HostCommandOutcome>;
 };
 
@@ -1530,26 +1531,36 @@ async function executeManagedAgentToolOnHost(input: {
     }
   }
 
-  // 0. Validate protocol-native `sender` on `agents_prompt` (RFD0106) and fold it into a canonical
-  // single-line `[From agent: ...]` header before forwarding or queueing so all existing daemons
-  // work immediately with zero daemon upgrade.
+  // 0. Validate protocol-native `sender` on `agents_prompt` (RFD0106) and build first-class
+  // structured `MessageOrigin` (`{ kind: "agent", sender? }`). Axo Cloud persists `axoOrigin`
+  // directly onto `pi/3` transcript records with clean human prose in `message.content`; physical
+  // daemons still receive the canonical single-line `[From agent: ...]` header until upgraded.
   let effectiveArgs = rawArgs;
-  if (toolName === "agents_prompt" && rawArgs.sender !== undefined) {
-    const parsedSender = parsePromptSender(rawArgs.sender);
-    if (!parsedSender.ok) {
-      return jsonRpcResult(
-        rpcId,
-        managedAgentsErrorResult("unsupported", parsedSender.message, "never"),
-      );
+  let promptOrigin: MessageOrigin | undefined;
+  if (toolName === "agents_prompt") {
+    let parsedPromptSender: SanitizedPromptSender | null = null;
+    if (rawArgs.sender !== undefined) {
+      const parsedSender = parsePromptSender(rawArgs.sender);
+      if (!parsedSender.ok) {
+        return jsonRpcResult(
+          rpcId,
+          managedAgentsErrorResult("unsupported", parsedSender.message, "never"),
+        );
+      }
+      parsedPromptSender = parsedSender.sender;
+      const { sender: _strippedSender, ...rest } = rawArgs;
+      effectiveArgs = rest;
+      if (target.kind !== CLOUD_HOST_KIND && parsedPromptSender && typeof rest.text === "string" && rest.text.length > 0) {
+        effectiveArgs = {
+          ...rest,
+          text: applyPromptSenderToText(rest.text, parsedPromptSender),
+        };
+      }
     }
-    const { sender: _strippedSender, ...rest } = rawArgs;
-    effectiveArgs = rest;
-    if (parsedSender.sender && typeof rest.text === "string" && rest.text.length > 0) {
-      effectiveArgs = {
-        ...rest,
-        text: applyPromptSenderToText(rest.text, parsedSender.sender),
-      };
-    }
+    promptOrigin = {
+      kind: "agent",
+      ...(parsedPromptSender ? { sender: parsedPromptSender } : {}),
+    };
   }
 
   // 1. Offline durable inbox + read receipts for `agents_prompt`.
@@ -1575,6 +1586,7 @@ async function executeManagedAgentToolOnHost(input: {
         requestId,
         text,
         delivery,
+        ...(promptOrigin ? { origin: promptOrigin } : {}),
       });
       if (!queued.ok) {
         return jsonRpcResult(
@@ -1595,7 +1607,7 @@ async function executeManagedAgentToolOnHost(input: {
       method: "tools/call",
       params: { ...(isRecord(body.params) ? body.params : {}), name: toolName, arguments: effectiveArgs },
     };
-    const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
+    const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx, promptOrigin);
     if ("error" in outcome && (outcome.error.code === -32005 || outcome.error.code === -32002)) {
       const queued = await enqueueOfflinePrompt(env, {
         accountId,
@@ -1606,6 +1618,7 @@ async function executeManagedAgentToolOnHost(input: {
         requestId,
         text,
         delivery,
+        ...(promptOrigin ? { origin: promptOrigin } : {}),
       });
       if (!queued.ok) {
         return jsonRpcResult(
@@ -1835,7 +1848,7 @@ async function executeManagedAgentToolOnHost(input: {
     method: "tools/call",
     params: forwardedParams,
   };
-  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
+  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx, promptOrigin);
 
   if (keystoneEnabled) {
     const payload = extractHostToolPayload(outcome);
@@ -2302,12 +2315,20 @@ async function callHostMcp(
   frame: unknown,
   deadlineMs: number,
   ctx: ExecutionContext,
+  origin?: MessageOrigin,
 ): Promise<HostCommandOutcome> {
   const hostStub = ctx.exports.AxoHostDO.getByName(
     hostDOName(accountId, hostId),
   ) as unknown as McpHostStub;
   try {
-    return await hostStub.mcpCall({ accountId, clientId, access, frame, deadlineMs });
+    return await hostStub.mcpCall({
+      accountId,
+      clientId,
+      access,
+      frame,
+      deadlineMs,
+      ...(origin ? { origin } : {}),
+    });
   } catch {
     return { error: { code: -32005, message: "Host unreachable" } };
   }

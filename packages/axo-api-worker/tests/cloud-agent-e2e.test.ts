@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { ASSISTANT_METHOD, ELICITATION_HISTORY_METHOD, PROJECTS_METHOD, cloudProvidersSnapshotSchema, type CloudProvidersSnapshot, type ClientRecord } from "@axo/protocol";
+import type { AtxfRead, SessionBinding } from "../src/session-store";
 import { cloudHostId } from "../src/cloud-host";
 import type { Peer } from "../testing/client";
 import { connectClient, connectHost, FakeTranscript, pairHost, userMessage } from "./account-support";
@@ -565,4 +566,134 @@ test("account Fleet MCP uses cloud modelId, normalized history and terminal subm
   await finished(f.client, ref, 2);
   const cancelled = await eventually(() => fleet("agents_submission", { agentId, submissionId: active.submission.id }), value => value.submission.state === "cancelled");
   AgentsSubmissionOutputSchema.parse(cancelled);
+});
+
+test("structured axoOrigin flows end-to-end onto Axo Cloud pi/3 records for agents_prompt (with and without sender) and OTP supervision while keeping human prompts clean", async t => {
+  const f = await fixture(t);
+  const fleet = async (name: string, args: Wire): Promise<Wire> => {
+    const response = await fetch(new URL("/mcp", f.h.url), {
+      method: "POST",
+      headers: { ...f.session.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    assert.equal(response.status, 200);
+    const wire = await response.json() as Wire;
+    assert.ok(wire.result && !wire.result.isError, JSON.stringify(wire));
+    return wire.result.structuredContent;
+  };
+
+  // Create supervisor Cloud session.
+  const created = await fleet("agents_create", {
+    idempotencyKey: "cloud-origin-supervisor",
+    harness: "pi",
+    workspace: "file://axo_cloud/",
+    name: "Cloud Inbox",
+  });
+  const agentId = created.agent.id as string;
+  const ref: Ref = { hostId: f.hostId, sessionId: agentId.split(":").at(-1)! };
+
+  // 1. Human composer prompt (`axo.remote.session.prompt`): NO axoOrigin.
+  f.provider.replies.push(answer("Human prompt acknowledged."));
+  await prompt(f.client, ref, "Hello from human composer");
+  await finished(f.client, ref, 1);
+
+  // 2. External MCP `agents_prompt` WITHOUT sender: clean prose + `axoOrigin: { kind: "agent" }`.
+  f.provider.replies.push(answer("Noted anonymous agent prompt."));
+  await fleet("agents_prompt", {
+    agentId,
+    requestId: crypto.randomUUID(),
+    text: "Acknowledged — Clankmail Coordinator standing by.",
+    delivery: "followUp",
+  });
+  await finished(f.client, ref, 2);
+
+  // 3. External MCP `agents_prompt` WITH sender: clean prose + `axoOrigin: { kind: "agent", sender }`.
+  const senderId = `axo_cloud:${crypto.randomUUID()}`;
+  f.provider.replies.push(answer("Checking Stripe payment."));
+  await fleet("agents_prompt", {
+    agentId,
+    requestId: crypto.randomUUID(),
+    text: "Please inspect the Stripe payment event.",
+    delivery: "followUp",
+    sender: { id: senderId, name: "Ask Axo", emoji: "🦊" },
+  });
+  await finished(f.client, ref, 3);
+  // Ephemeral LLM request includes sender attribution without polluting the stored transcript.
+  const thirdRequestJson = JSON.stringify(f.provider.requests[2]!.body.messages);
+  assert.ok(thirdRequestJson.includes(`[From agent: 🦊 Ask Axo (${senderId})]`));
+
+  // 4. OTP supervision wakeup from a Cloud worker: `axoOrigin: { kind: "supervision", event: "completed", ... }`.
+  const worker = await fleet("agents_create", {
+    idempotencyKey: "cloud-origin-worker",
+    harness: "pi",
+    workspace: "file://axo_cloud/",
+    name: "API Worker",
+    emoji: "🧪",
+    supervisor: agentId,
+  });
+  const workerId = worker.agent.id as string;
+  const workerRef: Ref = { hostId: f.hostId, sessionId: workerId.split(":").at(-1)! };
+  f.provider.replies.push(answer("All 42 tests passed."));
+  f.provider.replies.push(answer("Worker completion received."));
+  await fleet("agents_prompt", {
+    agentId: workerId,
+    requestId: crypto.randomUUID(),
+    text: "Run the API test suite.",
+    delivery: "turn",
+  });
+  await finished(f.client, workerRef, 1);
+  await finished(f.client, ref, 4);
+
+  // Read back durable `pi/3` ClientRecords and verify every user entry's text + structured `axoOrigin`.
+  const allEntries = await entries(f.client, ref);
+  const userEntries = allEntries.filter(e => e.type === "message" && e.message?.role === "user");
+  assert.equal(userEntries.length, 4);
+
+  // Turn 1: Human composer -> no `axoOrigin`.
+  assert.equal(userEntries[0]!.message.content[0].text, "Hello from human composer");
+  assert.equal(userEntries[0]!.axoOrigin, undefined);
+
+  // Turn 2: Anonymous `agents_prompt` -> clean prose, no `[From agent]` prefix hack, structured `axoOrigin`.
+  assert.equal(userEntries[1]!.message.content[0].text, "Acknowledged — Clankmail Coordinator standing by.");
+  assert.deepEqual(userEntries[1]!.axoOrigin, { kind: "agent" });
+
+  // Turn 3: Attributed `agents_prompt` -> clean prose, no `[From agent: ...]` prefix hack, structured `axoOrigin.sender`.
+  assert.equal(userEntries[2]!.message.content[0].text, "Please inspect the Stripe payment event.");
+  assert.deepEqual(userEntries[2]!.axoOrigin, {
+    kind: "agent",
+    sender: { id: senderId, name: "Ask Axo", emoji: "🦊" },
+  });
+
+  // Turn 4: OTP supervision completion -> structured `axoOrigin` with worker metadata and snippet.
+  assert.equal(userEntries[3]!.axoOrigin?.kind, "supervision");
+  assert.equal(userEntries[3]!.axoOrigin?.event, "completed");
+  assert.equal(userEntries[3]!.axoOrigin?.workerId, workerId);
+  assert.equal(userEntries[3]!.axoOrigin?.workerName, "API Worker");
+  assert.equal(userEntries[3]!.axoOrigin?.workerEmoji, "🧪");
+  assert.ok(typeof userEntries[3]!.axoOrigin?.supervisionId === "string" && userEntries[3]!.axoOrigin.supervisionId.length > 0);
+  assert.equal(userEntries[3]!.axoOrigin?.reason, "All 42 tests passed.");
+
+  // Verify ATXF translation also succeeded cleanly with additive `axoOrigin` fields intact in `native`.
+  const sessionNs = (await f.h.mf.getDurableObjectNamespace("TEST_SESSION_HISTORY")) as unknown as {
+    idFromName(name: string): unknown;
+    get(id: unknown): { atxf(binding: SessionBinding, from?: number, limit?: number): Promise<AtxfRead> };
+  };
+  const binding: SessionBinding = { accountId: f.session.accountId, hostId: ref.hostId, sessionId: ref.sessionId };
+  const sessionStub = sessionNs.get(sessionNs.idFromName(`${binding.accountId}:${binding.hostId}:${binding.sessionId}`));
+  const atxf = await eventually(async () => {
+    const raw = await sessionStub.atxf(binding, 1, 64);
+    const copy = JSON.parse(JSON.stringify(raw)) as AtxfRead;
+    (raw as Partial<Disposable> | undefined)?.[Symbol.dispose]?.();
+    return copy;
+  }, read => read.error !== null || (read.count > 0 && read.through >= read.count));
+  assert.equal(atxf.error, null);
+  assert.ok(atxf.records.length >= 4);
+  const atxfOrigins = atxf.records
+    .flatMap(record => ((record.native as { records?: Wire[] } | undefined)?.records ?? []))
+    .map(entry => entry.axoOrigin)
+    .filter((origin): origin is Wire => origin !== undefined);
+  assert.equal(atxfOrigins.length, 3);
+  assert.deepEqual(atxfOrigins[0], { kind: "agent" });
+  assert.deepEqual(atxfOrigins[1], { kind: "agent", sender: { id: senderId, name: "Ask Axo", emoji: "🦊" } });
+  assert.equal(atxfOrigins[2]?.kind, "supervision");
 });

@@ -6,6 +6,7 @@
  * `/s/<shareId>/<slug>` reads it back through `/api/public-sessions/<shareId>`.
  */
 import { ASSET_LIMITS, attachmentSchema } from "./assets.ts";
+import { messageOriginSchema } from "./message-origin.ts";
 import { webviewDetailsSchema } from "./webview.ts";
 import { z } from "zod";
 import { hostGenerationSchema, hostIdSchema } from "./v1.ts";
@@ -67,6 +68,7 @@ export const sharedMessageSchema = z.object({
   images: z.array(sharedImageSchema),
   // Absence remains absence: defaults would change old publication digests on retry.
   videos: z.array(sharedVideoSchema).optional(),
+  origin: messageOriginSchema.optional(),
 }).strict();
 
 /** The model that wrote the replies, as Pi names it. */

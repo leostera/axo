@@ -499,3 +499,190 @@ test("RFD0106: parses canonical [From agent: <emoji> <name> (<id>)] headers with
   assert.equal(nameOnly.agent?.senderEmoji, null);
   assert.equal(nameOnly.agent?.senderId, null);
 });
+
+test("first-class structured axoOrigin renders all badge kinds with zero regex parsing and flows through ChatTranscript", () => {
+  const fullId = "axo_cloud:550e8400-e29b-41d4-a716-446655440000";
+  const recordWithOrigin = (cursor: number, text: string, axoOrigin?: Record<string, unknown>): TranscriptRecord => ({
+    cursor,
+    id: `o-${cursor}`,
+    format: "pi/3",
+    line: JSON.stringify({
+      type: "message",
+      id: `o-${cursor}`,
+      ...(axoOrigin ? { axoOrigin } : {}),
+      message: {
+        role: "user",
+        timestamp: 1_735_000_100_000 + cursor * 1000,
+        content: [{ type: "text", text }],
+      },
+    }),
+  });
+
+  const transcript = new ChatTranscript();
+  transcript.append([
+    recordWithOrigin(1, "Acknowledged — Clankmail Coordinator standing by.", { kind: "agent" }),
+    recordWithOrigin(2, "Please inspect the Stripe payment event.", {
+      kind: "agent",
+      sender: { id: fullId, name: "Ask Axo", emoji: "🦊" },
+    }),
+    recordWithOrigin(3, "[mcpfs event: upstream.event (stripe)]\nid=evt_1 | cursor=seq:42", {
+      kind: "mcpfs_event",
+      server: "stripe",
+      eventName: "upstream.event",
+      eventType: "payment_intent.succeeded",
+      eventId: "evt_1",
+      cursor: "seq:42",
+      display: {
+        title: "Payment succeeded",
+        detail: "$42.00 · acme@example.com",
+        tone: "success",
+        icon: "💳",
+        url: "https://dashboard.stripe.com/payments/pi_1",
+      },
+      payload: { amount: 4200, currency: "usd" },
+    }),
+    recordWithOrigin(4, "[mcpfs event: upstream.event (clankmail)]\nid=evt_2", {
+      kind: "mcpfs_event",
+      server: "clankmail",
+      eventName: "upstream.event",
+      eventType: "mail.received",
+      eventId: "evt_2",
+      payload: { address: "leo@clank.im", count: 1 },
+    }),
+    recordWithOrigin(5, "Final message: All 42 tests passed.", {
+      kind: "supervision",
+      event: "completed",
+      workerId: "axo_cloud:worker-1",
+      workerName: "API Tests",
+      workerEmoji: "🧪",
+      supervisionId: "sup_abc",
+      reason: "All 42 tests passed.",
+    }),
+    recordWithOrigin(6, "Verify deploy health now.", {
+      kind: "timer",
+      timerId: "tmr_1",
+      label: "Check CI",
+    }),
+    recordWithOrigin(7, "Ordinary human message with no axoOrigin."),
+  ]);
+
+  assert.equal(transcript.messages.length, 7);
+
+  // 1. Anonymous agent prompt (clean prose, no `[From agent]` prefix hack) -> agent badge, never blue bubble.
+  const anon = parseSystemEventMessage(transcript.messages[0]!.text, {
+    structuredOrigin: transcript.messages[0]!.structuredOrigin,
+  });
+  assert.ok(anon);
+  assert.equal(anon.category, "agent");
+  assert.equal(anon.icon, "arrowLeft");
+  assert.equal(anon.title, "Message from another agent");
+  assert.equal(anon.detail, "Acknowledged — Clankmail Coordinator standing by.");
+  assert.equal(anon.bodyText, "Acknowledged — Clankmail Coordinator standing by.");
+
+  // 2. Attributed agent prompt -> sender emoji + name + Agent ID metadata directly from `axoOrigin`.
+  const attributed = parseSystemEventMessage(transcript.messages[1]!.text, {
+    structuredOrigin: transcript.messages[1]!.structuredOrigin,
+  });
+  assert.ok(attributed);
+  assert.equal(attributed.category, "agent");
+  assert.equal(attributed.title, "Message from 🦊 Ask Axo");
+  assert.equal(attributed.detail, "Please inspect the Stripe payment event.");
+  assert.equal(attributed.agent?.senderId, fullId);
+  assert.equal(attributed.agent?.senderEmoji, "🦊");
+
+  // 3. Structured `mcpfs_event` with `display` -> Stripe badge + emoji + https link + JSON payload.
+  const stripe = parseSystemEventMessage(transcript.messages[2]!.text, {
+    structuredOrigin: transcript.messages[2]!.structuredOrigin,
+  });
+  assert.ok(stripe);
+  assert.equal(stripe.kind, "mcpfs");
+  assert.equal(stripe.category, "mcp");
+  assert.equal(stripe.tone, "success");
+  assert.equal(stripe.iconEmoji, "💳");
+  assert.equal(stripe.title, "Stripe: Payment succeeded");
+  assert.equal(stripe.detail, "$42.00 · acme@example.com");
+  assert.equal(stripe.url, "https://dashboard.stripe.com/payments/pi_1");
+  assert.ok(stripe.jsonText?.includes('"amount": 4200'));
+  assert.equal(stripe.bodyText, "");
+
+  // 4. Structured `mcpfs_event` without `display` -> Clankmail mail badge.
+  const mail = parseSystemEventMessage(transcript.messages[3]!.text, {
+    structuredOrigin: transcript.messages[3]!.structuredOrigin,
+  });
+  assert.ok(mail);
+  assert.equal(mail.category, "mail");
+  assert.equal(mail.icon, "mail");
+  assert.equal(mail.title, "Clankmail: You got mail!");
+  assert.equal(mail.detail, "leo@clank.im");
+
+  // 5. Structured `supervision` -> worker finished badge.
+  const sup = parseSystemEventMessage(transcript.messages[4]!.text, {
+    structuredOrigin: transcript.messages[4]!.structuredOrigin,
+  });
+  assert.ok(sup);
+  assert.equal(sup.kind, "supervision");
+  assert.equal(sup.tone, "success");
+  assert.equal(sup.icon, "check");
+  assert.equal(sup.title, "🧪 API Tests finished");
+  assert.equal(sup.detail, "All 42 tests passed.");
+
+  // 6. Structured `timer` -> Timer badge with Timer ID metadata.
+  const timer = parseSystemEventMessage(transcript.messages[5]!.text, {
+    structuredOrigin: transcript.messages[5]!.structuredOrigin,
+  });
+  assert.ok(timer);
+  assert.equal(timer.kind, "timer");
+  assert.equal(timer.icon, "clock");
+  assert.equal(timer.title, "Timer: Check CI");
+  assert.equal(timer.detail, "Verify deploy health now.");
+  assert.ok(timer.metadata.some(m => m.label === "Timer ID" && m.value === "tmr_1"));
+
+  // 7. Human turn has no structuredOrigin -> remains null (normal blue bubble).
+  assert.equal(transcript.messages[6]!.structuredOrigin, undefined);
+  assert.equal(parseSystemEventMessage(transcript.messages[6]!.text), null);
+
+  // Unsafe URL in structured display metadata is still stripped defensively.
+  const unsafe = parseSystemEventMessage("event", {
+    structuredOrigin: {
+      kind: "mcpfs_event",
+      server: "acme",
+      eventName: "upstream.event",
+      display: { title: "Alert", url: "javascript:alert(1)" },
+    },
+  });
+  assert.ok(unsafe);
+  assert.equal(unsafe.url, null);
+});
+
+test("legacy fallback handles historical bracketed coordinator headers and bare [From agent] without false-positiving on human prose", () => {
+  // Historical live string from `axo_cloud:98bf01e6` before structured `axoOrigin`:
+  const historicalCoord = parseSystemEventMessage(
+    "[From mcpfs Coordinator (958775a4) — Read-Only Triage]\n\n### Acknowledgment\nStanding by on read-only triage.",
+  );
+  assert.ok(historicalCoord);
+  assert.equal(historicalCoord.category, "agent");
+  assert.equal(historicalCoord.title, "Message from mcpfs Coordinator");
+  assert.equal(historicalCoord.agent?.senderName, "mcpfs Coordinator");
+  assert.equal(historicalCoord.agent?.senderId, "958775a4");
+  assert.equal(historicalCoord.detail, "Acknowledgment");
+
+  // Bare `[From agent]` fallback.
+  const bareAgent = parseSystemEventMessage(
+    "[From agent]\n\nAcknowledged — Clankmail Coordinator standing by.",
+  );
+  assert.ok(bareAgent);
+  assert.equal(bareAgent.category, "agent");
+  assert.equal(bareAgent.title, "Message from another agent");
+  assert.equal(bareAgent.detail, "Acknowledged — Clankmail Coordinator standing by.");
+
+  // Human prose starting with `[From my ...]` or inline `[From ...]` stays a blue bubble.
+  for (const human of [
+    "[From my perspective]\nI think we should ship this cleanly.",
+    "[From our team]\nHere are the release notes.",
+    "[From my laptop] quick note for later",
+    "[From Clankmail Coordinator] inline text without newline",
+    "Acknowledged — looks great!",
+  ]) {
+    assert.equal(parseSystemEventMessage(human), null, `human prose must stay blue bubble: ${JSON.stringify(human)}`);
+  }
+});

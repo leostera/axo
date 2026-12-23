@@ -1569,6 +1569,26 @@ test("RFD0106: _meta['io.modelcontextprotocol/display'] sanitizes strictly, bloc
   assert.ok(wakes[0]!.text.includes("displayIcon=check"));
   assert.ok(wakes[0]!.text.includes("displayUrl=https://dashboard.stripe.com/invoices/in_1"));
   assert.ok(wakes[0]!.text.includes('"invoiceId": "in_1"'));
+  assert.ok(!wakes[0]!.cloudText!.includes("displayTitle="), "cloudText omits ugly displayTitle key=value framing");
+  assert.ok(wakes[0]!.cloudText!.includes('"invoiceId": "in_1"'), "cloudText keeps clean JSON payload for LLM");
+  assert.deepEqual(wakes[0]!.origin, {
+    kind: "mcpfs_event",
+    server: "stripe",
+    eventName: "upstream.event",
+    eventType: "invoice.paid",
+    eventId: "evt_webhook_display_1",
+    cursor: "seq:201",
+    subscriptionId: wakes[0]!.subscriptionId,
+    timestamp: "2026-12-23T01:10:00.000Z",
+    display: {
+      title: "Invoice paid",
+      detail: "$99.00 · Acme Corp",
+      tone: "success",
+      icon: "check",
+      url: "https://dashboard.stripe.com/invoices/in_1",
+    },
+    payload: { server: "stripe", eventType: "invoice.paid", invoiceId: "in_1" },
+  });
 
   // Now verify `events/poll` replay also preserves `_meta["io.modelcontextprotocol/display"]`!
   server.pollEventsByName.set("upstream.event", [
@@ -1597,6 +1617,13 @@ test("RFD0106: _meta['io.modelcontextprotocol/display'] sanitizes strictly, bloc
   assert.ok(wakes[1]!.text.includes("displayTitle=Urgent issue assigned"));
   assert.ok(wakes[1]!.text.includes("displayDetail=AXO-404"));
   assert.ok(wakes[1]!.text.includes("displayTone=danger"));
+  assert.ok(!wakes[1]!.cloudText!.includes("displayTitle="));
+  assert.equal(wakes[1]!.origin?.kind, "mcpfs_event");
+  assert.equal(wakes[1]!.origin?.server, "linear");
+  assert.equal(wakes[1]!.origin?.display?.title, "Urgent issue assigned");
+  assert.equal(wakes[1]!.origin?.display?.tone, "danger");
+  assert.equal(wakes[1]!.origin?.display?.icon, "🚨");
+  assert.equal(wakes[1]!.origin?.display?.url, "https://linear.app/axo/issue/AXO-404");
   assert.ok(wakes[1]!.text.includes("displayIcon=🚨"));
   assert.ok(wakes[1]!.text.includes("displayUrl=https://linear.app/axo/issue/AXO-404"));
   assert.ok(wakes[1]!.text.includes('"key": "AXO-404"'));

@@ -1,6 +1,7 @@
 import {
-  cloudProvidersSnapshotSchema, cloudProviderIdSchema, type CloudProvidersSnapshot,
-  type CloudProviderRequest, type CloudProviderResult, type PiModel, type SessionMetadata,
+  cloudProvidersSnapshotSchema, cloudProviderIdSchema, messageOriginSchema,
+  type CloudProvidersSnapshot, type CloudProviderRequest, type CloudProviderResult,
+  type MessageOrigin, type PiModel, type SessionMetadata,
   type SessionStatus, type ThinkingLevel, type SessionContext,
 } from "@axo/protocol";
 import { hostV1Methods, type SessionSnapshot } from "@axo/protocol/v1";
@@ -66,6 +67,8 @@ export class CloudAgentRuntime {
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_prompts (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL,
       state TEXT NOT NULL, entry_id TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+    deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_prompt_origins (
+      id TEXT PRIMARY KEY, origin_json TEXT NOT NULL)`);
     deps.sql.exec("CREATE INDEX IF NOT EXISTS cloud_prompt_queue ON cloud_prompts(session_id,state,created_at)");
     deps.sql.exec("UPDATE cloud_prompts SET state='completed' WHERE state='done'");
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_creations (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, session_id TEXT NOT NULL)`);
@@ -83,7 +86,10 @@ export class CloudAgentRuntime {
         return entry.type === "custom" && entry.customType === "axo.command.queued" && entry.data?.commandId === row.id;
       });
       if (committed) this.deps.sql.exec("UPDATE cloud_prompts SET state='queued' WHERE id=?", row.id);
-      else this.deps.sql.exec("DELETE FROM cloud_prompts WHERE id=?", row.id);
+      else {
+        this.deps.sql.exec("DELETE FROM cloud_prompts WHERE id=?", row.id);
+        this.deps.sql.exec("DELETE FROM cloud_prompt_origins WHERE id=?", row.id);
+      }
     }
     const interrupted = this.deps.sql.exec<SessionRow>("SELECT * FROM cloud_sessions WHERE active_prompt IS NOT NULL").toArray();
     for (const row of interrupted) {
@@ -226,7 +232,7 @@ export class CloudAgentRuntime {
     await this.transcripts.append(id, entries);
   }
 
-  async prompt(id: string, text: string, commandId: string = crypto.randomUUID(), delivery = "followUp"): Promise<void> {
+  async prompt(id: string, text: string, commandId: string = crypto.randomUUID(), delivery = "followUp", origin?: MessageOrigin): Promise<void> {
     this.session(id);
     const prior = this.deps.sql.exec<PromptRow>("SELECT * FROM cloud_prompts WHERE id=?", commandId).toArray()[0];
     if (prior) {
@@ -261,7 +267,7 @@ export class CloudAgentRuntime {
       .some(account => account.accountId === candidate.accountId && account.connected)))
       throw new CloudAgentError(CLOUD_PROVIDER_SETUP, CLOUD_PROVIDER_REQUIRED);
     // Concurrent duplicate prompts may have completed provider refresh together.
-    if (this.deps.sql.exec("SELECT id FROM cloud_prompts WHERE id=?", commandId).toArray().length) return this.prompt(id, text, commandId, delivery);
+    if (this.deps.sql.exec("SELECT id FROM cloud_prompts WHERE id=?", commandId).toArray().length) return this.prompt(id, text, commandId, delivery, origin);
     const count = this.deps.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM cloud_prompts WHERE session_id=? AND state IN ('queued','accepting')", id).one().n;
     if (count >= MAX_QUEUED_PROMPTS || (!this.busy(id) && this.draining.size >= MAX_ACTIVE_SESSIONS)) throw new CloudAgentError("Axo Cloud is busy. Wait for a turn to finish.", -32006);
     if (delivery === "turn" && this.busy(id)) throw new CloudAgentError("This cloud session is working; use followUp or steer", -32009);
@@ -273,10 +279,20 @@ export class CloudAgentRuntime {
       entries.push({ type: "model_change", provider: selected.provider, modelId: selected.id });
     }
     this.deps.sql.exec("INSERT INTO cloud_prompts VALUES(?,?,?,?,?,?,?)", commandId, id, text, delivery, "accepting", crypto.randomUUID(), Date.now());
+    if (origin) {
+      const parsedOrigin = messageOriginSchema.safeParse(origin);
+      if (parsedOrigin.success) {
+        this.deps.sql.exec("INSERT OR REPLACE INTO cloud_prompt_origins (id, origin_json) VALUES (?, ?)", commandId, JSON.stringify(parsedOrigin.data));
+      }
+    }
     entries.push({ type: "custom", customType: "axo.command.queued", data: { commandId, delivery, text, attachments: [] } });
     const accepting = this.transcripts.append(id, entries)
       .then(() => { this.deps.sql.exec("UPDATE cloud_prompts SET state='queued' WHERE id=? AND state='accepting'", commandId); })
-      .catch(error => { this.deps.sql.exec("DELETE FROM cloud_prompts WHERE id=? AND state='accepting'", commandId); throw error; });
+      .catch(error => {
+        this.deps.sql.exec("DELETE FROM cloud_prompts WHERE id=? AND state='accepting'", commandId);
+        this.deps.sql.exec("DELETE FROM cloud_prompt_origins WHERE id=?", commandId);
+        throw error;
+      });
     this.accepting.set(commandId, accepting);
     try { await accepting; } finally { this.accepting.delete(commandId); }
     this.deps.workChanged();
@@ -321,7 +337,10 @@ export class CloudAgentRuntime {
           error instanceof CloudRoutesExhausted ? error.lastTarget : undefined);
         await this.transcripts.append(id, [{ type: "message", message }]);
       } finally {
-        for (const requestId of turn.prompts) this.deps.sql.exec("UPDATE cloud_prompts SET state=? WHERE id=?", terminal, requestId);
+        for (const requestId of turn.prompts) {
+          this.deps.sql.exec("UPDATE cloud_prompts SET state=? WHERE id=?", terminal, requestId);
+          this.deps.sql.exec("DELETE FROM cloud_prompt_origins WHERE id=?", requestId);
+        }
         this.deps.sql.exec("UPDATE cloud_sessions SET active_prompt=NULL WHERE session_id=?", id);
         this.deps.progress(id, "message", null);
         this.turns.delete(id);
@@ -334,9 +353,24 @@ export class CloudAgentRuntime {
     turn.prompts.add(prompt.id);
     turn.entries.add(prompt.entry_id);
     this.deps.sql.exec("UPDATE cloud_prompts SET state='running' WHERE id=?", prompt.id);
+    const originRow = this.deps.sql.exec<{ origin_json: string }>("SELECT origin_json FROM cloud_prompt_origins WHERE id=?", prompt.id).toArray()[0];
+    let axoOrigin: MessageOrigin | undefined;
+    if (originRow) {
+      try {
+        const parsed = messageOriginSchema.safeParse(JSON.parse(originRow.origin_json));
+        if (parsed.success) axoOrigin = parsed.data;
+      } catch {
+        // Ignore corrupt stored origin JSON; never block prompt delivery.
+      }
+    }
     await this.transcripts.append(prompt.session_id, [
       { type: "custom", customType: "axo.command", data: { commandId: prompt.id } },
-      { id: prompt.entry_id, type: "message", message: { role: "user", content: [{ type: "text", text: prompt.text }], timestamp: Date.now() } },
+      {
+        id: prompt.entry_id,
+        type: "message",
+        ...(axoOrigin ? { axoOrigin } : {}),
+        message: { role: "user", content: [{ type: "text", text: prompt.text }], timestamp: Date.now() },
+      },
     ]);
     const metadata = this.deps.metadata(prompt.session_id)!;
     this.deps.update(prompt.session_id, { ...metadata, lastMessageAt: Math.floor(Date.now() / 1000) });
@@ -471,6 +505,7 @@ export class CloudAgentRuntime {
     for (const prompt of this.deps.sql.exec<PromptRow>("SELECT * FROM cloud_prompts WHERE session_id=? AND state='queued'", id).toArray()) {
       if (ids.has(prompt.id)) {
         this.deps.sql.exec("UPDATE cloud_prompts SET state='cancelled' WHERE id=?", prompt.id);
+        this.deps.sql.exec("DELETE FROM cloud_prompt_origins WHERE id=?", prompt.id);
         await this.transcripts.append(id, [{ type: "custom", customType: "axo.command.cancelled", data: { commandId: prompt.id } }]);
       }
     }
@@ -489,6 +524,7 @@ export class CloudAgentRuntime {
     if (!meta) throw new CloudAgentError("Unknown cloud session");
     const queued = this.deps.sql.exec<PromptRow>("SELECT * FROM cloud_prompts WHERE session_id=? AND state IN ('queued','accepting')", id).toArray();
     this.deps.sql.exec("UPDATE cloud_prompts SET state='cancelled' WHERE session_id=? AND state IN ('queued','accepting')", id);
+    for (const prompt of queued) this.deps.sql.exec("DELETE FROM cloud_prompt_origins WHERE id=?", prompt.id);
     this.deps.update(id, { ...meta, hasAgent: false, archived: true });
     await this.transcripts.append(id, queued.map(prompt => ({ type: "custom", customType: "axo.command.cancelled", data: { commandId: prompt.id } })));
   }

@@ -1,4 +1,4 @@
-import { pi3Entry, pi3HeaderHash, pi3RecordHash, type AppendParams, type ClientRecord } from "@axo/protocol";
+import { messageOriginSchema, pi3Entry, pi3HeaderHash, pi3RecordHash, type AppendParams, type ClientRecord } from "@axo/protocol";
 import type { ReadResult, SessionBinding, SessionHead } from "../cloud-contracts/session";
 import type { CloudMessage } from "./providers";
 
@@ -103,13 +103,38 @@ export class CloudTranscripts {
       const entry = JSON.parse(record.line);
       if (entry.type !== "message") continue;
       const message = entry.message;
-      if (message?.role === "user") messages.unshift({ role: "user", content: textContent(message.content) });
+      if (message?.role === "user") messages.unshift({ role: "user", content: formatCloudUserMessageForLlm(textContent(message.content), entry.axoOrigin) });
       else if (message?.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") messages.unshift(message);
       else if (message?.role === "toolResult") messages.unshift({ ...message, content: textContent(message.content) });
     }
     while (messages.length && messages[0]?.role !== "user") messages.shift();
     return messages;
   }
+}
+
+/**
+ * Enriches an ephemeral LLM user message with concise sender attribution when the durable
+ * transcript carries structured `axoOrigin` (without polluting stored `pi/3` message text).
+ */
+function formatCloudUserMessageForLlm(text: string, rawOrigin: unknown): string {
+  if (rawOrigin === undefined || /^\s*\[From\b/i.test(text)) return text;
+  const parsed = messageOriginSchema.safeParse(rawOrigin);
+  if (!parsed.success || parsed.data.kind !== "agent") return text;
+  const sender = parsed.data.sender;
+  if (!sender) return text;
+  const name = sender.name?.trim();
+  const emoji = sender.emoji?.trim();
+  const id = sender.id?.trim();
+  if (name) {
+    const label = emoji ? `${emoji} ${name}` : name;
+    const header = id ? `[From agent: ${label} (${id})]` : `[From agent: ${label}]`;
+    return `${header}\n\n${text}`;
+  }
+  if (id) {
+    const label = emoji ? `${emoji} ${id}` : id;
+    return `[From agent: ${label}]\n\n${text}`;
+  }
+  return text;
 }
 
 export function textContent(content: unknown): string {
