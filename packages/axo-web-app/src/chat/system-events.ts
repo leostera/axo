@@ -1,6 +1,7 @@
 import type { IconName } from "./icons.tsx";
 
 export type SystemEventKind = "mcpfs" | "supervision" | "timer" | "localProgram";
+export type SystemEventCategory = "mail" | "agent" | "supervision" | "timer" | "mcp";
 export type SystemEventTone = "neutral" | "success" | "warning" | "error";
 
 export interface SystemEventMetaItem {
@@ -33,17 +34,23 @@ export interface TimerEventFields {
   readonly label: string | null;
 }
 
+export interface AgentEventFields {
+  readonly senderName: string | null;
+  readonly senderId: string | null;
+}
+
 export interface SystemEvent {
   readonly kind: SystemEventKind;
+  readonly category: SystemEventCategory;
   readonly icon: IconName;
   readonly tone: SystemEventTone;
-  /** Primary 1-line label shown in the collapsed pill (e.g. "clankmail · mail.received"). */
+  /** Primary 1-line human label shown in the collapsed badge (e.g. "Clankmail: You got mail!"). */
   readonly title: string;
-  /** Concise secondary 1-line summary without raw JSON braces, or null when nothing extra applies. */
+  /** Concise secondary 1-line meta/preview without raw JSON braces, or null when nothing extra applies. */
   readonly detail: string | null;
   /** True when the event arrived wrapped inside an outer `[From a local program]` prefix. */
   readonly wrappedByLocalProgram: boolean;
-  /** Structured key/value metadata shown when the pill is expanded. */
+  /** Structured key/value metadata shown when the badge is expanded. */
   readonly metadata: readonly SystemEventMetaItem[];
   /** Formatted JSON payload (if present), rendered with syntax highlighting when expanded. */
   readonly jsonText: string | null;
@@ -54,6 +61,7 @@ export interface SystemEvent {
   readonly mcpfs?: McpfsEventFields;
   readonly supervision?: SupervisionEventFields;
   readonly timer?: TimerEventFields;
+  readonly agent?: AgentEventFields;
 }
 
 export interface ParseSystemEventOptions {
@@ -61,6 +69,9 @@ export interface ParseSystemEventOptions {
 }
 
 const LOCAL_PROGRAM_PREFIX = /^\[From a local program\](?:[ \t]*\r?\n\s*|[ \t]+|$)/;
+const AXO_SESSION_PREFIX = /^\[From Axo Session\s+([^\s\]]+)\s+"((?:[^"\\]|\\.)*)"\](?:[ \t]*\r?\n\s*|[ \t]+|$)/;
+const AGENT_HEADER_PREFIX = /^\[From agent:\s*([^\]]+)\](?:[ \t]*\r?\n\s*|[ \t]+|$)/i;
+const INNER_FROM_PREFIX = /^\[From\s+([^\]]+)\](?:[ \t]*\r?\n\s*|[ \t]+|$)/;
 const MCPFS_HEADER = /^\[mcpfs event:\s*([^\]]+)\]/;
 const SUPERVISION_HEADER = /^\[Supervision:\s*([a-zA-Z0-9_-]+)\][ \t]*(.*)$/;
 const TIMER_HEADER = /^\[Timer:\s*([^\]]*)\]([\s\S]*)$/;
@@ -75,9 +86,34 @@ const MACHINE_ORIGINS = new Set([
   "mcpfs", "supervision", "timer", "local_program", "localProgram",
 ]);
 
+const KNOWN_SERVER_NAMES: Record<string, string> = {
+  axo: "Axo",
+  clankmail: "Clankmail",
+  figma: "Figma",
+  github: "GitHub",
+  gitlab: "GitLab",
+  gmail: "Gmail",
+  linear: "Linear",
+  mcpfs: "mcpfs",
+  notion: "Notion",
+  sentry: "Sentry",
+  slack: "Slack",
+};
+
+const INTRO_STOPWORDS = new Set([
+  "all", "also", "anyone", "back", "check", "click", "come", "down", "drop",
+  "everyone", "everything", "find", "from", "get", "give", "go", "hello", "here",
+  "hey", "hi", "how", "it", "just", "keep", "let", "look", "make", "no", "not",
+  "nothing", "now", "only", "out", "over", "please", "put", "read", "right", "run",
+  "see", "send", "show", "someone", "something", "start", "stay", "still", "stop",
+  "take", "tell", "thank", "thanks", "that", "then", "there", "these", "they", "this",
+  "those", "try", "up", "use", "wait", "we", "what", "when", "where", "who", "why",
+  "yes", "you",
+]);
+
 /**
- * Classifies and parses machine-originated user turns so the UI can render them as quiet
- * collapsible disclosure pills while the LLM continues receiving the full structured message.
+ * Classifies and parses machine-originated user turns so the UI can render them as expressive
+ * collapsible event badges while the LLM continues receiving the full structured message.
  *
  * Returns `null` for ordinary human messages.
  */
@@ -97,11 +133,31 @@ export function parseSystemEventMessage(
 
   let body = trimmed;
   let wrappedByLocalProgram = false;
+  let explicitSender: { name: string; id: string | null } | null = null;
 
   const localMatch = LOCAL_PROGRAM_PREFIX.exec(body);
   if (localMatch) {
     wrappedByLocalProgram = true;
     body = body.slice(localMatch[0].length).trim();
+  }
+
+  const sessionMatch = AXO_SESSION_PREFIX.exec(body);
+  if (sessionMatch) {
+    const senderId = (sessionMatch[1] ?? "").trim() || null;
+    const rawName = (sessionMatch[2] ?? "").replace(/\\(["\\])/g, "$1").trim();
+    if (rawName) {
+      explicitSender = { name: rawName, id: senderId };
+    }
+    body = body.slice(sessionMatch[0].length).trim();
+  } else {
+    const agentHeaderMatch = AGENT_HEADER_PREFIX.exec(body);
+    if (agentHeaderMatch) {
+      const parsed = splitNameAndId(agentHeaderMatch[1] ?? "");
+      if (parsed.name) {
+        explicitSender = parsed;
+      }
+      body = body.slice(agentHeaderMatch[0].length).trim();
+    }
   }
 
   if (body.startsWith("[mcpfs event:")) {
@@ -115,6 +171,10 @@ export function parseSystemEventMessage(
   if (body.startsWith("[Timer:")) {
     const parsed = parseTimerEvent(body, text, wrappedByLocalProgram);
     if (parsed) return parsed;
+  }
+
+  if (explicitSender) {
+    return buildAgentMessageEvent(body, text, wrappedByLocalProgram, explicitSender.name, explicitSender.id);
   }
 
   if (wrappedByLocalProgram) {
@@ -216,13 +276,20 @@ function parseMcpfsEvent(
     ?? null;
   const timestamp = metaMap.get("timestamp") ?? null;
 
-  const payloadSummary = summarizeMcpfsPayload(nestedPayload, parsedJson, nestedEvent, server)
-    ?? (resourceUri ? truncateInline(resourceUri, 90) : null)
-    ?? (label ? truncateInline(label, 90) : null)
-    ?? (proseBody ? previewLine(proseBody, 90) : null);
-
-  const icon = mcpfsEventIcon(server, displayEventType, eventName);
-  const title = server ? `${server} · ${displayEventType}` : displayEventType;
+  const payloadObjects = [nestedPayload, nestedEvent, parsedJson].filter(
+    (obj): obj is Record<string, unknown> => obj !== null,
+  );
+  const payloadSummary = summarizeMcpfsPayload(payloadObjects, server);
+  const presentation = presentMcpfsEvent({
+    server,
+    eventName,
+    displayEventType,
+    payloadObjects,
+    payloadSummary,
+    resourceUri,
+    label,
+    proseBody,
+  });
 
   const metadata: SystemEventMetaItem[] = [];
   if (server) metadata.push({ label: "Server", value: server });
@@ -237,10 +304,11 @@ function parseMcpfsEvent(
 
   return {
     kind: "mcpfs",
-    icon,
-    tone: "neutral",
-    title,
-    detail: payloadSummary,
+    category: presentation.category,
+    icon: presentation.icon,
+    tone: presentation.tone,
+    title: presentation.title,
+    detail: presentation.detail,
     wrappedByLocalProgram,
     metadata,
     jsonText,
@@ -256,38 +324,237 @@ function parseMcpfsEvent(
       label,
       resourceUri,
       timestamp,
-      payloadSummary,
+      payloadSummary: presentation.detail,
     },
   };
 }
 
-function mcpfsEventIcon(server: string | null, eventType: string, eventName: string): IconName {
+interface McpfsPresentation {
+  readonly category: SystemEventCategory;
+  readonly icon: IconName;
+  readonly tone: SystemEventTone;
+  readonly title: string;
+  readonly detail: string | null;
+}
+
+function presentMcpfsEvent(input: {
+  server: string | null;
+  eventName: string;
+  displayEventType: string;
+  payloadObjects: readonly Record<string, unknown>[];
+  payloadSummary: string | null;
+  resourceUri: string | null;
+  label: string | null;
+  proseBody: string;
+}): McpfsPresentation {
+  const { server, eventName, displayEventType, payloadObjects, payloadSummary, resourceUri, label, proseBody } = input;
+  const serverLabel = server ? formatServerName(server) : null;
+  const lowerEvent = eventName.toLowerCase();
+  const lowerType = displayEventType.toLowerCase();
+
+  if (isMailEvent(server, displayEventType, eventName)) {
+    const mailServer = serverLabel ?? "Mail";
+    const address = firstStringField(payloadObjects, "address");
+    const count = firstNumberField(payloadObjects, "count");
+    const from = firstStringField(payloadObjects, "from");
+    const subject = firstStringField(payloadObjects, "subject");
+
+    const mailDetail =
+      from && subject ? truncateInline(`${from} · ${subject}`, 90)
+        : address && subject ? truncateInline(`${address} · ${subject}`, 90)
+          : address
+            ?? from
+            ?? (subject ? truncateInline(subject, 90) : null)
+            ?? (resourceUri ? truncateInline(resourceUri, 90) : null);
+
+    if (lowerType === "mail.held" || lowerType.endsWith(".held")) {
+      return {
+        category: "mail",
+        icon: "mail",
+        tone: "warning",
+        title: `${mailServer}: Mail waiting for approval`,
+        detail: mailDetail ?? payloadSummary,
+      };
+    }
+
+    if (
+      lowerType === "mail.received"
+      || lowerType === "message.received"
+      || lowerType === "email.received"
+      || lowerType.endsWith(".received")
+    ) {
+      const headline = count !== null && count > 1
+        ? `${mailServer}: You got ${count} new emails!`
+        : `${mailServer}: You got mail!`;
+      return {
+        category: "mail",
+        icon: "mail",
+        tone: "neutral",
+        title: headline,
+        detail: mailDetail,
+      };
+    }
+
+    return {
+      category: "mail",
+      icon: "mail",
+      tone: "neutral",
+      title: `${mailServer}: ${humanizeEventType(displayEventType)}`,
+      detail: mailDetail ?? payloadSummary,
+    };
+  }
+
+  if (lowerEvent === "server.changed" || lowerType === "server.changed") {
+    const effect = firstStringField(payloadObjects, "effect");
+    if (effect && effect.toLowerCase() === "synced") {
+      return {
+        category: "mcp",
+        icon: "apps",
+        tone: "neutral",
+        title: "mcpfs: Tools synced",
+        detail: serverLabel,
+      };
+    }
+    const detail = serverLabel && effect
+      ? truncateInline(`${serverLabel} · ${effect}`, 90)
+      : serverLabel ?? (effect ? truncateInline(effect, 80) : null);
+    return {
+      category: "mcp",
+      icon: "apps",
+      tone: "neutral",
+      title: "mcpfs: Servers updated",
+      detail,
+    };
+  }
+
+  if (lowerEvent === "resource.changed" || lowerType === "resource.changed") {
+    return {
+      category: "mcp",
+      icon: "apps",
+      tone: "neutral",
+      title: `${serverLabel ?? "mcpfs"}: Resource updated`,
+      detail:
+        (resourceUri ? truncateInline(resourceUri, 90) : null)
+        ?? payloadSummary
+        ?? (label ? truncateInline(label, 90) : null),
+    };
+  }
+
+  if (lowerEvent === "workspace.changed" || lowerType === "workspace.changed") {
+    return {
+      category: "mcp",
+      icon: "apps",
+      tone: "neutral",
+      title: "mcpfs: Workspace updated",
+      detail:
+        payloadSummary
+        ?? (resourceUri ? truncateInline(resourceUri, 90) : null)
+        ?? (label ? truncateInline(label, 90) : null),
+    };
+  }
+
+  if (lowerEvent === "elicitation.requested" || lowerType === "elicitation.requested") {
+    return {
+      category: "mcp",
+      icon: "question",
+      tone: "warning",
+      title: `${serverLabel ?? "mcpfs"}: Approval requested`,
+      detail: payloadSummary ?? (label ? truncateInline(label, 90) : null),
+    };
+  }
+
+  if (lowerEvent === "elicitation.resolved" || lowerType === "elicitation.resolved") {
+    return {
+      category: "mcp",
+      icon: "check",
+      tone: "success",
+      title: `${serverLabel ?? "mcpfs"}: Approval resolved`,
+      detail: payloadSummary ?? (label ? truncateInline(label, 90) : null),
+    };
+  }
+
+  const genericTitle = serverLabel
+    ? `${serverLabel}: ${humanizeEventType(displayEventType)}`
+    : humanizeEventType(displayEventType);
+
+  const genericDetail =
+    payloadSummary
+    ?? (resourceUri ? truncateInline(resourceUri, 90) : null)
+    ?? (label ? truncateInline(label, 90) : null)
+    ?? (proseBody ? previewLine(proseBody, 90) : null);
+
+  return {
+    category: "mcp",
+    icon: "bolt",
+    tone: "neutral",
+    title: genericTitle,
+    detail: genericDetail,
+  };
+}
+
+function isMailEvent(server: string | null, eventType: string, eventName: string): boolean {
   const s = (server ?? "").toLowerCase();
   const t = eventType.toLowerCase();
   const n = eventName.toLowerCase();
-  if (
+  if (n === "server.changed" || n === "resource.changed" || n === "workspace.changed") {
+    return false;
+  }
+  return (
     s.includes("clankmail")
     || /(?:^|[^a-z])e?mail(?:$|[^a-z])/.test(s)
     || t.startsWith("mail.")
     || t.includes(".mail.")
     || t.includes("email")
     || (s.includes("mail") && t.startsWith("message."))
-  ) {
-    return "mail";
+  );
+}
+
+function formatServerName(server: string): string {
+  const trimmed = server.trim();
+  if (!trimmed) return "mcpfs";
+  const known = KNOWN_SERVER_NAMES[trimmed.toLowerCase()];
+  if (known) return known;
+  // Preserve explicit camel/PascalCase identifiers like "CloudflareWorkers".
+  if (/[a-z][A-Z]/.test(trimmed)) return trimmed;
+  return trimmed
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map(part => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function humanizeEventType(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[._:/-]+/g, " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return "Event";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function firstStringField(objects: readonly Record<string, unknown>[], key: string): string | null {
+  for (const obj of objects) {
+    const value = asNonEmptyString(obj[key]);
+    if (value) return value;
   }
-  if (n === "server.changed" || n === "resource.changed" || n === "workspace.changed" || t === "server.changed") {
-    return "apps";
+  return null;
+}
+
+function firstNumberField(objects: readonly Record<string, unknown>[], key: string): number | null {
+  for (const obj of objects) {
+    const value = obj[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
   }
-  return "bolt";
+  return null;
 }
 
 function summarizeMcpfsPayload(
-  payload: Record<string, unknown> | null,
-  data: Record<string, unknown> | null,
-  nestedEvent: Record<string, unknown> | null,
+  candidates: readonly Record<string, unknown>[],
   server: string | null,
 ): string | null {
-  const candidates = [payload, nestedEvent, data].filter((obj): obj is Record<string, unknown> => obj !== null);
   for (const obj of candidates) {
     const address = asNonEmptyString(obj.address);
     const count = typeof obj.count === "number" && Number.isFinite(obj.count) ? obj.count : null;
@@ -382,11 +649,23 @@ function parseSupervisionEvent(
     )
     : null;
 
-  const tone: SystemEventTone =
-    status === "completed" ? "success"
-      : status === "blocked" ? "warning"
-        : status === "failed" ? "error"
-          : "neutral";
+  let icon: IconName = "eye";
+  let tone: SystemEventTone = "neutral";
+  let title = `${workerName} ${humanizeEventType(status).toLowerCase()}`;
+
+  if (status === "completed") {
+    icon = "check";
+    tone = "success";
+    title = `${workerName} finished`;
+  } else if (status === "blocked") {
+    icon = "warning";
+    tone = "warning";
+    title = `${workerName} needs input`;
+  } else if (status === "failed") {
+    icon = "close";
+    tone = "error";
+    title = `${workerName} failed`;
+  }
 
   const metadata: SystemEventMetaItem[] = [
     { label: "Status", value: status },
@@ -397,9 +676,10 @@ function parseSupervisionEvent(
 
   return {
     kind: "supervision",
-    icon: "eye",
+    category: "supervision",
+    icon,
     tone,
-    title: `${workerName} · ${status}`,
+    title,
     detail,
     wrappedByLocalProgram,
     metadata,
@@ -427,7 +707,7 @@ function parseTimerEvent(
   const rest = (match[2] ?? "").trim();
   const preview = rest ? previewLine(rest, 110) : null;
 
-  const title = label ? `Timer · ${label}` : preview ? `Timer · ${preview}` : "Timer";
+  const title = label ? `Timer: ${label}` : preview ? `Timer: ${preview}` : "Timer";
   const detail = label && preview && preview !== label ? preview : null;
 
   const metadata: SystemEventMetaItem[] = [{ label: "Source", value: "Timer" }];
@@ -435,7 +715,8 @@ function parseTimerEvent(
 
   return {
     kind: "timer",
-    icon: "history",
+    category: "timer",
+    icon: "clock",
     tone: "neutral",
     title,
     detail,
@@ -453,19 +734,146 @@ function buildLocalProgramEvent(
   rawText: string,
   wrappedByLocalProgram: boolean,
 ): SystemEvent {
-  const preview = body ? previewLine(body, 110) : null;
+  const extracted = extractSenderFromAgentBody(body);
+  return buildAgentMessageEvent(
+    extracted.cleanBody,
+    rawText,
+    wrappedByLocalProgram,
+    extracted.senderName,
+    extracted.senderId,
+  );
+}
+
+function buildAgentMessageEvent(
+  body: string,
+  rawText: string,
+  wrappedByLocalProgram: boolean,
+  senderName: string | null,
+  senderId: string | null,
+): SystemEvent {
+  const preview = body ? previewLine(body, 90) : null;
+  const title = senderName ? `Message from ${senderName}` : "Message from another agent";
+
+  const metadata: SystemEventMetaItem[] = [];
+  if (senderName) {
+    metadata.push({ label: "From", value: senderName });
+  } else {
+    metadata.push({ label: "Source", value: "Agent message" });
+  }
+  if (senderId) {
+    metadata.push({ label: "Agent ID", value: senderId, mono: true });
+  }
+
   return {
     kind: "localProgram",
-    icon: "sessions",
+    category: "agent",
+    icon: "arrowLeft",
     tone: "neutral",
-    title: "Agent message",
+    title,
     detail: preview,
     wrappedByLocalProgram,
-    metadata: [{ label: "Source", value: "Local program" }],
+    metadata,
     jsonText: null,
     bodyText: body,
     rawText,
+    agent: {
+      senderName,
+      senderId,
+    },
   };
+}
+
+function extractSenderFromAgentBody(body: string): {
+  senderName: string | null;
+  senderId: string | null;
+  cleanBody: string;
+} {
+  // 1. Bracketed `[From <Name>]` or `[From <Name> (<id>)]` header inside `[From a local program]`.
+  const innerFrom = INNER_FROM_PREFIX.exec(body);
+  if (innerFrom) {
+    const inside = (innerFrom[1] ?? "").trim();
+    if (inside && inside.toLowerCase() !== "a local program") {
+      const parsed = splitNameAndId(inside);
+      if (parsed.name) {
+        return {
+          senderName: parsed.name,
+          senderId: parsed.id,
+          cleanBody: body.slice(innerFrom[0].length).trim(),
+        };
+      }
+    }
+  }
+
+  // 2. Leading `From: <Name>` or `Sender: <Name>` metadata line.
+  const fromLine = /^(?:From|Sender):[ \t]+([^\n]{2,72}?)(?:\r?\n|$)/i.exec(body);
+  if (fromLine) {
+    const parsed = splitNameAndId(fromLine[1] ?? "");
+    if (parsed.name && !/[.!?]$/.test(parsed.name)) {
+      return {
+        senderName: parsed.name,
+        senderId: parsed.id,
+        cleanBody: body.slice(fromLine[0].length).trim(),
+      };
+    }
+  }
+
+  // 3. Conversational self-introduction on the first line (e.g. "Hey team! Clankmail Coordinator (958775a4) here — ...").
+  const firstLine = body.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (firstLine) {
+    const head = firstLine.slice(0, 200);
+    const intro = extractConversationalSender(head);
+    if (intro) {
+      return {
+        senderName: intro.name,
+        senderId: intro.id,
+        cleanBody: body,
+      };
+    }
+  }
+
+  return { senderName: null, senderId: null, cleanBody: body };
+}
+
+function extractConversationalSender(firstLine: string): { name: string; id: string | null } | null {
+  // Match "<Greeting>! <Name> (<id>) here..." or "<Name> (<id>) here..."
+  const afterGreeting = /^(?:(?:Hey|Hi|Hello)\b[^.!?\n,]{0,40}[.!?,]\s+)?([^\n,.!?;:()]{2,56}?)(?:\s*\(([^()]{2,64})\))?\s+here(?=$|[\s,!.—–:-])/i.exec(firstLine);
+  if (!afterGreeting) return null;
+
+  const rawName = collapseInline(afterGreeting[1] ?? "").replace(/^(?:it'?s|this is)\s+/i, "").trim();
+  const id = collapseInline(afterGreeting[2] ?? "") || null;
+  if (!rawName || rawName.length > 48) return null;
+
+  const words = rawName.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 5) return null;
+
+  const firstWord = (words[0] ?? "").replace(/^[^\p{L}\p{N}]+/u, "").toLowerCase();
+  if (!firstWord || INTRO_STOPWORDS.has(firstWord)) return null;
+  if (firstWord === "ask" && words.length === 1) return null;
+
+  // Without a parenthetical ID, require name-like capitalization (or known brand prefix like mcpfs/axo).
+  if (!id) {
+    const looksLikeProperName = words.every(word => {
+      const clean = word.replace(/^[^\p{L}\p{N}]+/u, "");
+      if (!clean) return true;
+      const lower = clean.toLowerCase();
+      if (lower === "mcpfs" || lower === "axo" || lower === "ci" || lower === "ai") return true;
+      return /^[A-Z]/.test(clean);
+    });
+    if (!looksLikeProperName) return null;
+  }
+
+  return { name: rawName, id };
+}
+
+function splitNameAndId(raw: string): { name: string; id: string | null } {
+  const trimmed = collapseInline(raw);
+  const paren = /^(.+?)\s*\(([^()]{2,64})\)\s*$/.exec(trimmed);
+  if (paren) {
+    const name = (paren[1] ?? "").trim();
+    const id = (paren[2] ?? "").trim();
+    if (name) return { name, id: id || null };
+  }
+  return { name: trimmed, id: null };
 }
 
 function fallbackOriginEvent(origin: string, rawText: string): SystemEvent {
@@ -475,9 +883,10 @@ function fallbackOriginEvent(origin: string, rawText: string): SystemEvent {
     case "mcpfs":
       return {
         kind: "mcpfs",
+        category: "mcp",
         icon: "bolt",
         tone: "neutral",
-        title: "mcpfs event",
+        title: "mcpfs: Event",
         detail: preview,
         wrappedByLocalProgram: false,
         metadata: [{ label: "Source", value: "mcpfs" }],
@@ -488,9 +897,10 @@ function fallbackOriginEvent(origin: string, rawText: string): SystemEvent {
     case "supervision":
       return {
         kind: "supervision",
+        category: "supervision",
         icon: "eye",
         tone: "neutral",
-        title: "Supervision",
+        title: "Supervision update",
         detail: preview,
         wrappedByLocalProgram: false,
         metadata: [{ label: "Source", value: "Supervision" }],
@@ -501,7 +911,8 @@ function fallbackOriginEvent(origin: string, rawText: string): SystemEvent {
     case "timer":
       return {
         kind: "timer",
-        icon: "history",
+        category: "timer",
+        icon: "clock",
         tone: "neutral",
         title: "Timer",
         detail: preview,

@@ -6,12 +6,20 @@ import { HoldRow } from "./tool-views.tsx";
 import type { ChatMessage } from "./transcript.ts";
 import { isVoiceMessage, VoiceMessage } from "./voice-playback.tsx";
 
+function isCompactMetaTag(event: SystemEvent): boolean {
+  const detail = event.detail;
+  if (!detail || detail.length > 36) return false;
+  // Short addresses (leo@clank.im), server names (Linear), or URIs without sentence spaces render as a subtle meta chip.
+  return !/\s/.test(detail) || (event.category === "mail" && detail.includes("@") && !detail.includes(" · "));
+}
+
 /**
- * Quiet, collapsible 1-line disclosure pill for machine-originated user turns
- * (`[mcpfs event: ...]`, `[Supervision: ...]`, `[Timer: ...]`, `[From a local program]`).
+ * Expressive, collapsible event badge for machine-originated user turns
+ * (`[mcpfs event: ...]`, `[Supervision: ...]`, `[Timer: ...]`, `[From a local program]`,
+ * `[From Axo Session ...]`, `[From agent: ...]`).
  *
- * Defaults to collapsed so the human transcript stays whisper-quiet while preserving the
- * full structured message and JSON payload one click away.
+ * Renders as a compact, category-tinted pill when collapsed and expands into a crisp rounded
+ * inspection card on click, keeping the complete structured prompt untouched for the LLM.
  */
 export function SystemEventPill({ event, message, enter = false, renderMarkdown }: {
   event: SystemEvent;
@@ -30,13 +38,16 @@ export function SystemEventPill({ event, message, enter = false, renderMarkdown 
 
   const fullSummary = event.detail ? `${event.title} — ${event.detail}` : event.title;
   const hasDetail = Boolean(event.detail);
+  const detailIsTag = isCompactMetaTag(event);
 
   return (
     <div
       ref={card}
-      className={`system-event-pill system-event-${event.kind}${open ? " system-event-open" : ""}${enter ? " message-enter" : ""}`}
+      className={`system-event-pill system-event-${event.kind} system-event-cat-${event.category} system-event-tone-${event.tone}${open ? " system-event-open" : ""}${enter ? " message-enter" : ""}`}
       data-testid="system-event-pill"
       data-event-kind={event.kind}
+      data-event-category={event.category}
+      data-event-tone={event.tone}
       data-record={message.at?.cursor}
     >
       <button
@@ -47,10 +58,9 @@ export function SystemEventPill({ event, message, enter = false, renderMarkdown 
         onClick={toggle}
         data-testid="system-event-toggle"
       >
-        <Icon name={event.icon} size={14} />
-        {event.tone !== "neutral" ? (
-          <span className={`system-event-dot tone-${event.tone}`} aria-hidden="true" />
-        ) : null}
+        <span className="system-event-icon" aria-hidden="true">
+          <Icon name={event.icon} size={13} />
+        </span>
         <span
           className={hasDetail ? "system-event-title" : "system-event-title system-event-title-solo"}
           data-testid="system-event-title"
@@ -59,14 +69,30 @@ export function SystemEventPill({ event, message, enter = false, renderMarkdown 
           {event.title}
         </span>
         {event.detail ? (
-          <>
-            <span className="system-event-sep" aria-hidden="true">—</span>
-            <span className="system-event-detail" data-testid="system-event-detail" title={event.detail}>
+          detailIsTag ? (
+            <span
+              className="system-event-detail system-event-detail-tag"
+              data-testid="system-event-detail"
+              title={event.detail}
+            >
               {event.detail}
             </span>
-          </>
+          ) : (
+            <>
+              <span className="system-event-sep" aria-hidden="true">·</span>
+              <span
+                className="system-event-detail"
+                data-testid="system-event-detail"
+                title={event.detail}
+              >
+                {event.detail}
+              </span>
+            </>
+          )
         ) : null}
-        <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
+        <span className="system-event-chevron" aria-hidden="true">
+          <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
+        </span>
       </button>
       {open ? (
         <SystemEventBody event={event} message={message} renderMarkdown={renderMarkdown} />

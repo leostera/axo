@@ -8,7 +8,7 @@ export type IconName =
   | "branch" | "origin" | "northEast" | "history" | "backtrack"
   | "queued" | "grip" | "steer" | "trash"
   | "chat" | "skill" | "sessions" | "eye" | "more" | "apps" | "menu" | "info" | "person" | "gear" | "compose" | "arrowUp" | "laptop" | "copy" | "check"
-  | "close" | "terminal" | "code" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown"
+  | "close" | "terminal" | "code" | "pencil" | "doc" | "search" | "wrench" | "warning" | "pair" | "arrowDown" | "arrowLeft" | "clock"
   | "micSlash" | "waveform" | "stopFill" | "sparkles" | "closeCircle" | "share" | "question" | "moon" | "signOut" | "plug" | "mail" | "chevronLeft" | "chevronRight" | "calendar" | "folder" | "table" | "contacts" | "presentation" | "checklist" | "video" | "cloud" | "paperclip"
   | "fork" | "archive" | "pin" | "pinFill" | "plus" | "mic" | "camera" | "photo" | "chevronDown" | "restart"
   | "bell" | "macStudio" | "macMini" | "desktop" | "tower" | "linux" | "windows";
@@ -54,6 +54,8 @@ const paths: Record<IconName, string> = {
   compose: "M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5Z",
   arrowUp: "M12 19V5m-6 6 6-6 6 6",
   arrowDown: "M12 5v14m6-6-6 6-6-6",
+  arrowLeft: "M19 12H5m6-6-6 6 6 6",
+  clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-13v4.5l3 1.8",
   laptop: "M5 6a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v9H5V6Zm-3 11h20l-1 2H3l-1-2Z",
   // A deep, square box with ports along the front's bottom.
   macStudio: "M5 7h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Zm2 8h3m6 0h1",

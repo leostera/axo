@@ -313,17 +313,22 @@ function TurnView({ turn, assistantName, shareId }: { turn: Turn; assistantName:
   switch (turn.kind) {
     case "systemEvent":
       return (
-        <div className="share-turn share-steps-turn">
-          <details className="share-system-event">
+        <div className="share-turn share-event-turn">
+          <details
+            className={`share-system-event system-event-cat-${turn.event.category} system-event-tone-${turn.event.tone}`}
+            data-event-category={turn.event.category}
+            data-event-tone={turn.event.tone}
+          >
             <summary>
-              <Icon name="chevronRight" size={14} />
-              <span className="share-tool-icon"><Icon name={turn.event.icon} size={14} /></span>
-              {turn.event.tone !== "neutral" ? <span className={`system-event-dot tone-${turn.event.tone}`} aria-hidden="true" /> : null}
-              <span className="share-tool-name">{turn.event.title}</span>
-              {turn.event.detail ? <span className="share-tool-summary">{turn.event.detail}</span> : null}
-              <span className="share-tool-meta"><Time at={turn.timestamp} /></span>
+              <span className="system-event-icon" aria-hidden="true"><Icon name={turn.event.icon} size={13} /></span>
+              <span className="share-event-title">{turn.event.title}</span>
+              {turn.event.detail ? (
+                <span className="share-event-detail">{turn.event.detail}</span>
+              ) : null}
+              <span className="share-event-meta"><Time at={turn.timestamp} /></span>
+              <Icon name="chevronRight" size={12} />
             </summary>
-            <div className="share-tool-body">
+            <div className="share-tool-body share-event-body">
               {turn.event.metadata.length ? (
                 <dl className="system-event-meta">
                   {turn.event.metadata.map((item, index) => (

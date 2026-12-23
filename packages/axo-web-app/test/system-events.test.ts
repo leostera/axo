@@ -21,8 +21,8 @@ function userRecord(cursor: number, text: string, extra: Record<string, unknown>
   };
 }
 
-test("parses SEP-3415 clankmail mcpfs event with payload.address + payload.count and unwraps [From a local program]", () => {
-  const payload = [
+test("parses Clankmail mail.received (1, plural, unspecified, from+subject) and mail.held with lively copy", () => {
+  const singlePayload = [
     "[From a local program]",
     "",
     "[mcpfs event: upstream.event (clankmail)]",
@@ -40,39 +40,41 @@ test("parses SEP-3415 clankmail mcpfs event with payload.address + payload.count
     "```",
   ].join("\n");
 
-  const parsed = parseSystemEventMessage(payload);
-  assert.ok(parsed, "should parse wrapped mcpfs event");
-  assert.equal(parsed.kind, "mcpfs");
-  assert.equal(parsed.icon, "mail");
-  assert.equal(parsed.tone, "neutral");
-  assert.equal(parsed.wrappedByLocalProgram, true);
-  assert.equal(parsed.title, "clankmail · mail.received");
-  assert.equal(parsed.detail, "leo@clank.im · 1 new");
-  assert.equal(parsed.mcpfs?.server, "clankmail");
-  assert.equal(parsed.mcpfs?.eventName, "upstream.event");
-  assert.equal(parsed.mcpfs?.eventType, "mail.received");
-  assert.equal(parsed.mcpfs?.eventId, "evt_o-9f8e7d6c");
-  assert.equal(parsed.mcpfs?.subscriptionId, "sub_evt_clank1");
-  assert.equal(parsed.mcpfs?.cursor, "seq:42");
-  assert.equal(parsed.mcpfs?.label, "clankmail inbox");
-  assert.equal(parsed.mcpfs?.timestamp, "2026-12-22T20:15:00.000Z");
-  assert.ok(parsed.jsonText?.includes('"address": "leo@clank.im"'));
-  assert.equal(parsed.rawText, payload);
-});
+  const single = parseSystemEventMessage(singlePayload);
+  assert.ok(single, "should parse wrapped Clankmail event");
+  assert.equal(single.kind, "mcpfs");
+  assert.equal(single.category, "mail");
+  assert.equal(single.icon, "mail");
+  assert.equal(single.tone, "neutral");
+  assert.equal(single.wrappedByLocalProgram, true);
+  assert.equal(single.title, "Clankmail: You got mail!");
+  assert.equal(single.detail, "leo@clank.im");
+  assert.equal(single.mcpfs?.server, "clankmail");
+  assert.equal(single.mcpfs?.eventName, "upstream.event");
+  assert.equal(single.mcpfs?.eventType, "mail.received");
+  assert.equal(single.mcpfs?.eventId, "evt_o-9f8e7d6c");
+  assert.equal(single.mcpfs?.subscriptionId, "sub_evt_clank1");
+  assert.equal(single.mcpfs?.cursor, "seq:42");
+  assert.equal(single.mcpfs?.label, "clankmail inbox");
+  assert.equal(single.mcpfs?.timestamp, "2026-12-22T20:15:00.000Z");
+  assert.ok(single.jsonText?.includes('"address": "leo@clank.im"'));
+  assert.equal(single.rawText, singlePayload);
 
-test("parses mcpfs server.changed, from/subject mail events, generic key=val payloads, and truncated JSON without raw braces", () => {
-  const synced = parseSystemEventMessage([
-    "[mcpfs event: server.changed (linear)]",
-    "id=evt_srv_1 | sub=sub_evt_2 | cursor=seq:43 | timestamp=2026-12-22T20:16:00.000Z",
+  const plural = parseSystemEventMessage([
+    "[mcpfs event: upstream.event (clankmail)]",
+    "id=evt_o-2 | sub=sub_evt_clank1 | eventType=mail.received",
     "```json",
-    JSON.stringify({ name: "linear", payload: { effect: "synced" } }, null, 2),
+    JSON.stringify({
+      server: "clankmail",
+      eventType: "mail.received",
+      payload: { address: "leo@clank.im", count: 3 },
+    }, null, 2),
     "```",
   ].join("\n"));
-  assert.ok(synced);
-  assert.equal(synced.kind, "mcpfs");
-  assert.equal(synced.icon, "apps");
-  assert.equal(synced.title, "linear · server.changed");
-  assert.equal(synced.detail, "synced");
+  assert.ok(plural);
+  assert.equal(plural.category, "mail");
+  assert.equal(plural.title, "Clankmail: You got 3 new emails!");
+  assert.equal(plural.detail, "leo@clank.im");
 
   const mailSubject = parseSystemEventMessage([
     "[mcpfs event: upstream.event (clankmail)]",
@@ -88,9 +90,87 @@ test("parses mcpfs server.changed, from/subject mail events, generic key=val pay
     "```",
   ].join("\n"));
   assert.ok(mailSubject);
+  assert.equal(mailSubject.category, "mail");
   assert.equal(mailSubject.icon, "mail");
-  assert.equal(mailSubject.title, "clankmail · message.received");
+  assert.equal(mailSubject.title, "Clankmail: You got mail!");
   assert.equal(mailSubject.detail, "alice@clank.im · Build green");
+
+  const held = parseSystemEventMessage([
+    "[mcpfs event: upstream.event (clankmail)]",
+    "id=evt_held_1 | sub=sub_evt_3 | eventType=mail.held",
+    "```json",
+    JSON.stringify({
+      server: "clankmail",
+      eventType: "mail.held",
+      payload: { address: "leo@clank.im" },
+    }, null, 2),
+    "```",
+  ].join("\n"));
+  assert.ok(held);
+  assert.equal(held.category, "mail");
+  assert.equal(held.icon, "mail");
+  assert.equal(held.tone, "warning");
+  assert.equal(held.title, "Clankmail: Mail waiting for approval");
+  assert.equal(held.detail, "leo@clank.im");
+});
+
+test("parses mcpfs core events (server.changed, resource.changed, workspace.changed, elicitation) and humanized upstream events", () => {
+  const synced = parseSystemEventMessage([
+    "[mcpfs event: server.changed (linear)]",
+    "id=evt_srv_1 | sub=sub_evt_2 | cursor=seq:43 | timestamp=2026-12-22T20:16:00.000Z",
+    "```json",
+    JSON.stringify({ name: "linear", payload: { effect: "synced" } }, null, 2),
+    "```",
+  ].join("\n"));
+  assert.ok(synced);
+  assert.equal(synced.kind, "mcpfs");
+  assert.equal(synced.category, "mcp");
+  assert.equal(synced.icon, "apps");
+  assert.equal(synced.title, "mcpfs: Tools synced");
+  assert.equal(synced.detail, "Linear");
+
+  const serversUpdated = parseSystemEventMessage([
+    "[mcpfs event: server.changed (github)]",
+    "id=evt_srv_2 | sub=sub_evt_2",
+    "```json",
+    JSON.stringify({ name: "github", payload: { effect: "added" } }, null, 2),
+    "```",
+  ].join("\n"));
+  assert.ok(serversUpdated);
+  assert.equal(serversUpdated.title, "mcpfs: Servers updated");
+  assert.equal(serversUpdated.detail, "GitHub · added");
+
+  const workspace = parseSystemEventMessage([
+    "[mcpfs event: workspace.changed]",
+    "id=evt_ws_1 | sub=sub_evt_2 | label=release-prep",
+  ].join("\n"));
+  assert.ok(workspace);
+  assert.equal(workspace.category, "mcp");
+  assert.equal(workspace.icon, "apps");
+  assert.equal(workspace.title, "mcpfs: Workspace updated");
+  assert.equal(workspace.detail, "release-prep");
+
+  const elicReq = parseSystemEventMessage([
+    "[mcpfs event: elicitation.requested (linear)]",
+    "id=evt_el_1 | sub=sub_evt_2 | label=Confirm archive",
+  ].join("\n"));
+  assert.ok(elicReq);
+  assert.equal(elicReq.category, "mcp");
+  assert.equal(elicReq.icon, "question");
+  assert.equal(elicReq.tone, "warning");
+  assert.equal(elicReq.title, "Linear: Approval requested");
+  assert.equal(elicReq.detail, "Confirm archive");
+
+  const elicRes = parseSystemEventMessage([
+    "[mcpfs event: elicitation.resolved (linear)]",
+    "id=evt_el_2 | sub=sub_evt_2 | label=Approved by Leo",
+  ].join("\n"));
+  assert.ok(elicRes);
+  assert.equal(elicRes.category, "mcp");
+  assert.equal(elicRes.icon, "check");
+  assert.equal(elicRes.tone, "success");
+  assert.equal(elicRes.title, "Linear: Approval resolved");
+  assert.equal(elicRes.detail, "Approved by Leo");
 
   const generic = parseSystemEventMessage([
     "[mcpfs event: upstream.event (linear)]",
@@ -109,10 +189,18 @@ test("parses mcpfs server.changed, from/subject mail events, generic key=val pay
     "```",
   ].join("\n"));
   assert.ok(generic);
+  assert.equal(generic.category, "mcp");
   assert.equal(generic.icon, "bolt");
-  assert.equal(generic.title, "linear · issue.created");
+  assert.equal(generic.title, "Linear: Issue created");
   assert.equal(generic.detail, "identifier=AXO-142 · state=Todo · priority=2");
   assert.ok(!generic.detail?.includes("{"), "summary never leaks raw JSON braces");
+
+  const snakeEvent = parseSystemEventMessage([
+    "[mcpfs event: upstream.event (sentry)]",
+    "id=evt_sen_1 | sub=sub_evt_6 | eventType=foo.bar_baz",
+  ].join("\n"));
+  assert.ok(snakeEvent);
+  assert.equal(snakeEvent.title, "Sentry: Foo bar baz");
 
   const truncated = parseSystemEventMessage([
     "[mcpfs event: resource.changed (github)]",
@@ -123,13 +211,14 @@ test("parses mcpfs server.changed, from/subject mail events, generic key=val pay
   ].join("\n"));
   assert.ok(truncated);
   assert.equal(truncated.kind, "mcpfs");
+  assert.equal(truncated.category, "mcp");
   assert.equal(truncated.icon, "apps");
-  assert.equal(truncated.title, "github · resource.changed");
+  assert.equal(truncated.title, "GitHub: Resource updated");
   assert.equal(truncated.detail, "github://leostera/axo/pull/99");
   assert.ok(truncated.jsonText?.includes("... [truncated]"));
 });
 
-test("parses Supervision completed, blocked, and failed signals (standalone and wrapped)", () => {
+test("parses Supervision completed, blocked, and failed signals with expressive status icons and copy", () => {
   const completed = parseSystemEventMessage([
     "[Supervision: completed] 🧪 API Tests (macbook:sess-123) — supervision sup_abc123",
     "Final message: All 42 tests passed.",
@@ -137,9 +226,10 @@ test("parses Supervision completed, blocked, and failed signals (standalone and 
   ].join("\n"));
   assert.ok(completed);
   assert.equal(completed.kind, "supervision");
-  assert.equal(completed.icon, "eye");
+  assert.equal(completed.category, "supervision");
+  assert.equal(completed.icon, "check");
   assert.equal(completed.tone, "success");
-  assert.equal(completed.title, "🧪 API Tests · completed");
+  assert.equal(completed.title, "🧪 API Tests finished");
   assert.equal(completed.detail, "All 42 tests passed.");
   assert.equal(completed.supervision?.workerName, "🧪 API Tests");
   assert.equal(completed.supervision?.workerId, "macbook:sess-123");
@@ -154,9 +244,11 @@ test("parses Supervision completed, blocked, and failed signals (standalone and 
   ].join("\n"));
   assert.ok(blocked);
   assert.equal(blocked.kind, "supervision");
+  assert.equal(blocked.category, "supervision");
   assert.equal(blocked.wrappedByLocalProgram, true);
+  assert.equal(blocked.icon, "warning");
   assert.equal(blocked.tone, "warning");
-  assert.equal(blocked.title, "🚀 Deploy Worker · blocked");
+  assert.equal(blocked.title, "🚀 Deploy Worker needs input");
   assert.equal(blocked.detail, "Waiting on confirmation (Deploy): Proceed with rollout?");
 
   const failed = parseSystemEventMessage([
@@ -167,34 +259,102 @@ test("parses Supervision completed, blocked, and failed signals (standalone and 
   ].join("\n"));
   assert.ok(failed);
   assert.equal(failed.kind, "supervision");
+  assert.equal(failed.category, "supervision");
+  assert.equal(failed.icon, "close");
   assert.equal(failed.tone, "error");
-  assert.equal(failed.title, "🔧 Error Watcher · failed");
+  assert.equal(failed.title, "🔧 Error Watcher failed");
   assert.equal(failed.detail, "Exit code 1");
 });
 
-test("parses Timer wakeups and plain [From a local program] agent messages", () => {
+test("parses Timer wakeups and agent-to-agent messages with smart sender extraction and safe fallbacks", () => {
   const timer = parseSystemEventMessage("[From a local program]\n\n[Timer: Check CI]\nInspect the latest workflow run.");
   assert.ok(timer);
   assert.equal(timer.kind, "timer");
-  assert.equal(timer.icon, "history");
+  assert.equal(timer.category, "timer");
+  assert.equal(timer.icon, "clock");
   assert.equal(timer.wrappedByLocalProgram, true);
-  assert.equal(timer.title, "Timer · Check CI");
+  assert.equal(timer.title, "Timer: Check CI");
   assert.equal(timer.detail, "Inspect the latest workflow run.");
 
   const inlineTimer = parseSystemEventMessage("[Timer: 5m] Check deploy health");
   assert.ok(inlineTimer);
   assert.equal(inlineTimer.kind, "timer");
-  assert.equal(inlineTimer.title, "Timer · 5m");
+  assert.equal(inlineTimer.category, "timer");
+  assert.equal(inlineTimer.icon, "clock");
+  assert.equal(inlineTimer.title, "Timer: 5m");
   assert.equal(inlineTimer.detail, "Check deploy health");
 
-  const localProgram = parseSystemEventMessage("[From a local program]\n\n## Implement **Quiet Pills**\nPlease ship clean tests.");
-  assert.ok(localProgram);
-  assert.equal(localProgram.kind, "localProgram");
-  assert.equal(localProgram.icon, "sessions");
-  assert.equal(localProgram.wrappedByLocalProgram, true);
-  assert.equal(localProgram.title, "Agent message");
-  assert.equal(localProgram.detail, "Implement Quiet Pills");
-  assert.ok(localProgram.bodyText.includes("Please ship clean tests."));
+  // 1. Inner `[From <Name> (<id>)]` header inside `[From a local program]`.
+  const bracketSender = parseSystemEventMessage(
+    "[From a local program]\n\n[From mcpfs Coordinator (958775a4)]\nPlease verify the new event badges.",
+  );
+  assert.ok(bracketSender);
+  assert.equal(bracketSender.kind, "localProgram");
+  assert.equal(bracketSender.category, "agent");
+  assert.equal(bracketSender.icon, "arrowLeft");
+  assert.equal(bracketSender.title, "Message from mcpfs Coordinator");
+  assert.equal(bracketSender.detail, "Please verify the new event badges.");
+  assert.equal(bracketSender.agent?.senderName, "mcpfs Coordinator");
+  assert.equal(bracketSender.agent?.senderId, "958775a4");
+
+  // 2. Conversational self-introduction inside `[From a local program]`.
+  const introSender = parseSystemEventMessage(
+    "[From a local program]\n\nHey Leo! Clankmail Coordinator (c1a2b3d4) here — inbox is clear.",
+  );
+  assert.ok(introSender);
+  assert.equal(introSender.category, "agent");
+  assert.equal(introSender.icon, "arrowLeft");
+  assert.equal(introSender.title, "Message from Clankmail Coordinator");
+  assert.equal(introSender.agent?.senderName, "Clankmail Coordinator");
+  assert.equal(introSender.agent?.senderId, "c1a2b3d4");
+
+  // 3. Conversational self-introduction without ID (`Ask Axo here`).
+  const askAxoIntro = parseSystemEventMessage(
+    "[From a local program]\n\nHey! Ask Axo here — quick status check.",
+  );
+  assert.ok(askAxoIntro);
+  assert.equal(askAxoIntro.title, "Message from Ask Axo");
+
+  // 4. Native daemon `[From Axo Session <id> "<Name>"]` prefix.
+  const axoSession = parseSystemEventMessage(
+    '[From Axo Session sess-42 "🧭 Release Bot"]\n\nAll checks passed on main.',
+  );
+  assert.ok(axoSession);
+  assert.equal(axoSession.category, "agent");
+  assert.equal(axoSession.icon, "arrowLeft");
+  assert.equal(axoSession.title, "Message from 🧭 Release Bot");
+  assert.equal(axoSession.detail, "All checks passed on main.");
+  assert.equal(axoSession.agent?.senderName, "🧭 Release Bot");
+  assert.equal(axoSession.agent?.senderId, "sess-42");
+
+  // 5. Explicit `[From agent: <emoji> <Name>]` header.
+  const explicitAgent = parseSystemEventMessage(
+    "[From a local program]\n\n[From agent: 🤖 Ask Axo]\nCan you check the latest build?",
+  );
+  assert.ok(explicitAgent);
+  assert.equal(explicitAgent.category, "agent");
+  assert.equal(explicitAgent.icon, "arrowLeft");
+  assert.equal(explicitAgent.title, "Message from 🤖 Ask Axo");
+  assert.equal(explicitAgent.detail, "Can you check the latest build?");
+
+  // 6. Anonymous agent message falls back cleanly without false positive on "here".
+  const anonymous = parseSystemEventMessage(
+    "[From a local program]\n\n## Implement **Alive Badges**\nPlease look here for the diff.",
+  );
+  assert.ok(anonymous);
+  assert.equal(anonymous.kind, "localProgram");
+  assert.equal(anonymous.category, "agent");
+  assert.equal(anonymous.icon, "arrowLeft");
+  assert.equal(anonymous.wrappedByLocalProgram, true);
+  assert.equal(anonymous.title, "Message from another agent");
+  assert.equal(anonymous.detail, "Implement Alive Badges");
+  assert.ok(anonymous.bodyText.includes("Please look here for the diff."));
+
+  const falsePositiveCheck = parseSystemEventMessage(
+    "[From a local program]\n\nPlease check here for the logs.",
+  );
+  assert.ok(falsePositiveCheck);
+  assert.equal(falsePositiveCheck.title, "Message from another agent");
 });
 
 test("never misclassifies ordinary human messages and respects structured machine origin metadata", () => {
@@ -207,6 +367,7 @@ test("never misclassifies ordinary human messages and respects structured machin
     "Can we set a [Timer: 10m] reminder?",
     "What does [From a local program] mean in the transcript?",
     "[Note] Please review this PR before lunch.",
+    "[From my laptop] quick note for later",
     "[mcpfs] show me connected servers",
     "[Supervision] list supervised workers",
     "[Timer] cancel all timers",
@@ -222,6 +383,8 @@ test("never misclassifies ordinary human messages and respects structured machin
   const viaOrigin = parseSystemEventMessage("Scheduled health check fired", { origin: "timer" });
   assert.ok(viaOrigin);
   assert.equal(viaOrigin.kind, "timer");
+  assert.equal(viaOrigin.category, "timer");
+  assert.equal(viaOrigin.icon, "clock");
   assert.equal(viaOrigin.title, "Timer");
   assert.equal(viaOrigin.detail, "Scheduled health check fired");
 

@@ -82,18 +82,51 @@
 .share-assistant .md-table th, .share-assistant .md-table td { padding: 8px 18px 8px 0; }
 
 /* Tool calls: one quiet line each, the details a click away. */
-.share-steps, .share-steps-list, .share-system-event { border: 0.5px solid var(--separator); border-radius: 12px; background: var(--bg); }
-.share-steps-list, .share-system-event { overflow: hidden; }
+.share-steps, .share-steps-list { border: 0.5px solid var(--separator); border-radius: 12px; background: var(--bg); }
+.share-steps-list { overflow: hidden; }
 .share-steps > .share-steps-list { border: 0; border-top: 0.5px solid var(--separator); border-radius: 0 0 12px 12px; }
-.share-steps summary, .share-tool summary, .share-system-event summary {
+.share-steps summary, .share-tool summary {
   display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px;
   list-style: none; cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;
 }
 .share-steps summary::-webkit-details-marker, .share-tool summary::-webkit-details-marker, .share-system-event summary::-webkit-details-marker { display: none; }
-.share-steps summary > .icon, .share-tool summary > .icon, .share-system-event summary > .icon { flex: none; color: var(--tertiary); transition: transform 0.15s var(--spring); }
-.share-steps[open] > summary > .icon, .share-tool[open] > summary > .icon, .share-system-event[open] > summary > .icon { transform: rotate(90deg); }
-.share-steps summary:hover, .share-tool summary:hover, .share-system-event summary:hover { background: var(--fill); }
-.share-system-event summary { font-size: 13px; }
+.share-steps summary > .icon, .share-tool summary > .icon { flex: none; color: var(--tertiary); transition: transform 0.15s var(--spring); }
+.share-steps[open] > summary > .icon, .share-tool[open] > summary > .icon { transform: rotate(90deg); }
+.share-steps summary:hover, .share-tool summary:hover { background: var(--fill); }
+
+/* Expressive system event badges in shared sessions: compact centered pills expanding to rounded cards. */
+.share-event-turn { display: flex; justify-content: center; padding-top: 14px; }
+.share-event-turn + .share-event-turn { padding-top: 8px; }
+.share-system-event {
+  width: fit-content; max-width: min(100%, 600px); overflow: hidden;
+  border: 1px solid var(--badge-border, var(--separator)); border-radius: 999px;
+  background: var(--badge-bg, var(--surface));
+  box-shadow: 0 1px 2px light-dark(rgba(15, 23, 42, 0.04), rgba(0, 0, 0, 0.28));
+}
+.share-system-event[open] { width: 100%; max-width: 100%; border-radius: 14px; }
+.share-system-event summary {
+  display: inline-flex; max-width: 100%; min-width: 0; min-height: 34px; align-items: center; gap: 7px; padding: 5px 11px 5px 7px;
+  color: var(--badge-title, var(--text)); font-size: 13px; list-style: none;
+  cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;
+}
+.share-system-event[open] > summary { display: flex; width: 100%; padding: 7px 12px 7px 10px; }
+.share-system-event summary:hover { background: var(--badge-hover, var(--fill)); }
+.share-system-event summary > .icon { flex: none; color: var(--badge-chevron, var(--tertiary)); transition: transform 0.15s var(--spring); }
+.share-system-event[open] > summary > .icon { margin-left: auto; transform: rotate(90deg); }
+.share-event-title {
+  min-width: 0; max-width: calc(100% - 76px); flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--badge-title, var(--text)); font-weight: 600;
+}
+.share-event-detail {
+  min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--badge-meta, var(--secondary)); font-size: 12px;
+}
+.share-system-event[open] .share-event-detail { flex: 1 1 0; }
+.share-event-meta { flex: none; color: var(--badge-meta, var(--tertiary)); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.share-event-body {
+  padding: 10px 13px 12px; border-top: 1px solid var(--badge-divider, var(--separator));
+  background: var(--badge-body-bg, var(--bg));
+}
 .share-steps > summary { border-radius: 12px; font-size: 14px; }
 .share-steps[open] > summary { border-radius: 12px 12px 0 0; }
 .share-steps-title { flex: none; font-weight: 600; }

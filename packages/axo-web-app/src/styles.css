@@ -440,56 +440,160 @@ button:disabled { cursor: default; }
 
 /*
  * Machine-originated wakeups (`[mcpfs event: ...]`, `[Supervision: ...]`, `[Timer: ...]`,
- * `[From a local program]`): quiet collapsible 1-line disclosure pills matching `.tool-card`.
+ * `[From a local program]`, `[From Axo Session ...]`, `[From agent: ...]`):
+ * expressive, category-tinted pill badges that sit cleanly centered in the transcript and
+ * unfold into crisp rounded inspection cards on click.
  */
 .system-event-pill {
-  --event-surface: light-dark(#f8f8fa, #141417);
-  --event-header-surface: light-dark(#f3f3f7, #19191d);
-  --event-hover: light-dark(rgba(27, 27, 32, 0.045), rgba(255, 255, 255, 0.055));
-  --event-border: color-mix(in srgb, var(--separator) 84%, transparent);
-  --event-divider: color-mix(in srgb, var(--separator) 68%, transparent);
-  min-width: 0; max-width: 100%; overflow: hidden;
-  border: 1px solid var(--event-border); border-radius: 10px;
-  background: var(--event-surface);
+  --badge-bg: light-dark(#f4f5f7, rgba(255, 255, 255, 0.07));
+  --badge-hover: light-dark(#eceef2, rgba(255, 255, 255, 0.11));
+  --badge-border: light-dark(rgba(27, 27, 32, 0.12), rgba(255, 255, 255, 0.14));
+  --badge-divider: light-dark(rgba(27, 27, 32, 0.09), rgba(255, 255, 255, 0.10));
+  --badge-accent: light-dark(#52525b, #a1a1aa);
+  --badge-icon-bg: light-dark(rgba(27, 27, 32, 0.07), rgba(255, 255, 255, 0.10));
+  --badge-title: light-dark(#1f2328, #ececf0);
+  --badge-meta: light-dark(#5c6370, rgba(236, 236, 240, 0.68));
+  --badge-meta-bg: light-dark(rgba(27, 27, 32, 0.06), rgba(255, 255, 255, 0.09));
+  --badge-chevron: light-dark(rgba(27, 27, 32, 0.36), rgba(255, 255, 255, 0.40));
+  --badge-body-bg: light-dark(#ffffff, #121216);
+  align-self: center; width: fit-content; min-width: 0; max-width: min(100%, 600px); overflow: hidden;
+  border: 1px solid var(--badge-border); border-radius: 999px;
+  background: var(--badge-bg);
+  box-shadow: 0 1px 2px light-dark(rgba(15, 23, 42, 0.04), rgba(0, 0, 0, 0.28));
 }
-.system-event-pill:has(+ .system-event-pill) {
-  border-bottom: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+.system-event-pill + .system-event-pill { margin-top: calc(8px - var(--gap)); }
+.system-event-pill.system-event-open {
+  align-self: stretch; width: 100%; max-width: 100%; border-radius: 14px;
+  box-shadow: 0 2px 10px light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.40));
 }
-.system-event-pill + .system-event-pill {
-  margin-top: calc(-1 * var(--gap));
-  border-top-left-radius: 0; border-top-right-radius: 0;
-  border-top-color: var(--event-divider);
+
+/* Category accents (light & dark) */
+.system-event-cat-mail {
+  --badge-bg: light-dark(#eef7ff, rgba(56, 189, 248, 0.13));
+  --badge-hover: light-dark(#e0f2fe, rgba(56, 189, 248, 0.20));
+  --badge-border: light-dark(rgba(2, 132, 199, 0.24), rgba(56, 189, 248, 0.28));
+  --badge-divider: light-dark(rgba(2, 132, 199, 0.16), rgba(56, 189, 248, 0.20));
+  --badge-accent: light-dark(#0284c7, #38bdf8);
+  --badge-icon-bg: light-dark(rgba(2, 132, 199, 0.12), rgba(56, 189, 248, 0.18));
+  --badge-title: light-dark(#0c4a6e, #bae6fd);
+  --badge-meta: light-dark(#2c6688, rgba(186, 230, 253, 0.76));
+  --badge-meta-bg: light-dark(rgba(2, 132, 199, 0.09), rgba(56, 189, 248, 0.14));
+  --badge-chevron: light-dark(rgba(2, 132, 199, 0.50), rgba(125, 211, 252, 0.58));
 }
+.system-event-cat-agent {
+  --badge-bg: light-dark(#f3f1ff, rgba(129, 140, 248, 0.14));
+  --badge-hover: light-dark(#e8e4ff, rgba(129, 140, 248, 0.22));
+  --badge-border: light-dark(rgba(99, 102, 241, 0.24), rgba(129, 140, 248, 0.30));
+  --badge-divider: light-dark(rgba(99, 102, 241, 0.16), rgba(129, 140, 248, 0.20));
+  --badge-accent: light-dark(#4f46e5, #a5b4fc);
+  --badge-icon-bg: light-dark(rgba(99, 102, 241, 0.12), rgba(129, 140, 248, 0.18));
+  --badge-title: light-dark(#312e81, #e0e7ff);
+  --badge-meta: light-dark(#555296, rgba(199, 210, 254, 0.74));
+  --badge-meta-bg: light-dark(rgba(99, 102, 241, 0.09), rgba(129, 140, 248, 0.14));
+  --badge-chevron: light-dark(rgba(79, 70, 229, 0.48), rgba(165, 180, 252, 0.58));
+}
+.system-event-cat-timer {
+  --badge-bg: light-dark(#faf5eb, rgba(245, 158, 11, 0.12));
+  --badge-hover: light-dark(#f5ebd6, rgba(245, 158, 11, 0.19));
+  --badge-border: light-dark(rgba(180, 120, 32, 0.25), rgba(245, 158, 11, 0.28));
+  --badge-divider: light-dark(rgba(180, 120, 32, 0.16), rgba(245, 158, 11, 0.19));
+  --badge-accent: light-dark(#b45309, #fbbf24);
+  --badge-icon-bg: light-dark(rgba(180, 83, 9, 0.11), rgba(245, 158, 11, 0.18));
+  --badge-title: light-dark(#5c3410, #fde68a);
+  --badge-meta: light-dark(#7c5934, rgba(253, 230, 138, 0.72));
+  --badge-meta-bg: light-dark(rgba(180, 83, 9, 0.09), rgba(245, 158, 11, 0.14));
+  --badge-chevron: light-dark(rgba(180, 83, 9, 0.48), rgba(251, 191, 36, 0.56));
+}
+.system-event-cat-mcp {
+  --badge-bg: light-dark(#edfbf8, rgba(45, 212, 191, 0.12));
+  --badge-hover: light-dark(#ddf6f0, rgba(45, 212, 191, 0.19));
+  --badge-border: light-dark(rgba(13, 148, 136, 0.24), rgba(45, 212, 191, 0.28));
+  --badge-divider: light-dark(rgba(13, 148, 136, 0.16), rgba(45, 212, 191, 0.20));
+  --badge-accent: light-dark(#0d9488, #2dd4bf);
+  --badge-icon-bg: light-dark(rgba(13, 148, 136, 0.12), rgba(45, 212, 191, 0.18));
+  --badge-title: light-dark(#134e4a, #ccfbf1);
+  --badge-meta: light-dark(#2d6a65, rgba(153, 246, 228, 0.74));
+  --badge-meta-bg: light-dark(rgba(13, 148, 136, 0.09), rgba(45, 212, 191, 0.14));
+  --badge-chevron: light-dark(rgba(13, 148, 136, 0.48), rgba(94, 234, 212, 0.56));
+}
+
+/* Status-driven tones (Supervision emerald / amber / rose, plus held mail & approval alerts) */
+.system-event-tone-success {
+  --badge-bg: light-dark(#ecfdf5, rgba(52, 211, 153, 0.13));
+  --badge-hover: light-dark(#dcfce7, rgba(52, 211, 153, 0.20));
+  --badge-border: light-dark(rgba(5, 150, 105, 0.25), rgba(52, 211, 153, 0.28));
+  --badge-divider: light-dark(rgba(5, 150, 105, 0.16), rgba(52, 211, 153, 0.20));
+  --badge-accent: light-dark(#059669, #34d399);
+  --badge-icon-bg: light-dark(rgba(5, 150, 105, 0.12), rgba(52, 211, 153, 0.18));
+  --badge-title: light-dark(#065f46, #bbf7d0);
+  --badge-meta: light-dark(#2c6e58, rgba(167, 243, 208, 0.74));
+  --badge-meta-bg: light-dark(rgba(5, 150, 105, 0.09), rgba(52, 211, 153, 0.14));
+  --badge-chevron: light-dark(rgba(5, 150, 105, 0.48), rgba(110, 231, 183, 0.58));
+}
+.system-event-tone-warning {
+  --badge-bg: light-dark(#fffbeb, rgba(251, 191, 36, 0.14));
+  --badge-hover: light-dark(#fef3c7, rgba(251, 191, 36, 0.21));
+  --badge-border: light-dark(rgba(217, 119, 6, 0.28), rgba(251, 191, 36, 0.30));
+  --badge-divider: light-dark(rgba(217, 119, 6, 0.18), rgba(251, 191, 36, 0.20));
+  --badge-accent: light-dark(#d97706, #fbbf24);
+  --badge-icon-bg: light-dark(rgba(217, 119, 6, 0.13), rgba(251, 191, 36, 0.19));
+  --badge-title: light-dark(#78350f, #fde68a);
+  --badge-meta: light-dark(#8a5520, rgba(253, 230, 138, 0.76));
+  --badge-meta-bg: light-dark(rgba(217, 119, 6, 0.10), rgba(251, 191, 36, 0.15));
+  --badge-chevron: light-dark(rgba(217, 119, 6, 0.50), rgba(252, 211, 77, 0.58));
+}
+.system-event-tone-error {
+  --badge-bg: light-dark(#fff1f2, rgba(251, 113, 133, 0.14));
+  --badge-hover: light-dark(#ffe4e6, rgba(251, 113, 133, 0.21));
+  --badge-border: light-dark(rgba(225, 29, 72, 0.25), rgba(251, 113, 133, 0.30));
+  --badge-divider: light-dark(rgba(225, 29, 72, 0.16), rgba(251, 113, 133, 0.20));
+  --badge-accent: light-dark(#e11d48, #fb7185);
+  --badge-icon-bg: light-dark(rgba(225, 29, 72, 0.12), rgba(251, 113, 133, 0.19));
+  --badge-title: light-dark(#881337, #fecdd3);
+  --badge-meta: light-dark(#9a3852, rgba(254, 205, 211, 0.76));
+  --badge-meta-bg: light-dark(rgba(225, 29, 72, 0.09), rgba(251, 113, 133, 0.15));
+  --badge-chevron: light-dark(rgba(225, 29, 72, 0.48), rgba(253, 164, 175, 0.58));
+}
+
 .system-event-toggle {
-  display: flex; width: 100%; min-width: 0; min-height: 36px; align-items: center; gap: 6px; padding: 6px 10px;
-  border: 0; color: var(--text); background: transparent; font: inherit; font-size: 12.5px; line-height: 1.35; text-align: left;
+  display: flex; width: 100%; min-width: 0; min-height: 34px; align-items: center; gap: 7px; padding: 5px 11px 5px 7px;
+  border: 0; color: var(--badge-title); background: transparent; font: inherit; font-size: 12.5px; line-height: 1.3; text-align: left;
   cursor: pointer; transition: background 120ms ease;
 }
-.system-event-toggle:hover { background: var(--event-hover); }
-.system-event-toggle:focus-visible { outline-offset: -2px; }
-.system-event-open > .system-event-toggle { background: var(--event-header-surface); }
-.system-event-open > .system-event-toggle:hover { background: var(--event-hover); }
-.system-event-toggle > .icon:first-child { flex: none; color: var(--secondary); opacity: 0.85; }
-.system-event-toggle > .icon:last-child { flex: none; margin-left: auto; color: var(--tertiary); transition: color 120ms ease; }
-.system-event-toggle:hover > .icon:last-child { color: var(--secondary); }
-.system-event-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--secondary); }
-.system-event-dot.tone-success { background: var(--green); }
-.system-event-dot.tone-warning { background: var(--orange); }
-.system-event-dot.tone-error { background: var(--red); }
+.system-event-open > .system-event-toggle {
+  display: flex; width: 100%; min-height: 38px; padding: 7px 12px 7px 10px;
+}
+.system-event-toggle:hover { background: var(--badge-hover); }
+.system-event-toggle:focus-visible { outline-offset: -2px; border-radius: inherit; }
+.system-event-icon {
+  display: inline-flex; width: 22px; height: 22px; flex: none; align-items: center; justify-content: center;
+  border-radius: 50%; color: var(--badge-accent); background: var(--badge-icon-bg);
+}
 .system-event-title {
-  min-width: 0; max-width: 65%; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--text); font-weight: 500; letter-spacing: -0.005em;
+  min-width: 0; max-width: calc(100% - 76px); flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--badge-title); font-weight: 600; letter-spacing: -0.008em;
 }
-.system-event-title-solo { max-width: 100%; flex: 1 1 auto; }
-.system-event-open .system-event-title { color: var(--secondary); }
-.system-event-sep { flex: none; color: var(--tertiary); }
+.system-event-title-solo { max-width: calc(100% - 52px); flex: 0 1 auto; }
+.system-event-sep { flex: none; color: var(--badge-chevron); font-weight: 600; }
 .system-event-detail {
-  min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--secondary); font-size: 11.5px;
+  min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--badge-meta); font-size: 11.5px; font-weight: 450;
 }
+.system-event-detail-tag {
+  flex: 0 1 auto; padding: 1px 7px; border-radius: 999px; background: var(--badge-meta-bg);
+  font-size: 11px; font-weight: 500;
+}
+.system-event-open .system-event-detail:not(.system-event-detail-tag) { flex: 1 1 0; }
+.system-event-open .system-event-detail-tag { flex: 0 1 auto; }
+.system-event-chevron {
+  display: inline-flex; flex: none; align-items: center; color: var(--badge-chevron); transition: color 120ms ease;
+}
+.system-event-open .system-event-chevron { margin-left: auto; }
+.system-event-toggle:hover .system-event-chevron { color: var(--badge-accent); }
 .system-event-body {
-  display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 11px;
-  border-top: 1px solid var(--event-divider);
+  display: flex; flex-direction: column; gap: 10px; padding: 11px 13px 12px;
+  border-top: 1px solid var(--badge-divider);
+  background: var(--badge-body-bg);
 }
 .system-event-meta {
   display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0;
@@ -1089,9 +1193,11 @@ button.grouped-row:hover { background: var(--fill); }
   .tool-input, .tool-output { font-size: 11px; }
   .tool-action, .tool-note { font-size: 11px; }
   .tool-badge.failed { width: 15px; height: 15px; }
-  .system-event-toggle { min-height: 30px; gap: 7px; padding: 5px 11px; font-size: 12.5px; }
+  .system-event-toggle { min-height: 32px; gap: 6px; padding: 4px 11px 4px 6px; font-size: 12.5px; }
+  .system-event-open > .system-event-toggle { min-height: 35px; padding: 6px 12px 6px 9px; }
+  .system-event-icon { width: 20px; height: 20px; }
   .system-event-detail { font-size: 11.5px; }
-  .system-event-body { gap: 8px; padding: 9px 11px 10px; }
+  .system-event-body { gap: 8px; padding: 10px 12px 11px; }
   .system-event-json { font-size: 11px; }
   .system-event-prose .markdown { font-size: 12.5px; }
   .elicitation-message { font-size: 13.5px; }
