@@ -90,6 +90,7 @@ struct ConversationList: UIViewRepresentable {
     private weak var listed: ConversationFeed?
     private var changeWaiting = false
     private var olderHistory = OlderHistoryDemand()
+    private var deceleratingEarlier = false
 
     init(scroll: ConversationScroll) { self.scroll = scroll }
 
@@ -240,10 +241,17 @@ struct ConversationList: UIViewRepresentable {
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
       scroll.readerMoved = true
-      olderHistory.beganDragging(at: scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
+      olderHistory.beganDragging(at: scrollView.contentOffset.y + scrollView.adjustedContentInset.top, hasOlder: hasOlder)
+      deceleratingEarlier = false
       scroll.pull.touching = true
       (scrollView as? ConversationCollectionView)?.readerTookOver()
       _ = scroll.follow.scrollingChanged(to: .byReader, atEnd: (scrollView as? ConversationCollectionView)?.isAtEnd ?? true)
+    }
+
+    func scrollViewWillEndDragging(
+      _ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+      deceleratingEarlier = targetContentOffset.pointee.y < scrollView.contentOffset.y
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -269,6 +277,11 @@ struct ConversationList: UIViewRepresentable {
       view.setNeedsLayout()
     }
 
+    private var hasOlder: Bool {
+      if case .loaded(_, true) = content?.chat?.history { return true }
+      return false
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
       guard let content else { return }
       let top = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
@@ -277,11 +290,14 @@ struct ConversationList: UIViewRepresentable {
       pull.state.armTravel = content.feed.items.isEmpty ? PullToRefresh.longPull : PullToRefresh.shortPull
       pull.state.pulled(to: max(0, -top), height: scrollView.bounds.height, touching: scrollView.isTracking)
       // Older history, once the reader scrolls up to within a screen of the top; never by itself.
-      let hasOlder: Bool
-      if case .loaded(_, true) = content.chat?.history { hasOlder = true } else { hasOlder = false }
       let preserving = (scrollView as? ConversationCollectionView)?.isPreservingReader ?? false
+      // Self-sizing and UIKit's offset compensation also call didScroll during a gesture. Only
+      // the finger's direction (or its release target) represents the reader asking for history.
+      let readingEarlier = scrollView.isDragging
+        ? scrollView.panGestureRecognizer.velocity(in: scrollView).y > 0
+        : scrollView.isDecelerating && deceleratingEarlier
       if olderHistory.scrolled(to: top, viewport: scrollView.bounds.height,
-        readerScrolling: !preserving && (scrollView.isDragging || scrollView.isDecelerating), hasOlder: hasOlder)
+        readingEarlier: !preserving && readingEarlier, hasOlder: hasOlder)
       {
         content.loadOlder()
       }
@@ -463,7 +479,15 @@ final class ConversationCollectionView: UICollectionView {
       let frame = layoutAttributesForItem(at: path)?.frame
     {
       let offset = max(-contentInset.top, min(end, frame.minY - prependAnchor.onScreen))
-      if abs(contentOffset.y - offset) > 0.01 { contentOffset.y = offset }
+      let shift = offset - contentOffset.y
+      if abs(shift) > 0.01 {
+        // UIKit must own the coordinate adjustment: assigning contentOffset while a finger is
+        // down rebases its pan mid-gesture and can swallow the remaining movement.
+        let context = collectionViewLayout.invalidationContext(forBoundsChange: bounds)
+        context.contentOffsetAdjustment.y += shift
+        collectionViewLayout.invalidateLayout(with: context)
+        super.layoutSubviews()
+      }
       anchor = readerRow()
       return
     }

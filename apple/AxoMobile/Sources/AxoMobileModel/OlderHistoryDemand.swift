@@ -7,13 +7,14 @@ public struct OlderHistoryDemand: Sendable {
 
   public init() {}
 
-  public mutating func beganDragging(at offset: Double) {
+  public mutating func beganDragging(at offset: Double, hasOlder: Bool) {
     previousOffset = offset
-    eligible = true
+    // A gesture begun while a page is pending cannot queue another page behind its response.
+    eligible = hasOlder
   }
 
-  public mutating func scrolled(to offset: Double, viewport: Double, readerScrolling: Bool, hasOlder: Bool) -> Bool {
-    guard readerScrolling else { return false }
+  public mutating func scrolled(to offset: Double, viewport: Double, readingEarlier: Bool, hasOlder: Bool) -> Bool {
+    guard readingEarlier else { return false }
     let movingEarlier = offset < previousOffset
     previousOffset = offset
     guard eligible, movingEarlier, offset < viewport, hasOlder else { return false }
