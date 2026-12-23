@@ -8,8 +8,9 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
-## 0.131 (phone build 109, Mac app build 400; axod 143 unchanged)
+## 0.131 (phone build 110; Mac app 400 and axod 143 unchanged)
 
+- Phone 110: Preserve the visible message and scroll position when loading earlier transcript history on iPhone and iPad, without jumping to the oldest message or cascading page loads.
 - Render structured `axoOrigin` alive event and agent badges on iPhone/iPad, matching Web categories with expandable metadata and payloads; retain historical transcript fallbacks and ordinary human bubbles.
 - Match native and web icons, tighten the left sidebar, and group tool calls into semantic, collapsible blocks. Keep archived sessions in their projects and show working/idle elapsed durations.
 - Make mcpfs the first-class Integrations page on iPhone/iPad and show local mount health in Mac setup and settings. Retire legacy Apps and per-server sign-in UI; keep Activity Log on the account activity endpoints.
