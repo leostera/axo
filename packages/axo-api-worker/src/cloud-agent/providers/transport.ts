@@ -31,7 +31,7 @@ export function string(value: unknown): string {
   return value;
 }
 export function number(value: unknown): number {
-  if (value === undefined) return 0;
+  if (value === undefined || value === null) return 0;
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new ProviderStreamError("Invalid provider event number");
   return value;
 }

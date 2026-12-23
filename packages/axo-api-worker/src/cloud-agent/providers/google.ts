@@ -57,8 +57,14 @@ export function googleAdapter(input: CloudCompletionInput, message: CloudAssista
   let completed = false;
   const enabled = input.thinking !== "off" && input.thinking !== "none";
   const budget = enabled ? ({ minimal: 128, low: 1024, medium: 4096, high: 8192, xhigh: 16_384 } as Record<string, number>)[input.thinking] ?? 4096 : /2\.5-pro/.test(input.model) ? 128 : 0;
-  const thinkingConfig = /gemini-3/.test(input.model)
-    ? { includeThoughts: true, thinkingLevel: enabled ? input.thinking === "xhigh" ? "high" : input.thinking : "low" }
+  const usesThinkingLevel = /gemini-(?:[3-9]|[1-9]\d+)(?:[.-]|$)|gemini-(?:pro|flash|flash-lite)-latest/i.test(input.model);
+  const noMinimalLevel = /gemini-(?:[4-9]|[1-9]\d+)(?:[.-]|$)|gemini-3\.1-pro|gemini-3\.[78]-flash|gemini-pro-latest/i.test(input.model);
+  const thinkingLevel = !enabled ? "low"
+    : input.thinking === "xhigh" || input.thinking === "max" ? "high"
+    : input.thinking === "minimal" && noMinimalLevel ? "low"
+    : input.thinking;
+  const thinkingConfig = usesThinkingLevel
+    ? { includeThoughts: true, thinkingLevel }
     : { includeThoughts: true, thinkingBudget: budget };
   return {
     url: `${input.resolved.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(input.model.replace(/^models\//, ""))}:streamGenerateContent?alt=sse`,

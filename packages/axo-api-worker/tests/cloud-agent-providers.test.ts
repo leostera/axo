@@ -156,7 +156,7 @@ for (const variant of variants) {
           : "https://api.anthropic.com/v1/messages",
       );
       assert.equal(request.headers.get("anthropic-version"), "2023-06-01");
-      assert.deepEqual(request.body.thinking, { type: "adaptive" });
+      assert.deepEqual(request.body.thinking, { type: "adaptive", display: "summarized" });
       assert.equal(request.body.tools[0].input_schema.type, "object");
       if (variant.resolved.credential.kind === "apiKey") {
         assert.equal(request.headers.get("x-api-key"), secret);
@@ -447,7 +447,7 @@ test("Anthropic OAuth vs API key framing: ?beta=true, exact betas, system prefix
     { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } },
     { type: "text", text: "You are Axo.", cache_control: { type: "ephemeral" } },
   ]);
-  assert.deepEqual(req1.body.thinking, { type: "adaptive" });
+  assert.deepEqual(req1.body.thinking, { type: "adaptive", display: "summarized" });
   assert.deepEqual(req1.body.output_config, { effort: "high" });
   // Top-level anyOf and $schema are stripped (Anthropic rejects top-level anyOf with HTTP 400); nested property anyOf stays intact.
   assert.equal(req1.body.tools[0].input_schema.anyOf, undefined);
@@ -534,6 +534,108 @@ test("Anthropic OAuth vs API key framing: ?beta=true, exact betas, system prefix
   assert.equal((await legacyHaiku.run()).stopReason, "stop");
   assert.equal(legacyHaiku.requests[0]!.body.max_tokens, 8_192);
   assert.equal(legacyHaiku.requests[0]!.body.thinking, undefined);
+});
+
+test("Anthropic adaptive thinking covers Opus 4.6–5.5, Claude 5/Fable/Mythos aliases without false-matching Claude 4.0 snapshots", async () => {
+  const oauthVariant = variants[1]!;
+
+  for (const model of [
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-sonnet-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5",
+    "claude-fable-5-2",
+    "claude-mythos-preview",
+    "claude-mythos-5",
+  ]) {
+    const f = fixture(oauthVariant, minimal("anthropic"));
+    f.input.model = model;
+    f.input.thinking = "xhigh";
+    assert.equal((await f.run()).stopReason, "stop", model);
+    assert.deepEqual(f.requests[0]!.body.thinking, { type: "adaptive", display: "summarized" }, model);
+    assert.deepEqual(f.requests[0]!.body.output_config, { effort: "xhigh" }, model);
+    assert.equal(f.requests[0]!.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20", model);
+  }
+
+  // Opus 4.6 lacks native xhigh and maps xhigh -> max; Sonnet 4.6 maps xhigh -> high.
+  for (const [model, effort] of [["claude-opus-4-6", "max"], ["claude-sonnet-4-6", "high"]] as const) {
+    const f = fixture(oauthVariant, minimal("anthropic"));
+    f.input.model = model;
+    f.input.thinking = "xhigh";
+    assert.equal((await f.run()).stopReason, "stop", model);
+    assert.deepEqual(f.requests[0]!.body.thinking, { type: "adaptive", display: "summarized" }, model);
+    assert.deepEqual(f.requests[0]!.body.output_config, { effort }, model);
+    assert.equal(f.requests[0]!.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20", model);
+  }
+
+  // Claude 4.0 dated snapshots and 4.1/4.5 models keep budget-based enabled thinking + interleaved beta.
+  for (const model of ["claude-opus-4-20250514", "claude-opus-4-1", "claude-opus-4-5", "claude-opus-4-5-20251101", "claude-haiku-4-5"]) {
+    const f = fixture(oauthVariant, minimal("anthropic"));
+    f.input.model = model;
+    f.input.thinking = "high";
+    assert.equal((await f.run()).stopReason, "stop", model);
+    assert.deepEqual(f.requests[0]!.body.thinking, { type: "enabled", budget_tokens: 8192 }, model);
+    assert.equal(f.requests[0]!.body.output_config, undefined, model);
+    assert.equal(f.requests[0]!.headers.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14", model);
+  }
+
+  // Thinking off omits thinking/output_config even on mandatory-adaptive models like claude-opus-5-5.
+  const offRun = fixture(oauthVariant, minimal("anthropic"));
+  offRun.input.model = "claude-opus-5-5";
+  offRun.input.thinking = "off";
+  assert.equal((await offRun.run()).stopReason, "stop");
+  assert.equal(offRun.requests[0]!.body.thinking, undefined);
+  assert.equal(offRun.requests[0]!.body.output_config, undefined);
+});
+
+test("Anthropic SSE tolerates nullable message_delta usage, unknown content blocks, null tool input, and typed stream errors", async () => {
+  const oauthVariant = variants[1]!;
+  const streamWithNullUsageAndUnknownBlock = [
+    e("message_start", { message: { usage: { input_tokens: 42, output_tokens: 1, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 } } }),
+    e("content_block_start", { index: 0, content_block: { type: "fallback" } }),
+    e("content_block_delta", { index: 0, delta: { type: "unknown_delta", text: "ignored" } }),
+    e("content_block_stop", { index: 0 }),
+    e("content_block_start", { index: 1, content_block: { type: "text", text: "Hello" } }),
+    e("content_block_stop", { index: 1 }),
+    e("content_block_start", { index: 2, content_block: { type: "tool_use", id: "toolu_1", name: "weather", input: null } }),
+    e("content_block_delta", { index: 2, delta: { type: "input_json_delta", partial_json: '{"city":"Oslo"}' } }),
+    e("content_block_stop", { index: 2 }),
+    e("message_delta", {
+      delta: { stop_reason: "tool_use" },
+      usage: { input_tokens: null, cache_read_input_tokens: null, cache_creation_input_tokens: null, output_tokens: 12 },
+    }),
+    e("message_stop"),
+  ].map(frame).join("");
+
+  const f = fixture(oauthVariant, streamWithNullUsageAndUnknownBlock);
+  f.input.model = "claude-opus-5";
+  f.input.messages = [{ role: "user", content: "   " }, { role: "user", content: "Check Oslo" }];
+  const result = await f.run();
+  assert.equal(result.stopReason, "toolUse", result.errorMessage);
+  assert.deepEqual(result.usage, { input: 42, output: 12, cacheRead: 10, cacheWrite: 5, totalTokens: 69 });
+  assert.deepEqual(result.content.find(p => p.type === "toolCall"), { type: "toolCall", id: "toolu_1", name: "weather", arguments: { city: "Oslo" } });
+  assert.equal(f.requests[0]!.body.messages.length, 1);
+  assert.equal(f.requests[0]!.body.messages[0].content[0].text, "Check Oslo");
+
+  // Typed Anthropic stream error maps to machine status code without leaking upstream message.
+  const overloaded = fixture(oauthVariant, frame(e("error", { error: { type: "overloaded_error", message: secret } })));
+  const errResult = await overloaded.run();
+  assert.equal(errResult.stopReason, "error");
+  assert.equal(errResult.statusCode, 529);
+  assert.equal(JSON.stringify(errResult).includes(secret), false);
+});
+
+test("Gemini 4 uses thinkingLevel and clamps minimal to low", async () => {
+  const gemini = variants[6]!;
+  const f = fixture(gemini, minimal("google"));
+  f.input.model = "gemini-4-neon";
+  f.input.thinking = "minimal";
+  assert.equal((await f.run()).stopReason, "stop");
+  assert.deepEqual(f.requests[0]!.body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "low" });
 });
 
 test("OpenAI non-reasoning models omit unsupported effort settings", async () => {
