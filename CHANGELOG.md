@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.132 (Mac app build 401, axod 144, phone build 110 unchanged)
+
+- Strip data-less Cloud image reference blocks (`{ type: "image", asset }`) in `axo-agent` (`PiForkHistory::write_child`) when forking Axo Cloud sessions to local Mac, Linux, or Windows daemons so native Pi never sends malformed `data: undefined` image blocks to Anthropic, OpenAI, Google, or Bedrock, while preserving inline base64 images, canonical `axo-asset:sha256:...` text lines, and a text fallback for image-only turns.
+- Pair local daemon runtimes (`axod` 144, `axo` 0.132.0) with the already-live Axo Cloud multimodal attachment & clamped asset tool rollout (`d8b03655`) and Web image/SavedFile rendering (`faa3f87d`).
+- Update Mac app (build 401) and `axod`/CLI (build 144); headless Linux (`starbase_2`) and Windows (`starbase_3`) daemons also pick up the `axo-agent` fork fix when updated. iPhone/iPad (`phone` build 110) and Watch are unchanged and not republished.
+- Updating restarts `axod`: turns in progress and terminal processes are lost, and Pi Sessions resume with interrupted turns informed they may continue.
+
 ## 0.131 (phone build 110; Mac app 400 and axod 143 unchanged)
 
 - Phone 110: Preserve the visible message and scroll position when loading earlier transcript history on iPhone and iPad, without jumping to the oldest message or cascading page loads.
