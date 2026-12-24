@@ -139,7 +139,7 @@ export function toolIcon(tool: Pick<ToolActivity, "name" | "kind">): IconName {
   if (base.startsWith("timers_") || base.startsWith("schedule_")) return "history";
   if (target.includes("clankmail") || /(?:^|_)(?:e?mail)(?:_|$)/.test(target)) return "mail";
   if (base === "search" || base === "grep" || base === "find" || base === "ls" || base.endsWith("_search")) return "search";
-  if (base === "read" || base === "write" || base.startsWith("files_")) return "doc";
+  if (base === "read" || base === "write" || base.startsWith("files_") || base.startsWith("app_assets_")) return "doc";
   return toolIcons[tool.kind];
 }
 

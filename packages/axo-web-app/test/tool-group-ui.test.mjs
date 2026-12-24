@@ -240,3 +240,91 @@ test("fleet and MCP groups collapse cleanly, map semantic icons, and never overf
     assert.deepEqual(errors, []);
   } finally { await app?.close(); }
 });
+
+test("ToolCard renders download chips for app_assets_save non-image SavedFile even while collapsed", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH to Chrome/Chromium",
+  timeout: 60_000,
+}, async () => {
+  const chatFiles = sid(3);
+  const pdfHex = "1a".repeat(32);
+  const csvHex = "2b".repeat(32);
+  const pngHex = "3c".repeat(32);
+  const savedPdf = JSON.stringify({
+    type: "file",
+    attachment: { asset: `sha256:${pdfHex}`, name: "quarterly-report.pdf", mimeType: "application/pdf", size: 24_576 },
+    url: `https://axo.leostera.dev/api/v1/account/assets/${pdfHex}`,
+  });
+  const savedCsv = JSON.stringify({
+    type: "file",
+    attachment: { asset: `sha256:${csvHex}`, name: "summary-metrics.csv", mimeType: "text/csv", size: 1536 },
+    url: `https://axo.leostera.dev/api/v1/account/assets/${csvHex}`,
+  });
+  const savedPng = JSON.stringify({
+    type: "file",
+    attachment: { asset: `sha256:${pngHex}`, name: "chart.png", mimeType: "image/png", size: 70 },
+    url: `https://axo.leostera.dev/api/v1/account/assets/${pngHex}`,
+  });
+  const records = [
+    { role: "user", content: [{ type: "text", text: "Export the report and metrics." }] },
+    {
+      role: "assistant", timestamp: 1_700_000_002_000, content: [
+        { type: "text", text: "Saved the standalone report." },
+        { type: "toolCall", id: "solo-save", name: "app_assets_save", arguments: { name: "quarterly-report.pdf", text: "PDF" } },
+      ],
+    },
+    { role: "toolResult", toolCallId: "solo-save", toolName: "app_assets_save", content: [{ type: "text", text: savedPdf }] },
+    {
+      role: "assistant", timestamp: 1_700_000_002_100, content: [
+        { type: "text", text: "Prepared metrics and chart." },
+        { type: "toolCall", id: "grp-read", name: "app_assets_read", arguments: { asset: `sha256:${pdfHex}` } },
+        { type: "toolCall", id: "grp-csv", name: "app_assets_save", arguments: { name: "summary-metrics.csv", text: "a,b\n1,2" } },
+        { type: "toolCall", id: "grp-png", name: "app_assets_save", arguments: { name: "chart.png", base64: "AA==" } },
+      ],
+    },
+    { role: "toolResult", toolCallId: "grp-read", toolName: "app_assets_read", content: [{ type: "text", text: JSON.stringify({ asset: `sha256:${pdfHex}`, offset: 0, length: 3, size: 3, eof: true, as: "text", data: "PDF" }) }] },
+    { role: "toolResult", toolCallId: "grp-csv", toolName: "app_assets_save", content: [{ type: "text", text: savedCsv }] },
+    { role: "toolResult", toolCallId: "grp-png", toolName: "app_assets_save", content: [{ type: "text", text: savedPng }] },
+  ].map((message, index) => record(index + 1, message));
+
+  const cloud = await startCloud(new Map([[chatFiles, records]]), [listed(chatFiles, "Saved files", records.length)]);
+  let app;
+  try {
+    app = await startApp(cloud);
+    const page = await app.browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chatFiles}`, { waitUntil: "networkidle" });
+
+    // Standalone collapsed ToolCard shows friendly label and downloadable PDF chip without opening.
+    const soloRow = page.locator('.tool-row[title="app_assets_save"]').first();
+    await soloRow.waitFor();
+    assert.equal(await soloRow.getAttribute("aria-expanded"), "false");
+    assert.equal(await soloRow.locator(".tool-name").innerText(), "Saved file");
+    assert.equal(await soloRow.locator("> svg.icon").first().getAttribute("data-icon"), "doc");
+    const pdfChip = page.locator(`.tool-file[href="/api/v1/account/assets/${pdfHex}"]`);
+    await pdfChip.waitFor();
+    assert.equal(await pdfChip.getAttribute("download"), "quarterly-report.pdf");
+
+    // Collapsed multi-tool group surfaces the CSV download chip and PNG image without expanding.
+    const groupToggle = page.getByTestId("tool-group-toggle").first();
+    await groupToggle.waitFor();
+    assert.equal(await groupToggle.getAttribute("aria-expanded"), "false");
+    const csvChip = page.locator(`.tool-group-files .tool-file[href="/api/v1/account/assets/${csvHex}"]`);
+    await csvChip.waitFor();
+    assert.equal(await csvChip.getAttribute("download"), "summary-metrics.csv");
+    assert.equal(await page.locator(`.tool-file[href="/api/v1/account/assets/${pngHex}"]`).count(), 0, "image SavedFile stays in ToolImages, not ToolFiles");
+    await page.locator(`.tool-group-images .tool-image img[src="/api/v1/account/assets/${pngHex}"]`).waitFor();
+
+    // Expanding the group reveals friendly labels and keeps download chips without horizontal overflow.
+    await groupToggle.click();
+    assert.equal(await groupToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.locator('.tool-row[title="app_assets_read"] .tool-name').innerText(), "Read file");
+    assert.equal(await page.locator(`.tool-file[href="/api/v1/account/assets/${csvHex}"]`).count(), 1);
+    await page.setViewportSize({ width: 360, height: 800 });
+    const pageFits = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+    assert.ok(pageFits, "saved-file chips fit cleanly on mobile width");
+    assert.deepEqual(errors, []);
+  } finally {
+    await app?.close();
+  }
+});

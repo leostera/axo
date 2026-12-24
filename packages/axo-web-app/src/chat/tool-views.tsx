@@ -94,6 +94,11 @@ export function ToolCard({ tool, working, enter, group, rowId }: {
             {group.images.map((item, index) => <ToolImages key={item.callId ?? index} tool={item} />)}
           </div>
         ) : null}
+        {group.files?.length ? (
+          <div className="tool-group-files">
+            {group.files.map((item, index) => <ToolFiles key={item.callId ?? index} tool={item} />)}
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -115,6 +120,7 @@ export function ToolCard({ tool, working, enter, group, rowId }: {
         <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
       </button>
       {tool.images?.length ? <ToolImages tool={tool} /> : null}
+      {tool.files?.length ? <ToolFiles tool={tool} /> : null}
       {open ? (
         <div className="tool-body">
           <code className="tool-identifier" aria-label="Tool identifier">{tool.name}</code>
@@ -152,6 +158,30 @@ function ToolImages({ tool }: { tool: ToolActivity }) {
         </button>
       ))}
       {viewing ? <ImageViewer image={viewing} title={`Picture from ${tool.name}`} onClose={() => setViewing(null)} /> : null}
+    </div>
+  );
+}
+
+/**
+ * Non-image files a tool stored as account assets, shown whether or not its row is open so
+ * saved files can be downloaded directly from the transcript.
+ */
+function ToolFiles({ tool }: { tool: ToolActivity }) {
+  return (
+    <div className="tool-files" data-testid="tool-files">
+      {(tool.files ?? []).map((file, index) => (
+        <a
+          key={`${file.hex}-${index}`}
+          className="tool-file"
+          href={`/api/v1/account/assets/${file.hex}`}
+          download={file.name}
+          title={`${file.mimeType} · ${file.size}`}
+        >
+          <Icon name="paperclip" size={13} />
+          <bdi className="tool-file-name">{file.name}</bdi>
+          {file.size ? <span className="tool-file-size">{file.size}</span> : null}
+        </a>
+      ))}
     </div>
   );
 }

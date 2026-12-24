@@ -5,7 +5,7 @@ export interface ToolWording {
   readonly running: string;
 }
 
-type Verb = "list" | "check" | "start" | "message" | "read" | "update" | "supervise" | "search" | "ask" | "run" | "create" | "delete" | "stop" | "open" | "close" | "write" | "move" | "share";
+type Verb = "list" | "check" | "start" | "message" | "read" | "update" | "supervise" | "search" | "ask" | "run" | "create" | "delete" | "stop" | "open" | "close" | "write" | "move" | "share" | "save";
 const verbs: Record<Verb, readonly [string, string]> = {
   list: ["Listed", "Listing"], check: ["Checked", "Checking"], start: ["Started", "Starting"],
   message: ["Messaged", "Messaging"], read: ["Read", "Reading"], update: ["Updated", "Updating"],
@@ -13,6 +13,7 @@ const verbs: Record<Verb, readonly [string, string]> = {
   run: ["Ran", "Running"], create: ["Created", "Creating"], delete: ["Deleted", "Deleting"],
   stop: ["Stopped", "Stopping"], open: ["Opened", "Opening"], close: ["Closed", "Closing"],
   write: ["Wrote", "Writing"], move: ["Moved", "Moving"], share: ["Shared", "Sharing"],
+  save: ["Saved", "Saving"],
 };
 // Object-first API identifiers do not read naturally when merely replacing their underscores.
 const actions: Record<string, readonly [Verb, string, string?]> = {
@@ -45,6 +46,8 @@ const actions: Record<string, readonly [Verb, string, string?]> = {
   terminals_signal: ["message", "terminal", "Signal terminal"],
   timers_list: ["list", "timers"], timers_create: ["create", "timer"], timers_cancel: ["stop", "timer"],
   files_list: ["list", "files"], files_delete: ["delete", "file"], files_upload_prepare: ["create", "file upload"],
+  app_assets_list: ["list", "files"], app_assets_get: ["check", "file", "Get file"],
+  app_assets_read: ["read", "file"], app_assets_save: ["save", "file"],
   computer_list_apps: ["list", "apps"], computer_list_windows: ["list", "windows"],
   computer_get_window_state: ["check", "window"], computer_capabilities: ["check", "computer capabilities"],
   computer_screenshot: ["create", "screenshot", "Take screenshot"], computer_act: ["run", "computer action"],

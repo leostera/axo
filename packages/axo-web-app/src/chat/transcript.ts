@@ -32,6 +32,8 @@ export interface ToolActivity {
    * output names (a computer tool's screenshot, which codemode prints as an attachment).
    */
   readonly images?: readonly ChatImage[];
+  /** Non-image files saved as account assets by this tool (RFD0030). */
+  readonly files?: readonly ChatFile[];
   /** An interactive page this tool stored. Rendered instead of the tool card. */
   readonly page?: WebviewDetails | null;
 }
@@ -108,6 +110,7 @@ interface ToolResult {
   output: string;
   truncated: boolean;
   images: ChatImage[];
+  files: ChatFile[];
   page?: WebviewDetails | null;
 }
 
@@ -481,11 +484,21 @@ export class ChatTranscript {
     const callId = message.toolCallId;
     if (typeof callId !== "string") return;
     const output = visibleText(message.content);
+    const seenAssetImages = new Set<string>();
+    const images: ChatImage[] = [];
+    for (const image of [...imagesIn(message.content), ...assetImagesIn(output)]) {
+      if (image.src.startsWith("/api/v1/account/assets/")) {
+        if (seenAssetImages.has(image.src)) continue;
+        seenAssetImages.add(image.src);
+      }
+      images.push(image);
+    }
     const result: ToolResult = {
       status: message.isError === true ? "failed" : "completed",
       output,
       truncated: message.truncated === true,
-      images: [...imagesIn(message.content), ...assetImagesIn(output)],
+      images,
+      files: assetFilesIn(output),
       page: pageIn(message.details),
     };
     this.toolOutput.delete(callId);
@@ -517,7 +530,15 @@ function isUserOrSystem(entry: Entry): boolean {
 }
 
 function filled(tool: ToolActivity, result: ToolResult): ToolActivity {
-  return { ...tool, status: result.status, output: result.output, outputTruncated: result.truncated, images: result.images, page: result.page };
+  return {
+    ...tool,
+    status: result.status,
+    output: result.output,
+    outputTruncated: result.truncated,
+    images: result.images,
+    ...(result.files.length ? { files: result.files } : {}),
+    page: result.page,
+  };
 }
 
 function pageIn(value: unknown): WebviewDetails | null {
@@ -544,6 +565,125 @@ export function assetImagesIn(output: string): ChatImage[] {
     images.push({ src: `/api/v1/account/assets/${hex}` });
   }
   return images;
+}
+
+const ASSET_REF = /^sha256:([0-9a-f]{64})$/;
+const ASSET_REF_IN_TEXT = /sha256:([0-9a-f]{64})/g;
+const MAX_SAVED_FILE_JSON = 8192;
+const MAX_ASSET_SCAN_MATCHES = 32;
+
+function formatAssetSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function savedFileFrom(value: unknown): ChatFile | null {
+  const object = asObject(value);
+  if (object?.type !== "file") return null;
+  const attachment = asObject(object.attachment);
+  if (!attachment) return null;
+  const hex = typeof attachment.asset === "string" ? ASSET_REF.exec(attachment.asset)?.[1] : undefined;
+  const name = typeof attachment.name === "string" ? attachment.name.trim() : "";
+  const mimeType = typeof attachment.mimeType === "string" ? attachment.mimeType.trim() : "";
+  const size = attachment.size;
+  if (!hex || !name || !mimeType || imageTypes.has(mimeType)) return null;
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return null;
+  return { name, mimeType, size: formatAssetSize(size), hex };
+}
+
+function collectSavedFiles(value: unknown, seen: Set<string>, files: ChatFile[], depth = 0): void {
+  if (depth > 16 || value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectSavedFiles(item, seen, files, depth + 1);
+    return;
+  }
+  const object = asObject(value);
+  if (!object) return;
+  const file = savedFileFrom(object);
+  if (file) {
+    if (!seen.has(file.hex)) {
+      seen.add(file.hex);
+      files.push(file);
+    }
+    return;
+  }
+  for (const child of Object.values(object)) {
+    collectSavedFiles(child, seen, files, depth + 1);
+  }
+}
+
+function parseJsonObjectAt(text: string, start: number): { value: unknown; end: number } | null {
+  const limit = Math.min(text.length, start + MAX_SAVED_FILE_JSON);
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < limit; index++) {
+    const ch = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return { value: JSON.parse(text.slice(start, index + 1)), end: index + 1 };
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Non-image SavedFile results (`{ type: "file", attachment: { asset, name, mimeType, size }, url }`)
+ * named in a tool's output (such as `app_assets_save` or `app_assets_get`). Inline image assets
+ * belong in `assetImagesIn`, not here. Each asset once, in order.
+ */
+export function assetFilesIn(output: string): ChatFile[] {
+  if (!output.includes("sha256:") || !output.includes('"file"')) return [];
+  const seen = new Set<string>();
+  const files: ChatFile[] = [];
+  try {
+    collectSavedFiles(JSON.parse(output), seen, files);
+    return files;
+  } catch {
+    // Output may contain logs or a prefix around embedded SavedFile JSON.
+  }
+  let scanned = 0;
+  for (const match of output.matchAll(ASSET_REF_IN_TEXT)) {
+    if (scanned >= MAX_ASSET_SCAN_MATCHES) break;
+    scanned += 1;
+    const hex = match[1];
+    if (!hex || seen.has(hex)) continue;
+    const minStart = Math.max(0, match.index - MAX_SAVED_FILE_JSON);
+    const window = output.slice(minStart, match.index);
+    let cursor = window.length;
+    let attempts = 0;
+    while (cursor > 0 && attempts < 16) {
+      const localOpen = window.lastIndexOf("{", cursor - 1);
+      if (localOpen < 0) break;
+      cursor = localOpen;
+      attempts += 1;
+      const parsed = parseJsonObjectAt(output, minStart + localOpen);
+      if (!parsed || parsed.end <= match.index) continue;
+      const file = savedFileFrom(parsed.value);
+      if (file && file.hex === hex) {
+        seen.add(file.hex);
+        files.push(file);
+        break;
+      }
+    }
+  }
+  return files;
 }
 
 interface Piece {
@@ -777,9 +917,16 @@ const imageTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"
 
 function imageFrom(block: Record<string, unknown>): ChatImage | null {
   const data = block.data;
-  if (typeof data !== "string" || !data || !/^[A-Za-z0-9+/=\s]+$/.test(data)) return null;
-  const mimeType = typeof block.mimeType === "string" && imageTypes.has(block.mimeType) ? block.mimeType : "image/png";
-  return { src: `data:${mimeType};base64,${data.replace(/\s/g, "")}` };
+  if (typeof data === "string" && data && /^[A-Za-z0-9+/=\s]+$/.test(data)) {
+    const mimeType = typeof block.mimeType === "string" && imageTypes.has(block.mimeType) ? block.mimeType : "image/png";
+    return { src: `data:${mimeType};base64,${data.replace(/\s/g, "")}` };
+  }
+  const asset = block.asset;
+  const hex = typeof asset === "string" ? ASSET_REF.exec(asset)?.[1] : undefined;
+  if (hex && typeof block.mimeType === "string" && imageTypes.has(block.mimeType)) {
+    return { src: `/api/v1/account/assets/${hex}` };
+  }
+  return null;
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {

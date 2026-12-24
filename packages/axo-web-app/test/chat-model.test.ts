@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { AxoRpcError, type AccountEvents, type ClientRecord, type ClientSession, type OpenRequest } from "@axo/app";
 import { inlineSpans, parseMarkdown } from "../src/chat/markdown.ts";
-import { attachmentsIn, canAnswerQuestionHere, ChatTranscript, toolInput, type ToolActivity } from "../src/chat/transcript.ts";
-import { toolGroupTitle, toolPreview } from "../src/chat/tool-groups.ts";
+import { assetFilesIn, attachmentsIn, canAnswerQuestionHere, ChatTranscript, toolInput, type ToolActivity } from "../src/chat/transcript.ts";
+import { toolGroups, toolGroupTitle, toolPreview } from "../src/chat/tool-groups.ts";
 import { toolLabel, toolSummary } from "../src/chat/tool-labels.ts";
 import { hostFamily, hostIcon } from "../src/chat/host-model.ts";
 import { ConversationFeed } from "../src/chat/feed.ts";
@@ -416,6 +416,41 @@ test("a picture without its data is named, and one with it is shown", () => {
   assert.equal(message.text, "look\n[Image attachment]");
   assert.equal(message.images.length, 1);
   assert.match(message.images[0]!.src, /^data:image\/png;base64,/);
+});
+
+test("asset-referenced image blocks resolve to the account asset URL without fallback text", () => {
+  const imgHex = "a1".repeat(32);
+  const badHex = "b2".repeat(32);
+  const transcript = transcriptOf([
+    said(1, "user", [
+      { type: "text", text: `check this\n[Attached image: board.png at axo://assets/${imgHex} axo-asset:sha256:${imgHex}]` },
+      { type: "image", asset: `sha256:${imgHex}`, mimeType: "image/png", name: "board.png", size: 2048 },
+    ]),
+    said(2, "user", [
+      { type: "text", text: `[Attached image: only.webp at axo://assets/${imgHex} axo-asset:sha256:${imgHex}]` },
+      { type: "image", asset: `sha256:${imgHex}`, mimeType: "image/webp", name: "only.webp", size: 512 },
+    ]),
+    said(3, "user", [
+      { type: "text", text: "rejected" },
+      { type: "image", asset: `sha256:${badHex}`, mimeType: "image/svg+xml" },
+      { type: "image", asset: "sha256:../escape", mimeType: "image/png" },
+      { type: "image", asset: `sha256:${badHex}` },
+    ]),
+    said(4, "assistant", [
+      { type: "text", text: "Here it is." },
+      { type: "image", asset: `sha256:${imgHex}`, mimeType: "image/jpeg" },
+    ]),
+  ]);
+  const [first, imageOnly, rejected, reply] = transcript.messages;
+  assert.equal(first!.text, "check this");
+  assert.deepEqual(first!.images, [{ src: `/api/v1/account/assets/${imgHex}` }]);
+  assert.equal(first!.hasAttachments, true);
+  assert.equal(imageOnly!.text, "");
+  assert.deepEqual(imageOnly!.images, [{ src: `/api/v1/account/assets/${imgHex}` }]);
+  assert.equal(rejected!.text, "rejected\n[Image attachment]\n[Image attachment]\n[Image attachment]");
+  assert.deepEqual(rejected!.images, []);
+  assert.equal(reply!.text, "Here it is.");
+  assert.deepEqual(reply!.images, [{ src: `/api/v1/account/assets/${imgHex}` }]);
 });
 
 test("a line the format does not know, or a format it does not know, shows nothing", () => {
@@ -2323,6 +2358,15 @@ test("pi-axo's attachment lines leave what the person said: an image's goes, a f
     text: "what is in these?",
     files: [{ name: "invoice (final).pdf", mimeType: "application/pdf", size: "3.0 MB", hex: photoHex }],
   });
+  const cloudSaid = [
+    "summarize these",
+    `[Attached image: shot.png at axo://assets/${photoHex} axo-asset:sha256:${photoHex}]`,
+    `[Attached file: report (q4).pdf (application/pdf, 2.5 MB) at axo://assets/${photoHex} axo-asset:sha256:${photoHex}]`,
+  ].join("\n");
+  assert.deepEqual(attachmentsIn(cloudSaid), {
+    text: "summarize these",
+    files: [{ name: "report (q4).pdf", mimeType: "application/pdf", size: "2.5 MB", hex: photoHex }],
+  });
   assert.deepEqual(attachmentsIn("[Attached file: not really]"), { text: "[Attached file: not really]", files: [] });
   assert.equal(safeFileName("../.."), ".._..");
   assert.equal(safeFileName(".."), "file");
@@ -3328,6 +3372,9 @@ test("tool labels hide wire names while preserving useful acronyms and MCP serve
     agents_supervise: "Supervise agent", agents_sessions: "List agent sessions",
     sessions_read: "Read session", sessions_search: "Search sessions", elicitation_create: "Ask user",
     apps_tools_search: "Search app tools", apps_tools_call: "Run app tool",
+    app_assets_list: "List files", app_assets_get: "Get file",
+    app_assets_read: "Read file", app_assets_save: "Save file",
+    mcp__axo__app_assets_save: "Save file", "functions.app_assets_read": "Read file",
     mcp__github__list_prs: "GitHub · List PRs", mcp__axo__hosts_list: "List hosts",
     custom_snake_case: "Custom snake case", "functions.agents_get": "Check agent",
     mcp__my_server__get_api_url: "My server · Get API URL",
@@ -3339,6 +3386,12 @@ test("tool labels hide wire names while preserving useful acronyms and MCP serve
   assert.equal(toolSummary("projects_get", "completed"), "Checked project");
   assert.equal(toolSummary("agents_prompt", "completed"), "Messaged agent");
   assert.equal(toolSummary("hosts_list", "failed"), "Failed · List hosts");
+  assert.equal(toolSummary("app_assets_save", "completed"), "Saved file");
+  assert.equal(toolSummary("app_assets_save", "running"), "Saving file…");
+  assert.equal(toolSummary("app_assets_save", "failed"), "Failed · Save file");
+  assert.equal(toolSummary("app_assets_list", "completed"), "Listed files");
+  assert.equal(toolSummary("app_assets_get", "completed"), "Checked file");
+  assert.equal(toolSummary("app_assets_read", "completed"), "Read file");
 });
 
 test("fleet tool summaries share verbs, cap large groups, and never leak raw identifiers", () => {
@@ -3496,6 +3549,91 @@ test("a tool's pictures: its result's own, and the image assets its output names
   const [read, code] = transcript.messages.map(message => message.tool!);
   assert.deepEqual(read!.images, [{ src: `data:image/png;base64,${pixel}` }]);
   assert.deepEqual(code!.images, [{ src: `/api/v1/account/assets/${hex}` }], "each image asset once; not a PDF");
+});
+
+test("tool SavedFile results extract non-image files into tool.files and surface on collapsed tool groups", () => {
+  const pdfHex = "11".repeat(32);
+  const csvHex = "22".repeat(32);
+  const pngHex = "33".repeat(32);
+  const savedPdf = {
+    type: "file",
+    attachment: { asset: `sha256:${pdfHex}`, name: "report {q4}.pdf", mimeType: "application/pdf", size: 12_288 },
+    url: `https://axo.leostera.dev/api/v1/account/assets/${pdfHex}`,
+  };
+  const savedCsv = {
+    type: "file",
+    attachment: { asset: `sha256:${csvHex}`, name: "metrics.csv", mimeType: "text/csv", size: 512 },
+    url: `https://axo.leostera.dev/api/v1/account/assets/${csvHex}`,
+  };
+  const savedPng = {
+    type: "file",
+    attachment: { asset: `sha256:${pngHex}`, name: "chart.png", mimeType: "image/png", size: 2048 },
+    url: `https://axo.leostera.dev/api/v1/account/assets/${pngHex}`,
+  };
+  const assetListOutput = JSON.stringify({
+    assets: [{ asset: `sha256:${pdfHex}`, name: "report.pdf", mimeType: "application/pdf", size: 12_288, createdAt: "2026-10-16T12:00:00Z", version: 1 }],
+    next: null,
+    usage: { bytes: 12_288, assets: 1 },
+  });
+
+  // Direct JSON, embedded log-prefixed JSON, deduplication, and exclusion of images and asset listings.
+  assert.deepEqual(assetFilesIn(JSON.stringify(savedPdf)), [
+    { name: "report {q4}.pdf", mimeType: "application/pdf", size: "12 KB", hex: pdfHex },
+  ]);
+  assert.deepEqual(assetFilesIn(`Output:\n${JSON.stringify([savedPdf, savedCsv, savedPdf, savedPng])}`), [
+    { name: "report {q4}.pdf", mimeType: "application/pdf", size: "12 KB", hex: pdfHex },
+    { name: "metrics.csv", mimeType: "text/csv", size: "512 B", hex: csvHex },
+  ]);
+  assert.deepEqual(assetFilesIn(assetListOutput), []);
+
+  const transcript = transcriptOf([
+    said(1, "assistant", [
+      { type: "toolCall", id: "list", name: "app_assets_list", arguments: {} },
+      { type: "toolCall", id: "save-pdf", name: "app_assets_save", arguments: { name: "report {q4}.pdf", text: "..." } },
+      { type: "toolCall", id: "save-png", name: "app_assets_save", arguments: { name: "chart.png", base64: "..." } },
+    ]),
+    said(2, "toolResult", [{ type: "text", text: assetListOutput }], { toolCallId: "list" }),
+    said(3, "toolResult", [{ type: "text", text: JSON.stringify(savedPdf) }], { toolCallId: "save-pdf" }),
+    said(4, "toolResult", [{ type: "text", text: JSON.stringify(savedPng) }], { toolCallId: "save-png" }),
+  ]);
+  const [listTool, pdfTool, pngTool] = transcript.messages.map(message => message.tool!);
+  assert.equal(listTool!.files, undefined);
+  assert.deepEqual(pdfTool!.files, [{ name: "report {q4}.pdf", mimeType: "application/pdf", size: "12 KB", hex: pdfHex }]);
+  assert.deepEqual(pdfTool!.images, []);
+  assert.equal(pngTool!.files, undefined);
+  assert.deepEqual(pngTool!.images, [{ src: `/api/v1/account/assets/${pngHex}` }]);
+
+  const places = toolGroups(transcript.messages.map(row => ({ id: row.id, row, tool: row.tool })));
+  assert.equal(places[0]!.expanded, false);
+  assert.deepEqual(places[0]!.files?.map(tool => tool.callId), ["save-pdf"]);
+  assert.deepEqual(places[0]!.images?.map(tool => tool.callId), ["save-png"]);
+
+  // ConversationFeed propagates a late-arriving SavedFile into group.files even when status/title stay unchanged.
+  const lateTranscript = transcriptOf([
+    said(1, "assistant", [
+      { type: "toolCall", id: "fail-1", name: "bash", arguments: { command: "false" } },
+      { type: "toolCall", id: "code-2", name: "codemode", arguments: { code: "return save()" } },
+    ]),
+    said(2, "toolResult", [{ type: "text", text: "failed" }], { toolCallId: "fail-1", isError: true }),
+  ]);
+  const feed = feedOf(lateTranscript);
+  const firstRow = () => feed.items[0]!.row;
+  assert.equal(firstRow().kind, "message");
+  const groupId = firstRow().kind === "message" ? firstRow().group?.id : undefined;
+  assert.ok(groupId);
+  assert.equal(firstRow().kind === "message" ? firstRow().group?.files : undefined, undefined);
+
+  lateTranscript.append([said(3, "toolResult", [{ type: "text", text: JSON.stringify(savedCsv) }], { toolCallId: "code-2" })]);
+  feed.update(lateTranscript, []);
+  const updated = firstRow();
+  assert.equal(updated.kind, "message");
+  assert.deepEqual(updated.kind === "message" ? updated.group?.files?.map(tool => tool.callId) : [], ["code-2"]);
+
+  feed.setToolGroupExpanded(groupId, false);
+  const collapsed = firstRow();
+  assert.equal(collapsed.kind, "message");
+  assert.equal(collapsed.kind === "message" ? collapsed.group?.expanded : undefined, false);
+  assert.deepEqual(collapsed.kind === "message" ? collapsed.group?.files?.map(tool => tool.callId) : [], ["code-2"]);
 });
 
 test("a Mac is shown by the shape its model's name says, or else its identifier; as on the phone", () => {

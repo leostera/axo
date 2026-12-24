@@ -398,7 +398,9 @@ function sameGroup(a: ToolGroupPlace | null, b: ToolGroupPlace | null): boolean 
   return a.id === b.id && a.first === b.first && a.last === b.last
     && a.count === b.count && a.title === b.title && a.status === b.status && a.expanded === b.expanded
     && (a.images?.length ?? 0) === (b.images?.length ?? 0)
-    && (a.images ?? []).every((tool, index) => tool === b.images?.[index]);
+    && (a.images ?? []).every((tool, index) => tool === b.images?.[index])
+    && (a.files?.length ?? 0) === (b.files?.length ?? 0)
+    && (a.files ?? []).every((tool, index) => tool === b.files?.[index]);
 }
 
 function sameStructuredOrigin(a: ChatMessage["structuredOrigin"], b: ChatMessage["structuredOrigin"]): boolean {
@@ -421,7 +423,12 @@ function sameMessage(a: ChatMessage, b: ChatMessage): boolean {
       && a.tool.command === b.tool.command && a.tool.subtitle === b.tool.subtitle && a.tool.name === b.tool.name
       && a.tool.input?.kind === b.tool.input?.kind && a.tool.input?.text === b.tool.input?.text
       && (a.tool.images?.length ?? 0) === (b.tool.images?.length ?? 0)
-      && (a.tool.images ?? []).every((image, index) => image.src === b.tool!.images?.[index]?.src)));
+      && (a.tool.images ?? []).every((image, index) => image.src === b.tool?.images?.[index]?.src)
+      && (a.tool.files?.length ?? 0) === (b.tool.files?.length ?? 0)
+      && (a.tool.files ?? []).every((file, index) => {
+        const other = b.tool?.files?.[index];
+        return other !== undefined && file.hex === other.hex && file.name === other.name && file.mimeType === other.mimeType && file.size === other.size;
+      })));
 }
 
 type Shown = { message: ChatMessage; live: boolean; enter: boolean; reveal: RowReveal | null };

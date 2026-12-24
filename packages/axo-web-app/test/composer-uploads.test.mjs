@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { encodeVoiceRecording, voiceRecordingLimit } from "../src/chat/voice-recording.ts";
-import { chromePath, hostId, listed, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
+import { chromePath, hostId, listed, now, PIXEL, record, sid, startApp, startCloud } from "./fake-cloud.mjs";
 
 // Sparse files exercise the real wire thresholds without allocating fixture-sized JS buffers.
 async function sparse(dir, name, size) {
@@ -139,6 +139,89 @@ test("voice messages preview the local WAV and fetch an account recording only o
     assert.equal(await page.getByLabel("Download voice message").getAttribute("download"), "voice-message.wav");
     await page.getByRole("button", { name: "New chat", exact: true }).first().click();
     await page.waitForFunction(url => window.revoked.includes(url), remote);
+  } finally {
+    await app.close();
+  }
+});
+
+test("cloud attachments: composer uploads to Cloud, asset-ref images render, and axo://assets file/voice lines work", {
+  skip: !existsSync(chromePath) && "Set CHROME_PATH", timeout: 45_000,
+}, async () => {
+  const id = sid(1);
+  const cloudHostId = "2e2e7f91-3d8f-4f97-8f71-4fc7d53313c6";
+  const wav = Buffer.from(await encodeVoiceRecording(new Float32Array(16_000)).arrayBuffer());
+  const wavHex = createHash("sha256").update(wav).digest("hex");
+  const imgHex = "a5".repeat(32);
+  const pdfHex = "b6".repeat(32);
+  const text = [
+    "Review these cloud files",
+    `[Attached image: board.png at axo://assets/${imgHex} axo-asset:sha256:${imgHex}]`,
+    `[Attached file: spec.pdf (application/pdf, 12 KB) at axo://assets/${pdfHex} axo-asset:sha256:${pdfHex}]`,
+    `[Attached file: voice-message.wav (application/octet-stream, 31 KB) at axo://assets/${wavHex} axo-asset:sha256:${wavHex}]`,
+  ].join("\n\n");
+  const records = [record(1, {
+    role: "user",
+    content: [
+      { type: "text", text },
+      { type: "image", asset: `sha256:${imgHex}`, mimeType: "image/png", name: "board.png", size: 70 },
+    ],
+  })];
+  const cloud = await startCloud(
+    new Map([[id, records]]),
+    [{ ...listed(id, "Cloud uploads", 1), hostId: cloudHostId }],
+    { hosts: [{ hostId: cloudHostId, hostGeneration: "f9c5761c-3b2d-42a8-bb19-9a8c0b8cf230", label: "Axo Cloud", hostKind: "cloud", online: true, lastSeenAt: now }] },
+  );
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route(`**/api/v1/account/assets/${wavHex}`, route => {
+      if (route.request().method() !== "GET") return route.continue();
+      return route.fulfill({ contentType: "application/octet-stream", body: wav });
+    });
+    await page.goto(`${app.appUrl}/__tests__/chat/${cloudHostId}/${id}`, { waitUntil: "networkidle" });
+    await page.getByText("Review these cloud files", { exact: true }).waitFor();
+
+    // Asset-referenced image block renders via the account asset URL (never "[Image attachment]").
+    assert.equal(await page.getByText("[Image attachment]").count(), 0);
+    const img = page.locator(`.message-images img[src="/api/v1/account/assets/${imgHex}"]`);
+    await img.waitFor();
+    await page.waitForFunction(hex => {
+      const el = document.querySelector(`.message-images img[src="/api/v1/account/assets/${hex}"]`);
+      return Boolean(el && el.complete && el.naturalWidth > 0);
+    }, imgHex);
+
+    // ATTACHED_FILE with axo://assets/<hex> renders a download link.
+    const link = page.getByRole("link", { name: "spec.pdf" });
+    await link.waitFor();
+    assert.equal(await link.getAttribute("href"), `/api/v1/account/assets/${pdfHex}`);
+    assert.equal(await link.getAttribute("download"), "spec.pdf");
+
+    // Voice attachment with axo://assets/<hex> still plays via VoiceMessage.
+    const play = page.getByRole("button", { name: "Play voice message" });
+    await play.click();
+    await page.waitForFunction(() => document.querySelector(".voice-message audio")?.currentTime > 0);
+    assert.equal(await page.getByLabel("Download voice message").getAttribute("download"), "voice-message.wav");
+
+    // Composer upload-to-Cloud flow uploads the asset and delivers attachments to the Cloud host.
+    const field = page.getByRole("textbox", { name: "Message", exact: true });
+    await field.waitFor();
+    while (!await field.isEnabled()) await page.waitForTimeout(50);
+    await page.locator("input[type=file]").first().setInputFiles({
+      name: "diagram.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(PIXEL, "base64"),
+    });
+    await page.locator(".composer-file.ready").filter({ hasText: "diagram.png" }).waitFor();
+    await field.fill("Analyze this diagram");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".composer-file").length === 0);
+    assert.equal(cloud.prompts.length, 1);
+    assert.equal(cloud.prompts[0].target.hostId, cloudHostId);
+    assert.equal(cloud.prompts[0].attachments.length, 1);
+    assert.equal(cloud.prompts[0].attachments[0].name, "diagram.png");
+    assert.equal(cloud.prompts[0].attachments[0].mimeType, "image/png");
+    assert.match(cloud.prompts[0].attachments[0].asset, /^sha256:[0-9a-f]{64}$/);
   } finally {
     await app.close();
   }

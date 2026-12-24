@@ -431,6 +431,19 @@ button:disabled { cursor: default; }
 .tool-images { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 13px 12px 37px; }
 .tool-group-images { display: flex; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--tool-divider); padding: 10px 13px; }
 .tool-group-images .tool-images { display: contents; }
+.tool-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 13px 12px 37px; }
+.tool-group-files { display: flex; flex-wrap: wrap; gap: 6px; border-top: 1px solid var(--tool-divider); padding: 10px 13px; }
+.tool-group-images + .tool-group-files { border-top: 0; padding-top: 0; }
+.tool-group-files .tool-files { display: contents; }
+.tool-file {
+  display: inline-flex; max-width: 100%; align-items: center; gap: 5px;
+  padding: 4px 10px; border: 0.5px solid var(--separator); border-radius: 12px;
+  background: var(--fill); color: var(--text); font-size: 12px; text-decoration: none;
+  overflow: hidden;
+}
+.tool-file:hover { border-color: var(--blue); color: var(--blue); }
+.tool-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-file-size { flex: none; color: var(--secondary); font-size: 11px; }
 .tool-image { padding: 0; border: 0.5px solid var(--separator); border-radius: 8px; overflow: hidden; background: none; cursor: zoom-in; }
 .tool-image img { display: block; max-width: min(100%, 360px); max-height: 240px; object-fit: contain; }
 .image-viewer { padding: 32px; cursor: zoom-out; }
@@ -1261,6 +1274,8 @@ button.grouped-row:hover { background: var(--fill); }
   .tool-glance { padding: 0 12px 9px 35px; }
   .tool-images { padding: 0 12px 10px 35px; }
   .tool-group-images { padding: 9px 12px; }
+  .tool-files { padding: 0 12px 10px 35px; }
+  .tool-group-files { padding: 9px 12px; }
   .tool-body { padding: 2px 12px 11px; }
   .tool-input, .tool-output { font-size: 11px; }
   .tool-action, .tool-note { font-size: 11px; }

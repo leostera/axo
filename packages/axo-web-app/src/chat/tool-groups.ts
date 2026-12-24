@@ -19,6 +19,8 @@ export interface ToolGroupPlace {
   readonly expanded: boolean;
   /** On the first row of a multi-tool block: tools carrying returned images, shown even while collapsed. */
   readonly images?: readonly ToolActivity[];
+  /** On the first row of a multi-tool block: tools carrying saved file downloads, shown even while collapsed. */
+  readonly files?: readonly ToolActivity[];
   /** Toggles a multi-tool block open or closed. */
   readonly toggle?: () => void;
   /** Pins a multi-tool block open (for example when the reader opens an inner tool row). */
@@ -65,6 +67,7 @@ export function toolGroups<T>(rows: readonly Grouped<T>[], options: ToolGroupOpt
     const expanded = count <= 1 ? true : (options.overrides?.get(id) ?? defaultExpanded);
     const title = count > 1 ? toolGroupTitle(tools) : null;
     const groupImages = count > 1 ? tools.filter(tool => tool.images?.length) : [];
+    const groupFiles = count > 1 ? tools.filter(tool => tool.files?.length) : [];
     const onToggle = options.toggle;
     const onPinOpen = options.pinOpen;
     const toggle = count > 1 && onToggle ? () => onToggle(id) : undefined;
@@ -79,6 +82,7 @@ export function toolGroups<T>(rows: readonly Grouped<T>[], options: ToolGroupOpt
         status,
         expanded,
         ...(index === start && groupImages.length ? { images: groupImages } : {}),
+        ...(index === start && groupFiles.length ? { files: groupFiles } : {}),
         ...(toggle ? { toggle } : {}),
         ...(pinOpen ? { pinOpen } : {}),
       };
