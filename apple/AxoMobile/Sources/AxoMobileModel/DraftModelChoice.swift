@@ -56,6 +56,7 @@ public struct DraftModelChoice: Equatable, Sendable {
     case "anthropic": return "Anthropic"
     case "openai", "openai-codex": return "OpenAI"
     case "google", "google-gemini-cli": return "Google"
+    case "cloudflare": return "Cloudflare AI Gateway"
     case "github-copilot": return "GitHub Copilot"
     case "xai": return "xAI"
     default: return base.prefix(1).uppercased() + base.dropFirst()

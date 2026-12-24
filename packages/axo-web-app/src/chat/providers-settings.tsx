@@ -163,11 +163,20 @@ function AddAccount({ provider, client, onSnapshot, onDone, onCancel }: Shared &
   const [label, setLabel] = useState("");
   const [method, setMethod] = useState<"choose" | "apiKey">("choose");
   const [apiKey, setApiKey] = useState("");
+  const [cfAccountId, setCfAccountId] = useState("");
+  const [cfGatewayId, setCfGatewayId] = useState("default");
   const [code, setCode] = useState("");
   const [login, setLogin] = useState<CloudProviderLogin | null>(null);
+  const isCloudflare = provider.id === "cloudflare";
+  const trimmedAccountId = cfAccountId.trim();
+  const trimmedGatewayId = cfGatewayId.trim();
+  const cfValid = !isCloudflare || (
+    (!trimmedAccountId || /^[a-f0-9]{32}$/i.test(trimmedAccountId)) &&
+    (!trimmedGatewayId || /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(trimmedGatewayId))
+  );
   const complete = useRef((snapshot: CloudProvidersSnapshot) => { onSnapshot(snapshot); onDone(); });
-  complete.current = snapshot => { setApiKey(""); setCode(""); onSnapshot(snapshot); onDone(); };
-  const stop = () => { cancel(); setApiKey(""); setCode(""); setLogin(null); onCancel(); };
+  complete.current = snapshot => { setApiKey(""); setCfAccountId(""); setCfGatewayId("default"); setCode(""); onSnapshot(snapshot); onDone(); };
+  const stop = () => { cancel(); setApiKey(""); setCfAccountId(""); setCfGatewayId("default"); setCode(""); setLogin(null); onCancel(); };
   useEffect(() => {
     if (!login) return;
     const controller = new AbortController();
@@ -199,14 +208,26 @@ function AddAccount({ provider, client, onSnapshot, onDone, onCancel }: Shared &
       <label>Account name<input autoFocus maxLength={128} placeholder="Personal, Work…" value={label} disabled={busy} onChange={event => setLabel(event.target.value)} /></label>
       {method === "choose" ? <div className="grouped provider-methods">
         {provider.supportsDeviceLogin || provider.supportsOAuthCodeLogin ? <button className="grouped-row add-row" disabled={busy} onClick={() => void act(signal => client.start(provider.id, signal, label), setLogin)}>{busy ? "Starting…" : provider.supportsDeviceLogin ? "Sign in with device code" : "Sign in with OAuth"}</button> : null}
-        {provider.supportsApiKey ? <button className="grouped-row add-row" disabled={busy} onClick={() => setMethod("apiKey")}>Use API key</button> : null}
+        {provider.supportsApiKey ? <button className="grouped-row add-row" disabled={busy} onClick={() => setMethod("apiKey")}>{isCloudflare ? "Use API token" : "Use API key"}</button> : null}
       </div> : <form className="provider-form" onSubmit={event => {
         event.preventDefault(); const credential = apiKey.trim();
-        if (!credential || /\s/.test(credential)) return;
+        if (!credential || /\s/.test(credential) || !cfValid) return;
         setApiKey("");
-        void act(signal => client.change({ op: "connectApiKey", provider: provider.id, apiKey: credential, ...(label.trim() ? { label: label.trim() } : {}) }, signal), value => complete.current(value));
-      }}><label>API key<input autoFocus type="password" autoComplete="off" autoCapitalize="off" spellCheck={false} required maxLength={8192} disabled={busy} value={apiKey} onChange={event => setApiKey(event.target.value)} /></label>
-        <button className="pill-button primary" disabled={busy || !apiKey.trim() || /\s/.test(apiKey.trim())}>{busy ? "Connecting…" : "Connect"}</button>
+        void act(signal => client.change({
+          op: "connectApiKey",
+          provider: provider.id,
+          apiKey: credential,
+          ...(label.trim() ? { label: label.trim() } : {}),
+          ...(isCloudflare && trimmedAccountId ? { cloudflareAccountId: trimmedAccountId } : {}),
+          ...(isCloudflare && trimmedGatewayId ? { cloudflareGatewayId: trimmedGatewayId } : {}),
+        }, signal), value => complete.current(value));
+      }}><label>{isCloudflare ? "Cloudflare API token" : "API key"}<input autoFocus type="password" autoComplete="off" autoCapitalize="off" spellCheck={false} required maxLength={8192} disabled={busy} value={apiKey} onChange={event => setApiKey(event.target.value)} /></label>
+        {isCloudflare ? <>
+          <label>Account ID<input autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={32} placeholder="32-char hex ID (optional if token has 1 account)" disabled={busy} value={cfAccountId} onChange={event => setCfAccountId(event.target.value)} /></label>
+          <label>Gateway ID<input autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={64} placeholder="default" disabled={busy} value={cfGatewayId} onChange={event => setCfGatewayId(event.target.value)} /></label>
+          <p className="provider-detail">Create a Cloudflare API token with <code>Account → AI Gateway → Run</code> permission. Find your Account ID in the Cloudflare dashboard URL.</p>
+        </> : null}
+        <button className="pill-button primary" disabled={busy || !apiKey.trim() || /\s/.test(apiKey.trim()) || !cfValid}>{busy ? "Connecting…" : "Connect"}</button>
       </form>}
     </div> : <div className="provider-form">
       {login.kind === "deviceCode" ? <>

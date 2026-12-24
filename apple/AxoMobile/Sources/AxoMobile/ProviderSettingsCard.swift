@@ -6,6 +6,8 @@ struct ProviderSettingsCard: View {
   let provider: CloudProvider
   @State private var connection: CloudProviderConnection
   @State private var apiKey = ""
+  @State private var cfAccountId = ""
+  @State private var cfGatewayId = "default"
   @State private var code = ""
   let model: CloudProvidersModel
   @State private var adding = false
@@ -62,8 +64,8 @@ struct ProviderSettingsCard: View {
     .onChange(of: provider.accounts.map(\.accountId)) { _, _ in
       if connection.form == .none { adding = false; label = "" }
     }
-    .onChange(of: connection.form) { _, _ in apiKey = ""; code = ""; copiedCode = false }
-    .onDisappear { apiKey = ""; code = ""; connection.cancel() }
+    .onChange(of: connection.form) { _, _ in apiKey = ""; cfAccountId = ""; cfGatewayId = "default"; code = ""; copiedCode = false }
+    .onDisappear { apiKey = ""; cfAccountId = ""; cfGatewayId = "default"; code = ""; connection.cancel() }
   }
 
   @ViewBuilder private var form: some View {
@@ -81,22 +83,32 @@ struct ProviderSettingsCard: View {
       }.disabled(connection.isBusy)
     }
     if provider.supportsApiKey {
-      Button("Use API key") { connection.showAPIKey() }.disabled(connection.isBusy)
+      Button(provider.id == .cloudflare ? "Use API token" : "Use API key") { connection.showAPIKey() }.disabled(connection.isBusy)
     }
   }
 
   private var apiKeyForm: some View {
     Group {
-      SecureField("API key", text: $apiKey)
+      SecureField(provider.id == .cloudflare ? "Cloudflare API token" : "API key", text: $apiKey)
         .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(connection.isBusy)
         .accessibilityIdentifier("provider-api-key")
+      if provider.id == .cloudflare {
+        TextField("Account ID (32-char hex, optional if 1 account)", text: $cfAccountId)
+          .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(connection.isBusy)
+        TextField("Gateway ID (default)", text: $cfGatewayId)
+          .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(connection.isBusy)
+        Text("Create a Cloudflare API token with Account → AI Gateway → Run permission.")
+          .font(.footnote).foregroundStyle(.secondary)
+      }
       Text("Sent securely to your Axo account. Not saved on this device or added to a chat.")
         .font(.footnote).foregroundStyle(.secondary)
       Button(connection.isBusy ? "Connecting…" : "Connect") {
         let credential = apiKey; apiKey = ""
-        Task { await connection.connectAPIKey(credential, label: label) }
+        let accountId = provider.id == .cloudflare ? cfAccountId : nil
+        let gatewayId = provider.id == .cloudflare ? cfGatewayId : nil
+        Task { await connection.connectAPIKey(credential, label: label, cloudflareAccountId: accountId, cloudflareGatewayId: gatewayId) }
       }.disabled(connection.isBusy || (try? CloudProvidersClient.credential(apiKey, key: true)) == nil)
-      Button("Cancel", role: .cancel) { apiKey = ""; connection.cancel() }
+      Button("Cancel", role: .cancel) { apiKey = ""; cfAccountId = ""; cfGatewayId = "default"; connection.cancel() }
     }
   }
 

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   cloudProviderRequestSchema, defaultCloudModelSchema, cloudProviderIdSchema,
+  cloudflareAccountIdSchema, cloudflareGatewayIdSchema,
   cloudDefaultSelectionSchema, cloudFallbackPolicySchema, cloudProviderTargetSchema, cloudProviderTargetKey,
   cloudProviderCooldownSchema, cloudAccountDefaultModelSchema, cloudProviderAccountSchema,
   type CloudProviderAccount, type CloudProviderTarget, type CloudDefaultSelection, type CloudFallbackPolicy, type CloudProviderCooldown,
@@ -28,6 +29,8 @@ const CATALOG_TTL_MS = 5 * 60_000;
 export const CATALOG_TIMEOUT_MS = 8_000;
 const RESOLVE_TIMEOUT_MS = 15_000;
 const MAX_MODELS = 2048;
+const MAX_CLOUDFLARE_CATALOG_MODELS = 512;
+const MAX_RAW_CATALOG_ITEMS = 8192;
 type CloudModel = CloudProvidersSnapshot["providers"][number]["models"][number];
 type CatalogConnection = { resolved: ResolvedCloudProvider; row: Row; identity: string };
 type CatalogResult = { models: CloudModel[]; connection: CatalogConnection; diagnostic: string | null };
@@ -43,12 +46,75 @@ const modelId = z.string().trim().min(1).max(256).regex(/^[\w./:@+-]+$/);
 const modelLabel = z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/);
 const persistedCatalogSchema = z.array(z.object({ id: modelId, label: modelLabel }).strict()).min(1).max(MAX_MODELS);
 const catalogEnvelope = z.object({
-  data: z.array(z.unknown()).max(MAX_MODELS).optional(), models: z.array(z.unknown()).max(MAX_MODELS).optional(),
+  data: z.array(z.unknown()).max(MAX_RAW_CATALOG_ITEMS).optional(), models: z.array(z.unknown()).max(MAX_MODELS).optional(),
   has_more: z.boolean().optional(), last_id: z.string().max(1024).optional(), nextPageToken: z.string().max(1024).optional(),
 });
 const apiModel = z.object({ id: modelId, display_name: modelLabel.optional(), name: modelLabel.optional() });
 const codexModel = z.object({ slug: modelId, display_name: modelLabel.optional() });
 const geminiModel = z.object({ name: modelId, displayName: modelLabel.optional(), supportedGenerationMethods: z.array(z.string().max(128)).max(32) });
+
+const CLOUDFLARE_CHAT_PREFIX_RANK = new Map<string, number>([
+  ["anthropic", 0],
+  ["openai", 1],
+  ["google-ai-studio", 2],
+  ["workers-ai", 3],
+  ["grok", 4],
+  ["xai", 5],
+  ["deepseek", 6],
+  ["mistral", 7],
+  ["groq", 8],
+  ["aws-bedrock", 9],
+  ["google-vertex-ai", 10],
+  ["azure-openai", 11],
+  ["cohere", 12],
+  ["cerebras", 13],
+  ["fireworks", 14],
+  ["moonshot", 15],
+  ["perplexity-ai", 16],
+  ["openrouter", 17],
+]);
+const CLOUDFLARE_NON_CHAT_RE = /(?:^|\/|-)(?:flux|seedance|seedream|lyria|imagine|rmbg|upscale|vectorize|tts|whisper|scribe|embed|embedding|rerank|moderation|prompt-guard|video|image|audio|music|search|neurons)(?:$|\/|-|_|\.)|:(?:batch|tee)$/i;
+
+function filterCloudflareCatalogModels(items: CloudModel[]): CloudModel[] {
+  const deduped = new Map<string, { model: CloudModel; rank: number; order: number }>();
+  for (let i = 0; i < items.length; i++) {
+    const model = items[i]!;
+    const id = model.id;
+    const parts = id.split("/");
+    const prefix = parts[0] ?? "";
+    const rank = CLOUDFLARE_CHAT_PREFIX_RANK.get(prefix);
+    if (rank === undefined) continue;
+    // Drop malformed double-prefixed aliases (e.g. anthropic/anthropic/...) and non-chat endpoints.
+    if (parts.length >= 3 && parts[0] === parts[1]) continue;
+    if (prefix === "workers-ai" && !id.startsWith("workers-ai/@cf/")) continue;
+    if (CLOUDFLARE_NON_CHAT_RE.test(id)) continue;
+    if (!deduped.has(id)) deduped.set(id, { model, rank, order: i });
+  }
+  return [...deduped.values()]
+    .sort((a, b) => a.rank - b.rank || a.order - b.order)
+    .slice(0, MAX_CLOUDFLARE_CATALOG_MODELS)
+    .map(entry => entry.model);
+}
+
+async function discoverCloudflareAccountId(apiKey: string, fetcher: typeof fetch): Promise<string | null> {
+  try {
+    const response = await fetcher("https://api.cloudflare.com/client/v4/accounts?per_page=2", {
+      headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    const payload = await response.json() as { success?: boolean; result?: Array<{ id?: unknown }> };
+    if (!payload?.success || !Array.isArray(payload.result) || payload.result.length !== 1) return null;
+    const parsed = cloudflareAccountIdSchema.safeParse(payload.result[0]?.id);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
 
 async function catalogDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
@@ -67,7 +133,7 @@ async function catalogDeadline<T>(work: Promise<T>, signal: AbortSignal): Promis
 function parseCatalogModels(resolved: ResolvedCloudProvider, body: z.infer<typeof catalogEnvelope>): CloudModel[] {
   const values = resolved.provider === "google" || resolved.credential.kind === "openai" ? body.models : body.data;
   if (!values) throw new CatalogError("Invalid model catalog", "invalid catalog", false);
-  return values.flatMap((value): CloudModel[] => {
+  const parsedModels = values.flatMap((value): CloudModel[] => {
     if (resolved.provider === "google") {
       const parsed = geminiModel.safeParse(value);
       if (!parsed.success || !parsed.data.supportedGenerationMethods.includes("generateContent")) return [];
@@ -81,6 +147,7 @@ function parseCatalogModels(resolved: ResolvedCloudProvider, body: z.infer<typeo
     const parsed = apiModel.safeParse(value);
     return parsed.success ? [{ id: parsed.data.id, label: parsed.data.display_name ?? parsed.data.name ?? parsed.data.id }] : [];
   });
+  return resolved.provider === "cloudflare" ? filterCloudflareCatalogModels(parsedModels) : parsedModels;
 }
 
 function catalogRequest(resolved: ResolvedCloudProvider): { url: URL; headers: Record<string, string> } {
@@ -91,6 +158,11 @@ function catalogRequest(resolved: ResolvedCloudProvider): { url: URL; headers: R
     headers.originator = "axo";
     if (credential.chatgptAccountId) headers["chatgpt-account-id"] = credential.chatgptAccountId;
     return { url: new URL("https://chatgpt.com/backend-api/codex/models?client_version=1.0.0"), headers };
+  }
+  if (provider === "cloudflare") {
+    if (credential.kind !== "apiKey") throw new CloudProviderRefused("Cloudflare AI Gateway needs an API token");
+    headers["cf-aig-authorization"] = `Bearer ${credential.apiKey}`;
+    return { url: new URL(`${resolved.baseUrl}/compat/models`), headers };
   }
   if (provider === "google") {
     if (credential.kind !== "apiKey") throw new CloudProviderRefused("Gemini needs an API key");
@@ -104,7 +176,12 @@ function catalogRequest(resolved: ResolvedCloudProvider): { url: URL; headers: R
 }
 const secret = z.string().min(1).max(32_768);
 const credentialSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("apiKey"), apiKey: secret }),
+  z.object({
+    kind: z.literal("apiKey"),
+    apiKey: secret,
+    cloudflareAccountId: cloudflareAccountIdSchema.optional(),
+    cloudflareGatewayId: cloudflareGatewayIdSchema.optional(),
+  }),
   z.object({ kind: z.literal("openai"), accessToken: secret, refreshToken: secret, expiresAt: z.number().nullable(), email: z.string().nullable(), chatgptAccountId: z.string().nullable(), plan: z.string().nullable() }),
   z.object({ kind: z.enum(["anthropic", "xai"]), accessToken: secret, refreshToken: secret, expiresAt: z.number(), accountLabel: z.string().optional() }),
 ]);
@@ -125,6 +202,7 @@ const CATALOG = [
   { id: "openai", label: "OpenAI (ChatGPT)", models: ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2"], baseUrl: "https://api.openai.com/v1" },
   { id: "xai", label: "Grok (xAI)", models: ["grok-4", "grok-3", "grok-3-mini"], baseUrl: "https://api.x.ai/v1" },
   { id: "google", label: "Google (Gemini)", models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"], baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+  { id: "cloudflare", label: "Cloudflare AI Gateway", models: ["anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6", "openai/gpt-5.4", "workers-ai/@cf/openai/gpt-oss-120b"], baseUrl: "https://gateway.ai.cloudflare.com" },
 ] as const;
 
 /** The store needs sealed storage, not the account-auth implementation that owns its keys. */
@@ -724,6 +802,19 @@ export class CloudProviders {
       case "pollLogin": return this.pollLogin(request.provider, request.flowId);
       case "completeLogin": await this.completeLogin(request.provider, request.flowId, request.code); break;
       case "connectApiKey": {
+        if (request.provider !== "cloudflare" && (request.cloudflareAccountId !== undefined || request.cloudflareGatewayId !== undefined)) {
+          throw new CloudProviderRefused("Cloudflare account and gateway IDs apply only to Cloudflare AI Gateway");
+        }
+        if (request.provider === "cloudflare") {
+          const cloudflareAccountId = request.cloudflareAccountId ?? await discoverCloudflareAccountId(request.apiKey, this.deps.fetcher);
+          if (!cloudflareAccountId) {
+            throw new CloudProviderRefused("Enter your Cloudflare Account ID (32-character hex ID from the Cloudflare dashboard).");
+          }
+          const cloudflareGatewayId = request.cloudflareGatewayId ?? "default";
+          const row = this.createRow(request.provider, request.label, "apiKey");
+          await this.save(row, { kind: "apiKey", apiKey: request.apiKey, cloudflareAccountId, cloudflareGatewayId });
+          break;
+        }
         const row = this.createRow(request.provider, request.label, "apiKey");
         await this.save(row, { kind: "apiKey", apiKey: request.apiKey });
         break;
@@ -827,6 +918,7 @@ export class CloudProviders {
 
   private async startLogin(provider: CloudProviderId, label?: string): Promise<CloudProviderLogin> {
     if (provider === "google") throw new CloudProviderRefused("Gemini sign-in is not available here. Use a Google AI Studio API key.");
+    if (provider === "cloudflare") throw new CloudProviderRefused("Cloudflare OAuth sign-in is not available here. Use a Cloudflare API token.");
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE expires_at <= ?", this.now());
     if (this.deps.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM cloud_provider_flows").one().n >= 8) throw new CloudProviderRefused("Too many sign-ins are waiting. Finish one or wait for it to expire.");
     const row = this.createRow(provider, label, provider === "anthropic" ? "oauthCode" : "deviceCode");
@@ -952,6 +1044,15 @@ export class CloudProviders {
       if (!refreshed || !current?.active || current.generation !== row.generation || current.sealed !== refreshed.sealed) return null;
       credential = refreshed.credential;
     }
+    if (row.provider === "cloudflare") {
+      if (credential.kind !== "apiKey" || !credential.cloudflareAccountId || !credential.cloudflareGatewayId) return null;
+      return {
+        provider: row.provider,
+        accountId: row.id,
+        credential: { kind: "apiKey", apiKey: credential.apiKey },
+        baseUrl: `https://gateway.ai.cloudflare.com/v1/${credential.cloudflareAccountId}/${credential.cloudflareGatewayId}`,
+      };
+    }
     return { provider: row.provider, accountId: row.id, credential,
       baseUrl: credential.kind === "openai" ? "https://chatgpt.com/backend-api/codex/responses" : this.definition(row.provider).baseUrl };
   }
@@ -1030,12 +1131,13 @@ export class CloudProviders {
       const reader = response.body.getReader();
       let text = "", bytes = 0;
       const decoder = new TextDecoder();
+      const maxBytes = resolved.provider === "cloudflare" ? 2_097_152 : 1_048_576;
       try {
         for (;;) {
           const chunk = await catalogDeadline(reader.read(), signal);
           if (chunk.done) break;
           bytes += chunk.value.byteLength;
-          if (bytes > 1_048_576) throw new CatalogError("Model catalog too large", "invalid catalog", false);
+          if (bytes > maxBytes) throw new CatalogError("Model catalog too large", "invalid catalog", false);
           text += decoder.decode(chunk.value, { stream: true });
         }
         text += decoder.decode();
@@ -1049,6 +1151,9 @@ export class CloudProviders {
         body = catalogEnvelope.parse(JSON.parse(text));
       } catch {
         throw new CatalogError("Invalid model catalog", "invalid catalog", false);
+      }
+      if (resolved.provider !== "cloudflare" && (body.data?.length ?? 0) > MAX_MODELS) {
+        throw new CatalogError("Model catalog too large", "invalid catalog", false);
       }
       for (const model of parseCatalogModels(resolved, body)) {
         models.set(model.id, models.get(model.id) ?? model);
@@ -1084,6 +1189,10 @@ export class CloudProviders {
       url = "https://api.anthropic.com/api/oauth/profile";
       headers.Authorization = `Bearer ${credential.accessToken}`;
       headers["anthropic-beta"] = "oauth-2025-04-20";
+    } else if (id === "cloudflare") {
+      if (credential.kind !== "apiKey") throw new CloudProviderRefused("Cloudflare AI Gateway needs an API token");
+      url = `${resolved.baseUrl}/compat/models`;
+      headers["cf-aig-authorization"] = `Bearer ${credential.apiKey}`;
     } else if (id === "google") {
       if (credential.kind !== "apiKey") throw new CloudProviderRefused("Gemini needs an API key");
       url = "https://generativelanguage.googleapis.com/v1beta/models";

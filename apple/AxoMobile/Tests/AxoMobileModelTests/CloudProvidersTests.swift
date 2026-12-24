@@ -156,7 +156,7 @@ final class CloudProvidersStateTests: XCTestCase {
     await waitFor { received != nil }
     XCTAssertEqual(connection.form, .none)
     XCTAssertFalse(connection.isBusy)
-    XCTAssertEqual(received?.providers.count, 4)
+    XCTAssertEqual(received?.providers.count, 5)
     connection.cancel()
     await pause.releaseAll()
   }
@@ -253,7 +253,7 @@ final class CloudProvidersStateTests: XCTestCase {
     let service = ProviderService()
     let model = CloudProvidersModel(service: service)
     await model.refresh()
-    XCTAssertEqual(model.snapshot?.providers.count, 4)
+    XCTAssertEqual(model.snapshot?.providers.count, 5)
     let connection = CloudProviderConnection(provider: .openai, service: service, onSnapshot: { model.adopt($0) })
     await connection.test(accountId: providerAccountID)
     XCTAssertEqual(connection.notice, "Connection works.")
@@ -342,7 +342,7 @@ private actor ProviderService: CloudProvidersService {
     return pollCount == 1 ? .pending(intervalMs: 3456) : .connected
   }
   func complete(provider: CloudProviderID, flowId: UUID, code: String) async throws -> CloudProvidersSnapshot { lastCode = code; return try await get() }
-  func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String?) async throws -> CloudProvidersSnapshot { try await get() }
+  func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String?, cloudflareAccountId: String?, cloudflareGatewayId: String?) async throws -> CloudProvidersSnapshot { try await get() }
   func disconnect(provider: CloudProviderID, accountId: UUID) async throws -> CloudProvidersSnapshot { try await get() }
   func test(provider: CloudProviderID, accountId: UUID) async throws {}
   func rename(provider: CloudProviderID, accountId: UUID, label: String) async throws -> CloudProvidersSnapshot { try await get() }
@@ -355,4 +355,4 @@ private actor ProviderService: CloudProvidersService {
 private let providerAccountID = UUID(uuidString: "12345678-1234-4234-8234-123456789abc")!
 private let providerDeviceJSON = #"{"kind":"deviceCode","flowId":"00000000-0000-4000-8000-000000000001","userCode":"ABCD-EFGH","verificationUrl":"https://example.test/device","expiresAt":60000,"intervalMs":1000}"#
 private let providerOAuthJSON = #"{"kind":"oauthCode","flowId":"00000000-0000-4000-8000-000000000002","authorizeUrl":"https://example.test/authorize?code_challenge=server-owned","expiresAt":60000}"#
-private let providerSnapshotJSON = #"{"providers":[{"id":"anthropic","label":"Anthropic","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":true,"supportsApiKey":true,"models":[{"id":"claude-test","label":"Claude"}]},{"id":"openai","label":"OpenAI","connected":true,"authKind":"appOAuth","accountLabel":"person@example.test","supportsDeviceLogin":true,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[{"id":"gpt-test","label":"GPT"}]},{"id":"xai","label":"xAI","connected":false,"supportsDeviceLogin":true,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]},{"id":"google","label":"Google","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]}],"defaultModel":null}"#
+private let providerSnapshotJSON = #"{"providers":[{"id":"anthropic","label":"Anthropic","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":true,"supportsApiKey":true,"models":[{"id":"claude-test","label":"Claude"}]},{"id":"openai","label":"OpenAI","connected":true,"authKind":"appOAuth","accountLabel":"person@example.test","supportsDeviceLogin":true,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[{"id":"gpt-test","label":"GPT"}]},{"id":"xai","label":"xAI","connected":false,"supportsDeviceLogin":true,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]},{"id":"google","label":"Google","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]},{"id":"cloudflare","label":"Cloudflare AI Gateway","connected":false,"supportsDeviceLogin":false,"supportsOAuthCodeLogin":false,"supportsApiKey":true,"models":[]}],"defaultModel":null}"#

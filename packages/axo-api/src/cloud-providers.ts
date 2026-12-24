@@ -1,8 +1,10 @@
 import { z } from "zod";
 
 /** Account-owned cloud credentials. Public values deliberately contain no secrets. */
-export const cloudProviderIdSchema = z.enum(["openai", "anthropic", "xai", "google"]);
+export const cloudProviderIdSchema = z.enum(["openai", "anthropic", "xai", "google", "cloudflare"]);
 export type CloudProviderId = z.infer<typeof cloudProviderIdSchema>;
+export const cloudflareAccountIdSchema = z.string().trim().regex(/^[a-f0-9]{32}$/i).transform(v => v.toLowerCase());
+export const cloudflareGatewayIdSchema = z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/);
 export const cloudThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
 export const defaultCloudModelSchema = z.object({
   provider: cloudProviderIdSchema,
@@ -102,7 +104,14 @@ export const cloudProviderRequestSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("startLogin"), provider: cloudProviderIdSchema, label: cloudAccountLabelSchema.optional() }).strict(),
   z.object({ op: z.literal("pollLogin"), provider: cloudProviderIdSchema, flowId: z.uuid() }).strict(),
   z.object({ op: z.literal("completeLogin"), provider: cloudProviderIdSchema, flowId: z.uuid(), code: z.string().trim().min(1).max(8192) }).strict(),
-  z.object({ op: z.literal("connectApiKey"), provider: cloudProviderIdSchema, apiKey: z.string().trim().min(1).max(8192).regex(/^\S+$/), label: cloudAccountLabelSchema.optional() }).strict(),
+  z.object({
+    op: z.literal("connectApiKey"),
+    provider: cloudProviderIdSchema,
+    apiKey: z.string().trim().min(1).max(8192).regex(/^\S+$/),
+    label: cloudAccountLabelSchema.optional(),
+    cloudflareAccountId: cloudflareAccountIdSchema.optional(),
+    cloudflareGatewayId: cloudflareGatewayIdSchema.optional(),
+  }).strict(),
   // Missing accountId is a temporary adapter for old deployed clients; the store only accepts an unambiguous account.
   z.object({ op: z.literal("disconnect"), provider: cloudProviderIdSchema, accountId: z.uuid().optional() }).strict(),
   z.object({ op: z.literal("test"), provider: cloudProviderIdSchema, accountId: z.uuid().optional() }).strict(),

@@ -6,7 +6,7 @@ public protocol CloudProvidersService: Sendable {
   func start(provider: CloudProviderID, label: String?) async throws -> CloudProviderLogin
   func poll(provider: CloudProviderID, flowId: UUID) async throws -> CloudProviderPoll
   func complete(provider: CloudProviderID, flowId: UUID, code: String) async throws -> CloudProvidersSnapshot
-  func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String?) async throws -> CloudProvidersSnapshot
+  func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String?, cloudflareAccountId: String?, cloudflareGatewayId: String?) async throws -> CloudProvidersSnapshot
   func disconnect(provider: CloudProviderID, accountId: UUID) async throws -> CloudProvidersSnapshot
   func test(provider: CloudProviderID, accountId: UUID) async throws
   func rename(provider: CloudProviderID, accountId: UUID, label: String) async throws -> CloudProvidersSnapshot
@@ -39,9 +39,15 @@ public struct CloudProvidersClient: CloudProvidersService, Sendable {
     let code = try Self.credential(code, key: false)
     return try await request(Body(op: "completeLogin", provider: provider, flowId: flowId, code: code))
   }
-  public func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String? = nil) async throws -> CloudProvidersSnapshot {
+  public func connectAPIKey(provider: CloudProviderID, apiKey: String, label: String? = nil, cloudflareAccountId: String? = nil, cloudflareGatewayId: String? = nil) async throws -> CloudProvidersSnapshot {
     let key = try Self.credential(apiKey, key: true)
-    return try await request(Body(op: "connectApiKey", provider: provider, label: Self.optionalLabel(label), apiKey: key))
+    let accountId = cloudflareAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let gatewayId = cloudflareGatewayId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return try await request(Body(
+      op: "connectApiKey", provider: provider, label: Self.optionalLabel(label), apiKey: key,
+      cloudflareAccountId: accountId?.isEmpty == false ? accountId : nil,
+      cloudflareGatewayId: gatewayId?.isEmpty == false ? gatewayId : nil
+    ))
   }
   public func disconnect(provider: CloudProviderID, accountId: UUID) async throws -> CloudProvidersSnapshot {
     try await request(Body(op: "disconnect", provider: provider, accountId: accountId))
@@ -96,13 +102,15 @@ public struct CloudProvidersClient: CloudProvidersService, Sendable {
     var flowId: UUID? = nil
     var code: String? = nil
     var apiKey: String? = nil
+    var cloudflareAccountId: String? = nil
+    var cloudflareGatewayId: String? = nil
     var model: String? = nil
     var thinking: CloudThinking? = nil
     var defaultSelection: CloudDefaultSelection? = nil
     var fallbackPolicy: CloudFallbackPolicy? = nil
     var target: CloudProviderTarget? = nil
     private enum CodingKeys: String, CodingKey {
-      case op, provider, accountId, label, flowId, code, apiKey, model, thinking, defaultSelection, fallbackPolicy, target
+      case op, provider, accountId, label, flowId, code, apiKey, cloudflareAccountId, cloudflareGatewayId, model, thinking, defaultSelection, fallbackPolicy, target
     }
     func encode(to encoder: any Encoder) throws {
       var c = encoder.container(keyedBy: CodingKeys.self)
@@ -113,6 +121,8 @@ public struct CloudProvidersClient: CloudProvidersService, Sendable {
       try c.encodeIfPresent(flowId?.uuidString.lowercased(), forKey: .flowId)
       try c.encodeIfPresent(code, forKey: .code)
       try c.encodeIfPresent(apiKey, forKey: .apiKey)
+      try c.encodeIfPresent(cloudflareAccountId, forKey: .cloudflareAccountId)
+      try c.encodeIfPresent(cloudflareGatewayId, forKey: .cloudflareGatewayId)
       try c.encodeIfPresent(thinking, forKey: .thinking)
       try c.encodeIfPresent(fallbackPolicy, forKey: .fallbackPolicy)
       try c.encodeIfPresent(target, forKey: .target)

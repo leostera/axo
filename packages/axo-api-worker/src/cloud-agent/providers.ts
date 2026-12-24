@@ -4,6 +4,7 @@ import { anthropicAdapter } from "./providers/anthropic";
 import { openaiAdapter } from "./providers/openai";
 import { xaiAdapter } from "./providers/xai";
 import { googleAdapter } from "./providers/google";
+import { cloudflareAdapter } from "./providers/cloudflare";
 import { abortable, readSSE, ProviderStreamError, providerErrorStatus } from "./providers/transport";
 
 /** Classify only known machine codes. Never reflect upstream messages, prompts or credentials. */
@@ -49,7 +50,7 @@ export async function streamCloudCompletion(input: CloudCompletionInput): Promis
   const emit = () => input.onDelta(structuredClone(message));
   try {
     input.signal.throwIfAborted();
-    const factory = { anthropic: anthropicAdapter, openai: openaiAdapter, xai: xaiAdapter, google: googleAdapter }[input.resolved.provider];
+    const factory = { anthropic: anthropicAdapter, openai: openaiAdapter, xai: xaiAdapter, google: googleAdapter, cloudflare: cloudflareAdapter }[input.resolved.provider];
     const adapter = factory(input, message);
     const response = await abortable((input.fetcher ?? fetch)(adapter.url, {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...adapter.headers },

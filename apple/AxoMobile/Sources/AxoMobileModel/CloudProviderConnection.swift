@@ -46,9 +46,9 @@ public final class CloudProviderConnection {
   public func start(label: String? = nil) async {
     await act { [service, provider] in .login(try await service.start(provider: provider, label: label)) }
   }
-  public func connectAPIKey(_ apiKey: String, label: String? = nil) async {
+  public func connectAPIKey(_ apiKey: String, label: String? = nil, cloudflareAccountId: String? = nil, cloudflareGatewayId: String? = nil) async {
     await act { [service, provider] in
-      .snapshot(try await service.connectAPIKey(provider: provider, apiKey: apiKey, label: label))
+      .snapshot(try await service.connectAPIKey(provider: provider, apiKey: apiKey, label: label, cloudflareAccountId: cloudflareAccountId, cloudflareGatewayId: cloudflareGatewayId))
     }
   }
   public func complete(code: String) async {

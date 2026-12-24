@@ -50,7 +50,7 @@ export class CloudProvidersClient {
   }
 }
 
-export const cloudProviderOrder = ["anthropic", "openai", "xai", "google"] as const;
+export const cloudProviderOrder = ["anthropic", "openai", "xai", "google", "cloudflare"] as const;
 export const cloudThinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 
 /** Only connected providers can be a new default; custom IDs follow the account API's grammar. */
@@ -83,7 +83,7 @@ export function orderedCloudModels(models: readonly PiModel[]): PiModel[] {
 
 export function cloudProviderName(identity: string): string {
   const provider = identity.split(":")[0];
-  return ({ anthropic: "Anthropic", openai: "OpenAI", xai: "xAI", google: "Google", "axo-auto": "Auto" } as Record<string, string>)[provider] ?? identity;
+  return ({ anthropic: "Anthropic", openai: "OpenAI", xai: "xAI", google: "Google", cloudflare: "Cloudflare AI Gateway", "axo-auto": "Auto" } as Record<string, string>)[provider] ?? identity;
 }
 
 export function providerError(error: unknown): string {

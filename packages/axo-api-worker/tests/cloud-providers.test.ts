@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cloudProvidersSnapshotSchema, type CloudProviderLogin, type CloudProvidersSnapshot } from "@axo/protocol";
 import { pollDeviceCode, requestDeviceCode } from "@axo/apps";
-import { CATALOG_TIMEOUT_MS, CloudProviders } from "../src/cloud-providers";
+import { CATALOG_TIMEOUT_MS, CloudProviderRefused, CloudProviders } from "../src/cloud-providers";
 import { Keyring } from "../src/auth/keys";
 import { FakeOpenAI } from "./fake-openai";
 import { sqlStorage } from "./sql-storage";
@@ -41,13 +41,16 @@ const json = (body: unknown, status = 200) => Response.json(body, { status });
 test("catalog has truthful login capabilities and no credentials", async () => {
   const f = fixture();
   const snapshot = cloudProvidersSnapshotSchema.parse(await f.providers.snapshot());
-  assert.equal(snapshot.providers.length, 4);
+  assert.equal(snapshot.providers.length, 5);
   assert.equal(snapshot.defaultModel, null);
   assert.ok(snapshot.providers.every(p => !p.connected && p.supportsApiKey));
   assert.equal(entry(snapshot, "xai").supportsDeviceLogin, true);
   assert.equal(entry(snapshot, "anthropic").supportsOAuthCodeLogin, true);
   assert.equal(entry(snapshot, "google").supportsOAuthCodeLogin, false);
+  assert.equal(entry(snapshot, "cloudflare").supportsDeviceLogin, false);
+  assert.equal(entry(snapshot, "cloudflare").supportsOAuthCodeLogin, false);
   await assert.rejects(f.providers.request({ op: "startLogin", provider: "google" }), /API key/);
+  await assert.rejects(f.providers.request({ op: "startLogin", provider: "cloudflare" }), /API token/);
 });
 
 test("API key persists encrypted, is redacted, resolves internally and tests without putting secrets in URLs", async () => {
@@ -598,6 +601,7 @@ test("all four stalled providers run in parallel under one bounded deadline, inc
   const f = fixture({ catalogTimeoutMs: 250 });
   f.handle(async request => json(request.url.includes("googleapis") ? { models: [] } : { data: [] }));
   for (const provider of ["openai", "anthropic", "xai", "google"] as const) await f.providers.request({ op: "connectApiKey", provider, apiKey: "deadline-key" });
+  await f.providers.request({ op: "connectApiKey", provider: "cloudflare", apiKey: "deadline-key", cloudflareAccountId: "0f436d2aabf1f872be90b8dd9d5715e6" });
   f.tick(300_000);
   const started: Request[] = [];
   f.handle(async request => { started.push(request); return new Promise<Response>(() => {}); });
@@ -606,7 +610,7 @@ test("all four stalled providers run in parallel under one bounded deadline, inc
   try {
     const pending = f.providers.snapshot();
     await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(started.length, 4, "one slow provider must not serialize the other requests");
+    assert.equal(started.length, 5, "one slow provider must not serialize the other requests");
     const snapshot = await pending;
     assert.ok(Date.now() - start < 750, "total catalog wait is bounded, not 4 x timeout");
     assert.ok(snapshot.providers.every(p => p.connected && p.models.length === 0));
@@ -777,4 +781,85 @@ test("a saved provider disconnected during another provider's final async valida
   const result = entry(await pending, "xai");
   assert.equal(result.connected, false);
   assert.deepEqual(result.models, []);
+});
+
+test("Cloudflare AI Gateway connects with API token, auto-discovers single account, filters compat catalog, and tests via cf-aig-authorization", async () => {
+  const f = fixture();
+  const cfAccount = "0f436d2aabf1f872be90b8dd9d5715e6";
+  const token = "cf-work-secret-token-9876";
+  f.handle(async request => {
+    const url = new URL(request.url);
+    if (url.hostname === "api.cloudflare.com" && url.pathname === "/client/v4/accounts") {
+      assert.equal(request.headers.get("Authorization"), `Bearer ${token}`);
+      return json({ success: true, result: [{ id: cfAccount.toUpperCase() }] });
+    }
+    if (url.hostname === "gateway.ai.cloudflare.com" && url.pathname === `/v1/${cfAccount}/default/compat/models`) {
+      assert.equal(request.headers.get("cf-aig-authorization"), `Bearer ${token}`);
+      assert.equal(request.headers.get("Authorization"), null);
+      return json({
+        object: "list",
+        data: [
+          { id: "workers-ai/neurons" },
+          { id: "workers-ai/@cf/openai/gpt-oss-120b" },
+          { id: "anthropic/anthropic/claude-opus-4-6" },
+          { id: "anthropic/claude-opus-4-6:batch" },
+          { id: "anthropic/claude-opus-4-6" },
+          { id: "openai/gpt-5.4" },
+          { id: "black-forest-labs/flux-3.1-image" },
+        ],
+      });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  // Non-cloudflare provider rejects Cloudflare-specific IDs.
+  await assert.rejects(
+    () => f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "openai-key", cloudflareAccountId: cfAccount }),
+    CloudProviderRefused,
+  );
+  // startLogin is not supported for Cloudflare yet.
+  await assert.rejects(() => f.providers.request({ op: "startLogin", provider: "cloudflare" }), CloudProviderRefused);
+
+  // Auto-discovers single account and defaults gateway to "default".
+  const snap = await f.providers.request({ op: "connectApiKey", provider: "cloudflare", label: "Work CF", apiKey: token }) as CloudProvidersSnapshot;
+  assert.equal(JSON.stringify(snap).includes(token), false);
+  const cf = entry(snap, "cloudflare");
+  assert.equal(cf.connected, true);
+  assert.equal(cf.accounts.length, 1);
+  assert.equal(cf.accounts[0]!.label, "Work CF");
+  assert.equal(cf.accounts[0]!.baseUrl, `https://gateway.ai.cloudflare.com/v1/${cfAccount}/default`);
+  assert.deepEqual(cf.accounts[0]!.models.map(m => m.id), [
+    "anthropic/claude-opus-4-6",
+    "openai/gpt-5.4",
+    "workers-ai/@cf/openai/gpt-oss-120b",
+  ]);
+
+  // Resolved provider passes exact gateway baseUrl and apiKey.
+  const resolved = await f.providers.resolve("cloudflare", cf.accounts[0]!.accountId);
+  assert.deepEqual(resolved, {
+    provider: "cloudflare",
+    accountId: cf.accounts[0]!.accountId,
+    baseUrl: `https://gateway.ai.cloudflare.com/v1/${cfAccount}/default`,
+    credential: { kind: "apiKey", apiKey: token },
+  });
+
+  // Test endpoint uses cf-aig-authorization against /compat/models.
+  assert.deepEqual(await f.providers.request({ op: "test", provider: "cloudflare", accountId: cf.accounts[0]!.accountId }), { ok: true });
+
+  // Explicit account ID + custom gateway ID works without calling /client/v4/accounts.
+  const customAccount = "11111111111111111111111111111111";
+  f.handle(async request => {
+    assert.equal(new URL(request.url).pathname, `/v1/${customAccount}/prod-gw/compat/models`);
+    return json({ object: "list", data: [{ id: "anthropic/claude-sonnet-4-6" }] });
+  });
+  const snap2 = await f.providers.request({
+    op: "connectApiKey",
+    provider: "cloudflare",
+    label: "Explicit CF",
+    apiKey: "cf-explicit-token",
+    cloudflareAccountId: customAccount,
+    cloudflareGatewayId: "prod-gw",
+  }) as CloudProvidersSnapshot;
+  assert.equal(entry(snap2, "cloudflare").accounts.length, 2);
+  assert.equal(entry(snap2, "cloudflare").accounts[1]!.baseUrl, `https://gateway.ai.cloudflare.com/v1/${customAccount}/prod-gw`);
 });

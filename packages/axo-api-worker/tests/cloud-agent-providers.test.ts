@@ -638,6 +638,68 @@ test("Gemini 4 uses thinkingLevel and clamps minimal to low", async () => {
   assert.deepEqual(f.requests[0]!.body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "low" });
 });
 
+test("Cloudflare AI Gateway routes Anthropic, OpenAI, and unified compat models with cf-aig-authorization", async () => {
+  const cfBase = "https://gateway.ai.cloudflare.com/v1/0f436d2aabf1f872be90b8dd9d5715e6/work-gw";
+  const cfVariant = {
+    name: "cloudflare-ai-gateway",
+    resolved: {
+      provider: "cloudflare" as const,
+      accountId: "cf-account",
+      baseUrl: cfBase,
+      credential: { kind: "apiKey" as const, apiKey: "cf-secret-token" },
+    },
+    model: "anthropic/claude-opus-4-6",
+  };
+
+  // Anthropic passthrough strips prefix, uses /anthropic/v1/messages, swaps auth to cf-aig-authorization, preserves thinking replay.
+  const claude = fixture(cfVariant, minimal("anthropic"));
+  claude.input.thinking = "high";
+  claude.input.messages = [
+    { role: "user", content: "First" },
+    {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "prior", thinkingSignature: "sig_cf_1" }, { type: "text", text: "Done" }],
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "stop",
+      provider: "cloudflare",
+      accountId: "cf-account",
+      model: "anthropic/claude-opus-4-6",
+      timestamp: 1,
+    },
+    { role: "user", content: "Second" },
+  ];
+  const claudeResult = await claude.run();
+  assert.equal(claudeResult.stopReason, "stop", claudeResult.errorMessage);
+  assert.equal(claudeResult.model, "anthropic/claude-opus-4-6");
+  assert.equal(claude.requests[0]!.url, `${cfBase}/anthropic/v1/messages`);
+  assert.equal(claude.requests[0]!.headers.get("cf-aig-authorization"), "Bearer cf-secret-token");
+  assert.equal(claude.requests[0]!.headers.get("x-api-key"), null);
+  assert.equal(claude.requests[0]!.headers.get("authorization"), null);
+  assert.equal(claude.requests[0]!.body.model, "claude-opus-4-6");
+  assert.deepEqual(claude.requests[0]!.body.thinking, { type: "adaptive", display: "summarized" });
+  assert.equal(claude.requests[0]!.body.messages[1].content[0].signature, "sig_cf_1");
+
+  // OpenAI passthrough strips prefix, uses /openai/responses, swaps auth to cf-aig-authorization.
+  const openai = fixture({ ...cfVariant, model: "openai/gpt-5.4" }, minimal("openai"));
+  openai.input.thinking = "high";
+  const openaiResult = await openai.run();
+  assert.equal(openaiResult.stopReason, "stop", openaiResult.errorMessage);
+  assert.equal(openai.requests[0]!.url, `${cfBase}/openai/responses`);
+  assert.equal(openai.requests[0]!.headers.get("cf-aig-authorization"), "Bearer cf-secret-token");
+  assert.equal(openai.requests[0]!.headers.get("authorization"), null);
+  assert.equal(openai.requests[0]!.body.model, "gpt-5.4");
+  assert.deepEqual(openai.requests[0]!.body.reasoning, { effort: "high", summary: "auto" });
+
+  // Workers AI / third-party unified models route through /compat/chat/completions preserving full model ID.
+  const compat = fixture({ ...cfVariant, model: "workers-ai/@cf/openai/gpt-oss-120b" }, minimal("xai"));
+  const compatResult = await compat.run();
+  assert.equal(compatResult.stopReason, "stop", compatResult.errorMessage);
+  assert.equal(compat.requests[0]!.url, `${cfBase}/compat/chat/completions`);
+  assert.equal(compat.requests[0]!.headers.get("cf-aig-authorization"), "Bearer cf-secret-token");
+  assert.equal(compat.requests[0]!.headers.get("authorization"), null);
+  assert.equal(compat.requests[0]!.body.model, "workers-ai/@cf/openai/gpt-oss-120b");
+});
+
 test("OpenAI non-reasoning models omit unsupported effort settings", async () => {
   const f = fixture(variants[2], minimal("openai")); f.input.model = "gpt-4.1";
   await f.run();

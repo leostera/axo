@@ -3,7 +3,7 @@ import Foundation
 /// Account-owned cloud providers, in Settings display order. Credentials never appear here.
 /// Response types decode only known fields, discarding additions without retaining raw payloads.
 public enum CloudProviderID: String, Codable, CaseIterable, Identifiable, Sendable {
-  case anthropic, openai, xai, google
+  case anthropic, openai, xai, google, cloudflare
   public var id: String { rawValue }
 }
 

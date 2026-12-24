@@ -69,6 +69,8 @@ test("every account mutation carries a stable account identity and rejects inval
   for (const input of [
     { op: "startLogin", provider: "openai", label: "Work" },
     { op: "connectApiKey", provider: "openai", label: "Personal", apiKey: "private-key" },
+    { op: "connectApiKey", provider: "cloudflare", label: "Work CF", apiKey: "cf-token", cloudflareAccountId: "0F436D2AABF1F872BE90B8DD9D5715E6", cloudflareGatewayId: "prod-gw" },
+    { op: "connectApiKey", provider: "cloudflare", apiKey: "cf-token" },
     { op: "test", provider: "openai", accountId: personalId },
     { op: "disconnect", provider: "openai", accountId: workId },
     { op: "rename", provider: "openai", accountId: workId, label: "Office" },
@@ -87,6 +89,8 @@ test("every account mutation carries a stable account identity and rejects inval
     { op: "setAccountDefault", provider: "openai", accountId: workId, model: "model with spaces" },
     { op: "setAccountDefault", provider: "openai", accountId: workId, model: "gpt-test", thinking: "unlimited" },
     { op: "clearCooldowns", target: { provider: "openai", model: "gpt-test" } },
+    { op: "connectApiKey", provider: "cloudflare", apiKey: "cf-token", cloudflareAccountId: "not-a-hex-id" },
+    { op: "connectApiKey", provider: "cloudflare", apiKey: "cf-token", cloudflareGatewayId: "../escape" },
     { op: "recordCloudProviderCooldown", target: personal, reason: "opaque" },
   ]) assert.equal(cloudProviderRequestSchema.safeParse(input).success, false, JSON.stringify(input));
 });
