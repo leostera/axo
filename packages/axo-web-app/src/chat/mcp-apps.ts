@@ -1,26 +1,60 @@
 import {
   MCP_APPS_MIME_TYPE,
+  MCPFS_UI_TOOL_CALL_LIMITS,
+  MCPFS_UI_TOOL_CALL_PATH,
   mcpAppResourceCspSchema,
   mcpAppResourceMetaSchema,
   mcpAppUiUriSchema,
   mcpAppUpstreamDetailsSchema,
   mcpfsResourceReadPath,
+  mcpfsServerNameSchema,
+  mcpfsToolNameSchema,
+  mcpfsUiToolCallRequestSchema,
+  mcpfsUiToolCallResponseSchema,
   parseAxoWidgetUri,
   sanitizeMcpAppResourceUrl,
+  sanitizeMcpAppToolArguments,
   WEBVIEW_LIMITS,
   webviewDetailsSchema,
   type McpAppResourceDescriptor,
   type McpAppResourceMeta,
   type McpAppToolResultPayload,
+  type McpfsUiToolCallRequest,
+  type McpfsUiToolCallResponse,
   type WebviewDetails,
 } from "@axo/protocol";
 
 export interface McpAppWidget extends McpAppResourceDescriptor {
+  /**
+   * Set ONLY when this widget was constructed from a validated `mcpAppUpstreamDetailsSchema`
+   * transcript `details` record (`mcpApp: 1, source: "mcpfs"` with a server).
+   * Required before enabling interactive `tools/call` forwarding.
+   */
+  readonly upstreamSource?: "mcpfs";
   readonly toolName?: string;
   readonly callId?: string;
   readonly toolInput?: Record<string, unknown>;
   readonly toolResult?: McpAppToolResultPayload;
   readonly uploadPending?: boolean;
+}
+
+export class McpAppToolCallError extends Error {
+  readonly code: number;
+  readonly status?: number;
+  constructor(message: string, code = -32603, status?: number) {
+    super(message);
+    this.name = "McpAppToolCallError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface McpfsToolCallInput {
+  readonly server?: string;
+  readonly name: string;
+  readonly arguments?: Record<string, unknown>;
+  readonly uri?: string;
+  readonly toolName?: string;
 }
 
 export interface ExtractedToolUi {
@@ -383,7 +417,6 @@ export function extractToolUi(
   if (upstreamDetails.success) {
     const data = upstreamDetails.data;
     const matchedResource = data.resources?.find((entry) => entry.uri === data.resourceUri);
-    const axo = parseAxoWidgetUri(data.resourceUri);
     const title = (data.title ?? fallbackTitleFromUri(data.resourceUri, data.tool)).slice(0, WEBVIEW_LIMITS.titleChars);
     const readUrl = sanitizeMcpAppResourceUrl(data.readPath) ?? mcpfsResourceReadPath(data.resourceUri);
     const widget: McpAppWidget = {
@@ -391,7 +424,7 @@ export function extractToolUi(
       title,
       alt: title,
       height: WEBVIEW_LIMITS.defaultHeight,
-      ...(axo ? { asset: axo.asset } : {}),
+      upstreamSource: "mcpfs",
       server: data.server,
       resourceUrl: readUrl,
       ...(matchedResource?.html !== undefined ? { inlineHtml: matchedResource.html } : {}),
@@ -511,4 +544,140 @@ export function extractAssistantWidgets(text: string): McpAppWidget[] {
     }
   }
   return widgets;
+}
+
+function defaultToolCallHttpError(status: number): string {
+  switch (status) {
+    case 400:
+      return "Invalid MCP App tool call request";
+    case 401:
+      return "Sign in required to call MCP App tools";
+    case 403:
+      return "This MCP App is not allowed to call that tool";
+    case 404:
+      return "Requested MCP server or tool was not found";
+    case 409:
+      return "mcpfs is not connected; reconnect in Settings";
+    case 413:
+      return "Tool call payload or response exceeded the size limit";
+    case 415:
+      return "Tool call request must use application/json";
+    case 429:
+      return "Too many concurrent MCP App tool calls; try again shortly";
+    case 501:
+      return "Upstream MCP server does not support interactive tool calls";
+    case 504:
+      return "Tool call timed out waiting for the MCP server";
+    default:
+      return `Tool call failed (HTTP ${status})`;
+  }
+}
+
+function rpcCodeForToolCallHttpStatus(status: number): number {
+  if (status === 400 || status === 413 || status === 415) return -32602;
+  if (status === 501) return -32601;
+  return -32603;
+}
+
+function extractProxyErrorMessage(parsed: unknown): string | null {
+  const obj = asObject(parsed);
+  if (!obj) return null;
+  const errObj = asObject(obj.error);
+  if (typeof errObj?.message === "string" && errObj.message.trim()) {
+    return errObj.message.trim().slice(0, 300);
+  }
+  if (typeof obj.error === "string" && obj.error.trim()) {
+    return obj.error.trim().slice(0, 300);
+  }
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    return obj.message.trim().slice(0, 300);
+  }
+  return null;
+}
+
+/**
+ * Validates and dispatches an authenticated interactive MCP App `tools/call` request to
+ * `POST /api/v1/account/mcpfs/tools/call` matching the server's strict schema and error contract.
+ */
+export async function invokeMcpfsUiToolCall(
+  input: McpfsToolCallInput,
+  fetchImpl: typeof fetch = fetch,
+): Promise<McpfsUiToolCallResponse> {
+  const parsedServer = mcpfsServerNameSchema.safeParse(input.server);
+  if (!parsedServer.success) {
+    throw new McpAppToolCallError("MCP App tool call requires a valid mcpfs server", -32602);
+  }
+  const parsedName = mcpfsToolNameSchema.safeParse(input.name);
+  if (!parsedName.success) {
+    throw new McpAppToolCallError(parsedName.error.issues[0]?.message ?? "Invalid tool name", -32602);
+  }
+  const parsedUri = mcpAppUiUriSchema.safeParse(input.uri);
+  if (!parsedUri.success) {
+    throw new McpAppToolCallError("MCP App tool call requires a valid ui:// resourceUri", -32602);
+  }
+  const checkedArgs = sanitizeMcpAppToolArguments(input.arguments);
+  if (!checkedArgs.ok) {
+    throw new McpAppToolCallError(checkedArgs.error, -32602);
+  }
+  const parsedSourceTool = input.toolName !== undefined
+    ? mcpfsToolNameSchema.safeParse(input.toolName)
+    : null;
+
+  const requestBody: McpfsUiToolCallRequest = {
+    server: parsedServer.data,
+    name: parsedName.data,
+    arguments: checkedArgs.value,
+    resourceUri: parsedUri.data,
+    ...(parsedSourceTool?.success ? { sourceTool: parsedSourceTool.data } : {}),
+  };
+
+  const validatedRequest = mcpfsUiToolCallRequestSchema.safeParse(requestBody);
+  if (!validatedRequest.success) {
+    throw new McpAppToolCallError(
+      validatedRequest.error.issues[0]?.message ?? "Invalid MCP App tool call request",
+      -32602,
+    );
+  }
+
+  const serializedBody = JSON.stringify(validatedRequest.data);
+  if (new TextEncoder().encode(serializedBody).byteLength > MCPFS_UI_TOOL_CALL_LIMITS.maxRequestBytes) {
+    throw new McpAppToolCallError(
+      `Tool call request body exceeds ${MCPFS_UI_TOOL_CALL_LIMITS.maxRequestBytes} byte limit`,
+      -32602,
+    );
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(MCPFS_UI_TOOL_CALL_PATH, {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "error",
+      headers: { "Content-Type": "application/json" },
+      body: serializedBody,
+    });
+  } catch {
+    throw new McpAppToolCallError("Tool call request failed", -32603);
+  }
+
+  const text = await response.text().catch(() => "");
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!response.ok) {
+    const message = extractProxyErrorMessage(parsed) ?? defaultToolCallHttpError(response.status);
+    throw new McpAppToolCallError(message, rpcCodeForToolCallHttpStatus(response.status), response.status);
+  }
+
+  const validatedResponse = mcpfsUiToolCallResponseSchema.safeParse(parsed);
+  if (!validatedResponse.success) {
+    throw new McpAppToolCallError("Invalid tool call response from server", -32603, response.status);
+  }
+  return validatedResponse.data;
 }

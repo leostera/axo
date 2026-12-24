@@ -69,6 +69,8 @@ type Source = "account" | "standalone" | { shareId: string };
 interface LoadedResource {
   html: string;
   meta?: McpAppResourceMeta;
+  /** True only when the resource was verified against an authoritative `mcpfs` server binding. */
+  verifiedMcpfsServer: boolean;
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -136,6 +138,11 @@ async function fetchAssetHtml(
   return new TextDecoder().decode(bytes);
 }
 
+function serversMatch(expected: string | undefined, actual: string | undefined): boolean {
+  if (!expected || !actual) return false;
+  return expected.trim().toLowerCase() === actual.trim().toLowerCase();
+}
+
 async function fetchProxyResource(
   app: McpAppWidget,
   signal: AbortSignal,
@@ -145,7 +152,7 @@ async function fetchProxyResource(
   if (!url) {
     throw new Error("invalid-resource-url");
   }
-  const response = await fetch(url, { credentials: "include", redirect: "error", signal });
+  const response = await fetch(url, { credentials: "same-origin", redirect: "error", signal });
   if (!response.ok) throw new Error("unavailable");
   const contentType = response.headers.get("content-type")?.trim() ?? "";
 
@@ -155,14 +162,26 @@ async function fetchProxyResource(
     // 1. Official Axo Worker mcpfs UI resource proxy response: { uri, server?, mimeType, html, ui? }
     const directUi = mcpfsUiResourceResponseSchema.safeParse(json);
     if (directUi.success) {
+      if (directUi.data.uri !== app.uri) throw new Error("server-mismatch");
+      if (app.server || app.upstreamSource === "mcpfs") {
+        if (!serversMatch(app.server, directUi.data.server)) {
+          throw new Error("server-mismatch");
+        }
+      }
       if (!HTML_MIME_RE.test(directUi.data.mimeType.trim())) throw new Error("unsupported-mime");
       if (new TextEncoder().encode(directUi.data.html).byteLength > WEBVIEW_LIMITS.fileBytes) throw new Error("size");
       const resourceMeta = directUi.data.ui;
       const mergedMeta: McpAppResourceMeta | undefined = resourceMeta || app.meta
         ? { ...app.meta, ...resourceMeta, ...(resourceMeta?.csp ?? app.meta?.csp ? { csp: resourceMeta?.csp ?? app.meta?.csp } : {}) }
         : undefined;
-      return { html: directUi.data.html, meta: mergedMeta };
+      return {
+        html: directUi.data.html,
+        meta: mergedMeta,
+        verifiedMcpfsServer: app.upstreamSource === "mcpfs" && serversMatch(app.server, directUi.data.server),
+      };
     }
+    // Validated mcpfs widgets must receive the official gateway-stamped resource envelope.
+    if (app.upstreamSource === "mcpfs") throw new Error("server-mismatch");
     // 2. Standard MCP ReadResourceResult: { contents: [{ uri, mimeType, text|blob, _meta: { ui } }] }
     const contents = Array.isArray(json.contents) ? json.contents : null;
     const entry = contents ? asObject(contents[0]) : json;
@@ -189,8 +208,10 @@ async function fetchProxyResource(
     const mergedMeta: McpAppResourceMeta | undefined = resourceMeta || app.meta
       ? { ...app.meta, ...resourceMeta, ...(resourceMeta?.csp ?? app.meta?.csp ? { csp: resourceMeta?.csp ?? app.meta?.csp } : {}) }
       : undefined;
-    return { html, meta: mergedMeta };
+    return { html, meta: mergedMeta, verifiedMcpfsServer: false };
   }
+
+  if (app.upstreamSource === "mcpfs") throw new Error("server-mismatch");
 
   if (
     HTML_MIME_RE.test(contentType) &&
@@ -198,7 +219,7 @@ async function fetchProxyResource(
   ) {
     const bytes = await response.arrayBuffer();
     if (bytes.byteLength > WEBVIEW_LIMITS.fileBytes) throw new Error("size");
-    return { html: new TextDecoder().decode(bytes), meta: app.meta };
+    return { html: new TextDecoder().decode(bytes), meta: app.meta, verifiedMcpfsServer: false };
   }
 
   throw new Error("unsupported-content-type");
@@ -211,16 +232,20 @@ async function loadResource(
 ): Promise<LoadedResource> {
   if (target.page) {
     const html = await fetchAssetHtml(target.page.asset, target.page.size, source, signal);
-    return { html };
+    return { html, verifiedMcpfsServer: false };
   }
   const app = target.app;
   if (!app) throw new Error("missing-target");
   if (app.inlineHtml !== undefined) {
-    return { html: app.inlineHtml, meta: app.meta };
+    return {
+      html: app.inlineHtml,
+      meta: app.meta,
+      verifiedMcpfsServer: app.upstreamSource === "mcpfs" && Boolean(app.server && app.uri),
+    };
   }
-  if (app.asset) {
+  if (app.asset && app.upstreamSource !== "mcpfs") {
     const html = await fetchAssetHtml(app.asset, app.size, source, signal);
-    return { html, meta: app.meta };
+    return { html, meta: app.meta, verifiedMcpfsServer: false };
   }
   if (source !== "account") throw new Error("unavailable");
   return fetchProxyResource(app, signal);
@@ -264,12 +289,12 @@ function WidgetSurface({
   const availableDisplayModes: McpAppDisplayMode[] = standalone ? ["fullscreen"] : ["inline", "fullscreen"];
 
   const [height, setHeight] = useState(reservedHeight);
-  const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   const displayModeRef = useRef<McpAppDisplayMode>(effectiveDisplayMode);
   displayModeRef.current = effectiveDisplayMode;
   const mcpAppProtocolRef = useRef(false);
+  const toolBridgeVerifiedRef = useRef(false);
   const callbacksRef = useRef({
     bridge,
     app,
@@ -304,14 +329,17 @@ function WidgetSurface({
     );
   }, [effectiveDisplayMode, standalone]);
 
-  const identityKey = page?.asset ?? `${app?.uri ?? ""}:${app?.asset ?? ""}:${app?.resourceUrl ?? ""}:${app?.inlineHtml ? "inline" : ""}`;
+  const identityKey = page?.asset ?? `${app?.upstreamSource ?? ""}:${app?.server ?? ""}:${app?.uri ?? ""}:${app?.asset ?? ""}:${app?.resourceUrl ?? ""}:${app?.inlineHtml ? "inline" : ""}`;
   const expectedSize = page?.size ?? app?.size ?? 0;
+  const [failure, setFailure] = useState<{ key: string; kind: "load" | "verification" } | null>(null);
+  const failed = failure?.key === identityKey ? failure.kind : null;
 
   useEffect(() => {
+    if (failed) return;
     const node = frame.current;
     if (!node || !near) return;
-    setFailed(false);
     mcpAppProtocolRef.current = false;
+    toolBridgeVerifiedRef.current = false;
     const controller = new AbortController();
 
     const update = () => {
@@ -333,13 +361,19 @@ function WidgetSurface({
     queries.forEach(q => q.addEventListener("change", update));
 
     void loadResource({ page, app: callbacksRef.current.app }, source, controller.signal)
-      .then(({ html, meta }) => {
+      .then(({ html, meta, verifiedMcpfsServer }) => {
         if (controller.signal.aborted) return;
+        toolBridgeVerifiedRef.current = verifiedMcpfsServer;
         callbacksRef.current.onMeta?.(meta);
         node.srcdoc = webviewDocument(html, currentTheme(), { csp: meta?.csp });
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        toolBridgeVerifiedRef.current = false;
+        setFailure({
+          key: identityKey,
+          kind: error instanceof Error && error.message === "server-mismatch" ? "verification" : "load",
+        });
       });
 
     const onWindowMessage = (event: MessageEvent) => {
@@ -349,13 +383,18 @@ function WidgetSurface({
       const currentApp = current.app;
 
       // Never wire server tool calls or chat message sending on public/shared views.
-      // For conversation-hosted apps, only enable bridge.callTool when backed by an explicit
-      // upstream server (server-side proxy enforces server scoping and account policy) or when
-      // the caller supplies an explicit onToolCall callback.
+      // For conversation-hosted apps, enable bridge.callTool ONLY for widgets constructed from
+      // validated `mcpAppUpstreamDetailsSchema` details (`mcpApp: 1, source: "mcpfs"` with a server)
+      // whose loaded resource server binding was verified. Static/legacy/fallback widgets keep
+      // `tools/call` denied (-32601) and omit `serverTools` from `hostCapabilities`.
       const isAccount = source === "account";
       const hasToolBridge = isAccount && Boolean(
         current.onToolCall ||
-        (current.bridge?.callTool && currentApp?.server),
+        (current.bridge?.callTool &&
+          currentApp?.upstreamSource === "mcpfs" &&
+          Boolean(currentApp.server) &&
+          Boolean(currentApp.uri) &&
+          toolBridgeVerifiedRef.current),
       );
       const effectiveToolCall = hasToolBridge
         ? async (name: string, args: Record<string, unknown>) => {
@@ -442,20 +481,26 @@ function WidgetSurface({
     };
     window.addEventListener("message", onWindowMessage);
     return () => {
+      toolBridgeVerifiedRef.current = false;
       controller.abort();
       observer.disconnect();
       queries.forEach(q => q.removeEventListener("change", update));
       node.removeEventListener("load", update);
       window.removeEventListener("message", onWindowMessage);
     };
-  }, [identityKey, reservedHeight, expectedSize, standalone, shareId, near, attempt]);
+  }, [identityKey, reservedHeight, expectedSize, standalone, shareId, near, attempt, failed]);
 
   if (!near) return <div className="agent-page-fallback" style={{ height }}>{alt}</div>;
   if (failed) {
+    const failureText = failed === "verification"
+      ? "This widget could not be verified for its MCP server and was not loaded."
+      : app?.uploadPending
+        ? "This widget is still uploading or could not be loaded."
+        : "This widget could not be loaded.";
     return (
       <div className="agent-page-fallback">
-        <p>{app?.uploadPending ? "This widget is still uploading or could not be loaded." : "This widget could not be loaded."} {alt}</p>
-        <button type="button" className="agent-page-retry" onClick={() => setAttempt(n => n + 1)}>Retry</button>
+        <p>{failureText} {alt}</p>
+        <button type="button" className="agent-page-retry" onClick={() => { setFailure(null); setAttempt(n => n + 1); }}>Retry</button>
       </div>
     );
   }
@@ -524,7 +569,7 @@ export function WidgetFrame({
   const title = page?.title ?? app?.title ?? "Widget";
   const caption = page
     ? `Widget by agent · ${title}`
-    : app?.server
+    : app?.upstreamSource === "mcpfs" && app.server
       ? `${app.server} · ${title}`
       : `Widget by agent · ${title}`;
   const surfaceKey = page?.asset ?? app?.uri ?? "widget";

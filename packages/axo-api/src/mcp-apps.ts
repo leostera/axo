@@ -526,10 +526,15 @@ export function handleMcpAppMessage(raw: unknown, handlers: McpAppHostHandlers):
         replyError(-32601, "Server tool calls are not enabled for this sandboxed app");
         return true;
       }
-      const name = msg.params?.name;
+      const rawName = msg.params?.name;
       const args = msg.params?.arguments;
-      if (typeof name !== "string" || !name) {
+      const name = typeof rawName === "string" ? rawName.trim() : "";
+      if (!name) {
         replyError(-32602, "tools/call requires a non-empty tool name");
+        return true;
+      }
+      if (args !== undefined && !isPlainObject(args)) {
+        replyError(-32602, "tools/call arguments must be a JSON object");
         return true;
       }
       if (!isToolAllowed(name, handlers.allowedTools)) {
@@ -539,7 +544,13 @@ export function handleMcpAppMessage(raw: unknown, handlers: McpAppHostHandlers):
       const argObj = isPlainObject(args) ? args : {};
       void handlers.onToolCall(name, argObj).then(
         (result) => replyResult(result),
-        (err) => replyError(-32603, err instanceof Error ? err.message : String(err)),
+        (err) => {
+          const rawCode = typeof err === "object" && err !== null && "code" in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+          const code = typeof rawCode === "number" && Number.isInteger(rawCode) ? rawCode : -32603;
+          replyError(code, err instanceof Error ? err.message : String(err));
+        },
       );
       return true;
     }

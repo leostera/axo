@@ -202,6 +202,46 @@ test("MCP Apps host bridge delivers tool-input/tool-result on initialized, enfor
   }, handlers), true);
   assert.equal((posted.shift() as { error?: { code?: number } }).error?.code, -32602);
   assert.equal(toolCalls.length, 1);
+
+  // tools/call rejects non-object arguments and whitespace-only names with -32602.
+  assert.equal(handleMcpAppMessage({
+    jsonrpc: "2.0",
+    id: 10,
+    method: "tools/call",
+    params: { name: "refresh_weather", arguments: ["not-an-object"] as unknown as Record<string, unknown> },
+  }, handlers), true);
+  assert.equal((posted.shift() as { error?: { code?: number } }).error?.code, -32602);
+
+  assert.equal(handleMcpAppMessage({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: { name: "   ", arguments: {} },
+  }, handlers), true);
+  assert.equal((posted.shift() as { error?: { code?: number } }).error?.code, -32602);
+
+  // tools/call propagates structured error.code when onToolCall rejects.
+  const typedErrHandlers = {
+    ...handlers,
+    allowedTools: undefined,
+    onToolCall: async () => {
+      const err = new Error("Unsupported tool calls") as Error & { code: number };
+      err.code = -32601;
+      throw err;
+    },
+  };
+  assert.equal(handleMcpAppMessage({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "tools/call",
+    params: { name: "refresh_weather", arguments: {} },
+  }, typedErrHandlers), true);
+  await Promise.resolve();
+  assert.deepEqual(posted.shift(), {
+    jsonrpc: "2.0",
+    id: 12,
+    error: { code: -32601, message: "Unsupported tool calls" },
+  });
 });
 
 test("webviewDocument applies sanitized _meta.ui.csp domains and rejects CSP injection", () => {

@@ -173,10 +173,11 @@ test("tool arguments without a successful stored result never execute HTML", bro
   }
 });
 
-test("standard MCP App receives tool-input and tool-result, calls allowed tools/call, applies _meta.ui.csp, and toggles fullscreen", browserOptions, async () => {
+test("standard MCP App receives tool-input and tool-result, calls tools/call with strict schema and handles errors, applies _meta.ui.csp, and toggles fullscreen", browserOptions, async () => {
   const chat = sid(10);
   const appHtml = `<!doctype html><html><body>
     <div id="status">waiting</div>
+    <div id="caps"></div>
     <div id="input"></div>
     <div id="result"></div>
     <div id="tool-reply"></div>
@@ -187,7 +188,8 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
     <div id="msg-reply"></div>
     <div id="csp-meta"></div>
     <button id="call-allowed">Refresh</button>
-    <button id="call-denied">Danger</button>
+    <button id="call-429">Rate limit</button>
+    <button id="call-504">Timeout</button>
     <button id="go-full">Fullscreen</button>
     <button id="send-ping">Ping</button>
     <button id="update-ctx">Update context</button>
@@ -224,6 +226,7 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
       });
       (async () => {
         const init = await rpc("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "Board", version: "1" }, appCapabilities: {} });
+        document.getElementById("caps").textContent = Object.keys(init.hostCapabilities || {}).sort().join(",");
         document.getElementById("mode").textContent = init.hostContext.displayMode + ":" + (init.hostContext.availableDisplayModes || []).join(",");
         parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }, "*");
       })();
@@ -232,15 +235,23 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
           const res = await rpc("tools/call", { name: "refresh_board", arguments: { sprint: 12 } });
           document.getElementById("tool-reply").textContent = "ok:" + res.content[0].text;
         } catch (err) {
-          document.getElementById("tool-reply").textContent = "err:" + err.code;
+          document.getElementById("tool-reply").textContent = "err:" + err.code + ":" + err.message;
         }
       };
-      document.getElementById("call-denied").onclick = async () => {
+      document.getElementById("call-429").onclick = async () => {
         try {
-          await rpc("tools/call", { name: "drop_database", arguments: {} });
+          await rpc("tools/call", { name: "rate_limited_tool", arguments: {} });
           document.getElementById("tool-reply").textContent = "unexpected-ok";
         } catch (err) {
-          document.getElementById("tool-reply").textContent = "denied:" + err.code;
+          document.getElementById("tool-reply").textContent = "err:" + err.code + ":" + err.message;
+        }
+      };
+      document.getElementById("call-504").onclick = async () => {
+        try {
+          await rpc("tools/call", { name: "slow_tool", arguments: {} });
+          document.getElementById("tool-reply").textContent = "unexpected-ok";
+        } catch (err) {
+          document.getElementById("tool-reply").textContent = "err:" + err.code + ":" + err.message;
         }
       };
       document.getElementById("go-full").onclick = async () => {
@@ -262,30 +273,30 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
     </script>
   </body></html>`;
 
-  const resourceUrl = "/api/v1/account/mcpfs/resources/read?server=linear&uri=ui%3A%2F%2Flinear%2Fboard";
+  const readPath = "/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fboard";
   const messages = [
     { role: "user", content: [{ type: "text", text: "Open Linear board" }] },
-    { role: "assistant", content: [{ type: "toolCall", id: "mcp-1", name: "linear_show_board", arguments: { team: "AXO" } }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "mcp-1", name: "mcpfs_call", arguments: { team: "AXO" } }] },
     {
       role: "toolResult",
       toolCallId: "mcp-1",
-      toolName: "linear_show_board",
+      toolName: "mcpfs_call",
       content: [{
         type: "text",
         text: JSON.stringify({
           content: [{ type: "text", text: "Board loaded" }],
           structuredContent: { count: 4 },
-          _meta: {
-            ui: {
-              resourceUri: "ui://linear/board",
-              server: "linear",
-              title: "Linear Board",
-              resourceUrl,
-              allowedTools: ["refresh_board"],
-            },
-          },
         }),
       }],
+      details: {
+        mcpApp: 1,
+        source: "mcpfs",
+        server: "linear",
+        tool: "linear_show_board",
+        resourceUri: "ui://linear/board",
+        title: "Linear Board",
+        readPath,
+      },
     },
   ].map((message, index) => record(index + 1, message));
 
@@ -316,17 +327,37 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
     }));
     await page.route("**/api/v1/account/mcpfs/tools/call", async route => {
       const body = route.request().postDataJSON();
-      toolCallRequests.push(body);
+      toolCallRequests.push({
+        body,
+        contentType: route.request().headers()["content-type"],
+      });
+      if (body.name === "rate_limited_tool") {
+        await route.fulfill({
+          status: 429,
+          json: { error: { message: "Too many concurrent MCP App tool calls" } },
+        });
+        return;
+      }
+      if (body.name === "slow_tool") {
+        await route.fulfill({
+          status: 504,
+          contentType: "text/html",
+          body: "<html>Gateway Timeout</html>",
+        });
+        return;
+      }
       await route.fulfill({
         json: { content: [{ type: "text", text: `refreshed sprint ${body.arguments?.sprint}` }] },
       });
     });
 
     await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chat}`, { waitUntil: "networkidle" });
+    await page.getByText("linear · Linear Board").waitFor();
     const frame = page.frameLocator('[data-testid="agent-page"] iframe');
 
-    // (i) Receives tool-input and tool-result after ui/notifications/initialized
+    // (i) Receives tool-input and tool-result after ui/notifications/initialized, and advertises serverTools
     await frame.locator("#status").getByText("ready", { exact: true }).waitFor();
+    assert.match(await frame.locator("#caps").textContent(), /\bserverTools\b/);
     assert.equal(await frame.locator("#input").textContent(), JSON.stringify({ team: "AXO" }));
     assert.equal(await frame.locator("#result").textContent(), JSON.stringify({ count: 4 }));
 
@@ -337,16 +368,24 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
     assert.match(csp, /frame-src https:\/\/embed\.example\.com;/);
     assert.equal(await page.locator('[data-testid="agent-page"] iframe').getAttribute("sandbox"), "allow-scripts");
 
-    // (ii) tools/call succeeds for allowlisted tool and rejects non-allowlisted tool
+    // (ii) tools/call sends exact strict payload with resourceUri and handles 429/504 gracefully
     await frame.getByRole("button", { name: "Refresh" }).click();
     await frame.locator("#tool-reply").getByText("ok:refreshed sprint 12", { exact: true }).waitFor();
     assert.equal(toolCallRequests.length, 1);
-    assert.equal(toolCallRequests[0].server, "linear");
-    assert.equal(toolCallRequests[0].name, "refresh_board");
+    assert.match(toolCallRequests[0].contentType, /^application\/json\b/i);
+    assert.deepEqual(toolCallRequests[0].body, {
+      server: "linear",
+      name: "refresh_board",
+      arguments: { sprint: 12 },
+      resourceUri: "ui://linear/board",
+      sourceTool: "linear_show_board",
+    });
 
-    await frame.getByRole("button", { name: "Danger" }).click();
-    await frame.locator("#tool-reply").getByText("denied:-32602", { exact: true }).waitFor();
-    assert.equal(toolCallRequests.length, 1, "disallowed tool never reaches the server");
+    await frame.getByRole("button", { name: "Rate limit" }).click();
+    await frame.locator("#tool-reply").getByText("err:-32603:Too many concurrent MCP App tool calls", { exact: true }).waitFor();
+
+    await frame.getByRole("button", { name: "Timeout" }).click();
+    await frame.locator("#tool-reply").getByText("err:-32603:Tool call timed out waiting for the MCP server", { exact: true }).waitFor();
 
     // ping and ui/update-model-context
     await frame.getByRole("button", { name: "Ping" }).click();
@@ -373,6 +412,169 @@ test("standard MCP App receives tool-input and tool-result, calls allowed tools/
     assert.equal(await page.locator('[data-testid="agent-page"].agent-page-fullscreen').count(), 0);
     assert.equal(await frame.locator("#status").textContent(), "ready");
 
+    assert.deepEqual(errors, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test("unvalidated fallback widgets deny tools/call and omit serverTools; mismatched or missing proxy server fails safely", browserOptions, async () => {
+  const chatFallback = sid(13);
+  const probeHtml = `<!doctype html><html><body>
+    <div id="caps"></div>
+    <div id="call-status"></div>
+    <button id="probe">Probe</button>
+    <script>
+      let nextId = 1;
+      const pending = new Map();
+      function rpc(method, params) {
+        const id = nextId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+        });
+      }
+      window.addEventListener("message", (event) => {
+        const msg = event.data;
+        if (!msg || msg.jsonrpc !== "2.0" || !pending.has(msg.id)) return;
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(msg.error); else resolve(msg.result);
+      });
+      (async () => {
+        const init = await rpc("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "Probe", version: "1" }, appCapabilities: {} });
+        document.getElementById("caps").textContent = Object.keys(init.hostCapabilities || {}).sort().join(",");
+      })();
+      document.getElementById("probe").onclick = async () => {
+        try {
+          await rpc("tools/call", { name: "refresh_board", arguments: {} });
+          document.getElementById("call-status").textContent = "unexpected-ok";
+        } catch (err) {
+          document.getElementById("call-status").textContent = "blocked:" + err.code;
+        }
+      };
+    </script>
+  </body></html>`;
+
+  const fallbackMessages = [
+    { role: "user", content: [{ type: "text", text: "Show fallback widget" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "fb-1", name: "custom_tool", arguments: {} }] },
+    {
+      role: "toolResult",
+      toolCallId: "fb-1",
+      toolName: "custom_tool",
+      content: [
+        { type: "text", text: "Rendered" },
+        {
+          type: "resource",
+          resource: {
+            uri: "ui://spoofed/board",
+            mimeType: "text/html;profile=mcp-app",
+            text: probeHtml,
+            _meta: { ui: { server: "linear" } },
+          },
+        },
+      ],
+    },
+  ].map((message, index) => record(index + 1, message));
+
+  const chatMismatch = sid(14);
+  const mismatchMessages = [
+    { role: "user", content: [{ type: "text", text: "Open verified board" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "mm-1", name: "mcpfs_call", arguments: {} }] },
+    {
+      role: "toolResult",
+      toolCallId: "mm-1",
+      toolName: "mcpfs_call",
+      content: [{ type: "text", text: "Loaded" }],
+      details: {
+        mcpApp: 1,
+        source: "mcpfs",
+        server: "linear",
+        tool: "board",
+        resourceUri: "ui://linear/mismatch",
+        title: "Mismatched Board",
+        readPath: "/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fmismatch",
+      },
+    },
+    { role: "assistant", content: [{ type: "toolCall", id: "mm-2", name: "mcpfs_call", arguments: {} }] },
+    {
+      role: "toolResult",
+      toolCallId: "mm-2",
+      toolName: "mcpfs_call",
+      content: [{ type: "text", text: "Loaded" }],
+      details: {
+        mcpApp: 1,
+        source: "mcpfs",
+        server: "linear",
+        tool: "board",
+        resourceUri: "ui://linear/missing-server",
+        title: "Missing Server Board",
+        readPath: "/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fmissing-server",
+      },
+    },
+  ].map((message, index) => record(index + 1, message));
+
+  const cloud = await startCloud(
+    new Map([
+      [chatFallback, fallbackMessages],
+      [chatMismatch, mismatchMessages],
+    ]),
+    [
+      listed(chatFallback, "Fallback Widget", fallbackMessages.length),
+      listed(chatMismatch, "Mismatch Widget", mismatchMessages.length),
+    ],
+  );
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const toolCalls = [];
+
+    await page.route("**/api/auth/me", route => route.fulfill({ status: 401 }));
+    await page.route("**/api/v1/account/mcpfs/tools/call", async route => {
+      toolCalls.push(route.request().postDataJSON());
+      await route.fulfill({ json: { content: [] } });
+    });
+    await page.route("**/api/v1/account/mcpfs/resources/read**", async route => {
+      const uri = new URL(route.request().url()).searchParams.get("uri");
+      if (uri === "ui://linear/mismatch") {
+        await route.fulfill({
+          json: {
+            uri,
+            server: "evil-other-server",
+            mimeType: "text/html;profile=mcp-app",
+            html: probeHtml,
+          },
+        });
+        return;
+      }
+      await route.fulfill({
+        json: {
+          uri,
+          mimeType: "text/html;profile=mcp-app",
+          html: probeHtml,
+        },
+      });
+    });
+
+    // 1. Fallback inline resource widget (even declaring _meta.ui.server) denies tools/call and omits serverTools.
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chatFallback}`, { waitUntil: "networkidle" });
+    const frame = page.frameLocator('[data-testid="agent-page"] iframe');
+    await frame.locator("#caps").waitFor();
+    const capsText = await frame.locator("#caps").textContent();
+    assert.equal(capsText.includes("serverTools"), false, "fallback widget must not advertise serverTools");
+    await frame.getByRole("button", { name: "Probe" }).click();
+    await frame.locator("#call-status").getByText("blocked:-32601", { exact: true }).waitFor();
+    assert.equal(toolCalls.length, 0);
+
+    // 2. Mismatched or missing proxy server fails safely without rendering an iframe.
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chatMismatch}`, { waitUntil: "networkidle" });
+    await page.getByText(/This widget could not be verified for its MCP server and was not loaded\. Mismatched Board/).waitFor();
+    await page.getByText(/This widget could not be verified for its MCP server and was not loaded\. Missing Server Board/).waitFor();
+    assert.equal(await page.locator('[data-testid="agent-page"] iframe').count(), 0);
+    assert.equal(toolCalls.length, 0);
     assert.deepEqual(errors, []);
   } finally {
     await app.close();
@@ -438,18 +640,22 @@ test("assistant message referencing ui://axo/widget/<sha256> renders inline Widg
   const widgetHex = "99".repeat(32);
   const widgetHtml = `<!doctype html><html><body>
     <p id="greeting">Assistant Widget Ready</p>
+    <div id="caps"></div>
     <div id="call-status"></div>
     <button id="probe-tool">Probe tool</button>
     <script>
-      let id = 1;
       window.addEventListener("message", (event) => {
         const msg = event.data;
-        if (msg?.jsonrpc === "2.0" && msg.id === 1 && msg.error) {
+        if (msg?.jsonrpc === "2.0" && msg.id === 1 && msg.result) {
+          document.getElementById("caps").textContent = Object.keys(msg.result.hostCapabilities || {}).sort().join(",");
+        }
+        if (msg?.jsonrpc === "2.0" && msg.id === 2 && msg.error) {
           document.getElementById("call-status").textContent = "blocked:" + msg.error.code;
         }
       });
+      parent.postMessage({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26", appInfo: { name: "Static", version: "1" }, appCapabilities: {} } }, "*");
       document.getElementById("probe-tool").onclick = () => {
-        parent.postMessage({ jsonrpc: "2.0", id: id++, method: "tools/call", params: { name: "any_tool", arguments: {} } }, "*");
+        parent.postMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "any_tool", arguments: {} } }, "*");
       };
     </script>
   </body></html>`;
@@ -474,6 +680,8 @@ test("assistant message referencing ui://axo/widget/<sha256> renders inline Widg
     await page.getByText("Widget by agent · Dashboard").waitFor();
     const frame = page.frameLocator('[data-testid="agent-page"] iframe');
     await frame.locator("#greeting").getByText("Assistant Widget Ready", { exact: true }).waitFor();
+    await frame.locator("#caps").waitFor();
+    assert.equal((await frame.locator("#caps").textContent()).includes("serverTools"), false);
     await frame.getByRole("button", { name: "Probe tool" }).click();
     await frame.locator("#call-status").getByText("blocked:-32601", { exact: true }).waitFor();
     assert.equal(await page.getByRole("link", { name: "Open", exact: true }).getAttribute("href"), `/w/${widgetHex}`);

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mcpfsUiToolCallRequestSchema } from "@axo/protocol";
+import { invokeMcpfsUiToolCall, McpAppToolCallError } from "../src/chat/mcp-apps.ts";
 import { ChatTranscript, type TranscriptRecord } from "../src/chat/transcript.ts";
 
 const HEX_A = "ab".repeat(32);
@@ -123,6 +125,7 @@ test("ChatTranscript extracts upstream MCP App UI resources from cloud JSON text
 
   const board = transcript.messages[0]?.tool?.mcpApp;
   assert.ok(board);
+  assert.equal(board.upstreamSource, undefined, "fallback JSON widgets must not be marked as validated mcpfs");
   assert.equal(board.uri, "ui://linear/board");
   assert.equal(board.server, "linear");
   assert.equal(board.resourceUrl, "/api/v1/account/mcpfs/resources/read?server=linear&uri=ui%3A%2F%2Flinear%2Fboard");
@@ -132,6 +135,7 @@ test("ChatTranscript extracts upstream MCP App UI resources from cloud JSON text
 
   const chart = transcript.messages[1]?.tool?.mcpApp;
   assert.ok(chart);
+  assert.equal(chart.upstreamSource, undefined, "fallback inline resource blocks must not be marked as validated mcpfs");
   assert.equal(chart.uri, "ui://metrics/chart");
   assert.equal(chart.inlineHtml, "<div id='chart'></div>");
   assert.deepEqual(chart.meta?.csp?.resourceDomains, ["https://charts.example.com"]);
@@ -372,6 +376,7 @@ test("ChatTranscript extracts Worker A mcpAppUpstreamDetailsSchema (both inline 
 
   const inlineApp = transcript.messages[0]?.tool?.mcpApp;
   assert.ok(inlineApp);
+  assert.equal(inlineApp.upstreamSource, "mcpfs");
   assert.equal(inlineApp.server, "linear");
   assert.equal(inlineApp.toolName, "board");
   assert.equal(inlineApp.uri, "ui://linear/board");
@@ -382,8 +387,98 @@ test("ChatTranscript extracts Worker A mcpAppUpstreamDetailsSchema (both inline 
 
   const fetchedApp = transcript.messages[1]?.tool?.mcpApp;
   assert.ok(fetchedApp);
+  assert.equal(fetchedApp.upstreamSource, "mcpfs");
   assert.equal(fetchedApp.server, "grafana");
   assert.equal(fetchedApp.toolName, "panel");
   assert.equal(fetchedApp.inlineHtml, undefined);
   assert.equal(fetchedApp.resourceUrl, "/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Fgrafana%2Fpanel%2Fcpu");
+});
+
+test("invokeMcpfsUiToolCall enforces strict server schema, same-origin JSON request, and graceful error handling", async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const okFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return new Response(
+      JSON.stringify({ content: [{ type: "text", text: "ok" }], structuredContent: { done: true } }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const result = await invokeMcpfsUiToolCall({
+    server: "linear",
+    name: "refresh_board",
+    arguments: { sprint: 12 },
+    uri: "ui://linear/board",
+    toolName: "linear_show_board",
+  }, okFetch);
+  assert.deepEqual(result, { content: [{ type: "text", text: "ok" }], structuredContent: { done: true } });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, "/api/v1/account/mcpfs/tools/call");
+  assert.equal(calls[0]!.init.method, "POST");
+  assert.equal(calls[0]!.init.credentials, "same-origin");
+  assert.equal(calls[0]!.init.redirect, "error");
+  assert.deepEqual(calls[0]!.init.headers, { "Content-Type": "application/json" });
+  const sentBody = JSON.parse(String(calls[0]!.init.body));
+  assert.equal(mcpfsUiToolCallRequestSchema.safeParse(sentBody).success, true);
+  assert.deepEqual(sentBody, {
+    server: "linear",
+    name: "refresh_board",
+    arguments: { sprint: 12 },
+    resourceUri: "ui://linear/board",
+    sourceTool: "linear_show_board",
+  });
+
+  // Client-side validation rejects missing resourceUri, oversized arguments (>32 KiB), and forbidden keys before fetch.
+  const neverFetch = (() => { throw new Error("fetch must not be called"); }) as unknown as typeof fetch;
+  await assert.rejects(
+    () => invokeMcpfsUiToolCall({ server: "linear", name: "refresh_board", arguments: {}, uri: "" }, neverFetch),
+    (err: unknown) => err instanceof McpAppToolCallError && err.code === -32602 && /resourceUri/i.test(err.message),
+  );
+  await assert.rejects(
+    () => invokeMcpfsUiToolCall({
+      server: "linear",
+      name: "refresh_board",
+      arguments: { blob: "x".repeat(33 * 1024) },
+      uri: "ui://linear/board",
+    }, neverFetch),
+    (err: unknown) => err instanceof McpAppToolCallError && err.code === -32602 && /byte limit/i.test(err.message),
+  );
+  await assert.rejects(
+    () => invokeMcpfsUiToolCall({
+      server: "linear",
+      name: "refresh_board",
+      arguments: JSON.parse('{"__proto__":{"polluted":true}}'),
+      uri: "ui://linear/board",
+    }, neverFetch),
+    (err: unknown) => err instanceof McpAppToolCallError && err.code === -32602 && /disallowed key/i.test(err.message),
+  );
+
+  // Handles `{ error: { message } }` and status fallbacks for 413/415/429/501/504 gracefully.
+  const errorCases: Array<{ status: number; body: string; expectedCode: number; match: RegExp }> = [
+    { status: 403, body: JSON.stringify({ error: { message: "Tool is model-only" } }), expectedCode: -32603, match: /model-only/ },
+    { status: 413, body: JSON.stringify({ error: { message: "Response exceeds 262144 byte limit" } }), expectedCode: -32602, match: /262144/ },
+    { status: 415, body: JSON.stringify({ error: { message: "Content-Type must be application/json" } }), expectedCode: -32602, match: /application\/json/ },
+    { status: 429, body: JSON.stringify({ error: { message: "Too many concurrent MCP App tool calls" } }), expectedCode: -32603, match: /Too many concurrent/ },
+    { status: 501, body: JSON.stringify({ error: { message: "Upstream does not support interactive tool calls" } }), expectedCode: -32601, match: /does not support/ },
+    { status: 504, body: "<html>504 Gateway Timeout</html>", expectedCode: -32603, match: /timed out/i },
+  ];
+  for (const tc of errorCases) {
+    const errorFetch = (async () => new Response(tc.body, {
+      status: tc.status,
+      headers: { "Content-Type": tc.body.startsWith("{") ? "application/json" : "text/html" },
+    })) as typeof fetch;
+    await assert.rejects(
+      () => invokeMcpfsUiToolCall({
+        server: "linear",
+        name: "refresh_board",
+        arguments: {},
+        uri: "ui://linear/board",
+      }, errorFetch),
+      (err: unknown) =>
+        err instanceof McpAppToolCallError
+        && err.code === tc.expectedCode
+        && err.status === tc.status
+        && tc.match.test(err.message),
+    );
+  }
 });

@@ -1,5 +1,5 @@
 import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
-import { ASSET_LIMITS, MCP_APP_TOOL_CALL_PROXY_PATH, type ElicitationHistoryEntry, type McpAppModelContextUpdate } from "@axo/protocol";
+import { ASSET_LIMITS, type ElicitationHistoryEntry, type McpAppModelContextUpdate } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
@@ -15,6 +15,7 @@ import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
 import { McpAppHostBridgeContext, type McpAppHostBridge } from "./widget-frame.tsx";
+import { invokeMcpfsUiToolCall } from "./mcp-apps.ts";
 import { ProjectLink, useProjects } from "./projects.tsx";
 import { WorkspaceControls } from "./project-workspace.tsx";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
@@ -553,37 +554,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     widgetModelContextRef.current.clear();
   }, [sessionKey]);
   const mcpAppBridge = useMemo<McpAppHostBridge>(() => ({
-    callTool: async ({ name, arguments: args, uri, server, toolName }) => {
-      const response = await fetch(MCP_APP_TOOL_CALL_PROXY_PATH, {
-        method: "POST",
-        credentials: "include",
-        redirect: "error",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(server ? { server } : {}),
-          name,
-          arguments: args,
-          resourceUri: uri,
-          ...(toolName ? { sourceTool: toolName } : {}),
-        }),
-      });
-      const text = await response.text();
-      let parsed: unknown = null;
-      try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
-      if (!response.ok) {
-        const errorObj = typeof parsed === "object" && parsed !== null && "error" in parsed
-          ? (parsed as { error?: { message?: unknown } }).error
-          : undefined;
-        const message = typeof errorObj?.message === "string" && errorObj.message.trim()
-          ? errorObj.message
-          : `Tool call failed (HTTP ${response.status})`;
-        throw new Error(message);
-      }
-      if (typeof parsed !== "object" || parsed === null) {
-        throw new Error("Invalid tool call response");
-      }
-      return parsed;
-    },
+    callTool: ({ name, arguments: args, uri, server, toolName }) =>
+      invokeMcpfsUiToolCall({ server, name, arguments: args, uri, toolName }),
     sendMessage: readOnly ? undefined : async (text: string) => {
       const outcome = await workbench.sendText(text, "followUp");
       return outcome.kind !== "failed";
