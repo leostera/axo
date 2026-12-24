@@ -262,6 +262,17 @@ export const MessageView = memo(function MessageView({ message, working, live = 
           time={!live && message.timestamp ? <Timestamp milliseconds={message.timestamp} /> : null}>
           {message.images.length ? <div className="message-images">{message.images.map((image, index) => <img key={index} src={image.src} alt="" />)}</div> : null}
           {text(false)}
+          {message.widgets?.length ? (
+            <div className="assistant-widgets">
+              {message.widgets.map((widget, index) => (
+                <WidgetFrame
+                  key={`${widget.uri}:${index}`}
+                  app={widget}
+                  openHref={widget.asset ? webviewRoute(widget.asset) ?? undefined : undefined}
+                />
+              ))}
+            </div>
+          ) : null}
         </BranchMessage>
       );
     case "thinking":
@@ -286,6 +297,10 @@ export const MessageView = memo(function MessageView({ message, working, live = 
     case "tool":
       if (message.tool?.page && message.tool.status === "completed") {
         return <WidgetFrame page={message.tool.page} openHref={webviewRoute(message.tool.page.asset) ?? undefined} rowId={message.key} />;
+      }
+      if (message.tool?.mcpApp && message.tool.status === "completed") {
+        const openHref = message.tool.mcpApp.asset ? webviewRoute(message.tool.mcpApp.asset) ?? undefined : undefined;
+        return <WidgetFrame app={message.tool.mcpApp} openHref={openHref} rowId={message.key} />;
       }
       return message.tool ? <ToolCard tool={message.tool} working={working} enter={enter} group={group} rowId={message.key} /> : null;
   }

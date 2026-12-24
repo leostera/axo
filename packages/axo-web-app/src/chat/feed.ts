@@ -242,7 +242,7 @@ export class ConversationFeed {
       wanted.map(row => ({
         id: row.id,
         row,
-        tool: row.kind === "message" && row.message.tool && !(row.message.tool.page && row.message.tool.status === "completed")
+        tool: row.kind === "message" && row.message.tool && !((row.message.tool.page || row.message.tool.mcpApp) && row.message.tool.status === "completed")
           ? row.message.tool
           : null,
       })),

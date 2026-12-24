@@ -1723,11 +1723,23 @@ a.link:hover { text-decoration: underline; }
 .link-waiting { gap: 10px; padding-block: 12px; }
 
 .agent-page { position: relative; margin: 8px 0 12px; }
-.agent-page figcaption { margin: 0 0 6px; color: var(--secondary); font-size: 12px; line-height: 1.3; }
+.agent-page-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 6px; }
+.agent-page figcaption { margin: 0; color: var(--secondary); font-size: 12px; line-height: 1.3; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-page-actions { display: inline-flex; align-items: center; gap: 10px; flex: none; opacity: 0; transition: opacity 120ms ease; }
+.agent-page:hover .agent-page-actions, .agent-page:focus-within .agent-page-actions, .agent-page-fullscreen .agent-page-actions { opacity: 1; }
+.agent-page-action, .agent-page-open { border: 0; padding: 0; background: none; color: var(--blue); font: inherit; font-size: 12px; cursor: pointer; text-decoration: none; }
+.agent-page-action:hover, .agent-page-open:hover { text-decoration: underline; }
 .agent-page iframe, .agent-page-fallback { display: block; width: 100%; border: 0; background: transparent; }
-.agent-page-fallback { color: var(--secondary); }
-.agent-page-open { position: absolute; top: 0; right: 0; color: var(--blue); font-size: 12px; opacity: 0; }
-.agent-page:hover .agent-page-open, .agent-page-open:focus { opacity: 1; }
+.agent-page-bordered iframe { border: 1px solid var(--separator); border-radius: 12px; }
+.agent-page-fallback { color: var(--secondary); font-size: 13px; }
+.agent-page-fallback p { margin: 0 0 8px; }
+.agent-page-retry { border: 1px solid var(--separator); border-radius: 8px; padding: 4px 10px; background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
+.agent-page-fullscreen {
+  position: fixed; inset: 0; z-index: 900; margin: 0; padding: 12px 16px 16px;
+  display: flex; flex-direction: column; background: var(--bg); color: var(--text);
+}
+.agent-page-fullscreen iframe { flex: 1 1 auto; height: 100% !important; min-height: 0; }
+.assistant-widgets { margin-top: 8px; }
 .agent-page-route { position: fixed; inset: 0; background: var(--bg); color: var(--text); }
 .agent-page-route iframe { display: block; width: 100%; height: 100%; border: 0; }
 .widget-credit {

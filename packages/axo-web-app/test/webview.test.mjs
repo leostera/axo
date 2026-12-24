@@ -80,7 +80,16 @@ test("a widget works inline, on the public edge-to-edge route and in a logged-ou
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 780 });
       assert.deepEqual(await page.locator("iframe").boundingBox(), { x: 0, y: 0, width, height: 780 });
-      assert.equal(await standalone.locator(".layout").evaluate(node => getComputedStyle(node,"::after").content), width < 500 ? '"narrow"' : '"wide"');
+      const expectedLayout = width < 500 ? '"narrow"' : '"wide"';
+      await standalone.locator(".layout").evaluate((node, target) => new Promise((resolve, reject) => {
+        const deadline = performance.now() + 2000;
+        const check = () => {
+          if (getComputedStyle(node, "::after").content === target) return resolve(true);
+          if (performance.now() > deadline) return reject(new Error(`layout stayed ${getComputedStyle(node, "::after").content} at width ${window.innerWidth}`));
+          requestAnimationFrame(check);
+        };
+        check();
+      }), expectedLayout);
       const badge = await page.locator(".widget-credit").boundingBox();
       assert.ok(badge.x < 12 && badge.y < 12 && badge.width < 120);
     }
@@ -159,6 +168,316 @@ test("tool arguments without a successful stored result never execute HTML", bro
     await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chat}`, { waitUntil: "networkidle" });
     await page.getByTestId("tool-card").waitFor();
     assert.equal(await page.locator("iframe").count(), 0);
+  } finally {
+    await app.close();
+  }
+});
+
+test("standard MCP App receives tool-input and tool-result, calls allowed tools/call, applies _meta.ui.csp, and toggles fullscreen", browserOptions, async () => {
+  const chat = sid(10);
+  const appHtml = `<!doctype html><html><body>
+    <div id="status">waiting</div>
+    <div id="input"></div>
+    <div id="result"></div>
+    <div id="tool-reply"></div>
+    <div id="mode"></div>
+    <div id="mode-reply"></div>
+    <div id="ping-reply"></div>
+    <div id="ctx-reply"></div>
+    <div id="msg-reply"></div>
+    <div id="csp-meta"></div>
+    <button id="call-allowed">Refresh</button>
+    <button id="call-denied">Danger</button>
+    <button id="go-full">Fullscreen</button>
+    <button id="send-ping">Ping</button>
+    <button id="update-ctx">Update context</button>
+    <button id="send-msg">Send message</button>
+    <script>
+      document.getElementById("csp-meta").textContent =
+        document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute("content") || "";
+      let nextId = 1;
+      const pending = new Map();
+      function rpc(method, params) {
+        const id = nextId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+        });
+      }
+      window.addEventListener("message", (event) => {
+        const msg = event.data;
+        if (!msg || msg.jsonrpc !== "2.0") return;
+        if (msg.id && pending.has(msg.id)) {
+          const { resolve, reject } = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) reject(msg.error); else resolve(msg.result);
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-input") {
+          document.getElementById("input").textContent = JSON.stringify(msg.params.arguments);
+        } else if (msg.method === "ui/notifications/tool-result") {
+          document.getElementById("result").textContent = JSON.stringify(msg.params.structuredContent || msg.params.content);
+          document.getElementById("status").textContent = "ready";
+        } else if (msg.method === "ui/notifications/host-context-changed") {
+          document.getElementById("mode").textContent = msg.params.displayMode + ":" + (msg.params.availableDisplayModes || []).join(",");
+        }
+      });
+      (async () => {
+        const init = await rpc("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "Board", version: "1" }, appCapabilities: {} });
+        document.getElementById("mode").textContent = init.hostContext.displayMode + ":" + (init.hostContext.availableDisplayModes || []).join(",");
+        parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }, "*");
+      })();
+      document.getElementById("call-allowed").onclick = async () => {
+        try {
+          const res = await rpc("tools/call", { name: "refresh_board", arguments: { sprint: 12 } });
+          document.getElementById("tool-reply").textContent = "ok:" + res.content[0].text;
+        } catch (err) {
+          document.getElementById("tool-reply").textContent = "err:" + err.code;
+        }
+      };
+      document.getElementById("call-denied").onclick = async () => {
+        try {
+          await rpc("tools/call", { name: "drop_database", arguments: {} });
+          document.getElementById("tool-reply").textContent = "unexpected-ok";
+        } catch (err) {
+          document.getElementById("tool-reply").textContent = "denied:" + err.code;
+        }
+      };
+      document.getElementById("go-full").onclick = async () => {
+        const res = await rpc("ui/request-display-mode", { mode: "fullscreen" });
+        document.getElementById("mode-reply").textContent = "switched:" + res.mode;
+      };
+      document.getElementById("send-ping").onclick = async () => {
+        const res = await rpc("ping", {});
+        document.getElementById("ping-reply").textContent = JSON.stringify(res);
+      };
+      document.getElementById("update-ctx").onclick = async () => {
+        const res = await rpc("ui/update-model-context", { structuredContent: { filter: "mine" } });
+        document.getElementById("ctx-reply").textContent = JSON.stringify(res);
+      };
+      document.getElementById("send-msg").onclick = async () => {
+        const res = await rpc("ui/message", { role: "user", content: [{ type: "text", text: "Summarize AXO-1" }] });
+        document.getElementById("msg-reply").textContent = JSON.stringify(res);
+      };
+    </script>
+  </body></html>`;
+
+  const resourceUrl = "/api/v1/account/mcpfs/resources/read?server=linear&uri=ui%3A%2F%2Flinear%2Fboard";
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "Open Linear board" }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "mcp-1", name: "linear_show_board", arguments: { team: "AXO" } }] },
+    {
+      role: "toolResult",
+      toolCallId: "mcp-1",
+      toolName: "linear_show_board",
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          content: [{ type: "text", text: "Board loaded" }],
+          structuredContent: { count: 4 },
+          _meta: {
+            ui: {
+              resourceUri: "ui://linear/board",
+              server: "linear",
+              title: "Linear Board",
+              resourceUrl,
+              allowedTools: ["refresh_board"],
+            },
+          },
+        }),
+      }],
+    },
+  ].map((message, index) => record(index + 1, message));
+
+  const cloud = await startCloud(new Map([[chat, messages]]), [listed(chat, "MCP App", messages.length)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const toolCallRequests = [];
+
+    await page.route("**/api/auth/me", route => route.fulfill({ status: 401 }));
+    await page.route("**/api/v1/account/mcpfs/resources/read**", route => route.fulfill({
+      json: {
+        uri: "ui://linear/board",
+        server: "linear",
+        mimeType: "text/html;profile=mcp-app",
+        html: appHtml,
+        ui: {
+          csp: {
+            resourceDomains: ["https://charts.example.com"],
+            connectDomains: ["https://api.linear.example.com"],
+            frameDomains: ["https://embed.example.com"],
+          },
+          prefersBorder: true,
+        },
+      },
+    }));
+    await page.route("**/api/v1/account/mcpfs/tools/call", async route => {
+      const body = route.request().postDataJSON();
+      toolCallRequests.push(body);
+      await route.fulfill({
+        json: { content: [{ type: "text", text: `refreshed sprint ${body.arguments?.sprint}` }] },
+      });
+    });
+
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chat}`, { waitUntil: "networkidle" });
+    const frame = page.frameLocator('[data-testid="agent-page"] iframe');
+
+    // (i) Receives tool-input and tool-result after ui/notifications/initialized
+    await frame.locator("#status").getByText("ready", { exact: true }).waitFor();
+    assert.equal(await frame.locator("#input").textContent(), JSON.stringify({ team: "AXO" }));
+    assert.equal(await frame.locator("#result").textContent(), JSON.stringify({ count: 4 }));
+
+    // (iv) Resource _meta.ui.csp applied to the iframe document
+    const csp = await frame.locator("#csp-meta").textContent();
+    assert.match(csp, /script-src 'unsafe-inline' https:\/\/charts\.example\.com;/);
+    assert.match(csp, /connect-src https:\/\/api\.linear\.example\.com;/);
+    assert.match(csp, /frame-src https:\/\/embed\.example\.com;/);
+    assert.equal(await page.locator('[data-testid="agent-page"] iframe').getAttribute("sandbox"), "allow-scripts");
+
+    // (ii) tools/call succeeds for allowlisted tool and rejects non-allowlisted tool
+    await frame.getByRole("button", { name: "Refresh" }).click();
+    await frame.locator("#tool-reply").getByText("ok:refreshed sprint 12", { exact: true }).waitFor();
+    assert.equal(toolCallRequests.length, 1);
+    assert.equal(toolCallRequests[0].server, "linear");
+    assert.equal(toolCallRequests[0].name, "refresh_board");
+
+    await frame.getByRole("button", { name: "Danger" }).click();
+    await frame.locator("#tool-reply").getByText("denied:-32602", { exact: true }).waitFor();
+    assert.equal(toolCallRequests.length, 1, "disallowed tool never reaches the server");
+
+    // ping and ui/update-model-context
+    await frame.getByRole("button", { name: "Ping" }).click();
+    await frame.locator("#ping-reply").getByText("{}", { exact: true }).waitFor();
+    await frame.getByRole("button", { name: "Update context" }).click();
+    await frame.locator("#ctx-reply").getByText("{}", { exact: true }).waitFor();
+
+    // ui/message confirms with the user before sending into the chat
+    page.once("dialog", dialog => dialog.accept());
+    await frame.getByRole("button", { name: "Send message" }).click();
+    await frame.locator("#msg-reply").getByText("{}", { exact: true }).waitFor();
+    assert.equal(cloud.prompts.at(-1)?.text, "Summarize AXO-1");
+
+    // ui/request-display-mode switches to fullscreen without reloading iframe
+    await frame.getByRole("button", { name: "Fullscreen" }).click();
+    await frame.locator("#mode-reply").getByText("switched:fullscreen", { exact: true }).waitFor();
+    await frame.locator("#mode").getByText("fullscreen:inline,fullscreen", { exact: true }).waitFor();
+    assert.equal(await page.locator('[data-testid="agent-page"].agent-page-fullscreen').count(), 1);
+    assert.equal(await frame.locator("#status").textContent(), "ready", "fullscreen toggle never reloads iframe");
+
+    // Pressing Escape exits fullscreen without reloading iframe
+    await page.keyboard.press("Escape");
+    await frame.locator("#mode").getByText("inline:inline,fullscreen", { exact: true }).waitFor();
+    assert.equal(await page.locator('[data-testid="agent-page"].agent-page-fullscreen').count(), 0);
+    assert.equal(await frame.locator("#status").textContent(), "ready");
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test("files_upload_prepare returning ui://axo/widget/<sha256> renders an inline WidgetFrame instead of raw JSON", browserOptions, async () => {
+  const chat = sid(11);
+  const widgetHex = "ef".repeat(32);
+  const widgetHtml = `<!doctype html><html><body><p id="hello">Hello Axo Widget</p></body></html>`;
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "Build me a widget" }] },
+    {
+      role: "assistant",
+      content: [{
+        type: "toolCall",
+        id: "upload-1",
+        name: "files_upload_prepare",
+        arguments: { sha256: widgetHex, size: Buffer.byteLength(widgetHtml), mimeType: "text/html", name: "hello.html" },
+      }],
+    },
+    {
+      role: "toolResult",
+      toolCallId: "upload-1",
+      toolName: "files_upload_prepare",
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          status: "exists",
+          uri: `axo://assets/${widgetHex}`,
+          uiUri: `ui://axo/widget/${widgetHex}`,
+          assetRef: `sha256:${widgetHex}`,
+          asset: { asset: `sha256:${widgetHex}`, name: "hello.html", mimeType: "text/html", size: Buffer.byteLength(widgetHtml) },
+        }),
+      }],
+    },
+  ].map((message, index) => record(index + 1, message));
+
+  const cloud = await startCloud(new Map([[chat, messages]]), [listed(chat, "Axo Widget", messages.length)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("**/api/auth/me", route => route.fulfill({ status: 401 }));
+    await page.route(`**/api/v1/account/assets/${widgetHex}`, route => route.fulfill({
+      contentType: "text/html",
+      headers: { "Content-Disposition": "attachment; filename=hello.html" },
+      body: widgetHtml,
+    }));
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chat}`, { waitUntil: "networkidle" });
+    const frame = page.frameLocator('[data-testid="agent-page"] iframe');
+    await frame.locator("#hello").getByText("Hello Axo Widget", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "Open", exact: true }).getAttribute("href"), `/w/${widgetHex}`);
+    assert.deepEqual(errors, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test("assistant message referencing ui://axo/widget/<sha256> renders inline WidgetFrame and denies tools/call on static widgets", browserOptions, async () => {
+  const chat = sid(12);
+  const widgetHex = "99".repeat(32);
+  const widgetHtml = `<!doctype html><html><body>
+    <p id="greeting">Assistant Widget Ready</p>
+    <div id="call-status"></div>
+    <button id="probe-tool">Probe tool</button>
+    <script>
+      let id = 1;
+      window.addEventListener("message", (event) => {
+        const msg = event.data;
+        if (msg?.jsonrpc === "2.0" && msg.id === 1 && msg.error) {
+          document.getElementById("call-status").textContent = "blocked:" + msg.error.code;
+        }
+      });
+      document.getElementById("probe-tool").onclick = () => {
+        parent.postMessage({ jsonrpc: "2.0", id: id++, method: "tools/call", params: { name: "any_tool", arguments: {} } }, "*");
+      };
+    </script>
+  </body></html>`;
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "Show my saved widget" }] },
+    { role: "assistant", content: [{ type: "text", text: `Here is your interactive dashboard:\n\n[Dashboard](ui://axo/widget/${widgetHex})` }] },
+  ].map((message, index) => record(index + 1, message));
+
+  const cloud = await startCloud(new Map([[chat, messages]]), [listed(chat, "Assistant Widget", messages.length)]);
+  const app = await startApp(cloud);
+  try {
+    const page = await app.browser.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("**/api/auth/me", route => route.fulfill({ status: 401 }));
+    await page.route(`**/api/v1/account/assets/${widgetHex}`, route => route.fulfill({
+      contentType: "text/html",
+      headers: { "Content-Disposition": "attachment; filename=dashboard.html" },
+      body: widgetHtml,
+    }));
+    await page.goto(`${app.appUrl}/__tests__/chat/${hostId}/${chat}`, { waitUntil: "networkidle" });
+    await page.getByText("Widget by agent · Dashboard").waitFor();
+    const frame = page.frameLocator('[data-testid="agent-page"] iframe');
+    await frame.locator("#greeting").getByText("Assistant Widget Ready", { exact: true }).waitFor();
+    await frame.getByRole("button", { name: "Probe tool" }).click();
+    await frame.locator("#call-status").getByText("blocked:-32601", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "Open", exact: true }).getAttribute("href"), `/w/${widgetHex}`);
+    assert.deepEqual(errors, []);
   } finally {
     await app.close();
   }

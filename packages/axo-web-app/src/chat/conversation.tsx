@@ -1,5 +1,5 @@
-import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
-import { ASSET_LIMITS, type ElicitationHistoryEntry } from "@axo/protocol";
+import { Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type KeyboardEvent, type TouchEvent, type WheelEvent } from "react";
+import { ASSET_LIMITS, MCP_APP_TOOL_CALL_PROXY_PATH, type ElicitationHistoryEntry, type McpAppModelContextUpdate } from "@axo/protocol";
 import { flushSync } from "react-dom";
 import { AxoMascot } from "../axo-mascot.tsx";
 import { BrandIcon } from "./brand-icon.tsx";
@@ -14,6 +14,7 @@ import { dictationDownloadMB } from "./parakeet-assets.ts";
 import { waveformHeight, type VoicePrompt } from "./voice.ts";
 import { ConversationFeed, type FeedItem } from "./feed.ts";
 import { HoldRow } from "./tool-views.tsx";
+import { McpAppHostBridgeContext, type McpAppHostBridge } from "./widget-frame.tsx";
 import { ProjectLink, useProjects } from "./projects.tsx";
 import { WorkspaceControls } from "./project-workspace.tsx";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
@@ -547,8 +548,60 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     : transcript?.question ? "Waiting for your answer"
       : transcript?.messages.some(message => message.tool?.status === "running") ? "Using tools…" : "Thinking…";
 
+  const widgetModelContextRef = useRef<Map<string, McpAppModelContextUpdate>>(new Map());
+  useEffect(() => {
+    widgetModelContextRef.current.clear();
+  }, [sessionKey]);
+  const mcpAppBridge = useMemo<McpAppHostBridge>(() => ({
+    callTool: async ({ name, arguments: args, uri, server, toolName }) => {
+      const response = await fetch(MCP_APP_TOOL_CALL_PROXY_PATH, {
+        method: "POST",
+        credentials: "include",
+        redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(server ? { server } : {}),
+          name,
+          arguments: args,
+          resourceUri: uri,
+          ...(toolName ? { sourceTool: toolName } : {}),
+        }),
+      });
+      const text = await response.text();
+      let parsed: unknown = null;
+      try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+      if (!response.ok) {
+        const errorObj = typeof parsed === "object" && parsed !== null && "error" in parsed
+          ? (parsed as { error?: { message?: unknown } }).error
+          : undefined;
+        const message = typeof errorObj?.message === "string" && errorObj.message.trim()
+          ? errorObj.message
+          : `Tool call failed (HTTP ${response.status})`;
+        throw new Error(message);
+      }
+      if (typeof parsed !== "object" || parsed === null) {
+        throw new Error("Invalid tool call response");
+      }
+      return parsed;
+    },
+    sendMessage: readOnly ? undefined : async (text: string) => {
+      const outcome = await workbench.sendText(text, "followUp");
+      return outcome.kind !== "failed";
+    },
+    updateModelContext: (update) => {
+      const store = widgetModelContextRef.current;
+      store.delete(update.uri);
+      store.set(update.uri, update);
+      if (store.size > 16) {
+        const oldest = store.keys().next().value;
+        if (oldest !== undefined) store.delete(oldest);
+      }
+    },
+  }), [workbench, readOnly]);
+
   return (
     <BranchContext.Provider value={scope}>
+    <McpAppHostBridgeContext.Provider value={mcpAppBridge}>
     <section className="conversation" aria-label="Conversation" ref={section}>
       <header className="layer-bar top conversation-header">
         <ShowSidebar />
@@ -660,6 +713,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
         />}
       </footer>
     </section>
+    </McpAppHostBridgeContext.Provider>
     </BranchContext.Provider>
   );
 }

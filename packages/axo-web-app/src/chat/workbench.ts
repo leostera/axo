@@ -2714,6 +2714,47 @@ export class ChatWorkbench {
     }
   }
 
+  /**
+   * Sends a user-confirmed programmatic message (for example from an MCP App `ui/message`) to the
+   * currently open chat without touching or restoring the composer's live draft.
+   */
+  async sendText(text: string, delivery: Delivery = "followUp"): Promise<SendOutcome> {
+    const trimmed = text.trim();
+    const selection = this.selection;
+    if (!trimmed || this.readOnly || selection?.kind !== "chat" || !this.ready()) {
+      return { kind: "failed" };
+    }
+    const hostId = this.openHostId;
+    const wasBusy = this.queueBusy;
+    const submission: Submission = {
+      key: this.draftKey(selection),
+      selection,
+      draft: trimmed,
+      files: [],
+      prompt: { id: this.newId(), text: trimmed, attachments: [], delivery, state: "sending" },
+    };
+    this.chat(selection.sessionId).pending.push(submission.prompt);
+    this.submissions.add(submission);
+    const work = async (): Promise<SendOutcome> => {
+      if (this.openHostId !== hostId || this.selection?.kind !== "chat" || this.selection.sessionId !== selection.sessionId || !this.ready()) {
+        return { kind: "failed" };
+      }
+      const chat = this.chat(selection.sessionId);
+      const protectedTurn = chat.cached || chat.transcript === null || this.protectedSessions.has(selection.sessionId) || this.questions(selection.sessionId).length > 0;
+      const effective = delivery === "interrupt" && protectedTurn ? "followUp" : delivery;
+      const queue = effective === "followUp" && (!!this.connection?.queue || (delivery === "followUp" && wasBusy));
+      return this.prompt(selection, submission, effective, queue);
+    };
+    const result = this.sendTail.then(work).catch(error => this.report(`Not sent: ${describe(error)}`));
+    this.sendTail = result;
+    try {
+      return await result;
+    } finally {
+      this.submissions.delete(submission);
+      this.changed();
+    }
+  }
+
   private async startChat(draft: Extract<Selection, { kind: "new" }>, submission: Submission): Promise<SendOutcome> {
     const host = this.openHost;
     if (!host || !this.ready()) return { kind: "failed" };

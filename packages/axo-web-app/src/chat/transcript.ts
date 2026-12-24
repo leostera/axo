@@ -1,7 +1,10 @@
-import { messageOriginSchema, webviewDetailsSchema, type MessageOrigin, type WebviewDetails } from "@axo/protocol";
+import { axoWidgetUri, messageOriginSchema, type MessageOrigin, type WebviewDetails } from "@axo/protocol";
 import { expandedSkill } from "./skills.ts";
 import { parseShareStatus, type ShareStatus } from "./share-status.ts";
 import { parseMarkdown, type MarkdownBlock } from "./markdown.ts";
+import { extractAssistantWidgets, extractToolUi, type McpAppWidget } from "./mcp-apps.ts";
+
+export type { McpAppWidget };
 
 /**
  * A conversation as the host's records tell it: a port of the phone's `ChatTranscript`. The
@@ -36,6 +39,8 @@ export interface ToolActivity {
   readonly files?: readonly ChatFile[];
   /** An interactive page this tool stored. Rendered instead of the tool card. */
   readonly page?: WebviewDetails | null;
+  /** An MCP App or `ui://axo/widget/<sha256>` UI resource produced by this tool. */
+  readonly mcpApp?: McpAppWidget | null;
 }
 
 /**
@@ -92,6 +97,8 @@ export interface ChatMessage {
   readonly origin?: string;
   /** First-class structured origin persisted as `axoOrigin` on `pi/3` records (zero regex parsing). */
   readonly structuredOrigin?: MessageOrigin;
+  /** Inline `ui://axo/widget/<sha256>` widgets referenced by an assistant message. */
+  readonly widgets?: readonly McpAppWidget[];
 }
 
 export type QuestionKind = "confirm" | "input" | "select" | "editor" | "custom";
@@ -112,6 +119,7 @@ interface ToolResult {
   images: ChatImage[];
   files: ChatFile[];
   page?: WebviewDetails | null;
+  mcpApp?: McpAppWidget | null;
 }
 
 export function toolKind(name: string): ToolKind {
@@ -248,6 +256,8 @@ export class ChatTranscript {
   /** A receipt whose user message has not been read yet. */
   private receipt: string | null = null;
   private results = new Map<string, ToolResult>();
+  /** Raw arguments of in-flight tool calls, retained only until matched so MCP Apps receive `tool-input`. */
+  private pendingToolArgs = new Map<string, Record<string, unknown>>();
   /**
    * When each recorded reply was started, as Pi stamps it. A reply's progress carries the same
    * stamp, so a snapshot that arrives after its record (or is replayed on reopening) is known.
@@ -362,6 +372,7 @@ export class ChatTranscript {
   private rebuild(): void {
     this.messages = [];
     this.results = new Map();
+    this.pendingToolArgs = new Map();
     this.recordedReplies = new Set();
     this.delivered = new Map();
     this.queued = [];
@@ -443,12 +454,40 @@ export class ChatTranscript {
       const result = callId ? this.results.get(callId) : undefined;
       if (callId && result) this.results.delete(callId);
       const output = callId ? this.toolOutput.get(callId) : undefined;
-      const tool = piece.tool && result ? filled(piece.tool, result) : piece.tool && output ? { ...piece.tool, output } : piece.tool;
+      let matchedResult = result;
+      if (matchedResult?.mcpApp && piece.tool) {
+        const needsInput = Boolean(piece.rawArgs && !matchedResult.mcpApp.toolInput);
+        const needsName = Boolean(!matchedResult.mcpApp.toolName && piece.tool.name);
+        if (needsInput || needsName) {
+          matchedResult = {
+            ...matchedResult,
+            mcpApp: {
+              ...matchedResult.mcpApp,
+              ...(needsInput ? { toolInput: piece.rawArgs } : {}),
+              ...(needsName ? { toolName: piece.tool.name } : {}),
+            },
+          };
+        }
+      }
+      const tool = piece.tool && matchedResult ? filled(piece.tool, matchedResult) : piece.tool && output ? { ...piece.tool, output } : piece.tool;
       if (role === "assistant" && piece.tool) {
         startedTools = true;
-        if (!result) {
-          if (callId) this.activeTurnTools.add(callId);
-          else this.unidentifiedOpenTool = true;
+        if (!matchedResult) {
+          if (callId) {
+            this.activeTurnTools.add(callId);
+            if (piece.rawArgs) this.pendingToolArgs.set(callId, piece.rawArgs);
+          } else {
+            this.unidentifiedOpenTool = true;
+          }
+        }
+      }
+      let widgets: McpAppWidget[] | undefined;
+      if (piece.role === "assistant" && piece.text) {
+        const extracted = extractAssistantWidgets(piece.text);
+        if (extracted.length) {
+          const priorUris = recentTurnWidgetUris(this.messages);
+          const fresh = extracted.filter(widget => !priorUris.has(widget.uri));
+          if (fresh.length) widgets = fresh;
         }
       }
       const pieceId = index === 0 ? id : `${id}#${index}`;
@@ -462,6 +501,7 @@ export class ChatTranscript {
         ...(piece.hasAttachments ? { hasAttachments: true } : {}),
         ...(piece.origin ? { origin: piece.origin } : {}),
         ...(role === "user" && entry.axoOrigin ? { structuredOrigin: entry.axoOrigin } : {}),
+        ...(widgets ? { widgets } : {}),
       }));
     });
     if (role === "assistant") {
@@ -493,20 +533,26 @@ export class ChatTranscript {
       }
       images.push(image);
     }
+    const index = this.messages.findIndex(candidate => candidate.tool?.callId === callId);
+    const matchedToolName = index >= 0 ? this.messages[index]!.tool?.name ?? null : null;
+    const toolName = matchedToolName ?? (typeof message.toolName === "string" ? message.toolName : null);
+    const rawArgs = this.pendingToolArgs.get(callId);
+    this.pendingToolArgs.delete(callId);
+    const { page, mcpApp } = extractToolUi(message, toolName, callId, rawArgs);
     const result: ToolResult = {
       status: message.isError === true ? "failed" : "completed",
       output,
       truncated: message.truncated === true,
       images,
       files: assetFilesIn(output),
-      page: pageIn(message.details),
+      page,
+      mcpApp,
     };
     this.toolOutput.delete(callId);
     this.activeTurnTools.delete(callId);
     if (this.turnPhase !== "settled") {
       this.turnPhase = this.hasRunningTools ? "runningTools" : "awaitingAfterTools";
     }
-    const index = this.messages.findIndex(candidate => candidate.tool?.callId === callId);
     if (index >= 0) {
       this.results.delete(callId);
       this.changeTool(index, tool => filled(tool, result));
@@ -538,12 +584,28 @@ function filled(tool: ToolActivity, result: ToolResult): ToolActivity {
     images: result.images,
     ...(result.files.length ? { files: result.files } : {}),
     page: result.page,
+    ...(result.mcpApp ? { mcpApp: result.mcpApp } : {}),
   };
 }
 
-function pageIn(value: unknown): WebviewDetails | null {
-  const parsed = webviewDetailsSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
+/** Collects widget URIs already rendered by tools in the current assistant turn (since last user message). */
+function recentTurnWidgetUris(messages: readonly ChatMessage[]): Set<string> {
+  const uris = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (msg.role === "user") break;
+    if (msg.tool?.status === "completed") {
+      if (msg.tool.mcpApp?.uri) uris.add(msg.tool.mcpApp.uri);
+      if (msg.tool.page?.asset) {
+        const uri = axoWidgetUri(msg.tool.page.asset);
+        if (uri) uris.add(uri);
+      }
+    }
+    if (msg.widgets) {
+      for (const w of msg.widgets) uris.add(w.uri);
+    }
+  }
+  return uris;
 }
 
 /** An image asset, named as an attachment is: `{"asset":"sha256:<hex>","mimeType":"image/…"}`. */
@@ -691,6 +753,7 @@ interface Piece {
   skill?: ChatMessage["skill"];
   text: string;
   tool: ToolActivity | null;
+  rawArgs?: Record<string, unknown>;
   images: ChatImage[];
   files?: ChatFile[];
   hasAttachments?: boolean;
@@ -747,7 +810,8 @@ function pieces(message: Record<string, unknown>, role: string): Piece[] {
   // Some events list the calls apart from the content.
   for (const call of Array.isArray(message.toolCalls) ? message.toolCalls : []) {
     const tool = toolActivity(call);
-    if (tool) found.push({ role: "tool", text: "", tool, images: [] });
+    const rawArgs = asObject(asObject(call)?.arguments) ?? undefined;
+    if (tool) found.push({ role: "tool", text: "", tool, rawArgs, images: [] });
   }
   return found;
 }
@@ -814,7 +878,8 @@ function assistantBlocks(content: unknown): Piece[] {
       case "toolCall": {
         flushWords();
         const tool = toolActivity(block);
-        if (tool) found.push({ role: "tool", text: "", tool, images: [] });
+        const rawArgs = asObject(block.arguments) ?? undefined;
+        if (tool) found.push({ role: "tool", text: "", tool, rawArgs, images: [] });
         break;
       }
     }
