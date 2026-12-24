@@ -131,6 +131,24 @@ test("transcript notices survive reconstruction without exposing raw errors or s
     ["assistant", "Partial reply"],
     ["warning", "Context limit reached. Compact the conversation or start a new session."],
   ]);
+
+  // Axo Cloud terminal failures (api: "axo-cloud") always render actionable warnings instead of disappearing silently.
+  const cloudRecords = [
+    said(1, "user", "Run cloud turn"),
+    said(2, "assistant", [], { api: "axo-cloud", stopReason: "error", errorMessage: "Cloud provider routes exhausted. Tried cloudflare:acct:google-ai-studio/gemini-4-neon (provider HTTP 403)." }),
+    said(3, "assistant", [], { api: "axo-cloud", stopReason: "error", errorMessage: "Cloud provider routes exhausted. Tried cloudflare:acct:anthropic/claude-sonnet-4-6 (provider HTTP 402)." }),
+    said(4, "assistant", [], { api: "axo-cloud", stopReason: "error", errorMessage: "Cloud provider routes exhausted. Tried cloudflare:acct:workers-ai/@cf/zai-org/glm-5.2 (provider HTTP 410)." }),
+    said(5, "assistant", [], { api: "axo-cloud", stopReason: "error", errorMessage: "Cloud provider routes exhausted. Tried openai:acct:gpt-5 (cooldown active)." }),
+  ];
+  const cloudTranscript = transcriptOf(cloudRecords);
+  cloudTranscript.append(cloudRecords);
+  assert.deepEqual(cloudTranscript.messages.map(({ role, text }) => [role, text]), [
+    ["user", "Run cloud turn"],
+    ["warning", "Provider authentication or permission failed (HTTP 401/403). Check your credentials, BYOK keys, or billing in Settings → Providers."],
+    ["warning", "Provider quota exhausted. Switch models or check your provider account."],
+    ["warning", "This model is unavailable or deprecated on the selected provider. Choose another model."],
+    ["warning", "Provider rate limit or cooldown active. Try another model or clear cooldowns in Settings → Providers."],
+  ]);
 });
 
 // MARK: - Markdown

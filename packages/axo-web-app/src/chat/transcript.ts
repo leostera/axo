@@ -612,15 +612,28 @@ function pieces(message: Record<string, unknown>, role: string): Piece[] {
   return found;
 }
 
-/** Only recognized provider failures get specific copy. Never render the raw provider error. */
+/** Only recognized provider failures (and Axo Cloud's own redacted terminal errors) get rendered. Never render raw upstream errors. */
 function limitWarning(message: Record<string, unknown>): string | null {
   if (message.stopReason !== "error" || typeof message.errorMessage !== "string") return null;
-  const error = message.errorMessage.slice(0, 4096).toLowerCase();
+  const raw = message.errorMessage.slice(0, 4096).trim();
+  const error = raw.toLowerCase();
   if (/context_length_exceeded|context_window_exceeded|(?:prompt|input) is too long|maximum context length|context window (?:is full|exceeded)|exceeds (?:the )?context window/.test(error)) {
     return "Context limit reached. Compact the conversation or start a new session.";
   }
-  if (/insufficient_quota|usage_limit_reached|credit balance is too low|insufficient credits|out of credits|exceeded your current quota|spending limit reached/.test(error)) {
+  if (/insufficient_quota|usage_limit_reached|credit balance is too low|insufficient credits|out of credits|exceeded your current quota|spending limit reached|provider http 402/.test(error)) {
     return "Provider quota exhausted. Switch models or check your provider account.";
+  }
+  if (message.api === "axo-cloud") {
+    if (/provider http (?:401|403)/.test(error)) {
+      return "Provider authentication or permission failed (HTTP 401/403). Check your credentials, BYOK keys, or billing in Settings → Providers.";
+    }
+    if (/provider http (?:404|410)|model unavailable/.test(error)) {
+      return "This model is unavailable or deprecated on the selected provider. Choose another model.";
+    }
+    if (/provider http 429|cooldown active/.test(error)) {
+      return "Provider rate limit or cooldown active. Try another model or clear cooldowns in Settings → Providers.";
+    }
+    return raw ? raw.slice(0, 320) : "The cloud turn failed. Check Settings → Providers and try again.";
   }
   return null;
 }

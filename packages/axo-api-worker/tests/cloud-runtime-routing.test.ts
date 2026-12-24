@@ -318,3 +318,109 @@ test("pinned cloud session still completes when connected account catalog transi
   assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "stop");
   assert.equal(assistants(f, session.sessionId).at(-1).content[0].text, "Still works");
 });
+
+test("Cloudflare AI Gateway session e2e: streams compat reasoning + tool loop and records terminal 402/403 errors", async t => {
+  const f = cloudRuntimeFixture();
+  const cfAccountId = "00000000-0000-4000-8000-0000000000cf";
+  const workersAiTarget: CloudProviderTarget = { provider: "cloudflare", accountId: cfAccountId, model: "workers-ai/@cf/openai/gpt-oss-120b" };
+  const geminiTarget: CloudProviderTarget = { provider: "cloudflare", accountId: cfAccountId, model: "google-ai-studio/gemini-4-neon" };
+  const snapshot = cloudProvidersSnapshotSchema.parse({
+    providers: [{
+      id: "cloudflare",
+      label: "Cloudflare AI Gateway",
+      connected: true,
+      models: [
+        { id: workersAiTarget.model, label: workersAiTarget.model },
+        { id: geminiTarget.model, label: geminiTarget.model },
+      ],
+      supportsDeviceLogin: false,
+      supportsOAuthCodeLogin: false,
+      supportsApiKey: true,
+      accounts: [{
+        provider: "cloudflare",
+        accountId: cfAccountId,
+        label: "Cloudflare Work",
+        connected: true,
+        authKind: "apiKey",
+        generation: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        defaultModel: null,
+        models: [
+          { id: workersAiTarget.model, label: workersAiTarget.model },
+          { id: geminiTarget.model, label: geminiTarget.model },
+        ],
+      }],
+    }],
+    defaultModel: null,
+    defaultSelection: { mode: "pinned", ...workersAiTarget, thinking: "low" },
+    fallbackPolicy: { enabled: false, primary: workersAiTarget, fallbacks: [] },
+    cooldowns: [],
+  });
+  f.deps.account.cloudProviderRequest = async () => structuredClone(snapshot);
+  f.deps.account.resolveCloudProvider = async (provider, accountId) => ({
+    provider: provider!,
+    accountId: accountId!,
+    baseUrl: "https://gateway.ai.cloudflare.com/v1/776b37f0f2474156eb01cf93c764b2e9/default",
+    credential: { kind: "apiKey", apiKey: "cfat-e2e-secret" },
+  });
+  f.deps.account.recordCloudProviderCooldown = async (target, failure) => {
+    snapshot.cooldowns.push({ targetKey: cloudTargetKey(target), ...failure, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  };
+  let toolCalls = 0;
+  f.deps.tools = async () => ({
+    definitions: [{ name: "side_effect", description: "Test tool", inputSchema: { type: "object", properties: {} } }],
+    call: async name => { toolCalls++; return `ran:${name}`; },
+  });
+
+  const seenRequests: Array<{ url: string; auth: string | null; cfAuth: string | null; model: string }> = [];
+  let turn = 0;
+  t.mock.method(globalThis, "fetch", async (url: unknown, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    const body = JSON.parse(String(init.body));
+    seenRequests.push({ url: String(url), auth: headers.get("authorization"), cfAuth: headers.get("cf-aig-authorization"), model: body.model });
+    turn++;
+    if (turn === 1) {
+      // Workers AI compat stream emitting delta.reasoning + tool call
+      return sse(
+        frame({ choices: [{ index: 0, delta: { reasoning: "Need tool" } }] }) +
+        tool("call_cf_1", true) +
+        done,
+      );
+    }
+    if (turn === 2) {
+      return sse(text("Cloudflare tool complete!", true) + done);
+    }
+    return new Response(JSON.stringify({ error: [{ code: 2049, message: "No BYOK key" }] }), { status: 403 });
+  });
+
+  // 1. Start a Cloud session, send prompt, verify thinking + tool execution + final text reply.
+  const session = await f.runtime.create("CF E2E");
+  await f.runtime.prompt(session.sessionId, "Run the tool");
+  await f.flush();
+
+  assert.equal(toolCalls, 1);
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[0]!.url, "https://gateway.ai.cloudflare.com/v1/776b37f0f2474156eb01cf93c764b2e9/default/compat/chat/completions");
+  assert.equal(seenRequests[0]!.auth, null, "never send Authorization header alongside cf-aig-authorization");
+  assert.equal(seenRequests[0]!.cfAuth, "Bearer cfat-e2e-secret");
+  assert.equal(seenRequests[0]!.model, workersAiTarget.model);
+  const replyMsgs = f.records.get(session.sessionId)!.map(r => JSON.parse(r.line).message).filter(m => m?.role === "assistant");
+  assert.equal(replyMsgs[0].content[0].type, "thinking");
+  assert.equal(replyMsgs[0].content[0].thinking, "Need tool");
+  assert.equal(replyMsgs.at(-1).stopReason, "stop");
+  assert.equal(replyMsgs.at(-1).content[0].text, "Cloudflare tool complete!");
+
+  // 2. Switch to an unconfigured BYOK model -> HTTP 403 records a sanitized terminal error on api: "axo-cloud" + cooldown.
+  await f.runtime.setModel(session.sessionId, { provider: qualifiedProvider(geminiTarget), id: geminiTarget.model });
+  await f.runtime.prompt(session.sessionId, "Try Gemini");
+  await f.flush();
+
+  const failed = f.records.get(session.sessionId)!.map(r => JSON.parse(r.line).message).filter(m => m?.role === "assistant").at(-1);
+  assert.equal(failed.api, "axo-cloud");
+  assert.equal(failed.stopReason, "error");
+  assert.match(failed.errorMessage, /provider HTTP 403/);
+  assert.equal(failed.errorMessage.includes("cfat-e2e-secret"), false);
+  assert.equal(snapshot.cooldowns.length, 1);
+  assert.equal(snapshot.cooldowns[0]!.statusCode, 403);
+});

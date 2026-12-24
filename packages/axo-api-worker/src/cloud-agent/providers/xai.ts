@@ -45,7 +45,8 @@ export function xaiAdapter(input: CloudCompletionInput, message: CloudAssistantM
         const choice = object(raw);
         if (number(choice.index) !== 0) continue;
         const delta = object(choice.delta);
-        if (delta.reasoning_content) appendText(message, "thinking", string(delta.reasoning_content));
+        const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
+        if (reasoningDelta) appendText(message, "thinking", string(reasoningDelta));
         if (delta.content) appendText(message, "text", string(delta.content));
         for (const rawCall of array(delta.tool_calls)) {
           const call = object(rawCall), fn = object(call.function), index = number(call.index);

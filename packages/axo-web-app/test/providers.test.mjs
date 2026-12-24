@@ -605,3 +605,43 @@ test("Ask Axo without a provider offers inline Settings → Providers and keeps 
     assert.equal(sessions.length, 1, "connecting a provider resumes the same Cloud conversation");
   }, []);
 });
+
+test("Cloud session e2e: fuzzy searches Cloudflare multi-provider models and renders terminal cloud errors visibly", browserOptions, async () => {
+  const cfCatalog = [
+    { provider: "cloudflare:acct-cf", providerLabel: "Cloudflare AI Gateway · Cloudflare Work", id: "anthropic/claude-opus-4-6", name: "anthropic/claude-opus-4-6 · Cloudflare Work", thinkingLevels: ["off", "high"] },
+    { provider: "cloudflare:acct-cf", providerLabel: "Cloudflare AI Gateway · Cloudflare Work", id: "google-ai-studio/gemini-3-pro", name: "google-ai-studio/gemini-3-pro · Cloudflare Work", thinkingLevels: ["off", "high"] },
+    { provider: "cloudflare:acct-cf", providerLabel: "Cloudflare AI Gateway · Cloudflare Work", id: "deepseek/deepseek-v4.1-flash", name: "deepseek/deepseek-v4.1-flash · Cloudflare Work", thinkingLevels: ["off", "high"] },
+    { provider: "cloudflare:acct-cf", providerLabel: "Cloudflare AI Gateway · Cloudflare Work", id: "workers-ai/@cf/openai/gpt-oss-120b", name: "workers-ai/@cf/openai/gpt-oss-120b · Cloudflare Work", thinkingLevels: ["off", "low"] },
+  ];
+  await cloudAssistantFixture(async ({ app, page, cloud, sessions }) => {
+    await page.goto(app.appUrl + base + "/assistant", { waitUntil: "networkidle" });
+    await page.getByRole("button", { name: "Model: Cloud default", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: "Choose model", exact: true });
+    const search = picker.getByRole("combobox", { name: "Search models", exact: true });
+    await search.fill("deep seek");
+    const firstDeepSeek = await picker.getByRole("option").first().textContent();
+    assert.match(firstDeepSeek, /deepseek-v4\.1-flash/);
+    await search.fill("gemini");
+    const firstGemini = await picker.getByRole("option").first().textContent();
+    assert.match(firstGemini, /gemini-3-pro/);
+    await picker.getByRole("option", { name: /gemini-3-pro/ }).click();
+    await picker.waitFor({ state: "detached" });
+
+    // Start the Cloud session by sending a prompt and verify both reply and visible terminal error rendering.
+    const draft = page.getByRole("textbox", { name: "Message", exact: true });
+    await draft.fill("Test Cloudflare Gemini");
+    await draft.press("Enter");
+    for (let i = 0; i < 100 && cloud.prompts.length < 1; i++) await sleep(20);
+    assert.equal(cloud.prompts.length, 1);
+    const sid = sessions[0].sessionId;
+    cloud.write(sid, {
+      role: "assistant",
+      api: "axo-cloud",
+      content: [],
+      stopReason: "error",
+      errorMessage: "Cloud provider routes exhausted. Tried cloudflare:acct-cf:google-ai-studio/gemini-3-pro (provider HTTP 403).",
+      timestamp: Date.now(),
+    });
+    await page.getByText(/Provider authentication or permission failed \(HTTP 401\/403\)/).waitFor();
+  }, cfCatalog);
+});

@@ -687,15 +687,28 @@ public struct ChatTranscript: Equatable, Sendable {
     }
   }
 
-  /// Only recognized provider failures get specific copy. Never render the raw provider error.
+  /// Only recognized provider failures (and Axo Cloud's own redacted terminal errors) get rendered. Never render raw upstream errors.
   private static func limitWarning(of message: JSONValue) -> String? {
-    guard message["stopReason"]?.stringValue == "error", let raw = message["errorMessage"]?.stringValue else { return nil }
-    let error = raw.prefix(4096).lowercased()
+    guard message["stopReason"]?.stringValue == "error", let rawValue = message["errorMessage"]?.stringValue else { return nil }
+    let raw = String(rawValue.prefix(4096)).trimmingCharacters(in: .whitespacesAndNewlines)
+    let error = raw.lowercased()
     if error.contains(/context_length_exceeded|context_window_exceeded|(?:prompt|input) is too long|maximum context length|context window (?:is full|exceeded)|exceeds (?:the )?context window/) {
       return "Context limit reached. Compact the conversation or start a new session."
     }
-    if error.contains(/insufficient_quota|usage_limit_reached|credit balance is too low|insufficient credits|out of credits|exceeded your current quota|spending limit reached/) {
+    if error.contains(/insufficient_quota|usage_limit_reached|credit balance is too low|insufficient credits|out of credits|exceeded your current quota|spending limit reached|provider http 402/) {
       return "Provider quota exhausted. Switch models or check your provider account."
+    }
+    if message["api"]?.stringValue == "axo-cloud" {
+      if error.contains(/provider http (?:401|403)/) {
+        return "Provider authentication or permission failed (HTTP 401/403). Check your credentials, BYOK keys, or billing in Settings → Providers."
+      }
+      if error.contains(/provider http (?:404|410)|model unavailable/) {
+        return "This model is unavailable or deprecated on the selected provider. Choose another model."
+      }
+      if error.contains(/provider http 429|cooldown active/) {
+        return "Provider rate limit or cooldown active. Try another model or clear cooldowns in Settings → Providers."
+      }
+      return raw.isEmpty ? "The cloud turn failed. Check Settings → Providers and try again." : String(raw.prefix(320))
     }
     return nil
   }

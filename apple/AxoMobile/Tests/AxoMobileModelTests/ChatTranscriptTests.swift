@@ -362,4 +362,20 @@ final class ChatTranscriptTests: XCTestCase {
     XCTAssertEqual(transcript.messages.last?.text, "", "a picture alone is still a message")
     XCTAssertEqual(transcript.messages.last?.images.count, 1)
   }
+
+  func testCloudTerminalErrorsRenderActionableWarnings() {
+    var transcript = ChatTranscript()
+    transcript.append([
+      message(1, role: "user", content: #""Try Gemini""#),
+      record(2, #"{"role":"assistant","api":"axo-cloud","content":[],"stopReason":"error","errorMessage":"Cloud provider routes exhausted. Tried cloudflare:acct:google-ai-studio/gemini-4-neon (provider HTTP 403)."}"#),
+      record(3, #"{"role":"assistant","api":"axo-cloud","content":[],"stopReason":"error","errorMessage":"Cloud provider routes exhausted. Tried cloudflare:acct:anthropic/claude-sonnet-4-6 (provider HTTP 402)."}"#),
+      record(4, #"{"role":"assistant","api":"axo-cloud","content":[],"stopReason":"error","errorMessage":"Cloud provider routes exhausted. Tried cloudflare:acct:workers-ai/@cf/zai-org/glm-5.2 (provider HTTP 410)."}"#),
+    ])
+    XCTAssertEqual(transcript.messages.map(\.text), [
+      "Try Gemini",
+      "Provider authentication or permission failed (HTTP 401/403). Check your credentials, BYOK keys, or billing in Settings → Providers.",
+      "Provider quota exhausted. Switch models or check your provider account.",
+      "This model is unavailable or deprecated on the selected provider. Choose another model.",
+    ])
+  }
 }
