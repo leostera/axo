@@ -25,7 +25,7 @@ const message = (stopReason: CloudAssistantMessage["stopReason"] = "stop", statu
 });
 function fixture() {
   const state = snapshot(), controller = new AbortController();
-  const resolved: string[] = [], cooled: { target: CloudProviderTarget; failure: CloudRouteFailure }[] = [];
+  const resolved: string[] = [], cooled: { target: CloudProviderTarget; failure: CloudRouteFailure }[] = [], cleared: CloudProviderTarget[] = [];
   const account = {
     async resolveCloudProvider(provider?: CloudProviderTarget["provider"], accountId?: string): Promise<ResolvedCloudProvider | null> {
       const target = targets.find(t => t.provider === provider && t.accountId === accountId)!;
@@ -36,9 +36,14 @@ function fixture() {
       cooled.push({ target, failure });
       state.cooldowns.push({ targetKey: cloudTargetKey(target), ...failure, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
     },
+    async clearCloudProviderCooldown(target: CloudProviderTarget) {
+      cleared.push(target);
+      const key = cloudTargetKey(target);
+      state.cooldowns = state.cooldowns.filter(c => c.targetKey !== key);
+    },
   };
   const router = () => new CloudRunRouter(cloudRouteChain(state, AUTO_MODEL), account, async () => state, controller.signal);
-  return { state, controller, resolved, cooled, account, router };
+  return { state, controller, resolved, cooled, cleared, account, router };
 }
 
 test("explicit Auto and pinned chains preserve order and deduplicate physical targets ignoring thinking", () => {
@@ -223,33 +228,56 @@ test("explicitly pinned target is still attempted when connected account has tra
   assert.equal(f.cooled.length, 0);
 });
 
-test("explicitly pinned target still honors cooldowns, disconnection, non-empty catalog mismatch and fallback on error", async () => {
+test("explicitly pinned target bypasses cooldowns and clears on recovery, while honoring disconnection, non-empty catalog mismatch and fallback cooldowns", async () => {
+  const pinnedTarget = targets[2]!;
+
   // Non-empty catalog that excludes the pinned model still skips as model unavailable.
   const f1 = fixture();
-  const pinnedTarget = targets[2]!;
   f1.state.providers[2]!.accounts[0]!.models = [{ id: "different-model", label: "Different" }];
   const chain1 = cloudRouteChain(f1.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
   const result1 = await new CloudRunRouter(chain1, f1.account, async () => f1.state, f1.controller.signal, { pinned: true }).complete(async () => message());
   assert.notEqual(result1.accountId, pinnedTarget.accountId);
   assert.equal(f1.resolved.includes(cloudTargetKey(pinnedTarget)), false);
 
-  // Cooldown takes precedence even when catalog is empty.
+  // Disconnected pinned account still skips without dispatch.
+  const f1b = fixture();
+  f1b.state.providers[2]!.accounts[0]!.connected = false;
+  const chain1b = cloudRouteChain(f1b.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
+  const result1b = await new CloudRunRouter(chain1b, f1b.account, async () => f1b.state, f1b.controller.signal, { pinned: true }).complete(async () => message());
+  assert.notEqual(result1b.accountId, pinnedTarget.accountId);
+  assert.equal(f1b.resolved.includes(cloudTargetKey(pinnedTarget)), false);
+
+  // Explicitly pinned primary target bypasses active cooldown (including with empty catalog) and clears it on recovery.
   const f2 = fixture();
   f2.state.providers[2]!.accounts[0]!.models = [];
   f2.state.cooldowns.push({ targetKey: cloudTargetKey(pinnedTarget), reason: "provider HTTP 429", statusCode: 429, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
   const chain2 = cloudRouteChain(f2.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
   const result2 = await new CloudRunRouter(chain2, f2.account, async () => f2.state, f2.controller.signal, { pinned: true }).complete(async () => message());
-  assert.notEqual(result2.accountId, pinnedTarget.accountId);
-  assert.equal(f2.resolved.includes(cloudTargetKey(pinnedTarget)), false);
+  assert.equal(result2.accountId, pinnedTarget.accountId);
+  assert.deepEqual(f2.resolved, [cloudTargetKey(pinnedTarget)]);
+  assert.equal(f2.cleared.length, 1);
+  assert.equal(f2.cleared[0]!.accountId, pinnedTarget.accountId);
+  assert.deepEqual(f2.state.cooldowns, []);
 
-  // If the pinned empty-catalog attempt actually returns HTTP 400, it cools and falls back cleanly.
+  // Non-pinned (Auto) route still honors active cooldowns without dispatching to the cooled target.
+  const f2b = fixture();
+  f2b.state.cooldowns.push({ targetKey: cloudTargetKey(targets[0]!), reason: "provider HTTP 429", statusCode: 429, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  const result2b = await f2b.router().complete(async () => message());
+  assert.equal(result2b.accountId, targets[1]!.accountId);
+  assert.equal(f2b.resolved.includes(cloudTargetKey(targets[0]!)), false);
+  assert.equal(f2b.cleared.length, 0);
+
+  // If the pinned empty-catalog attempt actually returns HTTP 400, it cools and falls back cleanly, honoring cooldowns on fallback routes.
   const f3 = fixture();
   f3.state.providers[2]!.accounts[0]!.models = [];
   const chain3 = cloudRouteChain(f3.state, { provider: qualifiedProvider(pinnedTarget), id: pinnedTarget.model });
+  const firstFallback = chain3[1]!;
+  f3.state.cooldowns.push({ targetKey: cloudTargetKey(firstFallback), reason: "provider HTTP 503", statusCode: 503, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
   let calls = 0;
   const result3 = await new CloudRunRouter(chain3, f3.account, async () => f3.state, f3.controller.signal, { pinned: true }).complete(async () => ++calls === 1 ? message("error", 400) : message());
   assert.equal(calls, 2);
   assert.equal(f3.cooled[0]!.target.accountId, pinnedTarget.accountId);
   assert.equal(f3.cooled[0]!.failure.statusCode, 400);
-  assert.notEqual(result3.accountId, pinnedTarget.accountId);
+  assert.equal(f3.resolved.includes(cloudTargetKey(firstFallback)), false);
+  assert.equal(result3.accountId, chain3[2]!.accountId);
 });
