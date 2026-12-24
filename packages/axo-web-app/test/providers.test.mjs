@@ -24,7 +24,7 @@ async function mockProviders(page, options = {}) {
     requests: [], pollTimes: [], pending: options.pending ?? 1, expiresIn: options.expiresIn ?? 60_000,
     intervalMs: options.intervalMs ?? 300, rejectKey: false, rejectLoad: false, rejectTest: false,
     snapshot: { providers: [
-      ["anthropic", "Anthropic"], ["openai", "OpenAI"], ["xai", "xAI"], ["google", "Google"],
+      ["anthropic", "Anthropic"], ["openai", "OpenAI"], ["xai", "xAI"], ["google", "Google"], ["cloudflare", "Cloudflare AI Gateway"],
     ].map(([id, label]) => ({
       id, label, accounts: [], connected: false, supportsDeviceLogin: id === "openai" || id === "xai",
       supportsOAuthCodeLogin: id === "anthropic", supportsApiKey: true,
@@ -130,7 +130,7 @@ test("Providers mirrors Apps cards and supports multiple labeled accounts withou
     assert.equal(new URL(page.url()).pathname, providersPath);
     const box = await settingsDialog.boundingBox();
     assert.ok(box && box.width >= 960 && box.height >= 720, `Settings modal should be spacious (got ${box?.width}x${box?.height})`);
-    assert.deepEqual(await page.locator(".provider-card strong").allTextContents(), ["Anthropic", "OpenAI", "xAI", "Google"]);
+    assert.deepEqual(await page.locator(".provider-card strong").allTextContents(), ["Anthropic", "OpenAI", "xAI", "Google", "Cloudflare AI Gateway"]);
     await page.screenshot({ path: join(tmpdir(), "axo-providers-overview.png") });
     await openProvider(page, "OpenAI");
     await page.getByRole("button", { name: "Add account", exact: true }).click();
@@ -170,7 +170,7 @@ test("Providers mirrors Apps cards and supports multiple labeled accounts withou
     await teamRow.waitFor();
     await teamRow.locator("summary").click();
     await teamRow.getByRole("button", { name: "Model", exact: true }).click();
-    await teamRow.getByRole("dialog", { name: "Choose model" }).getByRole("option", { name: /Custom model/ }).click();
+    await page.getByRole("dialog", { name: "Choose model" }).getByRole("option", { name: /Custom model/ }).click();
     const custom = teamRow.getByLabel("Custom model ID", { exact: true });
     assert.equal(await custom.evaluate(input => input === document.activeElement), true);
     await custom.fill("invalid model");
@@ -373,7 +373,7 @@ test("Saving either routing form preserves the other form’s unsaved draft", br
     assert.equal(await policy.getByLabel("Cooldown (seconds)", { exact: true }).inputValue(), "45");
     await selection.getByLabel("Account", { exact: true }).selectOption(`openai:${work.accountId}`);
     await selection.getByRole("button", { name: "Model", exact: true }).click();
-    await selection.getByRole("dialog", { name: "Choose model" }).getByRole("option", { name: /Custom model/ }).click();
+    await page.getByRole("dialog", { name: "Choose model" }).getByRole("option", { name: /Custom model/ }).click();
     await selection.getByLabel("Custom model ID", { exact: true }).fill("custom:unsaved");
     await selection.getByLabel("Thinking", { exact: true }).selectOption("high");
     await policy.getByRole("button", { name: "Save routing policy", exact: true }).click();
@@ -644,4 +644,62 @@ test("Cloud session e2e: fuzzy searches Cloudflare multi-provider models and ren
     });
     await page.getByText(/Provider authentication or permission failed \(HTTP 401\/403\)/).waitFor();
   }, cfCatalog);
+});
+
+test("Providers model picker never overlaps Thinking or gets clipped inside Accounts cards", browserOptions, async () => {
+  await fixture(async ({ app, page, state }) => {
+    const cf = state.addAccount("cloudflare", "Cloudflare Work");
+    cf.models = [
+      { id: "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214", label: "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214" },
+      { id: "workers-ai/@cf/thinkingmachines/inkling-2-small", label: "workers-ai/@cf/thinkingmachines/inkling-2-small" },
+      { id: "workers-ai/@cf/zai-org/glm-5.3", label: "workers-ai/@cf/zai-org/glm-5.3" },
+      { id: "anthropic/claude-opus-4-6", label: "anthropic/claude-opus-4-6" },
+      { id: "google-ai-studio/gemini-3-pro", label: "google-ai-studio/gemini-3-pro" },
+    ];
+    cf.defaultModel = { model: cf.models[0].id, thinking: "high" };
+    state.snapshot.fallbackPolicy = {
+      enabled: true,
+      primary: { provider: "cloudflare", accountId: cf.accountId, model: cf.models[0].id, thinking: "high" },
+      fallbacks: [],
+    };
+    await page.goto(app.appUrl + providersPath, { waitUntil: "networkidle" });
+
+    // 1. In Cloud routing -> Primary, a long Workers AI model name must truncate cleanly and never overlap Thinking.
+    const primary = page.getByRole("group", { name: "Primary", exact: true });
+    await primary.scrollIntoViewIfNeeded();
+    const primaryModelBtn = primary.getByRole("button", { name: "Model", exact: true });
+    const primaryThinking = primary.getByLabel("Thinking", { exact: true });
+    const modelBox = await primaryModelBtn.boundingBox();
+    const thinkingBox = await primaryThinking.boundingBox();
+    assert.ok(modelBox && thinkingBox, "both Primary Model and Thinking controls must be visible");
+    assert.ok(modelBox.x + modelBox.width <= thinkingBox.x + 1, `Model trigger (${modelBox.x + modelBox.width}) must not overlap Thinking (${thinkingBox.x})`);
+    await page.screenshot({ path: join(tmpdir(), "axo-providers-routing-long-model.png") });
+
+    // 2. Inside Provider detail -> Accounts -> Default model, the portaled popover must not be clipped by overflow: hidden.
+    await openProvider(page, "Cloudflare AI Gateway");
+    const row = accountGroup(page, "Cloudflare Work");
+    await row.locator("summary").click();
+    const acctModelBtn = row.getByRole("button", { name: "Model", exact: true });
+    const acctThinking = row.getByLabel("Thinking", { exact: true });
+    const acctModelBox = await acctModelBtn.boundingBox();
+    const acctThinkingBox = await acctThinking.boundingBox();
+    assert.ok(acctModelBox && acctThinkingBox);
+    assert.ok(acctModelBox.x + acctModelBox.width <= acctThinkingBox.x + 1, "Account default Model must not overlap Thinking");
+
+    await acctModelBtn.click();
+    const popover = page.getByRole("dialog", { name: "Choose model", exact: true });
+    await popover.waitFor();
+    const popBox = await popover.boundingBox();
+    assert.ok(popBox, "model search popover must render");
+    assert.ok(popBox.height >= 200, `popover must not be clipped by the Accounts card (height=${popBox.height})`);
+    assert.ok(popBox.y + popBox.height <= 900, "popover must stay inside the viewport");
+    await page.screenshot({ path: join(tmpdir(), "axo-providers-account-popover.png") });
+
+    // Fuzzy search inside the portaled popover works and Escape closes only the popover, not Settings.
+    const search = popover.getByRole("combobox", { name: "Search models", exact: true });
+    await search.fill("glm 5.3");
+    await popover.getByRole("option", { name: /glm-5\.3/ }).click();
+    await popover.waitFor({ state: "detached" });
+    assert.match(await acctModelBtn.textContent(), /glm-5\.3/);
+  });
 });

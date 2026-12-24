@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject } from "react";
+import { createPortal } from "react-dom";
 import { cloudProviderTargetKey, cloudProviderTargetSchema, type CloudProvider, type CloudProviderAccount, type CloudProviderId, type CloudProviderLogin, type CloudProvidersSnapshot, type CloudProviderTarget } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { ModelSearchList, type ModelSearchOption } from "./model-search.tsx";
@@ -455,14 +456,48 @@ function ModelFields({ models, model, thinking, onModel, onThinking, disabled }:
 }) {
   const [custom, setCustom] = useState(() => !!model && !models.some(item => item.id === model));
   const [open, setOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const labelId = useId();
+
+  useLayoutEffect(() => {
+    if (!open) { setPopoverStyle(null); return; }
+    const updatePosition = () => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const margin = 8;
+      const gap = 6;
+      const width = Math.min(420, Math.max(rect.width, 300), window.innerWidth - margin * 2);
+      const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+      const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+      const spaceAbove = rect.top - gap - margin;
+      const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
+      const maxHeight = Math.min(340, Math.max(150, openAbove ? spaceAbove : spaceBelow));
+      setPopoverStyle(openAbove
+        ? { position: "fixed", left, bottom: window.innerHeight - rect.top + gap, top: "auto", right: "auto", width, maxHeight }
+        : { position: "fixed", left, top: rect.bottom + gap, bottom: "auto", right: "auto", width, maxHeight });
+    };
+    updatePosition();
+    const onScroll = (event: Event) => {
+      if (popoverRef.current?.contains(event.target as Node)) return;
+      updatePosition();
+    };
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onOutside = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+      const target = event.target as Node;
+      if (!rootRef.current?.contains(target) && !popoverRef.current?.contains(target)) setOpen(false);
     };
     window.addEventListener("pointerdown", onOutside);
     return () => window.removeEventListener("pointerdown", onOutside);
@@ -482,6 +517,8 @@ function ModelFields({ models, model, thinking, onModel, onThinking, disabled }:
     ? "Custom model…"
     : models.find(item => item.id === model)?.label ?? (model || "Choose model");
 
+  const portalHost = open ? (rootRef.current?.closest("dialog") ?? document.body) : null;
+
   return (
     <>
       <div className="provider-default-fields">
@@ -495,14 +532,21 @@ function ModelFields({ models, model, thinking, onModel, onThinking, disabled }:
             aria-labelledby={labelId}
             aria-haspopup="dialog"
             aria-expanded={open}
+            title={selectedLabel}
             disabled={disabled}
             onClick={() => setOpen(value => !value)}
           >
             <span className="provider-model-trigger-label">{selectedLabel}</span>
             <Icon name="chevronDown" size={12} />
           </button>
-          {open ? (
-            <div className="host-menu model-menu provider-model-popover" role="dialog" aria-label="Choose model">
+          {open && portalHost ? createPortal(
+            <div
+              ref={popoverRef}
+              className="host-menu model-menu provider-model-popover"
+              role="dialog"
+              aria-label="Choose model"
+              style={popoverStyle ?? { visibility: "hidden" }}
+            >
               <ModelSearchList
                 options={options}
                 placeholder="Search model…"
@@ -529,7 +573,8 @@ function ModelFields({ models, model, thinking, onModel, onThinking, disabled }:
                   triggerRef.current?.focus({ preventScroll: true });
                 }}
               />
-            </div>
+            </div>,
+            portalHost,
           ) : null}
         </div>
         <ThinkingField value={thinking} onChange={onThinking} disabled={disabled} />
