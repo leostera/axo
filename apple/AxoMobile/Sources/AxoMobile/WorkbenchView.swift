@@ -86,6 +86,8 @@ struct WorkbenchView: View {
   private let assetLoader: AssetLoader
   /// Fetches remote MCP App `ui://` resources from the account's Worker.
   private let widgetResourceLoader: WidgetResourceLoader
+  /// Proxies interactive `tools/call` requests for authorized upstream `mcpfs` MCP Apps.
+  private let widgetToolCaller: WidgetToolCaller
 
   init(environment: AppEnvironment) {
     self.environment = environment
@@ -97,6 +99,9 @@ struct WorkbenchView: View {
         assetLoader = AssetLoader { _ in PreviewFixture.picture }
         widgetResourceLoader = WidgetResourceLoader { uri, _ in
           LoadedWidgetResource(html: "<p>Preview MCP App: \(uri)</p>")
+        }
+        widgetToolCaller = WidgetToolCaller { _, name, _ in
+          .success(.object(["content": .array([.object(["type": .string("text"), "text": .string("Preview result for \(name)")])])]))
         }
         pairingIssuer = PreviewPairing()
         activity = PreviewActivity()
@@ -126,6 +131,7 @@ struct WorkbenchView: View {
     let assets = AssetsClient(endpoint: endpoint, tokens: account.tokens)
     assetLoader = AssetLoader { hex in try await assets.download(hex: hex) }
     widgetResourceLoader = WidgetResourceLoader.live(endpoint: endpoint, tokens: account.tokens)
+    widgetToolCaller = WidgetToolCaller.live(endpoint: endpoint, tokens: account.tokens)
     _workbench = State(initialValue: PhoneWorkbench(
       hosts: HostsModel(profile: client), feed: feed, account: account,
       draftStore: account.accountID.map { DraftTextStore(url: DraftTextStore.location(accountID: $0)) },
@@ -198,6 +204,7 @@ struct WorkbenchView: View {
     .background(ChatColors.background.ignoresSafeArea())
     .environment(\.assetLoader, assetLoader)
     .environment(\.widgetResourceLoader, widgetResourceLoader)
+    .environment(\.widgetToolCaller, widgetToolCaller)
     .environment(\.openProjectDirectory, { directory = .project($0) })
     .environment(\.openProjectUsage, { directory = .usage($0) })
     .environment(\.sessionAction, { action = $0 })

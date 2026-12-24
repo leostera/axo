@@ -1074,7 +1074,8 @@ struct WidgetResourceLoader: Sendable {
         guard (200..<300).contains(http.statusCode) else { return nil }
         return LoadedWidgetResource.parseHTTPResourceResponse(
           data,
-          contentType: http.value(forHTTPHeaderField: "Content-Type")
+          contentType: http.value(forHTTPHeaderField: "Content-Type"),
+          fromMcpfsProxy: true
         )
       }
 
@@ -1125,9 +1126,35 @@ struct WidgetResourceLoader: Sendable {
   }
 }
 
+/// Executes authenticated interactive `tools/call` requests for authorized upstream `mcpfs` MCP Apps.
+struct WidgetToolCaller: Sendable {
+  private static let sharedSession = RelayCredentials.makeURLSession()
+
+  let call: @Sendable (
+    _ context: McpAppToolCallContext,
+    _ name: String,
+    _ arguments: JSONValue
+  ) async -> Result<JSONValue, McpAppToolCallError>
+
+  static func live(endpoint: RelayEndpoint, tokens: any SessionTokenProvider) -> WidgetToolCaller {
+    let session = sharedSession
+    return WidgetToolCaller { context, name, arguments in
+      await McpAppToolCallClient.execute(
+        endpoint: endpoint,
+        tokens: tokens,
+        context: context,
+        name: name,
+        arguments: arguments,
+        loader: session
+      )
+    }
+  }
+}
+
 extension EnvironmentValues {
   @Entry var assetLoader: AssetLoader?
   @Entry var widgetResourceLoader: WidgetResourceLoader?
+  @Entry var widgetToolCaller: WidgetToolCaller?
 }
 
 /// A picture decoded at the size it is shown, away from the main actor: a photo in a message is

@@ -8,6 +8,7 @@ import SwiftUI
 struct ConversationTranscript: View {
   @Environment(\.assetLoader) private var assetLoader
   @Environment(\.widgetResourceLoader) private var widgetResourceLoader
+  @Environment(\.widgetToolCaller) private var widgetToolCaller
   let feed: ConversationFeed
   let chat: Chat?
   let phone: PhoneWorkbench
@@ -26,7 +27,7 @@ struct ConversationTranscript: View {
         feed: feed, chat: chat, phone: phone, workbench: workbench, session: session, canSend: canSend,
         actions: actions, pull: pull, loadOlder: loadOlder, refresh: refresh),
       scroll: scroll, sidewaysScrolling: sidewaysScrolling, tint: tint,
-      assetLoader: assetLoader, widgetResourceLoader: widgetResourceLoader
+      assetLoader: assetLoader, widgetResourceLoader: widgetResourceLoader, widgetToolCaller: widgetToolCaller
     )
   }
 

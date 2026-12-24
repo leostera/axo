@@ -1,6 +1,41 @@
 import AxoProtocol
 import Foundation
 
+/// Validated upstream `mcpfs` provenance authorizing interactive `tools/call` from an MCP App.
+/// Only constructed from `details.mcpApp == 1` with `source == "mcpfs"` and a valid `server` + `ui://` URI.
+public struct McpAppToolCallContext: Equatable, Sendable {
+  public let server: String
+  public let resourceURI: String
+  public let sourceTool: String?
+
+  public init?(server: String, resourceURI: String, sourceTool: String? = nil) {
+    guard let validServer = AgentPage.validMcpfsServerName(server),
+      AgentPage.isValidUIURI(resourceURI),
+      AgentPage.widgetHex(fromURI: resourceURI) == nil
+    else { return nil }
+    self.server = validServer
+    self.resourceURI = resourceURI
+    self.sourceTool = sourceTool.flatMap(AgentPage.validMcpfsToolName)
+  }
+
+  /// Verifies provenance after loading the widget's HTML.
+  /// - Inline `details.mcpApp == 1` widgets (`fetchedRemotely == false`) are authorized directly.
+  /// - Remote `.uiResource` widgets (`fetchedRemotely == true`) require the HTML to have come from
+  ///   the authenticated `/api/v1/account/mcpfs/resources/read` proxy, and if the Worker reported
+  ///   upstream `server` provenance, it must match `self.server`.
+  public func authorized(for loadedResource: LoadedWidgetResource?, fetchedRemotely: Bool) -> McpAppToolCallContext? {
+    if !fetchedRemotely { return self }
+    guard let loadedResource,
+      loadedResource.fromMcpfsProxy,
+      !loadedResource.serverProvenanceInvalid
+    else { return nil }
+    if let fetchedServer = loadedResource.server, fetchedServer != server {
+      return nil
+    }
+    return self
+  }
+}
+
 /// One interactive page or MCP App (`io.modelcontextprotocol/ui`) produced by a tool result.
 /// Axo widgets live in account assets (`sha256:<hex>` / `ui://axo/widget/<hex>`); generic MCP Apps
 /// carry inline HTML or a `ui://` resource URI served by the Worker.
@@ -27,6 +62,8 @@ public struct AgentPage: Equatable, Sendable {
   public let csp: WidgetCSP?
   /// Optional MCP Apps `_meta.ui.prefersBorder` presentation hint.
   public let prefersBorder: Bool
+  /// Validated upstream `mcpfs` provenance enabling interactive `tools/call`; nil for static/non-mcpfs widgets.
+  public let mcpfsToolCallContext: McpAppToolCallContext?
 
   public init(
     source: Source,
@@ -35,7 +72,8 @@ public struct AgentPage: Equatable, Sendable {
     height: Int = AgentPage.defaultHeight,
     byteCount: Int? = nil,
     csp: WidgetCSP? = nil,
-    prefersBorder: Bool = false
+    prefersBorder: Bool = false,
+    mcpfsToolCallContext: McpAppToolCallContext? = nil
   ) {
     self.source = source
     self.title = title
@@ -44,6 +82,7 @@ public struct AgentPage: Equatable, Sendable {
     self.byteCount = byteCount
     self.csp = csp
     self.prefersBorder = prefersBorder
+    self.mcpfsToolCallContext = mcpfsToolCallContext
   }
 
   /// Legacy asset-backed convenience initializer.
@@ -219,7 +258,8 @@ public struct AgentPage: Equatable, Sendable {
       height: height,
       byteCount: byteCount,
       csp: csp,
-      prefersBorder: prefersBorder
+      prefersBorder: prefersBorder,
+      mcpfsToolCallContext: mcpfsToolCallContext
     )
   }
 
@@ -287,6 +327,24 @@ public struct AgentPage: Equatable, Sendable {
     return components.url
   }
 
+  /// Validates a safe `mcpfs` server identifier (1..128 trimmed chars, no ASCII control characters).
+  public static func validMcpfsServerName(_ raw: String?) -> String? {
+    validMcpfsIdentifier(raw, maxLength: 128)
+  }
+
+  /// Validates a safe `mcpfs` tool identifier (1..256 trimmed chars, no ASCII control characters).
+  public static func validMcpfsToolName(_ raw: String?) -> String? {
+    validMcpfsIdentifier(raw, maxLength: 256)
+  }
+
+  private static func validMcpfsIdentifier(_ raw: String?, maxLength: Int) -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.utf16.count <= maxLength else { return nil }
+    guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { return nil }
+    return trimmed
+  }
+
   // MARK: - Private parsing helpers
 
   private static func parseMcpAppUpstreamDetails(
@@ -299,9 +357,15 @@ public struct AgentPage: Equatable, Sendable {
       let uri = value["resourceUri"]?.stringValue, isValidUIURI(uri)
     else { return nil }
 
-    let server = bounded(value["server"]?.stringValue, max: 128)
-    let upstreamTool = bounded(value["tool"]?.stringValue, max: 256)
+    let server = validMcpfsServerName(value["server"]?.stringValue)
+    let upstreamTool = validMcpfsToolName(value["tool"]?.stringValue)
     let effectiveToolName = upstreamTool ?? toolName
+    let isMcpfsSource = value["source"]?.stringValue == "mcpfs"
+    let toolCallContext: McpAppToolCallContext? = if isMcpfsSource, let server {
+      McpAppToolCallContext(server: server, resourceURI: uri, sourceTool: upstreamTool)
+    } else {
+      nil
+    }
     let resources = value["resources"]?.arrayValue ?? []
     let matched = resources.first(where: { $0["uri"]?.stringValue == uri })
     if let matched, !isAllowedHTMLMimeType(matched["mimeType"]?.stringValue) {
@@ -331,7 +395,8 @@ public struct AgentPage: Equatable, Sendable {
         height: height,
         byteCount: html.utf8.count,
         csp: csp,
-        prefersBorder: prefersBorder
+        prefersBorder: prefersBorder,
+        mcpfsToolCallContext: toolCallContext
       )
     }
 
@@ -343,7 +408,8 @@ public struct AgentPage: Equatable, Sendable {
       height: height,
       byteCount: nil,
       csp: csp,
-      prefersBorder: prefersBorder
+      prefersBorder: prefersBorder,
+      mcpfsToolCallContext: toolCallContext
     )
   }
 
@@ -542,7 +608,8 @@ public struct AgentPage: Equatable, Sendable {
     height: Int,
     byteCount: Int?,
     csp: WidgetCSP?,
-    prefersBorder: Bool
+    prefersBorder: Bool,
+    mcpfsToolCallContext: McpAppToolCallContext? = nil
   ) -> AgentPage {
     if let hex = widgetHex(fromURI: uri) {
       return AgentPage(
@@ -552,7 +619,8 @@ public struct AgentPage: Equatable, Sendable {
         height: height,
         byteCount: byteCount,
         csp: csp,
-        prefersBorder: prefersBorder
+        prefersBorder: prefersBorder,
+        mcpfsToolCallContext: nil
       )
     }
     return AgentPage(
@@ -562,7 +630,8 @@ public struct AgentPage: Equatable, Sendable {
       height: height,
       byteCount: byteCount,
       csp: csp,
-      prefersBorder: prefersBorder
+      prefersBorder: prefersBorder,
+      mcpfsToolCallContext: mcpfsToolCallContext
     )
   }
 

@@ -1,3 +1,4 @@
+import AxoClient
 import AxoProtocol
 import Foundation
 
@@ -435,25 +436,41 @@ public struct WidgetBridge: Equatable, Sendable {
   public static let extensionID = "io.modelcontextprotocol/ui"
   public static let mimeType = "text/html;profile=mcp-app"
 
+  /// A validated interactive `tools/call` request emitted by an authorized upstream MCP App.
+  public struct PendingToolCall: Equatable, Sendable {
+    public let id: JSONValue
+    public let name: String
+    public let arguments: JSONValue
+
+    public init(id: JSONValue, name: String, arguments: JSONValue) {
+      self.id = id
+      self.name = name
+      self.arguments = arguments
+    }
+  }
+
   public struct Outcome: Equatable, Sendable {
     public var handled = false
     public var outboundMessages: [JSONValue] = []
     public var resizedHeight: Int?
     public var openURL: URL?
     public var requestedDisplayMode: WidgetEnvironment.DisplayMode?
+    public var pendingToolCall: PendingToolCall?
 
     public init(
       handled: Bool = false,
       outboundMessages: [JSONValue] = [],
       resizedHeight: Int? = nil,
       openURL: URL? = nil,
-      requestedDisplayMode: WidgetEnvironment.DisplayMode? = nil
+      requestedDisplayMode: WidgetEnvironment.DisplayMode? = nil,
+      pendingToolCall: PendingToolCall? = nil
     ) {
       self.handled = handled
       self.outboundMessages = outboundMessages
       self.resizedHeight = resizedHeight
       self.openURL = openURL
       self.requestedDisplayMode = requestedDisplayMode
+      self.pendingToolCall = pendingToolCall
     }
   }
 
@@ -461,6 +478,7 @@ public struct WidgetBridge: Equatable, Sendable {
   public let reservedHeight: Int
   public let toolContext: WidgetToolContext?
   public let hostVersion: String
+  public let serverToolsEnabled: Bool
   public private(set) var initialized = false
   public private(set) var hasMcpSize = false
 
@@ -468,12 +486,32 @@ public struct WidgetBridge: Equatable, Sendable {
     environment: WidgetEnvironment,
     reservedHeight: Int,
     toolContext: WidgetToolContext? = nil,
-    hostVersion: String = "1"
+    hostVersion: String = "1",
+    serverToolsEnabled: Bool = false
   ) {
     self.environment = environment
     self.reservedHeight = reservedHeight
     self.toolContext = toolContext
     self.hostVersion = hostVersion
+    self.serverToolsEnabled = serverToolsEnabled
+  }
+
+  /// Builds a JSON-RPC 2.0 success response message to post back into the widget iframe.
+  public static func jsonRPCResult(id: JSONValue, result: JSONValue) -> JSONValue {
+    .object([
+      "jsonrpc": .string("2.0"),
+      "id": id,
+      "result": result,
+    ])
+  }
+
+  /// Builds a JSON-RPC 2.0 error response message to post back into the widget iframe.
+  public static func jsonRPCError(id: JSONValue, code: Int, message: String) -> JSONValue {
+    .object([
+      "jsonrpc": .string("2.0"),
+      "id": id,
+      "error": .object(["code": .number(Double(code)), "message": .string(message)]),
+    ])
   }
 
   /// Handles a `WKScriptMessage.body` dictionary sent by `WidgetEnvironment.bridgeUserScript`.
@@ -506,7 +544,8 @@ public struct WidgetBridge: Equatable, Sendable {
     // Standard MCP Apps JSON-RPC 2.0
     if fields["jsonrpc"]?.stringValue == "2.0", let method = fields["method"]?.stringValue {
       let id: JSONValue? = switch fields["id"] {
-      case .string?, .number?: fields["id"]
+      case .string(let s)? where s.utf8.count <= 256: .string(s)
+      case .number(let n)? where n.isFinite: .number(n)
       default: nil
       }
       func replyResult(_ result: JSONValue) {
@@ -528,12 +567,16 @@ public struct WidgetBridge: Equatable, Sendable {
 
       switch method {
       case "ui/initialize":
+        var hostCapabilities: [String: JSONValue] = [
+          "openLinks": .object([:]),
+        ]
+        if serverToolsEnabled {
+          hostCapabilities["serverTools"] = .object([:])
+        }
         replyResult(.object([
           "protocolVersion": .string(Self.protocolVersion),
           "hostInfo": .object(["name": .string("Axo"), "version": .string(hostVersion)]),
-          "hostCapabilities": .object([
-            "openLinks": .object([:]),
-          ]),
+          "hostCapabilities": .object(hostCapabilities),
           "hostContext": environment.mcpHostContext,
         ]))
         outcome.handled = true
@@ -596,8 +639,30 @@ public struct WidgetBridge: Equatable, Sendable {
         return outcome
 
       case "tools/call":
-        replyError(-32_601, "Server tool calls are not enabled for this sandboxed app")
         outcome.handled = true
+        guard serverToolsEnabled else {
+          replyError(-32_601, "Server tool calls are not enabled for this sandboxed app")
+          return outcome
+        }
+        guard let id else { return outcome }
+        guard let toolName = AgentPage.validMcpfsToolName(fields["params"]?["name"]?.stringValue) else {
+          replyError(-32_602, "tools/call requires a valid non-empty tool name")
+          return outcome
+        }
+        let rawArgs = fields["params"]?["arguments"]
+        let validatedArgs: JSONValue
+        if let rawArgs {
+          switch McpAppToolCallClient.validateArguments(rawArgs) {
+          case .success(let obj):
+            validatedArgs = obj
+          case .failure(let error):
+            replyError(error.code, error.message)
+            return outcome
+          }
+        } else {
+          validatedArgs = .object([:])
+        }
+        outcome.pendingToolCall = PendingToolCall(id: id, name: toolName, arguments: validatedArgs)
         return outcome
 
       default:
@@ -632,11 +697,27 @@ public struct LoadedWidgetResource: Equatable, Sendable {
   public let html: String
   public let csp: WidgetCSP?
   public let prefersBorder: Bool?
+  /// Optional upstream server provenance returned by `GET /api/v1/account/mcpfs/resources/read`.
+  public let server: String?
+  /// True only when fetched via the authenticated `/api/v1/account/mcpfs/resources/read` JSON proxy.
+  public let fromMcpfsProxy: Bool
+  /// True when the response carried a `server` field that failed validation (forces fail-closed denial).
+  public let serverProvenanceInvalid: Bool
 
-  public init(html: String, csp: WidgetCSP? = nil, prefersBorder: Bool? = nil) {
+  public init(
+    html: String,
+    csp: WidgetCSP? = nil,
+    prefersBorder: Bool? = nil,
+    server: String? = nil,
+    fromMcpfsProxy: Bool = false,
+    serverProvenanceInvalid: Bool = false
+  ) {
     self.html = html
     self.csp = csp
     self.prefersBorder = prefersBorder
+    self.server = server
+    self.fromMcpfsProxy = fromMcpfsProxy
+    self.serverProvenanceInvalid = serverProvenanceInvalid
   }
 
   /// Parses an MCP JSON-RPC `resources/read` response (`application/json` or `text/event-stream` SSE).
@@ -685,23 +766,48 @@ public struct LoadedWidgetResource: Equatable, Sendable {
   }
 
   /// Parses an HTTP resource response (either JSON `{ contents / text / blob / html, _meta }` or raw `text/html`).
-  public static func parseHTTPResourceResponse(_ data: Data, contentType: String?) -> LoadedWidgetResource? {
+  public static func parseHTTPResourceResponse(
+    _ data: Data,
+    contentType: String?,
+    fromMcpfsProxy: Bool = false
+  ) -> LoadedWidgetResource? {
     guard !data.isEmpty, data.count <= AgentPage.maxByteCount + 65_536 else { return nil }
     let baseType = contentType?.split(separator: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     if baseType == "text/html" {
       guard data.count <= AgentPage.maxByteCount, let html = String(data: data, encoding: .utf8), !html.isEmpty else { return nil }
-      return LoadedWidgetResource(html: html)
+      // Worker's `/api/v1/account/mcpfs/resources/read` returns JSON; raw HTML never grants mcpfs proxy provenance.
+      return LoadedWidgetResource(html: html, fromMcpfsProxy: false)
     }
     if let root = try? JSONDecoder().decode(JSONValue.self, from: data) {
+      let outerServer = root["server"]
+      let resultServer = root["result"]?["server"]
       if let contents = root["contents"]?.arrayValue ?? root["result"]?["contents"]?.arrayValue {
-        return parseResourceEntry(contents.first)
+        return parseResourceEntry(
+          contents.first,
+          outerServer: outerServer,
+          resultServer: resultServer,
+          isWrappedEnvelope: true,
+          fromMcpfsProxy: fromMcpfsProxy
+        )
       }
-      return parseResourceEntry(root)
+      return parseResourceEntry(
+        root,
+        outerServer: outerServer,
+        resultServer: resultServer,
+        isWrappedEnvelope: false,
+        fromMcpfsProxy: fromMcpfsProxy
+      )
     }
     return nil
   }
 
-  private static func parseResourceEntry(_ entry: JSONValue?) -> LoadedWidgetResource? {
+  private static func parseResourceEntry(
+    _ entry: JSONValue?,
+    outerServer: JSONValue? = nil,
+    resultServer: JSONValue? = nil,
+    isWrappedEnvelope: Bool = false,
+    fromMcpfsProxy: Bool = false
+  ) -> LoadedWidgetResource? {
     guard let entry, case .object = entry else { return nil }
     if let mimeType = entry["mimeType"]?.stringValue {
       let base = mimeType.split(separator: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -722,6 +828,262 @@ public struct LoadedWidgetResource: Equatable, Sendable {
     let uiMeta = entry["_meta"]?["ui"] ?? entry["ui"]
     let csp = WidgetCSP.parse(uiMeta?["csp"] ?? entry["csp"])
     let prefersBorder = uiMeta?["prefersBorder"]?.boolValue ?? entry["prefersBorder"]?.boolValue
-    return LoadedWidgetResource(html: html, csp: csp, prefersBorder: prefersBorder)
+    var server: String? = nil
+    var serverProvenanceInvalid = false
+    if fromMcpfsProxy {
+      // Trusted outer Worker `server` always takes precedence; explicit `null`, invalid values,
+      // or any conflict across outer / `result` / inner `contents[0]` `server` fields fails closed.
+      let envelopeServer = outerServer ?? resultServer
+      let rawAuthoritative: JSONValue? = isWrappedEnvelope ? (envelopeServer ?? entry["server"]) : envelopeServer
+      if let rawAuthoritative {
+        if let valid = AgentPage.validMcpfsServerName(rawAuthoritative.stringValue) {
+          server = valid
+        } else {
+          serverProvenanceInvalid = true
+        }
+      }
+      var secondaryCandidates: [JSONValue] = []
+      if outerServer != nil, let resultServer { secondaryCandidates.append(resultServer) }
+      if isWrappedEnvelope, let innerServer = entry["server"] { secondaryCandidates.append(innerServer) }
+      for candidate in secondaryCandidates where candidate != .null {
+        if let valid = AgentPage.validMcpfsServerName(candidate.stringValue) {
+          if let server, server != valid {
+            serverProvenanceInvalid = true
+          }
+        } else {
+          serverProvenanceInvalid = true
+        }
+      }
+    }
+    return LoadedWidgetResource(
+      html: html,
+      csp: csp,
+      prefersBorder: prefersBorder,
+      server: server,
+      fromMcpfsProxy: fromMcpfsProxy,
+      serverProvenanceInvalid: serverProvenanceInvalid
+    )
+  }
+}
+
+/// JSON-RPC 2.0 error returned to an MCP App when an interactive `tools/call` request fails.
+public struct McpAppToolCallError: Error, Equatable, Sendable {
+  public let code: Int
+  public let message: String
+
+  public init(code: Int, message: String) {
+    self.code = code
+    self.message = message
+  }
+}
+
+/// Client for authenticated `POST /api/v1/account/mcpfs/tools/call` interactive MCP App tool calls.
+/// Mirrors `MCPFS_UI_TOOL_CALL_LIMITS` and `mcpfsUiToolCallRequestSchema` / `mcpfsUiToolCallResponseSchema`.
+public enum McpAppToolCallClient {
+  public static let maxRequestBytes = 64 * 1024
+  public static let maxArgumentsBytes = 32 * 1024
+  public static let maxJSONDepth = 16
+  public static let maxJSONNodes = 4_096
+  public static let maxResultJSONNodes = 16_384
+  public static let maxContentBlocks = 64
+  public static let maxResultBytes = 256 * 1024
+  public static let maxConcurrentCalls = 6
+  public static let timeoutSeconds: TimeInterval = 35
+  private static let forbiddenKeys: Set<String> = ["__proto__", "constructor", "prototype"]
+
+  /// Validates that `arguments` is a plain JSON object within depth, node, and 32 KiB limits.
+  public static func validateArguments(_ value: JSONValue) -> Result<JSONValue, McpAppToolCallError> {
+    guard case .object = value else {
+      return .failure(.init(code: -32_602, message: "arguments must be a JSON object"))
+    }
+    var nodes = 0
+    if let reason = validateJSONNode(value, depth: 0, nodes: &nodes) {
+      return .failure(.init(code: -32_602, message: reason))
+    }
+    guard let encoded = try? JSONEncoder().encode(value) else {
+      return .failure(.init(code: -32_602, message: "arguments could not be serialized as JSON"))
+    }
+    guard encoded.count <= maxArgumentsBytes else {
+      return .failure(.init(code: -32_602, message: "arguments exceeds \(maxArgumentsBytes) byte limit"))
+    }
+    return .success(value)
+  }
+
+  /// Builds and validates the strict JSON body for `POST /api/v1/account/mcpfs/tools/call`.
+  public static func buildRequestBody(
+    server: String,
+    name: String,
+    arguments: JSONValue = .object([:]),
+    resourceURI: String,
+    sourceTool: String? = nil
+  ) -> Result<Data, McpAppToolCallError> {
+    guard let validServer = AgentPage.validMcpfsServerName(server) else {
+      return .failure(.init(code: -32_602, message: "Invalid mcpfs server name"))
+    }
+    guard let validName = AgentPage.validMcpfsToolName(name) else {
+      return .failure(.init(code: -32_602, message: "Invalid mcpfs tool name"))
+    }
+    guard AgentPage.isValidUIURI(resourceURI), AgentPage.widgetHex(fromURI: resourceURI) == nil else {
+      return .failure(.init(code: -32_602, message: "resourceUri must be a valid upstream ui:// MCP App URI"))
+    }
+    let validArgs: JSONValue
+    switch validateArguments(arguments) {
+    case .success(let obj): validArgs = obj
+    case .failure(let error): return .failure(error)
+    }
+
+    var body: [String: JSONValue] = [
+      "server": .string(validServer),
+      "name": .string(validName),
+      "arguments": validArgs,
+      "resourceUri": .string(resourceURI),
+    ]
+    if let sourceTool, let validSourceTool = AgentPage.validMcpfsToolName(sourceTool) {
+      body["sourceTool"] = .string(validSourceTool)
+    }
+    guard let data = try? JSONEncoder().encode(JSONValue.object(body)) else {
+      return .failure(.init(code: -32_602, message: "Unable to encode tool call request"))
+    }
+    guard data.count <= maxRequestBytes else {
+      return .failure(.init(code: -32_602, message: "Tool call request body exceeds \(maxRequestBytes) byte limit"))
+    }
+    return .success(data)
+  }
+
+  /// Parses a Worker `POST /api/v1/account/mcpfs/tools/call` HTTP response into a JSON-RPC result or error.
+  public static func parseResponse(data: Data, statusCode: Int) -> Result<JSONValue, McpAppToolCallError> {
+    if (200..<300).contains(statusCode) {
+      guard data.count <= maxResultBytes else {
+        return .failure(.init(code: -32_603, message: "Tool call result exceeds \(maxResultBytes) byte limit"))
+      }
+      guard let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
+        case .object(let fields) = decoded,
+        case .array(let contentBlocks)? = fields["content"],
+        contentBlocks.count <= maxContentBlocks,
+        contentBlocks.allSatisfy({ if case .object = $0 { return true }; return false })
+      else {
+        return .failure(.init(code: -32_603, message: "Invalid tool call result from server"))
+      }
+      var result: [String: JSONValue] = ["content": .array(contentBlocks)]
+      if let structured = fields["structuredContent"] {
+        guard case .object = structured else {
+          return .failure(.init(code: -32_603, message: "Invalid structuredContent in tool call result"))
+        }
+        result["structuredContent"] = structured
+      }
+      if let isError = fields["isError"] {
+        guard case .bool = isError else {
+          return .failure(.init(code: -32_603, message: "Invalid isError in tool call result"))
+        }
+        result["isError"] = isError
+      }
+      if let meta = fields["_meta"] {
+        guard case .object = meta else {
+          return .failure(.init(code: -32_603, message: "Invalid _meta in tool call result"))
+        }
+        result["_meta"] = meta
+      }
+      let payload = JSONValue.object(result)
+      var nodes = 0
+      if validateJSONNode(payload, depth: 0, nodes: &nodes, maxNodes: maxResultJSONNodes) != nil {
+        return .failure(.init(code: -32_603, message: "Invalid tool call result structure"))
+      }
+      return .success(payload)
+    }
+
+    let message = extractErrorMessage(from: data) ?? "Tool call failed (HTTP \(statusCode))"
+    let code = jsonRPCErrorCode(forHTTPStatus: statusCode)
+    return .failure(.init(code: code, message: message))
+  }
+
+  /// Maps Worker HTTP error status codes to standard JSON-RPC 2.0 error codes.
+  public static func jsonRPCErrorCode(forHTTPStatus statusCode: Int) -> Int {
+    switch statusCode {
+    case 400: -32_602
+    case 404, 501: -32_601
+    default: -32_603
+    }
+  }
+
+  /// Executes an authenticated `POST /api/v1/account/mcpfs/tools/call` request.
+  public static func execute(
+    endpoint: RelayEndpoint,
+    tokens: any SessionTokenProvider,
+    context: McpAppToolCallContext,
+    name: String,
+    arguments: JSONValue,
+    loader: any HTTPDataLoading
+  ) async -> Result<JSONValue, McpAppToolCallError> {
+    let body: Data
+    switch buildRequestBody(
+      server: context.server,
+      name: name,
+      arguments: arguments,
+      resourceURI: context.resourceURI,
+      sourceTool: context.sourceTool
+    ) {
+    case .success(let encoded): body = encoded
+    case .failure(let error): return .failure(error)
+    }
+
+    var request = URLRequest(url: endpoint.mcpfsURL("/tools/call"))
+    request.httpMethod = "POST"
+    request.timeoutInterval = timeoutSeconds
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    request.httpBody = body
+
+    do {
+      request = try await RelayCredentials.authorize(request, with: tokens)
+      let (data, http) = try await loader.load(request, maximumBytes: maxResultBytes)
+      return parseResponse(data: data, statusCode: http.statusCode)
+    } catch is CancellationError {
+      return .failure(.init(code: -32_603, message: "Tool call cancelled"))
+    } catch let error as URLError where error.code == .cancelled {
+      return .failure(.init(code: -32_603, message: "Tool call cancelled"))
+    } catch is HTTPBodyTooLarge {
+      return .failure(.init(code: -32_603, message: "Tool call result exceeds \(maxResultBytes) byte limit"))
+    } catch let error as URLError where error.code == .timedOut {
+      return .failure(.init(code: -32_603, message: "Tool call timed out"))
+    } catch {
+      return .failure(.init(code: -32_603, message: "Tool call failed due to a network error"))
+    }
+  }
+
+  private static func extractErrorMessage(from data: Data) -> String? {
+    guard !data.isEmpty, data.count <= 16_384,
+      let decoded = try? JSONDecoder().decode(JSONValue.self, from: data)
+    else { return nil }
+    let raw = decoded["error"]?["message"]?.stringValue ?? decoded["error"]?.stringValue
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+    return String(trimmed.prefix(300))
+  }
+
+  private static func validateJSONNode(
+    _ value: JSONValue,
+    depth: Int,
+    nodes: inout Int,
+    maxNodes: Int = maxJSONNodes
+  ) -> String? {
+    nodes += 1
+    guard nodes <= maxNodes else { return "arguments exceeds maximum structure size" }
+    guard depth <= maxJSONDepth else { return "arguments exceeds maximum nesting depth" }
+    switch value {
+    case .null, .bool, .string:
+      return nil
+    case .number(let n):
+      return n.isFinite ? nil : "arguments contains a non-finite number"
+    case .array(let items):
+      for item in items {
+        if let err = validateJSONNode(item, depth: depth + 1, nodes: &nodes, maxNodes: maxNodes) { return err }
+      }
+      return nil
+    case .object(let fields):
+      for (key, child) in fields {
+        if forbiddenKeys.contains(key) { return "arguments contains forbidden key \"\(key)\"" }
+        if let err = validateJSONNode(child, depth: depth + 1, nodes: &nodes, maxNodes: maxNodes) { return err }
+      }
+      return nil
+    }
   }
 }

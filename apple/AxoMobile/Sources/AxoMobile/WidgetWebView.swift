@@ -1,4 +1,5 @@
 import AxoMobileModel
+import AxoProtocol
 import SwiftUI
 import WebKit
 
@@ -9,11 +10,15 @@ struct WidgetWebView: UIViewRepresentable {
   var displayMode: WidgetEnvironment.DisplayMode = .inline
   var reservedHeight = AgentPage.defaultHeight
   var toolContext: WidgetToolContext?
+  var toolCallContext: McpAppToolCallContext?
+  var onToolCall: (@Sendable (_ name: String, _ arguments: JSONValue) async -> Result<JSONValue, McpAppToolCallError>)?
   var onDisplayModeChange: ((WidgetEnvironment.DisplayMode) -> Void)?
   @Binding var height: Int
   let open: (URL) -> Void
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+  private var serverToolsEnabled: Bool { toolCallContext != nil && onToolCall != nil }
 
   private var presentation: WidgetEnvironment {
     .init(
@@ -33,6 +38,8 @@ struct WidgetWebView: UIViewRepresentable {
     let csp: WidgetCSP?
     let defaultAxoCSP: Bool
     let toolContext: WidgetToolContext?
+    let toolCallContext: McpAppToolCallContext?
+    let serverToolsEnabled: Bool
   }
 
   func makeUIView(context: Context) -> WKWebView {
@@ -56,7 +63,8 @@ struct WidgetWebView: UIViewRepresentable {
     view.scrollView.isScrollEnabled = displayMode == .fullscreen
     context.coordinator.webView = view
     context.coordinator.loadedDocument = DocumentKey(
-      html: html, csp: csp, defaultAxoCSP: defaultAxoCSP, toolContext: toolContext
+      html: html, csp: csp, defaultAxoCSP: defaultAxoCSP, toolContext: toolContext,
+      toolCallContext: toolCallContext, serverToolsEnabled: serverToolsEnabled
     )
     view.loadHTMLString(
       presentation.document(html: html, csp: csp, defaultAxoCSP: defaultAxoCSP),
@@ -68,6 +76,7 @@ struct WidgetWebView: UIViewRepresentable {
   func updateUIView(_ view: WKWebView, context: Context) {
     let coordinator = context.coordinator
     coordinator.open = open
+    coordinator.onToolCall = onToolCall
     coordinator.onDisplayModeChange = onDisplayModeChange
     coordinator.onHeight = { next in
       guard displayMode == .inline else { return }
@@ -78,15 +87,18 @@ struct WidgetWebView: UIViewRepresentable {
     view.scrollView.isScrollEnabled = displayMode == .fullscreen
 
     let nextDocument = DocumentKey(
-      html: html, csp: csp, defaultAxoCSP: defaultAxoCSP, toolContext: toolContext
+      html: html, csp: csp, defaultAxoCSP: defaultAxoCSP, toolContext: toolContext,
+      toolCallContext: toolCallContext, serverToolsEnabled: serverToolsEnabled
     )
     if coordinator.loadedDocument != nextDocument {
+      coordinator.cancelInFlightToolCalls()
       coordinator.loadedDocument = nextDocument
       coordinator.bridge = WidgetBridge(
         environment: presentation,
         reservedHeight: reservedHeight,
         toolContext: toolContext,
-        hostVersion: Self.hostVersion
+        hostVersion: Self.hostVersion,
+        serverToolsEnabled: serverToolsEnabled
       )
       view.loadHTMLString(
         presentation.document(html: html, csp: csp, defaultAxoCSP: defaultAxoCSP),
@@ -103,6 +115,7 @@ struct WidgetWebView: UIViewRepresentable {
   }
 
   static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+    coordinator.cancelInFlightToolCalls()
     view.configuration.userContentController.removeScriptMessageHandler(forName: "axo", contentWorld: .defaultClient)
     view.navigationDelegate = nil
     view.uiDelegate = nil
@@ -115,7 +128,8 @@ struct WidgetWebView: UIViewRepresentable {
         environment: presentation,
         reservedHeight: reservedHeight,
         toolContext: toolContext,
-        hostVersion: Self.hostVersion
+        hostVersion: Self.hostVersion,
+        serverToolsEnabled: serverToolsEnabled
       ),
       csp: csp,
       defaultAxoCSP: defaultAxoCSP,
@@ -124,6 +138,7 @@ struct WidgetWebView: UIViewRepresentable {
         guard displayMode == .inline else { return }
         height = next
       },
+      onToolCall: onToolCall,
       onDisplayModeChange: onDisplayModeChange
     )
   }
@@ -136,8 +151,11 @@ struct WidgetWebView: UIViewRepresentable {
     var defaultAxoCSP: Bool
     var open: (URL) -> Void
     var onHeight: (Int) -> Void
+    var onToolCall: (@Sendable (_ name: String, _ arguments: JSONValue) async -> Result<JSONValue, McpAppToolCallError>)?
     var onDisplayModeChange: ((WidgetEnvironment.DisplayMode) -> Void)?
     fileprivate var loadedDocument: DocumentKey?
+    private var generation = 0
+    private var inFlightToolCalls: [UUID: Task<Void, Never>] = [:]
 
     init(
       bridge: WidgetBridge,
@@ -145,6 +163,7 @@ struct WidgetWebView: UIViewRepresentable {
       defaultAxoCSP: Bool,
       open: @escaping (URL) -> Void,
       onHeight: @escaping (Int) -> Void,
+      onToolCall: (@Sendable (_ name: String, _ arguments: JSONValue) async -> Result<JSONValue, McpAppToolCallError>)?,
       onDisplayModeChange: ((WidgetEnvironment.DisplayMode) -> Void)?
     ) {
       self.bridge = bridge
@@ -152,7 +171,14 @@ struct WidgetWebView: UIViewRepresentable {
       self.defaultAxoCSP = defaultAxoCSP
       self.open = open
       self.onHeight = onHeight
+      self.onToolCall = onToolCall
       self.onDisplayModeChange = onDisplayModeChange
+    }
+
+    func cancelInFlightToolCalls() {
+      generation &+= 1
+      for task in inFlightToolCalls.values { task.cancel() }
+      inFlightToolCalls.removeAll()
     }
 
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
@@ -224,6 +250,41 @@ struct WidgetWebView: UIViewRepresentable {
       if !outcome.outboundMessages.isEmpty {
         let script = WidgetEnvironment.postMessagesScript(outcome.outboundMessages)
         webView?.evaluateJavaScript(script, completionHandler: nil)
+      }
+      if let call = outcome.pendingToolCall {
+        dispatchToolCall(call)
+      }
+    }
+
+    private func dispatchToolCall(_ call: WidgetBridge.PendingToolCall) {
+      guard let onToolCall else {
+        let reply = WidgetBridge.jsonRPCError(
+          id: call.id, code: -32_601, message: "Server tool calls are not enabled for this sandboxed app"
+        )
+        webView?.evaluateJavaScript(WidgetEnvironment.postMessagesScript([reply]), completionHandler: nil)
+        return
+      }
+      guard inFlightToolCalls.count < McpAppToolCallClient.maxConcurrentCalls else {
+        let reply = WidgetBridge.jsonRPCError(
+          id: call.id, code: -32_603, message: "Too many concurrent MCP App tool calls; try again shortly"
+        )
+        webView?.evaluateJavaScript(WidgetEnvironment.postMessagesScript([reply]), completionHandler: nil)
+        return
+      }
+      let token = UUID()
+      let expectedGeneration = generation
+      inFlightToolCalls[token] = Task { [weak self] in
+        let result = await onToolCall(call.name, call.arguments)
+        guard let self else { return }
+        self.inFlightToolCalls.removeValue(forKey: token)
+        guard !Task.isCancelled, self.generation == expectedGeneration, let webView = self.webView else { return }
+        let reply: JSONValue = switch result {
+        case .success(let payload):
+          WidgetBridge.jsonRPCResult(id: call.id, result: payload)
+        case .failure(let error):
+          WidgetBridge.jsonRPCError(id: call.id, code: error.code, message: error.message)
+        }
+        webView.evaluateJavaScript(WidgetEnvironment.postMessagesScript([reply]), completionHandler: nil)
       }
     }
   }

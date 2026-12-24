@@ -269,6 +269,157 @@ final class AgentPageTests: XCTestCase {
     XCTAssertEqual(fromMcpfs.html, "<!doctype html><div>Linear Board</div>")
     XCTAssertEqual(fromMcpfs.csp?.connectDomains, ["https://api.linear.app"])
     XCTAssertEqual(fromMcpfs.prefersBorder, true)
+    XCTAssertNil(fromMcpfs.server)
+    XCTAssertEqual(fromMcpfs.fromMcpfsProxy, false)
+
+    let fromMcpfsProxy = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(mcpfsJSON.utf8),
+      contentType: "application/json",
+      fromMcpfsProxy: true
+    ))
+    XCTAssertEqual(fromMcpfsProxy.server, "linear")
+    XCTAssertEqual(fromMcpfsProxy.fromMcpfsProxy, true)
+  }
+
+  func testMcpAppToolCallContextAuthorizationProvenanceAndStaticDenial() throws {
+    let hex = String(repeating: "ef", count: 32)
+
+    // 1. Validated `details.mcpApp == 1, source: "mcpfs"` populates `mcpfsToolCallContext`.
+    let allowedPage = try XCTUnwrap(AgentPage.resolve(
+      toolResult: .object([
+        "role": .string("toolResult"),
+        "toolCallId": .string("tc1"),
+        "toolName": .string("mcpfs_call"),
+        "details": .object([
+          "mcpApp": .number(1),
+          "source": .string("mcpfs"),
+          "server": .string("linear"),
+          "tool": .string("list_issues"),
+          "resourceUri": .string("ui://linear/issues"),
+          "readPath": .string("/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissues"),
+        ]),
+      ]),
+      toolName: "mcpfs_call"
+    ))
+    let ctx = try XCTUnwrap(allowedPage.mcpfsToolCallContext)
+    XCTAssertEqual(ctx, McpAppToolCallContext(server: "linear", resourceURI: "ui://linear/issues", sourceTool: "list_issues"))
+
+    // Remote fetch with matching server & fromMcpfsProxy == true -> authorized.
+    let matchingLoaded = LoadedWidgetResource(html: "<p>OK</p>", server: "linear", fromMcpfsProxy: true)
+    XCTAssertEqual(ctx.authorized(for: matchingLoaded, fetchedRemotely: true), ctx)
+
+    // Remote fetch with absent server & fromMcpfsProxy == true -> authorized (server still checks binding).
+    let noServerLoaded = LoadedWidgetResource(html: "<p>OK</p>", server: nil, fromMcpfsProxy: true)
+    XCTAssertEqual(ctx.authorized(for: noServerLoaded, fetchedRemotely: true), ctx)
+
+    // Remote fetch with MISMATCHED server -> DENIED.
+    let mismatchedLoaded = LoadedWidgetResource(html: "<p>Spoof</p>", server: "github", fromMcpfsProxy: true)
+    XCTAssertNil(ctx.authorized(for: mismatchedLoaded, fetchedRemotely: true))
+
+    // Remote fetch via non-mcpfs fallback (`/mcp`) -> DENIED.
+    let nonProxyLoaded = LoadedWidgetResource(html: "<p>Fallback</p>", server: "linear", fromMcpfsProxy: false)
+    XCTAssertNil(ctx.authorized(for: nonProxyLoaded, fetchedRemotely: true))
+
+    // Envelope-wrapped proxy response carrying mismatched top-level `server` -> DENIED.
+    let envelopeMismatchJSON = #"{"server":"github","contents":[{"uri":"ui://linear/issues","mimeType":"text/html;profile=mcp-app","text":"<p>Spoof</p>"}]}"#
+    let envelopeLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(envelopeMismatchJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertEqual(envelopeLoaded.server, "github")
+    XCTAssertNil(ctx.authorized(for: envelopeLoaded, fetchedRemotely: true))
+
+    // Untrusted inner `contents[0].server` spoofing or null-shadowing outer envelope `server` -> DENIED.
+    let innerSpoofJSON = #"{"server":"github","contents":[{"uri":"ui://linear/issues","mimeType":"text/html;profile=mcp-app","text":"<p>Spoof</p>","server":"linear"}]}"#
+    let innerSpoofLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(innerSpoofJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertEqual(innerSpoofLoaded.server, "github")
+    XCTAssertTrue(innerSpoofLoaded.serverProvenanceInvalid)
+    XCTAssertNil(ctx.authorized(for: innerSpoofLoaded, fetchedRemotely: true))
+
+    let innerNullShadowJSON = #"{"server":"github","contents":[{"uri":"ui://linear/issues","mimeType":"text/html;profile=mcp-app","text":"<p>Spoof</p>","server":null}]}"#
+    let innerNullShadowLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(innerNullShadowJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertEqual(innerNullShadowLoaded.server, "github")
+    XCTAssertNil(ctx.authorized(for: innerNullShadowLoaded, fetchedRemotely: true))
+
+    let explicitNullServerJSON = #"{"server":null,"html":"<p>Spoof</p>","mimeType":"text/html;profile=mcp-app"}"#
+    let explicitNullLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(explicitNullServerJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertTrue(explicitNullLoaded.serverProvenanceInvalid)
+    XCTAssertNil(ctx.authorized(for: explicitNullLoaded, fetchedRemotely: true))
+
+    // Explicit outer `server: null` must NOT fall through to `result.server`, and conflicting `root.server` vs `result.server` fails closed.
+    let outerNullWithResultServerJSON = #"{"server":null,"result":{"server":"linear","contents":[{"mimeType":"text/html;profile=mcp-app","text":"<p>Spoof</p>"}]}}"#
+    let outerNullWithResultLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(outerNullWithResultServerJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertTrue(outerNullWithResultLoaded.serverProvenanceInvalid)
+    XCTAssertNil(ctx.authorized(for: outerNullWithResultLoaded, fetchedRemotely: true))
+
+    let conflictingResultServerJSON = #"{"server":"linear","result":{"server":"github","contents":[{"mimeType":"text/html;profile=mcp-app","text":"<p>Spoof</p>"}]}}"#
+    let conflictingResultLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(conflictingResultServerJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertTrue(conflictingResultLoaded.serverProvenanceInvalid)
+    XCTAssertNil(ctx.authorized(for: conflictingResultLoaded, fetchedRemotely: true))
+
+    // Invalid `server` field fails closed instead of collapsing to `nil`.
+    let invalidServerJSON = #"{"server":"bad\nserver","html":"<p>Spoof</p>","mimeType":"text/html;profile=mcp-app"}"#
+    let invalidServerLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data(invalidServerJSON.utf8), contentType: "application/json", fromMcpfsProxy: true
+    ))
+    XCTAssertTrue(invalidServerLoaded.serverProvenanceInvalid)
+    XCTAssertNil(ctx.authorized(for: invalidServerLoaded, fetchedRemotely: true))
+
+    // Raw `text/html` response never grants mcpfs proxy provenance.
+    let rawHTMLLoaded = try XCTUnwrap(LoadedWidgetResource.parseHTTPResourceResponse(
+      Data("<p>Raw</p>".utf8), contentType: "text/html", fromMcpfsProxy: true
+    ))
+    XCTAssertFalse(rawHTMLLoaded.fromMcpfsProxy)
+    XCTAssertNil(ctx.authorized(for: rawHTMLLoaded, fetchedRemotely: true))
+
+    // 2. Static Axo widgets & non-mcpfs widgets NEVER receive `mcpfsToolCallContext`.
+    let legacyPage = try XCTUnwrap(AgentPage.parse(.object([
+      "webview": .number(1),
+      "asset": .string("sha256:\(hex)"),
+      "title": .string("Chart"),
+      "alt": .string("A chart"),
+      "height": .number(320),
+      "size": .number(128),
+    ])))
+    XCTAssertNil(legacyPage.mcpfsToolCallContext)
+
+    let axoWidgetForgedMcpApp = try XCTUnwrap(AgentPage.resolve(
+      toolResult: .object([
+        "details": .object([
+          "mcpApp": .number(1),
+          "source": .string("mcpfs"),
+          "server": .string("linear"),
+          "tool": .string("widget_create"),
+          "resourceUri": .string("ui://axo/widget/\(hex)"),
+          "readPath": .string("/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Faxo%2Fwidget%2F\(hex)"),
+        ]),
+      ]),
+      toolName: "mcpfs_call"
+    ))
+    XCTAssertNil(axoWidgetForgedMcpApp.mcpfsToolCallContext)
+
+    let nonMcpfsSource = try XCTUnwrap(AgentPage.resolve(
+      toolResult: .object([
+        "details": .object([
+          "mcpApp": .number(1),
+          "source": .string("other"),
+          "server": .string("linear"),
+          "tool": .string("list_issues"),
+          "resourceUri": .string("ui://linear/issues"),
+        ]),
+      ]),
+      toolName: "mcpfs_call"
+    ))
+    XCTAssertNil(nonMcpfsSource.mcpfsToolCallContext)
   }
 
   func testResolveHandlesUpstreamMcpAppDetailsInlineAndRemoteAndBlobResource() throws {

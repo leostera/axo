@@ -1,4 +1,5 @@
 import AxoMobileModel
+import AxoProtocol
 import SafariServices
 import SwiftUI
 
@@ -8,11 +9,13 @@ struct WidgetBlock: View {
   var tool: ToolActivity?
   @Environment(\.assetLoader) private var assets
   @Environment(\.widgetResourceLoader) private var resources
+  @Environment(\.widgetToolCaller) private var toolCaller
   @State private var height: Int
   @State private var document: String?
   @State private var loadedPageID: String?
   @State private var resolvedCSP: WidgetCSP?
   @State private var resolvedBorder: Bool
+  @State private var authorizedToolCallContext: McpAppToolCallContext?
   @State private var failed = false
   @State private var loadAttempt = 0
   @State private var fullScreen = false
@@ -31,9 +34,17 @@ struct WidgetBlock: View {
 
   private var toolContext: WidgetToolContext? { tool?.widgetToolContext }
 
+  private var toolCallHandler: (@Sendable (_ name: String, _ arguments: JSONValue) async -> Result<JSONValue, McpAppToolCallError>)? {
+    guard let context = authorizedToolCallContext, let toolCaller else { return nil }
+    return { name, arguments in
+      await toolCaller.call(context, name, arguments)
+    }
+  }
+
   private struct LoadKey: Equatable {
     let pageID: String
     let callID: String?
+    let toolCallContext: McpAppToolCallContext?
     let attempt: Int
   }
 
@@ -51,6 +62,8 @@ struct WidgetBlock: View {
             displayMode: .inline,
             reservedHeight: page.height,
             toolContext: toolContext,
+            toolCallContext: authorizedToolCallContext,
+            onToolCall: toolCallHandler,
             onDisplayModeChange: { mode in fullScreen = (mode == .fullscreen) },
             height: $height,
             open: { url in
@@ -91,7 +104,12 @@ struct WidgetBlock: View {
         Button("Copy link") { UIPasteboard.general.url = openURL }
       }
     }
-    .task(id: LoadKey(pageID: page.id, callID: tool?.callID, attempt: loadAttempt)) { await load() }
+    .task(id: LoadKey(
+      pageID: page.id,
+      callID: tool?.callID,
+      toolCallContext: page.mcpfsToolCallContext,
+      attempt: loadAttempt
+    )) { await load() }
     .onChange(of: fullScreen) { _, isPresented in
       if !isPresented {
         fullScreenPendingLink = nil
@@ -109,6 +127,8 @@ struct WidgetBlock: View {
               displayMode: .fullscreen,
               reservedHeight: page.height,
               toolContext: toolContext,
+              toolCallContext: authorizedToolCallContext,
+              onToolCall: toolCallHandler,
               onDisplayModeChange: { mode in fullScreen = (mode == .fullscreen) },
               height: .constant(page.height),
               open: { url in
@@ -161,6 +181,8 @@ struct WidgetBlock: View {
 
   private func load() async {
     failed = false
+    // Always revoke prior interactive tool-call authorization before (re-)loading or on failure.
+    authorizedToolCallContext = nil
     if loadedPageID != page.id {
       document = nil
       loadedPageID = page.id
@@ -174,6 +196,7 @@ struct WidgetBlock: View {
       document = html
       resolvedCSP = page.csp
       resolvedBorder = page.prefersBorder
+      authorizedToolCallContext = page.mcpfsToolCallContext?.authorized(for: nil, fetchedRemotely: false)
 
     case .asset(let hex, _):
       guard let assets else { failed = true; return }
@@ -188,6 +211,7 @@ struct WidgetBlock: View {
       document = html
       resolvedCSP = page.csp
       resolvedBorder = page.prefersBorder
+      authorizedToolCallContext = nil
 
     case .uiResource(let uri, let server):
       guard let resources else { failed = true; return }
@@ -197,6 +221,7 @@ struct WidgetBlock: View {
       document = loaded.html
       resolvedCSP = loaded.csp ?? page.csp
       resolvedBorder = loaded.prefersBorder ?? page.prefersBorder
+      authorizedToolCallContext = page.mcpfsToolCallContext?.authorized(for: loaded, fetchedRemotely: true)
     }
   }
 }

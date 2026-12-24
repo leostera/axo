@@ -1,3 +1,4 @@
+import AxoClient
 import AxoProtocol
 import WebKit
 import XCTest
@@ -295,6 +296,374 @@ final class WidgetDocumentTests: XCTestCase {
     ]))
     XCTAssertEqual(modeReq.requestedDisplayMode, .fullscreen)
     XCTAssertEqual(modeReq.outboundMessages.first?["result"]?["mode"]?.stringValue, "fullscreen")
+  }
+
+  func testStaticWidgetOmitsServerToolsCapabilityAndDeniesToolsCall() {
+    var bridge = WidgetBridge(
+      environment: WidgetEnvironment(dark: false, reducedMotion: false),
+      reservedHeight: 320,
+      serverToolsEnabled: false
+    )
+    let initOutcome = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(1),
+      "method": .string("ui/initialize"),
+      "params": .object(["protocolVersion": .string("2026-01-26")]),
+    ]))
+    let caps = initOutcome.outboundMessages.first?["result"]?["hostCapabilities"]
+    XCTAssertNotNil(caps?["openLinks"])
+    XCTAssertNil(caps?["serverTools"])
+
+    let callOutcome = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .string("c1"),
+      "method": .string("tools/call"),
+      "params": .object(["name": .string("update_issue"), "arguments": .object(["id": .string("ENG-1")])]),
+    ]))
+    XCTAssertNil(callOutcome.pendingToolCall)
+    XCTAssertEqual(callOutcome.outboundMessages.first?["id"]?.stringValue, "c1")
+    XCTAssertEqual(callOutcome.outboundMessages.first?["error"]?["code"]?.numberValue, -32_601)
+  }
+
+  func testAuthorizedMcpAppAdvertisesServerToolsAndExecutesViaMockedURLProtocol() async throws {
+    // 1. Bridge advertises `hostCapabilities.serverTools = {}` and validates `tools/call` params.
+    var bridge = WidgetBridge(
+      environment: WidgetEnvironment(dark: false, reducedMotion: false),
+      reservedHeight: 320,
+      serverToolsEnabled: true
+    )
+    let initOutcome = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(1),
+      "method": .string("ui/initialize"),
+      "params": .object(["protocolVersion": .string("2026-01-26")]),
+    ]))
+    XCTAssertEqual(initOutcome.outboundMessages.first?["result"]?["hostCapabilities"]?["serverTools"], .object([:]))
+
+    // Reject invalid params locally with -32602 before hitting the network.
+    let badName = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(2),
+      "method": .string("tools/call"),
+      "params": .object(["name": .string("bad\nname")]),
+    ]))
+    XCTAssertNil(badName.pendingToolCall)
+    XCTAssertEqual(badName.outboundMessages.first?["error"]?["code"]?.numberValue, -32_602)
+
+    let badArgs = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(3),
+      "method": .string("tools/call"),
+      "params": .object(["name": .string("update_issue"), "arguments": .array([.string("not-object")])]),
+    ]))
+    XCTAssertNil(badArgs.pendingToolCall)
+    XCTAssertEqual(badArgs.outboundMessages.first?["error"]?["code"]?.numberValue, -32_602)
+
+    let nullArgs = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(30),
+      "method": .string("tools/call"),
+      "params": .object(["name": .string("update_issue"), "arguments": .null]),
+    ]))
+    XCTAssertNil(nullArgs.pendingToolCall)
+    XCTAssertEqual(nullArgs.outboundMessages.first?["error"]?["code"]?.numberValue, -32_602)
+
+    // Oversized or non-finite JSON-RPC `id` is ignored rather than echoed into JS.
+    let hugeIDCall = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .string(String(repeating: "a", count: 300)),
+      "method": .string("tools/call"),
+      "params": .object(["name": .string("update_issue")]),
+    ]))
+    XCTAssertNil(hugeIDCall.pendingToolCall)
+    XCTAssertTrue(hugeIDCall.outboundMessages.isEmpty)
+
+    let nanIDCall = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(.nan),
+      "method": .string("tools/call"),
+      "params": .object(["name": .string("update_issue")]),
+    ]))
+    XCTAssertNil(nanIDCall.pendingToolCall)
+    XCTAssertTrue(nanIDCall.outboundMessages.isEmpty)
+
+    let protoPollution = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .number(4),
+      "method": .string("tools/call"),
+      "params": .object([
+        "name": .string("update_issue"),
+        "arguments": .object(["__proto__": .object(["admin": .bool(true)])]),
+      ]),
+    ]))
+    XCTAssertNil(protoPollution.pendingToolCall)
+    XCTAssertEqual(protoPollution.outboundMessages.first?["error"]?["code"]?.numberValue, -32_602)
+
+    // Valid call emits PendingToolCall.
+    let goodCall = bridge.handle(.object([
+      "jsonrpc": .string("2.0"),
+      "id": .string("call-42"),
+      "method": .string("tools/call"),
+      "params": .object([
+        "name": .string("update_issue"),
+        "arguments": .object(["issueId": .string("ENG-7"), "state": .string("Done")]),
+      ]),
+    ]))
+    let pending = try XCTUnwrap(goodCall.pendingToolCall)
+    XCTAssertEqual(pending.id, .string("call-42"))
+    XCTAssertEqual(pending.name, "update_issue")
+    XCTAssertEqual(pending.arguments, .object(["issueId": .string("ENG-7"), "state": .string("Done")]))
+
+    // 2. Execute against mocked URLProtocol session and verify request shape + Bearer token + response passthrough.
+    let session = makeMockedSession()
+    var capturedRequest: URLRequest?
+    var capturedBody: JSONValue?
+    MockToolCallURLProtocol.handler = { request in
+      capturedRequest = request
+      let bodyData = Self.readBody(from: request)
+      capturedBody = bodyData.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+      let responseJSON = #"""
+      {
+        "content": [{"type": "text", "text": "Updated ENG-7"}],
+        "structuredContent": {"id": "ENG-7", "state": "Done"},
+        "isError": false,
+        "_meta": {"traceId": "abc123"}
+      }
+      """#
+      let http = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+      )!
+      return (http, Data(responseJSON.utf8))
+    }
+    defer { MockToolCallURLProtocol.handler = nil }
+
+    let context = try XCTUnwrap(McpAppToolCallContext(
+      server: "linear",
+      resourceURI: "ui://linear/issues",
+      sourceTool: "list_issues"
+    ))
+    let tokenValue = "axo1.00000000-0000-4000-8000-000000000001.\(String(repeating: "A", count: 43))"
+    let outcome = await McpAppToolCallClient.execute(
+      endpoint: .production,
+      tokens: StaticTokenProvider(token: try XCTUnwrap(SessionToken(tokenValue))),
+      context: context,
+      name: pending.name,
+      arguments: pending.arguments,
+      loader: session
+    )
+
+    XCTAssertEqual(capturedRequest?.httpMethod, "POST")
+    XCTAssertEqual(capturedRequest?.url?.absoluteString, "https://axo.leostera.dev/api/v1/account/mcpfs/tools/call")
+    XCTAssertEqual(capturedRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer \(tokenValue)")
+    XCTAssertEqual(capturedRequest?.value(forHTTPHeaderField: "Content-Type"), "application/json")
+    XCTAssertEqual(capturedBody, .object([
+      "server": .string("linear"),
+      "name": .string("update_issue"),
+      "arguments": .object(["issueId": .string("ENG-7"), "state": .string("Done")]),
+      "resourceUri": .string("ui://linear/issues"),
+      "sourceTool": .string("list_issues"),
+    ]))
+
+    switch outcome {
+    case .success(let payload):
+      XCTAssertEqual(payload["content"]?.arrayValue?.first?["text"]?.stringValue, "Updated ENG-7")
+      XCTAssertEqual(payload["structuredContent"]?["state"]?.stringValue, "Done")
+      XCTAssertEqual(payload["isError"]?.boolValue, false)
+      XCTAssertEqual(payload["_meta"]?["traceId"]?.stringValue, "abc123")
+    case .failure(let error):
+      XCTFail("Expected success, got error: \(error)")
+    }
+  }
+
+  func testMcpAppToolCallClientValidatesBodyAndMapsHTTPErrors() async throws {
+    // Body validation: missing/invalid resourceUri, static Axo widget URI, oversized arguments, deep nesting.
+    let hex = String(repeating: "ab", count: 32)
+    for badURI in ["", "https://example.com/app", "ui://axo/widget/\(hex)", "ui://bad uri"] {
+      let res = McpAppToolCallClient.buildRequestBody(
+        server: "linear", name: "list", arguments: .object([:]), resourceURI: badURI
+      )
+      guard case .failure(let err) = res else {
+        XCTFail("Expected failure for URI \(badURI)")
+        continue
+      }
+      XCTAssertEqual(err.code, -32_602)
+    }
+
+    let oversizedArgs: JSONValue = .object(["blob": .string(String(repeating: "x", count: 33 * 1024))])
+    if case .failure(let err) = McpAppToolCallClient.buildRequestBody(
+      server: "linear", name: "list", arguments: oversizedArgs, resourceURI: "ui://linear/issues"
+    ) {
+      XCTAssertEqual(err.code, -32_602)
+    } else {
+      XCTFail("Expected oversized arguments rejection")
+    }
+
+    var deep: JSONValue = .object(["leaf": .bool(true)])
+    for _ in 0..<20 { deep = .object(["n": deep]) }
+    if case .failure(let err) = McpAppToolCallClient.validateArguments(deep) {
+      XCTAssertEqual(err.code, -32_602)
+    } else {
+      XCTFail("Expected deep arguments rejection")
+    }
+
+    // HTTP status mapping via mocked URLProtocol.
+    let cases: [(Int, Int, String)] = [
+      (400, -32_602, "Invalid MCP App tool call request"),
+      (403, -32_603, "Tool is model-only and cannot be called from an app"),
+      (404, -32_601, "Unknown mcpfs tool"),
+      (409, -32_603, "mcpfs is not connected"),
+      (413, -32_603, "Tool call request body exceeds 65536 byte limit"),
+      (415, -32_603, "Content-Type must be application/json"),
+      (429, -32_603, "Too many concurrent MCP App tool calls"),
+      (501, -32_601, "mcpfs server does not support tools/call"),
+      (502, -32_603, "Upstream mcpfs error"),
+      (504, -32_603, "mcpfs did not respond in time"),
+    ]
+    let session = makeMockedSession()
+    let token = try XCTUnwrap(SessionToken("axo1.00000000-0000-4000-8000-000000000001.\(String(repeating: "A", count: 43))"))
+    let context = try XCTUnwrap(McpAppToolCallContext(server: "linear", resourceURI: "ui://linear/issues"))
+    defer { MockToolCallURLProtocol.handler = nil }
+
+    for (status, expectedCode, expectedMessage) in cases {
+      MockToolCallURLProtocol.handler = { request in
+        let body = Data(#"{"error":{"message":"\#(expectedMessage)"}}"#.utf8)
+        let http = HTTPURLResponse(
+          url: request.url!,
+          statusCode: status,
+          httpVersion: nil,
+          headerFields: ["Content-Type": "application/json"]
+        )!
+        return (http, body)
+      }
+      let result = await McpAppToolCallClient.execute(
+        endpoint: .production,
+        tokens: StaticTokenProvider(token: token),
+        context: context,
+        name: "list_issues",
+        arguments: .object([:]),
+        loader: session
+      )
+      guard case .failure(let err) = result else {
+        XCTFail("Expected failure for HTTP \(status)")
+        continue
+      }
+      XCTAssertEqual(err.code, expectedCode, "Wrong JSON-RPC code for HTTP \(status)")
+      XCTAssertEqual(err.message, expectedMessage, "Wrong message for HTTP \(status)")
+    }
+
+    // Oversized 200 response (> 256 KiB) fails cleanly with -32603.
+    MockToolCallURLProtocol.handler = { request in
+      let huge = Data(repeating: UInt8(ascii: " "), count: McpAppToolCallClient.maxResultBytes + 64)
+      let http = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+      )!
+      return (http, huge)
+    }
+    let hugeResult = await McpAppToolCallClient.execute(
+      endpoint: .production,
+      tokens: StaticTokenProvider(token: token),
+      context: context,
+      name: "list_issues",
+      arguments: .object([:]),
+      loader: session
+    )
+    if case .failure(let err) = hugeResult {
+      XCTAssertEqual(err.code, -32_603)
+    } else {
+      XCTFail("Expected > 256 KiB response to be rejected")
+    }
+
+    // Deeply nested or `__proto__`-polluting 200 response is rejected by `parseResponse`.
+    let protoResponse = Data(#"{"content":[{"type":"text","text":"ok"}],"structuredContent":{"__proto__":{"p":1}}}"#.utf8)
+    if case .failure(let err) = McpAppToolCallClient.parseResponse(data: protoResponse, statusCode: 200) {
+      XCTAssertEqual(err.code, -32_603)
+    } else {
+      XCTFail("Expected __proto__ in response to be rejected")
+    }
+    var deepPayload: JSONValue = .object(["x": .bool(true)])
+    for _ in 0..<20 { deepPayload = .object(["n": deepPayload]) }
+    let deepRespData = try JSONEncoder().encode(JSONValue.object([
+      "content": .array([]),
+      "structuredContent": deepPayload,
+    ]))
+    if case .failure(let err) = McpAppToolCallClient.parseResponse(data: deepRespData, statusCode: 200) {
+      XCTAssertEqual(err.code, -32_603)
+    } else {
+      XCTFail("Expected deeply nested response to be rejected")
+    }
+
+    // Transport error returns a static sanitized message (never leaks internal host/URL).
+    MockToolCallURLProtocol.handler = { _ in
+      throw URLError(.cannotFindHost, userInfo: [NSLocalizedDescriptionKey: "internal.relay.secret failed"])
+    }
+    let netErr = await McpAppToolCallClient.execute(
+      endpoint: .production,
+      tokens: StaticTokenProvider(token: token),
+      context: context,
+      name: "list_issues",
+      arguments: .object([:]),
+      loader: session
+    )
+    if case .failure(let err) = netErr {
+      XCTAssertEqual(err.code, -32_603)
+      XCTAssertEqual(err.message, "Tool call failed due to a network error")
+      XCTAssertFalse(err.message.contains("internal.relay.secret"))
+    } else {
+      XCTFail("Expected network error failure")
+    }
+  }
+
+  private func makeMockedSession() -> URLSession {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [MockToolCallURLProtocol.self]
+    return URLSession(configuration: config)
+  }
+
+  private static func readBody(from request: URLRequest) -> Data? {
+    if let body = request.httpBody { return body }
+    guard let stream = request.httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while stream.hasBytesAvailable {
+      let count = stream.read(&buffer, maxLength: buffer.count)
+      if count <= 0 { break }
+      data.append(buffer, count: count)
+    }
+    return data
+  }
+
+  private struct StaticTokenProvider: SessionTokenProvider {
+    let token: SessionToken
+    func sessionToken() async throws -> SessionToken { token }
+  }
+
+  private final class MockToolCallURLProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+      guard let handler = Self.handler else {
+        client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+        return
+      }
+      do {
+        let (response, data) = try handler(request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+      } catch {
+        client?.urlProtocol(self, didFailWithError: error)
+      }
+    }
+    override func stopLoading() {}
   }
 
   private final class Probe: NSObject, WKScriptMessageHandler {
