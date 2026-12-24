@@ -97,8 +97,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 shlex = "=2.0.1"
-spock_trace = "0.17.0"
-tear_spock = "0.17.0"
+spock_trace = "0.20.0"
+tear_spock = "0.20.0"
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-native-tls = "0.3.1"

@@ -25,11 +25,11 @@
     "@modelcontextprotocol/core": "2.5.0",
     "@modelcontextprotocol/server": "2.5.0",
     "@types/node": "^24.0.0",
-    "semguard": "0.1.0",
+    "semguard": "0.11.0",
     "tsx": "^4.20.0",
     "typescript": "^7.0.2",
     "vitest": "4.1.12",
-    "vitest-spock": "0.17.0"
+    "vitest-spock": "0.20.0"
   },
   "workspaces": [
     "assets",

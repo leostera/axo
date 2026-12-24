@@ -5298,9 +5298,9 @@ dependencies = [
 
 [[package]]
 name = "spock_cache"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abe795975b9358a8744029dbea277ebc50d0e4d10f3fd1a91c9e13bedfce2588"
+checksum = "e61f30b9c0d6e6d9e0392f33e4a0574ab3b7679385cf7f52c5fb0c67004f3374"
 dependencies = [
  "blake3",
  "libc",
@@ -5315,9 +5315,9 @@ dependencies = [
 
 [[package]]
 name = "spock_engine"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e8bb146cfd9c284678af64ce09caf52671cd1a66efb0e519116b468a6aabe5"
+checksum = "8393b240be4bd08f06d39de124394e5ec6b7a1b603112db9c7873d497e91c93a"
 dependencies = [
  "corosensei",
  "cranelift-codegen",
@@ -5332,18 +5332,18 @@ dependencies = [
 
 [[package]]
 name = "spock_ir"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661e8a9121c2f3a5e7daec16f50b0864ee5dbdface316c49691a89a6364895e3"
+checksum = "12169aede0a3fca69ac31ebeae829cf09cacdb6a5fd4bd35be1cad5ab813e4cf"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "spock_report"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17de98c24f420e1dde6d7275b5603d497484d4e62e69d1f9f85d59385c71f95b"
+checksum = "dd66de900c5d7c68d015df38cc3c82a10c489752c3f7d476eaa9e5596190edf2"
 dependencies = [
  "anstyle",
  "serde",
@@ -5356,9 +5356,9 @@ dependencies = [
 
 [[package]]
 name = "spock_smt"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c85bd2af232ed16f8133d0a228b1ed25898b53106c9ade21a7f72898a30538b1"
+checksum = "dc9d4ba072587c5cd39116f6083dfafe49c2313165bcc3c3eda7f54cfd5d8a62"
 dependencies = [
  "rayon",
  "rustc-hash",
@@ -5369,9 +5369,9 @@ dependencies = [
 
 [[package]]
 name = "spock_syntax"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dc68d11c5b12c92e8278b47ca8ae1c83b0ebc29c9bab3df77deaa327295ff70"
+checksum = "6c33bc9ad62d35ee40826d0feab2082a35fd29d8151c2d9a66347dcc20c58fcf"
 dependencies = [
  "annotate-snippets",
  "logos",
@@ -5381,9 +5381,9 @@ dependencies = [
 
 [[package]]
 name = "spock_trace"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98ad19f9944ee92e7975febcdbe393c49d8e567fa89c5a7b6ac7f2d6f1233ca5"
+checksum = "af2af46a444da9fa5ab3fd34b58da4798a971b3604e85a7d6eb08d9c48e134c9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5395,9 +5395,9 @@ dependencies = [
 
 [[package]]
 name = "spock_types"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dc74e08f89789011f804d675bba4be7965424a3f5de093c8bb4e2c473c0bcf3"
+checksum = "30758b5e1274e1fc045cc5cf3afcc118f282a4d0fafb41b4ab612a346a6a575e"
 dependencies = [
  "serde_json",
  "spock_ir",
@@ -5566,9 +5566,9 @@ dependencies = [
 
 [[package]]
 name = "tear_spock"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9fbf80920513b30a58e1ea5649f59102be16cbfce15380aab6af7ac958c72f3"
+checksum = "062186f8029652695bf660945b6d127741f72e830719895689a97395081f0be2"
 dependencies = [
  "serde",
  "serde_json",

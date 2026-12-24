@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Downloads and caches the checksum-pinned Spock CLI binary (v0.17.0) for this host.
+// Downloads and caches the checksum-pinned Spock CLI binary (v0.20.0) for this host.
 // Prints the absolute path to the binary when run directly.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -8,13 +8,13 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "v0.17.0";
+const VERSION = "v0.20.0";
 const ARCHIVES = {
-  "darwin-arm64": ["aarch64-apple-darwin.tar.gz", "12c13aac7c4b18f425ce9a47bf92a8a1def9c8650ec7e8726ff0f99a064a6b4a"],
-  "darwin-x64": ["x86_64-apple-darwin.tar.gz", "7e7fcb9389d6be071cc030da89c5d76e806f4d8900893c99fc1724eafff3070c"],
-  "linux-arm64": ["aarch64-unknown-linux-musl.tar.gz", "382fa79e240a6dbb99a0d6f525ba18fca232b80d0c6cc45562a3863aa36dd9d4"],
-  "linux-x64": ["x86_64-unknown-linux-musl.tar.gz", "aca0698b14b9d3db33cedf60f9babd191cc1ec5ba91b149e6b2bdf4467de8cdf"],
-  "win32-x64": ["x86_64-pc-windows-msvc.zip", "0d0963687269e748a05c7da1183f5081db65a91eb0f4d9055657bd39ba7bd532"],
+  "darwin-arm64": ["aarch64-apple-darwin.tar.gz", "3de22befdc92687bcd90a7bc61b884babae7e89f07fba2b0e5b7a50f7125d84b"],
+  "darwin-x64": ["x86_64-apple-darwin.tar.gz", "3a9839ef5301e7b1cee0e3086492eef687cde2a7380cf34c754323db06cae3bd"],
+  "linux-arm64": ["aarch64-unknown-linux-musl.tar.gz", "910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0"],
+  "linux-x64": ["x86_64-unknown-linux-musl.tar.gz", "1a340d6e62b2861c67018a0dba00c7e1afe1aaca6a65d5e81927e3b14e1d0151"],
+  "win32-x64": ["x86_64-pc-windows-msvc.zip", "50fbcdb867ef691fa8dfe3b62bb2f96d3e36e2517d047434e4133f1ea3f8b186"],
 };
 
 export function ensureSpock() {

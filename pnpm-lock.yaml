@@ -43,8 +43,8 @@ importers:
         specifier: ^24.0.0
         version: 24.19.2
       semguard:
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.11.0
+        version: 0.11.0
       tsx:
         specifier: ^4.20.0
         version: 4.23.15
@@ -55,8 +55,8 @@ importers:
         specifier: 4.1.12
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
       vitest-spock:
-        specifier: 0.17.0
-        version: 0.17.0(vitest@4.1.12(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)))
+        specifier: 0.20.0
+        version: 0.20.0(vitest@4.1.12(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)))
 
   assets: {}
 
@@ -1064,28 +1064,28 @@ packages:
     deprecated: 'Feynman is now tsmodel: use @tsmodel/tsmodel (https://tsmodel.leostera.dev)'
     hasBin: true
 
-  '@leostera/semguard-darwin-arm64@0.1.0':
-    resolution: {integrity: sha512-oNbpURy7I3lDZ/OTWE1qstwEJeKx4hV/kuPrcLlZIyxsVsva+maHPJPdbC3F3HByOuRiahGVtiarhYpwOaZ+/w==}
+  '@leostera/semguard-darwin-arm64@0.11.0':
+    resolution: {integrity: sha512-W2mDSJjKYGaaSXwmBw8YmUv83eu3QGWJ1/Hje4lWuKTinl2SvYHoij5I/oHRaIuOpx1n6tbZRfgOKVIP3qTXwg==}
     cpu: [arm64]
     os: [darwin]
 
-  '@leostera/semguard-darwin-x64@0.1.0':
-    resolution: {integrity: sha512-qugmmqwnpgFy+7W5rN5hrIaC6PbIH4MIJM3naDAxZH/Eb/d9edh/YFr2LHBw9For8eHyY93yDYncpyoFvRgTxg==}
+  '@leostera/semguard-darwin-x64@0.11.0':
+    resolution: {integrity: sha512-e4O+/bKk1CXh+aBo2y+i9HTtz5I5OWUT24rjaLwgTxOR5mHI21T9lE2KmUnWpdBxIkBFP1LW2G+a5a8Aj7wVWQ==}
     cpu: [x64]
     os: [darwin]
 
-  '@leostera/semguard-linux-arm64@0.1.0':
-    resolution: {integrity: sha512-r6prZP7lIKna0O7naQG2xAQjy7ZBNE3L+lyNXKIz5uJrP4rmbrZbj9xtcFW5Cd569gt9aOgdhG31adTcQx8ugg==}
+  '@leostera/semguard-linux-arm64@0.11.0':
+    resolution: {integrity: sha512-NnBuTeSi8xjLF4HlmvwzpykUcSFYNONHkOwqFpGGctFpRWxBJaLnEzZ3ONuBX+JI5FiZ5jfnQ2hq7VfgPURMDA==}
     cpu: [arm64]
     os: [linux]
 
-  '@leostera/semguard-linux-x64@0.1.0':
-    resolution: {integrity: sha512-nEmU4lr/Llfow+49tKt0QL7Gwn5RIym9Dtwjx/VQMpGdmuJH1IyUPI5t9ejti0E3R8ATObeCjdlKjrCV0IkTEg==}
+  '@leostera/semguard-linux-x64@0.11.0':
+    resolution: {integrity: sha512-VtGAcOKX8XoplLEbxGm3N1oBaR8d2RbzWutYtk91PtwPBm4zwDLmWgkoZtCEDUVkRjnTHaob7FAeORwJ0qu2HA==}
     cpu: [x64]
     os: [linux]
 
-  '@leostera/semguard-win32-x64@0.1.0':
-    resolution: {integrity: sha512-WfZ9vj7k6fC6OUhzWhormuPYeRTHbBP8vVZY/e2hnd5DDDFDyfy3JkTQvAzg+bKnJI2hpK2QvcpH2WGE65GsMg==}
+  '@leostera/semguard-win32-x64@0.11.0':
+    resolution: {integrity: sha512-Nks8d68V4h4spAExeIb41O82JLG5gqPDxqYCLRC+MaszeJthY5xD5Phi6OE8YyD7v043TqBPaFIgaKXFeZyIqw==}
     cpu: [x64]
     os: [win32]
 
@@ -2474,8 +2474,8 @@ packages:
   scheduler@0.28.0:
     resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
-  semguard@0.1.0:
-    resolution: {integrity: sha512-jreIZOdc1j2Xt5zz9OO7gsTpVjtV8i8H3p4ivTexPz3TKcQAEzwmo7byYvp1oDI8QlW0j5agPvEhlJUTFbotKw==}
+  semguard@0.11.0:
+    resolution: {integrity: sha512-/ApR2cDL5bTdUYWqRdFFMWIQG92s4EsM6j7HcykOXsx1HfqS2mRS8eByKq+GFo+4Qge5whwKZ8bPKtgMwr5QkA==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -2741,8 +2741,8 @@ packages:
       yaml:
         optional: true
 
-  vitest-spock@0.17.0:
-    resolution: {integrity: sha512-oxxZIthqb9TqJCayhGGSXCfbegMN9G9mPVepy3gSEbQqJIYGDYB45eS/SR3qcL5TRknTXPS7ec19TeOsAE1cvw==}
+  vitest-spock@0.20.0:
+    resolution: {integrity: sha512-llC5K2VSlSI+7ko7+MfWN94q3Km6yFH+wK6FEaSCpYp/tD6kHiq2qWvJcCreenFjN2PMKYiIIMKFwCo08yDx0g==}
     engines: {node: '>=18'}
     peerDependencies:
       vitest: '>=2.0.0'
@@ -3623,19 +3623,19 @@ snapshots:
       - yaml
       - zod
 
-  '@leostera/semguard-darwin-arm64@0.1.0':
+  '@leostera/semguard-darwin-arm64@0.11.0':
     optional: true
 
-  '@leostera/semguard-darwin-x64@0.1.0':
+  '@leostera/semguard-darwin-x64@0.11.0':
     optional: true
 
-  '@leostera/semguard-linux-arm64@0.1.0':
+  '@leostera/semguard-linux-arm64@0.11.0':
     optional: true
 
-  '@leostera/semguard-linux-x64@0.1.0':
+  '@leostera/semguard-linux-x64@0.11.0':
     optional: true
 
-  '@leostera/semguard-win32-x64@0.1.0':
+  '@leostera/semguard-win32-x64@0.11.0':
     optional: true
 
   '@modelcontextprotocol/client@2.5.0':
@@ -4948,13 +4948,13 @@ snapshots:
 
   scheduler@0.28.0: {}
 
-  semguard@0.1.0:
+  semguard@0.11.0:
     optionalDependencies:
-      '@leostera/semguard-darwin-arm64': 0.1.0
-      '@leostera/semguard-darwin-x64': 0.1.0
-      '@leostera/semguard-linux-arm64': 0.1.0
-      '@leostera/semguard-linux-x64': 0.1.0
-      '@leostera/semguard-win32-x64': 0.1.0
+      '@leostera/semguard-darwin-arm64': 0.11.0
+      '@leostera/semguard-darwin-x64': 0.11.0
+      '@leostera/semguard-linux-arm64': 0.11.0
+      '@leostera/semguard-linux-x64': 0.11.0
+      '@leostera/semguard-win32-x64': 0.11.0
 
   semver@7.8.5: {}
 
@@ -5247,7 +5247,7 @@ snapshots:
       tsx: 4.23.15
       yaml: 2.9.1
 
-  vitest-spock@0.17.0(vitest@4.1.12(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))):
+  vitest-spock@0.20.0(vitest@4.1.12(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))):
     optionalDependencies:
       vitest: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 

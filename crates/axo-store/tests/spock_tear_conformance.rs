@@ -1,5 +1,5 @@
-//! Runtime trace conformance & property-based shrinking tests using `spock_trace` (v0.15),
-//! `tear_spock` (v0.15), and `tear-pbt` against our real SQLite `axo_store` + `axo_managed_agents`
+//! Runtime trace conformance & property-based shrinking tests using `spock_trace` (v0.20),
+//! `tear_spock` (v0.20), and `tear-pbt` against our real SQLite `axo_store` + `axo_managed_agents`
 //! implementation and the `.spock` formal specifications:
 //!
 //! 1. `tear_pbt` + `tear_spock::SpockProperty` drives randomized command sequences over a REAL
