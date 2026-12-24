@@ -965,6 +965,7 @@ struct QuestionCard: View {
 struct ChatImagesView: View {
   let images: [ChatImage]
   let alignment: HorizontalAlignment
+  @Environment(\.assetLoader) private var assets
   @State private var opened: ChatImage?
 
   var body: some View {
@@ -993,6 +994,7 @@ struct ChatImagesView: View {
     .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
     .fullScreenCover(item: $opened) { opened in
       FullScreenImage(source: opened.source)
+        .environment(\.assetLoader, assets)
     }
   }
 }
@@ -1001,6 +1003,7 @@ struct ChatImagesView: View {
 /// their own; a tap opens one full screen.
 struct ToolImagesView: View {
   let images: [ChatImage]
+  @Environment(\.assetLoader) private var assets
   @State private var opened: ChatImage?
 
   var body: some View {
@@ -1025,6 +1028,7 @@ struct ToolImagesView: View {
     .scrollsSideways()
     .fullScreenCover(item: $opened) { opened in
       FullScreenImage(source: opened.source)
+        .environment(\.assetLoader, assets)
     }
   }
 }
@@ -1043,6 +1047,12 @@ extension EnvironmentValues {
 /// megapixels of data, and decoding it whole as its row scrolls into view drops frames. One kept
 /// in the account's assets is downloaded first, once.
 private struct DecodedImage: View {
+  private struct LoadKey: Equatable {
+    let source: ChatImage.Source
+    let maxPixels: Int
+    let hasAssetLoader: Bool
+  }
+
   let source: ChatImage.Source
   /// The longest side it is shown at, in points.
   let maxSide: CGFloat
@@ -1050,23 +1060,45 @@ private struct DecodedImage: View {
   @Environment(\.displayScale) private var displayScale
   @Environment(\.assetLoader) private var assets
   @State private var image: UIImage?
+  @State private var loadedSource: ChatImage.Source?
+  @State private var failed = false
+
+  private var loadKey: LoadKey {
+    LoadKey(source: source, maxPixels: Int(maxSide * displayScale), hasAssetLoader: assets != nil)
+  }
 
   var body: some View {
     ZStack {
-      if let image {
+      if let image, loadedSource == source {
         if fill { Image(uiImage: image).resizable().scaledToFill() } else { Image(uiImage: image).resizable().scaledToFit() }
+      } else if failed {
+        ChatColors.surface
+        Image(systemName: "photo")
+          .font(.title3)
+          .foregroundStyle(.secondary)
+          .accessibilityLabel("Image attachment")
       } else {
         ChatColors.surface
       }
     }
-    .task(id: maxSide) {
+    .task(id: loadKey) {
+      if loadedSource != source {
+        image = nil
+        loadedSource = nil
+      }
+      failed = false
       let data: Data?
       switch source {
       case .data(let bytes): data = bytes
       case .asset(let hex): data = await AssetBytes.bytes(hex, from: assets)
       }
-      guard let data else { return }
-      image = await ImageDecoding.image(data, maxPixels: Int(maxSide * displayScale))
+      guard !Task.isCancelled else { return }
+      guard let data else { failed = true; return }
+      let decoded = await ImageDecoding.image(data, maxPixels: loadKey.maxPixels)
+      guard !Task.isCancelled else { return }
+      guard let decoded else { failed = true; return }
+      image = decoded
+      loadedSource = source
     }
   }
 }
@@ -1154,14 +1186,17 @@ private struct FullScreenImage: View {
     .environment(\.colorScheme, .dark)
     .statusBarHidden()
     // The original bytes, for sharing; decoded once, away from the main actor.
-    .task {
+    .task(id: source) {
+      image = nil
       let data: Data?
       switch source {
       case .data(let bytes): data = bytes
       case .asset(let hex): data = await AssetBytes.bytes(hex, from: assets)
       }
-      guard let data else { return }
-      image = await Task.detached(priority: .userInitiated) { UIImage(data: data) }.value
+      guard !Task.isCancelled, let data else { return }
+      let decoded = await Task.detached(priority: .userInitiated) { UIImage(data: data) }.value
+      guard !Task.isCancelled else { return }
+      image = decoded
     }
   }
 }

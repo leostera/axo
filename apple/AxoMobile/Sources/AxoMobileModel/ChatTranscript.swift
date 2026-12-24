@@ -158,8 +158,18 @@ public struct ChatImage: Equatable, Sendable, Identifiable {
 
   /// Image assets, named as an attachment is: `{"asset":"sha256:<hex>","mimeType":"image/…"}`.
   private static let assetObject = #/\{[^{}]*"asset"\s*:\s*"sha256:([0-9a-f]{64})"[^{}]*\}/#
+  private static let assetRef = #/sha256:([0-9a-f]{64})/#
   private static let mimeType = #/"mimeType"\s*:\s*"([^"]+)"/#
   private static let imageTypes: Set<String> = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+  /// Resolves a valid `sha256:<64 lowercase hex>` raster image asset ref, or `nil` when the hash
+  /// or MIME type is not a supported raster image.
+  static func asset(ref: String, mimeType: String?, id: Int) -> ChatImage? {
+    guard let match = ref.wholeMatch(of: assetRef),
+      let mimeType, imageTypes.contains(mimeType)
+    else { return nil }
+    return ChatImage(id: id, source: .asset(String(match.output.1)), mimeType: mimeType)
+  }
 
   /// The image assets a tool's output names: a computer tool's screenshot comes back as an
   /// attachment kept in the account's assets, which codemode prints as JSON. Each once, in the
@@ -618,11 +628,16 @@ public struct ChatTranscript: Equatable, Sendable {
     guard let callID = message["toolCallId"]?.stringValue else { return }
     let status: ToolActivity.Status = message["isError"]?.boolValue == true ? .failed : .completed
     let output = Self.visibleText(message["content"])
-    let own = Self.images(in: message["content"])
+    var seenAssets = Set<String>()
+    var images: [ChatImage] = []
+    for image in Self.images(in: message["content"]) + ChatImage.assets(in: output) {
+      if case .asset(let hex) = image.source, !seenAssets.insert(hex).inserted { continue }
+      images.append(ChatImage(id: images.count, source: image.source, mimeType: image.mimeType))
+    }
     let result = ToolResult(
       status: status, output: output,
       truncated: message["truncated"]?.boolValue == true,
-      images: own + ChatImage.assets(in: output, from: own.count),
+      images: images,
       page: AgentPage.parse(message["details"]))
     results[callID] = result
     toolOutput[callID] = nil
@@ -772,8 +787,8 @@ public struct ChatTranscript: Equatable, Sendable {
     return "lines \(first)–\(first + limit - 1)"
   }
 
-  /// The words of a message. A picture that came with its data is shown as itself (`images`);
-  /// one without (cut to cross the wire) is named.
+  /// The words of a message. A picture that came with its data or a valid raster asset ref is shown
+  /// as itself (`images`); one without (cut to cross the wire, or invalid) is named.
   private static func visibleText(_ content: JSONValue?) -> String {
     if let text = content?.stringValue { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
     return (content?.arrayValue ?? []).compactMap { block -> String? in
@@ -786,14 +801,20 @@ public struct ChatTranscript: Equatable, Sendable {
   }
 
   private static func images(in content: JSONValue?) -> [ChatImage] {
-    (content?.arrayValue ?? []).filter { $0["type"]?.stringValue == "image" }.enumerated()
-      .compactMap { index, block in image(block, index: index) }
+    var images: [ChatImage] = []
+    for block in content?.arrayValue ?? [] where block["type"]?.stringValue == "image" {
+      if let image = image(block, index: images.count) { images.append(image) }
+    }
+    return images
   }
 
   private static func image(_ block: JSONValue, index: Int) -> ChatImage? {
-    guard let encoded = block["data"]?.stringValue, let data = Data(base64Encoded: encoded), !data.isEmpty else {
-      return nil
+    if let encoded = block["data"]?.stringValue, let data = Data(base64Encoded: encoded), !data.isEmpty {
+      return ChatImage(id: index, source: .data(data), mimeType: block["mimeType"]?.stringValue)
     }
-    return ChatImage(id: index, source: .data(data), mimeType: block["mimeType"]?.stringValue)
+    if let ref = block["asset"]?.stringValue {
+      return ChatImage.asset(ref: ref, mimeType: block["mimeType"]?.stringValue, id: index)
+    }
+    return nil
   }
 }

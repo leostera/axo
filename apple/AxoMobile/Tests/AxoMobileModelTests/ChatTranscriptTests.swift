@@ -363,6 +363,135 @@ final class ChatTranscriptTests: XCTestCase {
     XCTAssertEqual(transcript.messages.last?.images.count, 1)
   }
 
+  func testCloudAssetImageBlocksResolveWithoutFallbackText() throws {
+    let hex1 = String(repeating: "a1", count: 32)
+    let hex2 = String(repeating: "c3", count: 32)
+    let badHex = String(repeating: "b2", count: 32)
+    let upperHex = String(repeating: "A1", count: 32)
+    let png = Data([0x89, 0x50, 0x4E, 0x47]).base64EncodedString()
+    let toolOutput = #"[{"attachment":{"asset":"sha256:\#(hex1)","mimeType":"image/png","name":"shot.png"},"type":"image"},{"asset":"sha256:\#(hex2)","mimeType":"image/gif"}]"#
+    let encodedToolOutput = String(data: try JSONEncoder().encode(toolOutput), encoding: .utf8)!
+
+    let transcript = transcript(
+      // Exact buildCloudUserMessageContent shape: caption + [Attached image: ...] + data-less image block.
+      message(1, role: "user", content: #"""
+        [
+          {"type":"text","text":"check this\n\n[Attached image: board.png at axo://assets/\#(hex1) axo-asset:sha256:\#(hex1)]"},
+          {"type":"image","asset":"sha256:\#(hex1)","mimeType":"image/png","name":"board.png","size":2048}
+        ]
+        """#),
+      // Photo-only cloud user message (must render the image, NOT "[Image attachment]").
+      message(2, role: "user", content: #"""
+        [
+          {"type":"text","text":"[Attached image: only.webp at axo://assets/\#(hex2) axo-asset:sha256:\#(hex2)]"},
+          {"type":"image","asset":"sha256:\#(hex2)","mimeType":"image/webp","name":"only.webp","size":512}
+        ]
+        """#),
+      // Remaining raster MIME types (jpeg, gif).
+      message(3, role: "user", content: #"""
+        [
+          {"type":"image","asset":"sha256:\#(hex1)","mimeType":"image/jpeg","name":"a.jpg","size":100},
+          {"type":"image","asset":"sha256:\#(hex2)","mimeType":"image/gif","name":"b.gif","size":200}
+        ]
+        """#),
+      // Invalid hashes, missing/non-raster MIME types fall back to "[Image attachment]".
+      message(4, role: "user", content: #"""
+        [
+          {"type":"text","text":"rejected"},
+          {"type":"image","asset":"sha256:\#(badHex)","mimeType":"image/svg+xml"},
+          {"type":"image","asset":"sha256:\#(badHex)","mimeType":"application/pdf"},
+          {"type":"image","asset":"sha256:\#(badHex)","mimeType":"image/heic"},
+          {"type":"image","asset":"sha256:../escape","mimeType":"image/png"},
+          {"type":"image","asset":"sha256:\#(upperHex)","mimeType":"image/png"},
+          {"type":"image","asset":"sha256:abcd","mimeType":"image/png"},
+          {"type":"image","asset":"\#(badHex)","mimeType":"image/png"},
+          {"type":"image","asset":"sha256:\#(badHex)\n","mimeType":"image/png"},
+          {"type":"image","asset":"sha256:\#(badHex)"},
+          {"type":"image","asset":123,"mimeType":"image/png"}
+        ]
+        """#),
+      // Assistant message with asset-referenced image.
+      message(5, role: "assistant", content: #"""
+        [
+          {"type":"text","text":"Here it is."},
+          {"type":"image","asset":"sha256:\#(hex1)","mimeType":"image/jpeg"}
+        ]
+        """#),
+      // Inline base64 data still works and takes precedence over asset; empty or invalid data falls back to valid asset.
+      message(6, role: "user", content: #"""
+        [
+          {"type":"image","data":"\#(png)","asset":"sha256:\#(hex1)","mimeType":"image/png"},
+          {"type":"image","data":"","asset":"sha256:\#(hex1)","mimeType":"image/png"},
+          {"type":"image","data":"cut…","asset":"sha256:\#(hex2)","mimeType":"image/webp"}
+        ]
+        """#),
+      // Mixed cloud image + non-image file attachment keeps the file chip line and resolves the image.
+      message(7, role: "user", content: #"""
+        [
+          {"type":"text","text":"compare these\n\n[Attached image: board.png at axo://assets/\#(hex1) axo-asset:sha256:\#(hex1)]\n\n[Attached file: spec.pdf (application/pdf, 1.2 MB) at axo://assets/\#(hex2) axo-asset:sha256:\#(hex2)]"},
+          {"type":"image","asset":"sha256:\#(hex1)","mimeType":"image/png","name":"board.png","size":2048}
+        ]
+        """#),
+      // Tool result with rejected block + duplicate asset blocks + duplicate asset in text output deduplicates and assigns contiguous IDs.
+      record(8, #"{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"codemode","arguments":{"code":"1"}}]}"#),
+      record(9, #"""
+        {"role":"toolResult","toolCallId":"t1","content":[
+          {"type":"text","text":\#(encodedToolOutput)},
+          {"type":"image","asset":"sha256:\#(badHex)","mimeType":"image/svg+xml"},
+          {"type":"image","asset":"sha256:\#(hex1)","mimeType":"image/png","name":"shot.png","size":70},
+          {"type":"image","asset":"sha256:\#(hex1)","mimeType":"image/png","name":"shot.png","size":70}
+        ]}
+        """#)
+    )
+
+    XCTAssertEqual(transcript.messages.count, 8)
+
+    let captioned = transcript.messages[0]
+    XCTAssertEqual(captioned.role, .user)
+    XCTAssertEqual(captioned.text, "check this")
+    XCTAssertEqual(captioned.images, [ChatImage(id: 0, source: .asset(hex1), mimeType: "image/png")])
+
+    let imageOnly = transcript.messages[1]
+    XCTAssertEqual(imageOnly.role, .user)
+    XCTAssertEqual(imageOnly.text, "")
+    XCTAssertEqual(imageOnly.images, [ChatImage(id: 0, source: .asset(hex2), mimeType: "image/webp")])
+
+    let jpegAndGif = transcript.messages[2]
+    XCTAssertEqual(jpegAndGif.text, "")
+    XCTAssertEqual(jpegAndGif.images, [
+      ChatImage(id: 0, source: .asset(hex1), mimeType: "image/jpeg"),
+      ChatImage(id: 1, source: .asset(hex2), mimeType: "image/gif"),
+    ])
+
+    let rejected = transcript.messages[3]
+    XCTAssertEqual(rejected.text, (["rejected"] + Array(repeating: "[Image attachment]", count: 10)).joined(separator: "\n"))
+    XCTAssertEqual(rejected.images, [])
+
+    let reply = transcript.messages[4]
+    XCTAssertEqual(reply.role, .assistant)
+    XCTAssertEqual(reply.text, "Here it is.")
+    XCTAssertEqual(reply.images, [ChatImage(id: 0, source: .asset(hex1), mimeType: "image/jpeg")])
+
+    let inlineAndFallback = transcript.messages[5]
+    XCTAssertEqual(inlineAndFallback.text, "")
+    XCTAssertEqual(inlineAndFallback.images, [
+      ChatImage(id: 0, source: .data(Data([0x89, 0x50, 0x4E, 0x47])), mimeType: "image/png"),
+      ChatImage(id: 1, source: .asset(hex1), mimeType: "image/png"),
+      ChatImage(id: 2, source: .asset(hex2), mimeType: "image/webp"),
+    ])
+
+    let mixed = transcript.messages[6]
+    XCTAssertEqual(mixed.role, .user)
+    XCTAssertEqual(mixed.text, "compare these\n\n📎 spec.pdf")
+    XCTAssertEqual(mixed.images, [ChatImage(id: 0, source: .asset(hex1), mimeType: "image/png")])
+
+    let tool = try XCTUnwrap(transcript.messages[7].tool)
+    XCTAssertEqual(tool.images, [
+      ChatImage(id: 0, source: .asset(hex1), mimeType: "image/png"),
+      ChatImage(id: 1, source: .asset(hex2), mimeType: "image/gif"),
+    ])
+  }
+
   func testCloudTerminalErrorsRenderActionableWarnings() {
     var transcript = ChatTranscript()
     transcript.append([
