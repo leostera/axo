@@ -1,3 +1,16 @@
+import {
+  extractMcpAppResourceMeta,
+  isMcpAppHtmlMimeType,
+  MCP_APP_UPSTREAM_LIMITS,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+  mcpAppUiUriSchema,
+  normalizeMcpAppHtmlMimeType,
+  sanitizeMcpAppToolMeta,
+  sanitizeMcpToolResultMeta,
+  type McpAppInlineUiResource,
+  type McpAppToolMeta,
+} from "@axo/protocol";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError as SdkMcpError } from "@modelcontextprotocol/sdk/types.js";
@@ -23,6 +36,7 @@ export const MCPFS_CALL_MAX_TIMEOUT_MS = 120_000;
 export const MCPFS_MAX_RESPONSE_BYTES = 4 * 1_048_576;
 export const MCP_EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 const MAX_TOOL_PAGES = 20;
+const MAX_RESOURCE_PAGES = 20;
 const MAX_EVENT_LIST_PAGES = 20;
 const REQUEST_META_KEY = "dev.leostera.axo.mcpfs.request";
 
@@ -79,6 +93,24 @@ export type McpfsUpstreamTool = {
   _meta?: Record<string, unknown>;
 };
 
+export type McpfsUpstreamResource = {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+  _meta?: Record<string, unknown>;
+};
+
+export type McpfsUpstreamResourceContent = {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+  _meta?: Record<string, unknown>;
+};
+
 export class McpfsAuthRequired extends Error {
   constructor(readonly wwwAuthenticate: string | null) {
     super("mcpfs requires sign-in");
@@ -110,11 +142,25 @@ export type McpfsSession = {
   client: Client;
   budgets: Map<string, RequestBudget>;
   eventsCapability: Record<string, unknown> | null;
+  uiCapability: Record<string, unknown> | null;
 };
 
 export type ParsedMcpfsToolResult =
-  | { isError: false; output: unknown }
-  | { isError: true; errorText: string; output: unknown };
+  | {
+      isError: false;
+      output: unknown;
+      _meta?: Record<string, unknown>;
+      ui?: McpAppToolMeta;
+      uiResources?: McpAppInlineUiResource[];
+    }
+  | {
+      isError: true;
+      errorText: string;
+      output: unknown;
+      _meta?: Record<string, unknown>;
+      ui?: McpAppToolMeta;
+      uiResources?: McpAppInlineUiResource[];
+    };
 
 const anyResult = z.looseObject({});
 
@@ -151,14 +197,19 @@ export async function initializeMcpfs(
   fetcher: typeof fetch = fetch,
   timeoutMs = MCPFS_INIT_TIMEOUT_MS,
 ): Promise<McpfsSession> {
+  const uiCapabilityReq = { mimeTypes: [MCP_APPS_MIME_TYPE] };
   const client = new Client(
     { name: "Axo", version: "1" },
     {
       capabilities: {
         extensions: {
           [MCP_EVENTS_EXTENSION_ID]: {},
+          [MCP_APPS_EXTENSION_ID]: uiCapabilityReq,
         },
-      },
+        experimental: {
+          [MCP_APPS_EXTENSION_ID]: uiCapabilityReq,
+        },
+      } as never,
       jsonSchemaValidator: new CfWorkerJsonSchemaValidator(),
     },
   );
@@ -167,12 +218,20 @@ export async function initializeMcpfs(
     fetch: guardedFetch(token, fetcher, budgets, timeoutMs),
   });
   await runSdk("initialize", () => client.connect(transport, { timeout: timeoutMs }));
-  const rawEventsCap = client.getServerCapabilities()?.extensions?.[MCP_EVENTS_EXTENSION_ID];
+  const serverCaps = client.getServerCapabilities();
+  const rawEventsCap = serverCaps?.extensions?.[MCP_EVENTS_EXTENSION_ID];
   const eventsCapability =
     typeof rawEventsCap === "object" && rawEventsCap !== null && !Array.isArray(rawEventsCap)
       ? (rawEventsCap as Record<string, unknown>)
       : null;
-  return { url, token, client, budgets, eventsCapability };
+  const rawUiCap =
+    serverCaps?.extensions?.[MCP_APPS_EXTENSION_ID]
+    ?? (serverCaps?.experimental as Record<string, unknown> | undefined)?.[MCP_APPS_EXTENSION_ID];
+  const uiCapability =
+    typeof rawUiCap === "object" && rawUiCap !== null && !Array.isArray(rawUiCap)
+      ? (rawUiCap as Record<string, unknown>)
+      : null;
+  return { url, token, client, budgets, eventsCapability, uiCapability };
 }
 
 /** Lists available SEP-3415 event types via `events/list`. */
@@ -329,6 +388,76 @@ export async function listMcpfsTools(
   return tools;
 }
 
+export const MCPFS_MAX_RESOURCES_TOTAL = 500;
+
+export type McpfsListResourcesResult = {
+  resources: McpfsUpstreamResource[];
+  truncated: boolean;
+};
+
+export async function listMcpfsResources(
+  session: McpfsSession,
+  timeoutMs = MCPFS_SYNC_TIMEOUT_MS,
+  signal?: AbortSignal,
+  options?: {
+    maxItems?: number;
+    filter?: (resource: McpfsUpstreamResource) => boolean;
+  },
+): Promise<McpfsListResourcesResult> {
+  const resources: McpfsUpstreamResource[] = [];
+  const maxItems = Math.min(MCPFS_MAX_RESOURCES_TOTAL, Math.max(1, options?.maxItems ?? MCPFS_MAX_RESOURCES_TOTAL));
+  const deadline = Date.now() + Math.max(1_000, timeoutMs);
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let truncated = false;
+
+  for (let page = 0; page < MAX_RESOURCE_PAGES; page++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      truncated = true;
+      break;
+    }
+    const result = (await sendRequest(
+      session,
+      "resources/list",
+      cursor ? { cursor } : {},
+      Math.max(1_000, remainingMs),
+      signal,
+    )) as { resources?: McpfsUpstreamResource[]; nextCursor?: string };
+    for (const resource of Array.isArray(result.resources) ? result.resources : []) {
+      if (typeof resource?.uri !== "string" || typeof resource?.name !== "string") continue;
+      if (options?.filter && !options.filter(resource)) continue;
+      if (resources.length >= maxItems) {
+        truncated = true;
+        break;
+      }
+      resources.push(resource);
+    }
+    if (truncated) break;
+    const nextCursor = typeof result.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
+    if (!nextCursor) break;
+    if (seenCursors.has(nextCursor) || page === MAX_RESOURCE_PAGES - 1) {
+      truncated = true;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return { resources, truncated };
+}
+
+export async function readMcpfsResource(
+  session: McpfsSession,
+  uri: string,
+  timeoutMs = MCPFS_SYNC_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<McpfsUpstreamResourceContent[]> {
+  const result = (await sendRequest(session, "resources/read", { uri }, timeoutMs, signal)) as {
+    contents?: McpfsUpstreamResourceContent[];
+  };
+  return Array.isArray(result.contents) ? result.contents : [];
+}
+
 export async function callMcpfsTool(
   session: McpfsSession,
   name: string,
@@ -342,17 +471,128 @@ export async function callMcpfsTool(
   return parseMcpfsToolResult(raw);
 }
 
+/** Safely decodes a base64-encoded UTF-8 string up to `maxBytes` without allocating huge buffers. */
+export function decodeBoundedUtf8Base64(
+  blob: string,
+  maxBytes: number,
+): { ok: true; text: string; byteLength: number } | { ok: false; reason: "tooLarge" | "invalid" } {
+  const compact = blob.replace(/\s+/g, "");
+  if (compact.length === 0) return { ok: true, text: "", byteLength: 0 };
+  if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  const expectedBytes = (compact.length / 4) * 3 - padding;
+  if (expectedBytes > maxBytes) return { ok: false, reason: "tooLarge" };
+  try {
+    const binary = atob(compact);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    if (bytes.byteLength > maxBytes) return { ok: false, reason: "tooLarge" };
+    return { ok: true, text: new TextDecoder().decode(bytes), byteLength: bytes.byteLength };
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+}
+
+type RawContentBlock = {
+  type?: string;
+  text?: string;
+  uri?: string;
+  mimeType?: string;
+  resource?: {
+    uri?: string;
+    mimeType?: string;
+    text?: string;
+    blob?: string;
+    _meta?: Record<string, unknown>;
+  };
+  _meta?: Record<string, unknown>;
+};
+
+function extractUiResourceBlock(block: RawContentBlock): McpAppInlineUiResource | null {
+  if (block?.type === "resource" && block.resource && typeof block.resource === "object") {
+    const parsedUri = mcpAppUiUriSchema.safeParse(block.resource.uri);
+    if (!parsedUri.success) return null;
+    const rawMime = block.resource.mimeType;
+    // Only extract HTML (or MIME-less) embedded ui:// resources; leave non-HTML blocks (e.g. JSON) in model output.
+    if (rawMime !== undefined && !isMcpAppHtmlMimeType(rawMime)) return null;
+    const mimeType = rawMime === undefined ? undefined : normalizeMcpAppHtmlMimeType(rawMime);
+    let html: string | undefined;
+    let htmlOmitted = false;
+    if (typeof block.resource.text === "string") {
+      if (new TextEncoder().encode(block.resource.text).byteLength <= MCP_APP_UPSTREAM_LIMITS.maxInlineHtmlBytes) {
+        html = block.resource.text;
+      } else {
+        htmlOmitted = true;
+      }
+    } else if (typeof block.resource.blob === "string") {
+      const decoded = decodeBoundedUtf8Base64(block.resource.blob, MCP_APP_UPSTREAM_LIMITS.maxInlineHtmlBytes);
+      if (decoded.ok) html = decoded.text;
+      else if (decoded.reason === "tooLarge") htmlOmitted = true;
+    }
+    const ui = extractMcpAppResourceMeta(block.resource._meta);
+    return {
+      uri: parsedUri.data,
+      ...(mimeType ? { mimeType } : {}),
+      ...(html !== undefined ? { html } : {}),
+      ...(htmlOmitted ? { htmlOmitted: true } : {}),
+      ...(ui ? { ui } : {}),
+    };
+  }
+  if (block?.type === "resource_link") {
+    const parsedUri = mcpAppUiUriSchema.safeParse(block.uri);
+    if (!parsedUri.success) return null;
+    const rawMime = block.mimeType;
+    if (rawMime !== undefined && !isMcpAppHtmlMimeType(rawMime)) return null;
+    const mimeType = rawMime === undefined ? undefined : normalizeMcpAppHtmlMimeType(rawMime);
+    const ui = extractMcpAppResourceMeta(block._meta);
+    return {
+      uri: parsedUri.data,
+      ...(mimeType ? { mimeType } : {}),
+      ...(ui ? { ui } : {}),
+    };
+  }
+  return null;
+}
+
 /**
  * Parses an MCP `tools/call` result. Preserves `isError: true` as a structured tool error rather
- * than confusing upstream errors with an invalid Axo-to-mcpfs OAuth grant.
+ * than confusing upstream errors with an invalid Axo-to-mcpfs OAuth grant, and preserves sanitized
+ * `_meta`, `_meta.ui`, and any `ui://` resource blocks returned in `content`.
  */
 export function parseMcpfsToolResult(result: unknown): ParsedMcpfsToolResult {
   const r = (result ?? {}) as {
     isError?: boolean;
     structuredContent?: unknown;
-    content?: Array<{ type?: string; text?: string }>;
+    content?: RawContentBlock[];
+    _meta?: Record<string, unknown>;
   };
-  const texts = (r.content ?? [])
+  const blocks = Array.isArray(r.content) ? r.content : [];
+  const uiResources: McpAppInlineUiResource[] = [];
+  const nonUiBlocks: RawContentBlock[] = [];
+  for (const block of blocks) {
+    const uiResource = extractUiResourceBlock(block);
+    if (uiResource) {
+      if (uiResources.length < MCP_APP_UPSTREAM_LIMITS.maxResourcesPerResult) {
+        uiResources.push(uiResource);
+      }
+    } else {
+      nonUiBlocks.push(block);
+    }
+  }
+
+  const sanitizedMeta = sanitizeMcpToolResultMeta(r._meta);
+  const ui = sanitizeMcpAppToolMeta(r._meta);
+  const extra = {
+    ...(sanitizedMeta ? { _meta: sanitizedMeta } : {}),
+    ...(ui ? { ui } : {}),
+    ...(uiResources.length > 0 ? { uiResources } : {}),
+  };
+
+  const texts = nonUiBlocks
     .filter((block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string")
     .map((block) => block.text);
   if (r.isError === true) {
@@ -360,22 +600,32 @@ export function parseMcpfsToolResult(result: unknown): ParsedMcpfsToolResult {
     return {
       isError: true,
       errorText,
-      output: r.structuredContent !== undefined ? r.structuredContent : r.content ?? null,
+      output: r.structuredContent !== undefined ? r.structuredContent : nonUiBlocks.length > 0 ? nonUiBlocks : r.content ?? null,
+      ...extra,
     };
   }
-  if (r.structuredContent !== undefined) return { isError: false, output: r.structuredContent };
-  if (texts.length === 1 && (r.content ?? []).length === 1) {
+  if (r.structuredContent !== undefined) return { isError: false, output: r.structuredContent, ...extra };
+  if (texts.length === 1 && nonUiBlocks.length === 1) {
     const single = texts[0];
     if (single !== undefined) {
       try {
-        return { isError: false, output: JSON.parse(single) };
+        return { isError: false, output: JSON.parse(single), ...extra };
       } catch {
         // Plain text tool response, not JSON.
-        return { isError: false, output: single };
+        return { isError: false, output: single, ...extra };
       }
     }
   }
-  return { isError: false, output: r.content ?? null };
+  if (nonUiBlocks.length === 0 && uiResources.length > 0) {
+    return {
+      isError: false,
+      output: {
+        uiResources: uiResources.map(({ uri, mimeType }) => ({ uri, ...(mimeType ? { mimeType } : {}) })),
+      },
+      ...extra,
+    };
+  }
+  return { isError: false, output: nonUiBlocks.length > 0 ? nonUiBlocks : r.content ?? null, ...extra };
 }
 
 async function sendRequest(

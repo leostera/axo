@@ -397,6 +397,11 @@ function recordTextSize(line: string, entry: unknown): number {
   const message = raw?.type === "message" && raw.message && typeof raw.message === "object"
     ? (raw.message as Record<string, unknown>)
     : null;
+  if (message?.role === "toolResult" && message.details !== undefined) {
+    // `toolResult.details` (e.g. WebviewDetails / McpAppUpstreamDetails) is UI metadata never sent to LLM providers.
+    const detailsChars = JSON.stringify(message.details)?.length ?? 0;
+    return Math.max(0, line.length - detailsChars);
+  }
   if (message?.role !== "user" || !Array.isArray(message.content)) return line.length;
   let inlineDataChars = 0;
   for (const part of message.content) {
@@ -565,7 +570,15 @@ export class CloudTranscripts {
       const message = entry.message;
       if (message?.role === "user") messages.unshift(rawUserMessageFromTranscriptContent(message.content, entry.axoOrigin, record.cursor));
       else if (message?.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") messages.unshift(message);
-      else if (message?.role === "toolResult") messages.unshift({ ...message, content: textContent(message.content) });
+      else if (message?.role === "toolResult") {
+        messages.unshift({
+          role: "toolResult",
+          toolCallId: message.toolCallId,
+          toolName: message.toolName,
+          content: textContent(message.content),
+          ...(message.isError ? { isError: true } : {}),
+        });
+      }
     }
     while (messages.length && messages[0]?.role !== "user") messages.shift();
     if (compactionSummary) {

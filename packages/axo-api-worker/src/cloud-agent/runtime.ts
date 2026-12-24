@@ -598,19 +598,30 @@ export class CloudAgentRuntime {
       for (const call of calls) {
         signal.throwIfAborted();
         let content: string;
+        let details: unknown;
         let isError = false;
         this.deps.progress(id, call.id, { toolCallId: call.id, toolName: call.name, args: call.arguments });
-        try { content = await tools.call(call.name, call.arguments); }
+        try {
+          if (typeof tools.callDetailed === "function") {
+            const detailed = await tools.callDetailed(call.name, call.arguments);
+            content = detailed.content;
+            details = detailed.details;
+          } else {
+            content = await tools.call(call.name, call.arguments);
+          }
+        }
         catch { signal.throwIfAborted(); content = "The tool could not complete. Check its connection and arguments before retrying."; isError = true; }
         finally { this.deps.progress(id, call.id, null); }
-        const details = !isError && call.name === "widget_create" ? cloudWidgetDetails(content) : undefined;
+        if (details === undefined && !isError && call.name === "widget_create") {
+          details = cloudWidgetDetails(content);
+        }
         const result = { role: "toolResult" as const, toolCallId: call.id, toolName: call.name, content, isError };
         await this.transcripts.append(id, [{
           type: "message",
           message: {
             ...result,
             content: [{ type: "text", text: content }],
-            ...(details ? { details } : {}),
+            ...(details !== undefined ? { details } : {}),
             timestamp: Date.now(),
           },
         }]);

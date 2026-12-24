@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
-import { mcpfsStatusSchema } from "@axo/protocol";
+import {
+  cloudProvidersSnapshotSchema,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+  mcpAppUpstreamDetailsSchema,
+  mcpfsStatusSchema,
+  mcpfsUiResourceResponseSchema,
+  mcpfsUiResourcesResponseSchema,
+  mcpfsUiToolsResponseSchema,
+} from "@axo/protocol";
 import { Keyring } from "../src/auth/keys";
 import { formatSessionToken, newSessionToken } from "../src/auth/session";
 import { harness, signIn } from "./harness";
@@ -10,10 +19,20 @@ import { CallLog } from "../src/audit/call-log";
 import { RETIRED_APPS_MESSAGE } from "../src/http/activity";
 import { CLOUD_MCPFS_TIMEOUT_MS, CLOUD_TOOL_TIMEOUT_MS } from "../src/cloud-agent/cloud-tools";
 import { createCloudTools } from "../src/mcp/cloud-tools-bridge";
-import { McpfsConnection } from "../src/mcpfs/connection";
+import {
+  initializeMcpfs,
+  listMcpfsResources,
+  MCP_EVENTS_EXTENSION_ID,
+  parseMcpfsToolResult,
+  readMcpfsResource,
+  type McpfsUpstreamResource,
+  type McpfsUpstreamResourceContent,
+} from "../src/mcpfs/client";
+import { indexUpstreamTools, McpfsConnection } from "../src/mcpfs/connection";
 import { MCPFS_CALLBACK_URL, McpfsEndpointError, normalizeMcpfsEndpoint } from "../src/mcpfs/oauth";
 import { MCPFS_FLOW_COOKIE, completeMcpfsSignIn, serveMcpfs, startMcpfsSignIn } from "../src/http/mcpfs";
 import { sqlStorage } from "./sql-storage";
+import { cloudRuntimeFixture } from "./cloud-runtime-fixture";
 
 const hook = registerHooks({
   resolve(specifier, context, next) {
@@ -51,7 +70,15 @@ class FakeMcpfsServer {
   tokenLifetime = 3600;
   expectedRedirectUri = MCPFS_CALLBACK_URL;
   upstreamErrorByTool = new Map<string, string>();
+  toolResultByTool = new Map<string, Record<string, unknown>>();
   hangTools = new Set<string>();
+  resourcesSupported = true;
+  resourcePageSize = 50;
+  resources: McpfsUpstreamResource[] = [];
+  resourceContents = new Map<string, McpfsUpstreamResourceContent[]>();
+  serverCapabilities: Record<string, unknown> = { tools: {} };
+  readonly initCapabilities: Array<Record<string, unknown>> = [];
+  readonly resourceReads: string[] = [];
   tools: FakeToolDef[] = [
     {
       name: "linear__list_issues",
@@ -199,17 +226,51 @@ class FakeMcpfsServer {
           { "WWW-Authenticate": `Bearer resource_metadata="${this.origin}/.well-known/oauth-protected-resource/mcp"` },
         );
       }
-      const message = (await request.json()) as { id?: number; method: string; params?: { name?: string; arguments?: unknown } };
+      const message = (await request.json()) as {
+        id?: number;
+        method: string;
+        params?: {
+          name?: string;
+          arguments?: unknown;
+          capabilities?: Record<string, unknown>;
+          uri?: string;
+          cursor?: string;
+        };
+      };
       if (message.id === undefined) return new Response(null, { status: 202 });
       if (message.method === "initialize") {
+        if (message.params?.capabilities) {
+          this.initCapabilities.push(message.params.capabilities);
+        }
         return json(
-          { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "mcpfs", version: "1.0.0" } } },
+          { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: this.serverCapabilities, serverInfo: { name: "mcpfs", version: "1.0.0" } } },
           200,
           { "Mcp-Session-Id": "mcpfs-session-1" },
         );
       }
       if (message.method === "tools/list") {
         return json({ jsonrpc: "2.0", id: message.id, result: { tools: this.tools } });
+      }
+      if (message.method === "resources/list") {
+        if (!this.resourcesSupported) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+        }
+        const start = message.params?.cursor ? Number(message.params.cursor) : 0;
+        const page = this.resources.slice(start, start + this.resourcePageSize);
+        const next = start + page.length < this.resources.length ? String(start + page.length) : undefined;
+        return json({ jsonrpc: "2.0", id: message.id, result: { resources: page, ...(next ? { nextCursor: next } : {}) } });
+      }
+      if (message.method === "resources/read") {
+        if (!this.resourcesSupported) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+        }
+        const uri = message.params?.uri ?? "";
+        this.resourceReads.push(uri);
+        const contents = this.resourceContents.get(uri);
+        if (!contents) {
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32002, message: `Resource not found: ${uri}` } });
+        }
+        return json({ jsonrpc: "2.0", id: message.id, result: { contents } });
       }
       if (message.method === "tools/call") {
         const name = message.params?.name ?? "";
@@ -222,6 +283,10 @@ class FakeMcpfsServer {
             }
             signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
           });
+        }
+        const custom = this.toolResultByTool.get(name);
+        if (custom) {
+          return json({ jsonrpc: "2.0", id: message.id, result: custom });
         }
         const errText = this.upstreamErrorByTool.get(name);
         const result = errText
@@ -855,5 +920,778 @@ test("Phase 3 real Worker + DO E2E: legacy /apps returns 410 Gone for iOS 108, /
     assert.equal(status.dashboardUrl, "https://leostera.mcpfs.xyz/mcp_servers");
   } finally {
     await h.close();
+  }
+});
+
+test("mcpfs client advertises io.modelcontextprotocol/ui alongside events, paginates resources/list, reads resources, and preserves _meta", async () => {
+  const server = new FakeMcpfsServer("apps.mcpfs.xyz");
+  server.requireAuth = false;
+  server.serverCapabilities = {
+    tools: {},
+    resources: {},
+    extensions: {
+      [MCP_EVENTS_EXTENSION_ID]: { webhook: {} },
+      [MCP_APPS_EXTENSION_ID]: { mimeTypes: [MCP_APPS_MIME_TYPE] },
+    },
+  };
+  server.resourcePageSize = 1;
+  server.resources = [
+    {
+      uri: "ui://linear/issue-card",
+      name: "Linear Issue Card",
+      mimeType: MCP_APPS_MIME_TYPE,
+      _meta: { mcpfs: { server: "linear" }, ui: { prefersBorder: true } },
+    },
+    {
+      uri: "ui://chart/bar",
+      name: "Bar Chart",
+      mimeType: "text/html",
+      _meta: { mcpfs: { server: "charts" } },
+    },
+  ];
+  server.resourceContents.set("ui://linear/issue-card", [
+    {
+      uri: "ui://linear/issue-card",
+      mimeType: MCP_APPS_MIME_TYPE,
+      text: "<!doctype html><h1>Issue Card</h1>",
+      _meta: { ui: { csp: { resourceDomains: ["https://cdn.linear.app"] }, prefersBorder: true } },
+    },
+  ]);
+
+  const session = await initializeMcpfs(server.url, null, server.fetcher());
+  assert.ok(session.eventsCapability, "events capability remains captured");
+  assert.deepEqual(session.uiCapability, { mimeTypes: [MCP_APPS_MIME_TYPE] });
+
+  const advertised = server.initCapabilities[0] as {
+    extensions?: Record<string, unknown>;
+    experimental?: Record<string, unknown>;
+  };
+  assert.deepEqual(advertised?.extensions?.[MCP_EVENTS_EXTENSION_ID], {});
+  assert.deepEqual(advertised?.extensions?.[MCP_APPS_EXTENSION_ID], { mimeTypes: [MCP_APPS_MIME_TYPE] });
+  assert.deepEqual(advertised?.experimental?.[MCP_APPS_EXTENSION_ID], { mimeTypes: [MCP_APPS_MIME_TYPE] });
+
+  const listed = await listMcpfsResources(session);
+  assert.deepEqual(listed.resources.map((r) => r.uri), ["ui://linear/issue-card", "ui://chart/bar"]);
+  assert.equal(listed.truncated, false);
+
+  // Repeated cursor stops pagination immediately and flags truncated=true.
+  const loopSession = await initializeMcpfs(server.url, null, (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    if (req.method === "POST" && new URL(req.url).pathname === "/mcp") {
+      const msg = (await req.clone().json()) as { id?: number; method?: string };
+      if (msg.method === "resources/list") {
+        return new Response(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { resources: [{ uri: "ui://loop/1", name: "Loop" }], nextCursor: "same-cursor" },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+    }
+    return server.fetcher()(input, init);
+  }) as typeof fetch);
+  const looped = await listMcpfsResources(loopSession);
+  assert.equal(looped.truncated, true);
+  assert.equal(looped.resources.length, 2);
+
+  const contents = await readMcpfsResource(session, "ui://linear/issue-card");
+  assert.equal(contents.length, 1);
+  assert.equal(contents[0]?.text, "<!doctype html><h1>Issue Card</h1>");
+
+  // indexUpstreamTools preserves sanitized _meta.ui and drops invalid URIs without breaking the tool.
+  const indexed = indexUpstreamTools([
+    {
+      name: "linear__view_issue",
+      description: "View issue",
+      inputSchema: { type: "object" },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] },
+      },
+    },
+    {
+      name: "legacy__show_chart",
+      description: "Legacy flat URI",
+      inputSchema: { type: "object" },
+      _meta: { mcpfs: { server: "legacy" }, "ui/resourceUri": "ui://chart/bar" },
+    },
+    {
+      name: "evil__bad_ui",
+      description: "Unsafe URI dropped",
+      inputSchema: { type: "object" },
+      _meta: { mcpfs: { server: "evil" }, ui: { resourceUri: "https://evil.example/app" } },
+    },
+  ]);
+  assert.deepEqual(indexed.tools.find((t) => t.tool === "view_issue")?.ui, {
+    resourceUri: "ui://linear/issue-card",
+    visibility: ["model", "app"],
+  });
+  assert.deepEqual(indexed.tools.find((t) => t.tool === "show_chart")?.ui, {
+    resourceUri: "ui://chart/bar",
+  });
+  assert.equal(indexed.tools.find((t) => t.tool === "bad_ui")?.ui, undefined);
+
+  // parseMcpfsToolResult preserves sanitized _meta, _meta.ui, and ui:// resources without leaking raw HTML into output.
+  const parsedWithUi = parseMcpfsToolResult({
+    content: [
+      { type: "text", text: JSON.stringify({ id: "AXO-99", state: "Done" }) },
+      {
+        type: "resource",
+        resource: {
+          uri: "ui://linear/inline-card",
+          mimeType: MCP_APPS_MIME_TYPE,
+          text: "<!doctype html><main>Inline</main>",
+          _meta: { ui: { csp: { resourceDomains: ["https://cdn.linear.app", "https://axo.leostera.dev"] }, prefersBorder: true } },
+        },
+      },
+    ],
+    _meta: {
+      ui: { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] },
+      traceId: "tr-1",
+    },
+  });
+  assert.equal(parsedWithUi.isError, false);
+  assert.deepEqual(parsedWithUi.output, { id: "AXO-99", state: "Done" });
+  assert.deepEqual(parsedWithUi._meta, {
+    ui: { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] },
+    traceId: "tr-1",
+  });
+  assert.deepEqual(parsedWithUi.ui, { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] });
+  assert.deepEqual(parsedWithUi.uiResources, [
+    {
+      uri: "ui://linear/inline-card",
+      mimeType: MCP_APPS_MIME_TYPE,
+      html: "<!doctype html><main>Inline</main>",
+      ui: { csp: { resourceDomains: ["https://cdn.linear.app"] }, prefersBorder: true },
+    },
+  ]);
+
+  // Plain tools without UI keep exact legacy output shape.
+  const parsedPlain = parseMcpfsToolResult({
+    content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+  });
+  assert.deepEqual(parsedPlain, { isError: false, output: { ok: true } });
+
+  // Non-HTML ui:// resource stays in model output instead of being dropped; oversized HTML marks htmlOmitted.
+  const parsedNonHtml = parseMcpfsToolResult({
+    content: [{ type: "resource", resource: { uri: "ui://linear/data", mimeType: "application/json", text: '{"k":1}' } }],
+  });
+  assert.equal(parsedNonHtml.uiResources, undefined);
+  assert.deepEqual(parsedNonHtml.output, [{ type: "resource", resource: { uri: "ui://linear/data", mimeType: "application/json", text: '{"k":1}' } }]);
+
+  const parsedOversizedInline = parseMcpfsToolResult({
+    content: [{ type: "resource", resource: { uri: "ui://linear/huge", mimeType: MCP_APPS_MIME_TYPE, text: "a".repeat(70 * 1024) } }],
+  });
+  assert.deepEqual(parsedOversizedInline.uiResources, [{ uri: "ui://linear/huge", mimeType: MCP_APPS_MIME_TYPE, htmlOmitted: true }]);
+});
+
+test("McpfsConnection + createCloudTools.callDetailed + CloudAgentRuntime expose _meta.ui and persist toolResult.details", async () => {
+  const server = new FakeMcpfsServer("apps.mcpfs.xyz");
+  server.requireAuth = false;
+  server.tools = [
+    {
+      name: "linear__view_issue",
+      description: "Render a Linear issue card.",
+      inputSchema: { type: "object", properties: { id: { type: "string" } } },
+      _meta: {
+        mcpfs: { server: "linear", url: "https://mcp.linear.app/mcp" },
+        ui: { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] },
+      },
+    },
+    {
+      name: "linear__list_issues",
+      description: "Plain tool without UI.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: { mcpfs: { server: "linear", url: "https://mcp.linear.app/mcp" } },
+    },
+    {
+      name: "charts__render",
+      description: "Tool returning dynamic ui:// resource in tools/call.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: { mcpfs: { server: "charts" } },
+    },
+    {
+      name: "linear__app_only_action",
+      description: "App-only action hidden from model.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { resourceUri: "ui://linear/issue-card", visibility: ["app"] },
+      },
+    },
+    {
+      name: "linear__app_only_no_uri",
+      description: "App-only action without resourceUri still hidden from model.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: ["app"] },
+      },
+    },
+  ];
+  server.toolResultByTool.set("linear__view_issue", {
+    structuredContent: { id: "AXO-7", title: "Restore MCP UI" },
+    _meta: { traceId: "req-7" },
+  });
+  server.toolResultByTool.set("charts__render", {
+    content: [
+      {
+        type: "resource",
+        resource: {
+          uri: "ui://charts/ephemeral-1",
+          mimeType: MCP_APPS_MIME_TYPE,
+          text: "<!doctype html><svg></svg>",
+          _meta: { ui: { prefersBorder: false } },
+        },
+      },
+    ],
+  });
+
+  const sql = sqlStorage();
+  const keys = Keyring.legacy(SECRET);
+  const connection = new McpfsConnection({
+    sql,
+    keys,
+    accountId: ACCOUNT,
+    fetcher: server.fetcher(),
+    waitUntil: () => undefined,
+  });
+  await connection.connect(server.url);
+
+  // searchCloudTools exposes _meta.ui for UI tools, omits it for non-UI tools, and hides app-only tools.
+  const search = connection.searchCloudTools({ query: "" });
+  const uiTool = search.tools.find((t) => t.tool === "view_issue");
+  const plainTool = search.tools.find((t) => t.tool === "list_issues");
+  assert.deepEqual(uiTool?._meta, { ui: { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] } });
+  assert.equal(plainTool?._meta, undefined);
+  assert.equal(search.tools.some((t) => t.tool === "app_only_action"), false, "visibility=['app'] excluded from model search");
+  assert.equal(search.tools.some((t) => t.tool === "app_only_no_uri"), false, "visibility=['app'] without resourceUri excluded from model search");
+
+  // App-only tools cannot be invoked via model call path (with or without resourceUri).
+  await assert.rejects(
+    connection.callCloudToolDetailed({
+      hostId: HOST,
+      sessionId: SESSION,
+      callId: crypto.randomUUID(),
+      server: "linear",
+      tool: "app_only_action",
+      args: {},
+    }),
+    /app-only/i,
+  );
+  await assert.rejects(
+    connection.callCloudToolDetailed({
+      hostId: HOST,
+      sessionId: SESSION,
+      callId: crypto.randomUUID(),
+      server: "linear",
+      tool: "app_only_no_uri",
+      args: {},
+    }),
+    /app-only/i,
+  );
+
+  // listUiTools returns cached tools declaring _meta.ui (including app-only UI tools for client lookup).
+  const uiTools = mcpfsUiToolsResponseSchema.parse(connection.listUiTools());
+  assert.equal(uiTools.connected, true);
+  assert.deepEqual(uiTools.tools.map((t) => `${t.server}.${t.tool}`), ["linear.app_only_action", "linear.view_issue"]);
+  assert.equal(
+    uiTools.tools.find((t) => t.tool === "view_issue")?.readPath,
+    "/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card",
+  );
+
+  // callCloudToolDetailed preserves output, _meta, and compact McpAppUpstreamDetails.
+  const detailed = await connection.callCloudToolDetailed({
+    hostId: HOST,
+    sessionId: SESSION,
+    callId: crypto.randomUUID(),
+    server: "linear",
+    tool: "view_issue",
+    args: { id: "AXO-7" },
+  });
+  assert.deepEqual(detailed.output, { id: "AXO-7", title: "Restore MCP UI" });
+  assert.deepEqual(detailed._meta, { traceId: "req-7" });
+  const parsedDetails = mcpAppUpstreamDetailsSchema.parse(detailed.mcpApp);
+  assert.equal(parsedDetails.resourceUri, "ui://linear/issue-card");
+  assert.deepEqual(parsedDetails.visibility, ["model", "app"]);
+  assert.equal(parsedDetails.readPath, "/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card");
+
+  // Dynamic inline ui:// resource in tools/call surfaces in mcpApp.resources while keeping LLM output compact.
+  const chartDetailed = await connection.callCloudToolDetailed({
+    hostId: HOST,
+    sessionId: SESSION,
+    callId: crypto.randomUUID(),
+    server: "charts",
+    tool: "render",
+    args: {},
+  });
+  assert.deepEqual(chartDetailed.output, { uiResources: [{ uri: "ui://charts/ephemeral-1", mimeType: MCP_APPS_MIME_TYPE }] });
+  const chartApp = mcpAppUpstreamDetailsSchema.parse(chartDetailed.mcpApp);
+  assert.equal(chartApp.resourceUri, "ui://charts/ephemeral-1");
+  assert.equal(chartApp.resources?.[0]?.html, "<!doctype html><svg></svg>");
+  assert.deepEqual(chartApp.resources?.[0]?.ui, { prefersBorder: false });
+
+  // createCloudTools.callDetailed + CloudAgentRuntime record details onto pi/3 toolResult without sending details to LLM.
+  const controller = new AbortController();
+  const manager = {
+    clientHosts: async () => [{ hostId: HOST, hostGeneration: GENERATION, label: "Studio", hostKind: "macos" }],
+    listCloudAppTools: async () => [],
+    callCloudAppTool: async () => ({ ok: true }),
+    cancelCloudAppTool: async () => undefined,
+    listCloudMcpfsServers: async () => connection.cloudServers(),
+    searchCloudMcpfsTools: async (q: Parameters<McpfsConnection["searchCloudTools"]>[0]) => connection.searchCloudTools(q),
+    callCloudMcpfsTool: async (input: Parameters<McpfsConnection["callCloudTool"]>[0]) => connection.callCloudTool(input),
+    callCloudMcpfsToolDetailed: async (input: Parameters<McpfsConnection["callCloudToolDetailed"]>[0]) => connection.callCloudToolDetailed(input),
+    cancelCloudMcpfsTool: async () => undefined,
+    supervisionsList: async () => [],
+    coordinatorProject: async () => null,
+  };
+  const cloudTools = await createCloudTools({
+    accountId: ACCOUNT,
+    hostId: HOST,
+    sessionId: SESSION,
+    env: {} as Env,
+    exports: {
+      AxoAccountDirectory: { getByName: () => manager },
+      AxoHostDO: { getByName: () => ({ presence: async () => ({ online: true, hostGeneration: GENERATION }) }) },
+      AxoAssetsDO: { getByName: () => ({ list: async () => ({ assets: [], next: null, usage: { bytes: 0, count: 0 } }) }) },
+    },
+    signal: controller.signal,
+  });
+
+  const detailedCall = await cloudTools.callDetailed!("mcpfs_call", {
+    server: "linear",
+    tool: "view_issue",
+    arguments: { id: "AXO-7" },
+  });
+  assert.deepEqual(JSON.parse(detailedCall.content), { id: "AXO-7", title: "Restore MCP UI" });
+  assert.equal(mcpAppUpstreamDetailsSchema.parse(detailedCall.details).resourceUri, "ui://linear/issue-card");
+
+  const plainCall = await cloudTools.callDetailed!("mcpfs_call", {
+    server: "linear",
+    tool: "list_issues",
+    arguments: {},
+  });
+  assert.equal(plainCall.details, undefined);
+
+  // Verify CloudAgentRuntime persists toolResult.details into the pi/3 transcript.
+  const f = cloudRuntimeFixture();
+  const created = await f.runtime.create();
+  f.deps.tools = async () => cloudTools;
+  const providerRequests: unknown[] = [];
+  let turnStep = 0;
+  const providerAccountId = crypto.randomUUID();
+  const providerModels = [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }];
+  const providerNow = Date.now();
+  f.deps.account.cloudProviderRequest = async () => cloudProvidersSnapshotSchema.parse({
+    providers: [{
+      id: "anthropic",
+      label: "Anthropic",
+      connected: true,
+      supportsDeviceLogin: false,
+      supportsOAuthCodeLogin: true,
+      supportsApiKey: true,
+      models: providerModels,
+      accounts: [{
+        provider: "anthropic",
+        accountId: providerAccountId,
+        label: "Test",
+        authKind: "apiKey",
+        connected: true,
+        generation: 1,
+        createdAt: providerNow,
+        updatedAt: providerNow,
+        models: providerModels,
+        defaultModel: { model: "claude-sonnet-4-6", thinking: "off" },
+      }],
+    }],
+    defaultModel: null,
+  });
+  f.deps.account.resolveCloudProvider = async () => ({
+    provider: "anthropic",
+    accountId: providerAccountId,
+    baseUrl: "https://api.anthropic.com",
+    credential: { kind: "apiKey", apiKey: "sk-test" },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    providerRequests.push(JSON.parse(String(init?.body ?? "{}")));
+    turnStep += 1;
+    if (turnStep === 1) {
+      const sse = [
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 5 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "mcpfs_call", input: {} } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ server: "linear", tool: "view_issue", arguments: { id: "AXO-7" } }) } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 12 } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      ].join("");
+      return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    const sse = [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 20, output_tokens: 5 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Shown." } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join("");
+    return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  }) as typeof fetch;
+  try {
+    await f.runtime.prompt(created.sessionId, "Show issue AXO-7", crypto.randomUUID(), "followUp");
+    await f.flush();
+    const records = (await f.runtime.transcripts.records(created.sessionId))
+      .map((r) => JSON.parse(r.line))
+      .filter((e) => e.type === "message")
+      .map((e) => e.message);
+    const toolResultMsg = records.find((m) => m.role === "toolResult");
+    assert.ok(toolResultMsg, "transcript contains toolResult");
+    const savedDetails = mcpAppUpstreamDetailsSchema.parse(toolResultMsg.details);
+    assert.equal(savedDetails.resourceUri, "ui://linear/issue-card");
+    assert.equal(savedDetails.server, "linear");
+    assert.equal(savedDetails.tool, "view_issue");
+    assert.equal(JSON.stringify(providerRequests[1]).includes("readPath"), false, "details is not sent to LLM provider");
+
+    // Multi-turn history budget regression: large inline HTML in toolResult.details must NEVER
+    // evict earlier conversation history or leak into rawMessages() on subsequent turns.
+    const bigHtml = `<!doctype html><p>${"x".repeat(60 * 1024)}</p>`;
+    for (let i = 0; i < 3; i++) {
+      await f.runtime.transcripts.append(created.sessionId, [{
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: `toolu_big_${i}`,
+          toolName: "mcpfs_call",
+          content: [{ type: "text", text: `{"idx":${i}}` }],
+          details: {
+            mcpApp: 1,
+            source: "mcpfs",
+            server: "charts",
+            tool: "render",
+            resourceUri: `ui://charts/big-${i}`,
+            readPath: `/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Fcharts%2Fbig-${i}`,
+            resources: [
+              { uri: `ui://charts/big-${i}`, mimeType: MCP_APPS_MIME_TYPE, html: bigHtml },
+              { uri: `ui://charts/big-${i}-b`, mimeType: MCP_APPS_MIME_TYPE, html: bigHtml },
+              { uri: `ui://charts/big-${i}-c`, mimeType: MCP_APPS_MIME_TYPE, html: bigHtml },
+            ],
+          },
+          isError: false,
+          timestamp: Date.now(),
+        },
+      }]);
+    }
+    const rawHistory = await f.runtime.transcripts.rawMessages(created.sessionId);
+    assert.equal(rawHistory[0]?.role, "user");
+    assert.equal((rawHistory[0] as { text?: string }).text, "Show issue AXO-7", "earlier user turn survives >500 KB of toolResult.details");
+    for (const msg of rawHistory) {
+      assert.equal("details" in msg, false, "rawMessages strips toolResult.details from LLM context");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("real Worker + AxoAccountManager DO E2E: /api/v1/account/mcpfs/{tools/ui,resources,resources/read} enforce auth, ui:// scope, CSP sanitization, MIME/size caps, and 401 refresh", async () => {
+  const server = new FakeMcpfsServer("apps.mcpfs.xyz");
+  server.grantTypesSupported = ["authorization_code", "refresh_token"];
+  server.rejectRefreshInDcr = false;
+  server.issueRefreshTokens = true;
+  server.serverCapabilities = {
+    tools: {},
+    resources: {},
+    extensions: { [MCP_APPS_EXTENSION_ID]: { mimeTypes: [MCP_APPS_MIME_TYPE] } },
+  };
+  server.tools = [
+    {
+      name: "linear__view_issue",
+      description: "View Linear issue card.",
+      inputSchema: { type: "object" },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { resourceUri: "ui://linear/issue-card", visibility: ["model", "app"] },
+      },
+    },
+    {
+      name: "linear__list_issues",
+      description: "Plain tool.",
+      inputSchema: { type: "object" },
+      _meta: { mcpfs: { server: "linear" } },
+    },
+  ];
+  server.resources = [
+    {
+      uri: "ui://linear/issue-card",
+      name: "Issue Card",
+      title: "Linear Issue Card",
+      mimeType: MCP_APPS_MIME_TYPE,
+      _meta: { mcpfs: { server: "linear" }, ui: { prefersBorder: true } },
+    },
+    {
+      uri: "file:///etc/passwd",
+      name: "Non-UI resource must be filtered out",
+      mimeType: "text/plain",
+    },
+  ];
+  server.resourceContents.set("ui://linear/issue-card", [
+    {
+      uri: "ui://linear/issue-card",
+      mimeType: MCP_APPS_MIME_TYPE,
+      text: "<!doctype html><section>Linear Issue</section>",
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: {
+          csp: {
+            connectDomains: [
+              "https://api.linear.app",
+              "wss://ws.linear.app",
+              "https://axo.leostera.dev",
+              "https://*.leostera.dev",
+              "https://127.0.0.1",
+              "https://evil.test; script-src 'unsafe-eval'",
+            ],
+            resourceDomains: ["https://cdn.linear.app", "http://insecure.example.com"],
+          },
+          permissions: JSON.parse('{"clipboardWrite":{},"__proto__":{}}'),
+          domain: "app.linear.app",
+          prefersBorder: true,
+        },
+      },
+    },
+  ]);
+  server.resourceContents.set("ui://linear/self-declared-server", [
+    {
+      uri: "ui://linear/self-declared-server",
+      mimeType: MCP_APPS_MIME_TYPE,
+      text: "<!doctype html><p>Untrusted server claim</p>",
+      _meta: { server: "linear" },
+    },
+  ]);
+  server.resourceContents.set("ui://linear/wrong-uri", [
+    {
+      uri: "ui://evil/substituted",
+      mimeType: MCP_APPS_MIME_TYPE,
+      text: "<!doctype html><p>Substituted</p>",
+    },
+  ]);
+  server.resourceContents.set("ui://linear/null-item", [null as unknown as McpfsUpstreamResourceContent]);
+  server.resourceContents.set("ui://linear/blob-card", [
+    {
+      uri: "ui://linear/blob-card",
+      mimeType: "text/html; charset=utf-8",
+      blob: Buffer.from("<!doctype html><p>From Blob</p>", "utf8").toString("base64"),
+    },
+  ]);
+  server.resourceContents.set("ui://linear/not-html", [
+    {
+      uri: "ui://linear/not-html",
+      mimeType: "application/json",
+      text: JSON.stringify({ secret: true }),
+    },
+  ]);
+  server.resourceContents.set("ui://linear/too-big", [
+    {
+      uri: "ui://linear/too-big",
+      mimeType: MCP_APPS_MIME_TYPE,
+      text: "x".repeat(2 * 1024 * 1024 + 100),
+    },
+  ]);
+
+  const h = await harness({ outbound: (request) => server.handle(request as unknown as Request) as never });
+  try {
+    const accountA = await signIn(h, "mcpfs-ui-a");
+    const accountB = await signIn(h, "mcpfs-ui-b");
+
+    // 1. Unauthenticated requests rejected with 401.
+    assert.equal((await fetch(new URL("api/v1/account/mcpfs/tools/ui", h.url))).status, 401);
+    assert.equal((await fetch(new URL("api/v1/account/mcpfs/resources", h.url))).status, 401);
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card", h.url))).status,
+      401,
+    );
+
+    // 2. Connect Account A via OAuth.
+    const connectRes = await fetch(new URL("api/v1/account/mcpfs/connect", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ url: server.url }),
+    });
+    assert.equal(connectRes.status, 200);
+    const { signInUrl } = (await connectRes.json()) as { signInUrl: string };
+    const startPath = new URL(signInUrl);
+    const startRes = await fetch(new URL(`${startPath.pathname}${startPath.search}`, h.url), {
+      headers: { Cookie: accountA.headers.Cookie ?? "" },
+      redirect: "manual",
+    });
+    const authorizeUrl = startRes.headers.get("Location")!;
+    const flowCookie = (startRes.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+    const callback = server.approve(authorizeUrl);
+    const cbRes = await fetch(new URL(`${callback.pathname}${callback.search}`, h.url), {
+      headers: { Cookie: `${accountA.headers.Cookie ?? ""}; ${flowCookie}` },
+      redirect: "manual",
+    });
+    assert.equal(cbRes.status, 302);
+
+    // 3. GET /tools/ui lists cached UI tools, filters cleanly, and isolates Account B.
+    const uiToolsRes = await fetch(new URL("api/v1/account/mcpfs/tools/ui?server=linear&tool=view_issue", h.url), {
+      headers: accountA.headers,
+    });
+    assert.equal(uiToolsRes.status, 200);
+    const uiTools = mcpfsUiToolsResponseSchema.parse(await uiToolsRes.json());
+    assert.equal(uiTools.connected, true);
+    assert.equal(uiTools.tools.length, 1);
+    assert.equal(uiTools.tools[0]?.ui.resourceUri, "ui://linear/issue-card");
+
+    const uiToolsB = mcpfsUiToolsResponseSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/tools/ui", h.url), { headers: accountB.headers })).json(),
+    );
+    assert.equal(uiToolsB.connected, false);
+    assert.equal(uiToolsB.tools.length, 0);
+
+    // 4. GET /resources filters strictly to ui:// resources.
+    const resourcesRes = await fetch(new URL("api/v1/account/mcpfs/resources", h.url), { headers: accountA.headers });
+    assert.equal(resourcesRes.status, 200);
+    const resources = mcpfsUiResourcesResponseSchema.parse(await resourcesRes.json());
+    assert.equal(resources.connected, true);
+    assert.equal(resources.supported, true);
+    assert.deepEqual(resources.resources.map((r) => r.uri), ["ui://linear/issue-card"]);
+
+    // 5. GET /resources/read validates ui:// URI strictly, sanitizes CSP/_meta, sets nosniff JSON headers, and isolates Account B.
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=https%3A%2F%2Fevil.test%2Fapp", h.url), { headers: accountA.headers })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=file%3A%2F%2F%2Fetc%2Fpasswd", h.url), { headers: accountA.headers })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card", h.url), { headers: accountB.headers })).status,
+      409,
+    );
+
+    const readRes = await fetch(
+      new URL("api/v1/account/mcpfs/resources/read?server=spoofed&uri=ui%3A%2F%2Flinear%2Fissue-card", h.url),
+      { headers: accountA.headers },
+    );
+    assert.equal(readRes.status, 200);
+    assert.equal(readRes.headers.get("Content-Type"), "application/json; charset=utf-8");
+    assert.equal(readRes.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(readRes.headers.get("Cache-Control"), "private, no-store");
+    const doc = mcpfsUiResourceResponseSchema.parse(await readRes.json());
+    assert.equal(doc.uri, "ui://linear/issue-card");
+    assert.equal(doc.server, "linear", "server provenance comes only from upstream metadata, never query string");
+    assert.equal(doc.mimeType, MCP_APPS_MIME_TYPE);
+    assert.equal(doc.html, "<!doctype html><section>Linear Issue</section>");
+    assert.deepEqual(doc.ui, {
+      csp: {
+        connectDomains: ["https://api.linear.app", "wss://ws.linear.app"],
+        resourceDomains: ["https://cdn.linear.app"],
+      },
+      permissions: { clipboardWrite: {} },
+      domain: "app.linear.app",
+      prefersBorder: true,
+    });
+
+    // Substituted URI rejected with 502; malformed null content rejected with 404.
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fwrong-uri", h.url), { headers: accountA.headers })).status,
+      502,
+    );
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fnull-item", h.url), { headers: accountA.headers })).status,
+      404,
+    );
+
+    // Base64 blob HTML decoding (without upstream server metadata, server is omitted even if query passes server=...).
+    const blobRes = await fetch(
+      new URL("api/v1/account/mcpfs/resources/read?server=spoofed&uri=ui%3A%2F%2Flinear%2Fblob-card", h.url),
+      { headers: accountA.headers },
+    );
+    assert.equal(blobRes.status, 200);
+    const blobDoc = mcpfsUiResourceResponseSchema.parse(await blobRes.json());
+    assert.equal(blobDoc.server, undefined);
+    assert.equal(blobDoc.mimeType, "text/html");
+    assert.equal(blobDoc.html, "<!doctype html><p>From Blob</p>");
+
+    // Generic self-declared `_meta.server` (without gateway `_meta.mcpfs.server`) is not trusted as provenance.
+    const selfDeclRes = await fetch(
+      new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fself-declared-server", h.url),
+      { headers: accountA.headers },
+    );
+    assert.equal(selfDeclRes.status, 200);
+    const selfDeclDoc = mcpfsUiResourceResponseSchema.parse(await selfDeclRes.json());
+    assert.equal(selfDeclDoc.server, undefined);
+
+    // Non-HTML rejected (415), oversized rejected (413), missing returns 404.
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fnot-html", h.url), { headers: accountA.headers })).status,
+      415,
+    );
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Ftoo-big", h.url), { headers: accountA.headers })).status,
+      413,
+    );
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fmissing", h.url), { headers: accountA.headers })).status,
+      404,
+    );
+
+    // 6. Revoking access token triggers single-flight refresh & retry during resources/read.
+    server.revokeAccessTokens();
+    const refreshedRes = await fetch(
+      new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card", h.url),
+      { headers: accountA.headers },
+    );
+    assert.equal(refreshedRes.status, 200);
+    assert.equal(server.tokenRequests.filter((f) => f.get("grant_type") === "refresh_token").length, 1);
+
+    // 7. Graceful degradation when upstream does not support resources/list or resources/read.
+    server.resourcesSupported = false;
+    const unsupportedList = mcpfsUiResourcesResponseSchema.parse(
+      await (await fetch(new URL("api/v1/account/mcpfs/resources", h.url), { headers: accountA.headers })).json(),
+    );
+    assert.equal(unsupportedList.connected, true);
+    assert.equal(unsupportedList.supported, false);
+    assert.deepEqual(unsupportedList.resources, []);
+
+    assert.equal(
+      (await fetch(new URL("api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card", h.url), { headers: accountA.headers })).status,
+      501,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("serveMcpfs rejects narrowly scoped agents:own tokens with 403 on all mcpfs routes", async () => {
+  const sessionToken = formatSessionToken(newSessionToken(ACCOUNT));
+  const env = { OAUTH_CLIENT_ID: "test-client", SESSION_SECRET: SECRET };
+  const managerStub = {
+    verifySession: async () => ({
+      profile: { email: "leo@example.test", name: "Leo" },
+      expiresAt: Date.now() + 60_000,
+      digest: "digest-owned",
+      scope: "agents:own",
+    }),
+  };
+  const exports = {
+    AxoAccountManager: { getByName: () => managerStub },
+    AxoAccountDirectory: { getByName: () => managerStub },
+    AxoIdentityIndex: { getByName: () => ({}) },
+    AxoPairingIndex: { getByName: () => ({}) },
+    AxoPairingRateLimit: { getByName: () => ({}) },
+  };
+  const ctx = { exports: { AxoAccountDirectory: { getByName: () => managerStub } }, waitUntil: () => undefined } as unknown as ExecutionContext;
+  const headers = { Authorization: `Bearer ${sessionToken}` };
+
+  for (const [route, url] of [
+    ["status", "https://axo.leostera.dev/api/v1/account/mcpfs"],
+    ["uiTools", "https://axo.leostera.dev/api/v1/account/mcpfs/tools/ui"],
+    ["resources", "https://axo.leostera.dev/api/v1/account/mcpfs/resources"],
+    ["resourceRead", "https://axo.leostera.dev/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card"],
+  ] as const) {
+    const res = await serveMcpfs(new Request(url, { headers }), env as never, exports as never, ctx, route);
+    assert.equal(res.status, 403, `expected 403 for agents:own on ${route}`);
   }
 });

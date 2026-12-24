@@ -1,9 +1,21 @@
 import { z } from "zod";
-import { mcpfsConnectRequestSchema, type McpfsServersResponse, type McpfsStatus } from "@axo/protocol";
+import {
+  mcpAppUiUriSchema,
+  mcpfsConnectRequestSchema,
+  mcpfsServerNameSchema,
+  type McpfsServersResponse,
+  type McpfsStatus,
+  type McpfsUiResourcesResponse,
+  type McpfsUiToolsResponse,
+} from "@axo/protocol";
 import { json, requireAccount, type AuthExports } from "../auth/account-access";
 import { parseAuthConfiguration, type AuthEnvironment } from "../auth/config";
 import { clearCookie, cookieValue, setCookie } from "../auth/session";
-import { MCPFS_FLOW_LIFETIME_MS, type McpfsOpenedFlow } from "../mcpfs/connection";
+import {
+  MCPFS_FLOW_LIFETIME_MS,
+  type McpfsOpenedFlow,
+  type McpfsReadUiResourceOutcome,
+} from "../mcpfs/connection";
 import { MCPFS_SETTINGS_URL, McpfsEndpointError, McpfsOAuthError } from "../mcpfs/oauth";
 
 /**
@@ -19,6 +31,9 @@ const PRIVATE_HEADERS = { "Cache-Control": "private, no-store", Pragma: "no-cach
 type McpfsStub = {
   getMcpfs(): Promise<McpfsStatus>;
   listCloudMcpfsServers(): Promise<McpfsServersResponse>;
+  listMcpfsUiTools(filter?: { server?: string; tool?: string }): Promise<McpfsUiToolsResponse>;
+  listMcpfsUiResources(filter?: { server?: string }): Promise<McpfsUiResourcesResponse>;
+  readMcpfsUiResource(input: { uri: string }): Promise<McpfsReadUiResourceOutcome>;
   connectMcpfs(url: string): Promise<{ status: McpfsStatus; signInUrl: string | null }>;
   reconnectMcpfs(): Promise<{ status: McpfsStatus; signInUrl: string }>;
   syncMcpfs(): Promise<McpfsStatus>;
@@ -27,7 +42,16 @@ type McpfsStub = {
   completeMcpfsFlow(nonce: string, code: string): Promise<{ ok: true } | { error: string }>;
 };
 
-export type McpfsRoute = "status" | "servers" | "connect" | "reconnect" | "sync" | "disconnect";
+export type McpfsRoute =
+  | "status"
+  | "servers"
+  | "uiTools"
+  | "resources"
+  | "resourceRead"
+  | "connect"
+  | "reconnect"
+  | "sync"
+  | "disconnect";
 
 function accountStub(ctx: ExecutionContext, accountId: string): McpfsStub {
   return ctx.exports.AxoAccountDirectory.getByName(accountId) as unknown as McpfsStub;
@@ -40,13 +64,19 @@ export async function serveMcpfs(
   ctx: ExecutionContext,
   route: McpfsRoute,
 ): Promise<Response> {
-  const isRead = route === "status" || route === "servers";
+  const isRead =
+    route === "status"
+    || route === "servers"
+    || route === "uiTools"
+    || route === "resources"
+    || route === "resourceRead";
   const expectedMethod = isRead ? "GET" : "POST";
   if (request.method !== expectedMethod) {
     return json({ error: "Method not allowed" }, 405, { Allow: expectedMethod });
   }
   const caller = await requireAccount(request, env, exports, isRead ? "read" : "change");
   if (caller instanceof Response) return caller;
+  if (caller.agentAccess !== "all") return json({ error: "Account owner access required" }, 403);
   const stub = accountStub(ctx, caller.accountId);
 
   try {
@@ -55,6 +85,44 @@ export async function serveMcpfs(
         return json(plain(await stub.getMcpfs()));
       case "servers":
         return json(plain(await stub.listCloudMcpfsServers()));
+      case "uiTools": {
+        const params = new URL(request.url).searchParams;
+        const rawServer = params.get("server");
+        const rawTool = params.get("tool");
+        if (rawServer !== null && !mcpfsServerNameSchema.safeParse(rawServer).success) {
+          return json({ error: "Invalid server query parameter" }, 400);
+        }
+        if (rawTool !== null && (!rawTool.trim() || rawTool.length > 256 || /[\u0000-\u001f\u007f]/.test(rawTool))) {
+          return json({ error: "Invalid tool query parameter" }, 400);
+        }
+        return json(plain(await stub.listMcpfsUiTools({
+          ...(rawServer !== null ? { server: rawServer } : {}),
+          ...(rawTool !== null ? { tool: rawTool } : {}),
+        })), 200, { "X-Content-Type-Options": "nosniff" });
+      }
+      case "resources": {
+        const params = new URL(request.url).searchParams;
+        const rawServer = params.get("server");
+        if (rawServer !== null && !mcpfsServerNameSchema.safeParse(rawServer).success) {
+          return json({ error: "Invalid server query parameter" }, 400);
+        }
+        return json(plain(await stub.listMcpfsUiResources(
+          rawServer !== null ? { server: rawServer } : undefined,
+        )), 200, { "X-Content-Type-Options": "nosniff" });
+      }
+      case "resourceRead": {
+        const params = new URL(request.url).searchParams;
+        const rawUri = params.get("uri");
+        const parsedUri = mcpAppUiUriSchema.safeParse(rawUri);
+        if (!parsedUri.success) {
+          return json({ error: "Expected query parameter uri with a valid ui:// MCP App URI" }, 400);
+        }
+        const outcome = plain(await stub.readMcpfsUiResource({ uri: parsedUri.data }));
+        if (!outcome.ok) {
+          return json({ error: outcome.error }, outcome.status, { "X-Content-Type-Options": "nosniff" });
+        }
+        return json(outcome.resource, 200, { "X-Content-Type-Options": "nosniff" });
+      }
       case "connect": {
         const parsed = mcpfsConnectRequestSchema.safeParse(await request.json().catch(() => null));
         if (!parsed.success) {
@@ -74,6 +142,9 @@ export async function serveMcpfs(
     if (error instanceof McpfsEndpointError || error instanceof McpfsOAuthError || /No mcpfs server|must use https|valid https|public external host|embedded credentials|own origin/i.test(message)) {
       return json({ error: message }, 400);
     }
+    if (/did not respond in time/i.test(message)) {
+      return json({ error: message }, 504);
+    }
     return json({ error: message }, 502);
   }
 }
@@ -87,7 +158,7 @@ export async function startMcpfsSignIn(
 ): Promise<Response> {
   if (request.method !== "GET") return json({ error: "Method not allowed" }, 405, { Allow: "GET" });
   const caller = await requireAccount(request, env, exports, "read");
-  if (caller instanceof Response) {
+  if (caller instanceof Response || caller.agentAccess !== "all") {
     return htmlPage(401, "Sign in to Axo in this browser, then open the mcpfs sign-in link again.");
   }
   const nonce = new URL(request.url).searchParams.get("flow");
@@ -132,7 +203,7 @@ export async function completeMcpfsSignIn(
 
   const configuration = parseAuthConfiguration(env);
   const caller = await requireAccount(request, env, exports, "read");
-  if (!configuration || caller instanceof Response) {
+  if (!configuration || caller instanceof Response || caller.agentAccess !== "all") {
     return redirect({ error: "Sign in to Axo in this browser, then try connecting mcpfs again." });
   }
   const url = new URL(request.url);

@@ -25,6 +25,7 @@ export * from "./ai.ts";
 export * from "./assets.ts";
 export * from "./webview.ts";
 export * from "./mcp-apps.ts";
+export * from "./mcp-apps-upstream.ts";
 export * from "./elicitation.ts";
 export * from "./skill-mention.ts";
 export * from "./queue.ts";

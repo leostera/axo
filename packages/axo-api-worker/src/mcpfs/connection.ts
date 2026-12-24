@@ -1,11 +1,35 @@
 import { pkceChallenge } from "@axo/apps";
-import type { McpfsServerState, McpfsServerSummary, McpfsServersResponse, McpfsState, McpfsStatus } from "@axo/protocol";
+import {
+  extractMcpAppResourceMeta,
+  isMcpAppHtmlMimeType,
+  MCP_APP_UPSTREAM_DETAILS_VERSION,
+  MCP_APP_UPSTREAM_LIMITS,
+  mcpAppUiUriSchema,
+  mcpfsResourceReadPath,
+  mcpfsServerNameSchema,
+  normalizeMcpAppHtmlMimeType,
+  sanitizeMcpAppToolMeta,
+  sanitizeMcpAppToolVisibility,
+  type McpAppToolMeta,
+  type McpAppUpstreamDetails,
+  type McpfsServerState,
+  type McpfsServerSummary,
+  type McpfsServersResponse,
+  type McpfsState,
+  type McpfsStatus,
+  type McpfsUiResourceResponse,
+  type McpfsUiResourceSummary,
+  type McpfsUiResourcesResponse,
+  type McpfsUiToolsResponse,
+} from "@axo/protocol";
 import { recordApiEvent } from "../observability";
 import { addColumns } from "../schema";
 import {
   callMcpfsTool,
+  decodeBoundedUtf8Base64,
   initializeMcpfs,
   listMcpfsEvents,
+  listMcpfsResources,
   listMcpfsTools,
   MCP_EVENTS_ERROR_CODES,
   MCPFS_CALL_DEFAULT_TIMEOUT_MS,
@@ -15,6 +39,7 @@ import {
   McpfsOutcomeUnknown,
   McpfsTransportError,
   pollMcpfsEvents,
+  readMcpfsResource,
   subscribeMcpfsEvent,
   unsubscribeMcpfsEvent,
   type McpfsEventOccurrence,
@@ -134,6 +159,11 @@ export type CachedMcpfsTool = {
   description: string;
   inputSchema: Record<string, unknown>;
   nativeInAxoCloud: boolean;
+  ui?: McpAppToolMeta;
+  /** Independent copy of `_meta.ui.visibility` so app-only tools stay hidden from the model even without `resourceUri`. */
+  uiVisibility?: Array<"model" | "app">;
+  /** Fail-closed flag set when `_meta.ui.visibility` is an explicit array that excludes `"model"`. */
+  modelHidden?: boolean;
 };
 
 export type McpfsSearchQuery = {
@@ -150,11 +180,22 @@ export type McpfsSearchResult = {
     title: string;
     description: string;
     inputSchema: Record<string, unknown>;
+    _meta?: { ui: McpAppToolMeta };
   }>;
   total: number;
   nextOffset?: number;
   syncedAt: string | null;
 };
+
+export type McpfsToolCallDetailedResult = {
+  output: unknown;
+  _meta?: Record<string, unknown>;
+  mcpApp?: McpAppUpstreamDetails;
+};
+
+export type McpfsReadUiResourceOutcome =
+  | { ok: true; resource: McpfsUiResourceResponse }
+  | { ok: false; status: number; error: string };
 
 export type McpfsCallRequest = {
   hostId: string;
@@ -603,6 +644,8 @@ export class McpfsConnection {
 
     const scored: Array<{ entry: CachedMcpfsTool; score: number }> = [];
     for (const entry of tools) {
+      // MCP Apps spec: tools whose visibility excludes "model" (e.g. ["app"]) are app-only and hidden from the model.
+      if (isModelHiddenTool(entry)) continue;
       if (explicitServer !== null) {
         if (entry.server.toLowerCase() !== explicitServer) continue;
       } else if (entry.nativeInAxoCloud) {
@@ -644,6 +687,7 @@ export class McpfsConnection {
         title: entry.title,
         description: entry.description,
         inputSchema: entry.inputSchema,
+        ...(entry.ui ? { _meta: { ui: entry.ui } } : {}),
       })),
       total: scored.length,
       ...(nextOffset < scored.length ? { nextOffset } : {}),
@@ -652,7 +696,252 @@ export class McpfsConnection {
   }
 
   /**
+   * Lists cached `mcpfs` tools that declare `_meta.ui.resourceUri` (fast SQLite read, zero network I/O).
+   * Optionally filtered by `server` and/or `tool`.
+   */
+  listUiTools(filter?: { server?: string; tool?: string }): McpfsUiToolsResponse {
+    const row = this.readRow();
+    if (!row || deriveState(row) !== "ready") {
+      return { connected: false, tools: [], syncedAt: null };
+    }
+    if (row.synced_at === null || this.now() - row.synced_at > MCPFS_STALE_MS) {
+      this.requestSync();
+    }
+    const serverFilter = filter?.server?.trim().toLowerCase() || null;
+    const toolFilter = filter?.tool?.trim() || null;
+    const tools = parseTools(row.tools_cache_json);
+    const out: McpfsUiToolsResponse["tools"] = [];
+    for (const entry of tools) {
+      const ui = entry.ui ? sanitizeMcpAppToolMeta({ ui: entry.ui }) : undefined;
+      if (!ui) continue;
+      if (serverFilter && entry.server.toLowerCase() !== serverFilter) continue;
+      if (toolFilter && entry.tool !== toolFilter && entry.upstreamName !== toolFilter) continue;
+      const title = entry.title.trim().slice(0, MCP_APP_UPSTREAM_LIMITS.maxTitleChars) || entry.tool.slice(0, MCP_APP_UPSTREAM_LIMITS.maxTitleChars);
+      out.push({
+        server: entry.server,
+        tool: entry.tool,
+        title,
+        ui,
+        readPath: mcpfsResourceReadPath(ui.resourceUri),
+      });
+    }
+    return {
+      connected: true,
+      tools: out,
+      syncedAt: row.synced_at === null ? null : new Date(row.synced_at).toISOString(),
+    };
+  }
+
+  /**
+   * Lists upstream `ui://` MCP App resources from `mcpfs` via `resources/list`.
+   * Gracefully returns `{ connected: true, supported: false, resources: [] }` if the server does not
+   * implement `resources/list`.
+   */
+  async listUiResources(filter?: { server?: string }): Promise<McpfsUiResourcesResponse> {
+    const row = this.readRow();
+    if (!row || deriveState(row) !== "ready") {
+      return { connected: false, supported: false, resources: [] };
+    }
+    const generation = row.grant_generation;
+    const serverFilter = filter?.server?.trim().toLowerCase() || null;
+
+    let listed: Awaited<ReturnType<typeof listMcpfsResources>>;
+    try {
+      listed = await this.runWithSessionAuthRetry((active) =>
+        listMcpfsResources(active, MCPFS_SYNC_TIMEOUT_MS, undefined, {
+          filter: (item) => mcpAppUiUriSchema.safeParse(item.uri).success,
+        }),
+      );
+    } catch (error) {
+      if (isResourcesUnsupportedError(error)) {
+        return { connected: true, supported: false, resources: [] };
+      }
+      if (error instanceof McpfsAuthRequired) {
+        this.dropGrant(generation, "mcpfs requires sign-in again");
+        return { connected: false, supported: false, resources: [] };
+      }
+      throw error;
+    }
+
+    const resources: McpfsUiResourceSummary[] = [];
+    for (const item of listed.resources) {
+      const parsedUri = mcpAppUiUriSchema.safeParse(item.uri);
+      if (!parsedUri.success) continue;
+      const meta = isRecord(item._meta) ? item._meta : {};
+      const mcpfsMeta = isRecord(meta.mcpfs) ? meta.mcpfs : {};
+      // Trust only gateway-stamped `_meta.mcpfs.server`, never self-declared generic `_meta.server`.
+      const rawServer = asString(mcpfsMeta.server);
+      const parsedServer = rawServer ? mcpfsServerNameSchema.safeParse(rawServer) : null;
+      const server = parsedServer?.success ? parsedServer.data : undefined;
+      if (serverFilter && server?.toLowerCase() !== serverFilter) continue;
+
+      const ui = extractMcpAppResourceMeta(item._meta);
+      const name =
+        item.name.trim().slice(0, MCP_APP_UPSTREAM_LIMITS.maxToolNameChars)
+        || parsedUri.data.slice(0, MCP_APP_UPSTREAM_LIMITS.maxToolNameChars);
+      const title = typeof item.title === "string" && item.title.trim()
+        ? item.title.trim().slice(0, MCP_APP_UPSTREAM_LIMITS.maxTitleChars)
+        : undefined;
+      const description = typeof item.description === "string" && item.description.trim()
+        ? item.description.trim().slice(0, MCP_APP_UPSTREAM_LIMITS.maxDescriptionChars)
+        : undefined;
+      const mimeType = typeof item.mimeType === "string" && item.mimeType.trim()
+        ? (isMcpAppHtmlMimeType(item.mimeType)
+            ? normalizeMcpAppHtmlMimeType(item.mimeType)
+            : item.mimeType.trim().slice(0, MCP_APP_UPSTREAM_LIMITS.maxMimeTypeChars))
+        : undefined;
+
+      resources.push({
+        uri: parsedUri.data,
+        name,
+        ...(title ? { title } : {}),
+        ...(description ? { description } : {}),
+        ...(mimeType ? { mimeType } : {}),
+        ...(server ? { server } : {}),
+        ...(ui ? { ui } : {}),
+        readPath: mcpfsResourceReadPath(parsedUri.data),
+      });
+    }
+
+    return {
+      connected: true,
+      supported: true,
+      resources,
+      ...(listed.truncated ? { truncated: true } : {}),
+    };
+  }
+
+  /**
+   * Fetches one upstream `ui://` MCP App resource through the account's `mcpfs` connection via
+   * `resources/read`, enforcing exact URI match, HTML MIME validation, 2 MiB size bounds, and
+   * strict CSP/`_meta.ui` sanitization. Server provenance is taken only from upstream metadata.
+   */
+  async readUiResource(input: { uri: string }): Promise<McpfsReadUiResourceOutcome> {
+    const parsedUri = mcpAppUiUriSchema.safeParse(input.uri);
+    if (!parsedUri.success) {
+      return { ok: false, status: 400, error: "Expected a valid ui:// MCP App resource URI" };
+    }
+
+    const row = this.readRow();
+    if (!row || deriveState(row) !== "ready") {
+      return {
+        ok: false,
+        status: 409,
+        error: `mcpfs is not connected; connect it in Settings → Integrations (${MCPFS_SETTINGS_URL}).`,
+      };
+    }
+    const generation = row.grant_generation;
+
+    let contents: Awaited<ReturnType<typeof readMcpfsResource>>;
+    try {
+      contents = await this.runWithSessionAuthRetry((active) =>
+        readMcpfsResource(active, parsedUri.data, MCPFS_SYNC_TIMEOUT_MS),
+      );
+    } catch (error) {
+      if (error instanceof McpfsAuthRequired) {
+        this.dropGrant(generation, "mcpfs rejected the access token; sign in again in Settings → Integrations");
+        return {
+          ok: false,
+          status: 409,
+          error: `mcpfs needs sign-in again; reconnect in Settings → Integrations (${MCPFS_SETTINGS_URL}).`,
+        };
+      }
+      if (error instanceof McpfsOutcomeUnknown) {
+        return { ok: false, status: 504, error: "mcpfs did not respond in time" };
+      }
+      if (error instanceof McpfsTransportError) {
+        if (error.code === -32002) {
+          return { ok: false, status: 404, error: `MCP App resource not found: ${parsedUri.data}` };
+        }
+        if (error.code === -32601 || error.httpStatus === 405 || error.httpStatus === 501) {
+          return { ok: false, status: 501, error: "mcpfs server does not support resources/read" };
+        }
+        if (error.code === -32602) {
+          return { ok: false, status: 400, error: error.message.slice(0, 300) || "Invalid resource URI" };
+        }
+        return { ok: false, status: 502, error: error.message.slice(0, 300) };
+      }
+      return { ok: false, status: 502, error: error instanceof Error ? error.message.slice(0, 300) : "mcpfs is unavailable" };
+    }
+
+    const validItems = contents.filter((item): item is (typeof contents)[number] => isRecord(item));
+    if (validItems.length === 0) {
+      return { ok: false, status: 404, error: `MCP App resource not found: ${parsedUri.data}` };
+    }
+
+    // Require an exact URI match so a misbehaving upstream cannot substitute a different document/CSP.
+    const exactMatches = validItems.filter((item) => item.uri === parsedUri.data);
+    if (exactMatches.length === 0) {
+      return { ok: false, status: 502, error: "Upstream mcpfs returned a resource for a different URI" };
+    }
+
+    const chosen =
+      exactMatches.find((item) => item.mimeType === undefined || isMcpAppHtmlMimeType(item.mimeType))
+      ?? exactMatches[0]!;
+
+    if (chosen.mimeType !== undefined && !isMcpAppHtmlMimeType(chosen.mimeType)) {
+      return { ok: false, status: 415, error: "Upstream resource is not an HTML MCP App document" };
+    }
+
+    let html: string;
+    if (typeof chosen.text === "string") {
+      if (new TextEncoder().encode(chosen.text).byteLength > MCP_APP_UPSTREAM_LIMITS.maxHtmlBytes) {
+        return {
+          ok: false,
+          status: 413,
+          error: `MCP App HTML exceeds ${MCP_APP_UPSTREAM_LIMITS.maxHtmlBytes} byte limit`,
+        };
+      }
+      html = chosen.text;
+    } else if (typeof chosen.blob === "string") {
+      const decoded = decodeBoundedUtf8Base64(chosen.blob, MCP_APP_UPSTREAM_LIMITS.maxHtmlBytes);
+      if (!decoded.ok) {
+        return decoded.reason === "tooLarge"
+          ? { ok: false, status: 413, error: `MCP App HTML exceeds ${MCP_APP_UPSTREAM_LIMITS.maxHtmlBytes} byte limit` }
+          : { ok: false, status: 502, error: "Upstream MCP App resource contained invalid base64 payload" };
+      }
+      html = decoded.text;
+    } else {
+      return { ok: false, status: 415, error: "Upstream MCP App resource contained no HTML content" };
+    }
+
+    const mimeType = normalizeMcpAppHtmlMimeType(chosen.mimeType);
+    const ui = extractMcpAppResourceMeta(chosen._meta);
+    const chosenMeta = isRecord(chosen._meta) ? chosen._meta : {};
+    const chosenMcpfsMeta = isRecord(chosenMeta.mcpfs) ? chosenMeta.mcpfs : {};
+    // Trust only gateway-stamped `_meta.mcpfs.server`, never self-declared generic `_meta.server`.
+    const rawUpstreamServer = asString(chosenMcpfsMeta.server);
+    const parsedUpstreamServer = rawUpstreamServer ? mcpfsServerNameSchema.safeParse(rawUpstreamServer) : null;
+    const server = parsedUpstreamServer?.success ? parsedUpstreamServer.data : undefined;
+
+    return {
+      ok: true,
+      resource: {
+        uri: parsedUri.data,
+        ...(server ? { server } : {}),
+        mimeType,
+        html,
+        ...(ui ? { ui } : {}),
+      },
+    };
+  }
+
+  /**
    * Executes one external tool on the account's `mcpfs` server for Axo Cloud.
+   * Returns only the tool output payload for backwards compatibility; use `callCloudToolDetailed`
+   * to also receive sanitized `_meta` and `McpAppUpstreamDetails` for chat UI rendering.
+   */
+  async callCloudTool(
+    request: McpfsCallRequest,
+    authorize?: () => Promise<boolean>,
+  ): Promise<unknown> {
+    const detailed = await this.callCloudToolDetailed(request, authorize);
+    return detailed.output;
+  }
+
+  /**
+   * Executes one external tool on the account's `mcpfs` server for Axo Cloud and returns both the
+   * tool output and any sanitized `_meta` / MCP Apps UI descriptor (`mcpApp`).
    *
    * - Enforces up to 120s per-call timeout.
    * - Verifies `authorize()` (cloud host identity) before dispatch.
@@ -661,10 +950,10 @@ export class McpfsConnection {
    * - On upstream JSON-RPC `isError: true`: NEVER invalidates Axo's `mcpfs` grant; returns structured tool error.
    * - On timeout/abort/network drop after send: NEVER replays; marks `CallLog` outcome `"unknown"`.
    */
-  async callCloudTool(
+  async callCloudToolDetailed(
     request: McpfsCallRequest,
     authorize?: () => Promise<boolean>,
-  ): Promise<unknown> {
+  ): Promise<McpfsToolCallDetailedResult> {
     if (authorize && !(await authorize())) {
       throw new Error("Invalid cloud tool source");
     }
@@ -683,6 +972,9 @@ export class McpfsConnection {
     const cached = findCachedTool(parseTools(row.tools_cache_json), request.server, request.tool);
     if (!cached) {
       throw new Error(`Unknown mcpfs tool "${request.server}.${request.tool}"; call mcpfs_search to inspect available tools.`);
+    }
+    if (isModelHiddenTool(cached)) {
+      throw new Error(`mcpfs tool "${cached.server}.${cached.tool}" is app-only and cannot be invoked by the model.`);
     }
 
     const controller = new AbortController();
@@ -714,27 +1006,36 @@ export class McpfsConnection {
           const session = await this.acquireSession(attempt > 0);
           controller.signal.throwIfAborted();
           const parsed = await callMcpfsTool(session, cached.upstreamName, request.args, timeoutMs, controller.signal);
+          const mcpApp = buildMcpAppUpstreamDetails(cached, parsed);
           if (parsed.isError) {
             // Upstream tool errors (including upstream 401s inside mcpfs) NEVER drop Axo's mcpfs grant.
             await this.deps.log?.finish(request.callId, "error", parsed.errorText, this.now());
             recordApiEvent({ event: "mcpfs_call", outcome: "tool_error", durationMs: Math.max(0, this.now() - started), timeoutMs });
             const upstreamAuth = looksLikeUpstreamAuthError(parsed.errorText);
             return {
-              isError: true,
-              error: parsed.errorText,
-              server: cached.server,
-              tool: cached.tool,
-              ...(upstreamAuth
-                ? {
-                    dashboardUrl: currentRow.dashboard_url,
-                    hint: `This upstream server (${cached.server}) reported an authentication error inside mcpfs. Re-authenticate it at ${currentRow.dashboard_url}.`,
-                  }
-                : {}),
+              output: {
+                isError: true,
+                error: parsed.errorText,
+                server: cached.server,
+                tool: cached.tool,
+                ...(upstreamAuth
+                  ? {
+                      dashboardUrl: currentRow.dashboard_url,
+                      hint: `This upstream server (${cached.server}) reported an authentication error inside mcpfs. Re-authenticate it at ${currentRow.dashboard_url}.`,
+                    }
+                  : {}),
+              },
+              ...(parsed._meta ? { _meta: parsed._meta } : {}),
+              ...(mcpApp ? { mcpApp } : {}),
             };
           }
           await this.deps.log?.finish(request.callId, "ok", null, this.now());
           recordApiEvent({ event: "mcpfs_call", outcome: "ok", durationMs: Math.max(0, this.now() - started), timeoutMs });
-          return parsed.output;
+          return {
+            output: parsed.output,
+            ...(parsed._meta ? { _meta: parsed._meta } : {}),
+            ...(mcpApp ? { mcpApp } : {}),
+          };
         } catch (error) {
           const unauthorized = error instanceof McpfsAuthRequired;
           const sessionLost = error instanceof McpfsTransportError && error.httpStatus === 404;
@@ -1584,6 +1885,32 @@ export class McpfsConnection {
     this.trackBackgroundTask(task);
   }
 
+  private async runWithSessionAuthRetry<T>(
+    operation: (session: McpfsSession) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const session = await this.acquireSession(attempt > 0);
+        return await operation(session);
+      } catch (error) {
+        const sessionLost = error instanceof McpfsTransportError && error.httpStatus === 404;
+        if (attempt === 0 && sessionLost) {
+          this.sessionCache = null;
+          continue;
+        }
+        if (attempt === 0 && error instanceof McpfsAuthRequired) {
+          const renewed = await this.renewGrant(true);
+          if (renewed) {
+            this.sessionCache = null;
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+    throw new McpfsTransportError(-32603, "mcpfs request exhausted retries");
+  }
+
   private async withSessionAuthRetry<T>(
     initialSession: McpfsSession,
     operation: (session: McpfsSession) => Promise<T>,
@@ -1896,6 +2223,9 @@ export function indexUpstreamTools(upstream: McpfsUpstreamTool[]): {
     title: string;
     description: string;
     inputSchema: Record<string, unknown>;
+    ui?: McpAppToolMeta;
+    uiVisibility?: Array<"model" | "app">;
+    modelHidden?: boolean;
     serverUrl: string | null;
     serverState: McpfsServerState;
     serverDescription: string | null;
@@ -1945,6 +2275,9 @@ export function indexUpstreamTools(upstream: McpfsUpstreamTool[]): {
       description: entry.description,
       inputSchema: entry.inputSchema,
       nativeInAxoCloud,
+      ...(entry.ui ? { ui: entry.ui } : {}),
+      ...(entry.uiVisibility ? { uiVisibility: entry.uiVisibility } : {}),
+      ...(entry.modelHidden ? { modelHidden: true } : {}),
     };
     tools.push(cached);
     buckets.get(entry.server)?.tools.push(cached);
@@ -2002,13 +2335,23 @@ function extractServerAndTool(item: McpfsUpstreamTool) {
     tool = split.tool;
   }
 
+  const cleanServer = server.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 128);
+  const cleanTool = (tool || item.name).slice(0, 256);
+  const ui = sanitizeMcpAppToolMeta(item._meta);
+  const uiVisibility = sanitizeMcpAppToolVisibility(item._meta);
+  const rawUiObj = isRecord(meta.ui) ? meta.ui : null;
+  const modelHidden = Boolean(rawUiObj && Array.isArray(rawUiObj.visibility) && !rawUiObj.visibility.includes("model"));
+
   return {
-    server: server || "mcpfs",
-    tool: tool || item.name,
+    server: cleanServer || "mcpfs",
+    tool: cleanTool,
     upstreamName: item.name,
-    title: (item.title ?? tool ?? item.name).slice(0, 256),
+    title: (item.title ?? cleanTool).slice(0, 256),
     description: (item.description ?? "").slice(0, 16_384),
     inputSchema: isRecord(item.inputSchema) ? item.inputSchema : { type: "object" },
+    ...(ui ? { ui } : {}),
+    ...(uiVisibility ? { uiVisibility } : {}),
+    ...(modelHidden ? { modelHidden: true } : {}),
     serverUrl: serverUrl ? serverUrl.slice(0, 2048) : null,
     serverState,
     serverDescription: serverDescription ? serverDescription.slice(0, 512) : null,
@@ -2058,6 +2401,51 @@ function findCachedTool(tools: CachedMcpfsTool[], server: string, tool: string):
   const targetTool = tool.trim();
   return tools.find((entry) => entry.server.toLowerCase() === targetServer && entry.tool === targetTool)
     ?? tools.find((entry) => entry.server.toLowerCase() === targetServer && entry.upstreamName === targetTool);
+}
+
+function isModelHiddenTool(entry: CachedMcpfsTool): boolean {
+  if (entry.modelHidden) return true;
+  const visibility = entry.uiVisibility ?? entry.ui?.visibility;
+  return Array.isArray(visibility) && visibility.length > 0 && !visibility.includes("model");
+}
+
+function buildMcpAppUpstreamDetails(
+  cached: CachedMcpfsTool,
+  parsed: Awaited<ReturnType<typeof callMcpfsTool>>,
+): McpAppUpstreamDetails | undefined {
+  const cachedUi = cached.ui ? sanitizeMcpAppToolMeta({ ui: cached.ui }) : undefined;
+  const resultUi = parsed.ui;
+  const uiResources = parsed.uiResources;
+  const resourceUri = resultUi?.resourceUri ?? cachedUi?.resourceUri ?? uiResources?.[0]?.uri;
+  if (!resourceUri) return undefined;
+  if (parsed.isError && !resultUi && !(uiResources && uiResources.length > 0)) {
+    return undefined;
+  }
+  const visibility =
+    resultUi?.visibility
+    ?? (resultUi === undefined || resultUi.resourceUri === cachedUi?.resourceUri ? cachedUi?.visibility : undefined);
+  const title = cached.title.trim().slice(0, MCP_APP_UPSTREAM_LIMITS.maxTitleChars) || undefined;
+  return {
+    mcpApp: MCP_APP_UPSTREAM_DETAILS_VERSION,
+    source: "mcpfs",
+    server: cached.server,
+    tool: cached.tool,
+    resourceUri,
+    ...(visibility ? { visibility } : {}),
+    ...(title ? { title } : {}),
+    ...(uiResources && uiResources.length > 0 ? { resources: uiResources } : {}),
+    readPath: mcpfsResourceReadPath(resourceUri),
+  };
+}
+
+function isResourcesUnsupportedError(error: unknown): boolean {
+  if (!(error instanceof McpfsTransportError)) return false;
+  return (
+    error.code === -32601
+    || error.httpStatus === 404
+    || error.httpStatus === 405
+    || error.httpStatus === 501
+  );
 }
 
 function looksLikeUpstreamAuthError(message: string): boolean {

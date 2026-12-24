@@ -39,10 +39,25 @@ import { hostModelSchema, hostRegisterSchema, hostSnapshotSchema, sessionIdSchem
 import { constantTimeEqual } from "./crypto";
 import { hostDOName } from "../host-do-name";
 import { AccountApps, serviceName, type CallOutcome, type AppsCall } from "../apps/account";
-import type { CallRecord, McpfsServersResponse, McpfsStatus, MessageOrigin } from "@axo/protocol";
+import type {
+  CallRecord,
+  McpfsServersResponse,
+  McpfsStatus,
+  McpfsUiResourcesResponse,
+  McpfsUiToolsResponse,
+  MessageOrigin,
+} from "@axo/protocol";
 import { CallLog, type ChainCheck } from "../audit/call-log";
 import { retireLegacyAppTables } from "./retire-legacy-apps";
-import { McpfsConnection, type McpfsCallRequest, type McpfsOpenedFlow, type McpfsSearchQuery, type McpfsSearchResult } from "../mcpfs/connection";
+import {
+  McpfsConnection,
+  type McpfsCallRequest,
+  type McpfsOpenedFlow,
+  type McpfsReadUiResourceOutcome,
+  type McpfsSearchQuery,
+  type McpfsSearchResult,
+  type McpfsToolCallDetailedResult,
+} from "../mcpfs/connection";
 import {
   formatWireSubscription,
   MCPFS_EVENTS_NOTIFY_CLIENT_ID,
@@ -924,6 +939,22 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   async callCloudMcpfsTool(input: McpfsCallRequest): Promise<unknown> {
     return this.requireMcpfs().callCloudTool(input, () => this.cloudToolSource(input));
+  }
+
+  async callCloudMcpfsToolDetailed(input: McpfsCallRequest): Promise<McpfsToolCallDetailedResult> {
+    return this.requireMcpfs().callCloudToolDetailed(input, () => this.cloudToolSource(input));
+  }
+
+  listMcpfsUiTools(filter?: { server?: string; tool?: string }): McpfsUiToolsResponse {
+    return this.requireMcpfs().listUiTools(filter);
+  }
+
+  async listMcpfsUiResources(filter?: { server?: string }): Promise<McpfsUiResourcesResponse> {
+    return this.requireMcpfs().listUiResources(filter);
+  }
+
+  async readMcpfsUiResource(input: { uri: string }): Promise<McpfsReadUiResourceOutcome> {
+    return this.requireMcpfs().readUiResource(input);
   }
 
   cancelCloudMcpfsTool(callId: string): void {

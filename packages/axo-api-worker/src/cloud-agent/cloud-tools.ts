@@ -61,10 +61,16 @@ export type CloudFleetTools = {
   timeoutMs(name: string, args: Record<string, unknown>): number;
 };
 
+export type CloudToolCallDetailed = {
+  content: string;
+  details?: unknown;
+};
+
 /** Account routing is injected by the root composition layer, never imported by this registry. */
 export async function createCloudTools(options: CloudToolsOptions & { fleet: CloudFleetTools }): Promise<{
   definitions: CloudToolDefinition[];
   call(name: string, args: Record<string, unknown>): Promise<string>;
+  callDetailed?(name: string, args: Record<string, unknown>): Promise<CloudToolCallDetailed>;
 }> {
   options.signal.throwIfAborted();
   const routes = new Map<string, Route>();
@@ -137,82 +143,92 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     return cachedCallerSender;
   };
 
+  const invoke = async (name: string, args: Record<string, unknown>): Promise<CloudToolCallDetailed> => {
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      return { content: output({ error: "Tool arguments must be an object" }) };
+    }
+    const route = routes.get(name);
+    try {
+      options.signal.throwIfAborted();
+      if (!route) return { content: output({ error: "Unknown cloud tool" }) };
+      if (route.kind === "mcpfs") {
+        const result = await dispatchMcpfsTool(route.name, args, options, account);
+        return {
+          content: output(result.output),
+          ...(result.details !== undefined ? { details: result.details } : {}),
+        };
+      }
+      const timeoutMs = route.kind === "fleet" ? options.fleet.timeoutMs(route.name, args) : CLOUD_TOOL_TIMEOUT_MS;
+      const result = await withCloudToolDeadline(options.signal, timeoutMs, async signal => {
+        if (route.kind === "fleet") {
+          let effectiveArgs = args;
+          if (route.name === "agents_prompt" && args.sender === undefined) {
+            const sender = await resolveCallerSender(signal);
+            if (sender) {
+              effectiveArgs = { ...args, sender };
+            }
+          }
+          const res = await options.fleet.call(route.name, effectiveArgs, signal);
+          if (route.name === "agents_update") {
+            cachedCallerSender = null;
+          }
+          return res;
+        }
+        signal.throwIfAborted();
+        const manager = account();
+        let activeCallId = crypto.randomUUID();
+        const cancel = () => {
+          // Cancellation is scoped to this invocation, not another tool or turn.
+          const idToCancel = activeCallId;
+          void Promise.resolve().then(() => account().cancelCloudAppTool(idToCancel)).catch(() => undefined);
+        };
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          let effectiveArgs = args;
+          if (route.service === "assets" && route.name === "read") {
+            const requested = args.length;
+            if (requested === undefined) {
+              effectiveArgs = { ...args, length: CLOUD_ASSET_READ_MAX_BYTES };
+            } else if (typeof requested === "number" && Number.isInteger(requested) && requested >= 1) {
+              effectiveArgs = { ...args, length: Math.min(requested, CLOUD_ASSET_READ_MAX_BYTES) };
+            }
+          }
+          const rawResult = await manager.callCloudAppTool({
+            hostId: options.hostId, sessionId: options.sessionId, callId: activeCallId,
+            service: route.service, tool: route.name, args: effectiveArgs, timeoutMs,
+          });
+          if (route.service === "assets" && route.name === "read") {
+            const serializedBytes = new TextEncoder().encode(JSON.stringify(rawResult) ?? "null").byteLength;
+            if (serializedBytes > CLOUD_TOOL_OUTPUT_BYTES && typeof effectiveArgs.length === "number" && effectiveArgs.length > 1) {
+              signal.throwIfAborted();
+              // Worst-case JSON escaping is 6x (\u0000 per byte); re-read exact raw source bytes
+              // so `length` and `eof` stay byte-accurate even for invalid UTF-8 / U+FFFD or BOM.
+              const safeMaxBytes = Math.max(1, Math.floor((CLOUD_TOOL_OUTPUT_BYTES - 1024) / 6));
+              const retryLength = Math.min(effectiveArgs.length - 1, safeMaxBytes);
+              activeCallId = crypto.randomUUID();
+              return await manager.callCloudAppTool({
+                hostId: options.hostId, sessionId: options.sessionId, callId: activeCallId,
+                service: route.service, tool: route.name, args: { ...effectiveArgs, length: retryLength }, timeoutMs,
+              });
+            }
+          }
+          return rawResult;
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
+      });
+      return { content: output(result) };
+    } catch (error) {
+      return { content: output({ error: error instanceof Error ? error.message : "Cloud tool failed", outcome: "unknown" }) };
+    }
+  };
+
   return {
     definitions,
     async call(name, args) {
-      if (!args || typeof args !== "object" || Array.isArray(args)) return output({ error: "Tool arguments must be an object" });
-      const route = routes.get(name);
-      try {
-        options.signal.throwIfAborted();
-        if (!route) return output({ error: "Unknown cloud tool" });
-        if (route.kind === "mcpfs") {
-          const result = await dispatchMcpfsTool(route.name, args, options, account);
-          return output(result);
-        }
-        const timeoutMs = route.kind === "fleet" ? options.fleet.timeoutMs(route.name, args) : CLOUD_TOOL_TIMEOUT_MS;
-        const result = await withCloudToolDeadline(options.signal, timeoutMs, async signal => {
-          if (route.kind === "fleet") {
-            let effectiveArgs = args;
-            if (route.name === "agents_prompt" && args.sender === undefined) {
-              const sender = await resolveCallerSender(signal);
-              if (sender) {
-                effectiveArgs = { ...args, sender };
-              }
-            }
-            const res = await options.fleet.call(route.name, effectiveArgs, signal);
-            if (route.name === "agents_update") {
-              cachedCallerSender = null;
-            }
-            return res;
-          }
-          signal.throwIfAborted();
-          const manager = account();
-          let activeCallId = crypto.randomUUID();
-          const cancel = () => {
-            // Cancellation is scoped to this invocation, not another tool or turn.
-            const idToCancel = activeCallId;
-            void Promise.resolve().then(() => account().cancelCloudAppTool(idToCancel)).catch(() => undefined);
-          };
-          signal.addEventListener("abort", cancel, { once: true });
-          try {
-            let effectiveArgs = args;
-            if (route.service === "assets" && route.name === "read") {
-              const requested = args.length;
-              if (requested === undefined) {
-                effectiveArgs = { ...args, length: CLOUD_ASSET_READ_MAX_BYTES };
-              } else if (typeof requested === "number" && Number.isInteger(requested) && requested >= 1) {
-                effectiveArgs = { ...args, length: Math.min(requested, CLOUD_ASSET_READ_MAX_BYTES) };
-              }
-            }
-            const rawResult = await manager.callCloudAppTool({
-              hostId: options.hostId, sessionId: options.sessionId, callId: activeCallId,
-              service: route.service, tool: route.name, args: effectiveArgs, timeoutMs,
-            });
-            if (route.service === "assets" && route.name === "read") {
-              const serializedBytes = new TextEncoder().encode(JSON.stringify(rawResult) ?? "null").byteLength;
-              if (serializedBytes > CLOUD_TOOL_OUTPUT_BYTES && typeof effectiveArgs.length === "number" && effectiveArgs.length > 1) {
-                signal.throwIfAborted();
-                // Worst-case JSON escaping is 6x (\u0000 per byte); re-read exact raw source bytes
-                // so `length` and `eof` stay byte-accurate even for invalid UTF-8 / U+FFFD or BOM.
-                const safeMaxBytes = Math.max(1, Math.floor((CLOUD_TOOL_OUTPUT_BYTES - 1024) / 6));
-                const retryLength = Math.min(effectiveArgs.length - 1, safeMaxBytes);
-                activeCallId = crypto.randomUUID();
-                return await manager.callCloudAppTool({
-                  hostId: options.hostId, sessionId: options.sessionId, callId: activeCallId,
-                  service: route.service, tool: route.name, args: { ...effectiveArgs, length: retryLength }, timeoutMs,
-                });
-              }
-            }
-            return rawResult;
-          } finally {
-            signal.removeEventListener("abort", cancel);
-          }
-        });
-        return output(result);
-      } catch (error) {
-        return output({ error: error instanceof Error ? error.message : "Cloud tool failed", outcome: "unknown" });
-      }
+      return (await invoke(name, args)).content;
     },
+    callDetailed: invoke,
   };
 }
 
@@ -307,16 +323,18 @@ async function dispatchMcpfsTool(
   args: Record<string, unknown>,
   options: CloudToolsOptions,
   account: () => any,
-): Promise<unknown> {
+): Promise<{ output: unknown; details?: unknown }> {
   if (name === "mcpfs_events_subscribe") {
     const parsed = mcpfsEventsSubscribeInputSchema.safeParse(args);
     if (!parsed.success) {
       throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_subscribe arguments");
     }
     const source = { hostId: options.hostId, sessionId: options.sessionId };
-    return withCloudToolDeadline(options.signal, CLOUD_TOOL_TIMEOUT_MS, async () =>
-      account().cloudMcpfsEventsSubscribe(parsed.data, source),
-    );
+    return {
+      output: await withCloudToolDeadline(options.signal, CLOUD_TOOL_TIMEOUT_MS, async () =>
+        account().cloudMcpfsEventsSubscribe(parsed.data, source),
+      ),
+    };
   }
   if (name === "mcpfs_events_unsubscribe") {
     const parsed = mcpfsEventsUnsubscribeInputSchema.safeParse(args);
@@ -327,9 +345,11 @@ async function dispatchMcpfsTool(
       throw new Error("Provide subscriptionId, agentId, or both");
     }
     const source = { hostId: options.hostId, sessionId: options.sessionId };
-    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
-      account().cloudMcpfsEventsUnsubscribe(parsed.data, source),
-    );
+    return {
+      output: await withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
+        account().cloudMcpfsEventsUnsubscribe(parsed.data, source),
+      ),
+    };
   }
   if (name === "mcpfs_events_list") {
     const parsed = mcpfsEventsListInputSchema.safeParse(args);
@@ -337,13 +357,17 @@ async function dispatchMcpfsTool(
       throw new Error(parsed.error.issues.map((issue) => issue.message).join("; ") || "Invalid mcpfs_events_list arguments");
     }
     const source = { hostId: options.hostId, sessionId: options.sessionId };
-    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
-      account().cloudMcpfsEventsList(parsed.data, source),
-    );
+    return {
+      output: await withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
+        account().cloudMcpfsEventsList(parsed.data, source),
+      ),
+    };
   }
   if (name === "mcpfs_servers") {
     if (Object.keys(args).length > 0) throw new Error("Unknown mcpfs_servers argument");
-    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () => account().listCloudMcpfsServers());
+    return {
+      output: await withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () => account().listCloudMcpfsServers()),
+    };
   }
   if (name === "mcpfs_search") {
     if (Object.keys(args).some((key) => !["server", "query", "limit", "offset"].includes(key))) {
@@ -359,14 +383,16 @@ async function dispatchMcpfsTool(
     if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isSafeInteger(args.offset) || args.offset < 0)) {
       throw new Error("offset must be a nonnegative safe integer");
     }
-    return withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
-      account().searchCloudMcpfsTools({
-        ...(typeof args.server === "string" ? { server: args.server } : {}),
-        query: args.query as string,
-        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
-        ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
-      }),
-    );
+    return {
+      output: await withCloudToolDeadline(options.signal, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, async () =>
+        account().searchCloudMcpfsTools({
+          ...(typeof args.server === "string" ? { server: args.server } : {}),
+          query: args.query as string,
+          ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+          ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
+        }),
+      ),
+    };
   }
   if (Object.keys(args).some((key) => !["server", "tool", "arguments", "timeoutMs"].includes(key))) {
     throw new Error("Unknown mcpfs_call argument");
@@ -393,7 +419,7 @@ async function dispatchMcpfsTool(
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      return await manager.callCloudMcpfsTool({
+      const payload = {
         hostId: options.hostId,
         sessionId: options.sessionId,
         callId,
@@ -401,7 +427,18 @@ async function dispatchMcpfsTool(
         tool: args.tool as string,
         args: args.arguments as Record<string, unknown>,
         timeoutMs,
-      });
+      };
+      if (typeof manager.callCloudMcpfsToolDetailed === "function") {
+        const detailed = (await manager.callCloudMcpfsToolDetailed(payload)) as {
+          output: unknown;
+          mcpApp?: unknown;
+        };
+        return {
+          output: detailed.output,
+          ...(detailed.mcpApp !== undefined ? { details: detailed.mcpApp } : {}),
+        };
+      }
+      return { output: await manager.callCloudMcpfsTool(payload) };
     } finally {
       signal.removeEventListener("abort", cancel);
     }
