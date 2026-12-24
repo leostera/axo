@@ -3,7 +3,7 @@
   "builds": {
     "mac": 400,
     "phone": 110,
-    "axod": 143
+    "axod": 144
   },
   "apple": {
     "team": "RGH6S9S55G",
