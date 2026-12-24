@@ -828,11 +828,15 @@ test("Cloudflare AI Gateway connects with API token, auto-discovers single accou
   assert.equal(cf.accounts.length, 1);
   assert.equal(cf.accounts[0]!.label, "Work CF");
   assert.equal(cf.accounts[0]!.baseUrl, `https://gateway.ai.cloudflare.com/v1/${cfAccount}/default`);
-  assert.deepEqual(cf.accounts[0]!.models.map(m => m.id), [
-    "anthropic/claude-opus-4-6",
-    "openai/gpt-5.4",
-    "workers-ai/@cf/openai/gpt-oss-120b",
-  ]);
+  const discoveredIds = cf.accounts[0]!.models.map(m => m.id);
+  assert.ok(discoveredIds.includes("anthropic/claude-opus-4-6"));
+  assert.ok(discoveredIds.includes("openai/gpt-5.4"));
+  assert.ok(discoveredIds.includes("workers-ai/@cf/openai/gpt-oss-120b"));
+  assert.ok(discoveredIds.includes("workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214"), "fallback supplemental Workers AI models appear even when /ai/models/search is 404/403");
+  assert.equal(discoveredIds.includes("workers-ai/neurons"), false);
+  assert.equal(discoveredIds.includes("anthropic/anthropic/claude-opus-4-6"), false);
+  assert.equal(discoveredIds.includes("anthropic/claude-opus-4-6:batch"), false);
+  assert.equal(discoveredIds.includes("black-forest-labs/flux-3.1-image"), false);
 
   // Resolved provider passes exact gateway baseUrl and apiKey.
   const resolved = await f.providers.resolve("cloudflare", cf.accounts[0]!.accountId);
@@ -849,7 +853,12 @@ test("Cloudflare AI Gateway connects with API token, auto-discovers single accou
   // Explicit account ID + custom gateway ID works without calling /client/v4/accounts.
   const customAccount = "11111111111111111111111111111111";
   f.handle(async request => {
-    assert.equal(new URL(request.url).pathname, `/v1/${customAccount}/prod-gw/compat/models`);
+    const url = new URL(request.url);
+    assert.notEqual(url.pathname, "/client/v4/accounts");
+    if (url.pathname === `/client/v4/accounts/${customAccount}/ai/models/search`) {
+      return new Response("forbidden", { status: 403 });
+    }
+    assert.equal(url.pathname, `/v1/${customAccount}/prod-gw/compat/models`);
     return json({ object: "list", data: [{ id: "anthropic/claude-sonnet-4-6" }] });
   });
   const snap2 = await f.providers.request({
@@ -891,4 +900,47 @@ test("Cloudflare AI Gateway catalog preserves Gemini, DeepSeek, Grok, and Worker
   assert.ok(ids.includes("deepseek/deepseek-v4.1-flash"), "DeepSeek models must not be crowded out");
   assert.ok(ids.includes("grok/grok-4.7"), "Grok models must not be crowded out");
   assert.ok(ids.includes("workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"), "Workers AI models must not be crowded out");
+});
+
+test("Cloudflare AI Gateway merges live Workers AI /ai/models/search models and drops deprecated 410 models", async () => {
+  const f = fixture();
+  const cfAccount = "33333333333333333333333333333333";
+  f.handle(async request => {
+    const url = new URL(request.url);
+    if (url.pathname === `/client/v4/accounts/${cfAccount}/ai/models/search`) {
+      assert.equal(url.searchParams.get("task"), "Text Generation");
+      return json({
+        success: true,
+        result: [
+          { name: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", properties: [{ property_id: "function_calling", value: "true" }] },
+          { name: "@cf/thinkingmachines/inkling-2-small", properties: [{ property_id: "function_calling", value: "true" }] },
+          { name: "@cf/zai-org/glm-5.3", properties: [{ property_id: "function_calling", value: "true" }] },
+          { name: "@cf/zai-org/glm-5.2", properties: [{ property_id: "planned_deprecation_date", value: "2026-11-20" }] },
+          { name: "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", properties: [{ property_id: "planned_deprecation_date", value: "2026-11-20" }] },
+        ],
+      });
+    }
+    return json({
+      object: "list",
+      data: [
+        { id: "workers-ai/@cf/zai-org/glm-5.2" },
+        { id: "workers-ai/@cf/deepseek-ai/deepseek-r1-distill-qwen-32b" },
+        { id: "anthropic/claude-opus-4-6" },
+      ],
+    });
+  });
+  const snap = await f.providers.request({
+    op: "connectApiKey",
+    provider: "cloudflare",
+    label: "Workers AI Live",
+    apiKey: "cf-workers-ai-token",
+    cloudflareAccountId: cfAccount,
+  }) as CloudProvidersSnapshot;
+  const ids = entry(snap, "cloudflare").accounts[0]!.models.map(m => m.id);
+  assert.ok(ids.includes("workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214"));
+  assert.ok(ids.includes("workers-ai/@cf/thinkingmachines/inkling-2-small"));
+  assert.ok(ids.includes("workers-ai/@cf/zai-org/glm-5.3"));
+  assert.ok(ids.includes("anthropic/claude-opus-4-6"));
+  assert.equal(ids.includes("workers-ai/@cf/zai-org/glm-5.2"), false, "deprecated 410 models are dropped");
+  assert.equal(ids.includes("workers-ai/@cf/deepseek-ai/deepseek-r1-distill-qwen-32b"), false, "deprecated 410 models are dropped");
 });

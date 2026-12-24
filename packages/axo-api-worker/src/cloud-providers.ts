@@ -54,12 +54,12 @@ const codexModel = z.object({ slug: modelId, display_name: modelLabel.optional()
 const geminiModel = z.object({ name: modelId, displayName: modelLabel.optional(), supportedGenerationMethods: z.array(z.string().max(128)).max(32) });
 
 const CLOUDFLARE_CHAT_PREFIX_PLAN: ReadonlyArray<readonly [prefix: string, weight: number]> = [
+  ["workers-ai", 6],
   ["anthropic", 4],
   ["openai", 4],
   ["google-ai-studio", 4],
   ["deepseek", 3],
   ["grok", 2],
-  ["workers-ai", 2],
   ["mistral", 2],
   ["groq", 1],
   ["xai", 1],
@@ -78,15 +78,84 @@ const CLOUDFLARE_CHAT_PREFIX_INDEX = new Map<string, number>(
 );
 const CLOUDFLARE_NON_CHAT_RE = /(?:^|\/|-)(?:flux|seedance|seedream|lyria|imagine|rmbg|upscale|vectorize|tts|stt|whisper|scribe|embed|embedding|rerank|moderation|prompt-guard|video|image|audio|music|search|neurons)(?:$|\/|-|_|\.)|:(?:batch|tee)$/i;
 const CLOUDFLARE_DATED_SNAPSHOT_RE = /-(?:20\d{6}|20\d{2}-\d{2}-\d{2}|0\d{3}|1[0-2]\d{2})$/;
+const CLOUDFLARE_WORKERS_AI_SUPPLEMENTAL: readonly CloudModel[] = [
+  { id: "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214", label: "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214" },
+  { id: "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash", label: "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash" },
+  { id: "workers-ai/@cf/thinkingmachines/inkling-2-small", label: "workers-ai/@cf/thinkingmachines/inkling-2-small" },
+  { id: "workers-ai/@cf/zai-org/glm-5.3", label: "workers-ai/@cf/zai-org/glm-5.3" },
+  { id: "workers-ai/@cf/qwen/qwen3.8-27b", label: "workers-ai/@cf/qwen/qwen3.8-27b" },
+  { id: "workers-ai/@cf/openai/gpt-oss-120b", label: "workers-ai/@cf/openai/gpt-oss-120b" },
+  { id: "workers-ai/@cf/google/gemma-4-26b-a4b-it", label: "workers-ai/@cf/google/gemma-4-26b-a4b-it" },
+  { id: "workers-ai/@cf/zai-org/glm-4.7-flash", label: "workers-ai/@cf/zai-org/glm-4.7-flash" },
+];
+const workersAiSearchEnvelope = z.object({
+  success: z.boolean().optional(),
+  result: z.array(z.object({
+    name: modelId,
+    properties: z.array(z.object({
+      property_id: z.string().max(128),
+      value: z.unknown().optional(),
+    })).optional(),
+  })).max(200).optional(),
+});
 
-function filterCloudflareCatalogModels(items: CloudModel[]): CloudModel[] {
+function cloudflareAccountIdFromBaseUrl(baseUrl: string): string | null {
+  const match = /^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/([a-f0-9]{32})\//i.exec(baseUrl);
+  return match?.[1] ?? null;
+}
+
+async function fetchCloudflareWorkersAiCatalog(
+  resolved: ResolvedCloudProvider,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<{ active: CloudModel[]; authoritative: boolean; deprecated: Set<string> }> {
+  const fallback = { active: [...CLOUDFLARE_WORKERS_AI_SUPPLEMENTAL], authoritative: false, deprecated: new Set<string>() };
+  if (resolved.credential.kind !== "apiKey") return fallback;
+  const accountId = cloudflareAccountIdFromBaseUrl(resolved.baseUrl);
+  if (!accountId) return fallback;
+  try {
+    const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?task=Text%20Generation&per_page=100`;
+    const response = await catalogDeadline(fetcher(url, {
+      headers: { Accept: "application/json", Authorization: `Bearer ${resolved.credential.apiKey}` },
+      signal,
+      redirect: "manual",
+    }), signal);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return fallback;
+    }
+    const payload = workersAiSearchEnvelope.safeParse(await response.json());
+    if (!payload.success || payload.data.success === false || !payload.data.result) return fallback;
+    const withTools: CloudModel[] = [];
+    const withoutTools: CloudModel[] = [];
+    const deprecated = new Set<string>();
+    for (const item of payload.data.result) {
+      if (!item.name.startsWith("@cf/")) continue;
+      const id = `workers-ai/${item.name}`;
+      const props = item.properties ?? [];
+      if (props.some(p => p.property_id === "planned_deprecation_date")) {
+        deprecated.add(id);
+        continue;
+      }
+      const model: CloudModel = { id, label: id };
+      if (props.some(p => p.property_id === "function_calling" && p.value === "true")) withTools.push(model);
+      else withoutTools.push(model);
+    }
+    if (withTools.length === 0 && withoutTools.length === 0) return fallback;
+    return { active: [...withTools, ...withoutTools], authoritative: true, deprecated };
+  } catch {
+    return fallback;
+  }
+}
+
+function filterCloudflareCatalogModels(items: CloudModel[], options: { excluded?: ReadonlySet<string> } = {}): CloudModel[] {
   const buckets: Array<Array<{ model: CloudModel; dated: number; order: number }>> =
     CLOUDFLARE_CHAT_PREFIX_PLAN.map(() => []);
   const seen = new Set<string>();
   for (let i = 0; i < items.length; i++) {
     const model = items[i]!;
     const id = model.id;
-    if (seen.has(id)) continue;
+    if (seen.has(id) || options.excluded?.has(id)) continue;
     const parts = id.split("/");
     const prefix = parts[0] ?? "";
     const bucketIndex = CLOUDFLARE_CHAT_PREFIX_INDEX.get(prefix);
@@ -96,7 +165,9 @@ function filterCloudflareCatalogModels(items: CloudModel[]): CloudModel[] {
     if (prefix === "workers-ai" && !id.startsWith("workers-ai/@cf/")) continue;
     if (CLOUDFLARE_NON_CHAT_RE.test(id)) continue;
     seen.add(id);
-    buckets[bucketIndex]!.push({ model, dated: CLOUDFLARE_DATED_SNAPSHOT_RE.test(id) ? 1 : 0, order: i });
+    // Keep Workers AI canonical IDs (like deepseek-v4.1-flash-1214) unpenalized by dated-snapshot sorting.
+    const dated = prefix === "workers-ai" ? 0 : CLOUDFLARE_DATED_SNAPSHOT_RE.test(id) ? 1 : 0;
+    buckets[bucketIndex]!.push({ model, dated, order: i });
   }
   for (const bucket of buckets) {
     bucket.sort((a, b) => a.dated - b.dated || a.order - b.order);
@@ -177,7 +248,7 @@ function parseCatalogModels(resolved: ResolvedCloudProvider, body: z.infer<typeo
     const parsed = apiModel.safeParse(value);
     return parsed.success ? [{ id: parsed.data.id, label: parsed.data.display_name ?? parsed.data.name ?? parsed.data.id }] : [];
   });
-  return resolved.provider === "cloudflare" ? filterCloudflareCatalogModels(parsedModels) : parsedModels;
+  return parsedModels;
 }
 
 function catalogRequest(resolved: ResolvedCloudProvider): { url: URL; headers: Record<string, string> } {
@@ -1185,7 +1256,16 @@ export class CloudProviders {
       if (resolved.provider !== "cloudflare" && (body.data?.length ?? 0) > MAX_MODELS) {
         throw new CatalogError("Model catalog too large", "invalid catalog", false);
       }
-      for (const model of parseCatalogModels(resolved, body)) {
+      const parsedPage = parseCatalogModels(resolved, body);
+      if (resolved.provider === "cloudflare") {
+        if (parsedPage.length === 0) return [];
+        const workersAi = await fetchCloudflareWorkersAiCatalog(resolved, this.deps.fetcher, signal);
+        const compatWithoutStaleWorkersAi = workersAi.authoritative
+          ? parsedPage.filter(m => !m.id.startsWith("workers-ai/"))
+          : parsedPage;
+        return filterCloudflareCatalogModels([...workersAi.active, ...compatWithoutStaleWorkersAi], { excluded: workersAi.deprecated });
+      }
+      for (const model of parsedPage) {
         models.set(model.id, models.get(model.id) ?? model);
         if (models.size > MAX_MODELS) throw new CatalogError("Model catalog too large", "invalid catalog", false);
       }
@@ -1241,6 +1321,7 @@ export class CloudProviders {
       if (!response.ok) throw new CloudProviderRefused(`The provider did not accept this connection (HTTP ${response.status}). Check your account and permissions.`);
       if (!this.same(testedRow)) throw new CloudProviderRefused("The connection changed. Test it again.");
       this.deps.sql.exec("DELETE FROM cloud_provider_cooldowns WHERE account_id = ?", accountId);
+      this.catalogs.delete(accountId);
     } catch (error) {
       if (error instanceof CloudProviderRefused) throw error;
       throw new CloudProviderRefused("The provider could not be reached. Try again.");
