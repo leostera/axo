@@ -328,3 +328,74 @@ test("A non-Pi session keeps its branch links and explains unavailable actions",
   await page.getByRole("link", { name: /Forked to/ }).waitFor();
   assert.equal(page.url(), url(1) + "#at-2");
 });
+
+for (const phone of [false, true]) test("Message action toolbars never overlap adjacent messages on " + (phone ? "phone" : "desktop"), options, async t => {
+  const history = [
+    message(1, "user", "what policies do I need to add to the cloudflare api token?"),
+    message(2, "user", "please use the actual provider logos"),
+    message(3, "assistant", "First reply block."),
+    message(4, "assistant", "Second reply block."),
+    message(5, "user", "Final user prompt."),
+  ];
+  const { page, url, shot, errors } = await open(t, phone, new Map([[sid(1), history]]), [listed(sid(1), "Adjacent messages", history.length)], () => ({
+    revision: 0, entries: [],
+  }));
+  await page.goto(url(1));
+  await page.getByText("Final user prompt.", { exact: true }).waitFor();
+
+  const rows = page.locator(".transcript-column > .message");
+  const count = await rows.count();
+  assert.equal(count, 5);
+
+  for (let i = 0; i < count - 1; i++) {
+    const current = rows.nth(i);
+    const next = rows.nth(i + 1);
+    const footer = current.locator("> .message-actions");
+    assert.equal(await footer.count(), 1);
+    if (!phone) await current.hover();
+    else await footer.scrollIntoViewIfNeeded();
+
+    const geometry = await page.evaluate(([curEl, nextEl]) => {
+      const actions = curEl.querySelector(":scope > .message-actions");
+      const actionsRect = actions.getBoundingClientRect();
+      const nextRect = nextEl.getBoundingClientRect();
+      const controls = [...actions.querySelectorAll("button, time")].flatMap(node => {
+        const rect = node.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return [];
+        const midX = rect.left + rect.width / 2;
+        const bottomY = rect.bottom - Math.min(2, rect.height / 4);
+        const midY = rect.top + rect.height / 2;
+        const hitMid = document.elementFromPoint(midX, midY);
+        const hitBottom = document.elementFromPoint(midX, bottomY);
+        return [{
+          tag: node.tagName.toLowerCase(),
+          label: node.getAttribute("aria-label") || node.textContent?.trim() || "",
+          top: rect.top,
+          bottom: rect.bottom,
+          hitMidInside: node.contains(hitMid),
+          hitBottomInside: node.contains(hitBottom),
+          hitBottomClass: hitBottom?.className || "",
+        }];
+      });
+      return {
+        actionsBottom: actionsRect.bottom,
+        nextTop: nextRect.top,
+        gap: nextRect.top - actionsRect.bottom,
+        controls,
+      };
+    }, [await current.elementHandle(), await next.elementHandle()]);
+
+    if (i === 0) {
+      await shot("consecutive-user-actions");
+      if (!phone) assert.ok(geometry.controls.some(control => control.tag === "time"), "Hovered user message shows its timestamp without clipping");
+    }
+    assert.ok(geometry.controls.length >= 3, `Expected visible action buttons on row ${i}`);
+    assert.ok(geometry.gap >= 4, `Row ${i} toolbar overlaps row ${i + 1}: gap=${geometry.gap.toFixed(1)}px`);
+    for (const control of geometry.controls) {
+      assert.ok(control.bottom <= geometry.nextTop, `Control ${control.label} bottom (${control.bottom}) crosses next message top (${geometry.nextTop})`);
+      assert.equal(control.hitMidInside, true, `Control ${control.label} center is occluded by ${control.hitBottomClass}`);
+      assert.equal(control.hitBottomInside, true, `Control ${control.label} lower edge is occluded by ${control.hitBottomClass}`);
+    }
+  }
+  assert.deepEqual(errors, []);
+});

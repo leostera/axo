@@ -263,7 +263,8 @@ button:disabled { cursor: default; }
 
 .message { display: flex; flex-direction: column; gap: 10px; }
 .user-message { align-items: flex-end; }
-.user-message + .user-message { margin-top: calc(4px - var(--gap)); }
+/* Only stack consecutive user bubbles tightly when no toolbar or timestamp sits between them. */
+.user-message:not(:has(> :is(.message-actions, .message-time))) + .user-message { margin-top: calc(4px - var(--gap)); }
 .user-message:has(+ .user-message):not(:hover):not(:has(:focus-visible)) .message-time { display: none; }
 .user-bubble {
   max-width: min(calc(100% - 40px), 640px); padding: 11px 15px;
