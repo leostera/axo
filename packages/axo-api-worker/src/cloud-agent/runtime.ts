@@ -13,7 +13,6 @@ import { streamCloudCompletion, type CloudAssistantMessage, type CloudMessage } 
 import { CloudTranscripts, type CloudTranscriptDeps } from "./transcript";
 import { AUTO_MODEL, CloudRunRouter, CloudRoutesExhausted, cloudRouteChain, qualifiedProvider, selectedTarget, type CloudRoutingAccount, type CloudRouteTarget } from "./routing";
 
-export const CLOUD_MAX_TOOL_ROUNDS = 25;
 const MAX_QUEUED_PROMPTS = 32;
 const MAX_ACTIVE_SESSIONS = 16;
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
@@ -32,7 +31,7 @@ export class CloudAgentError extends Error {
 
 type PromptRow = { id: string; session_id: string; text: string; delivery: string; state: string; entry_id: string; created_at: number };
 type SessionRow = { session_id: string; header: string; instructions: string; active_prompt: string | null };
-type ActiveTurn = { controller: AbortController; prompts: Set<string>; entries: Set<string> };
+type ActiveTurn = { controller: AbortController; prompts: Set<string>; entries: Set<string>; startCursor: number | null };
 export type CloudAccount = CloudRoutingAccount & {
   cloudProviderRequest(request: CloudProviderRequest): Promise<CloudProviderResult>;
 };
@@ -52,6 +51,8 @@ export type CloudRuntimeDeps = {
   tools(sessionId: string, signal: AbortSignal): ReturnType<typeof createCloudTools>;
   context(sessionId: string, commandId?: string): Promise<SessionContext>;
   event(outcome: "started" | "completed" | "aborted" | "failed" | "recovered"): void;
+  /** Optional opt-in cap on tool rounds per turn; omitted/undefined means unbounded. */
+  maxToolRounds?: number;
 };
 
 /** One runtime per virtual HostDO; every session has its own durable queue and abort scope. */
@@ -61,7 +62,12 @@ export class CloudAgentRuntime {
   private readonly draining = new Set<string>();
   private readonly accepting = new Map<string, Promise<void>>();
   private readonly branches = new Map<string, { digest: string; promise: Promise<{ session: SessionSnapshot; keep: number }> }>();
+  private readonly maxToolRounds: number | undefined;
   constructor(private readonly deps: CloudRuntimeDeps) {
+    if (deps.maxToolRounds !== undefined && (!Number.isSafeInteger(deps.maxToolRounds) || deps.maxToolRounds < 1)) {
+      throw new RangeError("maxToolRounds must be a positive safe integer");
+    }
+    this.maxToolRounds = deps.maxToolRounds;
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_sessions (
       session_id TEXT PRIMARY KEY, header TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '', active_prompt TEXT)`);
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_prompts (
@@ -324,7 +330,7 @@ export class CloudAgentRuntime {
   private async drain(id: string): Promise<void> {
     let prompt: PromptRow | undefined;
     while ((prompt = this.nextPrompt(id))) {
-      const turn: ActiveTurn = { controller: new AbortController(), prompts: new Set(), entries: new Set() };
+      const turn: ActiveTurn = { controller: new AbortController(), prompts: new Set(), entries: new Set(), startCursor: null };
       this.turns.set(id, turn);
       this.deps.sql.exec("UPDATE cloud_sessions SET active_prompt=? WHERE session_id=?", prompt.id, id);
       this.deps.status(id, "working");
@@ -369,7 +375,7 @@ export class CloudAgentRuntime {
         // Ignore corrupt stored origin JSON; never block prompt delivery.
       }
     }
-    await this.transcripts.append(prompt.session_id, [
+    const written = await this.transcripts.append(prompt.session_id, [
       { type: "custom", customType: "axo.command", data: { commandId: prompt.id } },
       {
         id: prompt.entry_id,
@@ -378,6 +384,7 @@ export class CloudAgentRuntime {
         message: { role: "user", content: [{ type: "text", text: prompt.text }], timestamp: Date.now() },
       },
     ]);
+    if (turn.startCursor === null && written) turn.startCursor = written.to;
     const metadata = this.deps.metadata(prompt.session_id)!;
     this.deps.update(prompt.session_id, { ...metadata, lastMessageAt: Math.floor(Date.now() / 1000) });
     await this.deps.context(prompt.session_id, prompt.id);
@@ -407,7 +414,8 @@ export class CloudAgentRuntime {
       clearCloudProviderCooldown: target => this.deps.account.cloudProviderRequest({ op: "clearCooldowns", target }),
     };
     const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), routingAccount, () => this.providers(), signal, { pinned });
-    for (let round = 0; round < CLOUD_MAX_TOOL_ROUNDS; round++) {
+    const maxToolRounds = this.maxToolRounds;
+    for (let round = 0; maxToolRounds === undefined || round < maxToolRounds; round++) {
       signal.throwIfAborted();
       await this.injectSteering(id, turn, messages);
       const context = await this.deps.context(id);
@@ -450,7 +458,7 @@ export class CloudAgentRuntime {
         messages.push(result);
       }
     }
-    throw new CloudAgentError(`Reached the ${CLOUD_MAX_TOOL_ROUNDS}-round tool limit. Ask a follow-up to continue.`);
+    throw new CloudAgentError(`Reached the ${maxToolRounds}-round tool limit. Ask a follow-up to continue.`);
   }
   private async settleOpenTools(id: string) {
     const open = new Map<string, string>();
@@ -527,10 +535,23 @@ export class CloudAgentRuntime {
       }
     }
     if (!turn) return false;
-    const records = await this.transcripts.records(id);
-    const first = records.findIndex(record => record.id !== null && turn.entries.has(record.id));
-    const seen = first >= 0 && records.slice(first).some(record => record.id === request.seen || record.id === request.turnId);
-    if (!force && !seen && ![...ids].some(value => turn.prompts.has(value))) return false;
+    const direct = (request.turnId !== undefined && turn.entries.has(request.turnId))
+      || (request.seen !== undefined && turn.entries.has(request.seen))
+      || [...ids].some(value => turn.prompts.has(value));
+    if (!force && !direct) {
+      const records = await this.transcripts.records(id);
+      const start = turn.startCursor;
+      const turnRecords = start !== null
+        ? records.filter(record => record.cursor >= start)
+        : (() => {
+            const first = records.findIndex(record => record.id !== null && turn.entries.has(record.id));
+            return first >= 0 ? records.slice(first) : [];
+          })();
+      const seen = turnRecords.some(record =>
+        (request.seen !== undefined && record.id === request.seen)
+        || (request.turnId !== undefined && record.id === request.turnId));
+      if (!seen) return false;
+    }
     turn.controller.abort();
     return true;
   }

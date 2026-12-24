@@ -3,7 +3,7 @@ import { cloudProvidersSnapshotSchema, sessionMetadataSchema, type ClientRecord,
 import { CloudAgentRuntime, type CloudRuntimeDeps } from "../src/cloud-agent/runtime";
 import { sqlStorage } from "./sql-storage";
 
-export function cloudRuntimeFixture() {
+export function cloudRuntimeFixture(overrides: Partial<CloudRuntimeDeps> = {}) {
   const sql = sqlStorage();
   const accountId = crypto.randomUUID(), hostId = crypto.randomUUID();
   const records = new Map<string, ClientRecord[]>();
@@ -47,6 +47,7 @@ export function cloudRuntimeFixture() {
         records.set(params.sessionId, all);
       },
     },
+    ...overrides,
   };
   const runtime = new CloudAgentRuntime(deps);
   return { sql, runtime, deps, records, commits, events, background, hostId,

@@ -3,13 +3,13 @@ import test from "node:test";
 import { cloudProvidersSnapshotSchema, pi3Entry, pi3HeaderHash, pi3RecordHash, piRuntimeSchema, piModelSchema, type ClientRecord, type CloudProviderTarget } from "@axo/protocol";
 import { cloudRuntimeFixture } from "./cloud-runtime-fixture";
 import { cloudTargetKey, qualifiedProvider } from "../src/cloud-agent/routing";
-import { CloudAgentError } from "../src/cloud-agent/runtime";
+import { CloudAgentError, type CloudRuntimeDeps } from "../src/cloud-agent/runtime";
 import { CLOUD_PROVIDER_REQUIRED, CLOUD_PROVIDER_SETUP } from "../src/cloud-contracts/host";
 
 const primary: CloudProviderTarget = { provider: "xai", accountId: "00000000-0000-4000-8000-000000000001", model: "grok-test" };
 const backup: CloudProviderTarget = { ...primary, accountId: "00000000-0000-4000-8000-000000000002" };
-function fixture() {
-  const f = cloudRuntimeFixture();
+function fixture(overrides?: Partial<CloudRuntimeDeps>) {
+  const f = cloudRuntimeFixture(overrides);
   const snapshot = cloudProvidersSnapshotSchema.parse({ providers: [{ id: "xai", label: "xAI", connected: true,
     models: [{ id: primary.model, label: "Grok" }], supportsDeviceLogin: false, supportsOAuthCodeLogin: false, supportsApiKey: true,
     accounts: [primary, backup].map(target => ({ provider: target.provider, accountId: target.accountId, label: target.accountId,
@@ -567,4 +567,194 @@ test("forking a long compacted session to Axo Cloud preserves pi3 ref hashes acr
   const badAgent = await f.runtime.remote("axo.remote.session.fork", { ...forkParams, requestId: "00000000-0000-4000-8000-0000000000f2", agent: "claude-code" });
   assert.ok("error" in badAgent);
   assert.match(badAgent.error.message, /Pi-compatible cloud harness/);
+});
+
+test("cloud agents can exceed the old 25-round tool limit by default and complete cleanly", async t => {
+  const f = fixture();
+  const targetToolRounds = 40;
+  let providerCalls = 0;
+  let toolExecutions = 0;
+  let contextChecks = 0;
+  const origContext = f.deps.context;
+  f.deps.context = async (sessionId, commandId) => {
+    contextChecks++;
+    return origContext(sessionId, commandId);
+  };
+  f.deps.tools = async () => ({
+    definitions: [{ name: "side_effect", description: "Step", inputSchema: { type: "object" } }],
+    call: async () => `step-${++toolExecutions}`,
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    providerCalls++;
+    if (providerCalls <= targetToolRounds) {
+      return sse(tool(`call_${providerCalls}`, true) + done);
+    }
+    return sse(text(`Done after ${targetToolRounds} tool rounds`, true) + done);
+  });
+
+  const session = await f.runtime.create("Long Cloud Tool Run");
+  await f.runtime.prompt(session.sessionId, "Run 40 tool steps");
+  await f.flush();
+
+  assert.equal(toolExecutions, targetToolRounds);
+  assert.equal(providerCalls, targetToolRounds + 1);
+  assert.ok(contextChecks >= targetToolRounds + 2, "context/role guard still runs on delivery and every provider round");
+  const msgs = assistants(f, session.sessionId);
+  assert.equal(msgs.length, targetToolRounds + 1);
+  assert.equal(msgs.at(-1).stopReason, "stop");
+  assert.equal(msgs.at(-1).content[0].text, `Done after ${targetToolRounds} tool rounds`);
+  assert.deepEqual(f.events, ["started", "completed"]);
+  const toolResults = f.records.get(session.sessionId)!
+    .map(r => JSON.parse(r.line).message)
+    .filter(m => m?.role === "toolResult");
+  assert.equal(toolResults.length, targetToolRounds);
+  assert.equal(toolResults.at(-1).toolCallId, `call_${targetToolRounds}`);
+  assert.equal(toolResults.at(-1).content[0].text, `step-${targetToolRounds}`);
+});
+
+test("opt-in maxToolRounds still caps rounds when configured and rejects invalid values", async t => {
+  for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => fixture({ maxToolRounds: invalid }), RangeError);
+  }
+  const f = fixture({ maxToolRounds: 3 });
+  let providerCalls = 0;
+  let toolExecutions = 0;
+  f.deps.tools = async () => ({
+    definitions: [{ name: "side_effect", description: "Step", inputSchema: { type: "object" } }],
+    call: async () => `step-${++toolExecutions}`,
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    providerCalls++;
+    return sse(tool(`call_${providerCalls}`, true) + done);
+  });
+
+  const session = await f.runtime.create("Capped Cloud Run");
+  await f.runtime.prompt(session.sessionId, "Keep calling tools");
+  await f.flush();
+
+  assert.equal(providerCalls, 3);
+  assert.equal(toolExecutions, 3);
+  const last = assistants(f, session.sessionId).at(-1);
+  assert.equal(last.stopReason, "error");
+  assert.match(last.errorMessage, /Reached the 3-round tool limit/);
+  assert.deepEqual(f.events, ["started", "failed"]);
+});
+
+test("non-forced stop works on turns exceeding 512 records via turnId or seen while rejecting stale prior-turn ids", async t => {
+  const f = fixture();
+  const session = await f.runtime.create("Very Long Stop Test");
+
+  // Run an initial short turn to record a prior-turn entry ID.
+  let phase: "first" | "long" = "first";
+  let longRound = 0;
+  let reachedPause!: () => void;
+  const paused = new Promise<void>(resolve => { reachedPause = resolve; });
+  let releaseTool!: () => void;
+  const waitTool = new Promise<void>(resolve => { releaseTool = resolve; });
+
+  f.deps.tools = async () => ({
+    definitions: [{ name: "side_effect", description: "Step", inputSchema: { type: "object" } }],
+    call: async () => {
+      if (longRound === 270) {
+        reachedPause();
+        await waitTool;
+      }
+      return `ok-${longRound}`;
+    },
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    if (phase === "first") return sse(text("First reply", true) + done);
+    longRound++;
+    return sse(tool(`long_${longRound}`, true) + done);
+  });
+
+  await f.runtime.prompt(session.sessionId, "Turn 1");
+  await f.flush();
+  const firstTurnRecords = [...f.records.get(session.sessionId)!];
+  const staleTurnId = firstTurnRecords.find(r => JSON.parse(r.line).message?.role === "user")!.id!;
+  const staleSeenId = firstTurnRecords.at(-1)!.id!;
+
+  // Start Turn 2 which appends >540 records (scrolling Turn 2's prompt entry past the 512-record tail window).
+  phase = "long";
+  await f.runtime.prompt(session.sessionId, "Turn 2 long run");
+  await paused;
+
+  const all = f.records.get(session.sessionId)!;
+  assert.ok(all.length > 540, `expected >540 records, got ${all.length}`);
+  const activeUserEntry = all.find(r => JSON.parse(r.line).message?.content?.[0]?.text === "Turn 2 long run")!.id!;
+  const latestSeen = all.at(-1)!.id!;
+
+  // Stale IDs from Turn 1 must NOT stop Turn 2.
+  assert.equal(await f.runtime.stop(session.sessionId, { turnId: staleTurnId }), false);
+  assert.equal(await f.runtime.stop(session.sessionId, { seen: staleSeenId }), false);
+  assert.equal(await f.runtime.stop(session.sessionId, {}), false);
+
+  // Stopping via latest seen record ID succeeds even though activeUserEntry is >512 records ago.
+  assert.equal(await f.runtime.stop(session.sessionId, { seen: latestSeen }), true);
+  releaseTool();
+  await f.flush();
+  assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "aborted");
+
+  // Also verify stopping via turnId alone succeeds past the 512-record tail window.
+  longRound = 0;
+  let reachedPause2!: () => void;
+  const paused2 = new Promise<void>(resolve => { reachedPause2 = resolve; });
+  let releaseTool2!: () => void;
+  const waitTool2 = new Promise<void>(resolve => { releaseTool2 = resolve; });
+  f.deps.tools = async () => ({
+    definitions: [{ name: "side_effect", description: "Step", inputSchema: { type: "object" } }],
+    call: async () => {
+      if (longRound === 270) {
+        reachedPause2();
+        await waitTool2;
+      }
+      return `ok2-${longRound}`;
+    },
+  });
+  await f.runtime.prompt(session.sessionId, "Turn 3 long run");
+  await paused2;
+  const turn3UserEntry = f.records.get(session.sessionId)!
+    .find(r => JSON.parse(r.line).message?.content?.[0]?.text === "Turn 3 long run")!.id!;
+  assert.notEqual(turn3UserEntry, activeUserEntry);
+  assert.equal(await f.runtime.stop(session.sessionId, { turnId: turn3UserEntry }), true);
+  releaseTool2();
+  await f.flush();
+  assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "aborted");
+});
+
+test("steering injected during a long (>25-round) tool loop is delivered and completes without hitting a round cap", async t => {
+  const f = fixture();
+  const session = await f.runtime.create("Steered Long Run");
+  let round = 0;
+  let steered = false;
+  const sentBodies: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+
+  f.deps.tools = async () => ({
+    definitions: [{ name: "side_effect", description: "Step", inputSchema: { type: "object" } }],
+    call: async () => {
+      if (round === 28 && !steered) {
+        steered = true;
+        await f.runtime.prompt(session.sessionId, "Also include final summary", crypto.randomUUID(), "steer");
+      }
+      return `tool-${round}`;
+    },
+  });
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    sentBodies.push(JSON.parse(String(init.body)));
+    round++;
+    if (round <= 30) {
+      return sse(tool(`steered_${round}`, true) + done);
+    }
+    return sse(text("Finished with steered summary", true) + done);
+  });
+
+  await f.runtime.prompt(session.sessionId, "Start long work");
+  await f.flush();
+
+  assert.equal(steered, true);
+  assert.equal(round, 31);
+  // Round 29's request body must contain the steered user prompt injected after round 28's tool call.
+  assert.ok(sentBodies[28]!.messages.some(m => m.role === "user" && m.content === "Also include final summary"));
+  assert.equal(assistants(f, session.sessionId).at(-1).stopReason, "stop");
+  assert.equal(assistants(f, session.sessionId).at(-1).content[0].text, "Finished with steered summary");
 });

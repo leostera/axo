@@ -18,8 +18,8 @@ export class CloudTranscripts {
   private readonly writing = new Map<string, Promise<unknown>>();
   constructor(private readonly deps: CloudTranscriptDeps) {}
 
-  append(sessionId: string, entries: Array<Record<string, unknown>>): Promise<void> {
-    if (!entries.length) return this.writing.get(sessionId)?.then(() => undefined, () => undefined) ?? Promise.resolve();
+  append(sessionId: string, entries: Array<Record<string, unknown>>): Promise<{ from: number; to: number } | null> {
+    if (!entries.length) return this.writing.get(sessionId)?.then(() => null, () => null) ?? Promise.resolve(null);
     const previous = this.writing.get(sessionId) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
       const state: { hashes: Map<string, string>; hydrated: boolean; parentId: string | null; knownCount: number } = {
@@ -28,8 +28,14 @@ export class CloudTranscripts {
         parentId: null,
         knownCount: -1,
       };
-      for (let start = 0; start < entries.length; start += 64)
-        await this.write(sessionId, entries.slice(start, start + 64), state);
+      let from: number | null = null;
+      let to: number | null = null;
+      for (let start = 0; start < entries.length; start += 64) {
+        const range = await this.write(sessionId, entries.slice(start, start + 64), state);
+        if (from === null) from = range.from;
+        to = range.to;
+      }
+      return from !== null && to !== null ? { from, to } : null;
     });
     this.writing.set(sessionId, next);
     void next.finally(() => { if (this.writing.get(sessionId) === next) this.writing.delete(sessionId); }).catch(() => {});
@@ -40,7 +46,7 @@ export class CloudTranscripts {
     sessionId: string,
     entries: Array<Record<string, unknown>>,
     state: { hashes: Map<string, string>; hydrated: boolean; parentId: string | null; knownCount: number },
-  ): Promise<void> {
+  ): Promise<{ from: number; to: number }> {
     const binding = this.deps.binding(sessionId);
     const store = this.deps.store(sessionId);
     const head = await store.head(binding);
@@ -76,9 +82,11 @@ export class CloudTranscripts {
       parentId = parsed.id;
       if (parsed.id) state.hashes.set(parsed.id, hash);
     }
-    await this.deps.commit({ sessionId, epoch: head?.epoch ?? 1, from: count + 1, header, records });
+    const from = count + 1;
+    await this.deps.commit({ sessionId, epoch: head?.epoch ?? 1, from, header, records });
     state.parentId = parentId;
     state.knownCount = count + records.length;
+    return { from, to: state.knownCount };
   }
 
   private needsHistoryHashes(entries: Array<Record<string, unknown>>, hashes: Map<string, string>): boolean {
