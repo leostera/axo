@@ -401,7 +401,12 @@ export class CloudAgentRuntime {
     const selected = pi.model!;
     const providerSnapshot = await this.providers();
     const pinned = !(selected.provider === AUTO_MODEL.provider && selected.id === AUTO_MODEL.id);
-    const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), this.deps.account, () => this.providers(), signal, { pinned });
+    const routingAccount: CloudRoutingAccount = {
+      resolveCloudProvider: (provider, accountId) => this.deps.account.resolveCloudProvider(provider, accountId),
+      recordCloudProviderCooldown: (target, failure) => this.deps.account.recordCloudProviderCooldown(target, failure),
+      clearCloudProviderCooldown: target => this.deps.account.cloudProviderRequest({ op: "clearCooldowns", target }),
+    };
+    const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), routingAccount, () => this.providers(), signal, { pinned });
     for (let round = 0; round < CLOUD_MAX_TOOL_ROUNDS; round++) {
       signal.throwIfAborted();
       await this.injectSteering(id, turn, messages);

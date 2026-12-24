@@ -46,11 +46,11 @@ export function targetUnavailable(
   snapshot: CloudProvidersSnapshot,
   target: CloudRouteTarget,
   now = Date.now(),
-  options: { allowEmptyCatalog?: boolean } = {},
+  options: { allowEmptyCatalog?: boolean; ignoreCooldown?: boolean } = {},
 ): string | null {
   const account = snapshot.providers.find(p => p.id === target.provider)?.accounts.find(a => a.accountId === target.accountId);
   if (!account?.connected) return "account disconnected or missing";
-  if (snapshot.cooldowns.some(c => c.targetKey === cloudTargetKey(target) && c.expiresAt > now)) return "cooldown active";
+  if (!options.ignoreCooldown && snapshot.cooldowns.some(c => c.targetKey === cloudTargetKey(target) && c.expiresAt > now)) return "cooldown active";
   if (!account.models.some(model => model.id === target.model)) {
     if (options.allowEmptyCatalog && account.models.length === 0) return null;
     return "model unavailable";
@@ -75,6 +75,7 @@ export class CloudRoutesExhausted extends Error {
 export type CloudRoutingAccount = {
   resolveCloudProvider(provider?: CloudProviderId, accountId?: string): Promise<ResolvedCloudProvider | null>;
   recordCloudProviderCooldown(target: CloudRouteTarget, failure: CloudRouteFailure): Promise<unknown>;
+  clearCloudProviderCooldown?(target: CloudRouteTarget): Promise<unknown>;
 };
 
 /** A run advances monotonically after failures. Success stays sticky across tool follow-ups. */
@@ -97,13 +98,18 @@ export class CloudRunRouter {
       const target = this.targets[this.index]!;
       // A successful route owns the tool loop: sibling runs' cooldowns or transient
       // catalog failures must not move it. Credentials/disconnection are still resolved fresh.
+      let bypassedCooldown = false;
       if (!this.sticky) {
         const snapshot = await this.snapshot();
         this.signal.throwIfAborted();
-        // When a user explicitly pinned this target and its catalog transiently failed empty,
-        // still attempt the connected account instead of hard-failing before dispatch.
-        const unavailable = targetUnavailable(snapshot, target, Date.now(), {
-          allowEmptyCatalog: Boolean(this.options.pinned) && this.index === 0,
+        // Cooldowns are a circuit-breaker for Auto/fallback chains. When a user explicitly
+        // pinned this model, always honor their direct choice (and clear stale cooldown on recovery).
+        const explicitPrimary = Boolean(this.options.pinned) && this.index === 0;
+        const now = Date.now();
+        bypassedCooldown = explicitPrimary && snapshot.cooldowns.some(c => c.targetKey === cloudTargetKey(target) && c.expiresAt > now);
+        const unavailable = targetUnavailable(snapshot, target, now, {
+          allowEmptyCatalog: explicitPrimary,
+          ignoreCooldown: explicitPrimary,
         });
         if (unavailable) { this.skip(target, unavailable); continue; }
       }
@@ -124,6 +130,9 @@ export class CloudRunRouter {
           // A provider-local abort without user cancellation is still a provider failure.
           if (message.stopReason !== "error" && message.stopReason !== "aborted") {
             this.sticky = true;
+            if (bypassedCooldown && this.account.clearCloudProviderCooldown) {
+              await this.account.clearCloudProviderCooldown(target).catch(() => {});
+            }
             return { ...message, provider: target.provider, accountId: target.accountId, model: target.model };
           }
           failure = safeCloudFailure(message);

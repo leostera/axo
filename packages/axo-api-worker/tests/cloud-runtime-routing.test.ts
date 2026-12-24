@@ -424,3 +424,48 @@ test("Cloudflare AI Gateway session e2e: streams compat reasoning + tool loop an
   assert.equal(snapshot.cooldowns.length, 1);
   assert.equal(snapshot.cooldowns[0]!.statusCode, 403);
 });
+
+test("cooldowns skip Auto routes but explicitly pinned models bypass cooldown and clear it on recovery", async t => {
+  const f = fixture();
+  const clearCalls: unknown[] = [];
+  f.deps.account.cloudProviderRequest = async request => {
+    if (request && typeof request === "object" && "op" in request && request.op === "clearCooldowns" && "target" in request && request.target) {
+      clearCalls.push(request.target);
+      const key = cloudTargetKey(request.target as CloudProviderTarget);
+      f.snapshot.cooldowns = f.snapshot.cooldowns.filter(c => c.targetKey !== key);
+    }
+    return structuredClone(f.snapshot);
+  };
+  // Put primary on cooldown.
+  f.snapshot.cooldowns.push({
+    targetKey: cloudTargetKey(primary),
+    reason: "provider HTTP 403",
+    statusCode: 403,
+    failedAt: Date.now(),
+    expiresAt: Date.now() + 600_000,
+  });
+
+  const dispatched: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const auth = new Headers(init.headers).get("authorization")!;
+    dispatched.push(auth);
+    return sse(text(`reply from ${auth}`, true) + done);
+  });
+
+  // 1. Auto mode respects the cooldown and routes straight to backup.
+  const autoSession = await f.runtime.create("Auto Cooldown");
+  await f.runtime.prompt(autoSession.sessionId, "Auto prompt");
+  await f.flush();
+  assert.deepEqual(dispatched, [`Bearer ${backup.accountId}`]);
+  assert.equal(f.snapshot.cooldowns.length, 1, "Auto failover leaves primary cooled");
+
+  // 2. Explicitly pinned model bypasses cooldown, succeeds, and clears the stale cooldown.
+  f.snapshot.defaultSelection = { mode: "pinned", ...primary };
+  const pinnedSession = await f.runtime.create("Pinned Retry");
+  await f.runtime.prompt(pinnedSession.sessionId, "Direct retry");
+  await f.flush();
+  assert.deepEqual(dispatched, [`Bearer ${backup.accountId}`, `Bearer ${primary.accountId}`]);
+  assert.equal(assistants(f, pinnedSession.sessionId).at(-1).stopReason, "stop");
+  assert.equal(clearCalls.length, 1);
+  assert.deepEqual(f.snapshot.cooldowns, [], "successful pinned recovery clears stale cooldown");
+});
