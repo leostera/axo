@@ -84,6 +84,8 @@ struct WorkbenchView: View {
   @State private var voice = Dictation.makeVoicePrompt()
   /// Downloads the pictures tools came back with that are kept in the account's assets.
   private let assetLoader: AssetLoader
+  /// Fetches remote MCP App `ui://` resources from the account's Worker.
+  private let widgetResourceLoader: WidgetResourceLoader
 
   init(environment: AppEnvironment) {
     self.environment = environment
@@ -93,6 +95,9 @@ struct WorkbenchView: View {
     #if DEBUG && targetEnvironment(simulator)
       if PreviewFixture.requested {
         assetLoader = AssetLoader { _ in PreviewFixture.picture }
+        widgetResourceLoader = WidgetResourceLoader { uri, _ in
+          LoadedWidgetResource(html: "<p>Preview MCP App: \(uri)</p>")
+        }
         pairingIssuer = PreviewPairing()
         activity = PreviewActivity()
         _mcpfs = State(initialValue: McpfsModel(service: PreviewMcpfs()))
@@ -120,6 +125,7 @@ struct WorkbenchView: View {
     // Photos and files go to the account's assets before the message that carries them (RFD0030).
     let assets = AssetsClient(endpoint: endpoint, tokens: account.tokens)
     assetLoader = AssetLoader { hex in try await assets.download(hex: hex) }
+    widgetResourceLoader = WidgetResourceLoader.live(endpoint: endpoint, tokens: account.tokens)
     _workbench = State(initialValue: PhoneWorkbench(
       hosts: HostsModel(profile: client), feed: feed, account: account,
       draftStore: account.accountID.map { DraftTextStore(url: DraftTextStore.location(accountID: $0)) },
@@ -191,6 +197,7 @@ struct WorkbenchView: View {
     }
     .background(ChatColors.background.ignoresSafeArea())
     .environment(\.assetLoader, assetLoader)
+    .environment(\.widgetResourceLoader, widgetResourceLoader)
     .environment(\.openProjectDirectory, { directory = .project($0) })
     .environment(\.openProjectUsage, { directory = .usage($0) })
     .environment(\.sessionAction, { action = $0 })

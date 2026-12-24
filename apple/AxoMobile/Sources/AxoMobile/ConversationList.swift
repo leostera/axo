@@ -39,6 +39,7 @@ struct ConversationList: UIViewRepresentable {
   let sidewaysScrolling: SidewaysScrolling
   let tint: Color
   let assetLoader: AssetLoader?
+  let widgetResourceLoader: WidgetResourceLoader?
 
   func makeCoordinator() -> Coordinator { Coordinator(scroll: scroll) }
 
@@ -55,7 +56,9 @@ struct ConversationList: UIViewRepresentable {
 
   private func update(_ view: ConversationCollectionView, context: Context) {
     let coordinator = context.coordinator
-    coordinator.environment = .init(sidewaysScrolling: sidewaysScrolling, tint: tint, assetLoader: assetLoader)
+    coordinator.environment = .init(
+      sidewaysScrolling: sidewaysScrolling, tint: tint,
+      assetLoader: assetLoader, widgetResourceLoader: widgetResourceLoader)
     coordinator.show(content)
   }
 
@@ -77,6 +80,7 @@ struct ConversationList: UIViewRepresentable {
     var sidewaysScrolling: SidewaysScrolling
     var tint: Color
     var assetLoader: AssetLoader?
+    var widgetResourceLoader: WidgetResourceLoader?
   }
 
   @MainActor
@@ -162,6 +166,7 @@ struct ConversationList: UIViewRepresentable {
         .environment(environment?.sidewaysScrolling ?? SidewaysScrolling())
         .tint(environment?.tint)
         .environment(\.assetLoader, environment?.assetLoader)
+        .environment(\.widgetResourceLoader, environment?.widgetResourceLoader)
     }
 
     /// The chat on screen, or what the list shows of it, changed.

@@ -7,6 +7,7 @@ import SwiftUI
 /// their own content. Keep the action closures here rather than recreating them in the parent.
 struct ConversationTranscript: View {
   @Environment(\.assetLoader) private var assetLoader
+  @Environment(\.widgetResourceLoader) private var widgetResourceLoader
   let feed: ConversationFeed
   let chat: Chat?
   let phone: PhoneWorkbench
@@ -24,7 +25,8 @@ struct ConversationTranscript: View {
       content: .init(
         feed: feed, chat: chat, phone: phone, workbench: workbench, session: session, canSend: canSend,
         actions: actions, pull: pull, loadOlder: loadOlder, refresh: refresh),
-      scroll: scroll, sidewaysScrolling: sidewaysScrolling, tint: tint, assetLoader: assetLoader
+      scroll: scroll, sidewaysScrolling: sidewaysScrolling, tint: tint,
+      assetLoader: assetLoader, widgetResourceLoader: widgetResourceLoader
     )
   }
 

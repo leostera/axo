@@ -507,4 +507,96 @@ final class ChatTranscriptTests: XCTestCase {
       "This model is unavailable or deprecated on the selected provider. Choose another model.",
     ])
   }
+
+  func testCloudWidgetToolResultWithUIURIRendersAsWidgetPage() throws {
+    let hex = String(repeating: "ab", count: 32)
+    let uploadPayload = #"{"status":"exists","uri":"axo://assets/\#(hex)","uiUri":"ui://axo/widget/\#(hex)","assetRef":"sha256:\#(hex)","asset":{"asset":"sha256:\#(hex)","name":"constellation.html","size":512,"mimeType":"text/html","version":1}}"#
+    let encodedPayload = String(decoding: try JSONEncoder().encode(uploadPayload), as: UTF8.self)
+    var transcript = ChatTranscript()
+    transcript.append([
+      record(1, #"{"role":"assistant","content":[{"type":"toolCall","id":"w1","name":"files_upload_prepare","arguments":{"sha256":"\#(hex)","size":512,"name":"constellation.html","mimeType":"text/html"}}]}"#),
+      record(2, #"{"role":"toolResult","toolCallId":"w1","toolName":"files_upload_prepare","content":[{"type":"text","text":\#(encodedPayload)}]}"#),
+    ])
+    let tool = try XCTUnwrap(transcript.messages.first?.tool)
+    XCTAssertNotNil(tool.page, "Cloud toolResult with ui://axo/widget/<sha> must resolve to an AgentPage instead of raw JSON")
+    XCTAssertEqual(tool.page?.hex, hex)
+    XCTAssertEqual(tool.page?.title, "constellation.html")
+    XCTAssertEqual(tool.page?.byteCount, 512)
+    XCTAssertEqual(tool.resultPayload?["structuredContent"]?["uiUri"]?.stringValue, "ui://axo/widget/\(hex)")
+  }
+
+  @MainActor
+  func testMcpfsAndLegacyAndInlineWidgetToolResultsResolveAndStayUngrouped() throws {
+    let hex = String(repeating: "ef", count: 32)
+    let mcpfsOutput = #"{"content":[{"type":"text","text":"Revenue $42k"}],"structuredContent":{"revenue":42000},"_meta":{"ui":{"resourceUri":"ui://stripe/revenue-chart","csp":{"connectDomains":["https://api.stripe.com"]},"prefersBorder":true}}}"#
+    let encodedMcpfs = String(decoding: try JSONEncoder().encode(mcpfsOutput), as: UTF8.self)
+    var transcript = ChatTranscript()
+    transcript.append([
+      record(1, #"{"role":"assistant","content":[{"type":"toolCall","id":"b1","name":"bash","arguments":{"command":"echo hi"}},{"type":"toolCall","id":"m1","name":"mcpfs_call","arguments":{"server":"stripe","tool":"get_revenue","arguments":{"period":"Q4"}}},{"type":"toolCall","id":"l1","name":"webview","arguments":{"title":"Stars"}}]}"#),
+      record(2, #"{"role":"toolResult","toolCallId":"b1","toolName":"bash","content":[{"type":"text","text":"hi"}]}"#),
+      record(3, #"{"role":"toolResult","toolCallId":"m1","toolName":"mcpfs_call","content":[{"type":"text","text":\#(encodedMcpfs)}]}"#),
+      record(4, #"{"role":"toolResult","toolCallId":"l1","toolName":"webview","content":[{"type":"text","text":"Shown"}],"details":{"webview":1,"asset":"sha256:\#(hex)","title":"Stars","alt":"Star count","height":240,"size":128}}"#),
+    ])
+
+    let mcpfsTool = try XCTUnwrap(transcript.messages[1].tool)
+    XCTAssertEqual(mcpfsTool.page?.source, .uiResource(uri: "ui://stripe/revenue-chart", server: "stripe"))
+    XCTAssertEqual(mcpfsTool.page?.csp?.connectDomains, ["https://api.stripe.com"])
+    XCTAssertEqual(mcpfsTool.page?.prefersBorder, true)
+    XCTAssertEqual(mcpfsTool.widgetToolContext.effectiveArguments?["period"]?.stringValue, "Q4")
+    XCTAssertEqual(mcpfsTool.widgetToolContext.result?["structuredContent"]?["revenue"]?.numberValue, 42000)
+
+    let legacyTool = try XCTUnwrap(transcript.messages[2].tool)
+    XCTAssertEqual(legacyTool.page?.hex, hex)
+    XCTAssertEqual(legacyTool.page?.title, "Stars")
+    XCTAssertEqual(legacyTool.page?.byteCount, 128)
+
+    // Completed widget tools must NOT be collapsed into adjacent tool groups.
+    let feed = ConversationFeed()
+    feed.update(transcript: transcript, pending: [])
+    XCTAssertEqual(feed.visibleItems.count, 3)
+    XCTAssertNil(feed.visibleItems[1].group)
+    XCTAssertNil(feed.visibleItems[2].group)
+  }
+
+  func testOlderPageBackfillsMcpfsServerWhenResultArrivedBeforeCall() throws {
+    let mcpfsOutput = #"{"content":[{"type":"text","text":"ok"}],"_meta":{"ui":{"resourceUri":"ui://linear/issue/1"}}}"#
+    let encodedMcpfs = String(decoding: try JSONEncoder().encode(mcpfsOutput), as: UTF8.self)
+    var newer = ChatTranscript(records: [
+      record(2, #"{"role":"toolResult","toolCallId":"m2","toolName":"mcpfs_call","content":[{"type":"text","text":\#(encodedMcpfs)}]}"#),
+    ])
+    let older = ChatTranscript(records: [
+      record(1, #"{"role":"assistant","content":[{"type":"toolCall","id":"m2","name":"mcpfs_call","arguments":{"server":"linear","tool":"get_issue","arguments":{"id":"ENG-1"}}}]}"#),
+    ])
+    newer.prepend(older: older)
+    let tool = try XCTUnwrap(newer.messages.first?.tool)
+    XCTAssertEqual(tool.page?.source, .uiResource(uri: "ui://linear/issue/1", server: "linear"))
+    XCTAssertEqual(tool.page?.title, "Linear · Get issue")
+  }
+
+  func testWidgetCreateToolResultResolvesWithAndWithoutLegacyDetails() throws {
+    let hex = String(repeating: "12", count: 32)
+    let structured = #"""
+    {"webview":1,"asset":"sha256:\#(hex)","sha256":"\#(hex)","title":"Constellation","alt":"Star chart","height":260,"size":512,"mimeType":"text/html","uri":"axo://assets/\#(hex)","uiUri":"ui://axo/widget/\#(hex)","url":"https://axo.leostera.dev/w/\#(hex)","fetchUrl":"https://axo.leostera.dev/api/v1/account/assets/\#(hex)","public":true}
+    """#
+    let callToolResult = #"""
+    {"content":[{"type":"text","text":"Shown \"Constellation\": https://axo.leostera.dev/w/\#(hex)"},{"type":"resource_link","uri":"ui://axo/widget/\#(hex)","name":"constellation.html","title":"Constellation","description":"Star chart","mimeType":"text/html;profile=mcp-app"}],"structuredContent":\#(structured),"_meta":{"ui":{"resourceUri":"ui://axo/widget/\#(hex)"}}}
+    """#
+    let encodedCallToolResult = String(decoding: try JSONEncoder().encode(callToolResult), as: UTF8.self)
+    var transcript = ChatTranscript()
+    transcript.append([
+      record(1, #"{"role":"assistant","content":[{"type":"toolCall","id":"wc1","name":"widget_create","arguments":{"html":"<p>hi</p>","title":"Constellation"}},{"type":"toolCall","id":"wc2","name":"widget_create","arguments":{"html":"<p>hi</p>","title":"Constellation"}}]}"#),
+      // Cloud path with `details.webview` persisted alongside JSON text
+      record(2, #"{"role":"toolResult","toolCallId":"wc1","toolName":"widget_create","content":[{"type":"text","text":\#(encodedCallToolResult)}],"details":{"webview":1,"asset":"sha256:\#(hex)","title":"Constellation","alt":"Star chart","height":260,"size":512}}"#),
+      // Non-Cloud / mcpfs path without `details` (uses structuredContent + resource_link + _meta)
+      record(3, #"{"role":"toolResult","toolCallId":"wc2","toolName":"widget_create","content":[{"type":"text","text":\#(encodedCallToolResult)}]}"#),
+    ])
+    for index in [0, 1] {
+      let tool = try XCTUnwrap(transcript.messages[index].tool)
+      XCTAssertEqual(tool.page?.hex, hex)
+      XCTAssertEqual(tool.page?.title, "Constellation")
+      XCTAssertEqual(tool.page?.height, 260)
+      XCTAssertEqual(tool.page?.byteCount, 512)
+      XCTAssertEqual(tool.page?.openURL?.path, "/w/\(hex)")
+    }
+  }
 }

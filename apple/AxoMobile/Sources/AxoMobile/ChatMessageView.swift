@@ -125,7 +125,7 @@ struct ChatMessageView: View {
       }
     case .tool:
       if let page = message.tool?.page, message.tool?.status == .completed {
-        WidgetBlock(page: page).id(page.hex)
+        WidgetBlock(page: page, tool: message.tool).id("\(message.id):\(page.id)")
       } else if let tool = message.tool { ToolTranscriptView(tool: tool, piIsWorking: piIsWorking, group: group, opened: toolOpened) }
     }
   }
@@ -1039,8 +1039,95 @@ struct AssetLoader: Sendable {
   let load: @Sendable (_ hex: String) async throws -> Data
 }
 
+/// Fetches a remote MCP App `ui://` resource's HTML + CSP metadata from the account's Worker.
+struct WidgetResourceLoader: Sendable {
+  private static let sharedSession = RelayCredentials.makeURLSession()
+
+  let load: @Sendable (_ uri: String, _ server: String?) async throws -> LoadedWidgetResource
+
+  static func live(endpoint: RelayEndpoint, tokens: any SessionTokenProvider) -> WidgetResourceLoader {
+    let session = sharedSession
+    return WidgetResourceLoader { uri, server in
+      guard AgentPage.isValidUIURI(uri) else {
+        throw AxoClientError.invalidResponse("invalid MCP App URI")
+      }
+      let maxResponseBytes = AgentPage.maxByteCount + 65_536
+
+      // Helper: authenticated owner-only upstream mcpfs proxy `GET /api/v1/account/mcpfs/resources/read?uri=...`.
+      @Sendable func fetchViaMcpfsRead() async throws -> LoadedWidgetResource? {
+        guard var components = URLComponents(
+          url: endpoint.mcpfsURL("/resources/read"),
+          resolvingAgainstBaseURL: false
+        ) else { return nil }
+        // Encode `+`, `&`, `=` explicitly so WHATWG `URLSearchParams` never decodes `+` as space.
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=?")
+        guard let encodedURI = uri.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        components.percentEncodedQuery = "uri=\(encodedURI)"
+        guard let url = components.url else { return nil }
+        var getRequest = URLRequest(url: url)
+        getRequest.httpMethod = "GET"
+        getRequest.timeoutInterval = 30
+        getRequest.setValue("application/json, text/html", forHTTPHeaderField: "Accept")
+        getRequest = try await RelayCredentials.authorize(getRequest, with: tokens)
+        let (data, http) = try await session.load(getRequest, maximumBytes: maxResponseBytes)
+        guard (200..<300).contains(http.statusCode) else { return nil }
+        return LoadedWidgetResource.parseHTTPResourceResponse(
+          data,
+          contentType: http.value(forHTTPHeaderField: "Content-Type")
+        )
+      }
+
+      // Helper: standard account MCP `resources/read` (`POST /mcp`).
+      @Sendable func fetchViaAccountMCP() async throws -> LoadedWidgetResource? {
+        var mcpRequest = URLRequest(url: endpoint.webURL("/mcp"))
+        mcpRequest.httpMethod = "POST"
+        mcpRequest.timeoutInterval = 30
+        mcpRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mcpRequest.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        var params: [String: JSONValue] = ["uri": .string(uri)]
+        if let server, !server.isEmpty { params["server"] = .string(server) }
+        mcpRequest.httpBody = try JSONEncoder().encode(JSONValue.object([
+          "jsonrpc": .string("2.0"),
+          "id": .number(1),
+          "method": .string("resources/read"),
+          "params": .object(params),
+        ]))
+        mcpRequest = try await RelayCredentials.authorize(mcpRequest, with: tokens)
+        let (data, http) = try await session.load(mcpRequest, maximumBytes: maxResponseBytes)
+        guard (200..<300).contains(http.statusCode) else { return nil }
+        return LoadedWidgetResource.parseMcpReadResponse(data)
+      }
+
+      // For upstream `mcpfs` servers, prefer the dedicated `/api/v1/account/mcpfs/resources/read` proxy first;
+      // otherwise try account `/mcp` `resources/read` first and fall back to the other endpoint.
+      let preferMcpfs = !(server?.isEmpty ?? true)
+      let loaders: [@Sendable () async throws -> LoadedWidgetResource?] = preferMcpfs
+        ? [fetchViaMcpfsRead, fetchViaAccountMCP]
+        : [fetchViaAccountMCP, fetchViaMcpfsRead]
+
+      for attempt in loaders {
+        do {
+          if let resource = try await attempt() {
+            return resource
+          }
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+          throw CancellationError()
+        } catch {
+          // Try fallback endpoint.
+        }
+      }
+
+      throw AxoClientError.invalidResponse("unable to load MCP App resource")
+    }
+  }
+}
+
 extension EnvironmentValues {
   @Entry var assetLoader: AssetLoader?
+  @Entry var widgetResourceLoader: WidgetResourceLoader?
 }
 
 /// A picture decoded at the size it is shown, away from the main actor: a photo in a message is

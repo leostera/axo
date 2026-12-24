@@ -36,6 +36,15 @@ public struct ToolActivity: Equatable, Sendable {
   public fileprivate(set) var images: [ChatImage] = []
   /// An interactive page this tool stored. The app draws it instead of the tool card.
   public fileprivate(set) var page: AgentPage?
+  /// Raw arguments kept only while pending or when `page != nil` so MCP Apps receive `ui/notifications/tool-input`.
+  public fileprivate(set) var rawArguments: JSONValue?
+  /// Standard MCP CallToolResult payload kept only when `page != nil` so MCP Apps receive `ui/notifications/tool-result`.
+  public fileprivate(set) var resultPayload: JSONValue?
+
+  /// Context passed into an MCP App's `WidgetBridge` after `ui/notifications/initialized`.
+  public var widgetToolContext: WidgetToolContext {
+    WidgetToolContext(toolName: name, arguments: rawArguments, result: resultPayload)
+  }
 
   static func kind(of name: String) -> Kind {
     switch name {
@@ -52,7 +61,14 @@ public struct ToolActivity: Equatable, Sendable {
     output = result.output
     outputTruncated = result.truncated
     images = result.images
-    page = result.page
+    if let resolved = result.page {
+      page = resolved.withFallbackContext(toolName: name, arguments: rawArguments)
+      resultPayload = result.resultPayload
+    } else {
+      page = nil
+      rawArguments = nil
+      resultPayload = nil
+    }
   }
 }
 
@@ -135,6 +151,7 @@ private struct ToolResult: Equatable, Sendable {
   var truncated = false
   var images: [ChatImage] = []
   var page: AgentPage?
+  var resultPayload: JSONValue?
 }
 
 /// A picture in a message, as Pi recorded it, or one kept in the account's assets (RFD0030).
@@ -634,15 +651,23 @@ public struct ChatTranscript: Equatable, Sendable {
       if case .asset(let hex) = image.source, !seenAssets.insert(hex).inserted { continue }
       images.append(ChatImage(id: images.count, source: image.source, mimeType: image.mimeType))
     }
+    let matchingIndex = messages.firstIndex(where: { $0.tool?.callID == callID })
+    let matchingTool = matchingIndex.flatMap { messages[$0].tool }
+    let page = status == .failed ? nil : AgentPage.resolve(
+      toolResult: message,
+      toolName: matchingTool?.name ?? message["toolName"]?.stringValue,
+      toolArguments: matchingTool?.rawArguments
+    )
     let result = ToolResult(
       status: status, output: output,
       truncated: message["truncated"]?.boolValue == true,
       images: images,
-      page: AgentPage.parse(message["details"]))
+      page: page,
+      resultPayload: page != nil ? AgentPage.toolResultPayload(from: message) : nil)
     results[callID] = result
     toolOutput[callID] = nil
     activeTurnTools.remove(callID)
-    if let index = messages.firstIndex(where: { $0.tool?.callID == callID }) {
+    if let index = matchingIndex {
       messages[index].tool?.fill(result)
     }
   }
@@ -774,7 +799,8 @@ public struct ChatTranscript: Equatable, Sendable {
       subtitle: kind == .shell ? nil : subtitle,
       command: kind == .shell ? arguments?["command"]?.stringValue : nil,
       status: .running, output: "",
-      input: ToolInput(name: name, kind: kind, arguments: arguments))
+      input: ToolInput(name: name, kind: kind, arguments: arguments),
+      rawArguments: kind == .generic ? arguments : nil)
   }
 
   /// The lines a read asked for, as "lines 10–59"; nil for the whole file.

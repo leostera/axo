@@ -295,7 +295,11 @@ public final class ConversationFeed {
   /// Tools used one after another show as one block: each tool's row learns its place in it.
   private func group() {
     let places = ToolGroupPlace.places(items.map { item in
-      if case .message(let shown) = item.row { return shown.message.tool }
+      if case .message(let shown) = item.row,
+        let tool = shown.message.tool,
+        !(tool.page != nil && tool.status == .completed) {
+        return tool
+      }
       return nil
     })
     for (item, place) in zip(items, places) where item.group != place {
