@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cloudProvidersSnapshotSchema, piRuntimeSchema, piModelSchema, type CloudProviderTarget } from "@axo/protocol";
+import { cloudProvidersSnapshotSchema, pi3Entry, pi3HeaderHash, pi3RecordHash, piRuntimeSchema, piModelSchema, type ClientRecord, type CloudProviderTarget } from "@axo/protocol";
 import { cloudRuntimeFixture } from "./cloud-runtime-fixture";
 import { cloudTargetKey, qualifiedProvider } from "../src/cloud-agent/routing";
 import { CloudAgentError } from "../src/cloud-agent/runtime";
@@ -468,4 +468,103 @@ test("cooldowns skip Auto routes but explicitly pinned models bypass cooldown an
   assert.equal(assistants(f, pinnedSession.sessionId).at(-1).stopReason, "stop");
   assert.equal(clearCalls.length, 1);
   assert.deepEqual(f.snapshot.cooldowns, [], "successful pinned recovery clears stale cooldown");
+});
+
+test("forking a long compacted session to Axo Cloud preserves pi3 ref hashes across 64-record batches and continues with compacted context", async t => {
+  const f = fixture();
+  // Enforce the exact AxoSessionDO.append pi3RecordHash invariant across all stored records.
+  const headers = new Map<string, string>();
+  const origCommit = f.deps.transcript.commit;
+  f.deps.transcript.commit = async params => {
+    const header = params.header ?? headers.get(params.sessionId)!;
+    headers.set(params.sessionId, header);
+    const headerHash = await pi3HeaderHash(header);
+    const stored = f.records.get(params.sessionId) ?? [];
+    const byId = new Map<string, string>();
+    for (const r of stored) if (r.id) byId.set(r.id, r.hash);
+    for (const rec of params.records) {
+      const entry = pi3Entry(rec.line)!;
+      const expected = await pi3RecordHash(headerHash, rec.line, entry, id => byId.get(id));
+      if (expected !== rec.hash) throw new Error("Cloud append refused: conflict");
+      if (entry.id) byId.set(entry.id, rec.hash);
+    }
+    await origCommit(params);
+  };
+
+  // Build a 150-record Mac Studio transcript with cross-batch compaction, label, and non-linear parentId refs.
+  const sourceHostId = "00000000-0000-4000-8000-0000000000a1";
+  const sourceSessionId = "00000000-0000-4000-8000-0000000000b1";
+  const sourceRecords: ClientRecord[] = [];
+  let prevId: string | null = null;
+  for (let i = 1; i <= 150; i++) {
+    const id = `e-${i}`;
+    let entry: Record<string, unknown>;
+    if (i === 120) {
+      entry = { type: "compaction", id, parentId: prevId, firstKeptEntryId: "e-10", summary: "Prior Mac Studio work summarized cleanly.", timestamp: "2026-12-24T00:00:00.000Z" };
+    } else if (i === 135) {
+      entry = { type: "label", id, parentId: prevId, targetId: "e-5", label: "checkpoint", timestamp: "2026-12-24T00:00:00.000Z" };
+    } else if (i === 140) {
+      entry = { type: "message", id, parentId: "e-30", timestamp: "2026-12-24T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "Branching turn" }], timestamp: 1 } };
+    } else if (i === 150) {
+      entry = { type: "message", id, parentId: prevId, timestamp: "2026-12-24T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "Pick up from here on Cloud" }], timestamp: 2 } };
+    } else {
+      entry = { type: "message", id, parentId: prevId, timestamp: "2026-12-24T00:00:00.000Z", message: { role: i % 2 === 1 ? "user" : "assistant", content: [{ type: "text", text: `Turn ${i}` }], ...(i % 2 === 0 ? { stopReason: "stop" } : {}), timestamp: i } };
+    }
+    sourceRecords.push({
+      cursor: i,
+      id,
+      format: "pi/3",
+      hash: `sha256:${i.toString(16).padStart(64, "0")}`,
+      line: JSON.stringify(entry),
+    });
+    prevId = id;
+  }
+
+  let readCalls = 0;
+  f.deps.readSource = async (hostId, sessionId, epoch, through) => {
+    readCalls++;
+    assert.equal(hostId, sourceHostId);
+    assert.equal(sessionId, sourceSessionId);
+    assert.equal(epoch, 1);
+    assert.equal(through, 150);
+    return sourceRecords;
+  };
+
+  const requestId = "00000000-0000-4000-8000-0000000000f1";
+  const forkParams = {
+    target: { hostId: f.deps.hostId, hostGeneration: f.deps.hostId },
+    sourceHostId,
+    sessionId: sourceSessionId,
+    epoch: 1,
+    head: 150,
+    requestId,
+  };
+  const outcome = await f.runtime.remote("axo.remote.session.fork", forkParams);
+  assert.ok("result" in outcome, JSON.stringify(outcome));
+  const forked = (outcome.result as { session: { sessionId: string } }).session;
+  assert.equal(readCalls, 1, "fork reads the source transcript once");
+  assert.equal(f.records.get(forked.sessionId)!.length, 151, "header session_info + all 150 forked records committed");
+
+  // Retry with the same requestId is idempotent.
+  const retry = await f.runtime.remote("axo.remote.session.fork", forkParams);
+  assert.ok("result" in retry, JSON.stringify(retry));
+  assert.equal((retry.result as { session: { sessionId: string } }).session.sessionId, forked.sessionId);
+
+  // Continuing on Cloud includes the compaction summary + post-compaction messages.
+  const sentBodies: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    sentBodies.push(JSON.parse(String(init.body)));
+    return sse(text("Continued cleanly on Cloud!", true) + done);
+  });
+  await f.runtime.prompt(forked.sessionId, "What did we summarize?");
+  await f.flush();
+  assert.equal(sentBodies.length, 1);
+  assert.ok(sentBodies[0]!.messages.some(m => m.content.includes("Prior Mac Studio work summarized cleanly.")));
+  assert.ok(sentBodies[0]!.messages.some(m => m.content.includes("Pick up from here on Cloud")));
+  assert.equal(assistants(f, forked.sessionId).at(-1).content[0].text, "Continued cleanly on Cloud!");
+
+  // Unsupported agent returns a specific CloudAgentError instead of generic fallback.
+  const badAgent = await f.runtime.remote("axo.remote.session.fork", { ...forkParams, requestId: "00000000-0000-4000-8000-0000000000f2", agent: "claude-code" });
+  assert.ok("error" in badAgent);
+  assert.match(badAgent.error.message, /Pi-compatible cloud harness/);
 });

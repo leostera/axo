@@ -469,7 +469,9 @@ export class CloudAgentRuntime {
     } })));
   }
 
-  async copyBranch(value: unknown): Promise<{ session: SessionSnapshot; keep: number }> {
+  async copyBranch(value: unknown, prefetchedSource?: ClientRecord[]): Promise<{ session: SessionSnapshot; keep: number }> {
+    if (value && typeof value === "object" && "agent" in value && value.agent !== undefined && value.agent !== "pi")
+      throw new CloudAgentError("Choose the Pi-compatible cloud harness for an Axo Cloud branch");
     const params = hostV1Methods["axo.remote.session.branch"].parse(value);
     const digest = JSON.stringify(params);
     const pending = this.branches.get(params.requestId);
@@ -477,15 +479,19 @@ export class CloudAgentRuntime {
       if (pending.digest !== digest) throw new CloudAgentError("This branch requestId already names a different source");
       return pending.promise;
     }
-    const promise = this.copyBranchOnce(params, digest);
+    const promise = this.copyBranchOnce(params, digest, prefetchedSource);
     this.branches.set(params.requestId, { digest, promise });
     try { return await promise; } finally { this.branches.delete(params.requestId); }
   }
 
-  private async copyBranchOnce(params: ReturnType<typeof hostV1Methods["axo.remote.session.branch"]["parse"]>, digest: string) {
+  private async copyBranchOnce(
+    params: ReturnType<typeof hostV1Methods["axo.remote.session.branch"]["parse"]>,
+    digest: string,
+    prefetchedSource?: ClientRecord[],
+  ) {
     if (params.agent && params.agent !== "pi") throw new CloudAgentError("Choose the Pi-compatible cloud harness for an Axo Cloud branch");
     if (params.folder) throw new CloudAgentError("Axo Cloud has no local workspace folder");
-    const source = await this.deps.readSource(params.sourceHostId, params.sessionId, params.epoch, params.head);
+    const source = prefetchedSource ?? await this.deps.readSource(params.sourceHostId, params.sessionId, params.epoch, params.head);
     const anchor = source.find(record => record.cursor === params.cursor);
     if (!anchor || anchor.hash !== params.hash) throw new CloudAgentError("The source checkpoint changed. Refresh and choose it again.", -32009);
     const end = params.whole ? params.head : params.before ? params.cursor - 1 : params.cursor;
@@ -495,7 +501,7 @@ export class CloudAgentRuntime {
     // eviction; never replay a prefix or overwrite work added to the destination meanwhile.
     const destination = await this.transcripts.records(snapshot.sessionId, Number.MAX_SAFE_INTEGER);
     const copied = destination.slice(1);
-    if (copied.length > entries.length || copied.some((record, i) => record.id !== entries[i]?.id))
+    if (copied.length > entries.length || copied.some((record, i) => typeof entries[i]?.id === "string" && record.id !== entries[i]?.id))
       throw new CloudAgentError("The branch destination changed. Keep its history and start a new branch.");
     await this.transcripts.append(snapshot.sessionId, entries.slice(copied.length));
     return { session: this.snapshot(snapshot.sessionId), keep: end };
@@ -557,10 +563,11 @@ export class CloudAgentRuntime {
         case "axo.remote.session.branch": return { result: await this.copyBranch(params) };
         case "axo.remote.session.fork.plan": return { result: { sourceAgent: "pi", historyFormat: "pi/3", decision: { kind: "keep", agent: "pi" } } };
         case "axo.remote.session.fork": {
+          if (params.agent && params.agent !== "pi") throw new CloudAgentError("Choose the Pi-compatible cloud harness for an Axo Cloud fork");
           const source = await this.deps.readSource(params.sourceHostId as string, id, params.epoch as number, params.head as number);
           const anchor = source.at(-1);
           if (!anchor) throw new CloudAgentError("The source conversation is empty");
-          const result = await this.copyBranch({ ...params, cursor: anchor.cursor, hash: anchor.hash, before: false });
+          const result = await this.copyBranch({ ...params, cursor: anchor.cursor, hash: anchor.hash, before: false }, source);
           return { result: { session: result.session } };
         }
         case "axo.remote.session.create":

@@ -1,6 +1,6 @@
 import { SessionBranches, type BranchCall } from "./session-branches";
 import { cloudHostId } from "./cloud-host";
-import { CloudAgentRuntime, type CloudAccount } from "./cloud-agent/runtime";
+import { CloudAgentError, CloudAgentRuntime, type CloudAccount } from "./cloud-agent/runtime";
 import { cloudMcpCall } from "./cloud-agent/mcp";
 import { CloudElicitations, type CloudElicitationAnswer } from "./cloud-agent/elicitations";
 import { createCloudTools } from "./mcp/cloud-tools-bridge";
@@ -412,23 +412,38 @@ export class AxoHostDO extends AxoHostRelay {
       },
       readSource: async (hostId, sessionId, epoch, through) => {
         const hosts = await this.account().clientHosts();
-        if (!hosts.some(host => host.hostId === hostId)) throw new Error("Source host is not in this account");
+        if (!hosts.some(host => host.hostId === hostId)) throw new CloudAgentError("Source host is not in this account");
         const binding = { accountId: identity.account_id, hostId, sessionId };
         const store = this.ctx.exports.AxoSessionDO.getByName(sessionDOName(identity.account_id, hostId, sessionId));
-        const records: ClientRecord[] = [];
+        // Walk backwards from `through` so giant sessions still fork cleanly by keeping the newest
+        // suffix (including the latest compaction / recent turns) instead of failing on old bytes.
+        const maxCopyBytes = 12 * 1024 * 1024;
+        const chunks: ClientRecord[][] = [];
         let bytes = 0;
-        let after = 0;
-        while (after < through) {
-          const page = await store.read(binding, { epoch, after, limit: Math.min(64, through - after) });
-          if (page.kind !== "records" || page.epoch !== epoch || !page.records.length) throw new Error("Source transcript changed");
-          for (const record of page.records) {
-            bytes += record.line.length;
-            if (bytes > 8 * 1024 * 1024) throw new Error("Cloud branch exceeds the supported copy size");
-            records.push(record);
+        let before = through + 1;
+        while (before > 1) {
+          const page = await store.read(binding, { epoch, before, limit: Math.min(64, before - 1) });
+          if (page.kind !== "records" || page.epoch !== epoch || !page.records.length)
+            throw new CloudAgentError("The source conversation changed. Refresh and try again.", -32009);
+          const kept: ClientRecord[] = [];
+          let full = false;
+          for (let i = page.records.length - 1; i >= 0; i--) {
+            const record = page.records[i]!;
+            const size = record.line.length;
+            if ((chunks.length > 0 || kept.length > 0) && bytes + size > maxCopyBytes) {
+              full = true;
+              break;
+            }
+            bytes += size;
+            kept.push(record);
           }
-          after = page.records.at(-1)!.cursor;
+          kept.reverse();
+          if (kept.length) chunks.push(kept);
+          if (full) break;
+          before = page.records[0]!.cursor;
         }
-        return records;
+        chunks.reverse();
+        return chunks.flat();
       },
     });
     this.cloudReady = this.cloudRuntime.recover().then(() => this.schedule());
@@ -1272,7 +1287,14 @@ export class AxoHostDO extends AxoHostRelay {
       }
       const runtime = this.cloud();
       await this.cloudReady;
-      return runtime.remote(remote, parsed.data);
+      const outcome = await runtime.remote(remote, parsed.data);
+      if ((remote === "axo.remote.session.create" || remote === "axo.remote.session.fork")
+        && "result" in outcome && outcome.result && typeof outcome.result === "object"
+        && "session" in outcome.result && outcome.result.session && typeof outcome.result.session === "object"
+        && "sessionId" in outcome.result.session && typeof outcome.result.session.sessionId === "string") {
+        this.rememberCreation(outcome.result.session.sessionId);
+      }
+      return outcome;
     }
     const active = this.active(identity.host_id);
     if (!active) return { error: { code: -32005, message: "Host offline; nothing queued" } };
