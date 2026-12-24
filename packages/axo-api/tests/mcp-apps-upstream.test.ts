@@ -6,14 +6,20 @@ import {
   MCP_APP_UPSTREAM_DETAILS_VERSION,
   MCP_APP_UPSTREAM_LIMITS,
   MCP_APPS_MIME_TYPE,
+  MCPFS_UI_TOOL_CALL_LIMITS,
+  MCPFS_UI_TOOL_CALL_PATH,
   mcpAppUpstreamDetailsSchema,
   mcpfsResourceReadPath,
   mcpfsUiResourceResponseSchema,
   mcpfsUiResourcesResponseSchema,
+  mcpfsUiToolCallRequestSchema,
+  mcpfsUiToolCallResponseSchema,
   mcpfsUiToolsResponseSchema,
   normalizeMcpAppHtmlMimeType,
+  sanitizeMcpAppCallToolResult,
   sanitizeMcpAppCspDomain,
   sanitizeMcpAppResourceMeta,
+  sanitizeMcpAppToolArguments,
   sanitizeMcpAppToolMeta,
   sanitizeMcpAppToolVisibility,
   sanitizeMcpToolResultMeta,
@@ -194,4 +200,108 @@ test("upstream MCP App wire schemas and helpers validate canonical shapes", () =
     }).resources.length,
     1,
   );
+});
+
+test("mcpfsUiToolCallRequestSchema & sanitizeMcpAppToolArguments enforce strict request validation and bounds", () => {
+  assert.equal(MCPFS_UI_TOOL_CALL_PATH, "/api/v1/account/mcpfs/tools/call");
+
+  const valid = mcpfsUiToolCallRequestSchema.parse({
+    server: "linear",
+    name: "refresh_board",
+    arguments: { sprint: 12, filters: ["open"] },
+    resourceUri: "ui://linear/board",
+    sourceTool: "view_board",
+  });
+  assert.equal(valid.server, "linear");
+  assert.equal(valid.name, "refresh_board");
+
+  // Extra fields rejected (.strict()).
+  assert.equal(
+    mcpfsUiToolCallRequestSchema.safeParse({ server: "linear", name: "refresh_board", extra: true }).success,
+    false,
+  );
+  // Non-ui:// resourceUri rejected.
+  assert.equal(
+    mcpfsUiToolCallRequestSchema.safeParse({ server: "linear", name: "refresh_board", resourceUri: "https://evil.example" }).success,
+    false,
+  );
+  // Control characters rejected.
+  assert.equal(
+    mcpfsUiToolCallRequestSchema.safeParse({ server: "lin\near", name: "refresh_board" }).success,
+    false,
+  );
+  assert.equal(
+    mcpfsUiToolCallRequestSchema.safeParse({ server: "linear", name: "bad\u0000tool" }).success,
+    false,
+  );
+
+  // Arguments sanitization
+  assert.deepEqual(sanitizeMcpAppToolArguments(undefined), { ok: true, value: {} });
+  assert.deepEqual(sanitizeMcpAppToolArguments({ sprint: 12, nested: { ok: true } }), {
+    ok: true,
+    value: { sprint: 12, nested: { ok: true } },
+  });
+  assert.equal(sanitizeMcpAppToolArguments([]).ok, false);
+  assert.equal(sanitizeMcpAppToolArguments("not-object").ok, false);
+  assert.equal(sanitizeMcpAppToolArguments({ bad: Number.NaN }).ok, false);
+  assert.equal(sanitizeMcpAppToolArguments({ bad: Number.POSITIVE_INFINITY }).ok, false);
+  assert.equal(
+    sanitizeMcpAppToolArguments(JSON.parse('{"__proto__":{"polluted":true}}')).ok,
+    false,
+  );
+  // Top-level __proto__ survives mcpfsUiToolCallRequestSchema and is rejected by sanitizeMcpAppToolArguments.
+  const reqWithProto = mcpfsUiToolCallRequestSchema.parse(
+    JSON.parse('{"server":"linear","name":"refresh_board","arguments":{"__proto__":{"polluted":true}}}'),
+  );
+  assert.equal(sanitizeMcpAppToolArguments(reqWithProto.arguments).ok, false);
+  assert.equal(sanitizeMcpAppToolArguments({ constructor: { prototype: {} } }).ok, false);
+  assert.equal(
+    sanitizeMcpAppToolArguments({ big: "x".repeat(MCPFS_UI_TOOL_CALL_LIMITS.maxArgumentsBytes + 1) }).ok,
+    false,
+  );
+
+  // Excessive nesting depth rejected.
+  let deep: Record<string, unknown> = { leaf: 1 };
+  for (let i = 0; i <= MCPFS_UI_TOOL_CALL_LIMITS.maxJsonDepth + 2; i++) {
+    deep = { child: deep };
+  }
+  assert.equal(sanitizeMcpAppToolArguments(deep).ok, false);
+});
+
+test("sanitizeMcpAppCallToolResult strips unsafe keys/values and enforces size bounds", () => {
+  assert.deepEqual(sanitizeMcpAppCallToolResult(null), { ok: false, reason: "invalid" });
+  assert.deepEqual(sanitizeMcpAppCallToolResult("nope"), { ok: false, reason: "invalid" });
+
+  const pollutedRaw = JSON.parse(
+    '{"content":[{"type":"text","text":"ok","__proto__":{"polluted":true}},{"not":"a-block"},null],"structuredContent":{"count":4,"__proto__":{"x":1},"constructor":"bad"},"isError":false,"_meta":{"__proto__":{"a":1},"trace":"t1"}}',
+  );
+  // Also test non-finite numbers stripped cleanly.
+  pollutedRaw.structuredContent.nanVal = Number.NaN;
+  const sanitized = sanitizeMcpAppCallToolResult(pollutedRaw);
+  assert.equal(sanitized.ok, true);
+  if (sanitized.ok) {
+    assert.deepEqual(sanitized.result, {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: { count: 4 },
+      _meta: { trace: "t1" },
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(sanitized.result.structuredContent, "__proto__"), false);
+    assert.equal(mcpfsUiToolCallResponseSchema.safeParse(sanitized.result).success, true);
+  }
+
+  // Preserves isError: true
+  const errResult = sanitizeMcpAppCallToolResult({
+    isError: true,
+    content: [{ type: "text", text: "permission denied" }],
+  });
+  assert.equal(errResult.ok, true);
+  if (errResult.ok) {
+    assert.equal(errResult.result.isError, true);
+  }
+
+  // Oversized response returns tooLarge
+  const oversized = sanitizeMcpAppCallToolResult({
+    content: [{ type: "text", text: "x".repeat(MCPFS_UI_TOOL_CALL_LIMITS.maxResultBytes + 64) }],
+  });
+  assert.deepEqual(oversized, { ok: false, reason: "tooLarge" });
 });

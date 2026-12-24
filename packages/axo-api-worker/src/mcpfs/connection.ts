@@ -4,10 +4,14 @@ import {
   isMcpAppHtmlMimeType,
   MCP_APP_UPSTREAM_DETAILS_VERSION,
   MCP_APP_UPSTREAM_LIMITS,
+  MCPFS_UI_TOOL_CALL_LIMITS,
   mcpAppUiUriSchema,
   mcpfsResourceReadPath,
   mcpfsServerNameSchema,
+  mcpfsUiToolCallRequestSchema,
   normalizeMcpAppHtmlMimeType,
+  sanitizeMcpAppCallToolResult,
+  sanitizeMcpAppToolArguments,
   sanitizeMcpAppToolMeta,
   sanitizeMcpAppToolVisibility,
   type McpAppToolMeta,
@@ -20,12 +24,15 @@ import {
   type McpfsUiResourceResponse,
   type McpfsUiResourceSummary,
   type McpfsUiResourcesResponse,
+  type McpfsUiToolCallRequest,
+  type McpfsUiToolCallResponse,
   type McpfsUiToolsResponse,
 } from "@axo/protocol";
 import { recordApiEvent } from "../observability";
 import { addColumns } from "../schema";
 import {
   callMcpfsTool,
+  callMcpfsToolRaw,
   decodeBoundedUtf8Base64,
   initializeMcpfs,
   listMcpfsEvents,
@@ -103,6 +110,8 @@ import {
 
 /** Background refresh threshold for cached mcpfs server/tool inventory. */
 export const MCPFS_STALE_MS = 15 * 60 * 1000;
+/** Timeout for interactive MCP App `POST /api/v1/account/mcpfs/tools/call` requests. */
+export const MCPFS_UI_TOOL_CALL_TIMEOUT_MS = 30_000;
 /** OAuth flow validity window. */
 export const MCPFS_FLOW_LIFETIME_MS = 10 * 60 * 1000;
 /** How long expired flow nonces are remembered so re-opening starts a fresh flow. */
@@ -162,8 +171,12 @@ export type CachedMcpfsTool = {
   ui?: McpAppToolMeta;
   /** Independent copy of `_meta.ui.visibility` so app-only tools stay hidden from the model even without `resourceUri`. */
   uiVisibility?: Array<"model" | "app">;
-  /** Fail-closed flag set when `_meta.ui.visibility` is an explicit array that excludes `"model"`. */
+  /** Fail-closed flag set when `_meta.ui` is malformed or `_meta.ui.visibility` excludes `"model"`. */
   modelHidden?: boolean;
+  /** Fail-closed flag set when `_meta.ui` is malformed or `_meta.ui.visibility` excludes `"app"`. */
+  appHidden?: boolean;
+  /** Marker confirming visibility flags were computed with fail-closed rules. */
+  visibilityChecked?: boolean;
 };
 
 export type McpfsSearchQuery = {
@@ -196,6 +209,10 @@ export type McpfsToolCallDetailedResult = {
 export type McpfsReadUiResourceOutcome =
   | { ok: true; resource: McpfsUiResourceResponse }
   | { ok: false; status: number; error: string };
+
+export type McpfsCallUiToolOutcome =
+  | { ok: true; result: McpfsUiToolCallResponse }
+  | { ok: false; status: 400 | 403 | 404 | 409 | 413 | 429 | 501 | 502 | 504; error: string };
 
 export type McpfsCallRequest = {
   hostId: string;
@@ -248,6 +265,8 @@ export type McpfsConnectionDeps = {
 
 const WEBHOOK_HTTP_TIMEOUT_MS = 15_000;
 const MAX_EVENTS_POLL_PAGES = 10;
+const MAX_UI_BINDINGS = 512;
+const MAX_CONCURRENT_UI_CALLS = 6;
 
 /**
  * Owns the single account-level `mcpfs` connection inside `AxoAccountManager` (RFD0104)
@@ -269,6 +288,7 @@ export class McpfsConnection {
   private readonly gapPollsInFlight = new Map<string, Promise<void>>();
   private readonly pendingTasks = new Set<Promise<unknown>>();
   private readonly activeCalls = new Map<string, AbortController>();
+  private activeUiCalls = 0;
   private readonly subscriptions: McpfsEventSubscriptionStore;
   private readonly dedup: McpfsEventDedupStore;
 
@@ -308,6 +328,12 @@ export class McpfsConnection {
       created_at REAL NOT NULL,
       opened INTEGER NOT NULL DEFAULT 0,
       redeemed INTEGER NOT NULL DEFAULT 0
+    )`);
+    deps.sql.exec(`CREATE TABLE IF NOT EXISTS mcpfs_ui_bindings (
+      resource_uri TEXT NOT NULL,
+      server TEXT NOT NULL,
+      seen_at REAL NOT NULL,
+      PRIMARY KEY (resource_uri, server)
     )`);
     this.subscriptions = new McpfsEventSubscriptionStore(deps.sql);
     this.dedup = new McpfsEventDedupStore(deps.sql);
@@ -401,7 +427,14 @@ export class McpfsConnection {
     const nextGeneration = (prior?.grant_generation ?? 0) + 1;
 
     this.deps.sql.exec("DELETE FROM mcpfs_oauth_flows");
+    this.deps.sql.exec("DELETE FROM mcpfs_ui_bindings");
     this.dedup.clear();
+    if (prior && prior.endpoint_url !== endpointUrl) {
+      for (const controller of this.activeCalls.values()) {
+        controller.abort(new Error("mcpfs endpoint changed"));
+      }
+      this.activeCalls.clear();
+    }
     this.deps.sql.exec(
       `INSERT INTO mcpfs_connection (
         singleton, endpoint_url, dashboard_url, discovery_json, client_sealed, grant_sealed,
@@ -510,6 +543,7 @@ export class McpfsConnection {
     }
     this.deps.sql.exec("DELETE FROM mcpfs_connection");
     this.deps.sql.exec("DELETE FROM mcpfs_oauth_flows");
+    this.deps.sql.exec("DELETE FROM mcpfs_ui_bindings");
     this.dedup.clear();
     this.invalidateCache();
     this.sessionCache = null;
@@ -913,6 +947,9 @@ export class McpfsConnection {
     const rawUpstreamServer = asString(chosenMcpfsMeta.server);
     const parsedUpstreamServer = rawUpstreamServer ? mcpfsServerNameSchema.safeParse(rawUpstreamServer) : null;
     const server = parsedUpstreamServer?.success ? parsedUpstreamServer.data : undefined;
+    if (server) {
+      this.recordUiResourceBinding(parsedUri.data, server);
+    }
 
     return {
       ok: true,
@@ -924,6 +961,257 @@ export class McpfsConnection {
         ...(ui ? { ui } : {}),
       },
     };
+  }
+
+  /**
+   * Executes one interactive MCP App `tools/call` request proxied through `POST /api/v1/account/mcpfs/tools/call`.
+   *
+   * Authorization & visibility policy (MCP Apps `io.modelcontextprotocol/ui`, 2026-01-26):
+   * - Requires a connected, ready `mcpfs` connection (`409` otherwise).
+   * - Requires `resourceUri` and enforces positive server-side binding (`403` unless `resourceUri` is
+   *   declared by a cached tool on `server` or was observed on `server` via `callCloudToolDetailed` or
+   *   gateway-stamped `readUiResource`).
+   * - Strictly scopes resolution to the connected `server` (`404` if server or tool does not exist on that server).
+   * - Refuses Axo's self-mounted Fleet MCP (`nativeInAxoCloud === true`, `403`).
+   * - Enforces `_meta.ui.visibility` fail-closed (re-syncing pre-deploy cache rows lacking `visibilityChecked`):
+   *   - `["app"]` (app-only, hidden from model): allowed.
+   *   - `["model", "app"]` or omitted `_meta.ui.visibility` (spec default): allowed on the bound server.
+   *   - `["model"]` (model-only) or malformed `_meta.ui` / `_meta.ui.visibility`: rejected with `403`.
+   * - Caps per-account concurrent interactive calls (`429`) and aborts in-flight calls on `disconnect()`.
+   * - Retries once on upstream HTTP 401 (with single-flight OAuth refresh) or 404 session loss; never replays after timeout (`504`).
+   * - Returns a sanitized, size-bounded MCP `CallToolResult` (`<= 256 KiB`, `413` if exceeded); upstream `isError: true` returns HTTP `200` without dropping the grant.
+   */
+  async callUiTool(
+    input: McpfsUiToolCallRequest,
+    context?: { hostId?: string; sessionId?: string },
+  ): Promise<McpfsCallUiToolOutcome> {
+    const parsed = mcpfsUiToolCallRequestSchema.safeParse(input);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        error: parsed.error.issues[0]?.message ?? "Invalid MCP App tool call request",
+      };
+    }
+    const sanitizedArgs = sanitizeMcpAppToolArguments(parsed.data.arguments);
+    if (!sanitizedArgs.ok) {
+      return { ok: false, status: 400, error: sanitizedArgs.error };
+    }
+
+    let row = this.readRow();
+    if (!row || deriveState(row) !== "ready") {
+      return {
+        ok: false,
+        status: 409,
+        error: `mcpfs is not connected; connect it in Settings → Integrations (${MCPFS_SETTINGS_URL}).`,
+      };
+    }
+
+    if (!parsed.data.resourceUri) {
+      return {
+        ok: false,
+        status: 403,
+        error: "resourceUri is required to verify MCP App server binding",
+      };
+    }
+
+    if (this.activeUiCalls >= MAX_CONCURRENT_UI_CALLS) {
+      return {
+        ok: false,
+        status: 429,
+        error: "Too many concurrent MCP App tool calls; try again shortly",
+      };
+    }
+
+    const callId = crypto.randomUUID();
+    const controller = new AbortController();
+    this.activeCalls.set(callId, controller);
+    this.activeUiCalls += 1;
+
+    try {
+      let servers = parseServers(row.servers_json);
+      let tools = parseTools(row.tools_cache_json);
+      const targetServer = parsed.data.server.toLowerCase();
+      let matchedServer = servers.find((entry) => entry.name.toLowerCase() === targetServer);
+      let serverHasTools = tools.some((entry) => entry.server.toLowerCase() === targetServer);
+      if (!matchedServer && !serverHasTools) {
+        return { ok: false, status: 404, error: `Unknown mcpfs server "${parsed.data.server}"` };
+      }
+      if (matchedServer?.nativeInAxoCloud) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Self-mounted Axo Fleet tools cannot be invoked from an MCP App",
+        };
+      }
+
+      let cached = findCachedTool(tools, parsed.data.server, parsed.data.name);
+      // Pre-deploy cache rows lack fail-closed visibility markers; resync once before authorizing.
+      if (cached && !cached.visibilityChecked) {
+        try {
+          await this.performSync(true);
+        } catch (error) {
+          if (error instanceof McpfsAuthRequired) {
+            this.dropGrant(row.grant_generation, "mcpfs requires sign-in again");
+            return {
+              ok: false,
+              status: 409,
+              error: `mcpfs needs sign-in again; reconnect in Settings → Integrations (${MCPFS_SETTINGS_URL}).`,
+            };
+          }
+          return { ok: false, status: 502, error: "Could not refresh mcpfs tool metadata before authorization" };
+        }
+        row = this.readRow();
+        if (!row || deriveState(row) !== "ready") {
+          return {
+            ok: false,
+            status: 409,
+            error: `mcpfs is not connected; connect it in Settings → Integrations (${MCPFS_SETTINGS_URL}).`,
+          };
+        }
+        servers = parseServers(row.servers_json);
+        tools = parseTools(row.tools_cache_json);
+        matchedServer = servers.find((entry) => entry.name.toLowerCase() === targetServer);
+        serverHasTools = tools.some((entry) => entry.server.toLowerCase() === targetServer);
+        if (!matchedServer && !serverHasTools) {
+          return { ok: false, status: 404, error: `Unknown mcpfs server "${parsed.data.server}"` };
+        }
+        if (matchedServer?.nativeInAxoCloud) {
+          return {
+            ok: false,
+            status: 403,
+            error: "Self-mounted Axo Fleet tools cannot be invoked from an MCP App",
+          };
+        }
+        cached = findCachedTool(tools, parsed.data.server, parsed.data.name);
+      }
+
+      if (!this.isResourceBoundToServer(tools, targetServer, parsed.data.resourceUri)) {
+        return {
+          ok: false,
+          status: 403,
+          error: `MCP App resource "${parsed.data.resourceUri}" is not bound to server "${parsed.data.server}"`,
+        };
+      }
+
+      if (!cached) {
+        return {
+          ok: false,
+          status: 404,
+          error: `Unknown mcpfs tool "${parsed.data.server}.${parsed.data.name}"`,
+        };
+      }
+      if (cached.nativeInAxoCloud) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Self-mounted Axo Fleet tools cannot be invoked from an MCP App",
+        };
+      }
+      if (isAppHiddenTool(cached)) {
+        return {
+          ok: false,
+          status: 403,
+          error: `mcpfs tool "${cached.server}.${cached.tool}" is not callable from an MCP App`,
+        };
+      }
+
+      if (row.synced_at === null || this.now() - row.synced_at > MCPFS_STALE_MS) {
+        this.requestSync();
+      }
+
+      const generation = row.grant_generation;
+      const started = this.now();
+      const auditTool = `${cached.server}.${cached.tool}`;
+
+      if (this.deps.log) {
+        await this.deps.log.start({
+          callId,
+          sessionId: context?.sessionId ?? "mcp-app-ui",
+          hostId: context?.hostId ?? "web-ui",
+          service: "mcpfs",
+          tool: auditTool,
+          targetHostId: null,
+          input: {
+            arguments: sanitizedArgs.value,
+            resourceUri: parsed.data.resourceUri,
+            ...(parsed.data.sourceTool ? { sourceTool: parsed.data.sourceTool } : {}),
+          },
+        }, started);
+      }
+
+      let rawResult: unknown;
+      try {
+        rawResult = await this.runWithSessionAuthRetry((active) =>
+          callMcpfsToolRaw(active, cached.upstreamName, sanitizedArgs.value, MCPFS_UI_TOOL_CALL_TIMEOUT_MS, controller.signal),
+        );
+      } catch (error) {
+        const durationMs = Math.max(0, this.now() - started);
+        if (error instanceof McpfsAuthRequired) {
+          this.dropGrant(generation, "mcpfs rejected the access token; sign in again in Settings → Integrations");
+          await this.deps.log?.finish(callId, "error", "mcpfs authentication required", this.now());
+          recordApiEvent({ event: "mcpfs_call", outcome: "auth_required", durationMs, timeoutMs: MCPFS_UI_TOOL_CALL_TIMEOUT_MS });
+          return {
+            ok: false,
+            status: 409,
+            error: `mcpfs needs sign-in again; reconnect in Settings → Integrations (${MCPFS_SETTINGS_URL}).`,
+          };
+        }
+        if (error instanceof McpfsOutcomeUnknown || controller.signal.aborted) {
+          await this.deps.log?.finish(callId, "unknown", "mcpfs did not respond in time", this.now());
+          recordApiEvent({ event: "mcpfs_call", outcome: "unknown", durationMs, timeoutMs: MCPFS_UI_TOOL_CALL_TIMEOUT_MS });
+          return { ok: false, status: 504, error: "mcpfs did not respond in time" };
+        }
+        const message = error instanceof Error ? error.message.slice(0, 300) : "mcpfs is unavailable";
+        await this.deps.log?.finish(callId, "error", message, this.now());
+        recordApiEvent({ event: "mcpfs_call", outcome: "error", durationMs, timeoutMs: MCPFS_UI_TOOL_CALL_TIMEOUT_MS });
+        if (error instanceof McpfsTransportError) {
+          if (error.code === -32002) {
+            return { ok: false, status: 404, error: `mcpfs tool not found: ${cached.server}.${cached.tool}` };
+          }
+          if (error.code === -32601 || error.httpStatus === 405 || error.httpStatus === 501) {
+            return { ok: false, status: 501, error: "mcpfs server does not support tools/call" };
+          }
+          if (error.code === -32602) {
+            return { ok: false, status: 400, error: message || "Invalid tool arguments" };
+          }
+          return { ok: false, status: 502, error: message };
+        }
+        return { ok: false, status: 502, error: message };
+      }
+
+      const durationMs = Math.max(0, this.now() - started);
+      const sanitized = sanitizeMcpAppCallToolResult(rawResult);
+      if (!sanitized.ok) {
+        const errorMessage = sanitized.reason === "tooLarge"
+          ? `MCP App tool result exceeds ${MCPFS_UI_TOOL_CALL_LIMITS.maxResultBytes} byte limit`
+          : "Upstream mcpfs returned an invalid tool result";
+        await this.deps.log?.finish(callId, "error", errorMessage, this.now());
+        recordApiEvent({ event: "mcpfs_call", outcome: "error", durationMs, timeoutMs: MCPFS_UI_TOOL_CALL_TIMEOUT_MS });
+        return {
+          ok: false,
+          status: sanitized.reason === "tooLarge" ? 413 : 502,
+          error: errorMessage,
+        };
+      }
+
+      await this.deps.log?.finish(
+        callId,
+        sanitized.result.isError ? "error" : "ok",
+        sanitized.result.isError ? "upstream tool returned isError" : null,
+        this.now(),
+      );
+      recordApiEvent({
+        event: "mcpfs_call",
+        outcome: sanitized.result.isError ? "tool_error" : "ok",
+        durationMs,
+        timeoutMs: MCPFS_UI_TOOL_CALL_TIMEOUT_MS,
+      });
+      return { ok: true, result: sanitized.result };
+    } finally {
+      this.activeCalls.delete(callId);
+      this.activeUiCalls = Math.max(0, this.activeUiCalls - 1);
+    }
   }
 
   /**
@@ -1007,6 +1295,12 @@ export class McpfsConnection {
           controller.signal.throwIfAborted();
           const parsed = await callMcpfsTool(session, cached.upstreamName, request.args, timeoutMs, controller.signal);
           const mcpApp = buildMcpAppUpstreamDetails(cached, parsed);
+          if (mcpApp) {
+            this.recordUiResourceBinding(mcpApp.resourceUri, cached.server);
+            for (const res of mcpApp.resources ?? []) {
+              this.recordUiResourceBinding(res.uri, cached.server);
+            }
+          }
           if (parsed.isError) {
             // Upstream tool errors (including upstream 401s inside mcpfs) NEVER drop Axo's mcpfs grant.
             await this.deps.log?.finish(request.callId, "error", parsed.errorText, this.now());
@@ -2161,6 +2455,43 @@ export class McpfsConnection {
     return value ? (value as McpfsGrant) : null;
   }
 
+  private recordUiResourceBinding(resourceUri: string, server: string): void {
+    const cleanServer = server.trim();
+    if (!cleanServer || !mcpAppUiUriSchema.safeParse(resourceUri).success) return;
+    this.deps.sql.exec(
+      `INSERT INTO mcpfs_ui_bindings (resource_uri, server, seen_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(resource_uri, server) DO UPDATE SET seen_at = excluded.seen_at`,
+      resourceUri,
+      cleanServer,
+      this.now(),
+    );
+    const count = this.deps.sql.exec<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM mcpfs_ui_bindings",
+    ).one().count;
+    if (count > MAX_UI_BINDINGS) {
+      this.deps.sql.exec(
+        `DELETE FROM mcpfs_ui_bindings
+         WHERE rowid IN (
+           SELECT rowid FROM mcpfs_ui_bindings ORDER BY seen_at ASC LIMIT ?
+         )`,
+        count - MAX_UI_BINDINGS,
+      );
+    }
+  }
+
+  private isResourceBoundToServer(tools: CachedMcpfsTool[], targetServerLower: string, resourceUri: string): boolean {
+    if (tools.some((entry) => entry.server.toLowerCase() === targetServerLower && entry.ui?.resourceUri === resourceUri)) {
+      return true;
+    }
+    const row = this.deps.sql.exec<{ found: number }>(
+      "SELECT 1 AS found FROM mcpfs_ui_bindings WHERE resource_uri = ? AND LOWER(server) = ? LIMIT 1",
+      resourceUri,
+      targetServerLower,
+    ).toArray()[0];
+    return Boolean(row?.found);
+  }
+
   private async openWebhookSecret(sealed: string): Promise<string | null> {
     const value = await this.deps.keys.unseal(`mcpfs-webhook-secret\0${this.deps.accountId}`, sealed, 4_096);
     if (isRecord(value) && typeof value.secret === "string" && value.secret.length > 0) {
@@ -2226,6 +2557,7 @@ export function indexUpstreamTools(upstream: McpfsUpstreamTool[]): {
     ui?: McpAppToolMeta;
     uiVisibility?: Array<"model" | "app">;
     modelHidden?: boolean;
+    appHidden?: boolean;
     serverUrl: string | null;
     serverState: McpfsServerState;
     serverDescription: string | null;
@@ -2278,6 +2610,8 @@ export function indexUpstreamTools(upstream: McpfsUpstreamTool[]): {
       ...(entry.ui ? { ui: entry.ui } : {}),
       ...(entry.uiVisibility ? { uiVisibility: entry.uiVisibility } : {}),
       ...(entry.modelHidden ? { modelHidden: true } : {}),
+      ...(entry.appHidden ? { appHidden: true } : {}),
+      visibilityChecked: true,
     };
     tools.push(cached);
     buckets.get(entry.server)?.tools.push(cached);
@@ -2304,8 +2638,10 @@ function extractServerAndTool(item: McpfsUpstreamTool) {
   const meta = item._meta ?? {};
   const mcpfsMeta = isRecord(meta.mcpfs) ? meta.mcpfs : {};
 
-  const metaServer = asString(mcpfsMeta.server) ?? asString(meta.server);
-  const metaTool = asString(mcpfsMeta.tool) ?? asString(meta.tool);
+  // Trust only gateway-stamped `_meta.mcpfs.server` (never generic self-declared `_meta.server`),
+  // falling back to the gateway's tool-name prefix (`server__tool`).
+  const metaServer = asString(mcpfsMeta.server);
+  const metaTool = asString(mcpfsMeta.tool);
   const serverUrl = asString(mcpfsMeta.url) ?? asString(meta.serverUrl) ?? asString(meta.url);
   const serverDescription = asString(mcpfsMeta.description) ?? asString(meta.serverDescription);
   const serverAuthUrl = asString(mcpfsMeta.authUrl) ?? asString(meta.authUrl);
@@ -2339,8 +2675,20 @@ function extractServerAndTool(item: McpfsUpstreamTool) {
   const cleanTool = (tool || item.name).slice(0, 256);
   const ui = sanitizeMcpAppToolMeta(item._meta);
   const uiVisibility = sanitizeMcpAppToolVisibility(item._meta);
+  const hasExplicitUi = Object.prototype.hasOwnProperty.call(meta, "ui") && meta.ui !== undefined;
   const rawUiObj = isRecord(meta.ui) ? meta.ui : null;
-  const modelHidden = Boolean(rawUiObj && Array.isArray(rawUiObj.visibility) && !rawUiObj.visibility.includes("model"));
+  const malformedUi = hasExplicitUi && !rawUiObj;
+  const hasExplicitVisibility = Boolean(
+    rawUiObj && Object.prototype.hasOwnProperty.call(rawUiObj, "visibility") && rawUiObj.visibility !== undefined,
+  );
+  const modelHidden = malformedUi || (
+    hasExplicitVisibility
+    && !(Array.isArray(rawUiObj!.visibility) && rawUiObj!.visibility.includes("model"))
+  );
+  const appHidden = malformedUi || (
+    hasExplicitVisibility
+    && !(Array.isArray(rawUiObj!.visibility) && rawUiObj!.visibility.includes("app"))
+  );
 
   return {
     server: cleanServer || "mcpfs",
@@ -2352,6 +2700,7 @@ function extractServerAndTool(item: McpfsUpstreamTool) {
     ...(ui ? { ui } : {}),
     ...(uiVisibility ? { uiVisibility } : {}),
     ...(modelHidden ? { modelHidden: true } : {}),
+    ...(appHidden ? { appHidden: true } : {}),
     serverUrl: serverUrl ? serverUrl.slice(0, 2048) : null,
     serverState,
     serverDescription: serverDescription ? serverDescription.slice(0, 512) : null,
@@ -2407,6 +2756,12 @@ function isModelHiddenTool(entry: CachedMcpfsTool): boolean {
   if (entry.modelHidden) return true;
   const visibility = entry.uiVisibility ?? entry.ui?.visibility;
   return Array.isArray(visibility) && visibility.length > 0 && !visibility.includes("model");
+}
+
+function isAppHiddenTool(entry: CachedMcpfsTool): boolean {
+  if (entry.appHidden) return true;
+  const visibility = entry.uiVisibility ?? entry.ui?.visibility;
+  return Array.isArray(visibility) && visibility.length > 0 && !visibility.includes("app");
 }
 
 function buildMcpAppUpstreamDetails(

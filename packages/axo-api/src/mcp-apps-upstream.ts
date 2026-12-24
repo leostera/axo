@@ -18,8 +18,22 @@ import {
 
 export const MCP_APP_UPSTREAM_DETAILS_VERSION = 1 as const;
 export const MCPFS_UI_TOOLS_PATH = "/api/v1/account/mcpfs/tools/ui" as const;
+export const MCPFS_UI_TOOL_CALL_PATH = "/api/v1/account/mcpfs/tools/call" as const;
 export const MCPFS_UI_RESOURCES_PATH = "/api/v1/account/mcpfs/resources" as const;
 export const MCPFS_UI_RESOURCE_READ_PATH = "/api/v1/account/mcpfs/resources/read" as const;
+
+export const MCPFS_UI_TOOL_CALL_LIMITS = {
+  /** Max raw UTF-8 JSON request body size accepted by `POST /api/v1/account/mcpfs/tools/call`. */
+  maxRequestBytes: 64 * 1024,
+  /** Max serialized UTF-8 byte size of `arguments` forwarded to upstream `tools/call`. */
+  maxArgumentsBytes: 32 * 1024,
+  /** Max nesting depth allowed for `arguments` and returned `CallToolResult` JSON structures. */
+  maxJsonDepth: 16,
+  /** Max MCP content blocks retained in a returned `CallToolResult`. */
+  maxContentBlocks: 64,
+  /** Max total serialized UTF-8 JSON bytes returned by `POST /api/v1/account/mcpfs/tools/call`. */
+  maxResultBytes: 256 * 1024,
+} as const;
 
 export const MCP_APP_UPSTREAM_LIMITS = {
   /** Max decoded HTML bytes returned by `GET /api/v1/account/mcpfs/resources/read`. */
@@ -47,6 +61,36 @@ export const mcpfsServerNameSchema = z
   .min(1)
   .max(MCP_APP_UPSTREAM_LIMITS.maxServerNameChars)
   .refine((value) => !/[\u0000-\u001f\u007f]/.test(value), "Server name cannot contain control characters");
+
+/** Safe tool identifier (no control characters or leading/trailing whitespace). */
+export const mcpfsToolNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MCP_APP_UPSTREAM_LIMITS.maxToolNameChars)
+  .refine((value) => !/[\u0000-\u001f\u007f]/.test(value), "Tool name cannot contain control characters");
+
+/** Request body for `POST /api/v1/account/mcpfs/tools/call` (interactive MCP App tool call proxy). */
+export const mcpfsUiToolCallRequestSchema = z.object({
+  server: mcpfsServerNameSchema,
+  name: mcpfsToolNameSchema,
+  arguments: z.custom<Record<string, unknown>>(
+    (value) => isPlainRecord(value),
+    "arguments must be a JSON object",
+  ).optional(),
+  resourceUri: mcpAppUiUriSchema.optional(),
+  sourceTool: mcpfsToolNameSchema.optional(),
+}).strict();
+export type McpfsUiToolCallRequest = z.infer<typeof mcpfsUiToolCallRequestSchema>;
+
+/** Bounded MCP `CallToolResult` JSON returned by `POST /api/v1/account/mcpfs/tools/call`. */
+export const mcpfsUiToolCallResponseSchema = z.object({
+  content: z.array(z.record(z.string(), z.unknown())).max(MCPFS_UI_TOOL_CALL_LIMITS.maxContentBlocks),
+  structuredContent: z.record(z.string(), z.unknown()).optional(),
+  isError: z.boolean().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+export type McpfsUiToolCallResponse = z.infer<typeof mcpfsUiToolCallResponseSchema>;
 
 /** Compact `ui://` resource reference (optionally carrying small inline HTML from `tools/call`). */
 export const mcpAppInlineUiResourceSchema = z.object({
@@ -416,6 +460,184 @@ function sanitizeJsonValue(value: unknown, depth: number): unknown {
         out[k] = safe;
         count += 1;
       }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/**
+ * Strictly validates and sanitizes `arguments` for `POST /api/v1/account/mcpfs/tools/call`.
+ * Rejects non-objects, prototype-polluting keys, non-finite numbers, excessive nesting depth,
+ * and payloads exceeding `MCPFS_UI_TOOL_CALL_LIMITS.maxArgumentsBytes`.
+ */
+export function sanitizeMcpAppToolArguments(
+  raw: unknown,
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: {} };
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: "arguments must be a JSON object" };
+  }
+  const budget = { nodes: 0, maxNodes: 4_096 };
+  const checked = validateStrictJsonObject(raw, 0, MCPFS_UI_TOOL_CALL_LIMITS.maxJsonDepth, budget);
+  if (!checked.ok) return checked;
+  const bytes = new TextEncoder().encode(JSON.stringify(checked.value)).byteLength;
+  if (bytes > MCPFS_UI_TOOL_CALL_LIMITS.maxArgumentsBytes) {
+    return {
+      ok: false,
+      error: `arguments exceeds ${MCPFS_UI_TOOL_CALL_LIMITS.maxArgumentsBytes} byte limit`,
+    };
+  }
+  return { ok: true, value: checked.value };
+}
+
+/**
+ * Sanitizes and bounds an upstream MCP `CallToolResult` before returning it to an MCP App.
+ *
+ * - Requires a plain object response (returns `reason: "invalid"` otherwise).
+ * - Strips prototype-polluting keys (`__proto__`, `constructor`, `prototype`) and non-JSON-safe values.
+ * - Keeps valid MCP content block objects (capped at `maxContentBlocks`) and object `structuredContent`.
+ * - Sanitizes `_meta` via `sanitizeMcpToolResultMeta`.
+ * - Enforces total serialized UTF-8 byte cap (`maxResultBytes`); returns `reason: "tooLarge"` if exceeded.
+ */
+export function sanitizeMcpAppCallToolResult(
+  raw: unknown,
+): { ok: true; result: McpfsUiToolCallResponse } | { ok: false; reason: "invalid" | "tooLarge" } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  const budget = { nodes: 0, maxNodes: 16_384, exceeded: false };
+  const content: Array<Record<string, unknown>> = [];
+  if (Array.isArray(raw.content)) {
+    for (const item of raw.content) {
+      if (content.length >= MCPFS_UI_TOOL_CALL_LIMITS.maxContentBlocks) break;
+      if (!isPlainRecord(item)) continue;
+      if (typeof item.type !== "string" || !item.type.trim() || item.type.length > 64) continue;
+      const sanitizedBlock = sanitizeCallResultValue(item, 0, MCPFS_UI_TOOL_CALL_LIMITS.maxJsonDepth, budget);
+      if (budget.exceeded) return { ok: false, reason: "tooLarge" };
+      if (isPlainRecord(sanitizedBlock) && typeof sanitizedBlock.type === "string") {
+        content.push(sanitizedBlock);
+      }
+    }
+  }
+
+  let structuredContent: Record<string, unknown> | undefined;
+  if (isPlainRecord(raw.structuredContent)) {
+    const sanitized = sanitizeCallResultValue(raw.structuredContent, 0, MCPFS_UI_TOOL_CALL_LIMITS.maxJsonDepth, budget);
+    if (budget.exceeded) return { ok: false, reason: "tooLarge" };
+    if (isPlainRecord(sanitized)) {
+      structuredContent = sanitized;
+    }
+  }
+
+  const meta = sanitizeMcpToolResultMeta(raw._meta);
+  const result: McpfsUiToolCallResponse = {
+    content,
+    ...(structuredContent !== undefined ? { structuredContent } : {}),
+    ...(raw.isError === true ? { isError: true } : {}),
+    ...(meta !== undefined ? { _meta: meta } : {}),
+  };
+
+  const byteLength = new TextEncoder().encode(JSON.stringify(result)).byteLength;
+  if (byteLength > MCPFS_UI_TOOL_CALL_LIMITS.maxResultBytes) {
+    return { ok: false, reason: "tooLarge" };
+  }
+
+  return { ok: true, result };
+}
+
+function validateStrictJsonObject(
+  input: Record<string, unknown>,
+  depth: number,
+  maxDepth: number,
+  budget: { nodes: number; maxNodes: number },
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  if (depth > maxDepth) {
+    return { ok: false, error: `arguments exceeds maximum nesting depth of ${maxDepth}` };
+  }
+  if (++budget.nodes > budget.maxNodes) {
+    return { ok: false, error: "arguments exceeds maximum structure size" };
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(input)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      return { ok: false, error: `arguments contains disallowed key "${key}"` };
+    }
+    const val = input[key];
+    if (val === undefined) continue;
+    const checked = validateStrictJsonValue(val, depth + 1, maxDepth, budget);
+    if (!checked.ok) return checked;
+    out[key] = checked.value;
+  }
+  return { ok: true, value: out };
+}
+
+function validateStrictJsonValue(
+  value: unknown,
+  depth: number,
+  maxDepth: number,
+  budget: { nodes: number; maxNodes: number },
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  if (depth > maxDepth) {
+    return { ok: false, error: `arguments exceeds maximum nesting depth of ${maxDepth}` };
+  }
+  if (++budget.nodes > budget.maxNodes) {
+    return { ok: false, error: "arguments exceeds maximum structure size" };
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return { ok: true, value };
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return { ok: false, error: "arguments cannot contain non-finite numbers" };
+    }
+    return { ok: true, value };
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const checked = validateStrictJsonValue(item, depth + 1, maxDepth, budget);
+      if (!checked.ok) return checked;
+      out.push(checked.value);
+    }
+    return { ok: true, value: out };
+  }
+  if (isPlainRecord(value)) {
+    return validateStrictJsonObject(value, depth, maxDepth, budget);
+  }
+  return { ok: false, error: "arguments must contain only JSON-safe values" };
+}
+
+function sanitizeCallResultValue(
+  value: unknown,
+  depth: number,
+  maxDepth: number,
+  budget: { nodes: number; maxNodes: number; exceeded: boolean },
+): unknown {
+  if (budget.exceeded || depth > maxDepth) return undefined;
+  if (++budget.nodes > budget.maxNodes) {
+    budget.exceeded = true;
+    return undefined;
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const safe = sanitizeCallResultValue(item, depth + 1, maxDepth, budget);
+      if (budget.exceeded) return undefined;
+      if (safe !== undefined) out.push(safe);
+    }
+    return out;
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
+      const safe = sanitizeCallResultValue(value[key], depth + 1, maxDepth, budget);
+      if (budget.exceeded) return undefined;
+      if (safe !== undefined) out[key] = safe;
     }
     return out;
   }

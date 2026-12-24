@@ -458,6 +458,18 @@ export async function readMcpfsResource(
   return Array.isArray(result.contents) ? result.contents : [];
 }
 
+export async function callMcpfsToolRaw(
+  session: McpfsSession,
+  name: string,
+  args: Record<string, unknown>,
+  timeoutMs = MCPFS_CALL_DEFAULT_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  signal?.throwIfAborted();
+  const boundedTimeout = Math.min(MCPFS_CALL_MAX_TIMEOUT_MS, Math.max(1_000, Math.floor(timeoutMs)));
+  return sendRequest(session, "tools/call", { name, arguments: args }, boundedTimeout, signal);
+}
+
 export async function callMcpfsTool(
   session: McpfsSession,
   name: string,
@@ -465,9 +477,7 @@ export async function callMcpfsTool(
   timeoutMs = MCPFS_CALL_DEFAULT_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<ParsedMcpfsToolResult> {
-  signal?.throwIfAborted();
-  const boundedTimeout = Math.min(MCPFS_CALL_MAX_TIMEOUT_MS, Math.max(1_000, Math.floor(timeoutMs)));
-  const raw = await sendRequest(session, "tools/call", { name, arguments: args }, boundedTimeout, signal);
+  const raw = await callMcpfsToolRaw(session, name, args, timeoutMs, signal);
   return parseMcpfsToolResult(raw);
 }
 

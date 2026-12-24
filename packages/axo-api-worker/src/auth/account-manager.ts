@@ -44,6 +44,7 @@ import type {
   McpfsServersResponse,
   McpfsStatus,
   McpfsUiResourcesResponse,
+  McpfsUiToolCallRequest,
   McpfsUiToolsResponse,
   MessageOrigin,
 } from "@axo/protocol";
@@ -52,6 +53,7 @@ import { retireLegacyAppTables } from "./retire-legacy-apps";
 import {
   McpfsConnection,
   type McpfsCallRequest,
+  type McpfsCallUiToolOutcome,
   type McpfsOpenedFlow,
   type McpfsReadUiResourceOutcome,
   type McpfsSearchQuery,
@@ -955,6 +957,13 @@ export class AxoAccountManager extends DurableObject<Env> {
 
   async readMcpfsUiResource(input: { uri: string }): Promise<McpfsReadUiResourceOutcome> {
     return this.requireMcpfs().readUiResource(input);
+  }
+
+  async callMcpfsUiTool(
+    input: McpfsUiToolCallRequest,
+    context?: { hostId?: string; sessionId?: string },
+  ): Promise<McpfsCallUiToolOutcome> {
+    return this.requireMcpfs().callUiTool(input, context);
   }
 
   cancelCloudMcpfsTool(callId: string): void {

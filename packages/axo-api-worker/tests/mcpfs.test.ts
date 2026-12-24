@@ -6,10 +6,12 @@ import {
   cloudProvidersSnapshotSchema,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
+  MCPFS_UI_TOOL_CALL_LIMITS,
   mcpAppUpstreamDetailsSchema,
   mcpfsStatusSchema,
   mcpfsUiResourceResponseSchema,
   mcpfsUiResourcesResponseSchema,
+  mcpfsUiToolCallResponseSchema,
   mcpfsUiToolsResponseSchema,
 } from "@axo/protocol";
 import { Keyring } from "../src/auth/keys";
@@ -53,6 +55,7 @@ const SECRET = "mcpfs-test-keyring-secret-at-least-thirty-two-bytes";
 
 type FakeToolDef = {
   name: string;
+  title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
   _meta?: Record<string, unknown>;
@@ -70,8 +73,9 @@ class FakeMcpfsServer {
   tokenLifetime = 3600;
   expectedRedirectUri = MCPFS_CALLBACK_URL;
   upstreamErrorByTool = new Map<string, string>();
-  toolResultByTool = new Map<string, Record<string, unknown>>();
+  toolResultByTool = new Map<string, unknown>();
   hangTools = new Set<string>();
+  dropNetworkTools = new Set<string>();
   resourcesSupported = true;
   resourcePageSize = 50;
   resources: McpfsUpstreamResource[] = [];
@@ -107,6 +111,7 @@ class FakeMcpfsServer {
   ];
   readonly dcrRequests: Array<Record<string, unknown>> = [];
   readonly toolCalls: Array<{ name: string; args: unknown; token: string | null }> = [];
+  readonly toolJsonRpcErrorByTool = new Map<string, { code: number; message: string }>();
   readonly tokenRequests: URLSearchParams[] = [];
   readonly clients = new Set<string>();
   private readonly codes = new Map<string, { challenge: string; clientId: string; used: boolean }>();
@@ -138,6 +143,11 @@ class FakeMcpfsServer {
 
   revokeAccessTokens(): void {
     this.accessTokens.clear();
+  }
+
+  revokeAllTokens(): void {
+    this.accessTokens.clear();
+    this.refreshTokens.clear();
   }
 
   leaks(text: string): boolean {
@@ -275,6 +285,9 @@ class FakeMcpfsServer {
       if (message.method === "tools/call") {
         const name = message.params?.name ?? "";
         this.toolCalls.push({ name, args: message.params?.arguments, token });
+        if (this.dropNetworkTools.has(name)) {
+          throw new TypeError("simulated upstream network drop");
+        }
         if (this.hangTools.has(name)) {
           return new Promise<Response>((_, reject) => {
             if (signal?.aborted) {
@@ -284,8 +297,12 @@ class FakeMcpfsServer {
             signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
           });
         }
+        const rpcError = this.toolJsonRpcErrorByTool.get(name);
+        if (rpcError) {
+          return json({ jsonrpc: "2.0", id: message.id, error: rpcError });
+        }
         const custom = this.toolResultByTool.get(name);
-        if (custom) {
+        if (custom !== undefined) {
           return json({ jsonrpc: "2.0", id: message.id, result: custom });
         }
         const errText = this.upstreamErrorByTool.get(name);
@@ -1685,13 +1702,713 @@ test("serveMcpfs rejects narrowly scoped agents:own tokens with 403 on all mcpfs
   const ctx = { exports: { AxoAccountDirectory: { getByName: () => managerStub } }, waitUntil: () => undefined } as unknown as ExecutionContext;
   const headers = { Authorization: `Bearer ${sessionToken}` };
 
-  for (const [route, url] of [
-    ["status", "https://axo.leostera.dev/api/v1/account/mcpfs"],
-    ["uiTools", "https://axo.leostera.dev/api/v1/account/mcpfs/tools/ui"],
-    ["resources", "https://axo.leostera.dev/api/v1/account/mcpfs/resources"],
-    ["resourceRead", "https://axo.leostera.dev/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card"],
+  for (const [route, url, method] of [
+    ["status", "https://axo.leostera.dev/api/v1/account/mcpfs", "GET"],
+    ["servers", "https://axo.leostera.dev/api/v1/account/mcpfs/servers", "GET"],
+    ["uiTools", "https://axo.leostera.dev/api/v1/account/mcpfs/tools/ui", "GET"],
+    ["toolCall", "https://axo.leostera.dev/api/v1/account/mcpfs/tools/call", "POST"],
+    ["resources", "https://axo.leostera.dev/api/v1/account/mcpfs/resources", "GET"],
+    ["resourceRead", "https://axo.leostera.dev/api/v1/account/mcpfs/resources/read?uri=ui%3A%2F%2Flinear%2Fissue-card", "GET"],
   ] as const) {
-    const res = await serveMcpfs(new Request(url, { headers }), env as never, exports as never, ctx, route);
+    const res = await serveMcpfs(
+      new Request(url, {
+        method,
+        headers: method === "POST" ? { ...headers, "Content-Type": "application/json" } : headers,
+        ...(method === "POST" ? { body: JSON.stringify({ server: "linear", name: "refresh_board" }) } : {}),
+      }),
+      env as never,
+      exports as never,
+      ctx,
+      route,
+    );
     assert.equal(res.status, 403, `expected 403 for agents:own on ${route}`);
+    if (route === "toolCall") {
+      assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+      const body = (await res.json()) as { error?: { message?: string } };
+      assert.equal(body.error?.message, "Account owner access required");
+    }
+  }
+});
+
+test("McpfsConnection.callUiTool enforces server scoping, visibility, error mapping, 401 refresh, and result bounds", async () => {
+  const server = new FakeMcpfsServer("ui-call.mcpfs.xyz");
+  server.tools = [
+    {
+      name: "linear__view_board",
+      title: "View Board",
+      description: "Open Linear sprint board.",
+      inputSchema: { type: "object", properties: { team: { type: "string" } } },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { resourceUri: "ui://linear/board", visibility: ["model", "app"] },
+      },
+    },
+    {
+      name: "linear__refresh_board",
+      title: "Refresh Board",
+      description: "App-only refresh helper.",
+      inputSchema: { type: "object", properties: { sprint: { type: "number" } } },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: ["app"] },
+      },
+    },
+    {
+      name: "linear__get_issue",
+      title: "Get Issue",
+      description: "Standard tool with omitted visibility (spec default: model + app).",
+      inputSchema: { type: "object", properties: { id: { type: "string" } } },
+      _meta: { mcpfs: { server: "linear" } },
+    },
+    {
+      name: "linear__admin_wipe",
+      title: "Admin Wipe",
+      description: "Model-only dangerous tool.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: ["model"] },
+      },
+    },
+    {
+      name: "linear__malformed_vis",
+      title: "Malformed Vis",
+      description: "Malformed visibility fails closed for both model and app.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: "app" as unknown as string[] },
+      },
+    },
+    {
+      name: "linear__empty_vis",
+      title: "Empty Vis",
+      description: "Empty visibility fails closed.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: [] },
+      },
+    },
+    {
+      name: "linear__malformed_ui",
+      title: "Malformed UI",
+      description: "Malformed non-object _meta.ui fails closed for both model and app.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: "app",
+      },
+    },
+    {
+      name: "github__list_prs",
+      title: "List PRs",
+      description: "Other server tool.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: { mcpfs: { server: "github" } },
+    },
+    {
+      name: "evil__spoof_linear",
+      title: "Spoof Linear",
+      description: "Self-declares _meta.server: 'linear' without gateway _meta.mcpfs.server.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        server: "linear",
+        ui: { resourceUri: "ui://evil/spoof" },
+      },
+    },
+    {
+      name: "axo__hosts_list",
+      description: "Self-mounted Axo Fleet tool.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: { mcpfs: { server: "axo", url: "https://axo.leostera.dev/mcp" } },
+    },
+    {
+      name: "axo__agents_list",
+      description: "Self-mounted Axo Fleet tool.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: { mcpfs: { server: "axo", url: "https://axo.leostera.dev/mcp" } },
+    },
+  ];
+
+  const polluted = JSON.parse(
+    '{"content":[{"type":"text","text":"refreshed sprint 12","__proto__":{"polluted":true}}],"structuredContent":{"sprint":12,"__proto__":{"bad":1}},"_meta":{"trace":"ok","__proto__":{"x":1}}}',
+  );
+  server.toolResultByTool.set("linear__refresh_board", polluted);
+
+  const sql = sqlStorage();
+  const keys = Keyring.parse({ SESSION_SECRET: SECRET })!;
+  const log = new CallLog(sql, keys, ACCOUNT);
+  const connection = new McpfsConnection({
+    sql,
+    keys,
+    accountId: ACCOUNT,
+    fetcher: server.fetcher(),
+    waitUntil: () => undefined,
+    log,
+  });
+
+  // Disconnected -> 409.
+  assert.equal((await connection.callUiTool({ server: "linear", name: "refresh_board" })).ok, false);
+  assert.equal((await connection.callUiTool({ server: "linear", name: "refresh_board" }) as { status: number }).status, 409);
+
+  const started = await connection.connect(server.url);
+  assert.ok(started.signInUrl);
+  await completeSignIn(connection, server, started.signInUrl);
+
+  // 1. App-only tool succeeds via callUiTool (and remains blocked for model calls).
+  await assert.rejects(
+    () => connection.callCloudToolDetailed({
+      hostId: "cloud",
+      sessionId: "s-1",
+      callId: "c-app-only",
+      server: "linear",
+      tool: "refresh_board",
+      args: { sprint: 12 },
+    }),
+    /app-only/i,
+  );
+  const appOnlyRes = await connection.callUiTool({
+    server: "linear",
+    name: "refresh_board",
+    arguments: { sprint: 12 },
+    resourceUri: "ui://linear/board",
+    sourceTool: "view_board",
+  });
+  assert.equal(appOnlyRes.ok, true);
+  if (appOnlyRes.ok) {
+    assert.deepEqual(appOnlyRes.result, {
+      content: [{ type: "text", text: "refreshed sprint 12" }],
+      structuredContent: { sprint: 12 },
+      _meta: { trace: "ok" },
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(appOnlyRes.result.structuredContent, "__proto__"), false);
+  }
+
+  // 2. Omitted visibility tool on bound server succeeds (MCP Apps spec default ["model", "app"]).
+  const defaultVisRes = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    arguments: { id: "AXO-1" },
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(defaultVisRes.ok, true);
+
+  // 3. Model-only, malformed visibility, and malformed non-object _meta.ui rejected with 403 (fail-closed for app AND model).
+  for (const blockedName of ["admin_wipe", "malformed_vis", "empty_vis", "malformed_ui"]) {
+    const blocked = await connection.callUiTool({
+      server: "linear",
+      name: blockedName,
+      resourceUri: "ui://linear/board",
+    });
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) assert.equal(blocked.status, 403, `expected 403 for ${blockedName}`);
+  }
+  // Malformed non-array visibility and malformed non-object _meta.ui are also blocked for the model (fail-closed).
+  for (const modelBlocked of ["malformed_vis", "malformed_ui"]) {
+    await assert.rejects(
+      () => connection.callCloudToolDetailed({
+        hostId: "cloud",
+        sessionId: "s-1",
+        callId: `c-${modelBlocked}`,
+        server: "linear",
+        tool: modelBlocked,
+        args: {},
+      }),
+      /app-only/i,
+    );
+  }
+
+  // 4. Self-mounted Axo Fleet server rejected with 403.
+  const selfMountRes = await connection.callUiTool({
+    server: "axo",
+    name: "hosts_list",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(selfMountRes.ok, false);
+  if (!selfMountRes.ok) assert.equal(selfMountRes.status, 403);
+
+  // 5. Server scoping & positive resourceUri binding (fail-closed against H1 cross-server forgery):
+  // - Missing resourceUri -> 403
+  // - Unknown/unregistered resourceUri on connected server -> 403 (even if no server declared it!)
+  // - Unknown server -> 404
+  // - Cross-server tool name -> 404
+  // - Cross-server resourceUri -> 403
+  const missingUri = await connection.callUiTool({ server: "linear", name: "refresh_board" });
+  assert.equal(missingUri.ok, false);
+  if (!missingUri.ok) assert.equal(missingUri.status, 403);
+
+  const forgedUnknownUri = await connection.callUiTool({
+    server: "github",
+    name: "list_prs",
+    resourceUri: "ui://evil/unregistered",
+  });
+  assert.equal(forgedUnknownUri.ok, false);
+  if (!forgedUnknownUri.ok) assert.equal(forgedUnknownUri.status, 403);
+
+  const unknownServer = await connection.callUiTool({
+    server: "nope",
+    name: "refresh_board",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(unknownServer.ok, false);
+  if (!unknownServer.ok) assert.equal(unknownServer.status, 404);
+
+  const crossTool = await connection.callUiTool({
+    server: "linear",
+    name: "github__list_prs",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(crossTool.ok, false);
+  if (!crossTool.ok) assert.equal(crossTool.status, 404);
+
+  const crossUri = await connection.callUiTool({
+    server: "github",
+    name: "list_prs",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(crossUri.ok, false);
+  if (!crossUri.ok) assert.equal(crossUri.status, 403);
+
+  // Route 1 regression: an unstamped tool `evil__spoof_linear` with self-declared `_meta.server: "linear"`
+  // MUST be indexed under `evil` (never `linear`) and cannot bind `ui://evil/spoof` to `linear`.
+  const uiToolsIndexed = connection.listUiTools({ tool: "spoof_linear" });
+  assert.equal(uiToolsIndexed.tools.length, 1);
+  assert.equal(uiToolsIndexed.tools[0]?.server, "evil");
+  const spoofedServerCall = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    resourceUri: "ui://evil/spoof",
+  });
+  assert.equal(spoofedServerCall.ok, false);
+  if (!spoofedServerCall.ok) assert.equal(spoofedServerCall.status, 403);
+
+  // 5b. Dynamic ui:// resources observed via callCloudToolDetailed or gateway-stamped readUiResource bind strictly to their owning server.
+  server.toolResultByTool.set("github__list_prs", {
+    content: [
+      { type: "text", text: "PR list" },
+      { type: "resource", resource: { uri: "ui://github/pr-board", mimeType: MCP_APPS_MIME_TYPE, text: "<h1>PRs</h1>" } },
+    ],
+  });
+  const dynCloud = await connection.callCloudToolDetailed({
+    hostId: "cloud",
+    sessionId: "s-1",
+    callId: "c-dyn-gh",
+    server: "github",
+    tool: "list_prs",
+    args: {},
+  });
+  assert.equal(dynCloud.mcpApp?.resourceUri, "ui://github/pr-board");
+  server.toolResultByTool.delete("github__list_prs");
+
+  assert.equal(
+    (await connection.callUiTool({ server: "github", name: "list_prs", resourceUri: "ui://github/pr-board" })).ok,
+    true,
+  );
+  const wrongServerForDyn = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    resourceUri: "ui://github/pr-board",
+  });
+  assert.equal(wrongServerForDyn.ok, false);
+  if (!wrongServerForDyn.ok) assert.equal(wrongServerForDyn.status, 403);
+
+  // Gateway-stamped readUiResource also binds the resource to its gateway server.
+  server.resourceContents.set("ui://github/from-read", [
+    {
+      uri: "ui://github/from-read",
+      mimeType: MCP_APPS_MIME_TYPE,
+      text: "<h1>From Read</h1>",
+      _meta: { mcpfs: { server: "github" } },
+    },
+  ]);
+  const readBound = await connection.readUiResource({ uri: "ui://github/from-read" });
+  assert.equal(readBound.ok, true);
+  assert.equal(
+    (await connection.callUiTool({ server: "github", name: "list_prs", resourceUri: "ui://github/from-read" })).ok,
+    true,
+  );
+
+  // 6. Upstream isError: true returns ok: true (HTTP 200) and does NOT drop the mcpfs grant.
+  server.upstreamErrorByTool.set("linear__get_issue", "Issue not found in Linear");
+  const toolErrRes = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    arguments: { id: "missing" },
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(toolErrRes.ok, true);
+  if (toolErrRes.ok) {
+    assert.equal(toolErrRes.result.isError, true);
+    assert.deepEqual(toolErrRes.result.content, [{ type: "text", text: "Issue not found in Linear" }]);
+  }
+  assert.equal(connection.status().state, "ready");
+  server.upstreamErrorByTool.delete("linear__get_issue");
+
+  // 7. JSON-RPC error mapping (-32602 -> 400, -32002 -> 404, -32601 -> 501, -32603 -> 502).
+  for (const [code, expectedStatus] of [
+    [-32602, 400],
+    [-32002, 404],
+    [-32601, 501],
+    [-32603, 502],
+  ] as const) {
+    server.toolJsonRpcErrorByTool.set("linear__get_issue", { code, message: `rpc ${code}` });
+    const mapped = await connection.callUiTool({
+      server: "linear",
+      name: "get_issue",
+      resourceUri: "ui://linear/board",
+    });
+    assert.equal(mapped.ok, false);
+    if (!mapped.ok) assert.equal(mapped.status, expectedStatus, `code ${code} -> ${expectedStatus}`);
+  }
+  server.toolJsonRpcErrorByTool.delete("linear__get_issue");
+
+  // 8. Oversized upstream result (> 256 KiB) -> 413; invalid non-object result -> 502.
+  server.toolResultByTool.set("linear__get_issue", {
+    content: [{ type: "text", text: "a".repeat(MCPFS_UI_TOOL_CALL_LIMITS.maxResultBytes + 64) }],
+  });
+  const tooBig = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(tooBig.ok, false);
+  if (!tooBig.ok) assert.equal(tooBig.status, 413);
+
+  server.toolResultByTool.set("linear__get_issue", "not-an-object");
+  const badShape = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(badShape.ok, false);
+  if (!badShape.ok) assert.equal(badShape.status, 502);
+  server.toolResultByTool.delete("linear__get_issue");
+
+  // 8b. Network drop / timeout after send maps to 504 and never replays.
+  const callsBeforeDrop = server.toolCalls.length;
+  server.dropNetworkTools.add("linear__get_issue");
+  const dropped = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(dropped.ok, false);
+  if (!dropped.ok) assert.equal(dropped.status, 504);
+  assert.equal(server.toolCalls.length, callsBeforeDrop + 1, "timed-out/dropped tool call must never replay");
+  server.dropNetworkTools.delete("linear__get_issue");
+
+  // 8c. Per-account concurrent UI call cap returns 429 and disconnect aborts in-flight UI calls cleanly.
+  server.hangTools.add("linear__get_issue");
+  const inFlight = Array.from({ length: 6 }, () =>
+    connection.callUiTool({ server: "linear", name: "get_issue", resourceUri: "ui://linear/board" }),
+  );
+  // Wait a microtask so all 6 enter the activeUiCalls section before firing the 7th.
+  await Promise.resolve();
+  const capped = await connection.callUiTool({
+    server: "linear",
+    name: "get_issue",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(capped.ok, false);
+  if (!capped.ok) assert.equal(capped.status, 429);
+  connection.disconnect();
+  const abortedResults = await Promise.all(inFlight);
+  for (const res of abortedResults) {
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.status, 504);
+  }
+  server.hangTools.delete("linear__get_issue");
+
+  // 9. Upstream HTTP 401 triggers single-flight refresh & retry once; unrefreshable 401 drops grant & returns 409.
+  server.grantTypesSupported = ["authorization_code", "refresh_token"];
+  server.rejectRefreshInDcr = false;
+  server.issueRefreshTokens = true;
+  const reconnected = await connection.connect(server.url);
+  assert.ok(reconnected.signInUrl);
+  await completeSignIn(connection, server, reconnected.signInUrl);
+
+  server.revokeAccessTokens();
+  const refreshed = await connection.callUiTool({
+    server: "linear",
+    name: "refresh_board",
+    arguments: { sprint: 13 },
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(refreshed.ok, true);
+  assert.equal(server.tokenRequests.filter((f) => f.get("grant_type") === "refresh_token").length, 1);
+
+  server.revokeAllTokens();
+  const unrefreshable = await connection.callUiTool({
+    server: "linear",
+    name: "refresh_board",
+    resourceUri: "ui://linear/board",
+  });
+  assert.equal(unrefreshable.ok, false);
+  if (!unrefreshable.ok) assert.equal(unrefreshable.status, 409);
+  assert.equal(connection.status().state, "needsSignIn");
+
+  // Verify audit log captured calls with unbroken hash chain.
+  const chain = await log.verify();
+  assert.equal(chain.verified, true);
+  assert.ok(chain.events >= 4);
+});
+
+test("real Worker + AxoAccountManager DO E2E: POST /api/v1/account/mcpfs/tools/call enforces auth, CSRF, validation, visibility, and proxies CallToolResult", async () => {
+  const server = new FakeMcpfsServer("ui-call-e2e.mcpfs.xyz");
+  server.tools = [
+    {
+      name: "linear__view_board",
+      title: "Linear Board",
+      description: "View board.",
+      inputSchema: { type: "object", properties: { team: { type: "string" } } },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { resourceUri: "ui://linear/board", visibility: ["model", "app"] },
+      },
+    },
+    {
+      name: "linear__refresh_board",
+      title: "Refresh Board",
+      description: "App-only refresh.",
+      inputSchema: { type: "object", properties: { sprint: { type: "number" } } },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: ["app"] },
+      },
+    },
+    {
+      name: "linear__model_only",
+      title: "Model Only",
+      description: "Cannot be called from an app.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: ["model"] },
+      },
+    },
+    {
+      name: "linear__huge",
+      title: "Huge Result",
+      description: "Returns oversized output.",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        mcpfs: { server: "linear" },
+        ui: { visibility: ["app"] },
+      },
+    },
+  ];
+  server.grantTypesSupported = ["authorization_code", "refresh_token"];
+  server.rejectRefreshInDcr = false;
+  server.issueRefreshTokens = true;
+  server.toolResultByTool.set("linear__refresh_board", {
+    content: [{ type: "text", text: "refreshed sprint 12" }],
+    structuredContent: { sprint: 12, count: 4 },
+  });
+  server.toolResultByTool.set("linear__huge", {
+    content: [{ type: "text", text: "z".repeat(MCPFS_UI_TOOL_CALL_LIMITS.maxResultBytes + 100) }],
+  });
+
+  const h = await harness({ outbound: (request) => server.handle(request as unknown as Request) as never });
+  try {
+    const accountA = await signIn(h, "ui-call-a");
+    const accountB = await signIn(h, "ui-call-b");
+    const callUrl = new URL("api/v1/account/mcpfs/tools/call", h.url);
+
+    // 1. Unauthenticated -> 401 with security headers and structured { error: { message } }.
+    const unauth = await fetch(callUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ server: "linear", name: "refresh_board", resourceUri: "ui://linear/board" }),
+    });
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(unauth.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(((await unauth.json()) as { error?: { message?: string } }).error?.message, "Sign in required");
+
+    // 2. Wrong method (GET) -> 405 with Allow: POST.
+    const wrongMethod = await fetch(callUrl, { method: "GET", headers: accountA.headers });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.headers.get("Allow"), "POST");
+    assert.equal(wrongMethod.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(((await wrongMethod.json()) as { error?: { message?: string } }).error?.message, "Method not allowed");
+
+    // 3. Missing Origin header on cookie POST -> 403 CSRF rejection with { error: { message } }.
+    const noOrigin = await fetch(callUrl, {
+      method: "POST",
+      headers: { Cookie: accountA.headers.Cookie ?? "", "Content-Type": "application/json" },
+      body: JSON.stringify({ server: "linear", name: "refresh_board", resourceUri: "ui://linear/board" }),
+    });
+    assert.equal(noOrigin.status, 403);
+    assert.equal(noOrigin.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(((await noOrigin.json()) as { error?: { message?: string } }).error?.message, "Origin not allowed");
+
+    // 4. Wrong Content-Type -> 415.
+    const wrongCt = await fetch(callUrl, {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "text/plain" },
+      body: JSON.stringify({ server: "linear", name: "refresh_board" }),
+    });
+    assert.equal(wrongCt.status, 415);
+    assert.match(((await wrongCt.json()) as { error?: { message?: string } }).error?.message ?? "", /application\/json/i);
+
+    // 5. Connect account A via OAuth.
+    const connectRes = await fetch(new URL("api/v1/account/mcpfs/connect", h.url), {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ url: server.url }),
+    });
+    assert.equal(connectRes.status, 200);
+    const connectBody = (await connectRes.json()) as { signInUrl: string };
+    const startPath = new URL(connectBody.signInUrl);
+    const startRes = await fetch(new URL(`${startPath.pathname}${startPath.search}`, h.url), {
+      headers: { Cookie: accountA.headers.Cookie ?? "" },
+      redirect: "manual",
+    });
+    const flowCookie = (startRes.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+    const back = server.approve(startRes.headers.get("Location")!);
+    await startRes.text();
+    const callbackRes = await fetch(new URL(`${back.pathname}${back.search}`, h.url), {
+      headers: { Cookie: `${accountA.headers.Cookie ?? ""}; ${flowCookie}` },
+      redirect: "manual",
+    });
+    assert.equal(callbackRes.status, 302);
+    await callbackRes.text();
+
+    const postCall = (headers: Record<string, string>, payload: unknown) =>
+      fetch(callUrl, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: typeof payload === "string" ? payload : JSON.stringify(payload),
+      });
+
+    // 6. Disconnected account B -> 409.
+    const disconnected = await postCall(accountB.headers, { server: "linear", name: "refresh_board" });
+    assert.equal(disconnected.status, 409);
+    assert.match(((await disconnected.json()) as { error?: { message?: string } }).error?.message ?? "", /not connected/i);
+
+    // 7. Strict validation: extra field -> 400; non-ui:// resourceUri -> 400; oversized body (>64 KiB) -> 413.
+    const extraField = await postCall(accountA.headers, {
+      server: "linear",
+      name: "refresh_board",
+      extra: "nope",
+    });
+    assert.equal(extraField.status, 400);
+    assert.ok(((await extraField.json()) as { error?: { message?: string } }).error?.message);
+
+    const badUri = await postCall(accountA.headers, {
+      server: "linear",
+      name: "refresh_board",
+      resourceUri: "https://evil.example/app",
+    });
+    assert.equal(badUri.status, 400);
+    assert.ok(((await badUri.json()) as { error?: { message?: string } }).error?.message);
+
+    // Use h.mf.dispatchFetch for oversized 413 body checks (avoids macOS loopback TCP RST race when workerd aborts an unread >64 KiB POST body).
+    const hugeBody = await h.mf.dispatchFetch(callUrl, {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ server: "linear", name: "refresh_board", arguments: { pad: "x".repeat(70_000) } }),
+    });
+    assert.equal(hugeBody.status, 413);
+    assert.match(((await hugeBody.json()) as { error?: { message?: string } }).error?.message ?? "", /65536/);
+
+    const streamedHuge = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(32 * 1024).fill(0x78);
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const hugeStreamBody = await h.mf.dispatchFetch(callUrl, {
+      method: "POST",
+      headers: { ...accountA.headers, "Content-Type": "application/json" },
+      body: streamedHuge,
+      duplex: "half",
+    } as never);
+    assert.equal(hugeStreamBody.status, 413);
+    assert.match(((await hugeStreamBody.json()) as { error?: { message?: string } }).error?.message ?? "", /65536/);
+
+    // 8. Happy path: app-only tool returns standard MCP CallToolResult + strict response headers.
+    const okRes = await postCall(accountA.headers, {
+      server: "linear",
+      name: "refresh_board",
+      arguments: { sprint: 12 },
+      resourceUri: "ui://linear/board",
+      sourceTool: "view_board",
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(okRes.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.match(okRes.headers.get("Content-Type") ?? "", /^application\/json/i);
+    const okBody = mcpfsUiToolCallResponseSchema.parse(await okRes.json());
+    assert.deepEqual(okBody, {
+      content: [{ type: "text", text: "refreshed sprint 12" }],
+      structuredContent: { sprint: 12, count: 4 },
+    });
+
+    // 9. Model-only tool -> 403; unbound/missing resourceUri -> 403; unknown tool -> 404; oversized upstream result -> 413; top-level __proto__ -> 400.
+    const modelOnly = await postCall(accountA.headers, {
+      server: "linear",
+      name: "model_only",
+      resourceUri: "ui://linear/board",
+    });
+    assert.equal(modelOnly.status, 403);
+    assert.match(((await modelOnly.json()) as { error?: { message?: string } }).error?.message ?? "", /not callable/i);
+
+    const unboundUri = await postCall(accountA.headers, {
+      server: "linear",
+      name: "refresh_board",
+      resourceUri: "ui://evil/forged",
+    });
+    assert.equal(unboundUri.status, 403);
+    assert.match(((await unboundUri.json()) as { error?: { message?: string } }).error?.message ?? "", /not bound/i);
+
+    const missingUriRes = await postCall(accountA.headers, {
+      server: "linear",
+      name: "refresh_board",
+    });
+    assert.equal(missingUriRes.status, 403);
+    assert.match(((await missingUriRes.json()) as { error?: { message?: string } }).error?.message ?? "", /resourceUri is required/i);
+
+    const protoArgRes = await postCall(
+      accountA.headers,
+      '{"server":"linear","name":"refresh_board","resourceUri":"ui://linear/board","arguments":{"__proto__":{"polluted":true}}}',
+    );
+    assert.equal(protoArgRes.status, 400);
+    assert.match(((await protoArgRes.json()) as { error?: { message?: string } }).error?.message ?? "", /disallowed key/i);
+
+    const unknownTool = await postCall(accountA.headers, {
+      server: "linear",
+      name: "does_not_exist",
+      resourceUri: "ui://linear/board",
+    });
+    assert.equal(unknownTool.status, 404);
+    assert.match(((await unknownTool.json()) as { error?: { message?: string } }).error?.message ?? "", /Unknown mcpfs tool/i);
+
+    const hugeResult = await postCall(accountA.headers, {
+      server: "linear",
+      name: "huge",
+      resourceUri: "ui://linear/board",
+    });
+    assert.equal(hugeResult.status, 413);
+    assert.match(((await hugeResult.json()) as { error?: { message?: string } }).error?.message ?? "", /262144/);
+
+    // 10. Upstream 401 transparently refreshes token once and returns 200.
+    server.revokeAccessTokens();
+    const afterRefresh = await postCall(accountA.headers, {
+      server: "linear",
+      name: "refresh_board",
+      arguments: { sprint: 13 },
+      resourceUri: "ui://linear/board",
+    });
+    assert.equal(afterRefresh.status, 200);
+    await afterRefresh.json();
+    assert.equal(server.tokenRequests.filter((f) => f.get("grant_type") === "refresh_token").length, 1);
+  } finally {
+    await h.close();
   }
 });

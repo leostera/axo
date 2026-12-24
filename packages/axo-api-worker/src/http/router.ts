@@ -290,6 +290,7 @@ const mcpfsRoute = (route: McpfsRoute) => (context: Context<Api>) =>
 app.get("/api/v1/account/mcpfs", mcpfsRoute("status"));
 app.get("/api/v1/account/mcpfs/servers", mcpfsRoute("servers"));
 app.get("/api/v1/account/mcpfs/tools/ui", mcpfsRoute("uiTools"));
+app.all("/api/v1/account/mcpfs/tools/call", mcpfsRoute("toolCall"));
 app.get("/api/v1/account/mcpfs/resources", mcpfsRoute("resources"));
 app.get("/api/v1/account/mcpfs/resources/read", mcpfsRoute("resourceRead"));
 app.post("/api/v1/account/mcpfs/connect", mcpfsRoute("connect"));
