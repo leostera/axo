@@ -40,6 +40,7 @@ export {
 
 export { exitWithAxod, watchLifeline } from "./lifeline.js";
 export { installRemoteView, parseRemoteViewConfig, RemoteSession, type RemoteViewConfig } from "./remote-view.js";
+export { registerWidgetTool, showWidget, WIDGET_GUIDANCE, type WidgetStore } from "./widget.js";
 
 export default function axoPiExtension(pi: ExtensionAPI): void | Promise<void> {
   // Pi goes when the axod that started it goes (RFD0041).

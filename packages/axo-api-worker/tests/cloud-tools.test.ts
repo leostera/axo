@@ -11,6 +11,7 @@ import { Keyring } from "../src/auth/keys";
 import { CallLog } from "../src/audit/call-log";
 import { cloudHostId } from "../src/cloud-host";
 import type { AccountAssets } from "../src/assets/store";
+import { assetKey } from "../src/assets/keys";
 import { sqlStorage } from "./sql-storage";
 
 // Only the unused Dynamic Worker runner needs this platform base class in these unit tests.
@@ -93,7 +94,8 @@ test("all account MCP definitions are reused, including every fleet category; no
   assert.match(await tools.call("files_upload_prepare", { sha256: "a".repeat(64), size: 1, name: "a.txt" }), /Unknown cloud tool/);
   assert.ok(tools.definitions.some(def => def.name === "files_list"));
   assert.ok(tools.definitions.some(def => def.name === "files_delete"));
-  for (const prefix of ["hosts_", "agents_", "sessions_", "projects_", "timers_", "terminals_", "computer_", "elicitation_", "files_"])
+  assert.ok(tools.definitions.some(def => def.name === "widget_create"), "widget_create must be visible on Axo Cloud");
+  for (const prefix of ["hosts_", "agents_", "sessions_", "projects_", "timers_", "terminals_", "computer_", "elicitation_", "files_", "widget_"])
     assert.ok(tools.definitions.some(def => def.name.startsWith(`${prefix}`)), prefix);
   assert.ok(tools.definitions.some(def => def.name === "agents_supervise"));
   assert.ok(tools.definitions.every(def => !/bash|filesystem|^fs_/.test(def.name)));
@@ -739,4 +741,116 @@ test("Cloud app_assets_* tools have Cloud-facing descriptions and clamp app_asse
   assert.equal(dispatchedIds.length, 2);
   assert.notEqual(dispatchedIds[0], dispatchedIds[1]);
   assert.deepEqual(cancelledIds, [dispatchedIds[1]]);
+});
+
+test("widget_create is callable on Axo Cloud, stores and publishes HTML, and returns ui:// resource metadata", async () => {
+  const f = fixture();
+  const storedObjects = new Map<string, { bytes: Uint8Array; sha256: string; contentType?: string }>();
+  const assets = new Map<string, { asset: string; name: string; mimeType: string; size: number; createdAt: number; version: number }>();
+  const published: Array<{ accountId: string; hostId: string; hash: string }> = [];
+  const fakeAssetsDO = {
+    list: async () => ({ assets: [...assets.values()], next: null, usage: { bytes: 0, assets: assets.size } }),
+    head: async (_accountId: string, hash: string) => assets.get(hash) ?? null,
+    reserve: async (_accountId: string, input: { hash: string; size: number; type: string; name: string }) => {
+      const existing = assets.get(input.hash);
+      if (existing) return { answer: "exists", asset: existing };
+      assets.set(input.hash, {
+        asset: `sha256:${input.hash}`,
+        name: input.name,
+        mimeType: input.type,
+        size: input.size,
+        createdAt: Date.now(),
+        version: 1,
+      });
+      return { answer: "reserved", version: 1 };
+    },
+    commit: async (_accountId: string, hash: string, _version: number, stored: boolean) => {
+      const found = assets.get(hash);
+      if (!stored || !found) return { ok: false };
+      return { ok: true, asset: found };
+    },
+    publishWidget: async (accountId: string, hostId: string, hash: string): Promise<"published" | "missing" | "quota"> => {
+      if (!assets.has(hash)) return "missing";
+      published.push({ accountId, hostId, hash });
+      return "published";
+    },
+  };
+  (f.options.exports as any).AxoAssetsDO = { getByName: () => fakeAssetsDO };
+  f.options.env = {
+    AXO_ASSETS: {
+      put: async (key: string, value: Uint8Array, opts: { sha256: string; httpMetadata?: { contentType?: string } }) => {
+        storedObjects.set(key, { bytes: value, sha256: opts.sha256, contentType: opts.httpMetadata?.contentType });
+        return { size: value.byteLength };
+      },
+    },
+  } as unknown as Env;
+
+  const tools = await createCloudTools(f.options);
+  assert.ok(tools.definitions.some((d) => d.name === "widget_create"));
+
+  const html = "<main><p>Cloud Chart</p></main>";
+  const raw = await tools.call("widget_create", { html, title: "Cloud Chart", alt: "Chart from Cloud", height: 360 });
+  const result = JSON.parse(raw) as {
+    isError?: boolean;
+    content: Array<Record<string, unknown>>;
+    structuredContent: Record<string, unknown>;
+    _meta?: { ui?: { resourceUri?: string } };
+  };
+  assert.notEqual(result.isError, true, raw);
+  const sha = String(result.structuredContent.sha256);
+  assert.match(sha, /^[0-9a-f]{64}$/);
+  assert.equal(result.structuredContent.webview, 1);
+  assert.equal(result.structuredContent.asset, `sha256:${sha}`);
+  assert.equal(result.structuredContent.uiUri, `ui://axo/widget/${sha}`);
+  assert.equal(result.structuredContent.mimeType, "text/html;profile=mcp-app");
+  assert.equal(result.structuredContent.url, `https://axo.leostera.dev/w/${sha}`);
+  assert.equal(result.structuredContent.public, true);
+  assert.deepEqual(result._meta, { ui: { resourceUri: `ui://axo/widget/${sha}` } });
+  assert.equal(published.length, 1);
+  assert.equal(published[0]?.hash, sha);
+  assert.equal(storedObjects.get(assetKey(ACCOUNT, sha))?.contentType, "text/html");
+
+  const privRaw = await tools.call("widget_create", { html: "<p>Private cloud widget</p>", public: false });
+  const priv = JSON.parse(privRaw) as { isError?: boolean; structuredContent: Record<string, unknown> };
+  assert.notEqual(priv.isError, true);
+  assert.equal(priv.structuredContent.public, false);
+  assert.equal(published.length, 1, "public:false must not call publishWidget");
+
+  // R2 put failure rolls back reservation cleanly via commit(..., false) and returns structured storageFailed error.
+  let commitStoredFlag: boolean | null = null;
+  const origCommit = fakeAssetsDO.commit;
+  fakeAssetsDO.commit = async (accountId, hash, version, stored) => {
+    commitStoredFlag = stored;
+    return origCommit(accountId, hash, version, stored);
+  };
+  const origPut = (f.options.env as any).AXO_ASSETS.put;
+  (f.options.env as any).AXO_ASSETS.put = async () => { throw new Error("R2 transient error"); };
+  const putFailed = JSON.parse(await tools.call("widget_create", { html: "<p>R2 fail</p>" })) as {
+    isError?: boolean;
+    structuredContent?: { error?: { code?: string } };
+  };
+  assert.equal(putFailed.isError, true);
+  assert.equal(putFailed.structuredContent?.error?.code, "storageFailed");
+  assert.equal(commitStoredFlag, false);
+  (f.options.env as any).AXO_ASSETS.put = origPut;
+  fakeAssetsDO.commit = origCommit;
+
+  // publishWidget exception and quota responses return structured errors instead of throwing.
+  const origPublish = fakeAssetsDO.publishWidget;
+  fakeAssetsDO.publishWidget = async () => { throw new Error("R2 public put error"); };
+  const pubThrow = JSON.parse(await tools.call("widget_create", { html: "<p>Pub throw</p>" })) as {
+    isError?: boolean;
+    structuredContent?: { error?: { code?: string } };
+  };
+  assert.equal(pubThrow.isError, true);
+  assert.equal(pubThrow.structuredContent?.error?.code, "publishFailed");
+
+  fakeAssetsDO.publishWidget = async () => "quota" as const;
+  const pubQuota = JSON.parse(await tools.call("widget_create", { html: "<p>Pub quota</p>" })) as {
+    isError?: boolean;
+    structuredContent?: { error?: { code?: string } };
+  };
+  assert.equal(pubQuota.isError, true);
+  assert.equal(pubQuota.structuredContent?.error?.code, "quota");
+  fakeAssetsDO.publishWidget = origPublish;
 });

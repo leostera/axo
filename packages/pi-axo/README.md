@@ -25,7 +25,7 @@ The extension starts listening during extension initialization, then binds only 
 
 ## Axo MCP server
 
-When Axod also passes `AXOD` (its executable) and `AXO_SOCKET` (its local socket), the extension registers `axod mcp` for this Session as the `axo` MCP server with `codemode` exposure (`src/mcp.ts`). Its tools are not declared to the model; codemode scripts call them as `tools.mcp__axo__<tool>(...)` and read their instructions with `describeNamespace("mcp__axo")`. See RFD0015. The registration is independent of the bridge, and nothing is registered outside Axo.
+Account-wide Axo capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, MCP App widgets via `widget_create`, file uploads via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served over `https://axo.leostera.dev/mcp` (available via mcpfs `servers/axo/` when mounted). This extension does not spawn a local stdio MCP server.
 
 ## Questions in Pi
 
@@ -64,27 +64,19 @@ The extension forwards structured Pi events to Axod only. Its `/resume` request 
 
 ## Widgets
 
-Use `attach({ path })` for a file in this Session's folder (up to 5 GiB). Axod stores the file privately and the result attaches it to the conversation. Attaching never publishes it.
+Use the local `widget` tool (`src/widget.ts`) for a self-contained interactive HTML diagram, chart or sketch (inline `html` up to 1 MiB, or a local file `path` inside the Session's folder up to 8 MiB). It calls `axo.session.webview.store` on the **Axod** socket (not the Pi bridge), returning `details.webview: 1` along with the public `/w/<64-hex-digest>` URL and the MCP App resource URI (`ui://axo/widget/<64-hex-digest>`).
 
-Use `widget` for a self-contained interactive HTML diagram, chart or sketch. New widgets are **public to anyone with the link** (`/w/<64-hex-digest>`); do not put private information in them. This does not make old private assets public. New results keep the installed-client `details.webview: 1` format and use `axo.session.webview.store` on the **Axod** socket, not the Pi bridge.
+Cloud sessions and external MCP clients create the same widgets via `widget_create` on `https://axo.leostera.dev/mcp`, which stores and publishes inline HTML directly in the account's assets and returns `ui://axo/widget/<64-hex-digest>` (`text/html;profile=mcp-app`) plus `_meta.ui.resourceUri`.
 
-Design for phone, tablet and desktop. Use the host CSS variables (`--fg`, `--bg`, `--muted`, `--accent`, `--border`, `--font`, `--mono`, `--radius`); keep normal text contrast at least 4.5:1 in both light and dark modes. Provide keyboard and touch access, an informative `alt`, and reduced-motion alternatives. For scripted presentation, read `window.axoWidget.environment` (`{ version: 1, colorScheme: 'light' | 'dark', reducedMotion: boolean }`) initially and again on `axo:environment`.
+By default (`public: true`), new widgets are **public to anyone with the link** (`/w/<64-hex-digest>`); do not put private information in public widgets (pass `public: false` to keep a widget private to the account). This does not make old private assets public.
 
-## Sharing a conversation
+Design for phone, tablet and desktop. Use the host CSS variables (`--fg`, `--bg`, `--muted`, `--accent`, `--border`, `--font`, `--mono`, `--radius`) and MCP Apps `--color-*` tokens; keep normal text contrast at least 4.5:1 in both light and dark modes. Provide keyboard and touch access, an informative `alt`, and reduced-motion alternatives. For scripted presentation, read `window.axoWidget.environment` (`{ version: 1, colorScheme: 'light' | 'dark', reducedMotion: boolean }`) initially and again on `axo:environment`.
 
-`/axo-share` prepares a read-only snapshot of the current branch. Review its private preview on this Mac (`~/.axo/shares/<operation-id>.json`, mode 0600). Only after **your approval for this snapshot** will Axo publish it at `https://axo.leostera.dev/s/<share-id>/<slug>`. Anyone with the link can read it.
-
-- **Default:** includes recorded, visible thinking text in transcript order, words, tool activity (output capped at 4,000 characters), and image and video attachments. Reasoning text and filenames receive the same text redaction as messages. Image pixels, video frames, audio and embedded metadata are **unchanged**; inspect them before approving. Hidden/redacted thinking, provider signatures and opaque state are never included. Widget results and widget links are omitted; HTML is not redacted. Known secret patterns are scrubbed before model review. Clef flags likely sensitive fields; Haiku names exact substrings to remove. Without a classifier all fields go to Haiku. Errors stop publication. Review is best effort; the scrubbed text goes to the model providers. `AXO_SHARE_CLASSIFIER` and `AXO_SHARE_REDACTOR` (`provider/model-id`) override model selection.
-- **`--no-redact`:** same snapshot limits, but no scrubbing or redaction model calls. Includes successful current and historical widget metadata unchanged. Private information in text or included pages is not removed.
-- **`--dry-run`:** saves only the preview; never uploads media bytes, requests approval or publishes. Native attachment markers may need a read-only lookup for exact metadata. Works with either mode.
-
-Media is limited to 32 distinct images, videos and included widgets together, up to 32 MiB total of images and widgets. Videos may be up to 5 GiB each. MP4 (including M4V), WebM and QuickTime videos are shared as recorded, without transcoding. An unsupported video attachment stops the share instead of being left out. Pi hashes inline images locally, preserves media-only rows, and sends only transcript selectors to Axod. Only after approval does Axod stage recorded inline bytes privately; a missing attachment, changed content or exceeded limit stops publication. Native markers in user messages and tool results are resolved by asset, never by opening a path from chat.
-
-The approval card is an Axo agent elicitation for this Session on the Axod socket. Decline, timeout, disconnection and malformed answers are not consent. Progress, safe errors and the final URL are recorded as `axo_share_status` custom entries, grouped by operation ID; they are not user/assistant messages and do not start a turn. Pi also notifies its local UI. The same operation ID is the publication ID; if a reply is lost, Pi uses read-only lookup, never a blind retry. On session start an interrupted operation is cancelled if it had not begun publishing, otherwise checked by publication ID. An unverified result stays uncertain.
+For general file uploads, use `files_upload_prepare` / `files_list` / `files_delete` on `https://axo.leostera.dev/mcp`.
 
 ## Session title, emoji, and activity
 
-On the first user turn of an unnamed conversation, the extension adds a structured prompt section asking Pi to call `await tools.axo_set_title({ title, emoji })` through codemode in that same turn with a concise title and one representative emoji. The tool has codemode-only exposure (no separate model declaration) and remains available to update both when the conversation's focus materially changes; the prompt discourages renaming on routine turns. Titles are persisted through Pi's public `setSessionName()` API, and the current emoji is saved as a Pi custom entry that does not enter model context. Axod receives only validated title/emoji metadata through the exact bound bridge and stores the sidebar projection locally. Naming guidance also refreshes on hidden recovery turns; it must not depend on the title tool appearing in the active declarations.
+The extension injects an `axo` system prompt section (`before_agent_start`) reminding the agent of its `sessionId`, the local `widget` tool, and account-wide tools on `https://axo.leostera.dev/mcp` — including `agents_update` to keep the session's title and emoji concise and representative, and `sessions_share` to share transcripts.
 
 ### Restart continuation
 
@@ -92,7 +84,7 @@ Interrupted work uses the public Pi custom-message API with `display: false`, `d
 
 ### Extension tool exposure
 
-The local title tool is codemode-only. Axo MCP tools already use codemode exposure (`mcp.ts`). The other `registerTool` site (`remote-view.ts`) creates presentation proxies for tool calls executed on another host; those are not additional local capabilities and retain their replay behavior. No built-in coding tools or unrelated extensions are reconfigured.
+This extension registers the local `widget` tool (`src/widget.ts`). The other `registerTool` site (`remote-view.ts`) creates presentation proxies for tool calls executed on another host; those are not additional local capabilities and retain their replay behavior. No built-in coding tools or unrelated extensions are reconfigured.
 
 The extension also forwards Pi's public agent-settled and blocking-UI-prompt lifecycle events. Axod derives sidebar status as ready, working, or needs attention from those events. A starting/disconnected Pi binding is not presented as ready. The attention indicator means Pi is currently waiting in a blocking UI prompt; arbitrary terminal output is never inspected to infer status.
 

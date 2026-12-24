@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { assetListSchema, assetSchema } from "@axo/protocol";
+import { assetListSchema, assetSchema, MCP_APPS_MIME_TYPE, mcpAppToolMetaSchema, WEBVIEW_LIMITS, webviewDetailsSchema } from "@axo/protocol";
 import { harness, signIn, signInNative, type AccountSession, type Harness } from "./harness";
 import { objectRows } from "./storage";
 import { pairHost } from "./account-support";
@@ -269,4 +269,196 @@ test("parallel uploads can't overshoot the quota: reservations count from the st
       'large.bin', 1, 'test', 'reserved', 1, 9007199254740991 FROM filler`, true); });
   const results = await Promise.all([put(h, person.headers, bytesOf("one")), put(h, person.headers, bytesOf("two"))]);
   assert.deepEqual(results.map((response) => response.status).sort(), [201, 413]);
+});
+
+async function mcpRpc(
+  h: Harness,
+  headers: Record<string, string>,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<{ result?: Record<string, unknown>; error?: { code: number; message: string } }> {
+  const response = await fetch(new URL("mcp", h.url), {
+    method: "POST",
+    headers: {
+      ...headers,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+}
+
+test("/mcp widget_create stores, publishes, deduplicates, and serves MCP App widgets", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const person = await signInNative(h);
+
+  const listResp = await mcpRpc(h, person.headers, "tools/list");
+  const tools = (listResp.result as { tools: Array<{ name: string; _meta?: { ui?: unknown } }> }).tools;
+  const widgetTool = tools.find((tool) => tool.name === "widget_create");
+  assert.ok(widgetTool, "widget_create must be exposed on /mcp");
+  // Dynamic widget URIs are concrete only after hashing; tools/list must not advertise an unexpanded template.
+  assert.equal(widgetTool._meta, undefined);
+  const templatesResp = await mcpRpc(h, person.headers, "resources/templates/list");
+  const templates = (templatesResp.result as { resourceTemplates: Array<{ uriTemplate: string; mimeType?: string }> }).resourceTemplates;
+  assert.ok(templates.some((tpl) => tpl.uriTemplate === "ui://axo/widget/{sha256}" && tpl.mimeType === MCP_APPS_MIME_TYPE));
+
+  const html = "<!doctype html><main><h1>Throughput</h1><p>42 req/s</p></main>";
+  const expectedSha = hex(bytesOf(html));
+  const createdResp = await mcpRpc(h, person.headers, "tools/call", {
+    name: "widget_create",
+    arguments: { html, title: "Throughput", alt: "Live throughput summary", height: 420 },
+  });
+  const created = createdResp.result as {
+    isError?: boolean;
+    content: Array<Record<string, unknown>>;
+    structuredContent: Record<string, unknown>;
+    _meta?: { ui?: { resourceUri?: string } };
+  };
+  assert.notEqual(created.isError, true, JSON.stringify(created));
+  assert.deepEqual(created._meta, { ui: { resourceUri: `ui://axo/widget/${expectedSha}` } });
+  assert.equal(mcpAppToolMetaSchema.safeParse(created._meta?.ui).success, true);
+  assert.equal(created.structuredContent.webview, 1);
+  assert.equal(created.structuredContent.asset, `sha256:${expectedSha}`);
+  assert.equal(created.structuredContent.sha256, expectedSha);
+  assert.equal(created.structuredContent.title, "Throughput");
+  assert.equal(created.structuredContent.alt, "Live throughput summary");
+  assert.equal(created.structuredContent.height, 420);
+  assert.equal(created.structuredContent.size, bytesOf(html).byteLength);
+  assert.equal(created.structuredContent.mimeType, MCP_APPS_MIME_TYPE);
+  assert.equal(created.structuredContent.uri, `axo://assets/${expectedSha}`);
+  assert.equal(created.structuredContent.uiUri, `ui://axo/widget/${expectedSha}`);
+  assert.equal(created.structuredContent.public, true);
+  assert.ok(String(created.structuredContent.url).endsWith(`/w/${expectedSha}`));
+  assert.ok(String(created.structuredContent.fetchUrl).endsWith(`/api/v1/account/assets/${expectedSha}`));
+  assert.ok(String(created.structuredContent.publicFetchUrl).endsWith(`/api/public-widgets/${expectedSha}`));
+  assert.equal(
+    webviewDetailsSchema.safeParse({
+      webview: created.structuredContent.webview,
+      asset: created.structuredContent.asset,
+      title: created.structuredContent.title,
+      alt: created.structuredContent.alt,
+      height: created.structuredContent.height,
+      size: created.structuredContent.size,
+    }).success,
+    true,
+  );
+  const resourceLink = created.content.find((block) => block.type === "resource_link");
+  assert.deepEqual(resourceLink, {
+    type: "resource_link",
+    uri: `ui://axo/widget/${expectedSha}`,
+    name: "Throughput.html",
+    title: "Throughput",
+    description: "Live throughput summary",
+    mimeType: MCP_APPS_MIME_TYPE,
+  });
+
+  // Deduplicates identical HTML to the same SHA-256.
+  const dedupResp = await mcpRpc(h, person.headers, "tools/call", {
+    name: "widget_create",
+    arguments: { html },
+  });
+  const dedup = dedupResp.result as { isError?: boolean; structuredContent: Record<string, unknown> };
+  assert.notEqual(dedup.isError, true);
+  assert.equal(dedup.structuredContent.sha256, expectedSha);
+  assert.equal(dedup.structuredContent.title, "Widget");
+  assert.equal(dedup.structuredContent.alt, "Widget");
+  assert.equal(dedup.structuredContent.height, WEBVIEW_LIMITS.defaultHeight);
+
+  // Calling public:false for HTML that is already public must truthfully report public:true.
+  const alreadyPubResp = await mcpRpc(h, person.headers, "tools/call", {
+    name: "widget_create",
+    arguments: { html, public: false },
+  });
+  const alreadyPub = alreadyPubResp.result as { isError?: boolean; structuredContent: Record<string, unknown>; content: Array<{ text?: string }> };
+  assert.notEqual(alreadyPub.isError, true);
+  assert.equal(alreadyPub.structuredContent.public, true);
+  assert.ok(String(alreadyPub.structuredContent.publicFetchUrl).endsWith(`/api/public-widgets/${expectedSha}`));
+  assert.match(alreadyPub.content[0]?.text ?? "", /already published publicly/);
+
+  // Profile gating: widget_create is not exposed on /mcp/managed-agents.
+  const scopedResp = await fetch(new URL("mcp/managed-agents", h.url), {
+    method: "POST",
+    headers: { ...person.headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "widget_create", arguments: { html } } }),
+  });
+  assert.equal(scopedResp.status, 200);
+  const scopedJson = (await scopedResp.json()) as { error?: { code: number; message: string } };
+  assert.equal(scopedJson.error?.code, -32602);
+  assert.match(scopedJson.error?.message ?? "", /not exposed on \/mcp\/managed-agents/);
+
+  // Served through MCP resources/list and resources/read.
+  const listed = (await mcpRpc(h, person.headers, "resources/list")).result as {
+    resources: Array<{ uri: string; mimeType: string }>;
+  };
+  assert.ok(listed.resources.some((r) => r.uri === `ui://axo/widget/${expectedSha}` && r.mimeType === MCP_APPS_MIME_TYPE));
+  const readUi = (await mcpRpc(h, person.headers, "resources/read", { uri: `ui://axo/widget/${expectedSha}` })).result as {
+    contents: Array<{ uri: string; mimeType: string; text: string; _meta?: { ui?: unknown } }>;
+  };
+  assert.equal(readUi.contents[0]?.mimeType, MCP_APPS_MIME_TYPE);
+  assert.equal(readUi.contents[0]?.text, html);
+  assert.ok(readUi.contents[0]?._meta?.ui);
+
+  // Fetchable both authenticated (account asset) and unauthenticated (public widget).
+  const accountFetch = await get(h, person.headers, expectedSha);
+  assert.equal(accountFetch.status, 200);
+  assert.equal(await accountFetch.text(), html);
+  const publicFetch = await fetch(new URL(`api/public-widgets/${expectedSha}`, h.url));
+  assert.equal(publicFetch.status, 200);
+  assert.equal(publicFetch.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.match(publicFetch.headers.get("content-disposition") ?? "", /^attachment;/);
+  assert.equal(await publicFetch.text(), html);
+});
+
+test("/mcp widget_create supports public:false and rejects invalid inputs and non-HTML hash conflicts", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const person = await signInNative(h);
+
+  const privateHtml = "<section>Private dashboard</section>";
+  const privateSha = hex(bytesOf(privateHtml));
+  const privResp = await mcpRpc(h, person.headers, "tools/call", {
+    name: "widget_create",
+    arguments: { html: privateHtml, title: "Private", public: false },
+  });
+  const priv = privResp.result as { isError?: boolean; structuredContent: Record<string, unknown> };
+  assert.notEqual(priv.isError, true);
+  assert.equal(priv.structuredContent.public, false);
+  assert.equal(priv.structuredContent.publicFetchUrl, undefined);
+  assert.equal((await get(h, person.headers, privateSha)).status, 200);
+  assert.equal((await fetch(new URL(`api/public-widgets/${privateSha}`, h.url))).status, 404);
+
+  const cases: Array<{ label: string; args: Record<string, unknown> }> = [
+    { label: "empty html", args: { html: "   " } },
+    { label: "NUL byte", args: { html: "<p>\0</p>" } },
+    { label: "oversized html", args: { html: "a".repeat(WEBVIEW_LIMITS.inlineBytes + 1) } },
+    { label: "low height", args: { html: "<p>ok</p>", height: 79 } },
+    { label: "high height", args: { html: "<p>ok</p>", height: 2001 } },
+    { label: "non-integer height", args: { html: "<p>ok</p>", height: 120.5 } },
+    { label: "blank title", args: { html: "<p>ok</p>", title: "  " } },
+    { label: "overlong title", args: { html: "<p>ok</p>", title: "t".repeat(WEBVIEW_LIMITS.titleChars + 1) } },
+    { label: "blank alt", args: { html: "<p>ok</p>", alt: "" } },
+    { label: "non-boolean public", args: { html: "<p>ok</p>", public: "true" } },
+    { label: "unknown argument", args: { html: "<p>ok</p>", extra: 1 } },
+  ];
+  for (const { label, args } of cases) {
+    const resp = await mcpRpc(h, person.headers, "tools/call", { name: "widget_create", arguments: args });
+    const res = resp.result as { isError?: boolean; structuredContent?: { error?: { code?: string } } };
+    assert.equal(res.isError, true, `expected error for ${label}`);
+    assert.equal(res.structuredContent?.error?.code, "invalidInput", `expected invalidInput for ${label}`);
+  }
+
+  // Non-HTML asset with identical bytes must fail cleanly with conflict rather than returning a broken ui:// URI.
+  const collisionText = "<p>uploaded as plain text first</p>";
+  const putResp = await put(h, person.headers, bytesOf(collisionText), { name: "note.txt", type: "text/plain" });
+  assert.equal(putResp.status, 201);
+  const conflictResp = await mcpRpc(h, person.headers, "tools/call", {
+    name: "widget_create",
+    arguments: { html: collisionText },
+  });
+  const conflict = conflictResp.result as { isError?: boolean; structuredContent?: { error?: { code?: string } } };
+  assert.equal(conflict.isError, true);
+  assert.equal(conflict.structuredContent?.error?.code, "conflict");
 });

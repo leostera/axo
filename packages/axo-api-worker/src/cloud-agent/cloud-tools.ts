@@ -19,7 +19,10 @@ export const CLOUD_TOOL_OUTPUT_BYTES = 64 * 1024;
  */
 export const CLOUD_ASSET_READ_MAX_BYTES = 30 * 1024;
 
-/** Fleet tools that require a local HTTP client / Bearer token and are unusable on Axo Cloud. */
+/**
+ * Fleet tools that require a local HTTP client / Bearer token and are unusable on Axo Cloud.
+ * Note: `widget_create` stores and publishes widgets directly via AxoAssetsDO + R2, so it stays visible on Axo Cloud.
+ */
 const CLOUD_HIDDEN_FLEET_TOOLS = new Set(["files_upload_prepare"]);
 
 type McpfsCloudToolName =

@@ -177,11 +177,37 @@ test("bridges Pi events and remote commands without owning the Pi process", asyn
     assert.equal(listedCommands.type === "event" && listedCommands.name, "pi.commands");
     if (listedCommands.type !== "event") throw Error("expected command catalog");
 
-    // Legacy local tools (widget, attach, axo_set_title) are served over /mcp, not registered by pi-axo.
+    // Local widget tool is registered via axo.session.webview.store; legacy webview/attach/axo_set_title remain absent.
     assert.equal(tools.has("webview"), false);
-    assert.equal(tools.has("widget"), false);
+    assert.equal(tools.has("widget"), true);
     assert.equal(tools.has("attach"), false);
     assert.equal(tools.has("axo_set_title"), false);
+
+    const widgetTool = tools.get("widget")!;
+    const widgetResult = await widgetTool.execute(
+      "widget-call-1",
+      { title: "Demo", alt: "Demo widget", html: "<main>Hello</main>", height: 240 },
+      new AbortController().signal,
+      undefined,
+      context as unknown as ExtensionToolContext,
+    );
+    assert.deepEqual(widgetResult.details, {
+      webview: 1,
+      asset: attachment.asset,
+      title: "Demo",
+      alt: "Demo widget",
+      height: 240,
+      size: 12,
+    });
+    assert.ok(uploads.some(call => (call as { method?: string }).method === "axo.session.webview.store"));
+
+    const beforeAgentStart = registered.get("before_agent_start");
+    assert.ok(beforeAgentStart);
+    const promptEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    await beforeAgentStart(promptEvent as never, context as never);
+    assert.match(promptEvent.systemPromptOptions.sections.axo, /`widget` tool/);
+    assert.match(promptEvent.systemPromptOptions.sections.axo, /`widget_create`/);
+    assert.doesNotMatch(promptEvent.systemPromptOptions.sections.axo, /MCP App widgets via `files_upload_\*`/);
 
     assert.deepEqual((listedCommands.data as { commands: { name: string }[] }).commands.map(command => command.name),
       ["reload", "compact", "name", "model", "thinking", "axo-import"]);

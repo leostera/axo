@@ -334,6 +334,7 @@ export async function serveAccountManagedAgentsMcp(
             "and pass projectId in agents_create (or call projects_move) to file sessions into a project. " +
             "Pass supervisor: \"<host>:<sessionId>\" in agents_create (or call agents_supervise) to receive automatic [Supervision: completed|blocked|failed] signals without polling loops. " +
             "Use agents_update to keep your name/emoji concise, purpose (what you are working on), and statusText (short current progress) fresh; null clears purpose/statusText. " +
+            "Use widget_create to create and publish an interactive sandboxed HTML widget (`ui://axo/widget/<sha256>`). " +
             "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.";
       return jsonRpcResult(body.id, {
         protocolVersion,
@@ -756,16 +757,19 @@ async function handleAccountToolCall(
     if (profile !== "all") {
       return jsonRpcError(body.id ?? null, -32602, `Tool ${toolName} is not exposed on /mcp/${profile}`);
     }
-    const { structuredContent, isError } = await handleFileToolCall(
+    const { content, structuredContent, _meta, isError } = await handleFileToolCall(
       requestUrl,
+      env,
       accountId,
+      clientId,
       toolName,
       rawArgs,
       ctx,
     );
     return jsonRpcResult(body.id ?? null, {
-      content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+      content: content ?? [{ type: "text", text: JSON.stringify(structuredContent) }],
       structuredContent,
+      ...(_meta ? { _meta } : {}),
       ...(isError ? { isError: true } : {}),
     });
   }

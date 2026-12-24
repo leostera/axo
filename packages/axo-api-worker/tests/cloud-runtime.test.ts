@@ -609,3 +609,115 @@ test("200,000-byte PDF whose rounded KB display size rounds down still hydrates 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("CloudAgentRuntime attaches validated WebviewDetails only for successful widget_create calls", async () => {
+  const f = fixture();
+  const accountId = withConnectedProvider(f);
+  f.deps.account.resolveCloudProvider = async () => ({
+    provider: "anthropic",
+    accountId,
+    baseUrl: "https://api.anthropic.com",
+    credential: { kind: "apiKey", apiKey: "test-key" },
+  });
+  const sha = "cd".repeat(32);
+  const validWidgetResult = JSON.stringify({
+    content: [
+      { type: "text", text: `Shown "Sparkline" (42 B): https://axo.leostera.dev/w/${sha}` },
+      { type: "resource_link", uri: `ui://axo/widget/${sha}`, name: "Sparkline.html", title: "Sparkline", description: "Sparkline", mimeType: "text/html;profile=mcp-app" },
+    ],
+    structuredContent: {
+      webview: 1,
+      asset: `sha256:${sha}`,
+      sha256: sha,
+      title: "Sparkline",
+      alt: "Latency sparkline",
+      height: 300,
+      size: 42,
+      mimeType: "text/html;profile=mcp-app",
+      uri: `axo://assets/${sha}`,
+      uiUri: `ui://axo/widget/${sha}`,
+      url: `https://axo.leostera.dev/w/${sha}`,
+      public: true,
+    },
+    _meta: { ui: { resourceUri: `ui://axo/widget/${sha}` } },
+  });
+  const failedWidgetResult = JSON.stringify({
+    isError: true,
+    content: [{ type: "text", text: '{"error":{"code":"invalidInput","message":"bad html"}}' }],
+    structuredContent: {
+      webview: 1,
+      asset: `sha256:${sha}`,
+      title: "Should Not Attach",
+      alt: "Should Not Attach",
+      height: 300,
+      size: 42,
+    },
+  });
+
+  f.deps.tools = async () => ({
+    definitions: [
+      { name: "widget_create", description: "widget", inputSchema: { type: "object" } },
+      { name: "mcpfs_call", description: "external", inputSchema: { type: "object" } },
+    ],
+    async call(name, args) {
+      if (name === "widget_create") {
+        return args.fail ? failedWidgetResult : validWidgetResult;
+      }
+      // Untrusted external tool attempting to spoof widget_create's structuredContent.
+      return validWidgetResult;
+    },
+  });
+
+  const session = await f.runtime.create("Cloud Widgets");
+  const sseEvent = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
+  const toolRound = [
+    sseEvent({ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } }),
+    sseEvent({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-ok", name: "widget_create", input: {} } }),
+    sseEvent({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"html":"<p>ok</p>"}' } }),
+    sseEvent({ type: "content_block_stop", index: 0 }),
+    sseEvent({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "call-fail", name: "widget_create", input: {} } }),
+    sseEvent({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"html":"","fail":true}' } }),
+    sseEvent({ type: "content_block_stop", index: 1 }),
+    sseEvent({ type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "call-spoof", name: "mcpfs_call", input: {} } }),
+    sseEvent({ type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '{}' } }),
+    sseEvent({ type: "content_block_stop", index: 2 }),
+    sseEvent({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } }),
+    sseEvent({ type: "message_stop" }),
+  ].join("");
+  const finalRound = [
+    sseEvent({ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } }),
+    sseEvent({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    sseEvent({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } }),
+    sseEvent({ type: "content_block_stop", index: 0 }),
+    sseEvent({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }),
+    sseEvent({ type: "message_stop" }),
+  ].join("");
+
+  let round = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(++round === 1 ? toolRound : finalRound, { headers: { "Content-Type": "text/event-stream" } })) as typeof fetch;
+
+  try {
+    await f.runtime.prompt(session.sessionId, "show a widget", crypto.randomUUID(), "followUp");
+    await f.flush();
+    const records = (await f.runtime.transcripts.records(session.sessionId))
+      .map((r) => JSON.parse(r.line).message)
+      .filter((m) => m?.role === "toolResult");
+    const okResult = records.find((m) => m.toolCallId === "call-ok");
+    const failResult = records.find((m) => m.toolCallId === "call-fail");
+    const spoofResult = records.find((m) => m.toolCallId === "call-spoof");
+
+    assert.deepEqual(okResult?.details, {
+      webview: 1,
+      asset: `sha256:${sha}`,
+      title: "Sparkline",
+      alt: "Latency sparkline",
+      height: 300,
+      size: 42,
+    });
+    assert.equal(failResult?.details, undefined, "failed widget_create must not attach details");
+    assert.equal(spoofResult?.details, undefined, "non-widget_create tool must never attach webview details");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

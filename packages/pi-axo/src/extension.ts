@@ -18,6 +18,7 @@ import type { ThinkingLevel } from "./pi-state.js";
 import { ResumeTurnControl } from "./resume-turn.js";
 import { PiElicitations } from "./elicitations.js";
 import { installSessionContext } from "./session-context.js";
+import { registerWidgetTool } from "./widget.js";
 
 export interface AxoPiExtensionConfig {
   bridgeSocketPath: string;
@@ -79,10 +80,12 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   let identity: PiSessionIdentity | undefined;
   registerNativeCommands(pi);
   installSessionContext(pi, config.axoSessionId);
+  registerWidgetTool(pi, config.axodSocketPath, config.axoSessionId);
   pi.on("before_agent_start", event => {
     event.systemPromptOptions.sections.axo = [
       `You are running inside an Axo session (sessionId: ${config.axoSessionId}).`,
-      "Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp` (available via mcpfs `servers/axo/` when mounted).",
+      "Use the `widget` tool to show an interactive sandboxed HTML widget inline (stores and publishes `/w/<sha256>` and `ui://axo/widget/<sha256>` via Axod; supports inline HTML up to 1 MiB or a file `path` up to 8 MiB).",
+      "Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, MCP App widgets via `widget_create`, file uploads via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp` (available via mcpfs `servers/axo/` when mounted).",
       "Keep this session's title and emoji concise and representative using `agents_update` when starting or when the focus changes materially.",
     ].join("\n");
   });
