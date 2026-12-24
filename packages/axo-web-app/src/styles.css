@@ -92,9 +92,26 @@ button:disabled { cursor: default; }
   --secondary: light-dark(#686971, #aaaab4);
   --tertiary: light-dark(#797a85, #9a9ba5);
   --separator: light-dark(#e4e4e9, #323238);
-  width: 100%; height: 100%; overflow: hidden; color: var(--text); background: var(--bg);
+  display: flex; flex-direction: column; width: 100%; height: 100%; overflow: hidden; color: var(--text); background: var(--bg);
 }
-.stack { position: relative; width: 100%; height: 100%; overflow: hidden; }
+.update-banner {
+  flex: none; display: flex; align-items: center; justify-content: center; gap: 10px;
+  padding: max(7px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 7px max(12px, env(safe-area-inset-left));
+  border-bottom: 0.5px solid var(--separator);
+  background: color-mix(in srgb, var(--blue) 12%, var(--surface));
+  color: var(--text); font-size: 13px; line-height: 1.3;
+}
+.update-banner + .stack .layer-bar.top { padding-top: 6px; }
+.update-banner + .stack .sessions-heading { padding-top: 0; }
+.update-banner-copy { min-width: 0; font-weight: 500; }
+.update-banner-reload {
+  flex: none; padding: 4px 12px; border: 0; border-radius: 999px;
+  background: var(--blue); color: #fff; font-size: 12px; font-weight: 600;
+}
+.update-banner-reload:hover:not(:disabled) { opacity: 0.88; }
+.update-banner-reload:disabled { opacity: 0.45; }
+.update-banner-dismiss { flex: none; width: 32px; height: 32px; padding: 0; }
+.stack { position: relative; flex: 1; min-height: 0; width: 100%; overflow: hidden; }
 .layer { min-width: 0; min-height: 0; overflow: hidden; background: var(--bg); }
 
 .stack.narrow .layer {

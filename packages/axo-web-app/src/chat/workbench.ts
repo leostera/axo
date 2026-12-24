@@ -628,6 +628,8 @@ export class ChatWorkbench {
   navigationRevision = 0;
   openHostId: string | null = null;
   link: Link = "idle";
+  /** Incremented each time the socket recovers from a disconnect. */
+  reconnectCount = 0;
   selection: Selection | null = { kind: "new" };
   /** The coding agent a new chat starts with (RFD0072); a Mac without it refuses the chat. */
   private preferredAgent: CodingAgent = "pi";
@@ -1178,8 +1180,10 @@ export class ChatWorkbench {
         connection.close();
         return;
       }
+      const reconnected = this.link === "reconnecting";
       this.connection = connection;
       this.link = "connected";
+      if (reconnected) this.reconnectCount += 1;
       this.failure = null;
       this.reconnectAttempt = 0;
       this.applyListing(connection.hello);
@@ -2544,6 +2548,33 @@ export class ChatWorkbench {
   /** The files in the message box. */
   attachments(selection: Selection | null = this.selection): readonly DraftAttachment[] {
     return selection ? this.draftFiles.get(this.draftKey(selection)) ?? [] : [];
+  }
+
+  /** True while any draft attachment is actively uploading to the account. */
+  get hasUploadsInFlight(): boolean {
+    for (const files of this.draftFiles.values()) {
+      if (files.some(file => file.state === "uploading")) return true;
+    }
+    return false;
+  }
+
+  /** True when any composer draft has staged attachments (not persisted across page reload). */
+  get hasDraftAttachments(): boolean {
+    for (const files of this.draftFiles.values()) {
+      if (files.length > 0) return true;
+    }
+    return false;
+  }
+
+  /** True while any message send or new-chat start is still awaiting server acknowledgement. */
+  get hasSendsInFlight(): boolean {
+    for (const prompts of this.draftPending.values()) {
+      if (prompts.some(prompt => prompt.state === "sending" || prompt.state === "waking")) return true;
+    }
+    for (const chat of this.chats.values()) {
+      if (chat.pending.some(prompt => prompt.state === "sending" || prompt.state === "waking")) return true;
+    }
+    return false;
   }
 
   private setAttachments(files: readonly DraftAttachment[], selection: Selection | null = this.selection): void {

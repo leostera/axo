@@ -69,7 +69,7 @@ export async function freePort() {
  * A cloud with one Mac, whose socket the test drives: `transcripts` holds each chat's records, by
  * Session id, and `sessions` what the sidebar lists (see `listed`).
  */
-export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], projectDefaults, sessionContext, projectUsage } = {}) {
+export async function startCloud(transcripts, sessions, { models = [], commands = [], hosts, branches, projects = [], projectDefaults, sessionContext, projectUsage, build = "test" } = {}) {
   const projectState = { revision: 0, projects };
   const defaultsState = { ...DEFAULT_PROJECT_DEFAULTS, ...(projectDefaults ?? {}) };
   const assistant = { session: null, lease: null };
@@ -78,6 +78,9 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const modelSets = [];
   const prompts = [];
   const olderCalls = [];
+  let healthBuild = build;
+  let healthStatus = 200;
+  let healthRequests = 0;
   let skipPromptReply = false;
   let missingProviderOnPrompt = false;
   let rejectNextModel = false;
@@ -89,6 +92,15 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   const heldReplies = new Map();
   const http = createHttpServer((request, response) => {
     response.setHeader("Content-Type", "application/json");
+    if (request.url === "/api/health") {
+      healthRequests += 1;
+      response.setHeader("Cache-Control", "no-store");
+      if (healthStatus !== 200) {
+        response.statusCode = healthStatus;
+        return response.end(JSON.stringify({ ok: false }));
+      }
+      return response.end(JSON.stringify({ ok: true, build: healthBuild }));
+    }
     if (request.url?.startsWith("/api/v1/account/activity/integrity")) return response.end(JSON.stringify({ verified: true, events: 0, head: null, brokenAt: null, reason: null }));
     if (request.url?.startsWith("/api/v1/account/activity")) return response.end(JSON.stringify({ records: [] }));
     if (request.url?.startsWith("/api/v1/account/project-defaults")) {
@@ -378,6 +390,10 @@ export async function startCloud(transcripts, sessions, { models = [], commands 
   });
   return {
     http, wss, modelSets, prompts, olderCalls, answers, uploads, projectState, projectDefaults: defaultsState, assistant,
+    get healthRequests() { return healthRequests; },
+    setBuild(next) { healthBuild = next; },
+    setHealthStatus(status) { healthStatus = status; },
+    dropSockets() { for (const socket of [...sockets]) socket.close(1012, "Service Restart"); },
     holdReplies(method) { heldReplies.set(method, []); },
     repliesHeld(method) { return heldReplies.get(method)?.length ?? 0; },
     releaseReplies(method, error) {

@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { RemoteAxoApi } from "@axo/app";
 import { hostPairingCreateResultSchema } from "@axo/protocol/v1";
 import { AxoMascot } from "../axo-mascot.tsx";
+import { attachBrowserBuildListeners, BuildUpdateMonitor } from "../build-version.ts";
 import { Conversation } from "./conversation.tsx";
 import { ComposerFocusProvider } from "./composer-focus.tsx";
 import { BrowserDictation } from "./browser-dictation.ts";
@@ -155,7 +156,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
 }
 
 /** The signed-in app: chats with Axo on your Macs, as on the phone. */
-export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, activityUrl, mcpfsUrl, providersUrl, projectDefaultsUrl, basePath = "/app" }: {
+export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, activityUrl, mcpfsUrl, providersUrl, projectDefaultsUrl, healthUrl, onReload, basePath = "/app" }: {
   /** Supplied only after authentication. Never infer cache ownership from a profile or URL. */
   accountId?: string;
   profile?: AccountProfile;
@@ -172,17 +173,51 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
   providersUrl?: string;
   /** Account-level Global Project Defaults REST API (`/api/v1/account/project-defaults`). */
   projectDefaultsUrl?: string;
+  /** Health endpoint polled for SPA build-mismatch detection (defaults to same-origin `/api/health`). */
+  healthUrl?: string;
+  /** Reload handler for tests; defaults to `window.location.reload()`. */
+  onReload?: () => void;
   /** The app's own path: chats are at `<basePath>/<hostId>/<sessionId>`. */
   basePath?: string;
 }) {
   const workbench = useMemo(() => new ChatWorkbench(backend ?? new RemoteAxoApi(apiBaseUrl), undefined, undefined, undefined, undefined, assetUploader(apiBaseUrl), accountId ? new ChatCache(accountId) : null), [backend, accountId]);
   useSyncExternalStore(workbench.subscribe, workbench.getVersion);
+  const resolvedHealthUrl = healthUrl ?? (backend ? "" : "/api/health");
+  const buildMonitor = useMemo(() => new BuildUpdateMonitor({ healthUrl: resolvedHealthUrl }), [resolvedHealthUrl]);
+  const buildUpdate = useSyncExternalStore(buildMonitor.subscribe, buildMonitor.getSnapshot);
+  useEffect(() => {
+    if (!resolvedHealthUrl) return;
+    const stopMonitor = buildMonitor.start();
+    const detachListeners = attachBrowserBuildListeners(buildMonitor);
+    return () => {
+      detachListeners();
+      stopMonitor();
+    };
+  }, [buildMonitor, resolvedHealthUrl]);
+  useEffect(() => {
+    if (workbench.reconnectCount > 0) void buildMonitor.check("reconnect");
+  }, [workbench.reconnectCount, buildMonitor]);
   useEffect(() => {
     workbench.onBranchReplaced = (from, to) => chatList.replacePin(from, to);
     return () => { workbench.onBranchReplaced = undefined; };
   }, [workbench]);
   const dictation = useMemo(() => BrowserDictation.supported ? new DraftDictation(workbench, new BrowserDictation()) : null, [workbench]);
   useEffect(() => dictation?.connect(), [dictation]);
+  const subscribeDictation = useCallback((listener: () => void) => dictation?.voice.subscribe(listener) ?? (() => {}), [dictation]);
+  const dictationBusy = useSyncExternalStore(subscribeDictation, () => Boolean(dictation?.voice.isBusy));
+  const reloadBlockedReason = workbench.hasUploadsInFlight
+    ? "Wait for uploads to finish before reloading"
+    : workbench.hasSendsInFlight
+      ? "Wait for messages to finish sending before reloading"
+      : dictationBusy
+        ? "Finish dictation before reloading"
+        : null;
+  const reloadForUpdate = useCallback(() => {
+    if (workbench.hasUploadsInFlight || workbench.hasSendsInFlight || dictation?.voice.isBusy) return;
+    workbench.flushCache();
+    if (onReload) onReload();
+    else window.location.reload();
+  }, [workbench, dictation, onReload]);
   const wide = useWide();
   const sidebar = useSidebar(wide);
   const [appearance, setAppearance] = useAppearance();
@@ -412,6 +447,17 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
       open={openProject} start={startProject}>
     <SidebarContext.Provider value={sidebar}>
     <main className="chat-app">
+      <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+        {buildUpdate.promptVisible ? "New version available." : ""}
+      </span>
+      {buildUpdate.promptVisible ? (
+        <BuildUpdateBanner
+          blockedReason={reloadBlockedReason}
+          hasAttachments={workbench.hasDraftAttachments}
+          onReload={reloadForUpdate}
+          onDismiss={buildMonitor.dismiss}
+        />
+      ) : null}
       <div className={stackClass} inert={settings !== null}>
         <div id="chat-sidebar" className="layer layer-chats" inert={sidebar?.collapsed ?? (layer !== "chats")}>
           <ChatsPanel
@@ -491,7 +537,11 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
           onIntegrations={mcpfsUrl ? () => { closeSettingsSheet(); openIntegrations(); } : undefined}
           hasProviders={!!providersUrl}
           providersPanel={providersUrl ? <ProvidersSettings url={providersUrl} escapeRef={providersEscapeRef} /> : null}
-          projectsPanel={<ProjectDefaultsSettings workbench={workbench} url={projectDefaultsUrl} />}>
+          projectsPanel={<ProjectDefaultsSettings workbench={workbench} url={projectDefaultsUrl} />}
+          updateAvailable={buildUpdate.availableBuild !== null}
+          reloadBlockedReason={reloadBlockedReason}
+          hasAttachments={workbench.hasDraftAttachments}
+          onReload={reloadForUpdate}>
           <MachineSettings workbench={workbench} onOpen={openMac} onPair={pairMac} />
         </SettingsSheet>
       ) : null}
@@ -1012,7 +1062,43 @@ function ChatActionDialog({ workbench, action, onClose }: {
   );
 }
 
-function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onEscape, onSignOut, onIntegrations, hasProviders, providersPanel, projectsPanel, children }: {
+function BuildUpdateBanner({ blockedReason, hasAttachments, onReload, onDismiss }: {
+  blockedReason: string | null;
+  hasAttachments: boolean;
+  onReload: () => void;
+  onDismiss: () => void;
+}) {
+  const detail = blockedReason
+    ? ` · ${blockedReason}`
+    : hasAttachments
+      ? " · Reloading clears attached files"
+      : "";
+  return (
+    <div className="update-banner" role="region" aria-label="New version available">
+      <span className="update-banner-copy">New version available{detail}</span>
+      <button
+        type="button"
+        className="update-banner-reload"
+        disabled={Boolean(blockedReason)}
+        title={blockedReason ?? undefined}
+        onClick={onReload}
+      >
+        Reload
+      </button>
+      <button
+        type="button"
+        className="plain-icon-button update-banner-dismiss"
+        onClick={onDismiss}
+        aria-label="Dismiss update notice"
+        title="Dismiss"
+      >
+        <Icon name="close" size={14} />
+      </button>
+    </div>
+  );
+}
+
+function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onEscape, onSignOut, onIntegrations, hasProviders, providersPanel, projectsPanel, updateAvailable, reloadBlockedReason, hasAttachments, onReload, children }: {
   section: SettingsSection;
   onSection: (section: SettingsSection) => void;
   profile?: AccountProfile;
@@ -1025,6 +1111,10 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
   hasProviders?: boolean;
   providersPanel?: ReactNode;
   projectsPanel: ReactNode;
+  updateAvailable?: boolean;
+  reloadBlockedReason?: string | null;
+  hasAttachments?: boolean;
+  onReload?: () => void;
   children: ReactNode;
 }) {
   const dialog = useModalDialog();
@@ -1055,7 +1145,18 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
             <button onClick={onIntegrations}><Icon name="plug" size={17} />Integrations<span className="spacer" /><Icon name="chevronRight" size={14} /></button>
           ) : null}
         </nav>
-        <span className="preferences-build">Axo Web · {__AXO_WEB_BUILD__}</span>
+        <span className="preferences-build">
+          Axo Web · {__AXO_WEB_BUILD__}
+          {updateAvailable && onReload ? (
+            <> · <button type="button" className="link" disabled={Boolean(reloadBlockedReason)} onClick={onReload}>
+              {reloadBlockedReason
+                ? "Update ready (finish active work)"
+                : hasAttachments
+                  ? "Reload for update (clears attached files)"
+                  : "Reload for update"}
+            </button></>
+          ) : null}
+        </span>
         <section className="preferences-content" key={section} aria-label={section}>
           {section === "General" ? (
             <>
