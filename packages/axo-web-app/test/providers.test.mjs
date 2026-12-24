@@ -124,10 +124,14 @@ test("Providers mirrors Apps cards and supports multiple labeled accounts withou
     const draft = page.getByRole("textbox", { name: "Message", exact: true });
     await draft.fill("Keep this draft");
     await page.getByRole("button", { name: "Settings", exact: true }).click();
-    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Providers", exact: true }).click();
-    await page.getByRole("heading", { name: "Providers", exact: true }).waitFor();
+    const settingsDialog = page.getByRole("dialog", { name: "Settings", exact: true });
+    await settingsDialog.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Providers", exact: true }).click();
+    await settingsDialog.getByRole("heading", { name: "Providers", exact: true }).waitFor();
     assert.equal(new URL(page.url()).pathname, providersPath);
+    const box = await settingsDialog.boundingBox();
+    assert.ok(box && box.width >= 960 && box.height >= 720, `Settings modal should be spacious (got ${box?.width}x${box?.height})`);
     assert.deepEqual(await page.locator(".provider-card strong").allTextContents(), ["Anthropic", "OpenAI", "xAI", "Google"]);
+    await page.screenshot({ path: join(tmpdir(), "axo-providers-overview.png") });
     await openProvider(page, "OpenAI");
     await page.getByRole("button", { name: "Add account", exact: true }).click();
     await page.getByLabel("Account name", { exact: true }).fill("Personal");
@@ -190,7 +194,7 @@ test("Providers mirrors Apps cards and supports multiple labeled accounts withou
     assert.equal((await page.locator("body").textContent()).includes("fake-work-key"), false);
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage }, href: location.href }));
     assert.equal(storage.includes("fake-work-key"), false);
-    await page.getByRole("button", { name: "Close settings", exact: true }).click();
+    await page.getByRole("button", { name: "Close Settings", exact: true }).click();
     assert.equal(await draft.inputValue(), "Keep this draft");
     assert.equal(cloud.prompts.length, 0);
   });
@@ -578,7 +582,7 @@ test("Ask Axo without a provider offers inline Settings → Providers and keeps 
     await openProvider(page, "OpenAI");
     await addKey(page, "Work", "fake-cloud-key");
     models.push(structuredClone(cloudModels[1])); // The connected provider's catalog now appears through get_models.
-    await page.getByRole("button", { name: "Close settings", exact: true }).click();
+    await page.getByRole("button", { name: "Close Settings", exact: true }).click();
     await banner.waitFor({ state: "detached" });
     assert.equal(await page.getByRole("alert").count(), 0, "successful provider refresh clears the setup error");
     assert.equal(new URL(page.url()).pathname, base + "/assistant");

@@ -1403,34 +1403,35 @@ dialog.chat-action {
 
 /* Settings */
 .preferences {
-  width: 800px; height: 644px; max-width: calc(100% - 48px); max-height: calc(100dvh - 48px);
+  width: min(1080px, calc(100vw - 48px)); height: min(780px, calc(100dvh - 48px));
+  max-width: none; max-height: none;
   padding: 0; overflow: hidden; border: 1px solid var(--separator); border-radius: 16px;
-  color: var(--text); background: var(--bg); box-shadow: 0 12px 48px var(--shadow);
+  color: var(--text); background: var(--bg); box-shadow: 0 20px 60px var(--shadow);
 }
-.preferences::backdrop { background: rgba(0, 0, 0, 0.32); }
-.preferences-layout { display: grid; height: 100%; grid-template: 48px minmax(0, 1fr) auto / 184px minmax(0, 1fr); }
+.preferences::backdrop { background: rgba(0, 0, 0, 0.36); }
+.preferences-layout { display: grid; height: 100%; grid-template: 52px minmax(0, 1fr) auto / 212px minmax(0, 1fr); }
 .preferences-header, .preferences-account, .preferences-machines {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
-.preferences-header { grid-column: 1 / -1; padding: 0 10px 0 18px; border-bottom: 1px solid var(--separator); }
+.preferences-header { grid-column: 1 / -1; padding: 0 12px 0 22px; border-bottom: 1px solid var(--separator); }
 .preferences-header h2, .preferences h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.02em; }
 .preferences-header .circle-button { width: 32px; height: 32px; border: none; border-radius: 7px; background: transparent; }
-.preferences nav {
-  display: flex; flex-direction: column; gap: 3px; padding: 14px 10px; overflow: auto;
+.preferences-layout > nav {
+  display: flex; flex-direction: column; gap: 3px; padding: 14px 12px; overflow: auto;
   border-right: 1px solid var(--separator); background: var(--sidebar);
 }
-.preferences nav button {
-  display: flex; flex: none; align-items: center; gap: 10px; min-height: 34px; padding: 0 10px;
+.preferences-layout > nav button {
+  display: flex; flex: none; align-items: center; gap: 10px; min-height: 36px; padding: 0 11px;
   border: 0; border-radius: 8px; background: transparent; font-size: 14px;
 }
-.preferences nav button:hover { background: var(--fill); }
-.preferences nav button[aria-current] { background: var(--fill-strong); font-weight: 500; }
-.preferences nav .spacer + .icon { color: var(--secondary); }
+.preferences-layout > nav button:hover { background: var(--fill); }
+.preferences-layout > nav button[aria-current] { background: var(--fill-strong); font-weight: 500; }
+.preferences-layout > nav .spacer + .icon { color: var(--secondary); }
 .preferences-build {
-  grid-area: 3 / 1; padding: 0 14px 16px; border-right: 1px solid var(--separator); background: var(--sidebar);
+  grid-area: 3 / 1; padding: 0 16px 16px; border-right: 1px solid var(--separator); background: var(--sidebar);
   color: var(--secondary); font-size: 11px; overflow-wrap: anywhere;
 }
-.preferences-content { grid-area: 2 / 2 / 4; overflow: auto; overscroll-behavior: contain; padding: 22px 28px; font-size: 14px; }
+.preferences-content { grid-area: 2 / 2 / 4; overflow: auto; overscroll-behavior: contain; padding: 26px 34px 36px; font-size: 14px; }
 .preferences-content > h3, .preferences-machines { margin-bottom: 16px; }
 .preferences h4 { margin: 14px 0 8px; padding-top: 13px; border-top: 1px solid var(--separator); font-size: 14px; font-weight: 600; }
 .preferences-account ~ h4 { margin-top: 28px; padding-top: 23px; }
@@ -1458,9 +1459,9 @@ dialog.chat-action {
 @media (max-width: 720px) {
   .preferences { width: 100%; max-width: none; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
   .preferences-layout { grid-template: 50px auto minmax(0, 1fr) auto / 100%; padding-top: env(safe-area-inset-top); }
-  .preferences nav { flex-direction: row; flex-wrap: wrap; padding: 6px 10px; border: 0; border-bottom: 1px solid var(--separator); }
-  .preferences nav button { min-height: 38px; padding: 0 9px; font-size: 13px; gap: 6px; }
-  .preferences nav .spacer, .preferences nav .spacer + .icon { display: none; }
+  .preferences-layout > nav { flex-direction: row; flex-wrap: wrap; padding: 6px 10px; border: 0; border-bottom: 1px solid var(--separator); }
+  .preferences-layout > nav button { min-height: 38px; padding: 0 9px; font-size: 13px; gap: 6px; }
+  .preferences-layout > nav .spacer, .preferences-layout > nav .spacer + .icon { display: none; }
   .preferences-build { grid-area: 4 / 1; padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); border: 0; background: transparent; text-align: center; }
   .preferences-content { grid-area: 3 / 1; padding: 20px 18px; }
   .preferences-account ~ h4 { margin-top: 20px; padding-top: 16px; }
@@ -1473,9 +1474,9 @@ dialog.chat-action {
   .preferences select, .preferences .pill-button { min-height: 36px; }
 }
 @media (max-width: 460px) {
-  .preferences nav button > .icon { display: none; }
-  .preferences nav button { flex-grow: 1; justify-content: center; padding-inline: 6px; }
-  .preferences nav { padding-inline: 5px; }
+  .preferences-layout > nav button > .icon { display: none; }
+  .preferences-layout > nav button { flex-grow: 1; justify-content: center; padding-inline: 6px; }
+  .preferences-layout > nav { padding-inline: 5px; }
 }
 
 /* Sign-in: the iPhone app's, following the system's light or dark. */

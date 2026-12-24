@@ -191,6 +191,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
   const [infoOpen, setInfoOpen] = useState(false);
   const [action, setAction] = useState<ChatRowAction | null>(null);
   const [sheet, setSheet] = useState<SettingsSection | "pair" | "search" | null>(null);
+  const providersEscapeRef = useRef<(() => boolean) | null>(null);
   // Settings pages own their URL. Legacy /settings/apps* and /apps routes redirect cleanly to Integrations.
   const [settings, setSettings] = useState<SettingsRoute | null>(() => {
     const route = parseSettingsRoute(basePath, window.location.pathname);
@@ -386,6 +387,24 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
     focusBlocked: !!action || infoVisible,
     onShowChats: pageProps.onShowChats, onToggleInfo: toggleInfo, onApps: mcpfsUrl ? openIntegrations : undefined,
   };
+  const activeSettingsSection: SettingsSection | null = settings?.kind === "providers" && providersUrl
+    ? "Providers"
+    : sheet && sheet !== "search" && sheet !== "pair"
+      ? sheet
+      : null;
+  const selectSettingsSection = (next: SettingsSection) => {
+    if (next === "Providers" && providersUrl) {
+      setSheet(null);
+      openSettings({ kind: "providers" });
+    } else {
+      if (settings?.kind === "providers") setSettings(null);
+      setSheet(next);
+    }
+  };
+  const closeSettingsSheet = () => {
+    setSheet(null);
+    if (settings?.kind === "providers") closeSettings();
+  };
 
   return (
     <ComposerFocusProvider>
@@ -464,18 +483,19 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
           handleSelectChat(hostId, sessionId);
         }} />
       ) : null}
-      {sheet && sheet !== "search" && sheet !== "pair" ? (
-        <SettingsSheet section={sheet} onSection={setSheet} profile={profile} appearance={appearance} onAppearance={setAppearance}
-          onClose={() => setSheet(null)}
+      {activeSettingsSection ? (
+        <SettingsSheet section={activeSettingsSection} onSection={selectSettingsSection} profile={profile} appearance={appearance} onAppearance={setAppearance}
+          onClose={closeSettingsSheet}
+          onEscape={activeSettingsSection === "Providers" ? () => providersEscapeRef.current?.() ?? false : undefined}
           onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
-          onIntegrations={mcpfsUrl ? () => { setSheet(null); openIntegrations(); } : undefined}
-          onProviders={providersUrl ? () => { setSheet(null); openSettings({ kind: "providers" }); } : undefined}
+          onIntegrations={mcpfsUrl ? () => { closeSettingsSheet(); openIntegrations(); } : undefined}
+          hasProviders={!!providersUrl}
+          providersPanel={providersUrl ? <ProvidersSettings url={providersUrl} escapeRef={providersEscapeRef} /> : null}
           projectsPanel={<ProjectDefaultsSettings workbench={workbench} url={projectDefaultsUrl} />}>
           <MachineSettings workbench={workbench} onOpen={openMac} onPair={pairMac} />
         </SettingsSheet>
       ) : null}
       {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={handleOpenMachines} /> : null}
-      {settings?.kind === "providers" && providersUrl ? <ProvidersSettings url={providersUrl} onClose={closeSettings} /> : null}
       {settings?.kind === "integrations" && mcpfsUrl ? (
         <IntegrationsSettings
           mcpfsUrl={mcpfsUrl}
@@ -909,7 +929,7 @@ const settingsSections = [
   { title: "Projects", icon: "folder" },
   { title: "Machines", icon: "desktop" },
 ] as const;
-type SettingsSection = typeof settingsSections[number]["title"];
+type SettingsSection = typeof settingsSections[number]["title"] | "Providers";
 
 function useModalDialog() {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -992,22 +1012,28 @@ function ChatActionDialog({ workbench, action, onClose }: {
   );
 }
 
-function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onSignOut, onIntegrations, onProviders, projectsPanel, children }: {
+function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onEscape, onSignOut, onIntegrations, hasProviders, providersPanel, projectsPanel, children }: {
   section: SettingsSection;
   onSection: (section: SettingsSection) => void;
   profile?: AccountProfile;
   appearance: Appearance;
   onAppearance: (value: Appearance) => void;
   onClose: () => void;
+  onEscape?: () => boolean;
   onSignOut?: () => void;
   onIntegrations?: () => void;
-  onProviders?: () => void;
+  hasProviders?: boolean;
+  providersPanel?: ReactNode;
   projectsPanel: ReactNode;
   children: ReactNode;
 }) {
   const dialog = useModalDialog();
   return (
-    <dialog className="preferences" ref={dialog} aria-labelledby="settings-title" onCancel={onClose}
+    <dialog className="preferences" ref={dialog} aria-labelledby="settings-title"
+      onCancel={event => {
+        if (onEscape?.()) { event.preventDefault(); return; }
+        onClose();
+      }}
       onKeyDown={event => event.stopPropagation()} onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="preferences-layout">
         <header className="preferences-header">
@@ -1020,8 +1046,10 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
               <Icon name={icon} size={17} />{title}
             </button>
           ))}
-          {onProviders ? (
-            <button onClick={onProviders}><Icon name="cloud" size={17} />Providers<span className="spacer" /><Icon name="chevronRight" size={14} /></button>
+          {hasProviders ? (
+            <button aria-current={section === "Providers" ? "page" : undefined} onClick={() => onSection("Providers")}>
+              <Icon name="cloud" size={17} />Providers
+            </button>
           ) : null}
           {onIntegrations ? (
             <button onClick={onIntegrations}><Icon name="plug" size={17} />Integrations<span className="spacer" /><Icon name="chevronRight" size={14} /></button>
@@ -1049,7 +1077,7 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
               </div>
               <NotificationSettings />
             </>
-          ) : section === "Chats" ? <ChatListSettings /> : section === "Projects" ? projectsPanel : children}
+          ) : section === "Chats" ? <ChatListSettings /> : section === "Projects" ? projectsPanel : section === "Providers" ? providersPanel : children}
         </section>
       </div>
     </dialog>
