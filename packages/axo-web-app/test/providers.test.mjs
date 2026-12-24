@@ -169,7 +169,8 @@ test("Providers mirrors Apps cards and supports multiple labeled accounts withou
     const teamRow = accountGroup(page, "Team");
     await teamRow.waitFor();
     await teamRow.locator("summary").click();
-    await teamRow.getByLabel("Model", { exact: true }).selectOption("custom");
+    await teamRow.getByRole("button", { name: "Model", exact: true }).click();
+    await teamRow.getByRole("dialog", { name: "Choose model" }).getByRole("option", { name: /Custom model/ }).click();
     const custom = teamRow.getByLabel("Custom model ID", { exact: true });
     assert.equal(await custom.evaluate(input => input === document.activeElement), true);
     await custom.fill("invalid model");
@@ -371,7 +372,8 @@ test("Saving either routing form preserves the other form’s unsaved draft", br
     assert.equal(await fallback.getByLabel("Thinking", { exact: true }).inputValue(), "low");
     assert.equal(await policy.getByLabel("Cooldown (seconds)", { exact: true }).inputValue(), "45");
     await selection.getByLabel("Account", { exact: true }).selectOption(`openai:${work.accountId}`);
-    await selection.getByLabel("Model", { exact: true }).selectOption("custom");
+    await selection.getByRole("button", { name: "Model", exact: true }).click();
+    await selection.getByRole("dialog", { name: "Choose model" }).getByRole("option", { name: /Custom model/ }).click();
     await selection.getByLabel("Custom model ID", { exact: true }).fill("custom:unsaved");
     await selection.getByLabel("Thinking", { exact: true }).selectOption("high");
     await policy.getByRole("button", { name: "Save routing policy", exact: true }).click();
@@ -401,7 +403,7 @@ test("Routing keeps custom editors attached to models when accounts match and pr
     const fallback2 = policy.getByRole("group", { name: "Fallback 2", exact: true });
     assert.equal(await fallback1.getByLabel("Custom model ID", { exact: true }).inputValue(), "custom:one");
     await policy.getByRole("button", { name: "Move fallback 2 up", exact: true }).click();
-    assert.equal(await fallback1.getByLabel("Model", { exact: true }).inputValue(), "model:second-catalog");
+    assert.equal(await fallback1.getByRole("button", { name: "Model", exact: true }).textContent(), "Second catalog model");
     assert.equal(await fallback1.getByLabel("Custom model ID", { exact: true }).count(), 0);
     assert.equal(await fallback2.getByLabel("Custom model ID", { exact: true }).inputValue(), "custom:one");
     await policy.getByRole("button", { name: "Move fallback 2 up", exact: true }).click();
@@ -411,7 +413,7 @@ test("Routing keeps custom editors attached to models when accounts match and pr
     await primary.getByRole("button", { name: "Remove primary", exact: true }).click();
     await primary.getByText(/No primary configured/).waitFor();
     await policy.getByRole("button", { name: "Move fallback 1 up", exact: true }).click();
-    assert.equal(await primary.getByLabel("Model", { exact: true }).inputValue(), "model:openai-model");
+    assert.equal(await primary.getByRole("button", { name: "Model", exact: true }).textContent(), "OpenAI model");
     assert.equal(await policy.getByRole("group", { name: /^Fallback/ }).count(), 1);
     await policy.getByRole("button", { name: "Save routing policy", exact: true }).click();
     await page.getByText("Routing policy saved.", { exact: true }).waitFor();

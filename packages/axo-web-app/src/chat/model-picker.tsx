@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
 import type { PiModel, ProjectModel, ThinkingLevel } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
-import { levelName, levelsOf, matchingModels, modelsByProvider } from "./pi-controls.ts";
+import { ModelSearchList, type ModelSearchOption } from "./model-search.tsx";
+import { levelName, levelsOf, modelSearchText } from "./pi-controls.ts";
 import { cloudProviderName, hasConnectedCloudModels, isAutoModel, orderedCloudModels } from "./providers.ts";
 import type { ChatWorkbench, Host, Loadable, Session } from "./workbench.ts";
 
@@ -20,14 +21,11 @@ export function ModelPicker({ workbench, session, disabled, project }: {
   const [catalog, setCatalog] = useState<Loadable<PiModel> | null>(null);
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<"settings" | "models">("settings");
-  const [query, setQuery] = useState("");
-  const [highlighted, setHighlighted] = useState(0);
   const [pending, setPending] = useState<Choice | null>(null);
   const [error, setError] = useState<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const search = useRef<HTMLInputElement>(null);
   const scope = project ? project.host.hostId + "/" + project.value.agent : session?.sessionId ?? workbench.draftCatalogScope;
   const activeScope = useRef(scope);
   activeScope.current = scope;
@@ -47,13 +45,26 @@ export function ModelPicker({ workbench, session, disabled, project }: {
   const autoLabel = actual ? `Auto · ${cloudProviderName(actual.provider)} · ${actual.accountLabel ?? actual.accountId} · ${actual.id}` : "Auto";
   const projectLabel = current ? cloud ? models.find(model => model.provider === current.provider && model.id === current.id)?.name ?? `${cloudProviderName(current.provider)} · ${current.id}` : current.provider + "/" + current.id : "";
   const label = current && isAutoModel(current) ? autoLabel : project && current ? projectLabel : draft?.model.name ?? session?.pi?.model?.name ?? (cloud ? "Cloud default" : session ? "Model" : "Host default");
-  const groups = useMemo(() => modelsByProvider(matchingModels(cloud ? orderedCloudModels(models) : models, query)), [models, query, cloud]);
-  const choices = groups.flatMap(group => group.models);
-  const active = Math.min(highlighted, Math.max(0, choices.length - 1));
+  const orderedModels = useMemo(() => (cloud ? orderedCloudModels(models) : models), [models, cloud]);
+  const modelLookup = useMemo(() => new Map(orderedModels.map(model => [`${model.provider}\0${model.id}`, model])), [orderedModels]);
+  const searchOptions = useMemo<ModelSearchOption[]>(() => orderedModels.map(model => {
+    const key = `${model.provider}\0${model.id}`;
+    const selected = current?.provider === model.provider && current.id === model.id;
+    return {
+      key,
+      id: model.id,
+      label: isAutoModel(model) ? "Auto" : model.name,
+      detail: isAutoModel(model) ? "Primary, then your fallback order" : model.id,
+      searchText: modelSearchText(model),
+      groupKey: model.provider,
+      groupLabel: cloud ? model.providerLabel ?? cloudProviderName(model.provider) : model.provider,
+      selected,
+      disabled: Boolean(pending) || catalogOnly,
+    };
+  }), [orderedModels, current?.provider, current?.id, cloud, pending, catalogOnly]);
   const levels = project ? models.find(m => m.provider === current?.provider && m.id === current.id)?.thinkingLevels ?? []
     : session ? levelsOf(models, session.pi) : draft?.model.thinkingLevels ?? [];
   const thinking = pending?.kind === "thinking" ? pending.level : session?.pi?.thinkingLevel ?? draft?.thinkingLevel ?? project?.value.thinkingLevel;
-  const optionId = (index: number) => `${listId}-model-${index}`;
 
   useLayoutEffect(() => {
     setOpen(false);
@@ -88,14 +99,9 @@ export function ModelPicker({ workbench, session, disabled, project }: {
     };
   }, [open, page]);
   useEffect(() => {
-    if (!open) return;
-    if (page === "models") search.current?.focus({ preventScroll: true });
-    else panel.current?.focus({ preventScroll: true });
+    if (!open || page !== "settings") return;
+    panel.current?.focus({ preventScroll: true });
   }, [open, page]);
-  useEffect(() => {
-    if (open && page === "models" && choices.length)
-      document.getElementById(optionId(active))?.scrollIntoView({ block: "nearest" });
-  }, [open, page, active, query]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
@@ -143,15 +149,6 @@ export function ModelPicker({ workbench, session, disabled, project }: {
     if (current?.provider === model.provider && current.id === model.id) setOpen(false);
     else void choose({ kind: "model", model });
   };
-  const searchKeys = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      setHighlighted(Math.max(0, Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))));
-    } else if (event.key === "Enter") {
-      event.preventDefault(); // The search lives inside the composer form: never send its draft.
-      if (choices[active]) chooseModel(choices[active]);
-    }
-  };
   if (session && !session.pi?.model && !session.agent) return null;
 
   return (
@@ -160,7 +157,7 @@ export function ModelPicker({ workbench, session, disabled, project }: {
         aria-haspopup="dialog" aria-expanded={open && page === "models"} aria-label={`Model: ${label}`} title={current && isAutoModel(current) && actual ? `${cloudProviderName(actual.provider)} · ${actual.accountLabel ?? actual.accountId} · ${actual.id}${actual.thinking ? ` · ${levelName(actual.thinking)}` : ""}` : project ? label : "Choose model"}
         onClick={event => {
           trigger.current = event.currentTarget;
-          setPage("models"); setQuery(""); setError(null); void loadModels();
+          setPage("models"); setError(null); void loadModels();
           setOpen(!open || page !== "models");
         }}>
         <span className="model-picker-label">{label}</span><Icon name="chevronDown" size={11} />
@@ -202,45 +199,40 @@ export function ModelPicker({ workbench, session, disabled, project }: {
               </div>
             </>
           ) : (
-            <>
-              <div className="model-search-header">
-                <input ref={search} type="search" role="combobox" aria-label="Search models" placeholder="Search model or provider"
-                  aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={choices.length ? optionId(active) : undefined}
-                  autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={128} value={query}
-                  onChange={event => { setQuery(event.target.value); setHighlighted(0); }} onKeyDown={searchKeys} />
-              </div>
-              {catalogOnly ? <p className="menu-note">Claude Code’s advertised models. Choose the model in Claude Code.</p> : null}
-              {!session && !catalogOnly ? <button type="button" className="model-setting-row" onClick={() => {
-                if (project) project.onChange({ agent: project.value.agent });
-                if (project || workbench.chooseDraftModel(scope)) setOpen(false);
-              }}>{cloud ? "Use cloud default" : "Use host default"}</button> : null}
-              <div className="model-results" role="listbox" aria-label="Models" id={listId}>
-                {state?.kind === "loaded" && cloud && !hasConnectedCloudModels(models) ? <p className="menu-note">Connect a provider in Settings → Providers to use Auto.</p> : null}
-                {state?.kind === "loaded" ? groups.length ? groups.map(group => (
-                  <div key={group.provider} role="group" aria-label={cloud ? group.models[0]?.providerLabel ?? cloudProviderName(group.provider) : group.provider}>
-                    <p className="menu-section">{cloud ? group.models[0]?.providerLabel ?? cloudProviderName(group.provider) : group.provider}</p>
-                    {group.models.map(model => {
-                      const index = choices.indexOf(model);
-                      const selected = current?.provider === model.provider && current.id === model.id;
-                      return (
-                        <button id={optionId(index)} key={model.id} type="button" role="option" tabIndex={-1} aria-selected={selected}
-                          disabled={Boolean(pending) || catalogOnly} className={index === active ? "host-menu-item highlighted" : "host-menu-item"}
-                          onPointerDown={event => event.preventDefault()} onPointerEnter={() => setHighlighted(index)} onClick={() => chooseModel(model)}>
-                          <span className="menu-check">{selected ? <Icon name="check" size={14} /> : null}</span>
-                          <span className="host-picker-label">{isAutoModel(model) ? "Auto" : model.name}<small className="model-id">{isAutoModel(model) ? "Primary, then your fallback order" : model.id}</small></span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )) : <p className="menu-note">{cloud && !models.length ? "Connect a provider in Settings → Providers to see its models." : `No models match “${query}”.`}</p>
-                  : <CatalogStatus state={state} retry={() => void loadModels()} />}
-                {project && thinking && <button type="button" className="model-setting-row" onClick={() => {
+            state?.kind === "loaded" ? (
+              <ModelSearchList
+                options={searchOptions}
+                emptyMessage={cloud ? "Connect a provider in Settings → Providers to see its models." : undefined}
+                headerSlot={
+                  <>
+                    {catalogOnly ? <p className="menu-note">Claude Code’s advertised models. Choose the model in Claude Code.</p> : null}
+                    {!session && !catalogOnly ? <button type="button" className="model-setting-row" onClick={() => {
+                      if (project) project.onChange({ agent: project.value.agent });
+                      if (project || workbench.chooseDraftModel(scope)) setOpen(false);
+                    }}>{cloud ? "Use cloud default" : "Use host default"}</button> : null}
+                  </>
+                }
+                leadingNotice={cloud && !hasConnectedCloudModels(models) ? <p className="menu-note">Connect a provider in Settings → Providers to use Auto.</p> : null}
+                trailingSlot={project && thinking ? <button type="button" className="model-setting-row" onClick={() => {
                   project.onChange({ agent: project.value.agent, model: project.value.model });
                   setOpen(false);
-                }}>Use default thinking</button>}
-              </div>
-              {state?.kind === "loaded" ? <p className="model-result-count" role="status">{choices.length} {choices.length === 1 ? "model" : "models"}</p> : null}
-            </>
+                }}>Use default thinking</button> : null}
+                onSelect={option => {
+                  const chosen = modelLookup.get(option.key);
+                  if (chosen) chooseModel(chosen);
+                }}
+                onEscape={() => {
+                  setOpen(false);
+                  trigger.current?.focus({ preventScroll: true });
+                }}
+              />
+            ) : (
+              <>
+                <div className="model-results" role="listbox" aria-label="Models" id={listId}>
+                  <CatalogStatus state={state} retry={() => void loadModels()} />
+                </div>
+              </>
+            )
           )}
           {pending ? <p className="menu-note" role="status"><span className="spinner" />{pending.kind === "model" ? "Changing model…" : "Changing thinking level…"}</p> : null}
           {error ? <p className="menu-note warning" role="alert">{error}</p> : null}

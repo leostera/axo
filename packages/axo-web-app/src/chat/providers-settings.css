@@ -697,6 +697,71 @@
   }
 }
 
+/* Shared fuzzy model picker inside Providers settings */
+.provider-model-field {
+  position: relative;
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.provider-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--secondary);
+}
+.provider-model-trigger {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 11px;
+  border: 1px solid var(--separator);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13.5px;
+  text-align: left;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.provider-model-trigger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--separator));
+}
+.provider-model-trigger:focus-visible,
+.provider-model-trigger[aria-expanded="true"] {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.provider-model-trigger.is-placeholder {
+  color: var(--secondary);
+}
+.provider-model-trigger-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.provider-model-trigger > svg {
+  flex: none;
+  color: var(--secondary);
+}
+.provider-model-popover {
+  top: calc(100% + 6px);
+  bottom: auto;
+  left: 0;
+  right: auto;
+  width: min(380px, max(100%, 300px));
+  max-height: 320px;
+  z-index: 40;
+}
+@media (max-width: 680px) {
+  .provider-model-popover {
+    width: 100%;
+  }
+}
+
 @media (max-width: 720px) {
   .providers-settings input:not([type="checkbox"]),
   .providers-settings select {

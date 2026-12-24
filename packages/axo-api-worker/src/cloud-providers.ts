@@ -29,7 +29,7 @@ const CATALOG_TTL_MS = 5 * 60_000;
 export const CATALOG_TIMEOUT_MS = 8_000;
 const RESOLVE_TIMEOUT_MS = 15_000;
 const MAX_MODELS = 2048;
-const MAX_CLOUDFLARE_CATALOG_MODELS = 512;
+const MAX_CLOUDFLARE_CATALOG_MODELS = 260;
 const MAX_RAW_CATALOG_ITEMS = 8192;
 type CloudModel = CloudProvidersSnapshot["providers"][number]["models"][number];
 type CatalogConnection = { resolved: ResolvedCloudProvider; row: Row; identity: string };
@@ -53,47 +53,77 @@ const apiModel = z.object({ id: modelId, display_name: modelLabel.optional(), na
 const codexModel = z.object({ slug: modelId, display_name: modelLabel.optional() });
 const geminiModel = z.object({ name: modelId, displayName: modelLabel.optional(), supportedGenerationMethods: z.array(z.string().max(128)).max(32) });
 
-const CLOUDFLARE_CHAT_PREFIX_RANK = new Map<string, number>([
-  ["anthropic", 0],
-  ["openai", 1],
-  ["google-ai-studio", 2],
-  ["workers-ai", 3],
-  ["grok", 4],
-  ["xai", 5],
-  ["deepseek", 6],
-  ["mistral", 7],
-  ["groq", 8],
-  ["aws-bedrock", 9],
-  ["google-vertex-ai", 10],
-  ["azure-openai", 11],
-  ["cohere", 12],
-  ["cerebras", 13],
-  ["fireworks", 14],
-  ["moonshot", 15],
-  ["perplexity-ai", 16],
-  ["openrouter", 17],
-]);
-const CLOUDFLARE_NON_CHAT_RE = /(?:^|\/|-)(?:flux|seedance|seedream|lyria|imagine|rmbg|upscale|vectorize|tts|whisper|scribe|embed|embedding|rerank|moderation|prompt-guard|video|image|audio|music|search|neurons)(?:$|\/|-|_|\.)|:(?:batch|tee)$/i;
+const CLOUDFLARE_CHAT_PREFIX_PLAN: ReadonlyArray<readonly [prefix: string, weight: number]> = [
+  ["anthropic", 4],
+  ["openai", 4],
+  ["google-ai-studio", 4],
+  ["deepseek", 3],
+  ["grok", 2],
+  ["workers-ai", 2],
+  ["mistral", 2],
+  ["groq", 1],
+  ["xai", 1],
+  ["moonshot", 1],
+  ["cerebras", 1],
+  ["fireworks", 1],
+  ["cohere", 1],
+  ["perplexity-ai", 1],
+  ["aws-bedrock", 1],
+  ["google-vertex-ai", 1],
+  ["azure-openai", 1],
+  ["openrouter", 1],
+];
+const CLOUDFLARE_CHAT_PREFIX_INDEX = new Map<string, number>(
+  CLOUDFLARE_CHAT_PREFIX_PLAN.map(([prefix], index) => [prefix, index]),
+);
+const CLOUDFLARE_NON_CHAT_RE = /(?:^|\/|-)(?:flux|seedance|seedream|lyria|imagine|rmbg|upscale|vectorize|tts|stt|whisper|scribe|embed|embedding|rerank|moderation|prompt-guard|video|image|audio|music|search|neurons)(?:$|\/|-|_|\.)|:(?:batch|tee)$/i;
+const CLOUDFLARE_DATED_SNAPSHOT_RE = /-(?:20\d{6}|20\d{2}-\d{2}-\d{2}|0\d{3}|1[0-2]\d{2})$/;
 
 function filterCloudflareCatalogModels(items: CloudModel[]): CloudModel[] {
-  const deduped = new Map<string, { model: CloudModel; rank: number; order: number }>();
+  const buckets: Array<Array<{ model: CloudModel; dated: number; order: number }>> =
+    CLOUDFLARE_CHAT_PREFIX_PLAN.map(() => []);
+  const seen = new Set<string>();
   for (let i = 0; i < items.length; i++) {
     const model = items[i]!;
     const id = model.id;
+    if (seen.has(id)) continue;
     const parts = id.split("/");
     const prefix = parts[0] ?? "";
-    const rank = CLOUDFLARE_CHAT_PREFIX_RANK.get(prefix);
-    if (rank === undefined) continue;
+    const bucketIndex = CLOUDFLARE_CHAT_PREFIX_INDEX.get(prefix);
+    if (bucketIndex === undefined) continue;
     // Drop malformed double-prefixed aliases (e.g. anthropic/anthropic/...) and non-chat endpoints.
     if (parts.length >= 3 && parts[0] === parts[1]) continue;
     if (prefix === "workers-ai" && !id.startsWith("workers-ai/@cf/")) continue;
     if (CLOUDFLARE_NON_CHAT_RE.test(id)) continue;
-    if (!deduped.has(id)) deduped.set(id, { model, rank, order: i });
+    seen.add(id);
+    buckets[bucketIndex]!.push({ model, dated: CLOUDFLARE_DATED_SNAPSHOT_RE.test(id) ? 1 : 0, order: i });
   }
-  return [...deduped.values()]
-    .sort((a, b) => a.rank - b.rank || a.order - b.order)
-    .slice(0, MAX_CLOUDFLARE_CATALOG_MODELS)
-    .map(entry => entry.model);
+  for (const bucket of buckets) {
+    bucket.sort((a, b) => a.dated - b.dated || a.order - b.order);
+  }
+  // Weighted round-robin across provider prefixes so Anthropic, OpenAI, Google Gemini,
+  // DeepSeek, Grok, Workers AI, Mistral, Groq, etc. all appear inside the 300-model wire cap.
+  const selected: CloudModel[] = [];
+  const cursors = buckets.map(() => 0);
+  while (selected.length < MAX_CLOUDFLARE_CATALOG_MODELS) {
+    let progressed = false;
+    for (let b = 0; b < buckets.length && selected.length < MAX_CLOUDFLARE_CATALOG_MODELS; b++) {
+      const bucket = buckets[b]!;
+      const weight = CLOUDFLARE_CHAT_PREFIX_PLAN[b]![1];
+      for (let step = 0; step < weight && cursors[b]! < bucket.length && selected.length < MAX_CLOUDFLARE_CATALOG_MODELS; step++) {
+        selected.push(bucket[cursors[b]!]!.model);
+        cursors[b] = cursors[b]! + 1;
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+  // Keep provider order clean after selection so each provider's models stay grouped together.
+  return selected.sort((a, b) => {
+    const ai = CLOUDFLARE_CHAT_PREFIX_INDEX.get(a.id.split("/")[0] ?? "") ?? 999;
+    const bi = CLOUDFLARE_CHAT_PREFIX_INDEX.get(b.id.split("/")[0] ?? "") ?? 999;
+    return ai - bi;
+  });
 }
 
 async function discoverCloudflareAccountId(apiKey: string, fetcher: typeof fetch): Promise<string | null> {

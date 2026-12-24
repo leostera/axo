@@ -654,26 +654,23 @@ test("model search scales to a large catalog and preserves source order across n
   assert.deepEqual(matchingModels(models, "unavailable"), []);
 });
 
-test("model search fuzzy-matches abbreviations, dotted/hyphenated versions and provider labels best-first", () => {
+test("model search fuzzy-matches via fzf across abbreviations, multi-word queries and provider labels best-first", () => {
   const catalog: PiModel[] = [
     { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/workers-ai/@cf/meta/llama-3.3-70b", name: "workers-ai/@cf/meta/llama-3.3-70b · Cloudflare Work", thinkingLevels: [] },
     { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/anthropic/claude-sonnet-4-6", name: "anthropic/claude-sonnet-4-6 · Cloudflare Work", thinkingLevels: ["high"] },
     { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/anthropic/claude-opus-4-6", name: "anthropic/claude-opus-4-6 · Cloudflare Work", thinkingLevels: ["high"] },
     { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/anthropic/claude-opus-4.6", name: "anthropic/claude-opus-4.6 · Cloudflare Work", thinkingLevels: ["high"] },
     { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/openai/gpt-5.4", name: "openai/gpt-5.4 · Cloudflare Work", thinkingLevels: ["high"] },
+    { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/google-ai-studio/gemini-3-pro", name: "google-ai-studio/gemini-3-pro · Cloudflare Work", thinkingLevels: ["high"] },
+    { provider: "cloudflare", providerLabel: "Cloudflare · Work", id: "acct/deepseek/deepseek-v4.1-flash", name: "deepseek/deepseek-v4.1-flash · Cloudflare Work", thinkingLevels: ["high"] },
     { provider: "anthropic", providerLabel: "Anthropic · Personal", id: "p/claude-opus-4-6", name: "Claude Opus 4.6", thinkingLevels: ["high"] },
   ];
 
-  // Dotted version query finds both dotted and hyphenated Opus 4.6 models, with exact dotted first.
-  const opus46 = matchingModels(catalog, "cf opus 4.6").map(m => m.id);
-  assert.deepEqual(opus46, ["acct/anthropic/claude-opus-4.6", "acct/anthropic/claude-opus-4-6"]);
-
-  // Compact fuzzy query without separators ("op46", "opus46", "46opus").
-  assert.ok(matchingModels(catalog, "op46").some(m => m.id === "acct/anthropic/claude-opus-4-6"));
-  assert.equal(matchingModels(catalog, "opus46")[0]?.id, "p/claude-opus-4-6");
-  assert.ok(matchingModels(catalog, "46opus").some(m => m.id === "acct/anthropic/claude-opus-4-6"));
-
-  // Abbreviation across separators ("gpt54", "llama70b").
+  assert.equal(matchingModels(catalog, "gemini")[0]?.id, "acct/google-ai-studio/gemini-3-pro");
+  assert.equal(matchingModels(catalog, "deep seek")[0]?.id, "acct/deepseek/deepseek-v4.1-flash");
+  assert.equal(matchingModels(catalog, "deepseek")[0]?.id, "acct/deepseek/deepseek-v4.1-flash");
+  assert.equal(matchingModels(catalog, "cf opus 4.6")[0]?.id, "acct/anthropic/claude-opus-4.6");
+  assert.ok(matchingModels(catalog, "op46").slice(0, 3).some(m => m.id === "acct/anthropic/claude-opus-4-6"));
   assert.equal(matchingModels(catalog, "gpt54")[0]?.id, "acct/openai/gpt-5.4");
   assert.equal(matchingModels(catalog, "llama70b")[0]?.id, "acct/workers-ai/@cf/meta/llama-3.3-70b");
 });

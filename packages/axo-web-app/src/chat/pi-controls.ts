@@ -1,3 +1,4 @@
+import { Fzf, extendedMatch } from "fzf";
 import type { PiCommand, PiModel, PiRuntime, ThinkingLevel } from "@axo/protocol";
 import type { WaitingPrompt } from "./workbench.ts";
 
@@ -27,139 +28,27 @@ export function modelsByProvider(models: readonly PiModel[]): Array<{ provider: 
   return [...groups].map(([provider, list]) => ({ provider, models: list }));
 }
 
-const WORD_BOUNDARY = /[\s\-_./:@·]/u;
-const normalizeSeparators = (value: string) => value.replace(/[._]/gu, "-");
-
-function scoreFuzzyPositions(text: string, positions: readonly number[]): number {
-  let score = 0;
-  let last = -1;
-  let consecutive = 0;
-  for (const pos of positions) {
-    if (last === pos - 1) {
-      consecutive += 1;
-      score -= consecutive * 5;
-    } else {
-      consecutive = 0;
-      if (last >= 0) score += (pos - last - 1) * 2;
-    }
-    if (pos === 0 || WORD_BOUNDARY.test(text[pos - 1]!)) score -= 10;
-    score += pos * 0.1;
-    last = pos;
-  }
-  return score;
+export function modelSearchText(model: PiModel): string {
+  const parts: string[] = [];
+  const label = model.providerLabel?.trim();
+  if (label) parts.push(label);
+  if (!label || !label.toLowerCase().includes(model.provider.toLowerCase())) parts.push(model.provider);
+  const norm = (value: string) => value.toLowerCase().replace(/[\s\-_.]+/gu, "");
+  if (model.name && norm(model.name) !== norm(model.id)) parts.push(model.name);
+  parts.push(model.id);
+  return parts.join(" ");
 }
 
-function fuzzyMatchText(query: string, text: string): number | null {
-  if (!query.length) return 0;
-  if (query.length > text.length) return null;
-
-  const greedy: number[] = [];
-  let cursor = -1;
-  for (let q = 0; q < query.length; q++) {
-    const found = text.indexOf(query[q]!, cursor + 1);
-    if (found === -1) return null;
-    greedy.push(found);
-    cursor = found;
-  }
-  let best = scoreFuzzyPositions(text, greedy);
-
-  // Also check subsequence alignments starting at any word-boundary match of query[0]
-  // so e.g. "opus46" aligns on "claude-opus-4-6" instead of an earlier 'o' in "anthropic/".
-  for (let start = text.indexOf(query[0]!); start !== -1; start = text.indexOf(query[0]!, start + 1)) {
-    if (start > 0 && !WORD_BOUNDARY.test(text[start - 1]!)) continue;
-    const positions = [start];
-    let pos = start;
-    let ok = true;
-    for (let q = 1; q < query.length; q++) {
-      const next = text.indexOf(query[q]!, pos + 1);
-      if (next === -1) { ok = false; break; }
-      positions.push(next);
-      pos = next;
-    }
-    if (!ok) break;
-    best = Math.min(best, scoreFuzzyPositions(text, positions));
-  }
-
-  // Contiguous substring occurrences always beat scattered subsequences.
-  for (let start = text.indexOf(query); start !== -1; start = text.indexOf(query, start + 1)) {
-    const contiguous: number[] = [];
-    for (let k = 0; k < query.length; k++) contiguous.push(start + k);
-    best = Math.min(best, scoreFuzzyPositions(text, contiguous) - 12);
-  }
-
-  // Reject accidental scattered single-letter coincidences (e.g. "opus" across "anthr[o][p]ic/cla[u]de-[s]onnet").
-  if (query.length >= 3 && best > 4) return null;
-  if (query === text) best -= 100;
-  return best;
-}
-
-function fuzzyMatchToken(token: string, fields: readonly string[], crossFields: readonly string[]): number | null {
-  const normalizedToken = normalizeSeparators(token);
-  const swapAlphaNum = /^([a-z]+)([0-9]+)$/u.exec(token);
-  const swapNumAlpha = !swapAlphaNum ? /^([0-9]+)([a-z]+)$/u.exec(token) : null;
-  const swapped = swapAlphaNum ? `${swapAlphaNum[2]}${swapAlphaNum[1]}`
-    : swapNumAlpha ? `${swapNumAlpha[2]}${swapNumAlpha[1]}` : null;
-
-  const scoreCandidate = (candidate: string, penalty: number): number | null => {
-    let best: number | null = null;
-    const direct = fuzzyMatchText(token, candidate);
-    if (direct !== null) best = direct + penalty;
-    const normCandidate = normalizeSeparators(candidate);
-    if (normalizedToken !== token || normCandidate !== candidate) {
-      const sep = fuzzyMatchText(normalizedToken, normCandidate);
-      if (sep !== null) best = best === null ? sep + penalty + 1 : Math.min(best, sep + penalty + 1);
-    }
-    if (best === null && swapped) {
-      const swap = fuzzyMatchText(swapped, normCandidate);
-      if (swap !== null) best = swap + penalty + 5;
-    }
-    return best;
-  };
-
-  let best: number | null = null;
-  for (const field of fields) {
-    if (!field) continue;
-    const score = scoreCandidate(field, 0);
-    if (score !== null && (best === null || score < best)) best = score;
-  }
-  if (best === null) {
-    for (const joined of crossFields) {
-      if (!joined) continue;
-      const score = scoreCandidate(joined, 4);
-      if (score !== null && (best === null || score < best)) best = score;
-    }
-  }
-  return best;
-}
-
-/** Fuzzy-search a large provider catalog across ID, name, account/provider label and provider, ranked best-first. */
+/** Fuzzy-search a large provider catalog using fzf (Smith-Waterman v2 + extended multi-term matching). */
 export function matchingModels(models: readonly PiModel[], query: string): PiModel[] {
-  const words = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
-  if (!words.length) return [...models];
-  const ranked: Array<{ model: PiModel; score: number; index: number }> = [];
-  for (let index = 0; index < models.length; index++) {
-    const model = models[index]!;
-    const id = model.id.toLocaleLowerCase();
-    const name = model.name.toLocaleLowerCase();
-    const providerLabel = (model.providerLabel ?? "").toLocaleLowerCase();
-    const provider = model.provider.toLocaleLowerCase();
-    const fields = [id, name, providerLabel, provider];
-    const crossFields = [
-      providerLabel ? `${providerLabel} ${id}` : "",
-      provider ? `${provider} ${id}` : "",
-      providerLabel && name !== id ? `${providerLabel} ${name}` : "",
-    ];
-    let total = 0;
-    let matched = true;
-    for (const word of words) {
-      const score = fuzzyMatchToken(word, fields, crossFields);
-      if (score === null) { matched = false; break; }
-      total += score;
-    }
-    if (matched) ranked.push({ model, score: total, index });
-  }
-  ranked.sort((a, b) => a.score - b.score || a.index - b.index);
-  return ranked.map(entry => entry.model);
+  const trimmed = query.trim();
+  if (!trimmed) return [...models];
+  const fzf = new Fzf(models, {
+    selector: modelSearchText,
+    match: extendedMatch,
+    casing: "case-insensitive",
+  });
+  return fzf.find(trimmed).map(entry => entry.item);
 }
 
 /** The thinking levels the model Pi runs supports, from what Pi listed of it. */

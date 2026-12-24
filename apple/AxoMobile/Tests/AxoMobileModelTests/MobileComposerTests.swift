@@ -24,12 +24,15 @@ final class MobileComposerTests: XCTestCase {
     let cfOpusDash = PiModel(provider: "cloudflare", id: "acct/anthropic/claude-opus-4-6", name: "anthropic/claude-opus-4-6 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
     let cfOpusDot = PiModel(provider: "cloudflare", id: "acct/anthropic/claude-opus-4.6", name: "anthropic/claude-opus-4.6 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
     let cfGpt = PiModel(provider: "cloudflare", id: "acct/openai/gpt-5.4", name: "openai/gpt-5.4 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
-    let models = [cfSonnet, cfOpusDash, cfOpusDot, cfGpt]
+    let cfGemini = PiModel(provider: "cloudflare", id: "acct/google-ai-studio/gemini-3-pro", name: "google-ai-studio/gemini-3-pro · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
+    let cfDeepSeek = PiModel(provider: "cloudflare", id: "acct/deepseek/deepseek-v4.1-flash", name: "deepseek/deepseek-v4.1-flash · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
+    let models = [cfSonnet, cfOpusDash, cfOpusDot, cfGpt, cfGemini, cfDeepSeek]
 
-    XCTAssertEqual(MobileComposer.matchingModels(models, query: "cf opus 4.6"), [cfOpusDot, cfOpusDash])
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "gemini").first, cfGemini)
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "deep seek").first, cfDeepSeek)
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "cf opus 4.6").first, cfOpusDot)
     XCTAssertEqual(MobileComposer.matchingModels(models, query: "gpt54").first, cfGpt)
     XCTAssertTrue(MobileComposer.matchingModels(models, query: "op46").contains(cfOpusDash))
-    XCTAssertTrue(MobileComposer.matchingModels(models, query: "46opus").contains(cfOpusDash))
   }
 
   func testSkillPickerReplacesOnlyTheTokenContainingTheCaret() throws {

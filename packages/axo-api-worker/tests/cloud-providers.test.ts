@@ -863,3 +863,32 @@ test("Cloudflare AI Gateway connects with API token, auto-discovers single accou
   assert.equal(entry(snap2, "cloudflare").accounts.length, 2);
   assert.equal(entry(snap2, "cloudflare").accounts[1]!.baseUrl, `https://gateway.ai.cloudflare.com/v1/${customAccount}/prod-gw`);
 });
+
+test("Cloudflare AI Gateway catalog preserves Gemini, DeepSeek, Grok, and Workers AI alongside large Anthropic/OpenAI catalogs", async () => {
+  const f = fixture();
+  const cfAccount = "22222222222222222222222222222222";
+  const largeCatalog = [
+    ...Array.from({ length: 180 }, (_, i) => ({ id: `anthropic/claude-model-${i}` })),
+    ...Array.from({ length: 220 }, (_, i) => ({ id: `openai/gpt-model-${i}` })),
+    { id: "google-ai-studio/gemini-3-pro" },
+    { id: "google-ai-studio/gemini-2.5-flash" },
+    { id: "deepseek/deepseek-v4.1-flash" },
+    { id: "deepseek/deepseek-r1" },
+    { id: "grok/grok-4.7" },
+    { id: "workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+  ];
+  f.handle(async () => json({ object: "list", data: largeCatalog }));
+  const snap = await f.providers.request({
+    op: "connectApiKey",
+    provider: "cloudflare",
+    label: "Large CF",
+    apiKey: "cf-large-token",
+    cloudflareAccountId: cfAccount,
+  }) as CloudProvidersSnapshot;
+  const ids = entry(snap, "cloudflare").accounts[0]!.models.map(m => m.id);
+  assert.ok(ids.length <= 260, `expected Cloudflare catalog <= 260, got ${ids.length}`);
+  assert.ok(ids.includes("google-ai-studio/gemini-3-pro"), "Gemini models must not be crowded out");
+  assert.ok(ids.includes("deepseek/deepseek-v4.1-flash"), "DeepSeek models must not be crowded out");
+  assert.ok(ids.includes("grok/grok-4.7"), "Grok models must not be crowded out");
+  assert.ok(ids.includes("workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"), "Workers AI models must not be crowded out");
+});

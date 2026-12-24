@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { cloudProviderTargetKey, cloudProviderTargetSchema, type CloudProvider, type CloudProviderAccount, type CloudProviderId, type CloudProviderLogin, type CloudProvidersSnapshot, type CloudProviderTarget } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
+import { ModelSearchList, type ModelSearchOption } from "./model-search.tsx";
 import { CloudProvidersClient, cloudTarget, cloudProviderOrder, cloudThinkingLevels, providerError } from "./providers.ts";
 import "./providers-settings.css";
 
@@ -453,18 +454,84 @@ function ModelFields({ models, model, thinking, onModel, onThinking, disabled }:
   models: CloudProviderAccount["models"]; model: string; thinking: string; onModel: (value: string) => void; onThinking: (value: string) => void; disabled?: boolean;
 }) {
   const [custom, setCustom] = useState(() => !!model && !models.some(item => item.id === model));
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const labelId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    window.addEventListener("pointerdown", onOutside);
+    return () => window.removeEventListener("pointerdown", onOutside);
+  }, [open]);
+
+  const options = useMemo<ModelSearchOption[]>(() => models.map(item => ({
+    key: item.id,
+    id: item.id,
+    label: item.label,
+    detail: item.label !== item.id ? item.id : undefined,
+    searchText: item.label !== item.id ? `${item.label} ${item.id}` : item.id,
+    selected: !custom && model === item.id,
+    disabled,
+  })), [models, custom, model, disabled]);
+
+  const selectedLabel = custom
+    ? "Custom model…"
+    : models.find(item => item.id === model)?.label ?? (model || "Choose model");
+
   return (
     <>
       <div className="provider-default-fields">
-        <label>Model
-          <select aria-label="Model" value={custom ? "custom" : model ? `model:${model}` : ""} disabled={disabled} onChange={event => {
-            const next = event.target.value; setCustom(next === "custom"); onModel(next === "custom" ? "" : next.slice(6));
-          }}>
-            <option value="" disabled>Choose model</option>
-            {models.map(item => <option key={item.id} value={`model:${item.id}`}>{item.label}</option>)}
-            <option value="custom">Custom model…</option>
-          </select>
-        </label>
+        <div className="provider-model-field" ref={rootRef}>
+          <span className="provider-field-label" id={labelId}>Model</span>
+          <button
+            ref={triggerRef}
+            type="button"
+            className={`provider-model-trigger${!model && !custom ? " is-placeholder" : ""}`}
+            aria-label="Model"
+            aria-labelledby={labelId}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            disabled={disabled}
+            onClick={() => setOpen(value => !value)}
+          >
+            <span className="provider-model-trigger-label">{selectedLabel}</span>
+            <Icon name="chevronDown" size={12} />
+          </button>
+          {open ? (
+            <div className="host-menu model-menu provider-model-popover" role="dialog" aria-label="Choose model">
+              <ModelSearchList
+                options={options}
+                placeholder="Search model…"
+                emptyMessage="No catalog models available."
+                footerAction={{
+                  label: "Custom model…",
+                  detail: "Enter any model ID manually",
+                  selected: custom,
+                  disabled,
+                  onSelect: () => {
+                    setCustom(true);
+                    onModel("");
+                    setOpen(false);
+                  },
+                }}
+                onSelect={option => {
+                  setCustom(false);
+                  onModel(option.id);
+                  setOpen(false);
+                  triggerRef.current?.focus({ preventScroll: true });
+                }}
+                onEscape={() => {
+                  setOpen(false);
+                  triggerRef.current?.focus({ preventScroll: true });
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
         <ThinkingField value={thinking} onChange={onThinking} disabled={disabled} />
       </div>
       {custom ? <label>Custom model ID<input autoFocus required maxLength={256} autoComplete="off" autoCapitalize="off" spellCheck={false} value={model} disabled={disabled} onChange={event => onModel(event.target.value)} /></label> : null}
