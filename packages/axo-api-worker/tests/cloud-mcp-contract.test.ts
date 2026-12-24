@@ -48,7 +48,10 @@ test("cloud model configuration uses modelId, and every submission lifecycle sta
   assert.equal(configured.agent.thinkingLevel, "low");
   for (const state of ["queued", "running", "completed", "failed", "cancelled"]) {
     const requestId = crypto.randomUUID();
-    f.sql.exec("INSERT INTO cloud_prompts VALUES(?,?,?,?,?,?,?)", requestId, session.sessionId, "Prompt", "followUp", state, crypto.randomUUID(), Date.now());
+    f.sql.exec(
+      "INSERT INTO cloud_prompts (id, session_id, text, delivery, state, entry_id, created_at) VALUES (?,?,?,?,?,?,?)",
+      requestId, session.sessionId, "Prompt", "followUp", state, crypto.randomUUID(), Date.now(),
+    );
     const result = await call(f, "agents_submission", { agentId: session.sessionId, submissionId: `sub_${requestId}` });
     AgentsSubmissionOutputSchema.parse(result);
     assert.equal(result.submission.state, state);

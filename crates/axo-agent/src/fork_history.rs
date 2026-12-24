@@ -135,6 +135,8 @@ impl PiForkHistory {
                 entry["customType"] = json!("axo.fork.discarded_queue");
                 entry.as_object_mut().expect("parsed entry").remove("data");
                 writeln!(output, "{entry}")
+            } else if strip_dataless_image_blocks(&mut entry) {
+                writeln!(output, "{entry}")
             } else {
                 writeln!(output, "{line}")
             }
@@ -310,6 +312,30 @@ impl EntryIds {
             }
         }
     }
+}
+
+fn strip_dataless_image_blocks(entry: &mut Value) -> bool {
+    if entry["type"] != "message" {
+        return false;
+    }
+    let Some(content) = entry
+        .get_mut("message")
+        .and_then(|message| message.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let is_dataless_image = |block: &Value| {
+        block["type"] == "image" && !block["data"].as_str().is_some_and(|data| !data.is_empty())
+    };
+    if !content.iter().any(is_dataless_image) {
+        return false;
+    }
+    content.retain(|block| !is_dataless_image(block));
+    if content.is_empty() {
+        content.push(json!({ "type": "text", "text": "[Attached image omitted on fork]" }));
+    }
+    true
 }
 
 fn parse_line(line: &str) -> io::Result<Value> {
@@ -532,5 +558,80 @@ mod tests {
         ))));
         let error = write_child(history, io::sink(), SessionId::new_v4().unwrap()).unwrap_err();
         assert_eq!(error.to_string(), "snapshot read failed");
+    }
+
+    #[test]
+    fn write_child_strips_dataless_cloud_image_blocks_while_keeping_inline_images_and_text() {
+        let hex = "a".repeat(64);
+        let cloud_image_msg = json!({
+            "type": "message",
+            "id": "m1",
+            "parentId": null,
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": format!("see shot\n\n[Attached image: shot.png at axo://assets/{hex} axo-asset:sha256:{hex}]") },
+                    { "type": "image", "asset": format!("sha256:{hex}"), "mimeType": "image/png", "name": "shot.png", "size": 123 }
+                ]
+            }
+        }).to_string();
+        let inline_image_msg = json!({
+            "type": "message",
+            "id": "m2",
+            "parentId": "m1",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "inline shot" },
+                    { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }
+                ]
+            }
+        }).to_string();
+        let dataless_only_msg = json!({
+            "type": "message",
+            "id": "m3",
+            "parentId": "m2",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "image", "asset": format!("sha256:{hex}"), "mimeType": "image/png" }
+                ]
+            }
+        }).to_string();
+        let history = open(
+            [cloud_image_msg, inline_image_msg, dataless_only_msg]
+                .into_iter()
+                .map(Ok),
+        );
+        let mut output = Vec::new();
+        write_child(history, &mut output, SessionId::new_v4().unwrap()).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let lines: Vec<Value> = output.lines().map(|l| parse_line(l).unwrap()).collect();
+
+        // Every persisted image block across the entire forked child MUST have non-empty string `data`.
+        for entry in &lines {
+            if let Some(content) = entry.pointer("/message/content").and_then(Value::as_array) {
+                for block in content {
+                    if block["type"] == "image" {
+                        assert!(
+                            block["data"].as_str().is_some_and(|d| !d.is_empty()),
+                            "forked image block missing base64 data: {block}"
+                        );
+                    }
+                }
+            }
+        }
+        // Cloud message keeps its canonical text marker and drops the data-less image block.
+        let m1_content = lines[1].pointer("/message/content").unwrap().as_array().unwrap();
+        assert_eq!(m1_content.len(), 1);
+        assert!(m1_content[0]["text"].as_str().unwrap().contains(&format!("axo-asset:sha256:{hex}")));
+        // Inline Mac image survives untouched.
+        let m2_content = lines[2].pointer("/message/content").unwrap().as_array().unwrap();
+        assert_eq!(m2_content.len(), 2);
+        assert_eq!(m2_content[1]["data"], "iVBORw0KGgo=");
+        // Data-less image-only message gets a non-empty text fallback.
+        let m3_content = lines[3].pointer("/message/content").unwrap().as_array().unwrap();
+        assert_eq!(m3_content.len(), 1);
+        assert_eq!(m3_content[0]["type"], "text");
     }
 }

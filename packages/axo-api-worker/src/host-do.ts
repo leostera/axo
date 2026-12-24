@@ -1,4 +1,5 @@
 import { SessionBranches, type BranchCall } from "./session-branches";
+import { accountAssets } from "./assets/store";
 import { cloudHostId } from "./cloud-host";
 import { CloudAgentError, CloudAgentRuntime, type CloudAccount } from "./cloud-agent/runtime";
 import { cloudMcpCall } from "./cloud-agent/mcp";
@@ -376,6 +377,7 @@ export class AxoHostDO extends AxoHostRelay {
     this.cloudRuntime = new CloudAgentRuntime({
       sql: this.ctx.storage.sql, accountId: identity.account_id, hostId: identity.host_id,
       env: this.env, exports: this.ctx.exports, account: this.account(),
+      assets: accountAssets(this.env.AXO_ASSETS, this.ctx.exports.AxoAssetsDO, identity.account_id),
       transcript: {
         binding: id => this.binding(id), store: id => this.session(id),
         commit: async params => {

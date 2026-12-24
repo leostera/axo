@@ -1,5 +1,5 @@
 import type { CloudAssistantMessage, CloudCompletionInput } from "./providers/types";
-export type { CloudToolDefinition, CloudContent, CloudAssistantMessage, CloudMessage, CloudCompletionInput } from "./providers/types";
+export type { CloudToolDefinition, CloudContent, CloudUserPart, CloudUserContent, CloudAssistantMessage, CloudMessage, CloudCompletionInput } from "./providers/types";
 import { anthropicAdapter } from "./providers/anthropic";
 import { openaiAdapter } from "./providers/openai";
 import { xaiAdapter } from "./providers/xai";

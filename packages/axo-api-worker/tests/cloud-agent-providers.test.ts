@@ -749,3 +749,129 @@ test("SSE rejects unbounded events and releases its reader", async () => {
   assert.equal(response.body!.locked, false);
   assert.equal(cancelled, true);
 });
+
+test("multimodal user payloads (images and PDFs) map cleanly across all 5 providers including Cloudflare AI Gateway routes", async () => {
+  const pngB64 = "iVBORw0KGgo=";
+  const pdfB64 = "JVBERi0xLjQK";
+  const multimodalMessages: CloudCompletionInput["messages"] = [{
+    role: "user",
+    content: [
+      { type: "text", text: "Inspect these files" },
+      { type: "image", mimeType: "image/png", data: pngB64 },
+      { type: "file", mimeType: "application/pdf", data: pdfB64, name: "invoice.pdf" },
+    ],
+  }];
+
+  // 1. Anthropic (both API key and OAuth)
+  for (const variant of [variants[0]!, variants[1]!]) {
+    const f = fixture(variant, minimal("anthropic"));
+    f.input.messages = multimodalMessages;
+    const result = await f.run();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.deepEqual(f.requests[0]!.body.messages, [{
+      role: "user",
+      content: [
+        { type: "text", text: "Inspect these files" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+        { type: "document", source: { type: "base64", media_type: "application/pdf", data: pdfB64 }, title: "invoice.pdf" },
+      ],
+    }]);
+  }
+
+  // 2. OpenAI (both API key and Codex OAuth)
+  for (const variant of [variants[2]!, variants[3]!]) {
+    const f = fixture(variant, minimal("openai"));
+    f.input.messages = multimodalMessages;
+    const result = await f.run();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.deepEqual(f.requests[0]!.body.input, [{
+      role: "user",
+      content: [
+        { type: "input_text", text: "Inspect these files" },
+        { type: "input_image", image_url: `data:image/png;base64,${pngB64}` },
+        { type: "input_file", filename: "invoice.pdf", file_data: `data:application/pdf;base64,${pdfB64}` },
+      ],
+    }]);
+  }
+
+  // 3. Google Gemini
+  {
+    const f = fixture(variants[6]!, minimal("google"));
+    f.input.messages = multimodalMessages;
+    const result = await f.run();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.deepEqual(f.requests[0]!.body.contents, [{
+      role: "user",
+      parts: [
+        { text: "Inspect these files" },
+        { inlineData: { mimeType: "image/png", data: pngB64 } },
+        { inlineData: { mimeType: "application/pdf", data: pdfB64 } },
+      ],
+    }]);
+  }
+
+  // 4. xAI: images map to image_url, PDF degrades to text (never sent as binary file block)
+  for (const variant of [variants[4]!, variants[5]!]) {
+    const f = fixture(variant, minimal("xai"));
+    f.input.messages = multimodalMessages;
+    const result = await f.run();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    const userMsg = f.requests[0]!.body.messages.find((m: any) => m.role === "user");
+    assert.equal(Array.isArray(userMsg.content), true);
+    assert.deepEqual(userMsg.content[0], { type: "text", text: "Inspect these files" });
+    assert.deepEqual(userMsg.content[1], { type: "image_url", image_url: { url: `data:image/png;base64,${pngB64}` } });
+    assert.equal(userMsg.content[2].type, "text");
+    assert.match(userMsg.content[2].text, /invoice\.pdf.*application\/pdf/);
+    assert.equal(JSON.stringify(userMsg).includes(pdfB64), false, "xAI never forwards raw PDF base64");
+
+    // PDF-only message collapses to plain string content for text-only Chat Completions models
+    const pdfOnly = fixture(variant, minimal("xai"));
+    pdfOnly.input.messages = [{
+      role: "user",
+      content: [
+        { type: "text", text: "Read this" },
+        { type: "file", mimeType: "application/pdf", data: pdfB64, name: "invoice.pdf" },
+      ],
+    }];
+    await pdfOnly.run();
+    const pdfOnlyUser = pdfOnly.requests[0]!.body.messages.find((m: any) => m.role === "user");
+    assert.equal(typeof pdfOnlyUser.content, "string");
+    assert.match(pdfOnlyUser.content, /Read this/);
+    assert.match(pdfOnlyUser.content, /invoice\.pdf/);
+  }
+
+  // 5. Cloudflare AI Gateway: Anthropic, OpenAI, and /compat routes
+  const cfBase = "https://gateway.ai.cloudflare.com/v1/acct-123/axo-gw";
+  const cfVariant = {
+    name: "Cloudflare AI Gateway",
+    resolved: {
+      provider: "cloudflare" as const,
+      accountId: "00000000-0000-4000-8000-000000000099",
+      baseUrl: cfBase,
+      credential: { kind: "apiKey" as const, apiKey: "cf-secret-token" },
+    },
+    model: "anthropic/claude-sonnet-4-6",
+  };
+  const cfClaude = fixture(cfVariant, minimal("anthropic"));
+  cfClaude.input.messages = multimodalMessages;
+  await cfClaude.run();
+  assert.equal(cfClaude.requests[0]!.url, `${cfBase}/anthropic/v1/messages`);
+  assert.equal(cfClaude.requests[0]!.body.messages[0].content[1].type, "image");
+  assert.equal(cfClaude.requests[0]!.body.messages[0].content[2].type, "document");
+
+  const cfOpenai = fixture({ ...cfVariant, model: "openai/gpt-5.4" }, minimal("openai"));
+  cfOpenai.input.messages = multimodalMessages;
+  await cfOpenai.run();
+  assert.equal(cfOpenai.requests[0]!.url, `${cfBase}/openai/responses`);
+  assert.equal(cfOpenai.requests[0]!.body.input[0].content[1].type, "input_image");
+  assert.equal(cfOpenai.requests[0]!.body.input[0].content[2].type, "input_file");
+
+  const cfCompat = fixture({ ...cfVariant, model: "workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct" }, minimal("xai"));
+  cfCompat.input.messages = multimodalMessages;
+  await cfCompat.run();
+  assert.equal(cfCompat.requests[0]!.url, `${cfBase}/compat/chat/completions`);
+  const compatUser = cfCompat.requests[0]!.body.messages.find((m: any) => m.role === "user");
+  assert.equal(compatUser.content[1].type, "image_url");
+  assert.equal(compatUser.content[2].type, "text");
+  assert.equal(JSON.stringify(compatUser).includes(pdfB64), false, "Cloudflare /compat degrades PDF to text");
+});

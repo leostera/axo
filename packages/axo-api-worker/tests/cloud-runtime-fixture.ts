@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { cloudProvidersSnapshotSchema, sessionMetadataSchema, type ClientRecord, type SessionMetadata } from "@axo/protocol";
+import { createHash } from "node:crypto";
+import { assetTypeOf, cloudProvidersSnapshotSchema, sessionMetadataSchema, type Asset, type ClientRecord, type SessionMetadata } from "@axo/protocol";
 import { CloudAgentRuntime, type CloudRuntimeDeps } from "../src/cloud-agent/runtime";
 import { sqlStorage } from "./sql-storage";
 
@@ -8,6 +9,7 @@ export function cloudRuntimeFixture(overrides: Partial<CloudRuntimeDeps> = {}) {
   const accountId = crypto.randomUUID(), hostId = crypto.randomUUID();
   const records = new Map<string, ClientRecord[]>();
   const metadata = new Map<string, SessionMetadata>();
+  const storedAssets = new Map<string, { asset: Asset; bytes: Uint8Array }>();
   const background: Promise<unknown>[] = [];
   const events: string[] = [];
   const commits: number[] = [];
@@ -18,6 +20,15 @@ export function cloudRuntimeFixture(overrides: Partial<CloudRuntimeDeps> = {}) {
       cloudProviderRequest: async () => cloudProvidersSnapshotSchema.parse({ providers: [], defaultModel: null }),
       resolveCloudProvider: async () => null,
       recordCloudProviderCooldown: async () => {},
+    },
+    assets: {
+      head: async (hash) => storedAssets.get(hash)?.asset ?? null,
+      read: async (hash, offset, length) => {
+        const entry = storedAssets.get(hash);
+        if (!entry) return null;
+        if (offset >= entry.bytes.byteLength) return { asset: entry.asset, bytes: new Uint8Array() };
+        return { asset: entry.asset, bytes: entry.bytes.subarray(offset, Math.min(entry.bytes.byteLength, offset + length)) };
+      },
     },
     metadata: id => metadata.get(id), update: (id, value) => { metadata.set(id, sessionMetadataSchema.parse(value)); },
     progress() {}, status() {}, currentStatus: () => null, workChanged() {}, context: async () => ({ role: "none", revision: 0 }),
@@ -50,7 +61,23 @@ export function cloudRuntimeFixture(overrides: Partial<CloudRuntimeDeps> = {}) {
     ...overrides,
   };
   const runtime = new CloudAgentRuntime(deps);
-  return { sql, runtime, deps, records, commits, events, background, hostId,
+  return { sql, runtime, deps, records, commits, events, background, hostId, storedAssets,
+    putAsset(name: string, mimeType: string, bytes: Uint8Array): Asset {
+      const hex = createHash("sha256").update(bytes).digest("hex");
+      const asset: Asset = {
+        asset: `sha256:${hex}`,
+        name,
+        mimeType: assetTypeOf(mimeType),
+        size: bytes.byteLength,
+        createdAt: new Date().toISOString(),
+        version: 1,
+      };
+      storedAssets.set(hex, { asset, bytes });
+      return asset;
+    },
+    deleteAsset(assetRef: string) {
+      storedAssets.delete(assetRef.replace(/^sha256:/, ""));
+    },
     failAt(count: number) { failAtCount = count; },
     async flush() { for (let i = 0; i < background.length; i++) await background[i]; },
   };

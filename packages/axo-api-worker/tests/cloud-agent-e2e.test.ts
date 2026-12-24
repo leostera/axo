@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { ASSISTANT_METHOD, ELICITATION_HISTORY_METHOD, PROJECTS_METHOD, cloudProvidersSnapshotSchema, type CloudProvidersSnapshot, type ClientRecord } from "@axo/protocol";
 import type { AtxfRead, SessionBinding } from "../src/session-store";
@@ -696,4 +697,181 @@ test("structured axoOrigin flows end-to-end onto Axo Cloud pi/3 records for agen
   assert.deepEqual(atxfOrigins[0], { kind: "agent" });
   assert.deepEqual(atxfOrigins[1], { kind: "agent", sender: { id: senderId, name: "Ask Axo", emoji: "🦊" } });
   assert.equal(atxfOrigins[2]?.kind, "supervision");
+});
+
+test("cloud file uploads e2e: multimodal hydration, steering, deleted asset degrade, cross-account isolation, and clamped app_assets tools", async t => {
+  const f = await fixture(t);
+  const ref = await f.create("Files");
+
+  async function uploadAsset(session: AccountSession, name: string, mimeType: string, bytes: Uint8Array) {
+    const hex = createHash("sha256").update(bytes).digest("hex");
+    const response = await fetch(new URL(`api/v1/account/assets/${hex}`, f.h.url), {
+      method: "PUT",
+      headers: { ...session.headers, "Content-Type": mimeType, "X-Axo-Asset-Name": name },
+      body: bytes as BodyInit,
+    });
+    assert.equal(response.status, 201, await response.clone().text());
+    const stored = await response.json() as { asset: string; name: string; mimeType: string; size: number; version: number };
+    return {
+      attachment: { asset: stored.asset, name: stored.name, mimeType: stored.mimeType, size: stored.size },
+      hex,
+      version: stored.version,
+    };
+  }
+
+  const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+  const pdfBytes = new TextEncoder().encode("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+  const bigTextBytes = new TextEncoder().encode("line-of-text\n".repeat(8000)); // ~104 KiB (> 64 KiB tool output cap)
+  const steerPngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6]);
+
+  const photo = await uploadAsset(f.session, "diagram.png", "image/png", pngBytes);
+  const pdf = await uploadAsset(f.session, "spec.pdf", "application/pdf", pdfBytes);
+  const bigText = await uploadAsset(f.session, "log.txt", "text/plain", bigTextBytes);
+  const steerPhoto = await uploadAsset(f.session, "followup.png", "image/png", steerPngBytes);
+
+  // Cross-account isolation: another account's uploaded asset MUST fail closed with -32010.
+  const otherSession = await signIn(f.h, "other-account@example.test");
+  const strangerAsset = await uploadAsset(otherSession, "secret.png", "image/png", new Uint8Array([137, 80, 78, 71, 99, 99]));
+  error(await command(f.client, f.hostId, "session.prompt", {
+    sessionId: ref.sessionId,
+    text: "steal this",
+    commandId: crypto.randomUUID(),
+    attachments: [strangerAsset.attachment],
+  }), -32010);
+  assert.equal(f.provider.requests.length, 0);
+
+  // Round 1: provider invokes app_assets_read (no length -> clamped!) and app_assets_save.
+  // Hold round 1 so we can steer with a newly uploaded image mid-turn.
+  const round1 = f.provider.stream(
+    start()
+    + tool(0, "app_assets_read", { asset: bigText.attachment.asset, as: "text" })
+    + tool(1, "app_assets_save", { name: "summary.txt", mimeType: "text/plain", text: "All done." }),
+  );
+  t.after(() => round1.finish(end(true)));
+  f.provider.replies.push(answer("Inspected image, PDF, steered image, and saved summary."));
+
+  const cmd1 = crypto.randomUUID();
+  assert.deepEqual(await remote(f.client, f.hostId, "session.prompt", {
+    sessionId: ref.sessionId,
+    text: "Review these files",
+    commandId: cmd1,
+    attachments: [photo.attachment, pdf.attachment, bigText.attachment],
+  }), { accepted: true });
+
+  await eventually(() => Promise.resolve(f.provider.requests.length), n => n >= 1);
+
+  // Verify system prompt explains attached files & app_assets_* tools, and files_upload_prepare is hidden.
+  const req1 = f.provider.requests[0]!;
+  const systemText = JSON.stringify(req1.body.system);
+  assert.match(systemText, /app_assets_read/);
+  assert.match(systemText, /app_assets_save/);
+  assert.equal((req1.body.tools as Wire[]).some(t => t.name === "files_upload_prepare"), false);
+
+  // Verify outbound Anthropic request hydrated PNG image + PDF document + canonical text.
+  const req1UserContent = req1.body.messages[0].content as Wire[];
+  assert.equal(req1UserContent[0]!.type, "text");
+  assert.match(req1UserContent[0]!.text, /\[Attached image: diagram\.png at axo:\/\/assets\//);
+  assert.match(req1UserContent[0]!.text, /\[Attached file: spec\.pdf \(application\/pdf,/);
+  assert.match(req1UserContent[0]!.text, /\[Attached file: log\.txt \(text\/plain,/);
+  assert.deepEqual(req1UserContent[1], {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: Buffer.from(pngBytes).toString("base64") },
+  });
+  assert.deepEqual(req1UserContent[2], {
+    type: "document",
+    source: { type: "base64", media_type: "application/pdf", data: Buffer.from(pdfBytes).toString("base64") },
+    title: "spec.pdf",
+  });
+
+  // Steer mid-turn with an empty-text image-only prompt!
+  const steerCmd = crypto.randomUUID();
+  assert.deepEqual(await remote(f.client, f.hostId, "session.prompt", {
+    sessionId: ref.sessionId,
+    text: "",
+    commandId: steerCmd,
+    delivery: "steer",
+    attachments: [steerPhoto.attachment],
+  }), { accepted: true });
+
+  // Finish round 1 so tools run and steering injects before round 2.
+  round1.finish(end(true));
+  await finished(f.client, ref, 1);
+  assert.equal(f.provider.requests.length, 2);
+
+  // Verify round 2 received valid un-truncated JSON tool results AND the hydrated steered image!
+  const req2Messages = f.provider.requests[1]!.body.messages as Wire[];
+  const toolAndSteer = req2Messages.at(-1)!;
+  assert.equal(toolAndSteer.role, "user");
+  const blocks = toolAndSteer.content as Wire[];
+  const readResult = blocks.find(b => b.type === "tool_result" && b.tool_use_id === "call_app_assets_read");
+  assert.ok(readResult);
+  assert.equal(String(readResult.content).includes("[Tool output truncated]"), false);
+  const parsedRead = JSON.parse(readResult.content);
+  assert.equal(parsedRead.asset, bigText.attachment.asset);
+  assert.equal(parsedRead.eof, false);
+  assert.equal(parsedRead.as, "text");
+  assert.ok(parsedRead.length > 0 && parsedRead.length <= 32 * 1024);
+
+  const saveResult = blocks.find(b => b.type === "tool_result" && b.tool_use_id === "call_app_assets_save");
+  assert.ok(saveResult);
+  const parsedSave = JSON.parse(saveResult.content);
+  assert.equal(parsedSave.type, "file");
+  assert.equal(parsedSave.attachment.name, "summary.txt");
+  assert.match(parsedSave.url, /^https:\/\/axo\.leostera\.dev\/api\/v1\/account\/assets\/[0-9a-f]{64}$/);
+
+  const steeredImageBlock = blocks.find(b => b.type === "image");
+  assert.deepEqual(steeredImageBlock, {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: Buffer.from(steerPngBytes).toString("base64") },
+  });
+
+  // Verify transcript stays lightweight (no inline base64 data) and axo.command.queued carries attachments.
+  const allEntries = await entries(f.client, ref);
+  const queued1 = allEntries.find(e => e.customType === "axo.command.queued" && e.data?.commandId === cmd1);
+  assert.deepEqual(queued1?.data.attachments, [photo.attachment, pdf.attachment, bigText.attachment]);
+  const userEntries = allEntries.filter(e => e.type === "message" && e.message?.role === "user");
+  assert.equal(userEntries.length, 2);
+  assert.equal(JSON.stringify(userEntries).includes(Buffer.from(pngBytes).toString("base64")), false);
+  assert.equal(JSON.stringify(userEntries).includes(Buffer.from(pdfBytes).toString("base64")), false);
+  assert.deepEqual(userEntries[0]!.message.content[1], {
+    type: "image",
+    asset: photo.attachment.asset,
+    mimeType: "image/png",
+    name: "diagram.png",
+    size: pngBytes.byteLength,
+  });
+
+  // Delete the first PNG asset between turns, then send a follow-up turn -> must degrade gracefully without failing!
+  const delRes = await fetch(new URL(`api/v1/account/assets/${photo.hex}/delete`, f.h.url), {
+    method: "POST",
+    headers: { ...f.session.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ version: photo.version }),
+  });
+  assert.equal(delRes.status, 200, await delRes.clone().text());
+
+  f.provider.replies.push(answer("Continued gracefully even though diagram.png was deleted."));
+  await prompt(f.client, ref, "What next?");
+  await finished(f.client, ref, 2);
+  assert.equal(f.provider.requests.length, 3);
+  const req3FirstUser = f.provider.requests[2]!.body.messages[0].content as Wire[];
+  assert.match(req3FirstUser[0]!.text, /Attachment unavailable: diagram\.png.*no longer in the account/);
+  assert.equal(req3FirstUser.some(b => b.type === "image"), false, "deleted image is degraded to text marker");
+  assert.equal(req3FirstUser.some(b => b.type === "document"), true, "surviving PDF is still hydrated");
+
+  // Provider HTTP 400 on a multimodal payload (e.g. corrupt image or PDF page limit) automatically
+  // degrades to text-only markers and retries once so the session is never permanently bricked!
+  f.provider.replies.push(
+    Response.json({ error: { type: "invalid_request_error", message: "Could not process image" } }, { status: 400 }),
+    answer("Recovered cleanly via text-only fallback."),
+  );
+  await prompt(f.client, ref, "Try again with bad media");
+  await finished(f.client, ref, 3);
+  assert.equal(f.provider.requests.length, 5, "one 400 attempt + one text-only fallback retry");
+  const fallbackMessages = f.provider.requests[4]!.body.messages as Wire[];
+  assert.equal(
+    fallbackMessages.some(m => Array.isArray(m.content) && m.content.some((b: Wire) => b.type === "image" || b.type === "document")),
+    false,
+    "fallback retry strips inline media parts",
+  );
+  assert.match(JSON.stringify(fallbackMessages), /Attachment omitted from inline provider payload/);
 });

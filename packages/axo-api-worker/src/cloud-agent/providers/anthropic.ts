@@ -1,4 +1,4 @@
-import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, CloudToolDefinition, Adapter, Wire } from "./types";
+import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, CloudToolDefinition, CloudUserContent, Adapter, Wire } from "./types";
 import { argumentsJSON, argumentsObject, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
 
 const CLAUDE_CODE_VERSION = "2.1.322";
@@ -92,13 +92,31 @@ function anthropicErrorStatus(error: unknown): number | undefined {
   }
 }
 
+function userContent(content: CloudUserContent): Wire[] {
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: content }] : [];
+  return content.flatMap((part): Wire[] => {
+    if (part.type === "text") return part.text.trim() ? [{ type: "text", text: part.text }] : [];
+    if (part.type === "image") {
+      return [{ type: "image", source: { type: "base64", media_type: part.mimeType, data: part.data } }];
+    }
+    if (part.mimeType === "application/pdf") {
+      return [{
+        type: "document",
+        source: { type: "base64", media_type: part.mimeType, data: part.data },
+        ...(part.name ? { title: part.name } : {}),
+      }];
+    }
+    return [{ type: "text", text: `[Attached file: ${part.name} (${part.mimeType})]` }];
+  });
+}
+
 function replay(input: CloudCompletionInput, oauth: boolean): Wire[] {
   const messages: Wire[] = [];
   for (const message of input.messages) {
     let role: string, content: Wire[];
     if (message.role === "user") {
       role = "user";
-      content = message.content.trim() ? [{ type: "text", text: message.content }] : [];
+      content = userContent(message.content);
     } else if (message.role === "toolResult") {
       role = "user";
       content = [{ type: "tool_result", tool_use_id: normalizeToolCallId(message.toolCallId), content: message.content, is_error: !!message.isError }];

@@ -1,9 +1,19 @@
-import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
+import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, CloudUserContent, Adapter, Wire } from "./types";
 import { array, argumentsJSON, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
+
+function userContent(content: CloudUserContent): Wire[] {
+  if (typeof content === "string") return [{ type: "input_text", text: content }];
+  const parts = content.flatMap((part): Wire[] => {
+    if (part.type === "text") return part.text ? [{ type: "input_text", text: part.text }] : [];
+    if (part.type === "image") return [{ type: "input_image", image_url: `data:${part.mimeType};base64,${part.data}` }];
+    return [{ type: "input_file", filename: part.name, file_data: `data:${part.mimeType};base64,${part.data}` }];
+  });
+  return parts.length ? parts : [{ type: "input_text", text: "" }];
+}
 
 function replay(input: CloudCompletionInput): Wire[] {
   return input.messages.flatMap((message): Wire[] => {
-    if (message.role === "user") return [{ role: "user", content: [{ type: "input_text", text: message.content }] }];
+    if (message.role === "user") return [{ role: "user", content: userContent(message.content) }];
     if (message.role === "toolResult") return [{ type: "function_call_output", call_id: message.toolCallId, output: message.content }];
     return message.content.flatMap((part): Wire[] => {
       if (part.type === "text") return part.text ? [{ role: "assistant", content: [{ type: "output_text", text: part.text }] }] : [];

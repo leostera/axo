@@ -86,7 +86,22 @@ function normalize(record: ClientRecord, sessionId: string, epoch: number): Clou
     items.push({ id: `h:${sessionId}:${epoch}:${record.cursor}:${items.length}`, at, ...(submissionId && { submissionId }), ...item });
   };
   const role = entry.type === "message" ? message.role : undefined;
-  if (role === "user") add({ kind: "user", text: textContent(message.content) });
+  if (role === "user") {
+    let text = textContent(message.content);
+    if (!text && Array.isArray(message.content)) {
+      const images = message.content.map(object).filter(part => part.type === "image");
+      if (images.length) {
+        text = images.map(part => {
+          const name = string(part.name);
+          const asset = string(part.asset);
+          return name && asset ? `[Attached image: ${name} axo-asset:${asset}]`
+            : name ? `[Attached image: ${name}]`
+            : "[Image attachment]";
+        }).join("\n");
+      }
+    }
+    add({ kind: "user", text });
+  }
   if (role === "assistant") {
     let text = textContent(message.content);
     const error = string(message.errorMessage);

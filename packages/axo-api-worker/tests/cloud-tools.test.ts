@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import type { ToolDefinition } from "@axo/protocol";
-import { CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, CLOUD_TOOL_OUTPUT_BYTES, CLOUD_TOOL_TIMEOUT_MS } from "../src/cloud-agent/cloud-tools";
+import { CLOUD_ASSET_READ_MAX_BYTES, CLOUD_TOOL_DISCOVERY_TIMEOUT_MS, CLOUD_TOOL_OUTPUT_BYTES, CLOUD_TOOL_TIMEOUT_MS } from "../src/cloud-agent/cloud-tools";
+import { assetToolDefinitions, callAssetTool } from "../src/assets/tools";
 import { createCloudTools } from "../src/mcp/cloud-tools-bridge";
 import { applyPromptSenderToText, formatPromptSenderHeader, parsePromptSender } from "../src/mcp/account-tools";
 import { fleetToolDefinitions } from "../src/http/managed-agents-mcp";
@@ -79,15 +80,19 @@ function data(text: string): any {
   return result.structuredContent ?? result;
 }
 
-test("all account MCP definitions are reused, including every fleet category; no local bash/fs adapters", async () => {
+test("all account MCP definitions are reused, including every fleet category; no local bash/fs adapters or unusable upload-prepare", async () => {
   const f = fixture();
   const tools = await createCloudTools(f.options);
   assert.deepEqual(
     tools.definitions,
     fleetToolDefinitions()
-      .filter(raw => !String(raw.name).startsWith("mcpfs_"))
+      .filter(raw => !String(raw.name).startsWith("mcpfs_") && raw.name !== "files_upload_prepare")
       .map(raw => ({ name: `${raw.name}`, description: raw.description, inputSchema: raw.inputSchema })),
   );
+  assert.equal(tools.definitions.some(def => def.name === "files_upload_prepare"), false, "files_upload_prepare is hidden on Axo Cloud");
+  assert.match(await tools.call("files_upload_prepare", { sha256: "a".repeat(64), size: 1, name: "a.txt" }), /Unknown cloud tool/);
+  assert.ok(tools.definitions.some(def => def.name === "files_list"));
+  assert.ok(tools.definitions.some(def => def.name === "files_delete"));
   for (const prefix of ["hosts_", "agents_", "sessions_", "projects_", "timers_", "terminals_", "computer_", "elicitation_", "files_"])
     assert.ok(tools.definitions.some(def => def.name.startsWith(`${prefix}`)), prefix);
   assert.ok(tools.definitions.some(def => def.name === "agents_supervise"));
@@ -607,4 +612,131 @@ test("structured origin: agents_prompt targeting Axo Cloud preserves clean prose
     kind: "agent",
     sender: { id: `axo_cloud:${SESSION}`, name: "Ask Axo", emoji: "🦊" },
   });
+});
+
+test("Cloud app_assets_* tools have Cloud-facing descriptions and clamp app_assets_read inside the 64 KiB tool output cap", async () => {
+  const assetDefs = assetToolDefinitions();
+  const f = fixture(assetDefs);
+  const bigBytes = new Uint8Array(100 * 1024);
+  for (let i = 0; i < bigBytes.length; i++) bigBytes[i] = 65 + (i % 26);
+  const hex = "a".repeat(64);
+  const storedAsset = {
+    asset: `sha256:${hex}`,
+    name: "big.txt",
+    mimeType: "text/plain" as const,
+    size: bigBytes.byteLength,
+    createdAt: new Date().toISOString(),
+    version: 1,
+  };
+  const fakeAssets: AccountAssets = {
+    save: async () => storedAsset,
+    head: async (h) => (h === hex ? storedAsset : null),
+    list: async () => ({ assets: [storedAsset], next: null, usage: { bytes: bigBytes.byteLength, assets: 1 } }),
+    read: async (h, offset, length) => {
+      if (h !== hex) return null;
+      if (offset >= bigBytes.byteLength) return { asset: storedAsset, bytes: new Uint8Array() };
+      return { asset: storedAsset, bytes: bigBytes.subarray(offset, Math.min(bigBytes.byteLength, offset + length)) };
+    },
+  };
+  f.manager.callCloudAppTool = async (input: any) => {
+    f.appCalls.push(input);
+    return callAssetTool(fakeAssets, input.tool, input.args, "cloud");
+  };
+
+  const tools = await createCloudTools(f.options);
+
+  // Cloud-facing descriptions remove Mac-script wording (`~/.axo/assets`, `a script made`).
+  const getDef = tools.definitions.find(d => d.name === "app_assets_get")!;
+  const readDef = tools.definitions.find(d => d.name === "app_assets_read")!;
+  const saveDef = tools.definitions.find(d => d.name === "app_assets_save")!;
+  assert.ok(!getDef.description.includes("~/.axo/assets"));
+  assert.ok(!saveDef.description.includes("a script made"));
+  assert.equal((readDef.inputSchema.properties as any).length.maximum, CLOUD_ASSET_READ_MAX_BYTES);
+
+  // Default length (omitted) is clamped to CLOUD_ASSET_READ_MAX_BYTES -> valid un-truncated JSON for base64 & text.
+  const defaultRaw = await tools.call("app_assets_read", { asset: storedAsset.asset });
+  assert.ok(new TextEncoder().encode(defaultRaw).byteLength <= CLOUD_TOOL_OUTPUT_BYTES);
+  assert.ok(!defaultRaw.includes("[Tool output truncated]"));
+  const defaultParsed = JSON.parse(defaultRaw);
+  assert.equal(defaultParsed.length, CLOUD_ASSET_READ_MAX_BYTES);
+  assert.equal(defaultParsed.eof, false);
+  assert.equal(f.appCalls.at(-1).args.length, CLOUD_ASSET_READ_MAX_BYTES);
+
+  // Explicit oversized length (512 KiB) is clamped to CLOUD_ASSET_READ_MAX_BYTES.
+  const clampedRaw = await tools.call("app_assets_read", { asset: storedAsset.asset, offset: 0, length: 512 * 1024, as: "text" });
+  assert.ok(new TextEncoder().encode(clampedRaw).byteLength <= CLOUD_TOOL_OUTPUT_BYTES);
+  assert.ok(!clampedRaw.includes("[Tool output truncated]"));
+  const clampedParsed = JSON.parse(clampedRaw);
+  assert.equal(clampedParsed.length, CLOUD_ASSET_READ_MAX_BYTES);
+  assert.equal(clampedParsed.as, "text");
+  assert.equal(clampedParsed.data.length, CLOUD_ASSET_READ_MAX_BYTES);
+
+  // Smaller valid length passes through untouched.
+  const smallParsed = JSON.parse(await tools.call("app_assets_read", { asset: storedAsset.asset, offset: 10, length: 64, as: "text" }));
+  assert.equal(smallParsed.length, 64);
+  assert.equal(smallParsed.offset, 10);
+
+  // Invalid length is preserved so schema validation still rejects it cleanly.
+  const invalidParsed = JSON.parse(await tools.call("app_assets_read", { asset: storedAsset.asset, length: 0 }));
+  assert.match(invalidParsed.error, /assets\.read/);
+
+  // Adversarial NUL-byte (6x JSON expansion) and invalid UTF-8 0xFF (3-byte U+FFFD per source byte) text reads:
+  // serialized JSON is strictly <= 64 KiB and `length` equals exact raw source bytes consumed for accurate paging!
+  const nulBytes = new Uint8Array(CLOUD_ASSET_READ_MAX_BYTES); // all 0x00 -> \u0000 (6x in JSON)
+  const nulHex = "b".repeat(64);
+  const nulAsset = { ...storedAsset, asset: `sha256:${nulHex}`, name: "nuls.bin", size: nulBytes.byteLength };
+  const badUtf8Bytes = new Uint8Array(CLOUD_ASSET_READ_MAX_BYTES).fill(0xff); // every byte decodes to 3-byte U+FFFD
+  const badUtf8Hex = "c".repeat(64);
+  const badUtf8Asset = { ...storedAsset, asset: `sha256:${badUtf8Hex}`, name: "binary.bin", size: badUtf8Bytes.byteLength };
+  const byHex = new Map([
+    [hex, { asset: storedAsset, bytes: bigBytes }],
+    [nulHex, { asset: nulAsset, bytes: nulBytes }],
+    [badUtf8Hex, { asset: badUtf8Asset, bytes: badUtf8Bytes }],
+  ]);
+  fakeAssets.head = async (h) => byHex.get(h)?.asset ?? null;
+  fakeAssets.read = async (h, offset, length) => {
+    const target = byHex.get(h);
+    if (!target) return null;
+    if (offset >= target.bytes.byteLength) return { asset: target.asset, bytes: new Uint8Array() };
+    return { asset: target.asset, bytes: target.bytes.subarray(offset, Math.min(target.bytes.byteLength, offset + length)) };
+  };
+
+  for (const targetAsset of [nulAsset, badUtf8Asset]) {
+    const raw = await tools.call("app_assets_read", { asset: targetAsset.asset, as: "text" });
+    assert.ok(new TextEncoder().encode(raw).byteLength <= CLOUD_TOOL_OUTPUT_BYTES);
+    assert.ok(!raw.includes("[Tool output truncated]"));
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.eof, false);
+    assert.ok(parsed.length > 0 && parsed.length < CLOUD_ASSET_READ_MAX_BYTES);
+    // Exact source-byte paging: reading from offset = parsed.length consumes the remaining bytes cleanly without skipping!
+    assert.equal(parsed.data.length, parsed.length, "each source byte maps to 1 UTF-16 code unit (NUL or U+FFFD) and length equals exact source bytes");
+  }
+
+  // Cancelling while the oversized-read retry is in flight cancels the retry's activeCallId (not the finished first call).
+  const retryController = new AbortController();
+  const rf = fixture(assetDefs);
+  const dispatchedIds: string[] = [];
+  const cancelledIds: string[] = [];
+  let retryRelease: (() => void) | null = null;
+  rf.manager.callCloudAppTool = async (input: any) => {
+    dispatchedIds.push(input.callId);
+    if (dispatchedIds.length === 1) {
+      return { as: "text", data: "\0".repeat(CLOUD_ASSET_READ_MAX_BYTES), length: CLOUD_ASSET_READ_MAX_BYTES, eof: false };
+    }
+    return await new Promise((_resolve, reject) => {
+      retryRelease = () => reject(new Error("cancelled"));
+    });
+  };
+  rf.manager.cancelCloudAppTool = async (callId: string) => {
+    cancelledIds.push(callId);
+    retryRelease?.();
+  };
+  const retryTools = await createCloudTools({ ...rf.options, signal: retryController.signal });
+  const pendingRetry = retryTools.call("app_assets_read", { asset: nulAsset.asset, as: "text" });
+  while (dispatchedIds.length < 2) await new Promise(r => setTimeout(r, 1));
+  retryController.abort();
+  await pendingRetry;
+  assert.equal(dispatchedIds.length, 2);
+  assert.notEqual(dispatchedIds[0], dispatchedIds[1]);
+  assert.deepEqual(cancelledIds, [dispatchedIds[1]]);
 });

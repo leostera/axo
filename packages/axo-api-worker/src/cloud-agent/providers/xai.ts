@@ -1,11 +1,35 @@
-import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
+import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, CloudUserContent, Adapter, Wire } from "./types";
 import { appendText, array, argumentsJSON, eventJSON, number, object, previewArguments, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
+
+function userContent(content: CloudUserContent): string | Wire[] {
+  if (typeof content === "string") return content;
+  const parts: Wire[] = [];
+  let hasMedia = false;
+  for (const part of content) {
+    if (part.type === "text") {
+      if (part.text) parts.push({ type: "text", text: part.text });
+    } else if (part.type === "image") {
+      hasMedia = true;
+      parts.push({ type: "image_url", image_url: { url: `data:${part.mimeType};base64,${part.data}` } });
+    } else {
+      // Chat Completions (xAI and Cloudflare AI Gateway /compat) degrades inline documents to text.
+      parts.push({
+        type: "text",
+        text: `[Attached file: ${part.name} (${part.mimeType}); inline file content is not supported by this provider — inspect via app_assets_read if needed]`,
+      });
+    }
+  }
+  if (!hasMedia) {
+    return parts.map(part => string(part.text)).filter(Boolean).join("\n\n");
+  }
+  return parts;
+}
 
 function replay(input: CloudCompletionInput): Wire[] {
   return [
     ...(input.system ? [{ role: "system", content: input.system }] : []),
     ...input.messages.map((message): Wire => {
-      if (message.role === "user") return { role: "user", content: message.content };
+      if (message.role === "user") return { role: "user", content: userContent(message.content) };
       if (message.role === "toolResult") return { role: "tool", tool_call_id: message.toolCallId, content: message.content };
       const calls = message.content.filter(p => p.type === "toolCall");
       const reasoning = sameModel(input, message) ? message.content.filter(p => p.type === "thinking").map(p => p.thinking).join("\n") : "";

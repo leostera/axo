@@ -1,5 +1,14 @@
-import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, Adapter, Wire } from "./types";
+import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, CloudUserContent, Adapter, Wire } from "./types";
 import { appendText, argumentsObject, array, eventJSON, number, object, ProviderStreamError, providerErrorStatus, sameModel, string, updateTotal } from "./transport";
+
+function userParts(content: CloudUserContent): Wire[] {
+  if (typeof content === "string") return [{ text: content }];
+  const parts = content.flatMap((part): Wire[] => {
+    if (part.type === "text") return part.text ? [{ text: part.text }] : [];
+    return [{ inlineData: { mimeType: part.mimeType, data: part.data } }];
+  });
+  return parts.length ? parts : [{ text: "" }];
+}
 
 const NATIVE_PARTS = "axo_google_parts";
 function nativeParts(input: CloudCompletionInput, message: CloudAssistantMessage): Wire[] | undefined {
@@ -23,7 +32,7 @@ function replay(input: CloudCompletionInput): Wire[] {
   }
   for (const message of input.messages) {
     let role: string, parts: Wire[];
-    if (message.role === "user") { role = "user"; parts = [{ text: message.content }]; }
+    if (message.role === "user") { role = "user"; parts = userParts(message.content); }
     else if (message.role === "toolResult") {
       role = "user";
       parts = [{ functionResponse: {

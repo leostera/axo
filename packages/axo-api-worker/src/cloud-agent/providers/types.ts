@@ -18,8 +18,13 @@ export type CloudAssistantMessage = {
   model: string;
   timestamp: number;
 };
+export type CloudUserPart =
+  | { type: "text"; text: string }
+  | { type: "image"; mimeType: string; data: string }
+  | { type: "file"; mimeType: string; data: string; name: string };
+export type CloudUserContent = string | CloudUserPart[];
 export type CloudMessage =
-  | { role: "user"; content: string }
+  | { role: "user"; content: CloudUserContent }
   | CloudAssistantMessage
   | { role: "toolResult"; toolCallId: string; toolName: string; content: string; isError?: boolean };
 export type CloudCompletionInput = {

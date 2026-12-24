@@ -185,18 +185,20 @@ test("invalid/empty records and missing tool metadata still normalize to valid s
     { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "bad id", name: "" }] } },
     { type: "message", message: { role: "toolResult", output: { ok: false }, isError: true } },
     { type: "message", message: { role: "toolResult", errorMessage: "Tool broke" } },
-    { type: "message", message: { role: "user", content: "string", submissionId: "sub_explicit" } }]);
-  f.sessions.get(SESSION)!.push({ ...record(8, {}), line: "invalid-json" });
+    { type: "message", message: { role: "user", content: "string", submissionId: "sub_explicit" } },
+    { type: "message", message: { role: "user", content: [{ type: "image", asset: `sha256:${"a".repeat(64)}`, mimeType: "image/png", name: "shot.png", size: 12 }] } }]);
+  f.sessions.get(SESSION)!.push({ ...record(9, {}), line: "invalid-json" });
   const page = await readCloudHistory(f.source, SESSION, { from: "start" });
   resultSchema.parse(page);
-  assert.equal(page.items.length, 8);
+  assert.equal(page.items.length, 9);
   assert.equal(page.items[1]!.text, "Assistant failed");
   assert.equal(page.items[2]!.text, "Assistant stopped");
   assert.equal(page.items[3]!.tool?.name, "tool");
   assert.equal(page.items[4]!.tool?.output, '{"ok":false}');
   assert.equal(page.items[5]!.tool?.output, "Tool broke");
   assert.equal(page.items[6]!.submissionId, "sub_explicit");
-  assert.equal(page.items[7]!.text, "Unreadable transcript record");
+  assert.equal(page.items[7]!.text, `[Attached image: shot.png axo-asset:sha256:${"a".repeat(64)}]`);
+  assert.equal(page.items[8]!.text, "Unreadable transcript record");
 });
 
 test("cursor is scoped to session and epoch; malformed cursors and out-of-range parts reject", async () => {

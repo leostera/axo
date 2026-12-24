@@ -1,4 +1,4 @@
-import type { McpfsServersResponse, ToolDefinition } from "@axo/protocol";
+import { ASSET_LIMITS, type McpfsServersResponse, type ToolDefinition } from "@axo/protocol";
 import {
   MCPFS_EVENT_TOOL_NAMES,
   mcpfsEventsListInputSchema,
@@ -12,6 +12,15 @@ export const CLOUD_TOOL_TIMEOUT_MS = 30_000;
 export const CLOUD_MCPFS_TIMEOUT_MS = 120_000;
 export const CLOUD_TOOL_DISCOVERY_TIMEOUT_MS = 3_000;
 export const CLOUD_TOOL_OUTPUT_BYTES = 64 * 1024;
+/**
+ * Max raw bytes requested in one `app_assets_read` call on Axo Cloud (divisible by 3 for clean
+ * base64 paging). Serialized JSON output is also bounded to `CLOUD_TOOL_OUTPUT_BYTES` so even
+ * control-character-heavy `as: "text"` reads return valid, un-truncated JSON.
+ */
+export const CLOUD_ASSET_READ_MAX_BYTES = 30 * 1024;
+
+/** Fleet tools that require a local HTTP client / Bearer token and are unusable on Axo Cloud. */
+const CLOUD_HIDDEN_FLEET_TOOLS = new Set(["files_upload_prepare"]);
 
 type McpfsCloudToolName =
   | "mcpfs_servers"
@@ -71,6 +80,7 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     // mcpfs_events_* tools are gated on `mcpfsConnected` below so Cloud binds default agentId
     // to this session and hides them when mcpfs is disconnected.
     if (MCPFS_EVENT_TOOL_NAMES.has(definition.name)) continue;
+    if (CLOUD_HIDDEN_FLEET_TOOLS.has(definition.name)) continue;
     add(definition.name, definition, { kind: "fleet", name: definition.name });
   }
 
@@ -108,7 +118,7 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
     const identity = `${tool.service}\0${tool.name}`;
     if (seen.has(identity)) continue;
     seen.add(identity);
-    add(`app_${tool.service}_${tool.name}`, tool, { kind: "nativeAccount", service: tool.service, name: tool.name });
+    add(`app_${tool.service}_${tool.name}`, adaptCloudNativeAccountTool(tool), { kind: "nativeAccount", service: tool.service, name: tool.name });
   }
 
   let cachedCallerSender: Promise<CloudToolsSender | null> | null = null;
@@ -154,17 +164,43 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
           }
           signal.throwIfAborted();
           const manager = account();
-          const callId = crypto.randomUUID();
+          let activeCallId = crypto.randomUUID();
           const cancel = () => {
             // Cancellation is scoped to this invocation, not another tool or turn.
-            void Promise.resolve().then(() => account().cancelCloudAppTool(callId)).catch(() => undefined);
+            const idToCancel = activeCallId;
+            void Promise.resolve().then(() => account().cancelCloudAppTool(idToCancel)).catch(() => undefined);
           };
           signal.addEventListener("abort", cancel, { once: true });
           try {
-            return await manager.callCloudAppTool({
-              hostId: options.hostId, sessionId: options.sessionId, callId,
-              service: route.service, tool: route.name, args, timeoutMs,
+            let effectiveArgs = args;
+            if (route.service === "assets" && route.name === "read") {
+              const requested = args.length;
+              if (requested === undefined) {
+                effectiveArgs = { ...args, length: CLOUD_ASSET_READ_MAX_BYTES };
+              } else if (typeof requested === "number" && Number.isInteger(requested) && requested >= 1) {
+                effectiveArgs = { ...args, length: Math.min(requested, CLOUD_ASSET_READ_MAX_BYTES) };
+              }
+            }
+            const rawResult = await manager.callCloudAppTool({
+              hostId: options.hostId, sessionId: options.sessionId, callId: activeCallId,
+              service: route.service, tool: route.name, args: effectiveArgs, timeoutMs,
             });
+            if (route.service === "assets" && route.name === "read") {
+              const serializedBytes = new TextEncoder().encode(JSON.stringify(rawResult) ?? "null").byteLength;
+              if (serializedBytes > CLOUD_TOOL_OUTPUT_BYTES && typeof effectiveArgs.length === "number" && effectiveArgs.length > 1) {
+                signal.throwIfAborted();
+                // Worst-case JSON escaping is 6x (\u0000 per byte); re-read exact raw source bytes
+                // so `length` and `eof` stay byte-accurate even for invalid UTF-8 / U+FFFD or BOM.
+                const safeMaxBytes = Math.max(1, Math.floor((CLOUD_TOOL_OUTPUT_BYTES - 1024) / 6));
+                const retryLength = Math.min(effectiveArgs.length - 1, safeMaxBytes);
+                activeCallId = crypto.randomUUID();
+                return await manager.callCloudAppTool({
+                  hostId: options.hostId, sessionId: options.sessionId, callId: activeCallId,
+                  service: route.service, tool: route.name, args: { ...effectiveArgs, length: retryLength }, timeoutMs,
+                });
+              }
+            }
+            return rawResult;
           } finally {
             signal.removeEventListener("abort", cancel);
           }
@@ -175,6 +211,49 @@ export async function createCloudTools(options: CloudToolsOptions & { fleet: Clo
       }
     },
   };
+}
+
+function adaptCloudNativeAccountTool(tool: ToolDefinition): CloudToolDefinition {
+  if (tool.service !== "assets") return tool;
+  if (tool.name === "get") {
+    return {
+      name: tool.name,
+      description: 'Return metadata and a signed-in Axo browser link for one account asset as { type: "file", attachment: { asset, name, mimeType, size }, url }.',
+      inputSchema: tool.inputSchema,
+    };
+  }
+  if (tool.name === "save") {
+    return {
+      name: tool.name,
+      description:
+        `Save a file (up to ${ASSET_LIMITS.scriptSaveBytes} bytes, given as text or base64) to the account's files under name ` +
+        'and return { type: "file", attachment: { asset, name, mimeType, size }, url } so the person can view or download it in Axo. ' +
+        "Identical bytes deduplicate to one asset.",
+      inputSchema: tool.inputSchema,
+    };
+  }
+  if (tool.name === "read") {
+    const rawProps = tool.inputSchema.properties;
+    const properties = rawProps && typeof rawProps === "object" && !Array.isArray(rawProps)
+      ? { ...(rawProps as Record<string, unknown>) }
+      : undefined;
+    if (properties && properties.length && typeof properties.length === "object" && !Array.isArray(properties.length)) {
+      properties.length = {
+        ...(properties.length as Record<string, unknown>),
+        maximum: CLOUD_ASSET_READ_MAX_BYTES,
+        description: `bytes to read, at most ${CLOUD_ASSET_READ_MAX_BYTES} (the default on Axo Cloud)`,
+      };
+    }
+    return {
+      name: tool.name,
+      description:
+        `Read up to ${CLOUD_ASSET_READ_MAX_BYTES} bytes of an account asset from offset: { asset, offset, length, size, eof, as, data } ` +
+        `(data as UTF-8 text via as: "text" or base64 by default). Requests above ${CLOUD_ASSET_READ_MAX_BYTES} bytes are clamped so ` +
+        "the JSON response fits in tool output; read larger files in ranges with offset += length until eof.",
+      inputSchema: properties ? { ...tool.inputSchema, properties } : tool.inputSchema,
+    };
+  }
+  return tool;
 }
 
 const MCPFS_CLOUD_TOOLS: CloudToolDefinition[] = [
