@@ -45,7 +45,7 @@ function anthropicMaxTokens(model: string): number {
  * snapshots (`claude-opus-4-20250514`) do not false-match.
  */
 function usesAdaptiveThinking(model: string): boolean {
-  return /claude-(?:(?:opus|sonnet)-4-(?:[6-9]|[1-9]\d)|[a-z]+-(?:[5-9]|[1-9]\d+)|(?:mythos|fable))(?:[-.]|$)/i.test(model);
+  return /claude-(?:(?:opus|sonnet)-4[-.](?:[6-9]|[1-9]\d)|4[-.](?:[6-9]|[1-9]\d)-(?:opus|sonnet)|[a-z]+-(?:[5-9]|[1-9]\d+)|(?:[5-9]|[1-9]\d+)-[a-z]+|(?:mythos|fable))(?:[-.]|$)/i.test(model);
 }
 
 /**
@@ -53,7 +53,7 @@ function usesAdaptiveThinking(model: string): boolean {
  * Opus 4.6 and Sonnet 4.6 only accept low/medium/high/max.
  */
 function supportsNativeXhighEffort(model: string): boolean {
-  return /claude-(?:opus-4-(?:[7-9]|[1-9]\d)|[a-z]+-(?:[5-9]|[1-9]\d+)|(?:mythos|fable))(?:[-.]|$)/i.test(model);
+  return /claude-(?:opus-4[-.](?:[7-9]|[1-9]\d)|4[-.](?:[7-9]|[1-9]\d)-opus|[a-z]+-(?:[5-9]|[1-9]\d+)|(?:[5-9]|[1-9]\d+)-[a-z]+|(?:mythos|fable))(?:[-.]|$)/i.test(model);
 }
 
 function anthropicEffort(model: string, thinking: string): "low" | "medium" | "high" | "xhigh" | "max" {

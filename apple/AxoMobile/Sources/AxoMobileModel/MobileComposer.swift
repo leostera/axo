@@ -61,14 +61,181 @@ public final class MobileComposer {
     return active
   }
 
-  /// Match every word across the provider, display name and model ID, in host order.
+  /// Fuzzy-search models across ID, name, provider label and provider, ranked best-first.
   public static func matchingModels(_ models: [PiModel], query: String) -> [PiModel] {
-    let words = query.lowercased().split(whereSeparator: \.isWhitespace)
+    let words = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
     guard !words.isEmpty else { return models }
-    return models.filter { model in
-      let text = [model.provider, model.providerLabel ?? DraftModelChoice.providerName(model.provider), model.name, model.id].joined(separator: " ").lowercased()
-      return words.allSatisfy { text.contains($0) }
+    var ranked: [(model: PiModel, score: Double, index: Int)] = []
+    ranked.reserveCapacity(models.count)
+    for (index, model) in models.enumerated() {
+      let id = model.id.lowercased()
+      let name = model.name.lowercased()
+      let providerLabel = (model.providerLabel ?? DraftModelChoice.providerName(model.provider)).lowercased()
+      let provider = model.provider.lowercased()
+      let fields = [id, name, providerLabel, provider]
+      let crossFields = [
+        providerLabel.isEmpty ? "" : "\(providerLabel) \(id)",
+        provider.isEmpty ? "" : "\(provider) \(id)",
+        providerLabel.isEmpty || name == id ? "" : "\(providerLabel) \(name)",
+      ]
+      var total = 0.0
+      var matched = true
+      for word in words {
+        guard let score = fuzzyMatchToken(word, fields: fields, crossFields: crossFields) else {
+          matched = false
+          break
+        }
+        total += score
+      }
+      if matched { ranked.append((model, total, index)) }
     }
+    ranked.sort { lhs, rhs in
+      if lhs.score != rhs.score { return lhs.score < rhs.score }
+      return lhs.index < rhs.index
+    }
+    return ranked.map(\.model)
+  }
+
+  private static func isWordBoundary(_ scalar: Character) -> Bool {
+    scalar.isWhitespace || "-_./:@·".contains(scalar)
+  }
+
+  private static func normalizeSeparators(_ value: String) -> String {
+    value.replacingOccurrences(of: ".", with: "-").replacingOccurrences(of: "_", with: "-")
+  }
+
+  private static func scoreFuzzyPositions(_ text: [Character], _ positions: [Int]) -> Double {
+    var score = 0.0
+    var last = -1
+    var consecutive = 0
+    for pos in positions {
+      if last == pos - 1 {
+        consecutive += 1
+        score -= Double(consecutive * 5)
+      } else {
+        consecutive = 0
+        if last >= 0 { score += Double((pos - last - 1) * 2) }
+      }
+      if pos == 0 || isWordBoundary(text[pos - 1]) { score -= 10 }
+      score += Double(pos) * 0.1
+      last = pos
+    }
+    return score
+  }
+
+  private static func fuzzyMatchText(_ query: [Character], _ text: [Character]) -> Double? {
+    if query.isEmpty { return 0 }
+    if query.count > text.count { return nil }
+
+    var greedy: [Int] = []
+    greedy.reserveCapacity(query.count)
+    var cursor = 0
+    for ch in query {
+      guard let found = text[cursor...].firstIndex(of: ch) else { return nil }
+      greedy.append(found)
+      cursor = found + 1
+    }
+    var best = scoreFuzzyPositions(text, greedy)
+
+    // Also try subsequence alignments starting at any word-boundary match of query[0].
+    for start in 0 ..< text.count where text[start] == query[0] {
+      if start > 0 && !isWordBoundary(text[start - 1]) { continue }
+      var positions = [start]
+      positions.reserveCapacity(query.count)
+      var nextCursor = start + 1
+      var ok = true
+      for q in 1 ..< query.count {
+        guard nextCursor < text.count, let found = text[nextCursor...].firstIndex(of: query[q]) else {
+          ok = false
+          break
+        }
+        positions.append(found)
+        nextCursor = found + 1
+      }
+      if !ok { break }
+      best = min(best, scoreFuzzyPositions(text, positions))
+    }
+
+    // Contiguous substring occurrences always beat scattered subsequences.
+    let limit = text.count - query.count
+    if limit >= 0 {
+      for start in 0 ... limit where text[start] == query[0] {
+        var same = true
+        for k in 1 ..< query.count where text[start + k] != query[k] {
+          same = false
+          break
+        }
+        if same {
+          let contiguous = Array(start ..< (start + query.count))
+          best = min(best, scoreFuzzyPositions(text, contiguous) - 12)
+        }
+      }
+    }
+
+    // Reject accidental scattered single-letter coincidences (e.g. "opus" across "anthr[o][p]ic/cla[u]de-[s]onnet").
+    if query.count >= 3 && best > 4 { return nil }
+    if query == text { best -= 100 }
+    return best
+  }
+
+  private static func swappedAlphaNumeric(_ token: String) -> String? {
+    let chars = Array(token)
+    guard !chars.isEmpty else { return nil }
+    let firstIsLetter = chars[0].isASCII && chars[0].isLetter
+    let firstIsDigit = chars[0].isASCII && chars[0].isNumber
+    guard firstIsLetter || firstIsDigit else { return nil }
+    var split = 0
+    while split < chars.count && (firstIsLetter ? (chars[split].isASCII && chars[split].isLetter) : (chars[split].isASCII && chars[split].isNumber)) {
+      split += 1
+    }
+    guard split > 0, split < chars.count else { return nil }
+    for ch in chars[split...] {
+      let valid = firstIsLetter ? (ch.isASCII && ch.isNumber) : (ch.isASCII && ch.isLetter)
+      if !valid { return nil }
+    }
+    return String(chars[split...]) + String(chars[..<split])
+  }
+
+  private static func fuzzyMatchToken(_ token: String, fields: [String], crossFields: [String]) -> Double? {
+    let tokenChars = Array(token)
+    let normalizedToken = normalizeSeparators(token)
+    let normalizedTokenChars = Array(normalizedToken)
+    let swappedChars = swappedAlphaNumeric(token).map(Array.init)
+
+    func scoreCandidate(_ candidate: String, penalty: Double) -> Double? {
+      var best: Double?
+      if let direct = fuzzyMatchText(tokenChars, Array(candidate)) {
+        best = direct + penalty
+      }
+      let normCandidate = normalizeSeparators(candidate)
+      if normalizedToken != token || normCandidate != candidate {
+        if let sep = fuzzyMatchText(normalizedTokenChars, Array(normCandidate)) {
+          let adjusted = sep + penalty + 1
+          best = best.map { min($0, adjusted) } ?? adjusted
+        }
+      }
+      if best == nil, let swappedChars {
+        if let swap = fuzzyMatchText(swappedChars, Array(normCandidate)) {
+          best = swap + penalty + 5
+        }
+      }
+      return best
+    }
+
+    var best: Double?
+    for field in fields where !field.isEmpty {
+      if let score = scoreCandidate(field, penalty: 0) {
+        best = best.map { min($0, score) } ?? score
+      }
+    }
+    if best == nil {
+      for joined in crossFields where !joined.isEmpty {
+        if let score = scoreCandidate(joined, penalty: 4) {
+          best = best.map { min($0, score) } ?? score
+        }
+      }
+    }
+    return best
   }
 
   /// Cloud first, then reachable computers. Offline destinations remain visible but disabled.

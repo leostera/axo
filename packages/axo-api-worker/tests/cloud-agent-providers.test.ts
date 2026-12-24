@@ -700,6 +700,22 @@ test("Cloudflare AI Gateway routes Anthropic, OpenAI, and unified compat models 
   assert.equal(compat.requests[0]!.body.model, "workers-ai/@cf/openai/gpt-oss-120b");
 });
 
+test("Anthropic dotted and version-first Claude 4.6/4.7 IDs use adaptive thinking", async () => {
+  for (const model of ["claude-opus-4.6", "claude-sonnet-4.6", "claude-4.6-opus-20260205", "claude-4.6-sonnet-20260217"]) {
+    const f = fixture(variants[0], minimal("anthropic"));
+    f.input.model = model;
+    f.input.thinking = "high";
+    await f.run();
+    assert.deepEqual(f.requests[0]!.body.thinking, { type: "adaptive", display: "summarized" }, model);
+    assert.deepEqual(f.requests[0]!.body.output_config, { effort: "high" }, model);
+  }
+  const opus47 = fixture(variants[0], minimal("anthropic"));
+  opus47.input.model = "claude-opus-4.7";
+  opus47.input.thinking = "xhigh";
+  await opus47.run();
+  assert.deepEqual(opus47.requests[0]!.body.output_config, { effort: "xhigh" });
+});
+
 test("OpenAI non-reasoning models omit unsupported effort settings", async () => {
   const f = fixture(variants[2], minimal("openai")); f.input.model = "gpt-4.1";
   await f.run();

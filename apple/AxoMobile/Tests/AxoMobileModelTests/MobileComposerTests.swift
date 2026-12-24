@@ -14,9 +14,22 @@ final class MobileComposerTests: XCTestCase {
       PiModel(provider: "openai", id: "gpt-5", name: "GPT-5", thinkingLevels: []),
     ]
     XCTAssertEqual(MobileComposer.matchingModels(models, query: "   "), models)
-    XCTAssertEqual(MobileComposer.matchingModels(models, query: "  OPENAI    GPT  "), [models[0], models[2]])
+  XCTAssertEqual(MobileComposer.matchingModels(models, query: "  OPENAI    GPT  "), [models[0], models[2]])
     XCTAssertEqual(MobileComposer.matchingModels(models, query: "edge codex"), [models[0]])
     XCTAssertTrue(MobileComposer.matchingModels(models, query: "anthropic GPT").isEmpty)
+  }
+
+  func testModelSearchFuzzyMatchesAbbreviationsAndSeparatorVariants() {
+    let cfSonnet = PiModel(provider: "cloudflare", id: "acct/anthropic/claude-sonnet-4-6", name: "anthropic/claude-sonnet-4-6 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
+    let cfOpusDash = PiModel(provider: "cloudflare", id: "acct/anthropic/claude-opus-4-6", name: "anthropic/claude-opus-4-6 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
+    let cfOpusDot = PiModel(provider: "cloudflare", id: "acct/anthropic/claude-opus-4.6", name: "anthropic/claude-opus-4.6 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
+    let cfGpt = PiModel(provider: "cloudflare", id: "acct/openai/gpt-5.4", name: "openai/gpt-5.4 · Cloudflare Work", thinkingLevels: [.high], providerLabel: "Cloudflare · Work")
+    let models = [cfSonnet, cfOpusDash, cfOpusDot, cfGpt]
+
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "cf opus 4.6"), [cfOpusDot, cfOpusDash])
+    XCTAssertEqual(MobileComposer.matchingModels(models, query: "gpt54").first, cfGpt)
+    XCTAssertTrue(MobileComposer.matchingModels(models, query: "op46").contains(cfOpusDash))
+    XCTAssertTrue(MobileComposer.matchingModels(models, query: "46opus").contains(cfOpusDash))
   }
 
   func testSkillPickerReplacesOnlyTheTokenContainingTheCaret() throws {
