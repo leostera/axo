@@ -16,6 +16,7 @@ export type BranchHost = {
   directory(): Directory;
   session(id: string): ClientSession | undefined;
   read(id: string, epoch: number, cursor: number): Promise<ClientRecord | undefined>;
+  peerHash?(id: string, epoch: number, cursor: number, canonicalHash: string): Promise<string | undefined>;
   idle(id: string): boolean;
   copy(call: BranchCall): Promise<HostCommandOutcome>;
   changed(entries: BranchEntry[]): void;
@@ -140,10 +141,14 @@ export class SessionBranches {
       };
       if (replacing && !unchanged()) return stale;
       const name = request.op === "fork" ? request.name : active.metadata.name?.trim() || undefined;
+      const copyHash = destination !== source.hostId && this.host.peerHash
+        ? await this.host.peerHash(source.sessionId, request.epoch, at.cursor, at.hash)
+        : at.hash;
+      if (!copyHash) return stale;
       const params = hostV1Methods[method].parse({
         target: { hostId: destination, hostGeneration: target.hostGeneration },
         sourceHostId: source.hostId, sessionId: source.sessionId, epoch: request.epoch, head,
-        requestId: request.requestId, cursor: at.cursor, hash: at.hash, before: request.op === "edit",
+        requestId: request.requestId, cursor: at.cursor, hash: copyHash, before: request.op === "edit",
         ...(request.op === "restore" ? { whole: true } : replacing ? { expectedHead: head } : {}),
         ...(request.op === "fork" && request.folder ? { folder: request.folder } : {}),
         ...(request.op === "fork" && request.agent ? { agent: request.agent } : {}), ...(name ? { name } : {}),

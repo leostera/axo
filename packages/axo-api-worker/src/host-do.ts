@@ -92,6 +92,7 @@ import {
 } from "./supervision-signals";
 import { addColumns, migrate, type SchemaStep } from "./schema";
 import { DIRECT_CLIENT_ROLE, HostClients, isDirectClient } from "./host-clients";
+import { computePeerBranchHash, hasDatalessImageBlock } from "./peer-transcript";
 import { withoutWorkspace } from "./stored-metadata";
 import { ManagedAgentMetadata } from "./mcp/agent-metadata";
 import { PI3_FORMAT, type ClientRecord } from "@axo/protocol";
@@ -467,6 +468,7 @@ export class AxoHostDO extends AxoHostRelay {
   /** Write-through caches for hot SQLite state, loaded lazily so idle hibernation wakes scan nothing. */
   private cachedIdentity: { account_id: string; host_id: string } | null | undefined = undefined;
   private cachedIsCloud: boolean | null = null;
+  private peerSanitizedTableReady = false;
   private cachedFence: number | null = null;
   private cachedSyncRound: number | null = null;
   private cachedAccountTouch: { host_generation: string; at: number; last_seen_at: string } | null | undefined = undefined;
@@ -535,6 +537,12 @@ export class AxoHostDO extends AxoHostRelay {
         const page = await this.session(id).read(this.binding(id), { epoch, after: cursor - 1, limit: 1 });
         if (page.kind === "records" && page.epoch === epoch && page.records[0]?.cursor === cursor) return page.records[0];
       },
+      peerHash: async (id, epoch, cursor, canonicalHash) => {
+        if (!this.isCloud()) return canonicalHash;
+        const binding = this.binding(id);
+        const store = this.session(id);
+        return computePeerBranchHash((after, limit) => store.read(binding, { epoch, after, limit }), epoch, cursor);
+      },
       idle: id => {
         this.ensureActivityLoaded();
         return this.queueEligible(id) && this.statuses.get(id) === "ready" && !this.queues.hasPending(id)
@@ -588,9 +596,69 @@ export class AxoHostDO extends AxoHostRelay {
       resolveElicitation: (params) => this.resolveElicitation(params),
       confirmSignIn: (signIn) => this.account().confirmSignIn(signIn, Date.now(), this.identity()!.host_id),
       leaseMs: () => signInLeaseMs(this.env),
+      shouldResetPeerMirror: (clientId, sessionId, haveEpoch, haveCursor) =>
+        this.shouldResetPeerMirror(clientId, sessionId, haveEpoch, haveCursor),
+      markPeerMirrorSanitized: (clientId, sessionId) => this.markPeerMirrorSanitized(clientId, sessionId),
+      stripPeerDatalessImages: () => this.isCloud(),
     });
     this.reconcile();
     if (this.isCloud()) this.cloud();
+  }
+
+  private ensurePeerSanitizedTable(): void {
+    if (this.peerSanitizedTableReady) return;
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_peer_sanitized (
+      client_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (client_id, session_id))`);
+    this.peerSanitizedTableReady = true;
+  }
+
+  private markPeerMirrorSanitized(clientId: string, sessionId: string): void {
+    if (!this.isCloud()) return;
+    this.ensurePeerSanitizedTable();
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO cloud_peer_sanitized (client_id, session_id) VALUES (?, ?)",
+      clientId,
+      sessionId,
+    );
+  }
+
+  private async shouldResetPeerMirror(
+    clientId: string,
+    sessionId: string,
+    _haveEpoch: number,
+    haveCursor: number,
+  ): Promise<boolean> {
+    if (!this.isCloud() || haveCursor <= 0) return false;
+    this.ensurePeerSanitizedTable();
+    const seen = this.ctx.storage.sql
+      .exec("SELECT 1 FROM cloud_peer_sanitized WHERE client_id = ? AND session_id = ?", clientId, sessionId)
+      .toArray();
+    if (seen.length > 0) return false;
+    const row = this.indexRow(sessionId);
+    if (!row || row.epoch === null || row.head === 0) {
+      this.markPeerMirrorSanitized(clientId, sessionId);
+      return false;
+    }
+    const target = Math.min(haveCursor, row.head);
+    const binding = this.binding(sessionId);
+    const store = this.session(sessionId);
+    let after = 0;
+    while (after < target) {
+      const page = await store.read(binding, { epoch: row.epoch, after, limit: Math.min(64, target - after) });
+      if (page.kind !== "records" || page.epoch !== row.epoch || page.records.length === 0) {
+        throw new Error("Cloud session changed during peer mirror check");
+      }
+      for (const record of page.records) {
+        if (record.cursor !== after + 1) {
+          throw new Error("Cloud session changed during peer mirror check");
+        }
+        if (hasDatalessImageBlock(record.line)) return true;
+        after = record.cursor;
+        if (after >= target) break;
+      }
+    }
+    this.markPeerMirrorSanitized(clientId, sessionId);
+    return false;
   }
 
   // ─── Socket admission and registration ─────────────────────────────────────

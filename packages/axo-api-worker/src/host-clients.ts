@@ -48,6 +48,7 @@ import type { HostCommandOutcome, HostNotice } from "./host-do";
 import type { ReadRequest, ReadResult } from "./session-store";
 import { recordApiEvent } from "./observability";
 import { leaseFrom, signInOf, signInSchema, type SignIn } from "./auth/sign-in-lease";
+import { stripDatalessImageBlocksFromRecords } from "./peer-transcript";
 
 /**
  * Protocol 3 (RFD0032): the client sockets a HostDO serves itself. A client opens one on each
@@ -131,6 +132,12 @@ export interface HostClientsHost {
   confirmSignIn(signIn: SignIn): Promise<boolean>;
   /** How long a sign-in lease lasts (signInLeaseMs). */
   leaseMs(): number;
+  /** Whether a peer daemon's existing mirror may contain pre-mitigation data-less image blocks. */
+  shouldResetPeerMirror?(clientId: string, sessionId: string, haveEpoch: number, haveCursor: number): Promise<boolean>;
+  /** Record that a peer daemon's mirror for this session only contains sanitized records. */
+  markPeerMirrorSanitized?(clientId: string, sessionId: string): void;
+  /** Whether peer daemon streams on this host strip data-less image blocks (Cloud host only). */
+  stripPeerDatalessImages?(): boolean;
 }
 
 /**
@@ -448,7 +455,7 @@ export class HostClients {
         case CLIENT_METHODS.open: {
           const params = clientOpenParamsSchema.safeParse(call.params);
           if (!params.success || params.data.hostId !== hostId) return { reply: failure(id, -32602, "Invalid params") };
-          const opened = await this.open(peer.socketId, params.data);
+          const opened = await this.open(peer, params.data);
           // What the open did not return follows it, in batches.
           return { reply: success(id, opened), after: () => this.pump(peer.socketId, params.data.sessionId) };
         }
@@ -516,7 +523,7 @@ export class HostClients {
       if (current && (current.epoch === null || read.epoch > current.epoch)) this.reset(socket, current, read);
       return success(id, { epoch: read.epoch, records: [], older: null });
     }
-    return success(id, { epoch: read.epoch, records: read.records, older: read.older });
+    return success(id, { epoch: read.epoch, records: this.recordsFor(peer, read.records), older: read.older });
   }
 
   /** Runs a command on the Mac. A call that throws may have reached it: its outcome is unknown (RFD0024). */
@@ -581,10 +588,58 @@ export class HostClients {
    * (openAtHead); otherwise the records after `have`, or the last `window`. The open counts as
    * acknowledged, and anything past it follows in batches.
    */
-  private async open(socketId: string, params: z.infer<typeof clientOpenParamsSchema>): Promise<ClientOpenResult> {
+  private async open(peer: Attachment, params: z.infer<typeof clientOpenParamsSchema>): Promise<ClientOpenResult> {
+    const socketId = peer.socketId;
     const sql = this.ctx.storage.sql;
     const { sessionId } = params;
     const readId = this.nextRead(socketId, sessionId);
+    // Check whether an existing peer mirror needs a one-time sanitizing reset BEFORE registering
+    // `client_opens`, so a concurrent `committed()` cannot pump unsanitized tail records before
+    // `reset` is sent or leave an orphan `client_opens` row if superseded.
+    let needsReset = false;
+    if (!peer.person && params.have) {
+      if (params.have.cursor === 0) {
+        this.host.markPeerMirrorSanitized?.(peer.clientId, sessionId);
+      } else if (this.host.shouldResetPeerMirror) {
+        needsReset = await this.host.shouldResetPeerMirror(peer.clientId, sessionId, params.have.epoch, params.have.cursor);
+        if (this.reads.get(this.key(socketId, sessionId)) !== readId || !this.socket(socketId)) {
+          throw new Error("superseded");
+        }
+      }
+    }
+    if (needsReset) {
+      const read = await this.read(sessionId, { epoch: null, after: 0, limit: SYNC.clientRecords });
+      if (read.kind !== "records" || read.epoch === null || this.reads.get(this.key(socketId, sessionId)) !== readId) {
+        throw new Error("superseded");
+      }
+      const nowHead = this.host.head(sessionId);
+      if (nowHead?.epoch != null && read.epoch < nowHead.epoch) throw new Error("superseded");
+      const socket = this.socket(socketId);
+      if (!socket || !this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.reset, params: { sessionId, epoch: read.epoch, keep: 0 } })) {
+        throw new Error("superseded");
+      }
+      this.host.markPeerMirrorSanitized?.(peer.clientId, sessionId);
+      const cursor = read.records.at(-1)?.cursor ?? 0;
+      if (read.records.length > 0 && cursor === read.count && (nowHead?.epoch == null || read.epoch >= nowHead.epoch)) {
+        this.recent.add(sessionId, read.epoch, read.records);
+      }
+      if (!this.row(socketId, sessionId)) {
+        sql.exec(`INSERT INTO client_opens (socket_id, session_id, epoch, sent, acked, sent_at) VALUES (?, ?, ?, ?, ?, 0)
+          ON CONFLICT(socket_id, session_id) DO UPDATE SET epoch = excluded.epoch, sent = excluded.sent, acked = excluded.acked, sent_at = 0`,
+          socketId, sessionId, read.epoch, cursor, cursor);
+        this.cacheOpenRow({ socket_id: socketId, session_id: sessionId, epoch: read.epoch, sent: cursor, acked: cursor, sent_at: 0 });
+      } else {
+        this.update(socketId, sessionId, { epoch: read.epoch, sent: cursor, acked: cursor });
+      }
+      recordApiEvent({ event: "client_open", records: read.records.length, read: true });
+      return {
+        epoch: read.epoch,
+        records: this.recordsFor(peer, read.records),
+        cursor,
+        older: null,
+        progress: this.host.progress(sessionId),
+      };
+    }
     if (!this.row(socketId, sessionId)) {
       sql.exec(`INSERT INTO client_opens (socket_id, session_id, epoch, sent, acked, sent_at) VALUES (?, ?, NULL, 0, 0, 0)
         ON CONFLICT(socket_id, session_id) DO NOTHING`, socketId, sessionId);
@@ -604,7 +659,7 @@ export class HostClients {
         const cursor = cached.records.at(-1)?.cursor ?? head.head;
         this.update(socketId, sessionId, { epoch: head.epoch, sent: cursor, acked: cursor });
         recordApiEvent({ event: "client_open", records: cached.records.length, read: false });
-        return { epoch: head.epoch, records: cached.records, cursor, older: cached.older, progress };
+        return { epoch: head.epoch, records: this.recordsFor(peer, cached.records), cursor, older: cached.older, progress };
       }
     }
     const open = this.row(socketId, sessionId)!;
@@ -633,7 +688,7 @@ export class HostClients {
     recordApiEvent({ event: "client_open", records: read.records.length, read: true });
     return {
       epoch: read.epoch,
-      records: read.records,
+      records: this.recordsFor(peer, read.records),
       cursor,
       older: params.have ? null : read.older,
       progress,
@@ -703,7 +758,14 @@ export class HostClients {
     if (cursor <= open.acked || (open.epoch !== null && epoch < open.epoch)) return;
     this.nextRead(open.socket_id, open.session_id);
     this.update(open.socket_id, open.session_id, { epoch, sent: cursor, sent_at: Date.now() });
-    this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.records, params: { sessionId: open.session_id, epoch, records, cursor } });
+    const outgoing = this.recordsFor(this.attachment(socket), records);
+    this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.records, params: { sessionId: open.session_id, epoch, records: outgoing, cursor } });
+  }
+
+  private recordsFor(peer: Attachment | null | undefined, records: ClientRecord[]): ClientRecord[] {
+    return peer && !peer.person && this.host.stripPeerDatalessImages?.()
+      ? stripDatalessImageBlocksFromRecords(records)
+      : records;
   }
 
   /** Tells the client its copy was cut back, and continues in the new epoch from the cut. */

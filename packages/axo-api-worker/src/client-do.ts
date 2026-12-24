@@ -60,6 +60,7 @@ import {
   type ClientHost,
   type HostModel,
   type ClientOpenResult,
+  type ClientRecord,
   type ClientSession,
   type QueueRequest,
   type Reply,
@@ -67,7 +68,9 @@ import {
 import { z } from "zod";
 import { hostDOName, type HostCommandOutcome, type HostNotice, type HostSubscription } from "./host-do";
 import { sessionDOName, type ReadRequest, type ReadResult, type SessionBinding } from "./session-store";
+import { CLOUD_HOST_KIND } from "./cloud-host";
 import { clientKind, recordApiEvent } from "./observability";
+import { stripDatalessImageBlocksFromRecords } from "./peer-transcript";
 
 /**
  * One connected client (RFD0018, ClientDO): a browser tab or an app instance, named by
@@ -556,7 +559,7 @@ export class AxoClientDO extends DurableObject<Env> {
             }
             return success(id, { epoch: read.epoch, records: [], older: null });
           }
-          return success(id, { epoch: read.epoch, records: read.records, older: read.older });
+          return success(id, { epoch: read.epoch, records: this.recordsForClient(open.host_id, read.records), older: read.older });
         }
         case CLIENT_METHODS.close: {
           const params = clientCloseParamsSchema.safeParse(call.params);
@@ -754,7 +757,7 @@ export class AxoClientDO extends DurableObject<Env> {
       recordApiEvent({ event: "client_open", records: read.records.length });
       return {
         epoch: read.epoch,
-        records: read.records,
+        records: this.recordsForClient(open.host_id, read.records),
         cursor,
         older: params.have ? null : read.older,
         progress: await progress,
@@ -819,7 +822,17 @@ export class AxoClientDO extends DurableObject<Env> {
     const sentAt = Date.now();
     this.ctx.storage.sql.exec("UPDATE open_sessions SET epoch = ?, sent = ?, sent_at = ? WHERE session_id = ?", read.epoch, cursor, sentAt, sessionId);
     this.ensureOpenLoaded().set(sessionId, { ...current, epoch: read.epoch, sent: cursor, sent_at: sentAt });
-    this.send(socket, { jsonrpc: "2.0", method: CLIENT_METHODS.records, params: { sessionId, epoch: read.epoch, records: read.records, cursor } });
+    this.send(socket, {
+      jsonrpc: "2.0",
+      method: CLIENT_METHODS.records,
+      params: { sessionId, epoch: read.epoch, records: this.recordsForClient(open.host_id, read.records), cursor },
+    });
+  }
+
+  private recordsForClient(hostId: string, records: ClientRecord[]): ClientRecord[] {
+    return !this.isPerson() && this.host(hostId)?.host_kind === CLOUD_HOST_KIND
+      ? stripDatalessImageBlocksFromRecords(records)
+      : records;
   }
 
   private noteHead(sessionId: string, epoch: number | null, head: number): void {
