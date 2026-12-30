@@ -2663,6 +2663,17 @@ export class ChatWorkbench {
     return this.draft().trim().length > 0 || files.length > 0;
   }
 
+  /** Monotonically incremented whenever the user submits a message, so mounted views re-pin to bottom. */
+  sendRevision = 0;
+  /** Session ID of the most recent user submission, or null when creating a new session. */
+  lastSentSessionId: string | null = null;
+
+  private noteSent(sessionId: string | null): void {
+    this.sendRevision += 1;
+    this.lastSentSessionId = sessionId;
+    if (sessionId) this.chats.get(sessionId)?.feed.flushReveal();
+  }
+
   /**
    * Sends what is typed. On a new chat the first message brings the chat into being, in the
    * Mac's home folder.
@@ -2681,6 +2692,7 @@ export class ChatWorkbench {
     if (selection.kind === "chat") this.chat(selection.sessionId).pending.push(submission.prompt);
     else this.draftPending.set(submission.key, [...(this.draftPending.get(submission.key) ?? []), submission.prompt]);
     this.submissions.add(submission);
+    this.noteSent(selection.kind === "chat" ? selection.sessionId : null);
     // The live composer owns only the next message, before the first asynchronous boundary.
     this.setDraft("");
     this.setAttachments([]);
@@ -2735,6 +2747,8 @@ export class ChatWorkbench {
     };
     this.chat(selection.sessionId).pending.push(submission.prompt);
     this.submissions.add(submission);
+    this.noteSent(selection.sessionId);
+    this.changed();
     const work = async (): Promise<SendOutcome> => {
       if (this.openHostId !== hostId || this.selection?.kind !== "chat" || this.selection.sessionId !== selection.sessionId || !this.ready()) {
         return { kind: "failed" };
@@ -3131,6 +3145,8 @@ export class ChatWorkbench {
   }
 
   async steerFollowUp({ hostId, sessionId, revision, id }: FollowUp): Promise<void> {
+    this.noteSent(sessionId);
+    this.changed(false);
     await this.updateQueue({ hostId, sessionId, revision, id, op: "steer" });
   }
 

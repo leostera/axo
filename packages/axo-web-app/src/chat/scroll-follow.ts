@@ -6,6 +6,17 @@ export interface ScrollObservation {
   fromEnd: number;
   /** True when layout shrank maxScrollTop and clamped scrollTop downward to the new end. */
   clampedShrink?: boolean;
+  /** Positive viewport height growth since the last observation, which clamps scrollTop down by up to this amount. */
+  clientHeightGrowth?: number;
+}
+
+/** Layout/ResizeObserver geometry used to distinguish unreported upward scrolls from browser clamps. */
+export interface LayoutDetachObservation {
+  scrollTop: number;
+  lastScrollTop: number;
+  maxTop: number;
+  lastMaxScrollTop: number;
+  clientHeightGrowth?: number;
 }
 
 /** Wheel gesture geometry evaluated before a scroll event arrives. */
@@ -65,11 +76,29 @@ export function isAtScrollEnd(fromEnd: number): boolean {
   return fromEnd < AT_END_PX;
 }
 
-export function followsAfterScroll({ wasFollowing, previousTop, top, fromEnd, clampedShrink = false }: ScrollObservation): boolean {
-  const goingUp = top < previousTop - 0.5;
-  // A queued programmatic scroll can be delivered after a row grew. Distance
-  // alone is not evidence the reader left; actual upward movement is.
+export function followsAfterScroll({
+  wasFollowing, previousTop, top, fromEnd, clampedShrink = false, clientHeightGrowth = 0,
+}: ScrollObservation): boolean {
+  const effectivePreviousTop = Math.max(0, previousTop - Math.max(0, clientHeightGrowth));
+  const goingUp = top < effectivePreviousTop - 0.5;
+  // A queued programmatic scroll or viewport-growth clamp can be delivered after a row grew.
+  // Distance alone is not evidence the reader left; actual upward movement beyond any clamp is.
   return isAtScrollEnd(fromEnd) || (wasFollowing && clampedShrink) || (!goingUp && (wasFollowing || fromEnd < FOLLOW_SLACK_PX));
+}
+
+/**
+ * Whether layout/ResizeObserver observed an actual upward user scroll whose `scroll` event has not
+ * fired yet, rather than a browser scrollTop clamp from layout shrinks or viewport height growth.
+ */
+export function hasUnreportedUpwardScroll({
+  scrollTop, lastScrollTop, maxTop, lastMaxScrollTop, clientHeightGrowth = 0,
+}: LayoutDetachObservation): boolean {
+  const effectiveLastTop = Math.max(0, lastScrollTop - Math.max(0, clientHeightGrowth));
+  return (
+    scrollTop < effectiveLastTop - 0.5
+    && maxTop >= lastMaxScrollTop - 0.5
+    && !isAtScrollEnd(maxTop - scrollTop)
+  );
 }
 
 /** Whether a wheel event on the transcript represents an intentional upward scroll of the transcript itself. */

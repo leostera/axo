@@ -124,6 +124,13 @@ export class ConversationFeed {
     this.rebuild();
   }
 
+  /** Finishes any in-flight reveal or queued backlog without disabling animations for future replies. */
+  flushReveal(): void {
+    if (!this.hasRevealBacklog && !this.hasQueuedBacklog && !this.reveal.hasEntries) return;
+    this.reveal.captureHistory(this.transcript?.messages ?? [], this.transcript?.live ?? []);
+    this.rebuild();
+  }
+
   /** Advances incoming word and entry animations by `ms`; completed ones show whole. */
   tick(ms: number): void {
     let done = this.reveal.tickEntries(ms);

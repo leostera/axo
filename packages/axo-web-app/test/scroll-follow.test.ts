@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ConversationFeed } from "../src/chat/feed.ts";
 import {
   canLeaveEndOnTouch,
   canLeaveEndOnWheel,
   computeAnchorShift,
   followsAfterScroll,
+  hasUnreportedUpwardScroll,
   isAtScrollEnd,
   shouldLoadOlderOnScroll,
 } from "../src/chat/scroll-follow.ts";
+import { ChatTranscript } from "../src/chat/transcript.ts";
 
 test("a delayed scroll event after content growth does not invent reader movement", () => {
   assert.equal(followsAfterScroll({ wasFollowing: true, previousTop: 1000, top: 1000, fromEnd: 200 }), true);
@@ -116,4 +119,60 @@ test("shouldLoadOlderOnScroll requires upward movement and blocks programmatic o
   assert.equal(shouldLoadOlderOnScroll({
     following: true, pendingPrepend: false, previousTop: 220, top: 100, slackPx: 400,
   }), false);
+});
+
+test("viewport growth clamps do not false-detach followsAfterScroll or hasUnreportedUpwardScroll, while real upward scrolls still detach", () => {
+  // Viewport grew 200px (clamping scrollTop 2098 -> 1898) while a new message grew maxTop to 2362 (fromEnd = 464).
+  assert.equal(followsAfterScroll({
+    wasFollowing: true, previousTop: 2098, top: 1898, fromEnd: 464, clientHeightGrowth: 200,
+  }), true);
+  assert.equal(hasUnreportedUpwardScroll({
+    scrollTop: 1898, lastScrollTop: 2098, maxTop: 2362, lastMaxScrollTop: 2098, clientHeightGrowth: 200,
+  }), false);
+
+  // If the reader also scrolled up past the 200px viewport clamp (1898 -> 1700), both must detach.
+  assert.equal(followsAfterScroll({
+    wasFollowing: true, previousTop: 2098, top: 1700, fromEnd: 662, clientHeightGrowth: 200,
+  }), false);
+  assert.equal(hasUnreportedUpwardScroll({
+    scrollTop: 1700, lastScrollTop: 2098, maxTop: 2362, lastMaxScrollTop: 2098, clientHeightGrowth: 200,
+  }), true);
+
+  // Without viewport growth, an unreported upward scroll detaches cleanly.
+  assert.equal(hasUnreportedUpwardScroll({
+    scrollTop: 1500, lastScrollTop: 2098, maxTop: 2362, lastMaxScrollTop: 2098, clientHeightGrowth: 0,
+  }), true);
+});
+
+test("ConversationFeed.flushReveal clears queued reveal backlog without disabling future reply animations", () => {
+  const transcript = new ChatTranscript();
+  transcript.append([
+    { cursor: 1, id: "e1", format: "pi/3", line: JSON.stringify({ type: "message", id: "e1", message: { role: "user", content: "Hi" } }) },
+  ]);
+  const feed = new ConversationFeed(false);
+  feed.update(transcript, []);
+  feed.opened();
+
+  // Three assistant messages arrive -> backlog forms (heldCount >= 2 -> hasQueuedBacklog = true).
+  transcript.append([
+    { cursor: 2, id: "e2", format: "pi/3", line: JSON.stringify({ type: "message", id: "e2", message: { role: "assistant", timestamp: 1, content: [{ type: "text", text: "First reply ".repeat(40) }] } }) },
+    { cursor: 3, id: "e3", format: "pi/3", line: JSON.stringify({ type: "message", id: "e3", message: { role: "assistant", timestamp: 2, content: [{ type: "text", text: "Second reply ".repeat(40) }] } }) },
+    { cursor: 4, id: "e4", format: "pi/3", line: JSON.stringify({ type: "message", id: "e4", message: { role: "assistant", timestamp: 3, content: [{ type: "text", text: "Third reply ".repeat(40) }] } }) },
+  ]);
+  feed.update(transcript, []);
+  assert.equal(feed.hasQueuedBacklog, true);
+  assert.equal(feed.items.length, 2);
+
+  // Flushing on user send reveals everything immediately and clears hasQueuedBacklog.
+  feed.flushReveal();
+  assert.equal(feed.hasQueuedBacklog, false);
+  assert.equal(feed.hasRevealBacklog, false);
+  assert.equal(feed.items.length, 4);
+
+  // Subsequent assistant reply still animates normally (unlike permanent fastForward).
+  transcript.append([
+    { cursor: 5, id: "e5", format: "pi/3", line: JSON.stringify({ type: "message", id: "e5", message: { role: "assistant", timestamp: 4, content: [{ type: "text", text: "Fresh streaming reply after send" }] } }) },
+  ]);
+  feed.update(transcript, []);
+  assert.equal(feed.hasRevealBacklog, true);
 });

@@ -32,7 +32,7 @@ import { insertSkill, matchingSkills, skillName, skillPrompt, skillQuery } from 
 import { matchingCommands, slashQuery, withCommand } from "./pi-controls.ts";
 import { canAnswerQuestionHere, type Delivery } from "./transcript.ts";
 import { noteRender } from "./render-count.ts";
-import { canLeaveEndOnTouch, canLeaveEndOnWheel, computeAnchorShift, followsAfterScroll, isAtScrollEnd, shouldLoadOlderOnScroll, type AnchorCandidate, type ScrollAnchorSnapshot } from "./scroll-follow.ts";
+import { canLeaveEndOnTouch, canLeaveEndOnWheel, computeAnchorShift, followsAfterScroll, hasUnreportedUpwardScroll, isAtScrollEnd, shouldLoadOlderOnScroll, type AnchorCandidate, type ScrollAnchorSnapshot } from "./scroll-follow.ts";
 
 /** How close to the top starts reading the page before. */
 const OLDER_SLACK_PX = 400;
@@ -140,11 +140,23 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   const holdRow = useCallback((row: Element) => {
     const element = scroller.current;
     if (!element) return;
+    pendingSendScroll.current = false;
     held.current = { element: row, offset: row.getBoundingClientRect().top - element.getBoundingClientRect().top };
   }, []);
   const following = useRef(true);
   const lastScrollTop = useRef(0);
   const lastMaxScrollTop = useRef(0);
+  const lastClientHeight = useRef(0);
+  /**
+   * True briefly after an explicit user send so layout/footer transitions on that send always
+   * scroll the newly appended message into view rather than false-detaching. Cleared on the next
+   * animation frame or immediately on any user upward scroll gesture.
+   */
+  const pendingSendScroll = useRef(false);
+  const pendingSendFrame = useRef(0);
+  useEffect(() => () => {
+    cancelAnimationFrame(pendingSendFrame.current);
+  }, []);
   /**
    * The visible rows at the top of the view and their document-space offsets. Whatever goes in
    * above them (an older page, a loading note) shifts scrollTop by the exact layout delta so what
@@ -185,21 +197,43 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   const dismiss = useCallback((id: string) => {
     if (sessionRef.current) workbench.dismissPending(sessionRef.current, id);
   }, [workbench]);
-  const followEnd = (element: HTMLDivElement) => {
-    scrollToEnd(element);
-    // Record commanded movement now, not when its delayed scroll event arrives.
+  const recordScrollMetrics = (element: HTMLDivElement) => {
     lastScrollTop.current = element.scrollTop;
     lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
-    programmaticScrollTop.current = null;
+    lastClientHeight.current = element.clientHeight;
   };
+  const followEnd = (element: HTMLDivElement) => {
+    const moved = scrollToEnd(element);
+    // Record commanded movement now, not when its delayed scroll event arrives.
+    recordScrollMetrics(element);
+    programmaticScrollTop.current = moved ? element.scrollTop : null;
+  };
+  const pinToBottom = useCallback((options?: { flushReveal?: boolean }) => {
+    if (options?.flushReveal) feedRef.current.flushReveal();
+    following.current = true;
+    pendingSendScroll.current = true;
+    cancelAnimationFrame(pendingSendFrame.current);
+    pendingSendFrame.current = requestAnimationFrame(() => {
+      pendingSendFrame.current = requestAnimationFrame(() => {
+        pendingSendScroll.current = false;
+      });
+    });
+    setShowJump(false);
+    setHasNew(false);
+    held.current = null;
+    anchor.current = null;
+    prependAnchor.current = null;
+    pendingPrepend.current = false;
+    programmaticScrollTop.current = null;
+    if (scroller.current) followEnd(scroller.current);
+  }, []);
   const applyAnchorRestore = useCallback((element: HTMLDivElement, allowHeightFallback: boolean) => {
     const targetAnchor = prependAnchor.current ?? anchor.current;
     const moved = restoreScrollAnchor(element, targetAnchor, allowHeightFallback);
     if (moved) {
       programmaticScrollTop.current = element.scrollTop;
-      lastScrollTop.current = element.scrollTop;
     }
-    lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+    recordScrollMetrics(element);
     prependAnchor.current = null;
     pendingPrepend.current = false;
     anchor.current = findAnchor(element);
@@ -219,8 +253,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
       held.current = null;
       const moved = restoreHeldAnchor(element, opened);
       if (moved) programmaticScrollTop.current = element.scrollTop;
-      lastScrollTop.current = element.scrollTop;
-      lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+      recordScrollMetrics(element);
       following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
       setShowJump(!following.current);
       prependAnchor.current = null;
@@ -230,10 +263,18 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     }
     if (following.current) {
       const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-      if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
-        lastScrollTop.current = element.scrollTop;
-        lastMaxScrollTop.current = maxTop;
-      } else if (element.scrollTop < lastScrollTop.current - 0.5 && maxTop >= lastMaxScrollTop.current - 0.5 && !isAtScrollEnd(maxTop - element.scrollTop)) {
+      const clientHeightGrowth = Math.max(0, element.clientHeight - lastClientHeight.current);
+      if (pendingSendScroll.current) {
+        followEnd(element);
+      } else if (maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(maxTop - element.scrollTop)) {
+        recordScrollMetrics(element);
+      } else if (hasUnreportedUpwardScroll({
+        scrollTop: element.scrollTop,
+        lastScrollTop: lastScrollTop.current,
+        maxTop,
+        lastMaxScrollTop: lastMaxScrollTop.current,
+        clientHeightGrowth,
+      })) {
         return;
       } else {
         followEnd(element);
@@ -270,6 +311,8 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
   // anywhere else first.
   useLayoutEffect(() => {
     following.current = true;
+    pendingSendScroll.current = false;
+    cancelAnimationFrame(pendingSendFrame.current);
     anchor.current = null;
     prependAnchor.current = null;
     pendingPrepend.current = false;
@@ -327,19 +370,24 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
         // it is still in view.
         const moved = restoreHeldAnchor(element, opened);
         if (moved) programmaticScrollTop.current = element.scrollTop;
-        lastScrollTop.current = element.scrollTop;
-        lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+        recordScrollMetrics(element);
         following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
         setShowJump(!following.current);
         anchor.current = findAnchor(element);
       } else if (following.current) {
         // Respect an upward scroll whose scroll event has not been dispatched yet, while still
-        // following across layout shrinks and sub-pixel zoom rounding.
+        // following across layout shrinks, viewport growth clamps, and explicit user sends.
         const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-        if (element.scrollTop < lastScrollTop.current - 0.5 && maxTop >= lastMaxScrollTop.current - 0.5 && !isAtScrollEnd(maxTop - element.scrollTop)) {
+        const clientHeightGrowth = Math.max(0, element.clientHeight - lastClientHeight.current);
+        if (!pendingSendScroll.current && hasUnreportedUpwardScroll({
+          scrollTop: element.scrollTop,
+          lastScrollTop: lastScrollTop.current,
+          maxTop,
+          lastMaxScrollTop: lastMaxScrollTop.current,
+          clientHeightGrowth,
+        })) {
           following.current = false;
-          lastScrollTop.current = element.scrollTop;
-          lastMaxScrollTop.current = maxTop;
+          recordScrollMetrics(element);
           setShowJump(true);
           if (added) setHasNew(true);
         } else {
@@ -365,16 +413,17 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     const isProgrammatic = programmaticScrollTop.current !== null && Math.abs(top - programmaticScrollTop.current) < 1;
     programmaticScrollTop.current = null;
     const previousTop = lastScrollTop.current;
+    const clientHeightGrowth = Math.max(0, element.clientHeight - lastClientHeight.current);
     const clampedShrink = maxTop < lastMaxScrollTop.current - 0.5 && isAtScrollEnd(fromEnd);
     if (!isProgrammatic) {
       // Near the end follows again, unless the view is on its way up from there.
       following.current = followsAfterScroll({
         wasFollowing: following.current, previousTop,
-        top, fromEnd, clampedShrink,
+        top, fromEnd, clampedShrink, clientHeightGrowth,
       });
+      if (!following.current) pendingSendScroll.current = false;
     }
-    lastScrollTop.current = top;
-    lastMaxScrollTop.current = maxTop;
+    recordScrollMetrics(element);
     setShowJump(!following.current);
     if (following.current) setHasNew(false);
     if (!pendingPrepend.current) {
@@ -401,6 +450,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     if (!following.current || !element) return;
     if (element.scrollTop <= 0.5 || element.scrollHeight <= element.clientHeight + 1) return;
     following.current = false;
+    pendingSendScroll.current = false;
     anchor.current = findAnchor(element);
     setShowJump(true);
   };
@@ -439,6 +489,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     const element = scroller.current;
     if (!element) return;
     following.current = true;
+    pendingSendScroll.current = false;
     setShowJump(false);
     setHasNew(false);
     held.current = null;
@@ -451,16 +502,18 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     followEnd(element);
   };
 
+  // Re-pin to the bottom after any user submission (composer Enter/Send, voice dictation,
+  // MCP App ui/message, or queued steer) once the newly appended row has committed to the DOM.
+  const lastHandledSendRevision = useRef(workbench.sendRevision);
+  useLayoutEffect(() => {
+    if (workbench.sendRevision === lastHandledSendRevision.current) return;
+    lastHandledSendRevision.current = workbench.sendRevision;
+    if (workbench.lastSentSessionId !== null && workbench.lastSentSessionId !== sessionKey) return;
+    pinToBottom({ flushReveal: true });
+  }, [workbench.sendRevision, workbench.lastSentSessionId, sessionKey, pinToBottom]);
+
   const send = async (delivery: Delivery = "interrupt") => {
-    following.current = true;
-    setShowJump(false);
-    setHasNew(false);
-    held.current = null;
-    anchor.current = null;
-    prependAnchor.current = null;
-    pendingPrepend.current = false;
-    programmaticScrollTop.current = null;
-    if (scroller.current) followEnd(scroller.current);
+    pinToBottom({ flushReveal: true });
     await workbench.send(delivery);
   };
 
@@ -515,10 +568,10 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
     const moved = setScrollTop(element, target ? element.scrollTop + target.getBoundingClientRect().top - y : 0);
     placed.current = focus;
     following.current = isAtScrollEnd(element.scrollHeight - element.scrollTop - element.clientHeight);
+    pendingSendScroll.current = false;
     setShowJump(!following.current);
     if (moved) programmaticScrollTop.current = element.scrollTop;
-    lastScrollTop.current = element.scrollTop;
-    lastMaxScrollTop.current = Math.max(0, element.scrollHeight - element.clientHeight);
+    recordScrollMetrics(element);
     prependAnchor.current = null;
     pendingPrepend.current = false;
     anchor.current = findAnchor(element);
@@ -600,6 +653,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
               const element = scroller.current;
               if (element) {
                 following.current = false;
+                pendingSendScroll.current = false;
                 setShowJump(true);
                 anchor.current = findAnchor(element);
               }
@@ -1311,8 +1365,8 @@ function setScrollTop(scroller: HTMLElement, top: number): boolean {
   return true;
 }
 
-function scrollToEnd(scroller: HTMLElement): void {
-  setScrollTop(scroller, scroller.scrollHeight);
+function scrollToEnd(scroller: HTMLElement): boolean {
+  return setScrollTop(scroller, scroller.scrollHeight);
 }
 
 /** Whether an ancestor between `target` and `scroller` can scroll upward on its own. */
