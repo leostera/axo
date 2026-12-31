@@ -28,10 +28,21 @@ pub struct PiLaunch<'a> {
     pub session_uuid: &'a str,
     pub pane_id: &'a str,
     pub home: &'a Path,
+    /// Optional default `(provider, model)` passed on brand-new sessions when `agent_command`
+    /// does not already specify `--provider` or `--model`.
+    pub default_model: Option<(&'a str, &'a str)>,
     /// Extra environment, such as the app's bundled terminal resources.
     pub environment: &'a [(&'static str, PathBuf)],
     /// Pi exits when it ends (RFD0041).
     pub lifeline: &'a Lifeline,
+}
+
+fn has_model_or_provider_flag(arguments: &[String]) -> bool {
+    arguments.iter().any(|arg| {
+        matches!(arg.as_str(), "--provider" | "--model")
+            || arg.starts_with("--provider=")
+            || arg.starts_with("--model=")
+    })
 }
 
 /// A launched Pi and the writer lock it inherited.
@@ -62,7 +73,17 @@ pub fn spawn(
         .arg("--session")
         .arg(launch.session_file)
         .arg("--extension")
-        .arg(extension)
+        .arg(extension);
+    if let Some((provider, model)) = launch.default_model
+        && !has_model_or_provider_flag(&command_line.arguments)
+    {
+        command
+            .arg("--provider")
+            .arg(provider)
+            .arg("--model")
+            .arg(model);
+    }
+    command
         .current_dir(launch.initial_pwd)
         .env("HOME", launch.home)
         .env("PWD", launch.initial_pwd)

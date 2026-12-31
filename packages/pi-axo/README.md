@@ -2,6 +2,22 @@
 
 A first-party Pi extension for an Axod-owned interactive Pi process. Axod creates the PTY, chooses the exact Pi session-file path, and owns cloud/API relay. This extension provides a local structured event/control channel; it never connects to the API or writes Pi's JSONL session file.
 
+## Axo Cloud model provider
+
+When loaded outside remote-view mode, the extension registers an `axo-cloud` provider (`Axo Cloud`) pointing at the aggregate OpenAI-compatible gateway `https://axo.leostera.dev/inference/v1` (override with `AXO_CLOUD_BASE_URL` or `<agent-dir>/models.json`). It resolves the model token from Pi's stored `axo-cloud` credential (`~/.pi/agent/auth.json`) or `AXO_CLOUD_MODEL_TOKEN`, and discovers models dynamically from `GET /inference/v1/models` (ids `provider/model` plus `axo-auto/automodel`, cached for 5 minutes, restored offline, refreshed with `/axo-models-refresh` or Pi's model refresh). New Cloud providers/models therefore appear without upgrading the extension.
+
+Optional provider-pinned entries (`axo-cloud-<slug>` → `https://axo.leostera.dev/inference/providers/<slug>/v1`, bare model ids) are registered when `AXO_CLOUD_PINNED_PROVIDERS` lists slugs (for example `anthropic,cloudflare-ai-gateway`). The aggregate provider is recommended.
+
+Mint a model token and enable the host with the `axo` CLI (see [`docs/axo-cloud-provider.md`](../../docs/axo-cloud-provider.md)):
+
+```sh
+axo models token create --name my-host
+axo provider use axo-cloud
+pi --provider axo-cloud --model axo-auto/automodel -p "Reply with OK"
+```
+
+Remote-view Pi processes never register the Axo Cloud provider.
+
 ## Load from Axod
 
 Axod passes these environment variables when launching Pi and explicitly loads this extension:

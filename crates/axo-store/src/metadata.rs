@@ -162,6 +162,7 @@ fn config_metadata_key(key: ConfigKey) -> &'static str {
         ConfigKey::ShellCommand => "shell_command",
         ConfigKey::IdleMinutes => "sessions_idle_minutes",
         ConfigKey::IdleLimit => "sessions_idle_limit",
+        ConfigKey::ModelProvider => "model_provider",
     }
 }
 

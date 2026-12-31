@@ -702,6 +702,24 @@ fn idle_pi_limits_have_defaults_and_take_whole_numbers() {
     }
 }
 
+/// Axo Cloud host provider default (RFD `model.provider`).
+#[test]
+fn model_provider_defaults_and_accepts_axo_cloud() {
+    let mut axod = Axod::start();
+    assert_eq!(
+        axod.ok("axo.config.get", json!({ "key": "model.provider" }))["value"],
+        "default"
+    );
+    let refused = axod.err("axo.config.set", json!({ "key": "model.provider", "value": "other" }));
+    assert!(refused.code < 0, "{refused:?}");
+    axod.ok("axo.config.set", json!({ "key": "model.provider", "value": "axo-cloud" }));
+    axod.restart();
+    assert_eq!(
+        axod.ok("axo.config.get", json!({ "key": "model.provider" }))["value"],
+        "axo-cloud"
+    );
+}
+
 #[test]
 fn the_envelope_rejects_what_is_not_a_call_it_knows() {
     let axod = Axod::start();

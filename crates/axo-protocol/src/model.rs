@@ -314,6 +314,9 @@ pub enum ConfigKey {
     /// How many idle Pis stay awake (RFD0045).
     #[serde(rename = "sessions.idleLimit")]
     IdleLimit,
+    /// Host model provider mode (`default` or `axo-cloud`).
+    #[serde(rename = "model.provider")]
+    ModelProvider,
 }
 
 impl ConfigKey {
@@ -323,6 +326,7 @@ impl ConfigKey {
             ConfigKey::ShellCommand => "shell.command",
             ConfigKey::IdleMinutes => "sessions.idleMinutes",
             ConfigKey::IdleLimit => "sessions.idleLimit",
+            ConfigKey::ModelProvider => "model.provider",
         }
     }
 }

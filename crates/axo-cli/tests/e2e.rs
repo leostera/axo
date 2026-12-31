@@ -34,6 +34,86 @@ fn ok(daemon: &Axod, args: &[&str]) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 #[test]
+fn provider_use_enables_axo_cloud_on_an_isolated_host_and_restores_default() {
+    let daemon = Axod::start();
+    let agent_dir = daemon.home().join("pi-agent");
+    let run = |args: &[&str]| {
+        Command::new(cli_binary())
+            .arg("--socket")
+            .arg(daemon.socket())
+            .arg("--json")
+            .args(args)
+            .env("HOME", daemon.home())
+            .env("PI_CODING_AGENT_DIR", &agent_dir)
+            .env("AXO_CLOUD_MODEL_TOKEN", "axo_mp_e2e_token_1234567890")
+            .env("AXO_CLOUD_BASE_URL", "http://127.0.0.1:9/inference/v1")
+            .env_remove("AXO_RELAY_URL")
+            .env_remove("AXO_SESSION_TOKEN")
+            .env_remove("AXO_CLOUD_PINNED_PROVIDERS")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let enabled = run(&["provider", "use", "axo-cloud"]);
+    assert!(
+        enabled.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&enabled.stdout),
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&enabled.stdout).unwrap();
+    assert_eq!(answer["provider"], "axo-cloud");
+    assert_eq!(answer["model"], "axo-auto/automodel");
+    assert!(answer["verifyWarning"].is_string(), "unreachable gateway warns but still configures");
+    assert_eq!(
+        ok(&daemon, &["config", "get", "model.provider"])["value"],
+        "axo-cloud"
+    );
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["defaultProvider"], "axo-cloud");
+    assert_eq!(settings["defaultModel"], "axo-auto/automodel");
+    let auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(agent_dir.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["axo-cloud"]["key"], "axo_mp_e2e_token_1234567890");
+    let models: Value =
+        serde_json::from_str(&std::fs::read_to_string(agent_dir.join("models.json")).unwrap()).unwrap();
+    assert_eq!(
+        models["providers"]["axo-cloud"]["baseUrl"],
+        "http://127.0.0.1:9/inference/v1"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(agent_dir.join("auth.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(!String::from_utf8_lossy(&enabled.stdout).contains("axo_mp_e2e_token_1234567890"));
+
+    let restored = run(&["provider", "use", "default"]);
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert_eq!(
+        ok(&daemon, &["config", "get", "model.provider"])["value"],
+        "default"
+    );
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_dir.join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(settings.get("defaultProvider").is_none());
+}
+
+#[test]
 fn default_socket_reaches_the_platform_installation_without_environment_or_flags() {
     let daemon = Axod::start();
     let relative = if cfg!(target_os = "linux") {

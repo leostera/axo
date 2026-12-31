@@ -51,13 +51,42 @@ pub(crate) struct IdleLimits {
     pub(crate) awake: usize,
 }
 
-/// The commands new panes start with, and when idle Pis sleep.
+/// Host-wide default model provider for Pi sessions (`default` or `axo-cloud`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ModelProvider {
+    #[default]
+    Default,
+    AxoCloud,
+}
+
+impl ModelProvider {
+    pub(crate) fn parse(source: &str) -> io::Result<Self> {
+        match source.trim() {
+            "default" => Ok(Self::Default),
+            "axo-cloud" => Ok(Self::AxoCloud),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected \"default\" or \"axo-cloud\"",
+            )),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AxoCloud => "axo-cloud",
+        }
+    }
+}
+
+/// The commands new panes start with, when idle Pis sleep, and the default model provider.
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
     pub(crate) agent_command: AgentCommand,
     pub(crate) shell_command: ShellCommand,
     pub(crate) idle_minutes: Count,
     pub(crate) idle_limit: Count,
+    pub(crate) model_provider: ModelProvider,
 }
 
 /// A setting's new value, parsed.
@@ -66,6 +95,7 @@ pub(crate) enum ParsedConfigValue {
     ShellCommand(ShellCommand),
     IdleMinutes(Count),
     IdleLimit(Count),
+    ModelProvider(ModelProvider),
 }
 
 impl ParsedConfigValue {
@@ -75,6 +105,7 @@ impl ParsedConfigValue {
             ConfigKey::ShellCommand => Self::ShellCommand(ShellCommand::parse(value)?),
             ConfigKey::IdleMinutes => Self::IdleMinutes(Count::parse(value)?),
             ConfigKey::IdleLimit => Self::IdleLimit(Count::parse(value)?),
+            ConfigKey::ModelProvider => Self::ModelProvider(ModelProvider::parse(value)?),
         })
     }
 
@@ -84,6 +115,7 @@ impl ParsedConfigValue {
             Self::AgentCommand(command) => command.command().source.clone(),
             Self::ShellCommand(command) => command.0.source.clone(),
             Self::IdleMinutes(count) | Self::IdleLimit(count) => count.0.to_string(),
+            Self::ModelProvider(provider) => provider.as_str().to_owned(),
         }
     }
 
@@ -93,6 +125,7 @@ impl ParsedConfigValue {
             Self::ShellCommand(command) => settings.shell_command = command,
             Self::IdleMinutes(count) => settings.idle_minutes = count,
             Self::IdleLimit(count) => settings.idle_limit = count,
+            Self::ModelProvider(provider) => settings.model_provider = provider,
         }
     }
 }
@@ -104,6 +137,7 @@ impl Settings {
             ConfigKey::ShellCommand => self.shell_command.0.source.clone(),
             ConfigKey::IdleMinutes => self.idle_minutes.0.to_string(),
             ConfigKey::IdleLimit => self.idle_limit.0.to_string(),
+            ConfigKey::ModelProvider => self.model_provider.as_str().to_owned(),
         }
     }
 
@@ -125,6 +159,7 @@ impl Settings {
                 DEFAULT_IDLE_MINUTES,
             )?,
             idle_limit: load_or_create_count(database, ConfigKey::IdleLimit, DEFAULT_IDLE_LIMIT)?,
+            model_provider: load_or_create_model_provider(database)?,
         })
     }
 }
@@ -146,6 +181,18 @@ fn load_or_create_count(database: &Connection, key: ConfigKey, default: u32) -> 
 
 /// The agent a new database starts with.
 const DEFAULT_AGENT_COMMAND: &str = "pi";
+
+fn load_or_create_model_provider(database: &Connection) -> io::Result<ModelProvider> {
+    let source = load_or_create_setting(database, ConfigKey::ModelProvider, || {
+        Ok(ModelProvider::Default.as_str().to_owned())
+    })?;
+    ModelProvider::parse(&source).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stored {} is invalid: {error}", ConfigKey::ModelProvider.as_str()),
+        )
+    })
+}
 
 fn load_or_create_agent_command(database: &Connection) -> io::Result<AgentCommand> {
     let source = load_or_create_setting(database, ConfigKey::AgentCommand, || {
@@ -214,6 +261,7 @@ mod tests {
             shell_command: ShellCommand::parse("/bin/sh").unwrap(),
             idle_minutes: Count(DEFAULT_IDLE_MINUTES),
             idle_limit: Count(DEFAULT_IDLE_LIMIT),
+            model_provider: ModelProvider::Default,
         };
         assert_eq!(
             settings.idle_limits(),
@@ -222,12 +270,18 @@ mod tests {
                 awake: 20
             }
         );
-        for (key, value) in [(ConfigKey::IdleMinutes, "0"), (ConfigKey::IdleLimit, "3")] {
+        for (key, value) in [
+            (ConfigKey::IdleMinutes, "0"),
+            (ConfigKey::IdleLimit, "3"),
+            (ConfigKey::ModelProvider, "axo-cloud"),
+        ] {
             let parsed = ParsedConfigValue::parse(key, value).unwrap();
             assert_eq!(parsed.source(), value);
             parsed.apply(&mut settings);
             assert_eq!(settings.value(key), value);
         }
+        assert_eq!(settings.model_provider, ModelProvider::AxoCloud);
+        assert!(ModelProvider::parse("unknown-provider").is_err());
         assert_eq!(
             settings.idle_limits(),
             IdleLimits {

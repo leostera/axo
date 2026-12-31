@@ -80,6 +80,7 @@ public enum AxoConfigKey: String, Codable, Equatable, Sendable {
   case shellCommand = "shell.command"
   case idleMinutes = "sessions.idleMinutes"
   case idleLimit = "sessions.idleLimit"
+  case modelProvider = "model.provider"
 }
 
 public struct AxoConfigValue: Decodable, Equatable, Sendable {

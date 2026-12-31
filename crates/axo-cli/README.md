@@ -1,6 +1,6 @@
 # axo
 
-Control Axo Sessions from a shell. `axo` is a thin local client of axod, shipped as the signed `Axo.app/Contents/Helpers/axo` helper; it never starts a second daemon or reads pairing credentials.
+Control Axo Sessions from a shell. `axo` is a thin local client of axod, shipped as the signed `Axo.app/Contents/Helpers/axo` helper; it never starts a second daemon or reads pairing credentials. The `models token` and `provider` commands manage Axo Cloud model tokens and per-host provider configuration directly (see [Axo Cloud model provider](../../docs/axo-cloud-provider.md)); account token management uses the existing account session (`AXO_SESSION_TOKEN` or macOS Keychain), never host pairing credentials.
 
 Request/event framing lives in [`axo-client`](../axo-client/README.md), shared with
 the native Linux workbench. This crate owns command parsing, output and exit codes;
@@ -57,6 +57,14 @@ axo relay unlink --yes
 axo daemon status
 axo daemon permissions       # Live OS observations; never prompts
 axo daemon restart --yes
+
+# Axo Cloud model provider (see ../../docs/axo-cloud-provider.md)
+axo models token create --name my-host   # Mint axo_mp_… token, store in Pi auth.json, print once
+axo models token list                    # Redacted inventory (no secrets)
+axo models token revoke --id <id>
+axo provider use axo-cloud               # Flip Pi settings + axod model.provider
+axo provider use default                 # Stop selecting Axo Cloud
+axo provider status
 ```
 
 Only the person links this Mac to their account, in Axo under **Settings › Remote Access**: a link gives the account commands on this Mac and every Session's transcript, so axod refuses `axo relay link` from anything but Axo.app. The CLI's `relay link` reaches only a loopback relay, for local Workers and tests. A link means “keep connected whenever possible.” There are no CLI `connect` or `disconnect` states. Unlink clears the saved account and any pending redemption before deleting unused credentials and closing relay admission. It works offline, is idempotent, and survives daemon restarts. A lost CLI receipt does not abandon an admitted link/unlink operation halfway. The transport closes asynchronously; already-dispatched work may have run. This does not delete cloud transcripts, other devices or the account's historical host record, or claim remote revocation of previously copied credentials.

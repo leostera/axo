@@ -505,7 +505,7 @@ pub static OPERATIONS: &[Operation] = &[
     op!(
         &["config", "get"],
         method::CONFIG_GET,
-        "Read agent.command, shell.command, sessions.idleMinutes or sessions.idleLimit",
+        "Read agent.command, shell.command, sessions.idleMinutes, sessions.idleLimit or model.provider",
         Read,
         ConfigGet,
         Identity,

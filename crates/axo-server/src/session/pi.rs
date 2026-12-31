@@ -315,6 +315,7 @@ pub(crate) struct LaunchedPi {
 struct LaunchRequest {
     session_id: axo_protocol::SessionId,
     agent_command: AgentCommand,
+    model_provider: crate::settings::ModelProvider,
     folder: PathBuf,
     session_file: PathBuf,
     bridge_socket: BridgeSocketPath,
@@ -330,6 +331,7 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
     let LaunchRequest {
         session_id,
         agent_command,
+        model_provider,
         folder,
         session_file,
         bridge_socket,
@@ -369,6 +371,12 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
         "AXO_SESSION_ROLES",
         PathBuf::from(crate::session_context::ROLES),
     ));
+    let default_model = if model_provider == crate::settings::ModelProvider::AxoCloud {
+        environment.push(("AXO_CLOUD_PROVIDER", PathBuf::from("axo-cloud")));
+        (!has_messages && !session_file.exists()).then_some(("axo-cloud", "axo-auto/automodel"))
+    } else {
+        None
+    };
     let process = axo_agent::pi::spawn(
         &PiLaunch {
             agent_command: &agent_command,
@@ -378,6 +386,7 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
             session_uuid: &session_uuid,
             pane_id: &pane_id,
             home: &home,
+            default_model,
             environment: &environment,
             lifeline: &core.lifeline,
         },
@@ -763,9 +772,11 @@ impl Session {
                 BridgeSocketPath::parse(PathBuf::from(stored.bridge_socket_path.ok_or_else(
                     || invalid_data("Pi Session is missing its persisted bridge socket path"),
                 )?))?;
+            let settings = core.settings();
             Ok(LaunchRequest {
                 session_id: id,
-                agent_command: core.settings().agent_command,
+                agent_command: settings.agent_command,
+                model_provider: settings.model_provider,
                 folder: self.row.folder.clone(),
                 session_file,
                 bridge_socket,

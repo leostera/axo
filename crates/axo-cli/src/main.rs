@@ -1,4 +1,5 @@
 //! A thin, same-user axod client. No daemon/runtime startup, credential reads, or cloud retries.
+mod cloud;
 mod installation;
 mod interactive;
 mod transport;
@@ -12,18 +13,18 @@ use std::time::Duration;
 
 const INPUT_LIMIT: u64 = 8 * 1024 * 1024;
 #[derive(Debug)]
-struct Failure {
-    code: u8,
-    message: String,
+pub(crate) struct Failure {
+    pub(crate) code: u8,
+    pub(crate) message: String,
 }
 impl Failure {
-    fn input(message: impl Into<String>) -> Self {
+    pub(crate) fn input(message: impl Into<String>) -> Self {
         Self {
             code: 2,
             message: message.into(),
         }
     }
-    fn transport(message: impl Into<String>) -> Self {
+    pub(crate) fn transport(message: impl Into<String>) -> Self {
         Self {
             code: 3,
             message: message.into(),
@@ -88,7 +89,7 @@ fn insert(command: Command, path: &[&'static str], leaf: Command) -> Command {
         ))
     }
 }
-fn command() -> Command {
+pub(crate) fn command() -> Command {
     let mut root = Command::new("axo")
         .about("Start an Axo-managed Session in this terminal, or control existing Sessions")
         .version(env!("CARGO_PKG_VERSION"))
@@ -231,9 +232,9 @@ fn command() -> Command {
                     .help("Install in /usr/local/bin; macOS asks for administrator approval only if needed"),
             ),
     );
-    root
+    cloud::attach(root)
 }
-fn selection(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
+pub(crate) fn selection(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
     let mut path = Vec::new();
     let mut leaf = matches;
     while let Some((name, child)) = leaf.subcommand() {
@@ -466,7 +467,7 @@ fn session_table(value: &Value) -> Result<(), Failure> {
         Ok(()) => Ok(()),
     }
 }
-fn output(value: &Value, json_output: bool) -> Result<(), Failure> {
+pub(crate) fn output(value: &Value, json_output: bool) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
     let written = if json_output || !io::stdout().is_terminal() {
         serde_json::to_writer(&mut out, value)
@@ -501,7 +502,7 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
     if path == ["capabilities"] {
         return output(
             &json!({"catalogVersion":1,"scope":"compiled local CLI projections, not runtime authorization","commands":OPERATIONS,"excluded":axo_protocol::cli::EXCLUDED,
-            "adapters":["default create-and-attach","resume latest in cwd","attach with optional search","session import","daemon restart","session watch","rpc methods","rpc call","cli install"],
+            "adapters":["default create-and-attach","resume latest in cwd","attach with optional search","session import","daemon restart","session watch","rpc methods","rpc call","cli install","models token","provider use"],
             "notImplemented":["local session stop/model/commands/continue","native AI CLI","direct computer CLI","app upgrade CLI"]}),
             true,
         );
@@ -514,6 +515,9 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|e| Failure::transport(e.to_string()))?;
+    if matches!(path.first().copied(), Some("models" | "provider")) {
+        return cloud::run(&runtime, matches, &path, leaf, &socket);
+    }
     if path.is_empty() || path == ["attach"] || path == ["resume"] || path == ["session", "import"]
     {
         return runtime.block_on(interactive::run(matches, &socket));

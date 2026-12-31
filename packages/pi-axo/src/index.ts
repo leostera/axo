@@ -1,7 +1,17 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerAxoCloudProvider } from "./axo-cloud-provider.js";
 import { installAxoPiExtension, type AxoPiExtensionConfig } from "./extension.js";
 import { exitWithAxod, watchLifeline } from "./lifeline.js";
 import { installRemoteView, parseRemoteViewConfig } from "./remote-view.js";
+
+const BRIDGE_ENV_KEYS = [
+  "AXO_PI_BRIDGE_SOCKET",
+  "AXO_SOCKET",
+  "AXO_PI_SESSION_FILE",
+  "AXO_SESSION_ID",
+  "AXO_PANE_ID",
+  "AXO_PI_BRIDGE_TOKEN",
+] as const;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 // Keep aligned with MAX_PI_BRIDGE_SOCKET_PATH_BYTES in Axod's session manager.
@@ -38,9 +48,43 @@ export {
   type PiSessionIdentity,
 } from "./protocol.js";
 
+export {
+  AXO_CLOUD_AUTOMODEL_ID,
+  AXO_CLOUD_BASE_URL_ENV,
+  AXO_CLOUD_DEFAULT_COMPAT,
+  AXO_CLOUD_PINNED_PROVIDERS_ENV,
+  AXO_CLOUD_PROVIDER_ID,
+  AXO_CLOUD_PROVIDER_NAME,
+  AXO_CLOUD_TOKEN_ENV,
+  AXO_CLOUD_TOKEN_PREFIX,
+  DEFAULT_AXO_CLOUD_BASE_URL,
+  DEFAULT_AXO_CLOUD_ORIGIN,
+  DEFAULT_MODELS_CACHE_TTL_MS,
+  aggregateBaseUrlFromOrigin,
+  createAxoCloudProviderConfig,
+  defaultAutomodelConfig,
+  fetchAxoCloudModels,
+  formatAxoCloudModelName,
+  groupModelsByProvider,
+  isLoopbackHostname,
+  parseAxoCloudBaseUrl,
+  parseAxoCloudModelsResponse,
+  parsePinnedProviderSlugs,
+  providerPinnedBaseUrl,
+  registerAxoCloudProvider,
+  resolveAxoCloudBaseUrl,
+  resolvePiAgentDir,
+  validateProviderSlug,
+  type AxoCloudProviderOptions,
+  type AxoCloudRawModel,
+} from "./axo-cloud-provider.js";
 export { exitWithAxod, watchLifeline } from "./lifeline.js";
 export { installRemoteView, parseRemoteViewConfig, RemoteSession, type RemoteViewConfig } from "./remote-view.js";
 export { registerWidgetTool, showWidget, WIDGET_GUIDANCE, type WidgetStore } from "./widget.js";
+
+function hasPartialBridgeEnv(environment: NodeJS.ProcessEnv): boolean {
+  return BRIDGE_ENV_KEYS.some(key => environment[key] !== undefined);
+}
 
 export default function axoPiExtension(pi: ExtensionAPI): void | Promise<void> {
   // Pi goes when the axod that started it goes (RFD0041).
@@ -48,9 +92,17 @@ export default function axoPiExtension(pi: ExtensionAPI): void | Promise<void> {
   // Another Mac's Session (RFD0024): only drawn here, and only sent on.
   const remote = parseRemoteViewConfig(process.env);
   if (remote !== null) return installRemoteView(pi, remote);
+  try {
+    registerAxoCloudProvider(pi);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unknown error";
+    console.error(`Axo Cloud provider unavailable: ${detail}`);
+  }
   const config = parseAxoPiExtensionConfig(process.env);
   if (config === null) {
-    console.error("Axo Pi bridge unavailable: missing or invalid Axod environment");
+    if (hasPartialBridgeEnv(process.env)) {
+      console.error("Axo Pi bridge unavailable: missing or invalid Axod environment");
+    }
     return;
   }
   installAxoPiExtension(pi, config);

@@ -177,7 +177,7 @@ Sources: [config keys](../../crates/axo-protocol/src/model.rs), [settings parser
 
 | Candidate command | Backend today | Contract / missing CLI work |
 |---|---|---|
-| `axo config get <key>` | L: `axo.config.get` | Valid keys: `agent.command`, `shell.command`, `sessions.idleMinutes`, `sessions.idleLimit`. |
+| `axo config get <key>` | L: `axo.config.get` | Valid keys: `agent.command`, `shell.command`, `sessions.idleMinutes`, `sessions.idleLimit`, `model.provider`. |
 | `axo config set <key> <value>` | L: `axo.config.set` | Wire value is a string parsed according to the key; preserve server validation and saved canonical value. |
 | `axo config list` | D: enumerate known keys and read each | No wildcard/list RPC. Command defaults must not be invented by the CLI. |
 
