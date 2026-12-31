@@ -99,7 +99,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 // MARK: - The list
 
 /** Pinned shortcuts above a single list of recent sessions. */
-export function ChatList({ entries, asking, working, openChat, pageVisible, navigationEnabled, isSelected, onSelect, onAction, sessionsHref, onShowAll }: {
+export function ChatList({ entries, asking, working, openChat, pageVisible, navigationEnabled, assistantOpen, isSelected, onSelect, onAssistant, onAction, sessionsHref, onShowAll }: {
   entries: readonly ChatMenuEntry[];
   onAction: (action: ChatRowAction) => void;
   /** The chats whose agent waits for the person's answer (RFD0029). */
@@ -110,10 +110,13 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
   openChat: ChatMenuEntry | null;
   pageVisible: boolean;
   navigationEnabled: boolean;
+  /** Whether the Ask Axo assistant is the conversation on screen. */
+  assistantOpen: boolean;
   sessionsHref: string;
   onShowAll: () => void;
   isSelected: (hostId: string, sessionId: string) => boolean;
   onSelect: (hostId: string, sessionId: string) => void;
+  onAssistant: () => void;
 }) {
   const store = useChatListStore();
   const { pins, seen, settings } = store;
@@ -184,10 +187,10 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
   if (pinned.length && !sections.some(section => section.group === "pinned")) {
     sections.unshift({ group: "pinned", entries: [], shown: [], folded: false });
   }
-  const targets = sidebarNavTargets(sections, pinned);
+  const targets = sidebarNavTargets(sections, pinned, true);
   const currentKey = projects.activeId
     ? `project:${projects.activeId}`
-    : openChat ? `chat:${chatKey(openChat)}` : null;
+    : assistantOpen ? "assistant" : openChat ? `chat:${chatKey(openChat)}` : null;
   useEffect(() => () => { store.suppressComposerFocus = false; }, [store]);
   useEffect(() => {
     const release = () => {
@@ -221,7 +224,8 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
       setKeyboardHeld(ordered);
       const next = adjacentItem(targets, currentKey, sidebarNavKey, direction);
       if (next && sidebarNavKey(next) !== currentKey) {
-        if (next.kind === "project") projects.open(next.id);
+        if (next.kind === "assistant") onAssistant();
+        else if (next.kind === "project") projects.open(next.id);
         else onSelect(next.entry.host.hostId, next.entry.session.sessionId);
       }
     };
@@ -235,7 +239,7 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
       window.removeEventListener("pointermove", pointerMoved);
       window.removeEventListener("blur", release);
     };
-  }, [targets, ordered, currentKey, navigationEnabled, pageVisible, projects.open, onSelect, store]);
+  }, [targets, ordered, currentKey, navigationEnabled, pageVisible, projects.open, onSelect, onAssistant, store]);
   useEffect(() => {
     list.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
   }, [projects.activeId, openChat?.host.hostId, openChat?.session.sessionId]);

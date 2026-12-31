@@ -290,19 +290,22 @@ export function shownChatSections(sections: readonly ChatSection[], sessionsFold
 
 /** Unified sidebar keyboard target in rendered top-to-bottom order. */
 export type SidebarNavTarget =
+  | { readonly kind: "assistant" }
   | { readonly kind: "project"; readonly id: string }
   | { readonly kind: "chat"; readonly entry: ChatMenuEntry };
 
 export function sidebarNavKey(target: SidebarNavTarget): string {
+  if (target.kind === "assistant") return "assistant";
   return target.kind === "project" ? `project:${target.id}` : `chat:${chatKey(target.entry)}`;
 }
 
-/** Builds the unified sidebar target list in visual order: pinned projects inside the pinned section, then shown chats. */
+/** Builds the unified sidebar target list in visual order: the Ask Axo assistant header link, pinned projects inside the pinned section, then shown chats. */
 export function sidebarNavTargets(
   sections: readonly { readonly group: keyof typeof sidebarTitles; readonly shown: readonly ChatMenuEntry[] }[],
   pinnedProjects: readonly { readonly id: string }[],
+  includeAssistant = false,
 ): SidebarNavTarget[] {
-  const targets: SidebarNavTarget[] = [];
+  const targets: SidebarNavTarget[] = includeAssistant ? [{ kind: "assistant" }] : [];
   let addedProjects = false;
   for (const section of sections) {
     if (section.group === "pinned") {
@@ -312,7 +315,8 @@ export function sidebarNavTargets(
     for (const entry of section.shown) targets.push({ kind: "chat", entry });
   }
   if (!addedProjects && pinnedProjects.length) {
-    targets.unshift(...pinnedProjects.map(project => ({ kind: "project" as const, id: project.id })));
+    const projects = pinnedProjects.map(project => ({ kind: "project" as const, id: project.id }));
+    targets.splice(includeAssistant ? 1 : 0, 0, ...projects);
   }
   return targets;
 }

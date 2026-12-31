@@ -862,6 +862,66 @@ test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble
   }
 });
 
+test("Cmd+] and Cmd+[ round-trip through Axo Assistant and the chat list", options, async () => {
+  const { app, cloud, page, base } = await fixture({ cloudAssistant: true });
+  try {
+    await page.goto(base + "/assistant");
+    const input = page.getByPlaceholder("Message Axo");
+    await input.waitFor();
+    await input.fill("Check AlloyKit");
+    await input.press("Enter");
+    for (let i = 0; i < 100 && !cloud.assistant.session; i++) await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(cloud.assistant.session, "assistant session should be bound after the first message");
+    const assistantSid = cloud.assistant.session.sessionId;
+    cloud.write(assistantSid, { role: "user", content: "Check AlloyKit" });
+    cloud.write(assistantSid, { role: "assistant", content: "AlloyKit looks healthy." });
+    await page.getByText("AlloyKit looks healthy.").waitFor();
+    assert.equal(await link(page, "Ask Axo").getAttribute("aria-current"), "page");
+
+    const current = () => page.evaluate(() => ({
+      assistant: document.querySelector(".assistant-link")?.getAttribute("aria-current") === "page",
+      row: document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent ?? null,
+    }));
+    const assistantUrl = new URL(base + "/assistant").pathname;
+    const firstRow = page.locator(".chat-row").first();
+    const firstName = await firstRow.locator(".chat-row-name").textContent();
+    await firstRow.click();
+    await page.waitForFunction(name => document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent === name, firstName);
+    await page.mouse.move(900, 400);
+
+    // Cmd+[ from the first chat lands on Axo Assistant; Cmd+] returns to the same chat.
+    await page.keyboard.press("Meta+BracketLeft");
+    await page.waitForFunction(() => document.querySelector(".assistant-link")?.getAttribute("aria-current") === "page");
+    assert.equal(new URL(page.url()).pathname, assistantUrl);
+    assert.deepEqual(await current(), { assistant: true, row: null });
+
+    // Cmd+[ at Axo Assistant is the top boundary (no wrap).
+    await page.keyboard.press("Meta+BracketLeft");
+    await page.waitForTimeout(100);
+    assert.deepEqual(await current(), { assistant: true, row: null });
+
+    // Cmd+] leaves Axo Assistant for the first chat, and Cmd+[ returns onto it again.
+    await page.keyboard.press("Meta+BracketRight");
+    await page.waitForFunction(name => document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent === name, firstName);
+    await page.keyboard.press("Meta+BracketLeft");
+    await page.waitForFunction(() => document.querySelector(".assistant-link")?.getAttribute("aria-current") === "page");
+    await page.keyboard.press("Meta+BracketRight");
+    await page.waitForFunction(name => document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent === name, firstName);
+
+    // Stepping all the way down with Cmd+] reaches the last row and stops there.
+    const count = await page.locator(".chat-row").count();
+    assert.ok(count >= 2, "fixture should list multiple chats");
+    const lastName = await page.locator(".chat-row").last().locator(".chat-row-name").textContent();
+    for (let i = 1; i < count; i++) await page.keyboard.press("Meta+BracketRight");
+    await page.waitForFunction(name => document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent === name, lastName);
+    await page.keyboard.press("Meta+BracketRight");
+    await page.waitForTimeout(100);
+    assert.equal((await current()).row, lastName, "last row does not wrap");
+  } finally {
+    await app.close();
+  }
+});
+
 test("project model defaults use separate searchable catalogs, survive reload, and reset independently", options, async () => {
   const models = [
     { provider: "primary", id: "fast", name: "Fast", thinkingLevels: ["low", "medium"] },

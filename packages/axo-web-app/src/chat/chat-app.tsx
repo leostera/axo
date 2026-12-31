@@ -665,12 +665,14 @@ const ChatsPanel = memo(function ChatsPanel({
         {entries.length > 0 || projects.projects.some(p => p.pinned && !p.archived) ? (
           <ChatList navigationEnabled={navigationEnabled} sessionsHref={sessionsHref} onShowAll={onShowAll}
             entries={entries}
+            assistantOpen={assistantOpen}
             asking={asking}
             working={working}
             openChat={openChat}
             pageVisible={pageVisible}
             isSelected={isSelected}
             onSelect={onSelect}
+            onAssistant={onAssistant}
             onAction={onAction}
           />
         ) : (

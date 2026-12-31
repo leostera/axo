@@ -268,7 +268,10 @@ test("bracket navigation holds the visible order while opening unread sessions m
       assert.deepEqual(await names(), order, "reading a session must not move the navigation targets");
     }
     await page.keyboard.press("Meta+BracketLeft");
-    assert.equal(await page.locator('.chat-row[aria-current="page"] .chat-row-name').textContent(), "A");
+    await page.waitForFunction(() => document.querySelector(".assistant-link")?.getAttribute("aria-current") === "page");
+    assert.equal(await page.locator('.chat-row[aria-current="page"]').count(), 0, "top boundary is Axo Assistant");
+    await page.keyboard.press("Meta+BracketRight");
+    await page.waitForFunction(() => document.querySelector('.chat-row[aria-current="page"] .chat-row-name')?.textContent === "A");
     // Leaving keyboard navigation releases the hold and normal grouping resumes.
     await page.getByRole("textbox", { name: "Message", exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll(".chat-section").length === 1);

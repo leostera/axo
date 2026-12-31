@@ -697,6 +697,41 @@ test("unified sidebar navigation orders pinned projects before pinned and shown 
   ]);
 });
 
+test("unified sidebar navigation includes Ask Axo assistant before pinned projects and chats", () => {
+  const entries = recentChatList([host([session(1), session(2)])]);
+  const row = (n: number) => entries.find(entry => entry.session.sessionId === sid(n))!;
+  const sections = shownChatSections([
+    { group: "pinned", entries: [row(2)] },
+    { group: "sessions", entries: [row(1)] },
+  ], false, 50);
+  const pinnedProjects = [{ id: "proj-a" }];
+  const targets = sidebarNavTargets(sections, pinnedProjects, true);
+  assert.deepEqual(targets.map(sidebarNavKey), [
+    "assistant",
+    "project:proj-a",
+    `chat:${hostId}/${sid(2)}`,
+    `chat:${hostId}/${sid(1)}`,
+  ]);
+  assert.equal(sidebarNavKey(adjacentItem(targets, "assistant", sidebarNavKey, "previous")!), "assistant");
+  assert.equal(sidebarNavKey(adjacentItem(targets, "assistant", sidebarNavKey, "next")!), "project:proj-a");
+  assert.equal(sidebarNavKey(adjacentItem(targets, "project:proj-a", sidebarNavKey, "previous")!), "assistant");
+  assert.equal(sidebarNavKey(adjacentItem(targets, `chat:${hostId}/${sid(2)}`, sidebarNavKey, "previous")!), "project:proj-a");
+  assert.equal(sidebarNavKey(adjacentItem(targets, `chat:${hostId}/${sid(1)}`, sidebarNavKey, "next")!), `chat:${hostId}/${sid(1)}`);
+  // Without the assistant target, existing ordering is unchanged.
+  assert.deepEqual(sidebarNavTargets(sections, pinnedProjects).map(sidebarNavKey), [
+    "project:proj-a",
+    `chat:${hostId}/${sid(2)}`,
+    `chat:${hostId}/${sid(1)}`,
+  ]);
+  // Pinned projects still follow the assistant when sections have no pinned group.
+  const sessionsOnly = shownChatSections([{ group: "sessions", entries: [row(1)] }], false, 50);
+  assert.deepEqual(sidebarNavTargets(sessionsOnly, pinnedProjects, true).map(sidebarNavKey), [
+    "assistant",
+    "project:proj-a",
+    `chat:${hostId}/${sid(1)}`,
+  ]);
+});
+
 test("model search scales to a large catalog and preserves source order across name, ID and provider queries", () => {
   const models: PiModel[] = Array.from({ length: 300 }, (_, n) => ({
     provider: n < 150 ? "provider-a" : "provider-b", id: `model-${n}`, name: `Model ${n}`, thinkingLevels: ["off", "high"],
