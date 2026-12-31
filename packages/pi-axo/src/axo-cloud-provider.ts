@@ -44,7 +44,6 @@ export interface AxoCloudRawModel {
   owned_by?: string;
   name?: string;
   display_name?: string;
-  label?: string;
   reasoning?: boolean;
   input?: unknown;
   context_window?: number;
@@ -350,11 +349,13 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 function storedToConfigs(
   storedModels: readonly AnyModel[],
   providerId: string,
+  expectedBaseUrl: string,
 ): AxoCloudChatModelConfig[] {
   const restored: AxoCloudChatModelConfig[] = [];
   const seen = new Set<string>();
   for (const model of storedModels) {
     if (model.provider !== providerId) continue;
+    if (model.baseUrl !== expectedBaseUrl) continue;
     if ("type" in model && model.type !== undefined && model.type !== "chat") continue;
     if (typeof model.id !== "string" || model.id.length === 0 || seen.has(model.id)) continue;
     seen.add(model.id);
@@ -488,7 +489,10 @@ export function createAxoCloudProviderConfig(options: AxoCloudProviderOptions = 
     api: "openai-completions",
     models: baselineModels,
     async refreshModels(context: RefreshModelsContext): Promise<ProviderModelConfig[]> {
-      const cached = context.stored ? storedToConfigs(context.stored.models, providerId) : [];
+      const effectiveBaseUrl = context.baseUrl ? parseAxoCloudBaseUrl(context.baseUrl) : resolvedBaseUrl;
+      const cached = context.stored
+        ? storedToConfigs(context.stored.models, providerId, effectiveBaseUrl)
+        : [];
       const fallback = cached.length > 0 ? cached : baselineModels;
 
       if (!context.allowNetwork) {
@@ -496,7 +500,8 @@ export function createAxoCloudProviderConfig(options: AxoCloudProviderOptions = 
       }
 
       const checkedAt = context.stored?.checkedAt ?? 0;
-      const cacheFresh = cached.length > 0 && checkedAt > 0 && now() - checkedAt < cacheTtlMs;
+      const age = now() - checkedAt;
+      const cacheFresh = cached.length > 0 && checkedAt > 0 && age >= 0 && age < cacheTtlMs;
       if (!context.force && cacheFresh) {
         return cached;
       }
@@ -506,7 +511,6 @@ export function createAxoCloudProviderConfig(options: AxoCloudProviderOptions = 
         return fallback;
       }
 
-      const effectiveBaseUrl = context.baseUrl ? parseAxoCloudBaseUrl(context.baseUrl) : resolvedBaseUrl;
       try {
         const fetched = await fetchAxoCloudModels({
           baseUrl: effectiveBaseUrl,
@@ -589,9 +593,12 @@ export function registerAxoCloudProvider(
         providers: providerIds,
         force: true,
       });
-      const error = result.errors.get(aggregateId);
-      if (error) {
-        commandContext.ui.notify(`Axo Cloud model refresh failed: ${error.message}`, "warning");
+      const failures = providerIds
+        .map(provider => [provider, result.errors.get(provider)] as const)
+        .filter((entry): entry is readonly [string, Error] => entry[1] !== undefined);
+      if (failures.length > 0) {
+        const detail = failures.map(([provider, error]) => `${provider}: ${error.message}`).join("; ");
+        commandContext.ui.notify(`Axo Cloud model refresh failed: ${detail}`, "warning");
         return;
       }
       const count = commandContext.modelRegistry

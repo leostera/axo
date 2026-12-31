@@ -288,7 +288,91 @@ test("refreshModels restores cache offline, respects cache TTL, refreshes on for
   );
 });
 
-test("remote-view mode does not register Axo Cloud provider; standalone mode does", () => {
+test("cache is invalidated by baseUrl change or a backward clock jump", async () => {
+  let currentTime = 5_000_000;
+  let fetchCalls = 0;
+  const mockFetch: typeof fetch = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ object: "list", data: [{ id: AXO_CLOUD_AUTOMODEL_ID }, { id: "openai/gpt-5" }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const config = createAxoCloudProviderConfig({
+    baseUrl: "http://127.0.0.1:8787/inference/v1",
+    environment: { AXO_CLOUD_MODEL_TOKEN: TEST_MODEL_TOKEN },
+    fetchImpl: mockFetch,
+    cacheTtlMs: 60_000,
+    now: () => currentTime,
+  });
+  let persisted: RefreshModelsContext["stored"] | undefined;
+  const context = (overrides: Partial<RefreshModelsContext> = {}): RefreshModelsContext => ({
+    credential: { type: "api_key", key: TEST_MODEL_TOKEN },
+    stored: persisted,
+    publish: async publication => {
+      if (publication.persist) persisted = publication.persist;
+      return true;
+    },
+    allowNetwork: true,
+    force: false,
+    signal: new AbortController().signal,
+    baseUrl: "http://127.0.0.1:8787/inference/v1",
+    ...overrides,
+  });
+  await config.refreshModels!(context());
+  assert.equal(fetchCalls, 1);
+
+  // Same baseUrl and fresh cache: no network.
+  currentTime += 1000;
+  await config.refreshModels!(context());
+  assert.equal(fetchCalls, 1);
+
+  // Different baseUrl invalidates the stored catalog even within TTL.
+  await config.refreshModels!(context({ baseUrl: "http://127.0.0.1:8788/inference/v1" }));
+  assert.equal(fetchCalls, 2);
+
+  // Backward clock jump does not keep the cache fresh indefinitely.
+  currentTime -= 10_000_000;
+  await config.refreshModels!(context({ baseUrl: "http://127.0.0.1:8788/inference/v1" }));
+  assert.equal(fetchCalls, 3);
+});
+
+test("registerAxoCloudProvider reports pinned-provider refresh errors and registers /axo-models-refresh", async () => {
+  const registered: string[] = [];
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+  const fakePi = {
+    registerProvider(name: string) {
+      registered.push(name);
+    },
+    registerCommand(name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      commands.set(name, command);
+    },
+  } as unknown as ExtensionAPI;
+  registerAxoCloudProvider(fakePi, {
+    environment: {
+      AXO_CLOUD_BASE_URL: "http://127.0.0.1:8787/inference/v1",
+      AXO_CLOUD_PINNED_PROVIDERS: "anthropic,openai",
+    },
+  });
+  const command = commands.get("axo-models-refresh");
+  assert.ok(command);
+  const notices: Array<[string, string]> = [];
+  await command.handler("", {
+    modelRegistry: {
+      refresh: async () => ({
+        aborted: false,
+        errors: new Map([["axo-cloud-openai", new Error("openai down")]]),
+      }),
+      getAll: () => [],
+    },
+    ui: { notify: (message: string, level: string) => notices.push([level, message]) },
+  });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]![0], "warning");
+  assert.ok(notices[0]![1].includes("axo-cloud-openai: openai down"));
+});
+
+test("remote-view mode does not register Axo Cloud provider; standalone mode does", async () => {
   const registered: string[] = [];
   const commands: string[] = [];
   const fakePi = {
@@ -310,6 +394,153 @@ test("remote-view mode does not register Axo Cloud provider; standalone mode doe
   assert.deepEqual(registered, ["axo-cloud", "axo-cloud-anthropic", "axo-cloud-openai"]);
   assert.deepEqual(commands, ["axo-models-refresh"]);
   assert.equal(defaultAutomodelConfig().id, AXO_CLOUD_AUTOMODEL_ID);
+
+  // Actual entry point in remote-view mode must not register axo-cloud.
+  const remoteRegistered: string[] = [];
+  const remoteCommands: string[] = [];
+  const noop = () => undefined;
+  const remotePi = new Proxy(
+    {
+      registerProvider(name: string) {
+        remoteRegistered.push(name);
+      },
+      registerCommand(name: string) {
+        remoteCommands.push(name);
+      },
+      registerTool: noop,
+      on: noop,
+    },
+    { get: (target, key) => (key in target ? target[key as keyof typeof target] : key === "then" ? undefined : noop) },
+  ) as unknown as ExtensionAPI;
+  const saved = {
+    AXO_SOCKET: process.env.AXO_SOCKET,
+    AXO_REMOTE_HOST_ID: process.env.AXO_REMOTE_HOST_ID,
+    AXO_REMOTE_SESSION_ID: process.env.AXO_REMOTE_SESSION_ID,
+    AXO_REMOTE_HOST_LABEL: process.env.AXO_REMOTE_HOST_LABEL,
+  };
+  process.env.AXO_SOCKET = "/tmp/axo-remote-test.sock";
+  process.env.AXO_REMOTE_HOST_ID = "11111111-2222-4333-8444-555555555555";
+  process.env.AXO_REMOTE_SESSION_ID = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+  process.env.AXO_REMOTE_HOST_LABEL = "Other Mac";
+  try {
+    await axoPiExtension(remotePi);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  assert.ok(remoteRegistered.length > 0, "remote view registers its own provider");
+  assert.ok(!remoteRegistered.includes("axo-cloud"), "remote view must not register Axo Cloud");
+  assert.ok(!remoteCommands.includes("axo-models-refresh"));
+});
+
+test("env-only AXO_CLOUD_MODEL_TOKEN resolves through Pi's $ interpolation", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-axo-cloud-env-only-"));
+  const agentDir = join(directory, "agent");
+  await mkdir(agentDir, { recursive: true });
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.headers.authorization !== `Bearer ${TEST_MODEL_TOKEN}`) {
+      sendJson(res, 401, { error: { message: "unauthorized", type: "authentication_error" } });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/inference/v1/models") {
+      sendJson(res, 200, {
+        object: "list",
+        data: [{ id: AXO_CLOUD_AUTOMODEL_ID }, { id: "anthropic/claude-sonnet-4-6" }],
+      });
+      return;
+    }
+    sendJson(res, 404, { error: { message: "not found", type: "invalid_request_error" } });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}/inference/v1`;
+
+  const saved = {
+    AXO_CLOUD_BASE_URL: process.env.AXO_CLOUD_BASE_URL,
+    AXO_CLOUD_MODEL_TOKEN: process.env.AXO_CLOUD_MODEL_TOKEN,
+    AXO_CLOUD_PINNED_PROVIDERS: process.env.AXO_CLOUD_PINNED_PROVIDERS,
+    AXO_PI_BRIDGE_SOCKET: process.env.AXO_PI_BRIDGE_SOCKET,
+    AXO_SOCKET: process.env.AXO_SOCKET,
+    AXO_PI_SESSION_FILE: process.env.AXO_PI_SESSION_FILE,
+    AXO_SESSION_ID: process.env.AXO_SESSION_ID,
+    AXO_PANE_ID: process.env.AXO_PANE_ID,
+    AXO_PI_BRIDGE_TOKEN: process.env.AXO_PI_BRIDGE_TOKEN,
+    AXO_REMOTE_HOST_ID: process.env.AXO_REMOTE_HOST_ID,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  for (const key of [
+    "AXO_PI_BRIDGE_SOCKET",
+    "AXO_SOCKET",
+    "AXO_PI_SESSION_FILE",
+    "AXO_SESSION_ID",
+    "AXO_PANE_ID",
+    "AXO_PI_BRIDGE_TOKEN",
+    "AXO_REMOTE_HOST_ID",
+    "AXO_CLOUD_PINNED_PROVIDERS",
+  ]) {
+    delete process.env[key];
+  }
+  process.env.AXO_CLOUD_BASE_URL = baseUrl;
+  process.env.AXO_CLOUD_MODEL_TOKEN = TEST_MODEL_TOKEN;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  const settingsManager = SettingsManager.inMemory();
+  const sessionManager = SessionManager.create(directory, join(directory, "sessions"));
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: directory,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [axoPiExtension],
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({
+    cwd: directory,
+    agentDir,
+    modelRuntime,
+    sessionManager,
+    settingsManager,
+    resourceLoader,
+    noTools: "all",
+  });
+  t.after(() => session.dispose());
+  const ui = new Proxy(
+    { notify: () => undefined },
+    { get: (target, key) => (key in target ? target[key as "notify"] : key === "then" ? undefined : () => undefined) },
+  ) as unknown as ExtensionUIContext;
+  await session.bindExtensions({ uiContext: ui, mode: "tui" });
+
+  const auth = await modelRuntime.getAuth("axo-cloud");
+  assert.ok(auth, "env token configures axo-cloud auth");
+  assert.equal(auth.auth.apiKey, TEST_MODEL_TOKEN, "$AXO_CLOUD_MODEL_TOKEN resolves to the env value");
+  const refreshed = await modelRuntime.refresh({ providers: [AXO_CLOUD_PROVIDER_ID], force: true });
+  assert.equal(refreshed.errors.size, 0);
+  assert.deepEqual(
+    modelRuntime.getModels(AXO_CLOUD_PROVIDER_ID).map(model => model.id),
+    [AXO_CLOUD_AUTOMODEL_ID, "anthropic/claude-sonnet-4-6"],
+  );
 });
 
 test("end-to-end Pi SDK integration against mock /inference/v1 and /inference/providers/:provider/v1 gateway (streaming, reasoning, tool calls, refresh, error envelope)", async t => {

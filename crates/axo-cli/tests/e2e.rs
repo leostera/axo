@@ -45,7 +45,7 @@ fn provider_use_enables_axo_cloud_on_an_isolated_host_and_restores_default() {
             .args(args)
             .env("HOME", daemon.home())
             .env("PI_CODING_AGENT_DIR", &agent_dir)
-            .env("AXO_CLOUD_MODEL_TOKEN", "axo_mp_e2e_token_1234567890")
+            .env("AXO_CLOUD_MODEL_TOKEN", "axo_mp_deadbeef.0123456789abcdef0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
             .env("AXO_CLOUD_BASE_URL", "http://127.0.0.1:9/inference/v1")
             .env_remove("AXO_RELAY_URL")
             .env_remove("AXO_SESSION_TOKEN")
@@ -77,7 +77,7 @@ fn provider_use_enables_axo_cloud_on_an_isolated_host_and_restores_default() {
     assert_eq!(settings["defaultModel"], "axo-auto/automodel");
     let auth: Value =
         serde_json::from_str(&std::fs::read_to_string(agent_dir.join("auth.json")).unwrap()).unwrap();
-    assert_eq!(auth["axo-cloud"]["key"], "axo_mp_e2e_token_1234567890");
+    assert_eq!(auth["axo-cloud"]["key"], "axo_mp_deadbeef.0123456789abcdef0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     let models: Value =
         serde_json::from_str(&std::fs::read_to_string(agent_dir.join("models.json")).unwrap()).unwrap();
     assert_eq!(
@@ -94,7 +94,7 @@ fn provider_use_enables_axo_cloud_on_an_isolated_host_and_restores_default() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
-    assert!(!String::from_utf8_lossy(&enabled.stdout).contains("axo_mp_e2e_token_1234567890"));
+    assert!(!String::from_utf8_lossy(&enabled.stdout).contains("axo_mp_deadbeef.0123456789abcdef0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
 
     let restored = run(&["provider", "use", "default"]);
     assert!(

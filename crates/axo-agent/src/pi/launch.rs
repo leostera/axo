@@ -45,6 +45,23 @@ fn has_model_or_provider_flag(arguments: &[String]) -> bool {
     })
 }
 
+/// Model/provider flags to append for a brand-new Session when Axo Cloud is the host default.
+/// Never overrides flags the configured agent command already carries.
+fn pi_model_arguments(
+    arguments: &[String],
+    default_model: Option<(&str, &str)>,
+) -> Vec<String> {
+    match default_model {
+        Some((provider, model)) if !has_model_or_provider_flag(arguments) => vec![
+            "--provider".to_owned(),
+            provider.to_owned(),
+            "--model".to_owned(),
+            model.to_owned(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// A launched Pi and the writer lock it inherited.
 pub struct PiProcess {
     pub pty: PtyProcess,
@@ -68,21 +85,13 @@ pub fn spawn(
     let command_line = launch.agent_command.command();
     let executable = resolve_executable(&command_line.executable)?;
     let mut command = Command::new(executable);
+    command.args(&command_line.arguments);
+    command.args(pi_model_arguments(&command_line.arguments, launch.default_model));
     command
-        .args(&command_line.arguments)
         .arg("--session")
         .arg(launch.session_file)
         .arg("--extension")
         .arg(extension);
-    if let Some((provider, model)) = launch.default_model
-        && !has_model_or_provider_flag(&command_line.arguments)
-    {
-        command
-            .arg("--provider")
-            .arg(provider)
-            .arg("--model")
-            .arg(model);
-    }
     command
         .current_dir(launch.initial_pwd)
         .env("HOME", launch.home)
@@ -212,4 +221,34 @@ fn resolve_extension_path() -> io::Result<PathBuf> {
     // Pi runs in its Session's folder, not Axod's cwd. Resolve relative resource
     // overrides before handing them across that process boundary.
     fs::canonicalize(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pi_model_arguments;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn axo_cloud_default_flags_apply_only_without_existing_model_or_provider_flags() {
+        assert_eq!(
+            pi_model_arguments(&args(&[]), Some(("axo-cloud", "axo-auto/automodel"))),
+            args(&["--provider", "axo-cloud", "--model", "axo-auto/automodel"])
+        );
+        assert!(pi_model_arguments(&args(&[]), None).is_empty());
+        for existing in [
+            vec!["--model", "gpt-5"],
+            vec!["--model=gpt-5"],
+            vec!["--provider", "openai"],
+            vec!["--provider=openai"],
+        ] {
+            assert!(
+                pi_model_arguments(&args(&existing), Some(("axo-cloud", "axo-auto/automodel")))
+                    .is_empty(),
+                "{existing:?}"
+            );
+        }
+    }
 }

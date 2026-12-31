@@ -245,16 +245,41 @@ fn parse_gateway_url(raw: &str) -> Result<String, Failure> {
     Ok(format!("{}{}", url.origin().ascii_serialization(), path))
 }
 
-fn gateway_url(leaf: &ArgMatches, origin: &str) -> Result<String, Failure> {
+fn gateway_url(
+    leaf: &ArgMatches,
+    origin: &str,
+    agent_dir: Option<&Path>,
+    prefer_stored: bool,
+) -> Result<String, Failure> {
     if let Ok(Some(raw)) = leaf.try_get_one::<String>("gateway-url") {
         return parse_gateway_url(raw);
+    }
+    if leaf.try_get_one::<String>("api-url").ok().flatten().is_some() {
+        return parse_gateway_url(&format!("{origin}/inference/v1"));
     }
     if let Ok(raw) = std::env::var(AXO_CLOUD_BASE_URL_ENV)
         && !raw.trim().is_empty()
     {
         return parse_gateway_url(&raw);
     }
+    if prefer_stored
+        && let Some(agent_dir) = agent_dir
+        && let Some(stored) = stored_gateway_url(agent_dir)
+    {
+        return Ok(stored);
+    }
     parse_gateway_url(&format!("{origin}/inference/v1"))
+}
+
+fn stored_gateway_url(agent_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(models_path(agent_dir)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let raw = value
+        .get("providers")?
+        .get(AXO_CLOUD_PROVIDER)?
+        .get("baseUrl")?
+        .as_str()?;
+    parse_gateway_url(raw).ok()
 }
 
 fn resolve_session_token(leaf: &ArgMatches) -> Result<String, Failure> {
@@ -325,7 +350,12 @@ fn redact(text: &str, secrets: &[&str]) -> String {
 
 fn redacted_token(token: &str) -> String {
     if let Some((prefix, _)) = token.split_once('.') {
-        return prefix.to_owned();
+        let capped: String = prefix.chars().take(16).collect();
+        return if prefix.chars().count() > 16 {
+            format!("{capped}…")
+        } else {
+            capped
+        };
     }
     let prefix: String = token.chars().take(12).collect();
     if token.chars().count() > 12 {
@@ -337,13 +367,30 @@ fn redacted_token(token: &str) -> String {
 
 fn validate_model_token(token: &str) -> Result<String, Failure> {
     let token = token.trim().to_owned();
-    if !token.starts_with(MODEL_TOKEN_PREFIX)
-        || token.len() > 512
-        || token.chars().any(|c| !c.is_ascii_graphic())
-    {
-        return Err(Failure::input(
-            "Model token must look like axo_mp_… with no whitespace",
-        ));
+    let invalid = || {
+        Failure::input(
+            "Model token must look like axo_mp_<8 hex>.<32 hex account>.<secret>",
+        )
+    };
+    if token.len() > 256 || token.chars().any(|c| !c.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    let mut parts = token.split('.');
+    let (Some(prefix), Some(account), Some(secret), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let Some(tag) = prefix.strip_prefix(MODEL_TOKEN_PREFIX) else {
+        return Err(invalid());
+    };
+    let hex = |value: &str| value.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    let secret_ok = secret.len() == 43
+        && secret
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if tag.len() != 8 || !hex(tag) || account.len() != 32 || !hex(account) || !secret_ok {
+        return Err(invalid());
     }
     Ok(token)
 }
@@ -396,73 +443,108 @@ fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, Fail
     }
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8], default_mode: u32) -> Result<(), Failure> {
+fn write_file_atomic(
+    path: &Path,
+    bytes: &[u8],
+    secret: bool,
+    default_mode: u32,
+) -> Result<(), Failure> {
     let parent = path
         .parent()
         .ok_or_else(|| Failure::input("file path has no parent directory"))?;
     fs::create_dir_all(parent)
         .map_err(|error| Failure::input(format!("cannot create {}: {error}", parent.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    let existing_mode = fs::metadata(path)
+        .ok()
+        .and_then(|metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Some(metadata.permissions().mode() & 0o777)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = metadata;
+                None
+            }
+        })
+        .unwrap_or(default_mode);
+    let mode = if secret { 0o600 } else { existing_mode };
+    let base_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("axo");
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for attempt in 0..8u32 {
+        tmp = parent.join(format!(
+            ".{base_name}.tmp.{}.{}",
+            std::process::id(),
+            attempt
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        match options.open(&tmp) {
+            Ok(opened) => {
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(Failure::input(format!(
+                    "cannot write {}: {error}",
+                    tmp.display()
+                )));
+            }
+        }
     }
-    let existing_mode = if default_mode == 0o600 {
-        0o600
-    } else {
-        fs::metadata(path)
-            .ok()
-            .and_then(|metadata| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    Some(metadata.permissions().mode() & 0o777)
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = metadata;
-                    None
-                }
-            })
-            .unwrap_or(default_mode)
+    let Some(mut file) = file else {
+        return Err(Failure::input(format!(
+            "cannot create a temporary file beside {}",
+            path.display()
+        )));
     };
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("axo"),
-        std::process::id()
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(existing_mode);
-    }
-    let mut file = options
-        .open(&tmp)
-        .map_err(|error| Failure::input(format!("cannot write {}: {error}", tmp.display())))?;
-    file.write_all(bytes)
+    let written = file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|error| Failure::input(format!("cannot write {}: {error}", tmp.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(existing_mode))
-            .map_err(|error| Failure::input(format!("cannot set permissions on {}: {error}", tmp.display())))?;
-    }
+        .map_err(|error| Failure::input(format!("cannot write {}: {error}", tmp.display())));
     drop(file);
-    fs::rename(&tmp, path)
-        .map_err(|error| Failure::input(format!("cannot replace {}: {error}", path.display())))?;
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Failure::input(format!(
+            "cannot replace {}: {error}",
+            path.display()
+        )));
+    }
+    if secret {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
     Ok(())
 }
 
-fn write_json(path: &Path, value: &Value, default_mode: u32) -> Result<(), Failure> {
+fn write_json(
+    path: &Path,
+    value: &Value,
+    secret: bool,
+    default_mode: u32,
+) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| Failure::transport(format!("cannot encode JSON: {error}")))?;
     bytes.push(b'\n');
-    write_file_atomic(path, &bytes, default_mode)
+    write_file_atomic(path, &bytes, secret, default_mode)
 }
 
 fn auth_path(agent_dir: &Path) -> PathBuf {
@@ -491,7 +573,7 @@ pub(crate) fn store_model_token(
             json!({ "type": "api_key", "key": token }),
         );
     }
-    write_json(&path, &Value::Object(auth), 0o600)?;
+    write_json(&path, &Value::Object(auth), true, 0o600)?;
     Ok(path)
 }
 
@@ -541,7 +623,7 @@ pub(crate) fn write_models_config(agent_dir: &Path, base_url: &str) -> Result<Pa
             }]
         }),
     );
-    write_json(&path, &Value::Object(root), 0o644)?;
+    write_json(&path, &Value::Object(root), false, 0o644)?;
     Ok(path)
 }
 
@@ -554,7 +636,7 @@ pub(crate) fn write_pi_default_provider(
     let mut settings = read_json_object(&path, "settings.json")?;
     settings.insert("defaultProvider".into(), json!(provider));
     settings.insert("defaultModel".into(), json!(model));
-    write_json(&path, &Value::Object(settings), 0o644)?;
+    write_json(&path, &Value::Object(settings), false, 0o644)?;
     Ok(path)
 }
 
@@ -567,7 +649,7 @@ pub(crate) fn clear_pi_default_provider(agent_dir: &Path) -> Result<PathBuf, Fai
     if settings.get("defaultModel").and_then(Value::as_str) == Some(AXO_CLOUD_MODEL) {
         settings.remove("defaultModel");
     }
-    write_json(&path, &Value::Object(settings), 0o644)?;
+    write_json(&path, &Value::Object(settings), false, 0o644)?;
     Ok(path)
 }
 
@@ -591,21 +673,30 @@ async fn http_json(
     if let Some(body) = body {
         request = request.json(&body);
     }
-    let response = request.send().await.map_err(|error| {
+    let mut response = request.send().await.map_err(|error| {
         Failure::transport(redact(
             &format!("cannot reach Axo API: {error}"),
             secrets,
         ))
     })?;
     let status = response.status().as_u16();
-    let bytes = response.bytes().await.map_err(|error| {
-        Failure::transport(redact(
-            &format!("cannot read Axo API response: {error}"),
-            secrets,
-        ))
-    })?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(Failure::transport("Axo API response was too large"));
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                    return Err(Failure::transport("Axo API response was too large"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(Failure::transport(redact(
+                    &format!("cannot read Axo API response: {error}"),
+                    secrets,
+                )));
+            }
+        }
     }
     let text = String::from_utf8_lossy(&bytes);
     let value = if text.trim().is_empty() {
@@ -756,6 +847,14 @@ async fn token_create(matches: &ArgMatches, leaf: &ArgMatches) -> Result<(), Fai
     }
     let origin = api_origin(leaf)?;
     let session = resolve_session_token(leaf)?;
+    let agent_dir = agent_dir()?;
+    let base_url = gateway_url(leaf, &origin, Some(&agent_dir), true)?;
+    // Validate local configuration before minting a live token, so an invalid path or
+    // malformed auth.json/models.json cannot leave an orphaned secret on the account.
+    let _ = read_json_object(&auth_path(&agent_dir), "auth.json")?;
+    let _ = read_json_object(&models_path(&agent_dir), "models.json")?;
+    fs::create_dir_all(&agent_dir)
+        .map_err(|error| Failure::input(format!("cannot create {}: {error}", agent_dir.display())))?;
     let mut provider_ids = vec![AXO_CLOUD_PROVIDER.to_owned()];
     if let Some(slugs) = leaf.get_many::<String>("provider") {
         for slug in slugs {
@@ -776,11 +875,17 @@ async fn token_create(matches: &ArgMatches, leaf: &ArgMatches) -> Result<(), Fai
         return Err(map_api_status(status, &body, &[&session]));
     }
     let created = parse_created_token(&body, &[&session])?;
+    let id = created["id"].as_str().unwrap_or("");
     let token = created["token"].as_str().expect("validated token");
-    let agent_dir = agent_dir()?;
-    let stored = store_model_token(&agent_dir, &provider_ids, token)?;
-    let base_url = gateway_url(leaf, &origin)?;
-    let _models = write_models_config(&agent_dir, &base_url)?;
+    let orphan_hint = |error: Failure| Failure {
+        code: error.code,
+        message: format!(
+            "Model token {id} was created but could not be stored: {}. Revoke it with `axo models token revoke --id {id}`",
+            error.message
+        ),
+    };
+    let stored = store_model_token(&agent_dir, &provider_ids, token).map_err(orphan_hint)?;
+    let _models = write_models_config(&agent_dir, &base_url).map_err(orphan_hint)?;
     if matches.get_flag("json") {
         let mut object = created.clone();
         object["provider"] = json!(AXO_CLOUD_PROVIDER);
@@ -789,12 +894,11 @@ async fn token_create(matches: &ArgMatches, leaf: &ArgMatches) -> Result<(), Fai
         object["storedIn"] = json!(stored.display().to_string());
         return output(&object, true);
     }
-    let id = created["id"].as_str().unwrap_or("");
     let prefix = created["prefix"].as_str().unwrap_or("");
     println!("Created Axo Cloud model token \"{name}\"");
     println!("  id:     {id}");
     println!("  prefix: {prefix}");
-    println!("  stored: {} (provider {AXO_CLOUD_PROVIDER})", stored.display());
+    println!("  stored: {} (providers: {})", stored.display(), provider_ids.join(", "));
     println!();
     println!("Enable on this host:");
     println!("  axo provider use axo-cloud");
@@ -911,7 +1015,7 @@ async fn verify_gateway_token(base_url: &str, token: &str) -> Result<usize, Fail
     if status != 200 {
         return Err(Failure {
             code: 4,
-            message: api_error_message(status, &body),
+            message: redact(&api_error_message(status, &body), &[token]),
         });
     }
     let count = body
@@ -933,7 +1037,8 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
         let settings = clear_pi_default_provider(&agent_dir)?;
         let mut daemon = json!(null);
         let mut warning: Option<String> = None;
-        if !leaf.get_flag("no-daemon") {
+        let daemon_skipped = leaf.get_flag("no-daemon");
+        if !daemon_skipped {
             match daemon_set_provider(socket, "default").await {
                 Ok(value) => daemon = value,
                 Err(error) => warning = Some(error.message),
@@ -945,20 +1050,25 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
                     "provider": "default",
                     "settings": settings.display().to_string(),
                     "daemon": daemon,
+                    "daemonSkipped": daemon_skipped,
                     "warning": warning,
                 }),
                 true,
             );
         }
-        println!("Host model provider restored to default (Pi settings; axod model.provider=default).");
+        println!("Host model provider restored to default in Pi settings.");
         println!("  settings: {}", settings.display());
-        if let Some(warning) = warning {
-            println!("  axod not updated: {warning}");
+        if daemon_skipped {
+            println!("  axod:     not contacted (--no-daemon)");
+        } else if let Some(warning) = warning {
+            println!("  axod:     not updated ({warning})");
+        } else {
+            println!("  axod:     model.provider=default");
         }
         return Ok(());
     }
 
-    let base_url = gateway_url(leaf, &origin)?;
+    let base_url = gateway_url(leaf, &origin, Some(&agent_dir), true)?;
     let explicit_token = if let Some(path) = leaf.get_one::<String>("token-file") {
         Some(read_token_file(path)?)
     } else {
@@ -993,7 +1103,8 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
 
     let mut daemon = json!(null);
     let mut daemon_warning: Option<String> = None;
-    if !leaf.get_flag("no-daemon") {
+    let daemon_skipped = leaf.get_flag("no-daemon");
+    if !daemon_skipped {
         match daemon_set_provider(socket, AXO_CLOUD_PROVIDER).await {
             Ok(value) => daemon = value,
             Err(error) => daemon_warning = Some(error.message),
@@ -1013,6 +1124,7 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
                 "verifiedModels": verified_models,
                 "verifyWarning": verify_warning,
                 "daemon": daemon,
+                "daemonSkipped": daemon_skipped,
                 "daemonWarning": daemon_warning,
             }),
             true,
@@ -1025,9 +1137,12 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
     println!("  token:    {} (stored in {})", redacted_token(&token), stored.display());
     println!("  Pi:       {} (defaultProvider/defaultModel)", settings.display());
     println!("  models:   {}", models.display());
-    match &daemon_warning {
-        None => println!("  axod:     model.provider=axo-cloud"),
-        Some(warning) => println!("  axod:     not updated ({warning}); run again after Axo starts"),
+    if daemon_skipped {
+        println!("  axod:     not contacted (--no-daemon)");
+    } else if let Some(warning) = &daemon_warning {
+        println!("  axod:     not updated ({warning}); run again after Axo starts");
+    } else {
+        println!("  axod:     model.provider=axo-cloud");
     }
     if let Some(warning) = verify_warning {
         println!("  verify:   skipped ({warning})");
@@ -1044,7 +1159,7 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
 async fn provider_status(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) -> Result<(), Failure> {
     let agent_dir = agent_dir()?;
     let origin = api_origin(leaf)?;
-    let base_url = gateway_url(leaf, &origin)?;
+    let base_url = gateway_url(leaf, &origin, Some(&agent_dir), true)?;
     let settings = read_json_object(&settings_path(&agent_dir), "settings.json")?;
     let default_provider = settings
         .get("defaultProvider")
@@ -1087,6 +1202,11 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const SAMPLE_TOKEN: &str =
+        "axo_mp_deadbeef.0123456789abcdef0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -1119,7 +1239,7 @@ mod tests {
             r#"{"openai":{"type":"api_key","key":"sk-other"},"anthropic":{"type":"oauth","refresh":"r","access":"a","expires":1}}"#,
         )
         .unwrap();
-        let token = "axo_mp_secret_value_1234567890";
+        let token = SAMPLE_TOKEN;
         let stored = store_model_token(&dir, &["axo-cloud".into(), "axo-cloud-anthropic".into()], token).unwrap();
         assert_eq!(stored, path);
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1135,11 +1255,13 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         assert_eq!(read_stored_token(&dir, "axo-cloud").as_deref(), Some(token));
-        assert_eq!(redacted_token(token), "axo_mp_secre…");
+        assert_eq!(redacted_token(token), "axo_mp_deadbeef");
         assert!(!redacted_token(token).contains("secret_value"));
-        assert_eq!(redact("oops axo_mp_secret_value_1234567890 leaked", &[token]), "oops [redacted] leaked");
+        assert_eq!(redact(&format!("oops {token} leaked"), &[token]), "oops [redacted] leaked");
         assert!(store_model_token(&dir, &["axo-cloud".into()], "not-a-token").is_err());
         assert!(store_model_token(&dir, &["axo-cloud".into()], "axo_mp_bad\nvalue").is_err());
+        assert!(store_model_token(&dir, &["axo-cloud".into()], "axo_mp_").is_err());
+        assert!(store_model_token(&dir, &["axo-cloud".into()], "axo_mp_deadbeef.short.AAAA").is_err());
     }
 
     #[test]
@@ -1211,9 +1333,32 @@ mod tests {
         std::thread::spawn(move || {
             for (status, body) in responses {
                 let Ok((mut stream, _)) = listener.accept() else { return; };
-                let mut buffer = vec![0u8; 64 * 1024];
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buffer[..read]);
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break position + 4;
+                    }
+                };
+                let header_text = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+                let content_length = header_text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:").map(str::trim))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len().saturating_sub(header_end) < content_length {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                }
+                let text = String::from_utf8_lossy(&raw);
                 let request_line = text.lines().next().unwrap_or("");
                 let mut parts = request_line.split_whitespace();
                 let method = parts.next().unwrap_or("").to_owned();
@@ -1239,18 +1384,18 @@ mod tests {
     #[test]
     fn token_create_stores_token_and_list_redacts_against_mock_api() {
         let dir = temp_dir("mock");
-        let token = "axo_mp_created_secret_abcdef123456";
+        let token = SAMPLE_TOKEN;
         let session = "axo1.11111111-2222-4333-8444-555555555555.sessionsecret";
         let (origin, recorded) = mock_server(vec![
             (201, json!({
                 "id": "tok_123",
                 "name": "mac",
                 "token": token,
-                "prefix": "axo_mp_created",
+                "prefix": "axo_mp_deadbeef",
                 "createdAt": "2026-01-01T00:00:00Z"
             })),
             (200, json!([
-                { "id": "tok_123", "name": "mac", "prefix": "axo_mp_created", "createdAt": "2026-01-01T00:00:00Z", "token": token }
+                { "id": "tok_123", "name": "mac", "prefix": "axo_mp_deadbeef", "createdAt": "2026-01-01T00:00:00Z", "token": token }
             ])),
             (200, json!({ "revoked": true })),
         ]);
@@ -1301,7 +1446,7 @@ mod tests {
         let listed = parse_redacted_tokens(&body).unwrap();
         let list_text = serde_json::to_string(&listed).unwrap();
         assert!(!list_text.contains(token), "list must never expose token");
-        assert!(list_text.contains("axo_mp_created"));
+        assert!(list_text.contains("axo_mp_deadbeef"));
         assert!(listed[0].get("token").is_none());
 
         let revoke_url = format!("{origin}/api/v1/account/model-tokens/tok_123");
@@ -1326,6 +1471,111 @@ mod tests {
     }
 
     #[test]
+    fn verify_gateway_token_redacts_echoed_token_on_errors() {
+        let (origin, _recorded) = mock_server(vec![(
+            500,
+            json!({"error": {"message": format!("upstream echoed {SAMPLE_TOKEN}")}}),
+        )]);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let failure = runtime
+            .block_on(verify_gateway_token(&format!("{origin}/inference/v1"), SAMPLE_TOKEN))
+            .unwrap_err();
+        assert_eq!(failure.code, 4);
+        assert!(!failure.message.contains(SAMPLE_TOKEN), "{}", failure.message);
+        assert!(failure.message.contains("[redacted]"));
+    }
+
+    #[test]
+    fn token_create_validates_local_config_before_minting() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_dir("prevalidate");
+        fs::write(models_path(&dir), "{not valid json").unwrap();
+        let (origin, recorded) = mock_server(vec![(
+            201,
+            json!({"id":"tok_1","name":"mac","token":SAMPLE_TOKEN,"prefix":"axo_mp_deadbeef","createdAt":"2026-01-01T00:00:00Z"}),
+        )]);
+        let saved: Vec<(&str, Option<String>)> = [
+            "PI_CODING_AGENT_DIR",
+            "AXO_SESSION_TOKEN",
+            "AXO_RELAY_URL",
+            "AXO_CLOUD_BASE_URL",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var(name).ok()))
+        .collect();
+        unsafe {
+            std::env::set_var("PI_CODING_AGENT_DIR", &dir);
+            std::env::set_var("AXO_SESSION_TOKEN", "axo1.11111111-2222-4333-8444-555555555555.sessionsecret");
+            std::env::set_var("AXO_RELAY_URL", &origin);
+            std::env::remove_var("AXO_CLOUD_BASE_URL");
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let matches = crate::command()
+            .try_get_matches_from(["axo", "models", "token", "create", "--name", "mac", "--json"])
+            .unwrap();
+        let (path, leaf) = crate::selection(&matches);
+        let socket = dir.join("axod.sock");
+        let failure = run(&runtime, &matches, &path, leaf, &socket).unwrap_err();
+        assert!(failure.message.contains("models.json"), "{}", failure.message);
+        assert!(
+            recorded.lock().unwrap().is_empty(),
+            "no token may be minted when local config validation fails"
+        );
+        for (name, value) in saved {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_url_prefers_explicit_api_url_and_status_reads_models_json() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_dir("gateway-precedence");
+        write_models_config(&dir, "https://staging.example/inference/v1").unwrap();
+        let saved: Vec<(&str, Option<String>)> = ["AXO_CLOUD_BASE_URL", "AXO_RELAY_URL"]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect();
+        unsafe {
+            std::env::set_var("AXO_CLOUD_BASE_URL", "http://127.0.0.1:9/inference/v1");
+            std::env::remove_var("AXO_RELAY_URL");
+        }
+        let matches = crate::command()
+            .try_get_matches_from(["axo", "provider", "status", "--api-url", "http://127.0.0.1:8787"])
+            .unwrap();
+        let (_, leaf) = crate::selection(&matches);
+        assert_eq!(
+            gateway_url(leaf, "http://127.0.0.1:8787", Some(&dir), true).unwrap(),
+            "http://127.0.0.1:8787/inference/v1",
+            "explicit --api-url must beat AXO_CLOUD_BASE_URL"
+        );
+        unsafe { std::env::remove_var("AXO_CLOUD_BASE_URL"); }
+        let matches = crate::command()
+            .try_get_matches_from(["axo", "provider", "status"])
+            .unwrap();
+        let (_, leaf) = crate::selection(&matches);
+        assert_eq!(
+            gateway_url(leaf, "https://axo.leostera.dev", Some(&dir), true).unwrap(),
+            "https://staging.example/inference/v1",
+            "status should reflect the stored models.json gateway URL"
+        );
+        for (name, value) in saved {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn api_errors_never_echo_the_session_token() {
         let session = "axo1.11111111-2222-4333-8444-555555555555.sessionsecret";
         let failure = map_api_status(401, &json!({"error": {"message": format!("bad token {session}")}}), &[session]);
@@ -1336,15 +1586,14 @@ mod tests {
 
     #[test]
     fn cli_commands_create_list_revoke_and_enable_provider_against_mock() {
-        // Serialize env mutation with the other tests in this module (none read these env vars).
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // Serialize env mutation with the other tests in this module.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("cli-behavior");
-        let token = "axo_mp_cli_secret_abcdef1234567890";
+        let token = SAMPLE_TOKEN;
         let session = "axo1.11111111-2222-4333-8444-555555555555.sessionsecret";
         let (origin, recorded) = mock_server(vec![
-            (201, json!({"id":"tok_1","name":"mac","token":token,"prefix":"axo_mp_cli","createdAt":"2026-01-01T00:00:00Z"})),
-            (200, json!([{"id":"tok_1","name":"mac","prefix":"axo_mp_cli","createdAt":"2026-01-01T00:00:00Z","token":token}])),
+            (201, json!({"id":"tok_1","name":"mac","token":token,"prefix":"axo_mp_deadbeef","createdAt":"2026-01-01T00:00:00Z"})),
+            (200, json!([{"id":"tok_1","name":"mac","prefix":"axo_mp_deadbeef","createdAt":"2026-01-01T00:00:00Z","token":token}])),
             (200, json!({"ok":true})),
             (200, json!({"data":[{"id":"axo-auto/automodel"},{"id":"anthropic/claude-sonnet-4-6"}]})),
         ]);

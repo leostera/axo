@@ -105,8 +105,10 @@ export AXO_CLOUD_PINNED_PROVIDERS=anthropic,cloudflare-ai-gateway
 ```
 
 pi-axo then also registers `axo-cloud-anthropic`, `axo-cloud-cloudflare-ai-gateway`, etc., each
-pointing at `/inference/providers/:provider/v1` with bare model ids. Store the token for those
-entries with `axo models token create --name <host> --provider anthropic --provider cloudflare-ai-gateway`
+pointing at `/inference/providers/:provider/v1` with bare model ids. Slugs are case-insensitive;
+multi-account providers also accept `<provider>--<uuid>` or `<provider>:<uuid>` (matching the
+gateway's `parsePinnedProviderSlug`). Store the token for those entries with
+`axo models token create --name <host> --provider anthropic --provider cloudflare-ai-gateway`
 (or set the same `AXO_CLOUD_MODEL_TOKEN` for all entries).
 
 ## Configuration reference

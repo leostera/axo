@@ -327,6 +327,17 @@ struct LaunchRequest {
     previous: Option<ProcessIdentity>,
 }
 
+fn default_model_for(
+    model_provider: crate::settings::ModelProvider,
+    has_messages: bool,
+    session_exists: bool,
+) -> Option<(&'static str, &'static str)> {
+    (model_provider == crate::settings::ModelProvider::AxoCloud
+        && !has_messages
+        && !session_exists)
+        .then_some(("axo-cloud", "axo-auto/automodel"))
+}
+
 fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io::Result<Launched> {
     let LaunchRequest {
         session_id,
@@ -371,12 +382,7 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
         "AXO_SESSION_ROLES",
         PathBuf::from(crate::session_context::ROLES),
     ));
-    let default_model = if model_provider == crate::settings::ModelProvider::AxoCloud {
-        environment.push(("AXO_CLOUD_PROVIDER", PathBuf::from("axo-cloud")));
-        (!has_messages && !session_file.exists()).then_some(("axo-cloud", "axo-auto/automodel"))
-    } else {
-        None
-    };
+    let default_model = default_model_for(model_provider, has_messages, session_file.exists());
     let process = axo_agent::pi::spawn(
         &PiLaunch {
             agent_command: &agent_command,
@@ -2100,7 +2106,19 @@ pub(crate) async fn set_model(
 
 #[cfg(test)]
 mod recovery_tests {
-    use super::Recovery;
+    use super::{Recovery, default_model_for};
+    use crate::settings::ModelProvider;
+
+    #[test]
+    fn axo_cloud_default_model_applies_only_to_new_sessions() {
+        assert_eq!(
+            default_model_for(ModelProvider::AxoCloud, false, false),
+            Some(("axo-cloud", "axo-auto/automodel"))
+        );
+        assert_eq!(default_model_for(ModelProvider::AxoCloud, true, false), None);
+        assert_eq!(default_model_for(ModelProvider::AxoCloud, false, true), None);
+        assert_eq!(default_model_for(ModelProvider::Default, false, false), None);
+    }
 
     #[test]
     fn reconnects_cannot_reclaim_a_runtime_resume() {
