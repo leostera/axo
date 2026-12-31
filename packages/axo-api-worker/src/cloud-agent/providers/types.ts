@@ -1,6 +1,11 @@
 import type { ResolvedCloudProvider } from "../../cloud-contracts/types";
 
 export type CloudToolDefinition = { name: string; description: string; inputSchema: Record<string, unknown> };
+export type CloudToolChoice =
+  | "auto"
+  | "none"
+  | "required"
+  | { type: "function"; name: string };
 export type CloudContent =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string; thinkingSignature?: string }
@@ -33,6 +38,10 @@ export type CloudCompletionInput = {
   thinking: string;
   messages: CloudMessage[];
   tools: CloudToolDefinition[];
+  toolChoice?: CloudToolChoice;
+  maxTokens?: number;
+  temperature?: number;
+  stop?: string[];
   system: string;
   signal: AbortSignal;
   fetcher?: typeof fetch;

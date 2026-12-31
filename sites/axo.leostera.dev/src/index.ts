@@ -76,10 +76,14 @@ async function sharePage(request: Request, env: WorkerEnvironment, route: ShareR
 }
 
 const AUTH_PATH = "/api/auth";
-function unavailable(): Response {
-  return new Response("Axo account-scoped API is not enabled yet", {
-    status: 503,
-    headers: { "Cache-Control": "private, no-store" },
+function apiNotFound(): Response {
+  return new Response(JSON.stringify({ error: "Not found" }), {
+    status: 404,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
 }
 
@@ -104,6 +108,9 @@ export default {
         pathname.startsWith("/api/v1/accounts/") ||
         // Signed inbound MCP Events webhooks from mcpfs (RFD0105).
         pathname.startsWith("/api/v1/webhooks/mcpfs/") ||
+        // OpenAI-compatible Cloud inference gateway (/inference/v1/* & /inference/providers/:provider/v1/*).
+        pathname === "/inference" ||
+        pathname.startsWith("/inference/") ||
         // Account-wide MCP mount point + profile endpoints + OAuth 2.1 discovery (RFD0101).
         pathname === "/mcp" ||
         pathname.startsWith("/mcp/") ||
@@ -115,7 +122,7 @@ export default {
         pathname === "/api/v1/host-pairings/redeem")
       return await api.fetch(request, env, executionContext);
     if (pathname === "/api" || pathname.startsWith("/api/"))
-      return unavailable();
+      return apiNotFound();
     return await env.ASSETS!.fetch(request);
   },
 };

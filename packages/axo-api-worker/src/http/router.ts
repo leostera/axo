@@ -28,14 +28,23 @@ import {
   serveAccountManagedAgentsMcp,
   serveHostManagedAgentsMcp,
 } from "./managed-agents-mcp";
+import { revokeModelToken, serveModelTokens } from "./model-tokens";
+import { createInferenceApp } from "./model-gateway";
 
 type Api = { Bindings: Env };
 const app = new Hono<Api>();
+const inferenceApp = createInferenceApp();
 const APP_ORIGIN = "https://axo.leostera.dev";
-const CORS_METHODS = "GET, POST, PUT, OPTIONS";
-const CORS_HEADERS = "Content-Type";
+const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
+const CORS_HEADERS = "Content-Type, Authorization";
+const HOST_MCP_PATH = /^\/api\/v1\/account\/hosts\/[^/]+\/mcp$/;
 
 const corsMiddleware = async (context: Context<Api>, next: () => Promise<void>) => {
+  // Per-host MCP uses OAuth/third-party CORS headers handled by serveHostManagedAgentsMcp.
+  if (HOST_MCP_PATH.test(context.req.path)) {
+    await next();
+    return;
+  }
   const origin = context.req.header("Origin");
   if (context.req.method === "OPTIONS") {
     if (origin !== APP_ORIGIN) return new Response(null, { status: 403 });
@@ -272,6 +281,33 @@ app.all("/api/v1/account/shares/:share/delete", context =>
 
 app.all("/api/v1/account/providers", context =>
   serveCloudProviders(context.req.raw, context.env, authExports(context.executionCtx.exports), { exports: context.executionCtx.exports }),
+);
+
+app.all("/api/v1/account/model-tokens", context =>
+  serveModelTokens(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    { exports: (context.executionCtx as ExecutionContext).exports },
+  ),
+);
+
+app.all("/api/v1/account/model-tokens/:id", context =>
+  revokeModelToken(
+    context.req.raw,
+    context.env,
+    authExports((context.executionCtx as ExecutionContext).exports),
+    { exports: (context.executionCtx as ExecutionContext).exports },
+    context.req.param("id"),
+  ),
+);
+
+// OpenAI-compatible Cloud inference gateway mounted as an isolated sub-app (no cookie CORS, OpenAI JSON errors).
+app.all("/inference", context =>
+  inferenceApp.fetch(context.req.raw, context.env, context.executionCtx as ExecutionContext),
+);
+app.all("/inference/*", context =>
+  inferenceApp.fetch(context.req.raw, context.env, context.executionCtx as ExecutionContext),
 );
 
 app.all("/api/v1/account/project-defaults", context =>

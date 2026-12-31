@@ -51,6 +51,16 @@ import type {
 import { CallLog, type ChainCheck } from "../audit/call-log";
 import { retireLegacyAppTables } from "./retire-legacy-apps";
 import {
+  createModelTokenTables,
+  ModelTokenStore,
+  type ModelGatewayAuditEntry,
+  type ModelGatewayLeaseOutcome,
+  type ModelGatewayRateLimits,
+  type ModelTokenCreateOutcome,
+  type ModelTokenVerifyOutcome,
+} from "./model-tokens";
+import type { ModelTokenMetadata } from "@axo/protocol";
+import {
   McpfsConnection,
   type McpfsCallRequest,
   type McpfsCallUiToolOutcome,
@@ -204,6 +214,9 @@ const ACCOUNT_SCHEMA: readonly SchemaStep[] = [
     for (const table of ["host_sessions_v1", "host_sessions_v2", "groups", "pending", "route", "fragments_in", "fragments_discarded", "outbox"])
       sql.exec(`DROP TABLE IF EXISTS ${table}`);
   },
+  (sql) => {
+    createModelTokenTables(sql);
+  },
 ];
 
 export class AxoAccountManager extends DurableObject<Env> {
@@ -213,6 +226,7 @@ export class AxoAccountManager extends DurableObject<Env> {
   private readonly supervisions: SupervisionStore;
   private readonly contexts: SessionContexts;
   private readonly assistant: AssistantStore;
+  private readonly modelTokens: ModelTokenStore;
 
   sessionContextRequest(request: SessionContextRequest, signIn: SignIn): SessionContextSnapshot | null {
     if (signIn.kind !== "session" || this.verifySession([signIn.digest], Date.now())?.scope !== null
@@ -521,6 +535,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     this.contexts = new SessionContexts(ctx.storage, () => this.projects.defaults());
     this.assistant = new AssistantStore(ctx.storage.sql);
     migrate(ctx.storage, ACCOUNT_SCHEMA);
+    this.modelTokens = new ModelTokenStore(ctx.storage);
     this.shares = new AccountShares(ctx, env);
     // RFD0104 Phase 3: losslessly migrate any dormant apps.chatgpt grant into cloud_provider_accounts
     // before dropping the 11 retired legacy Apps SQLite tables (preserving audit CallLog tables).
@@ -923,6 +938,78 @@ export class AxoAccountManager extends DurableObject<Env> {
   /** Worker-internal routing feedback; duration is owned by the persisted fallback policy. */
   async recordCloudProviderCooldown(target: CloudProviderTarget, failure: { reason: string; statusCode?: number }): Promise<void> {
     await this.cloudProviders().recordCooldown(target, failure);
+  }
+
+  // ─── Scoped Model Gateway Tokens & Usage Audit ─────────────────────────────
+
+  createModelToken(input: { name: string; prefix: string; digest: string; now?: number }): ModelTokenCreateOutcome {
+    if (!this.accountId()) throw new Error("Account identity is not established");
+    return this.modelTokens.create({
+      name: input.name,
+      prefix: input.prefix,
+      digest: input.digest,
+      now: input.now ?? Date.now(),
+    });
+  }
+
+  listModelTokens(): ModelTokenMetadata[] {
+    if (!this.accountId()) return [];
+    return this.modelTokens.list();
+  }
+
+  revokeModelToken(id: string, now = Date.now()): boolean {
+    if (!this.accountId()) return false;
+    return this.modelTokens.revoke(id, now);
+  }
+
+  verifyModelToken(
+    digests: string[],
+    now = Date.now(),
+    limits?: ModelGatewayRateLimits,
+  ): ModelTokenVerifyOutcome {
+    if (!this.accountId()) return { status: "unauthorized" };
+    return this.modelTokens.verifyAndConsumeRateLimit(digests, now, limits);
+  }
+
+  acquireModelGatewayLease(input: {
+    digests: string[];
+    requestId: string;
+    now?: number;
+    limits?: ModelGatewayRateLimits;
+  }): ModelGatewayLeaseOutcome {
+    if (!this.accountId()) return { status: "unauthorized" };
+    return this.modelTokens.acquireLease(input.digests, input.requestId, input.now ?? Date.now(), input.limits);
+  }
+
+  async releaseModelGatewayLease(requestId: string, audit?: ModelGatewayAuditEntry): Promise<void> {
+    this.modelTokens.releaseLease(requestId);
+    if (audit) await this.recordModelGatewayAudit(audit);
+  }
+
+  async recordModelGatewayAudit(audit: ModelGatewayAuditEntry): Promise<void> {
+    const accountId = this.accountId();
+    const log = this.callLog();
+    if (!accountId || !log) return;
+    await log.start({
+      callId: audit.requestId,
+      sessionId: null,
+      hostId: null,
+      service: "model_gateway",
+      tool: audit.operation,
+      targetHostId: null,
+      input: {
+        accountId,
+        tokenId: audit.tokenId,
+        tokenPrefix: audit.tokenPrefix,
+        ...(audit.requestedModel !== undefined ? { model: audit.requestedModel } : {}),
+        ...(audit.resolvedProvider !== undefined ? { resolvedProvider: audit.resolvedProvider } : {}),
+        ...(audit.resolvedModel !== undefined ? { resolvedModel: audit.resolvedModel } : {}),
+        ...(audit.stream !== undefined ? { stream: audit.stream } : {}),
+        httpStatus: audit.httpStatus,
+        ...(audit.usage !== undefined ? { usage: audit.usage } : {}),
+      },
+    }, audit.startedAt);
+    await log.finish(audit.requestId, audit.outcome, audit.error, audit.finishedAt);
   }
 
   /** Worker-internal cloud RPCs. Never expose through HTTP, client or app dispatch. */

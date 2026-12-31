@@ -106,9 +106,28 @@ test("single site serves landing/app assets and keeps account APIs fail-closed",
   assert.equal(receiverDiscovery.status, 200);
   assert.match(receiverDiscovery.headers.get("Content-Type") ?? "", /^application\/json/i);
   assert.deepEqual(await receiverDiscovery.json(), { receivers: ["/api/v1/webhooks/mcpfs/"] });
-  const legacyProductApi = await fetch(`${url}/api/v1/hosts`);
-  assert.equal(legacyProductApi.status, 503);
-  assert.match(await legacyProductApi.text(), /not enabled yet/);
+  const unknownApi = await fetch(`${url}/api/v1/hosts`);
+  assert.equal(unknownApi.status, 404);
+  assert.match(unknownApi.headers.get("Content-Type") ?? "", /^application\/json/i);
+  assert.deepEqual(await unknownApi.json(), { error: "Not found" });
+
+  // Cloud inference gateway routes reach the Worker and return OpenAI JSON envelopes (never SPA HTML).
+  const inferenceModels = await fetch(`${url}/inference/v1/models`);
+  assert.equal(inferenceModels.status, 401);
+  assert.match(inferenceModels.headers.get("Content-Type") ?? "", /^application\/json/i);
+  assert.equal((await inferenceModels.json()).error.code, "invalid_api_key");
+
+  const pinnedModels = await fetch(`${url}/inference/providers/openai/v1/models`);
+  assert.equal(pinnedModels.status, 401);
+  assert.match(pinnedModels.headers.get("Content-Type") ?? "", /^application\/json/i);
+  assert.equal((await pinnedModels.json()).error.code, "invalid_api_key");
+
+  for (const path of ["/inference", "/inference/unknown", "/inference/providers/openai/unknown"]) {
+    const missing = await fetch(`${url}${path}`);
+    assert.equal(missing.status, 404, path);
+    assert.match(missing.headers.get("Content-Type") ?? "", /^application\/json/i);
+    assert.equal((await missing.json()).error.code, "not_found");
+  }
 
   // A missing share is still the app's page, which says so, but with a 404; its transcript is just a 404.
   const sharePage = await fetch(`${url}/s/AAAAAAAAAAAAAAAAAAAAAA/shared-chat`);

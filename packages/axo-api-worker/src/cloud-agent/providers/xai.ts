@@ -47,12 +47,23 @@ export function xaiAdapter(input: CloudCompletionInput, message: CloudAssistantM
   if (credential.kind !== "apiKey" && credential.kind !== "xai") throw new ProviderStreamError("Invalid xAI credential");
   const calls = new Map<number, { block: Extract<CloudContent, { type: "toolCall" }>; args: string }>();
   let completed = false;
+  const xaiToolChoice = input.tools.length && input.toolChoice
+    ? typeof input.toolChoice === "string"
+      ? input.toolChoice
+      : { type: "function", function: { name: input.toolChoice.name } }
+    : undefined;
   return {
     url: `${input.resolved.baseUrl.replace(/\/$/, "")}/chat/completions`,
     headers: { Authorization: `Bearer ${credential.kind === "apiKey" ? credential.apiKey : credential.accessToken}` },
     body: {
       model: input.model, stream: true, stream_options: { include_usage: true }, messages: replay(input),
-      ...(input.tools.length ? { tools: input.tools.map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } })) } : {}),
+      ...(input.maxTokens !== undefined ? { max_tokens: input.maxTokens } : {}),
+      ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+      ...(input.stop?.length ? { stop: input.stop } : {}),
+      ...(input.tools.length ? {
+        tools: input.tools.map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } })),
+        ...(xaiToolChoice !== undefined ? { tool_choice: xaiToolChoice } : {}),
+      } : {}),
       ...(/^grok-3-mini/.test(input.model) && input.thinking !== "off" && input.thinking !== "none" ? { reasoning_effort: ["high", "xhigh"].includes(input.thinking) ? "high" : "low" } : {}),
     },
     event(event) {

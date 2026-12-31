@@ -167,29 +167,46 @@ export function anthropicAdapter(input: CloudCompletionInput, message: CloudAssi
     ...(oauth ? [{ type: "text", text: CLAUDE_CODE_SYSTEM_PREFIX, cache_control: { type: "ephemeral" } }] : []),
     ...(input.system.trim() ? [{ type: "text", text: input.system, ...(oauth ? { cache_control: { type: "ephemeral" } } : {}) }] : []),
   ];
-  const maxTokens = anthropicMaxTokens(input.model);
+  const maxTokens = input.maxTokens ?? anthropicMaxTokens(input.model);
+  const forcedToolChoice = input.tools.length > 0 && (
+    input.toolChoice === "required" || (typeof input.toolChoice === "object" && input.toolChoice !== null)
+  );
+  const anthropicToolChoice = input.tools.length && input.toolChoice
+    ? input.toolChoice === "auto"
+      ? { type: "auto" }
+      : input.toolChoice === "none"
+        ? { type: "none" }
+        : input.toolChoice === "required"
+          ? { type: "any" }
+          : { type: "tool", name: oauth ? toClaudeCodeName(input.toolChoice.name) : input.toolChoice.name }
+    : undefined;
   const body: Wire = {
     model: input.model, stream: true, max_tokens: maxTokens,
     ...(system.length ? { system } : {}),
     messages: replay(input, oauth),
+    ...(input.stop?.length ? { stop_sequences: input.stop } : {}),
     ...(input.tools.length ? {
       tools: input.tools.map(t => ({
         name: oauth ? toClaudeCodeName(t.name) : t.name,
         description: t.description,
         input_schema: anthropicInputSchema(t.inputSchema),
       })),
+      ...(anthropicToolChoice ? { tool_choice: anthropicToolChoice } : {}),
     } : {}),
   };
   const supportsThinking = !/claude-3-(?!7)/i.test(input.model);
-  if (supportsThinking && input.thinking !== "off" && input.thinking !== "none") {
+  if (supportsThinking && !forcedToolChoice && input.thinking !== "off" && input.thinking !== "none") {
     if (usesAdaptiveThinking(input.model)) {
       body.thinking = { type: "adaptive", display: "summarized" };
       body.output_config = { effort: anthropicEffort(input.model, input.thinking) };
-    } else {
+    } else if (maxTokens > 1024) {
       const budget = ({ minimal: 1024, low: 2048, medium: 4096, high: 8192, xhigh: 12_288, max: 12_288 } as Record<string, number>)[input.thinking] ?? 4096;
-      body.thinking = { type: "enabled", budget_tokens: Math.min(budget, maxTokens - 1024) };
+      body.thinking = { type: "enabled", budget_tokens: Math.max(1024, Math.min(budget, maxTokens - 1024)) };
       betas.push("interleaved-thinking-2025-05-14");
     }
+  }
+  if (input.temperature !== undefined && !body.thinking) {
+    body.temperature = input.temperature;
   }
   if (betas.length) headers["anthropic-beta"] = betas.join(",");
   const blocks = new Map<number, CloudContent>();

@@ -53,11 +53,19 @@ export function openaiAdapter(input: CloudCompletionInput, message: CloudAssista
     if (credential.chatgptAccountId) headers["chatgpt-account-id"] = credential.chatgptAccountId;
   }
   const base = input.resolved.baseUrl.replace(/\/$/, "");
+  const openaiToolChoice = input.tools.length && input.toolChoice
+    ? typeof input.toolChoice === "string"
+      ? input.toolChoice
+      : { type: "function", name: input.toolChoice.name }
+    : undefined;
   const body: Wire = {
     model: input.model, stream: true, store: false, instructions: input.system || "You are a helpful assistant.",
     input: replay(input), include: ["reasoning.encrypted_content"],
-    ...(input.tools.length ? { tools: input.tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false })) } : {}),
-    ...(!codex ? { max_output_tokens: 16_384 } : {}),
+    ...(input.tools.length ? {
+      tools: input.tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false })),
+      ...(openaiToolChoice !== undefined ? { tool_choice: openaiToolChoice } : {}),
+    } : {}),
+    ...(!codex ? { max_output_tokens: input.maxTokens ?? 16_384 } : {}),
   };
   const gptMajor = Number(/^gpt-(\d+)(?:[.-]|$)/.exec(input.model)?.[1] ?? 0);
   if (gptMajor >= 5 || /^o[1-9]/.test(input.model)) {
@@ -65,6 +73,9 @@ export function openaiAdapter(input: CloudCompletionInput, message: CloudAssista
     const effort = input.thinking === "off" || input.thinking === "none" ? cannotDisable ? "low" : "none"
       : input.thinking === "minimal" && (codex || gptMajor >= 6 || /^gpt-5\.[2-9]/.test(input.model)) ? "low" : input.thinking;
     body.reasoning = { effort: effort || "medium", summary: "auto" };
+  }
+  if (input.temperature !== undefined && !codex && !body.reasoning) {
+    body.temperature = input.temperature;
   }
   const slots = new Map<number, Slot>();
   let completed = false;

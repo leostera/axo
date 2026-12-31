@@ -75,13 +75,30 @@ export function googleAdapter(input: CloudCompletionInput, message: CloudAssista
   const thinkingConfig = usesThinkingLevel
     ? { includeThoughts: true, thinkingLevel }
     : { includeThoughts: true, thinkingBudget: budget };
+  const googleToolConfig = input.tools.length && input.toolChoice
+    ? input.toolChoice === "auto"
+      ? { functionCallingConfig: { mode: "AUTO" } }
+      : input.toolChoice === "none"
+        ? { functionCallingConfig: { mode: "NONE" } }
+        : input.toolChoice === "required"
+          ? { functionCallingConfig: { mode: "ANY" } }
+          : { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [input.toolChoice.name] } }
+    : undefined;
   return {
     url: `${input.resolved.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(input.model.replace(/^models\//, ""))}:streamGenerateContent?alt=sse`,
     headers: { "x-goog-api-key": credential.apiKey },
     body: {
       contents: replay(input), ...(input.system ? { systemInstruction: { parts: [{ text: input.system }] } } : {}),
-      generationConfig: { maxOutputTokens: 32_768, thinkingConfig },
-      ...(input.tools.length ? { tools: [{ functionDeclarations: input.tools.map(t => ({ name: t.name, description: t.description, parametersJsonSchema: t.inputSchema })) }] } : {}),
+      generationConfig: {
+        maxOutputTokens: input.maxTokens ?? 32_768,
+        ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+        ...(input.stop?.length ? { stopSequences: input.stop } : {}),
+        thinkingConfig,
+      },
+      ...(input.tools.length ? {
+        tools: [{ functionDeclarations: input.tools.map(t => ({ name: t.name, description: t.description, parametersJsonSchema: t.inputSchema })) }],
+        ...(googleToolConfig ? { toolConfig: googleToolConfig } : {}),
+      } : {}),
     },
     event(event) {
       const e = eventJSON(event);
