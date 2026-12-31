@@ -8,6 +8,13 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.133 (Mac app build 402, axod 145, phone build 110 unchanged)
+
+- Add turnkey Axo Cloud model provider support across `pi-axo`, `axo` CLI, and `axod`: `axo-cloud` is registered dynamically against `/inference/v1` (with optional provider-pinned entries), tokens can be managed with `axo models token create|list|revoke`, and `axo provider use axo-cloud|default` / `axo provider status` configure Pi's `models.json`/`auth.json`/`settings.json` plus axod's `model.provider` setting.
+- New Pi Sessions on hosts configured with `axo provider use axo-cloud` launch with `--provider axo-cloud --model axo-auto/automodel` without hand-edited Pi config; existing Sessions keep their recorded model.
+- Update Mac app (build 402) and `axod`/`axo` CLI (build 145), including the bundled `AxoPi` extension. iPhone/iPad (`phone` build 110), Watch, Linux and Windows artifacts are unchanged and not republished.
+- Updating restarts `axod`: turns in progress and terminal processes are lost, and Pi Sessions resume with interrupted turns informed they may continue.
+
 ## 0.132 (Mac app build 401, axod 144, phone build 110 unchanged)
 
 - Strip data-less Cloud image reference blocks (`{ type: "image", asset }`) in `axo-agent` (`PiForkHistory::write_child`) when forking Axo Cloud sessions to local Mac, Linux, or Windows daemons so native Pi never sends malformed `data: undefined` image blocks to Anthropic, OpenAI, Google, or Bedrock, while preserving inline base64 images, canonical `axo-asset:sha256:...` text lines, and a text fallback for image-only turns.

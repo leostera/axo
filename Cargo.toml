@@ -50,7 +50,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.132.0"
+version = "0.133.0"
 edition = "2024"
 
 [workspace.dependencies]
