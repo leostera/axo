@@ -8,20 +8,6 @@ const PUBLIC_TAG_BYTES = 4;
 const PUBLIC_TAG_RE = /^[0-9a-f]{8}$/;
 const ACCOUNT_HEX_RE = /^[0-9a-f]{32}$/;
 
-export const MODEL_GATEWAY_LIMITS = {
-  rateWindowMs: 60_000,
-  requestsPerWindow: 60,
-  maxConcurrentPerToken: 8,
-  leaseTtlMs: 5 * 60_000,
-} as const;
-
-export type ModelGatewayRateLimits = {
-  rateWindowMs?: number;
-  requestsPerWindow?: number;
-  maxConcurrentPerToken?: number;
-  leaseTtlMs?: number;
-};
-
 /**
  * A scoped Axo Cloud model gateway token:
  * `axo_mp_<publicTag8>.<accountIdHex32>.<secret43>`
@@ -69,14 +55,7 @@ export type ModelTokenCreateOutcome =
 
 export type ModelTokenVerifyOutcome =
   | { status: "ok"; tokenId: string; prefix: string; name: string }
-  | { status: "unauthorized" }
-  | { status: "rate_limited"; retryAfterSeconds: number; tokenId: string; prefix: string };
-
-export type ModelGatewayLeaseOutcome =
-  | { status: "ok"; tokenId: string; prefix: string; name: string }
-  | { status: "unauthorized" }
-  | { status: "rate_limited"; retryAfterSeconds: number; tokenId: string; prefix: string }
-  | { status: "concurrency_limited"; tokenId: string; prefix: string };
+  | { status: "unauthorized" };
 
 function randomHex(byteLength: number): string {
   const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
@@ -155,6 +134,9 @@ export function createModelTokenTables(sql: SqlStorage): void {
     revoked_at INTEGER
   )`);
   sql.exec("CREATE INDEX IF NOT EXISTS model_tokens_active ON model_tokens (revoked_at, created_at)");
+  // Legacy limiter tables retained (empty and unused) so a rollback to the previous Worker
+  // version does not fail on a newly created Account DO. The gateway normal path never reads
+  // or writes them.
   sql.exec(`CREATE TABLE IF NOT EXISTS model_token_rate_hits (
     token_id TEXT NOT NULL,
     hit_at INTEGER NOT NULL
@@ -227,83 +209,19 @@ export class ModelTokenStore {
         now,
         id,
       ).rowsWritten;
-      if (!changed) return false;
-      this.sql.exec("DELETE FROM model_token_leases WHERE token_id = ?", id);
-      this.sql.exec("DELETE FROM model_token_rate_hits WHERE token_id = ?", id);
-      return true;
+      return changed > 0;
     });
   }
 
-  verifyAndConsumeRateLimit(
-    digests: string[],
-    now: number,
-    limits: ModelGatewayRateLimits = {},
-  ): ModelTokenVerifyOutcome {
-    const windowMs = positiveInt(limits.rateWindowMs, MODEL_GATEWAY_LIMITS.rateWindowMs);
-    const maxRequests = positiveInt(limits.requestsPerWindow, MODEL_GATEWAY_LIMITS.requestsPerWindow);
-    return this.storage.transactionSync(() => {
-      const row = this.lookupActive(digests);
-      if (!row) return { status: "unauthorized" } as const;
-      const rate = this.checkRateLimit(row.id, now, windowMs, maxRequests);
-      if (!rate.allowed) {
-        return {
-          status: "rate_limited",
-          retryAfterSeconds: rate.retryAfterSeconds,
-          tokenId: row.id,
-          prefix: row.prefix,
-        } as const;
-      }
-      this.sql.exec("INSERT INTO model_token_rate_hits (token_id, hit_at) VALUES (?, ?)", row.id, now);
-      this.sql.exec("UPDATE model_tokens SET last_used_at = ? WHERE id = ?", now, row.id);
-      return { status: "ok", tokenId: row.id, prefix: row.prefix, name: row.name } as const;
-    });
+  /** Read-only token authentication: no rate/concurrency counters are touched. */
+  verify(digests: string[]): ModelTokenVerifyOutcome {
+    const row = this.lookupActive(digests);
+    if (!row) return { status: "unauthorized" };
+    return { status: "ok", tokenId: row.id, prefix: row.prefix, name: row.name };
   }
 
-  acquireLease(
-    digests: string[],
-    requestId: string,
-    now: number,
-    limits: ModelGatewayRateLimits = {},
-  ): ModelGatewayLeaseOutcome {
-    const windowMs = positiveInt(limits.rateWindowMs, MODEL_GATEWAY_LIMITS.rateWindowMs);
-    const maxRequests = positiveInt(limits.requestsPerWindow, MODEL_GATEWAY_LIMITS.requestsPerWindow);
-    const maxConcurrent = positiveInt(limits.maxConcurrentPerToken, MODEL_GATEWAY_LIMITS.maxConcurrentPerToken);
-    const leaseTtlMs = positiveInt(limits.leaseTtlMs, MODEL_GATEWAY_LIMITS.leaseTtlMs);
-    return this.storage.transactionSync(() => {
-      const row = this.lookupActive(digests);
-      if (!row) return { status: "unauthorized" } as const;
-      const rate = this.checkRateLimit(row.id, now, windowMs, maxRequests);
-      if (!rate.allowed) {
-        return {
-          status: "rate_limited",
-          retryAfterSeconds: rate.retryAfterSeconds,
-          tokenId: row.id,
-          prefix: row.prefix,
-        } as const;
-      }
-      this.sql.exec("DELETE FROM model_token_leases WHERE expires_at <= ?", now);
-      const activeLeases = this.sql.exec<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM model_token_leases WHERE token_id = ?",
-        row.id,
-      ).one().count;
-      if (activeLeases >= maxConcurrent) {
-        return { status: "concurrency_limited", tokenId: row.id, prefix: row.prefix } as const;
-      }
-      this.sql.exec("INSERT INTO model_token_rate_hits (token_id, hit_at) VALUES (?, ?)", row.id, now);
-      this.sql.exec(
-        "INSERT INTO model_token_leases (request_id, token_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-        requestId,
-        row.id,
-        now,
-        now + leaseTtlMs,
-      );
-      this.sql.exec("UPDATE model_tokens SET last_used_at = ? WHERE id = ?", now, row.id);
-      return { status: "ok", tokenId: row.id, prefix: row.prefix, name: row.name } as const;
-    });
-  }
-
-  releaseLease(requestId: string): void {
-    this.sql.exec("DELETE FROM model_token_leases WHERE request_id = ?", requestId);
+  touchLastUsed(id: string, now: number): void {
+    this.sql.exec("UPDATE model_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL", now, id);
   }
 
   private lookupActive(digests: string[]): ModelTokenRow | undefined {
@@ -316,29 +234,4 @@ export class ModelTokenStore {
     }
     return undefined;
   }
-
-  private checkRateLimit(
-    tokenId: string,
-    now: number,
-    windowMs: number,
-    maxRequests: number,
-  ): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
-    const cutoff = now - windowMs;
-    this.sql.exec("DELETE FROM model_token_rate_hits WHERE token_id = ? AND hit_at <= ?", tokenId, cutoff);
-    const count = this.sql.exec<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM model_token_rate_hits WHERE token_id = ?",
-      tokenId,
-    ).one().count;
-    if (count < maxRequests) return { allowed: true };
-    const oldest = this.sql.exec<{ hit_at: number }>(
-      "SELECT hit_at FROM model_token_rate_hits WHERE token_id = ? ORDER BY hit_at ASC LIMIT 1",
-      tokenId,
-    ).toArray()[0]?.hit_at;
-    const retryMs = oldest === undefined ? windowMs : Math.max(1_000, oldest + windowMs - now);
-    return { allowed: false, retryAfterSeconds: Math.ceil(retryMs / 1_000) };
-  }
-}
-
-function positiveInt(value: number | undefined, fallback: number): number {
-  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }

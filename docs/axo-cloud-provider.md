@@ -20,6 +20,23 @@ Both gateways authenticate with `Authorization: Bearer axo_mp_…` (a model toke
 management authenticates with the existing Axo account session (`Authorization: Bearer axo1.…`).
 Model tokens are shown once at creation; list/revoke never return the secret.
 
+## Limits
+
+The Axo Cloud gateway imposes **no rate or concurrency limit** of its own on model inference or
+catalog requests (`/inference/v1/*` and `/inference/providers/:provider/v1/*`). There are no
+per-token or per-account gateway caps, no gateway-side concurrency leases, and no gateway 429
+codes (`rate_limit_exceeded` / `concurrency_limit_exceeded`). Token auth still validates the
+`axo_mp_…` bearer token and every request is still audit-logged with its token id, model, status,
+and usage.
+
+Upstream provider capacity (Cloudflare AI Gateway, Workers AI, direct providers, or the
+`axo-auto/automodel` fallback chain) still applies independently. When an upstream provider
+returns HTTP 429, the gateway surfaces it as an OpenAI error with HTTP 429, `type: "rate_limit_error"`,
+and `code: "upstream_rate_limited"` (recorded as `upstream_rate_limited` in
+the account activity audit log), clearly distinct from a gateway limit. The gateway does not
+retry the same provider target in a loop: `axo-auto/automodel` advances once through the
+configured fallback chain, and provider-pinned endpoints return the upstream 429 directly.
+
 ## 1. Mint a model token
 
 On a host with an Axo account session (macOS Keychain item `dev.leostera.axo.access` /

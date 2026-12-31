@@ -729,18 +729,18 @@ test("axo-auto/automodel routes through fallback policy on primary failure in st
   }
 });
 
-test("security: body limits, SSRF rejection, upstream secret redaction, concurrency cap, rate limit, and tamper-evident audit log", async () => {
+test("security: body limits, SSRF rejection, upstream secret redaction, upstream 429 passthrough, no gateway rate/concurrency cap, and tamper-evident audit log", async () => {
   const secretKey = "sk-ant-ULTRA-PRIVATE-KEY-123456";
   const holdResolvers: Array<() => void> = [];
   let holdRequests = false;
   let inFlightCount = 0;
-  let eightInFlight!: () => void;
-  const allEightStarted = new Promise<void>((resolve) => { eightInFlight = resolve; });
+  let sixteenInFlight!: () => void;
+  const allSixteenStarted = new Promise<void>((resolve) => { sixteenInFlight = resolve; });
 
   const h = await harness({
     outbound: async (request) => {
       if (request.url === "https://api.anthropic.com/v1/models") {
-        return Response.json({ data: [{ id: "claude-opus-4-6" }, { id: "claude-fail-401" }] });
+        return Response.json({ data: [{ id: "claude-opus-4-6" }, { id: "claude-fail-401" }, { id: "claude-fail-429" }] });
       }
       if (request.url === "https://api.anthropic.com/v1/messages") {
         const body = await request.json() as { model: string };
@@ -750,9 +750,15 @@ test("security: body limits, SSRF rejection, upstream secret redaction, concurre
             { status: 401 },
           );
         }
+        if (body.model === "claude-fail-429") {
+          return new Response(
+            JSON.stringify({ error: { message: `Upstream provider throttled key ${secretKey}` } }),
+            { status: 429 },
+          );
+        }
         if (holdRequests) {
           inFlightCount++;
-          if (inFlightCount === 8) eightInFlight();
+          if (inFlightCount === 16) sixteenInFlight();
           const stream = new ReadableStream<Uint8Array>({
             async start(controller) {
               controller.enqueue(encoder.encode(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 5 } } })}\n\n`));
@@ -856,62 +862,70 @@ test("security: body limits, SSRF rejection, upstream secret redaction, concurre
     const integrity = await (await fetch(new URL("api/v1/account/activity/integrity", h.url), { headers: account.headers })).json() as { verified: boolean };
     assert.equal(integrity.verified, true);
 
-    // 5. Per-token concurrency cap (default 8) blocks 9th concurrent stream and recovers once released
+    // 5. Gateway imposes no rate or concurrency limit: 70 sequential model-list requests and
+    //    16+ concurrent held streaming completions all succeed with no gateway 429.
+    for (let i = 0; i < 70; i++) {
+      const res = await fetch(new URL("inference/v1/models", h.url), { headers: { Authorization: `Bearer ${token.token}` } });
+      assert.equal(res.status, 200, `model list request ${i + 1} should succeed`);
+      await res.body?.cancel();
+    }
+
     holdRequests = true;
-    const inFlight = Array.from({ length: 8 }, () =>
+    const inFlight = Array.from({ length: 16 }, () =>
       fetch(new URL("inference/v1/chat/completions", h.url), {
         method: "POST",
         headers: auth,
         body: JSON.stringify({ model: "anthropic/claude-opus-4-6", stream: true, messages: [{ role: "user", content: "hold" }] }),
       }),
     );
-    await allEightStarted;
-    const ninth = await fetch(new URL("inference/v1/chat/completions", h.url), {
+    await allSixteenStarted;
+    holdRequests = false;
+    // A 17th concurrent request while 16 streams are held must also be accepted (no gateway cap).
+    const extra = await fetch(new URL("inference/v1/chat/completions", h.url), {
       method: "POST",
       headers: auth,
-      body: JSON.stringify({ model: "anthropic/claude-opus-4-6", messages: [{ role: "user", content: "overflow" }] }),
+      body: JSON.stringify({ model: "anthropic/claude-opus-4-6", stream: true, messages: [{ role: "user", content: "extra" }] }),
     });
-    assert.equal(ninth.status, 429);
-    assert.equal((await ninth.json() as { error: { code: string } }).error.code, "concurrency_limit_exceeded");
+    assert.equal(extra.status, 200);
+    await extra.text();
 
-    // Release all 8 streams and drain them so leases are released
     for (const resolve of holdResolvers) resolve();
     const responses = await Promise.all(inFlight);
     for (const res of responses) {
       assert.equal(res.status, 200);
-      await res.text();
+      const text = await res.text();
+      assert.equal(text.includes("concurrency_limit_exceeded"), false);
+      assert.equal(text.includes("rate_limit_exceeded"), false);
     }
-    holdRequests = false;
 
-    // Wait briefly via polling for background waitUntil lease release, then verify recovery
-    let recovered = false;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const probe = await fetch(new URL("inference/v1/chat/completions", h.url), {
+    // 6. Upstream provider 429s are surfaced distinctly (code upstream_rate_limited) and audited
+    //    without leaking the provider key; no gateway rate_limit_exceeded code is emitted.
+    for (const stream of [false, true]) {
+      const upstream429 = await fetch(new URL("inference/v1/chat/completions", h.url), {
         method: "POST",
         headers: auth,
-        body: JSON.stringify({ model: "anthropic/claude-opus-4-6", messages: [{ role: "user", content: "after" }] }),
+        body: JSON.stringify({
+          model: "anthropic/claude-fail-429",
+          stream,
+          messages: [{ role: "user", content: "throttled" }],
+        }),
       });
-      if (probe.status === 200) {
-        await probe.json();
-        recovered = true;
-        break;
-      }
-      await probe.text();
+      assert.equal(upstream429.status, 429);
+      const upstream429Text = await upstream429.text();
+      assert.equal(upstream429Text.includes(secretKey), false, "provider key never leaks on upstream 429");
+      const error = (JSON.parse(upstream429Text) as { error: { type: string; code: string } }).error;
+      assert.equal(error.type, "rate_limit_error");
+      assert.equal(error.code, "upstream_rate_limited");
+      assert.notEqual(error.code, "rate_limit_exceeded");
     }
-    assert.equal(recovered, true, "concurrency lease must be released after streams finish");
 
-    // 6. Per-token rate limit (60 requests/min): create a fresh token and verify 61st request returns 429 with Retry-After
-    const rateToken = await createToken(h, account.headers, "Rate Limit Token");
-    const rateAuth = { Authorization: `Bearer ${rateToken.token}` };
-    for (let i = 0; i < 60; i++) {
-      const res = await fetch(new URL("inference/v1/models", h.url), { headers: rateAuth });
-      assert.equal(res.status, 200, `request ${i + 1} should succeed`);
-      await res.body?.cancel();
-    }
-    const limited = await fetch(new URL("inference/v1/models", h.url), { headers: rateAuth });
-    assert.equal(limited.status, 429);
-    assert.ok(Number(limited.headers.get("Retry-After")) >= 1);
-    assert.equal((await limited.json() as { error: { code: string } }).error.code, "rate_limit_exceeded");
+    const auditAfter429 = await fetch(new URL("api/v1/account/activity?service=model_gateway", h.url), { headers: account.headers });
+    assert.equal(auditAfter429.status, 200);
+    const auditRecords = (await auditAfter429.json() as {
+      records: Array<{ tool: string; outcome: string; error: string | null }>;
+    }).records;
+    assert.ok(auditRecords.some((r) => r.tool === "chat_completions" && r.outcome === "error" && r.error === "upstream_rate_limited"));
+    assert.equal(auditRecords.some((r) => r.error === "rate_limit_exceeded" || r.error === "concurrency_limit_exceeded"), false);
   } finally {
     await h.close();
   }

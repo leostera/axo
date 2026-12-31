@@ -12,7 +12,6 @@ import {
   modelTokenDigests,
   parseModelToken,
   type ModelGatewayAuditEntry,
-  type ModelGatewayRateLimits,
   type ModelTokenAuditUsage,
 } from "../auth/model-tokens";
 import {
@@ -78,7 +77,6 @@ export type PinnedProvider =
 
 export type ModelGatewayOptions = {
   fetcher?: typeof fetch;
-  limits?: ModelGatewayRateLimits;
   now?: () => number;
 };
 
@@ -343,9 +341,9 @@ export async function serveOpenAiModels(
 
   const stub = ctx.exports.AxoAccountDirectory.getByName(parsedToken.accountId);
   const digests = await modelTokenDigests(keys, parsedToken);
-  let verified: { status: "unauthorized" } | { status: "rate_limited"; retryAfterSeconds: number; tokenId: string; prefix: string } | { status: "ok"; tokenId: string; prefix: string; name: string };
+  let verified: { status: "unauthorized" } | { status: "ok"; tokenId: string; prefix: string; name: string };
   try {
-    const raw = await stub.verifyModelToken(digests, startedAt, options.limits);
+    const raw = await stub.verifyModelToken(digests);
     try {
       verified = JSON.parse(JSON.stringify(raw)) as typeof verified;
     } finally {
@@ -367,16 +365,6 @@ export async function serveOpenAiModels(
       type: "authentication_error",
       code: "invalid_api_key",
       headers: { "WWW-Authenticate": 'Bearer realm="axo-cloud"' },
-    });
-  }
-
-  if (verified.status === "rate_limited") {
-    return openAiError({
-      status: 429,
-      message: "Rate limit exceeded for this API key.",
-      type: "rate_limit_error",
-      code: "rate_limit_exceeded",
-      headers: { "Retry-After": String(verified.retryAfterSeconds) },
     });
   }
 
@@ -1394,20 +1382,11 @@ export async function serveOpenAiChatCompletions(
   const stub = ctx.exports.AxoAccountDirectory.getByName(parsedToken.accountId);
   const digests = await modelTokenDigests(keys, parsedToken);
 
-  let lease:
-    | { status: "unauthorized" }
-    | { status: "rate_limited"; retryAfterSeconds: number; tokenId: string; prefix: string }
-    | { status: "concurrency_limited"; tokenId: string; prefix: string }
-    | { status: "ok"; tokenId: string; prefix: string; name: string };
+  let verified: { status: "unauthorized" } | { status: "ok"; tokenId: string; prefix: string; name: string };
   try {
-    const raw = await stub.acquireModelGatewayLease({
-      digests,
-      requestId,
-      now: startedAt,
-      ...(options.limits ? { limits: options.limits } : {}),
-    });
+    const raw = await stub.verifyModelToken(digests);
     try {
-      lease = JSON.parse(JSON.stringify(raw)) as typeof lease;
+      verified = JSON.parse(JSON.stringify(raw)) as typeof verified;
     } finally {
       (raw as Partial<Disposable>)[Symbol.dispose]?.();
     }
@@ -1420,7 +1399,7 @@ export async function serveOpenAiChatCompletions(
     });
   }
 
-  if (lease.status === "unauthorized") {
+  if (verified.status === "unauthorized") {
     return openAiError({
       status: 401,
       message: "Invalid or revoked API key.",
@@ -1429,34 +1408,16 @@ export async function serveOpenAiChatCompletions(
       headers: { "WWW-Authenticate": 'Bearer realm="axo-cloud"' },
     });
   }
-  if (lease.status === "rate_limited") {
-    return openAiError({
-      status: 429,
-      message: "Rate limit exceeded for this API key.",
-      type: "rate_limit_error",
-      code: "rate_limit_exceeded",
-      headers: { "Retry-After": String(lease.retryAfterSeconds) },
-    });
-  }
-  if (lease.status === "concurrency_limited") {
-    return openAiError({
-      status: 429,
-      message: "Too many concurrent requests for this API key.",
-      type: "rate_limit_error",
-      code: "concurrency_limit_exceeded",
-      headers: { "Retry-After": "1" },
-    });
-  }
 
-  let leaseReleased = false;
-  const finishLease = async (audit: Omit<ModelGatewayAuditEntry, "requestId" | "operation" | "tokenId" | "tokenPrefix" | "startedAt" | "finishedAt">) => {
-    if (leaseReleased) return;
-    leaseReleased = true;
-    await stub.releaseModelGatewayLease(requestId, {
+  let auditRecorded = false;
+  const finishRequest = async (audit: Omit<ModelGatewayAuditEntry, "requestId" | "operation" | "tokenId" | "tokenPrefix" | "startedAt" | "finishedAt">) => {
+    if (auditRecorded) return;
+    auditRecorded = true;
+    await stub.recordModelGatewayAudit({
       requestId,
       operation: "chat_completions",
-      tokenId: lease.tokenId,
-      tokenPrefix: lease.prefix,
+      tokenId: verified.tokenId,
+      tokenPrefix: verified.prefix,
       startedAt,
       finishedAt: now(),
       ...audit,
@@ -1557,7 +1518,7 @@ export async function serveOpenAiChatCompletions(
           model: message.model,
         });
         const responsePayload = buildCompletionResponse(completionId, createdSec, resolvedModelStr, message);
-        await finishLease({
+        await finishRequest({
           requestedModel: parsed.model,
           resolvedProvider: message.provider,
           resolvedModel: message.model,
@@ -1772,7 +1733,7 @@ export async function serveOpenAiChatCompletions(
         writeFrame("[DONE]");
         closeStream();
 
-        await finishLease({
+        await finishRequest({
           requestedModel: parsed.model,
           resolvedProvider: message.provider,
           resolvedModel: message.model,
@@ -1795,7 +1756,7 @@ export async function serveOpenAiChatCompletions(
             writeFrame("[DONE]");
           }
           closeStream();
-          await finishLease({
+          await finishRequest({
             requestedModel: parsed.model,
             resolvedProvider: activeResolvedProvider,
             resolvedModel: activeResolvedModel,
@@ -1818,7 +1779,7 @@ export async function serveOpenAiChatCompletions(
                 };
           settleStart({ ok: false, error: spec });
           closeStream();
-          await finishLease({
+          await finishRequest({
             requestedModel: parsed.model,
             resolvedProvider: activeResolvedProvider,
             resolvedModel: activeResolvedModel,
@@ -1862,7 +1823,7 @@ export async function serveOpenAiChatCompletions(
             type: "service_unavailable_error",
             code: "service_unavailable",
           };
-    await finishLease({
+    await finishRequest({
       ...(requestedModel !== undefined ? { requestedModel } : {}),
       ...(streamFlag !== undefined ? { stream: streamFlag } : {}),
       httpStatus: spec.status,

@@ -54,8 +54,6 @@ import {
   createModelTokenTables,
   ModelTokenStore,
   type ModelGatewayAuditEntry,
-  type ModelGatewayLeaseOutcome,
-  type ModelGatewayRateLimits,
   type ModelTokenCreateOutcome,
   type ModelTokenVerifyOutcome,
 } from "./model-tokens";
@@ -962,34 +960,16 @@ export class AxoAccountManager extends DurableObject<Env> {
     return this.modelTokens.revoke(id, now);
   }
 
-  verifyModelToken(
-    digests: string[],
-    now = Date.now(),
-    limits?: ModelGatewayRateLimits,
-  ): ModelTokenVerifyOutcome {
+  verifyModelToken(digests: string[]): ModelTokenVerifyOutcome {
     if (!this.accountId()) return { status: "unauthorized" };
-    return this.modelTokens.verifyAndConsumeRateLimit(digests, now, limits);
-  }
-
-  acquireModelGatewayLease(input: {
-    digests: string[];
-    requestId: string;
-    now?: number;
-    limits?: ModelGatewayRateLimits;
-  }): ModelGatewayLeaseOutcome {
-    if (!this.accountId()) return { status: "unauthorized" };
-    return this.modelTokens.acquireLease(input.digests, input.requestId, input.now ?? Date.now(), input.limits);
-  }
-
-  async releaseModelGatewayLease(requestId: string, audit?: ModelGatewayAuditEntry): Promise<void> {
-    this.modelTokens.releaseLease(requestId);
-    if (audit) await this.recordModelGatewayAudit(audit);
+    return this.modelTokens.verify(digests);
   }
 
   async recordModelGatewayAudit(audit: ModelGatewayAuditEntry): Promise<void> {
     const accountId = this.accountId();
     const log = this.callLog();
     if (!accountId || !log) return;
+    this.modelTokens.touchLastUsed(audit.tokenId, audit.finishedAt);
     await log.start({
       callId: audit.requestId,
       sessionId: null,
