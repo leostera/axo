@@ -286,7 +286,7 @@ function extractBearerModelToken(request: Request): ReturnType<typeof parseModel
   // Strictly ignore Cookie auth on gateway endpoints; only Authorization: Bearer <model token>.
   const header = request.headers.get("Authorization");
   if (!header) return null;
-  const match = /^Bearer (\S+)$/.exec(header.trim());
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
   if (!match) return null;
   return parseModelToken(match[1]!);
 }
@@ -965,18 +965,39 @@ function resolveGatewayTargets(
     }
 
     let bareModel = requestedModel;
+    let accountId = pinned.accountId;
     if (pinned.provider === "cloudflare") {
       const lowerModel = requestedModel.toLowerCase();
-      if (lowerModel.startsWith("cloudflare/")) {
-        bareModel = requestedModel.slice("cloudflare/".length);
-      } else if (lowerModel.startsWith("cloudflare-ai-gateway/")) {
-        bareModel = requestedModel.slice("cloudflare-ai-gateway/".length);
-      } else if (pinned.accountId && lowerModel.startsWith(`cloudflare:${pinned.accountId}/`)) {
-        bareModel = requestedModel.slice(`cloudflare:${pinned.accountId}/`.length);
-      } else if (
+      const aliases = ["cloudflare", "cloudflare-ai-gateway"] as const;
+      let stripped = false;
+      for (const alias of aliases) {
+        if (lowerModel.startsWith(`${alias}/`)) {
+          bareModel = requestedModel.slice(alias.length + 1);
+          stripped = true;
+          break;
+        }
+        const match = new RegExp(`^${alias}:([0-9a-f-]{36})/`, "i").exec(requestedModel);
+        if (match) {
+          const prefixAccountId = match[1]!.toLowerCase();
+          const allowed = accountId ? accountId === prefixAccountId : connected.some((a) => a.accountId === prefixAccountId);
+          if (!allowed) {
+            throw new GatewayHttpError({
+              status: 400,
+              message: "Model provider prefix does not match pinned provider cloudflare.",
+              type: "invalid_request_error",
+              code: "provider_mismatch",
+            });
+          }
+          accountId = prefixAccountId;
+          bareModel = requestedModel.slice(match[0].length);
+          stripped = true;
+          break;
+        }
+      }
+      if (!stripped && (
         lowerModel.startsWith("axo-auto/") ||
-        /^(?:anthropic|openai|xai|google|cloudflare|cloudflare-ai-gateway):[0-9a-f-]{36}\//i.test(requestedModel)
-      ) {
+        /^(?:anthropic|openai|xai|google):[0-9a-f-]{36}\//i.test(requestedModel)
+      )) {
         throw new GatewayHttpError({
           status: 400,
           message: "Model provider prefix does not match pinned provider cloudflare.",
@@ -985,19 +1006,33 @@ function resolveGatewayTargets(
         });
       }
     } else {
+      const lowerModel = requestedModel.toLowerCase();
       const ownPrefix = `${pinned.provider}/`;
-      const ownAccountPrefix = pinned.accountId ? `${pinned.provider}:${pinned.accountId}/` : null;
-      if (requestedModel.toLowerCase().startsWith(ownPrefix)) {
+      if (lowerModel.startsWith(ownPrefix)) {
         bareModel = requestedModel.slice(ownPrefix.length);
-      } else if (ownAccountPrefix && requestedModel.toLowerCase().startsWith(ownAccountPrefix)) {
-        bareModel = requestedModel.slice(ownAccountPrefix.length);
-      } else if (hasKnownProviderPrefix(requestedModel)) {
-        throw new GatewayHttpError({
-          status: 400,
-          message: `Model provider prefix does not match pinned provider ${pinned.provider}.`,
-          type: "invalid_request_error",
-          code: "provider_mismatch",
-        });
+      } else {
+        const match = new RegExp(`^${pinned.provider}:([0-9a-f-]{36})/`, "i").exec(requestedModel);
+        if (match) {
+          const prefixAccountId = match[1]!.toLowerCase();
+          const allowed = accountId ? accountId === prefixAccountId : connected.some((a) => a.accountId === prefixAccountId);
+          if (!allowed) {
+            throw new GatewayHttpError({
+              status: 400,
+              message: `Model provider prefix does not match pinned provider ${pinned.provider}.`,
+              type: "invalid_request_error",
+              code: "provider_mismatch",
+            });
+          }
+          accountId = prefixAccountId;
+          bareModel = requestedModel.slice(match[0].length);
+        } else if (hasKnownProviderPrefix(requestedModel)) {
+          throw new GatewayHttpError({
+            status: 400,
+            message: `Model provider prefix does not match pinned provider ${pinned.provider}.`,
+            type: "invalid_request_error",
+            code: "provider_mismatch",
+          });
+        }
       }
     }
 
@@ -1010,9 +1045,9 @@ function resolveGatewayTargets(
       });
     }
 
-    const selector = pinned.accountId ? `${pinned.provider}:${pinned.accountId}` : pinned.provider;
+    const selector = accountId ? `${pinned.provider}:${accountId}` : pinned.provider;
     let target = selectedTarget(snapshot, { provider: selector, id: bareModel }, explicitThinking);
-    if (!target && !pinned.accountId && connected.length > 1) {
+    if (!target && !accountId && connected.length > 1) {
       const matching = connected.filter((account) => account.models.some((m) => m.id === bareModel));
       if (matching.length === 1) {
         target = selectedTarget(

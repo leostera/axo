@@ -45,10 +45,11 @@ export async function serveModelTokens(
   if (!keys) return json({ error: "Model tokens are unavailable" }, 503);
 
   const rawBody = await readBoundedJson(request, MAX_MODEL_TOKEN_BODY_BYTES);
-  if (rawBody === "too_large") return json({ error: "Request body too large" }, 413);
-  if (rawBody === "invalid") return json({ error: "Invalid request body" }, 400);
+  if (!rawBody.ok) {
+    return json({ error: rawBody.reason === "too_large" ? "Request body too large" : "Invalid request body" }, rawBody.reason === "too_large" ? 413 : 400);
+  }
 
-  const parsed = createModelTokenRequestSchema.safeParse(rawBody);
+  const parsed = createModelTokenRequestSchema.safeParse(rawBody.value);
   if (!parsed.success) return json({ error: "Invalid token name" }, 400);
 
   const token = newModelToken(caller.accountId);
@@ -113,9 +114,13 @@ export async function revokeModelToken(
   }
 }
 
-async function readBoundedJson(request: Request, maxBytes: number): Promise<unknown | "too_large" | "invalid"> {
+type BoundedJsonResult =
+  | { ok: true; value: unknown }
+  | { ok: false; reason: "too_large" | "invalid" };
+
+async function readBoundedJson(request: Request, maxBytes: number): Promise<BoundedJsonResult> {
   const reader = request.body?.getReader();
-  if (!reader) return "invalid";
+  if (!reader) return { ok: false, reason: "invalid" };
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -125,7 +130,7 @@ async function readBoundedJson(request: Request, maxBytes: number): Promise<unkn
       size += next.value.byteLength;
       if (size > maxBytes) {
         await reader.cancel();
-        return "too_large";
+        return { ok: false, reason: "too_large" };
       }
       chunks.push(next.value);
     }
@@ -135,9 +140,9 @@ async function readBoundedJson(request: Request, maxBytes: number): Promise<unkn
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+    return { ok: true, value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown };
   } catch {
-    return "invalid";
+    return { ok: false, reason: "invalid" };
   } finally {
     reader.releaseLock();
   }

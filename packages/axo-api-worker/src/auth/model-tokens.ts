@@ -142,6 +142,8 @@ type ModelTokenRow = {
   revoked_at: number | null;
 };
 
+type ModelTokenListRow = Omit<ModelTokenRow, "digest" | "revoked_at">;
+
 export function createModelTokenTables(sql: SqlStorage): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS model_tokens (
     id TEXT PRIMARY KEY,
@@ -206,8 +208,8 @@ export class ModelTokenStore {
   }
 
   list(): ModelTokenMetadata[] {
-    const rows = this.sql.exec<ModelTokenRow>(
-      "SELECT id, name, prefix, digest, created_at, last_used_at, revoked_at FROM model_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC, id ASC",
+    const rows = this.sql.exec<ModelTokenListRow>(
+      "SELECT id, name, prefix, created_at, last_used_at FROM model_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC, id ASC",
     ).toArray();
     return rows.map((row) => ({
       id: row.id,

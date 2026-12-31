@@ -124,6 +124,14 @@ test("model token CRUD, owner-only enforcement, CORS preflight, and isolation", 
     assert.ok(created.token.startsWith(created.prefix));
     assert.equal(created.name, "Mac Studio Pi");
 
+    // A JSON string body "too_large" is invalid schema (400), never mistaken for the size sentinel
+    const stringBody = await fetch(new URL("api/v1/account/model-tokens", h.url), {
+      method: "POST",
+      headers: { ...alice.headers, "Content-Type": "application/json" },
+      body: JSON.stringify("too_large"),
+    });
+    assert.equal(stringBody.status, 400);
+
     // List returns metadata only — never the raw token or secret
     const listedRes = await fetch(new URL("api/v1/account/model-tokens", h.url), { headers: alice.headers });
     assert.equal(listedRes.status, 200);
@@ -228,11 +236,15 @@ test("inference auth rejects cookies, session tokens, revoked tokens, and unknow
       assert.equal(body.error.code, "not_found");
     }
 
-    // Valid token works
+    // Valid token works (and Bearer scheme is case-insensitive per RFC 7235)
     const ok = await fetch(new URL("inference/v1/models", h.url), {
       headers: { Authorization: `Bearer ${modelToken.token}` },
     });
     assert.equal(ok.status, 200);
+    const lowerScheme = await fetch(new URL("inference/v1/models", h.url), {
+      headers: { Authorization: `bearer ${modelToken.token}` },
+    });
+    assert.equal(lowerScheme.status, 200);
 
     // Revoke immediately invalidates token
     const rev = await fetch(new URL(`api/v1/account/model-tokens/${modelToken.id}`, h.url), {
@@ -444,6 +456,10 @@ test("POST chat/completions supports streaming deltas, reasoning_content, tool_c
       cloudflareAccountId: cfAccountId,
       cloudflareGatewayId: "gw1",
     });
+    const cfSnapshot = await (await fetch(new URL("api/v1/account/providers", h.url), { headers: account.headers })).json() as {
+      providers: Array<{ id: string; accounts: Array<{ accountId: string }> }>;
+    };
+    const cfProviderAccountId = cfSnapshot.providers.find((p) => p.id === "cloudflare")!.accounts[0]!.accountId;
 
     const token = await createToken(h, account.headers, "Pi Completions");
     const auth = { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" };
@@ -578,7 +594,12 @@ test("POST chat/completions supports streaming deltas, reasoning_content, tool_c
     assert.equal(contents.at(-1)!.parts[0]!.functionResponse?.name, "get_weather");
 
     // 4. Cloudflare AI Gateway pinned alias accepts bare nested model id AND prefixed cloudflare/ id
-    for (const model of ["workers-ai/@cf/openai/gpt-oss-120b", "cloudflare/workers-ai/@cf/openai/gpt-oss-120b"]) {
+    for (const model of [
+      "workers-ai/@cf/openai/gpt-oss-120b",
+      "cloudflare/workers-ai/@cf/openai/gpt-oss-120b",
+      `cloudflare-ai-gateway:${cfProviderAccountId}/workers-ai/@cf/openai/gpt-oss-120b`,
+      `cloudflare:${cfProviderAccountId}/workers-ai/@cf/openai/gpt-oss-120b`,
+    ]) {
       const cfRes = await fetch(new URL("inference/providers/cloudflare-ai-gateway/v1/chat/completions", h.url), {
         method: "POST",
         headers: auth,

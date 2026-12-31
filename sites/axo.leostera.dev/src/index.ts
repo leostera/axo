@@ -101,7 +101,7 @@ export default {
     if (pathname.startsWith("/api/public-widgets/") || /^\/api\/public-sessions\/[^/]+\/(?:widgets|images|videos)\//.test(pathname))
       return await api.fetch(request, env, executionContext);
     if (pathname.startsWith("/api/public-sessions/")) {
-      return await publicSessionSnapshot(request, env) ?? new Response("Not found", { status: 404 });
+      return await publicSessionSnapshot(request, env) ?? apiNotFound();
     }
     if (pathname === "/api/health" || pathname === AUTH_PATH || pathname.startsWith(`${AUTH_PATH}/`) ||
         pathname.startsWith("/api/v1/account/") ||
