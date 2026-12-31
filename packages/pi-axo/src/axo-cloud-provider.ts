@@ -508,6 +508,11 @@ export function createAxoCloudProviderConfig(options: AxoCloudProviderOptions = 
 
       const token = resolveBearerToken(context, environment);
       if (token === null) {
+        if (context.force) {
+          throw new Error(
+            "Axo Cloud model token is not configured; set AXO_CLOUD_MODEL_TOKEN or run `axo models token create --name <host>`",
+          );
+        }
         return fallback;
       }
 

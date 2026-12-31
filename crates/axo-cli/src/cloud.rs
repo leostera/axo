@@ -201,17 +201,15 @@ fn parse_api_origin(raw: &str) -> Result<String, Failure> {
 }
 
 fn api_origin(leaf: &ArgMatches) -> Result<String, Failure> {
-    let raw = if let Some(raw) = leaf.get_one::<String>("api-url") {
-        raw.clone()
-    } else if let Ok(raw) = std::env::var("AXO_RELAY_URL") {
-        raw
-    } else {
-        DEFAULT_API_ORIGIN.to_owned()
-    };
-    if raw.trim().is_empty() {
-        return parse_api_origin(DEFAULT_API_ORIGIN);
+    if let Some(raw) = leaf.get_one::<String>("api-url") {
+        return parse_api_origin(raw);
     }
-    parse_api_origin(raw.trim())
+    if let Ok(raw) = std::env::var("AXO_RELAY_URL") {
+        if !raw.trim().is_empty() {
+            return parse_api_origin(raw.trim());
+        }
+    }
+    parse_api_origin(DEFAULT_API_ORIGIN)
 }
 
 fn parse_gateway_url(raw: &str) -> Result<String, Failure> {
@@ -261,6 +259,11 @@ fn gateway_url(
         && !raw.trim().is_empty()
     {
         return parse_gateway_url(&raw);
+    }
+    if let Ok(raw) = std::env::var("AXO_RELAY_URL")
+        && !raw.trim().is_empty()
+    {
+        return parse_gateway_url(&format!("{origin}/inference/v1"));
     }
     if prefer_stored
         && let Some(agent_dir) = agent_dir
@@ -645,8 +648,8 @@ pub(crate) fn clear_pi_default_provider(agent_dir: &Path) -> Result<PathBuf, Fai
     let mut settings = read_json_object(&path, "settings.json")?;
     if settings.get("defaultProvider").and_then(Value::as_str) == Some(AXO_CLOUD_PROVIDER) {
         settings.remove("defaultProvider");
-    }
-    if settings.get("defaultModel").and_then(Value::as_str) == Some(AXO_CLOUD_MODEL) {
+        settings.remove("defaultModel");
+    } else if settings.get("defaultModel").and_then(Value::as_str) == Some(AXO_CLOUD_MODEL) {
         settings.remove("defaultModel");
     }
     write_json(&path, &Value::Object(settings), false, 0o644)?;
@@ -821,8 +824,13 @@ fn read_token_file(path: &str) -> Result<String, Failure> {
         if !metadata.is_file() {
             return Err(Failure::input("token file must be a regular file"));
         }
-        fs::read(path)
-            .map_err(|error| Failure::input(format!("cannot read token file: {error}")))?
+        let file = fs::File::open(path)
+            .map_err(|error| Failure::input(format!("cannot read token file: {error}")))?;
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|error| Failure::input(format!("cannot read token file: {error}")))?;
+        bytes
     };
     if bytes.len() > 4096 {
         return Err(Failure::input("token file is too large"));
@@ -852,7 +860,14 @@ async fn token_create(matches: &ArgMatches, leaf: &ArgMatches) -> Result<(), Fai
     // Validate local configuration before minting a live token, so an invalid path or
     // malformed auth.json/models.json cannot leave an orphaned secret on the account.
     let _ = read_json_object(&auth_path(&agent_dir), "auth.json")?;
-    let _ = read_json_object(&models_path(&agent_dir), "models.json")?;
+    let models_object = read_json_object(&models_path(&agent_dir), "models.json")?;
+    if let Some(providers) = models_object.get("providers")
+        && !providers.is_object()
+    {
+        return Err(Failure::input(
+            "models.json providers must be a JSON object; not modified",
+        ));
+    }
     fs::create_dir_all(&agent_dir)
         .map_err(|error| Failure::input(format!("cannot create {}: {error}", agent_dir.display())))?;
     let mut provider_ids = vec![AXO_CLOUD_PROVIDER.to_owned()];
@@ -1013,9 +1028,10 @@ async fn verify_gateway_token(base_url: &str, token: &str) -> Result<usize, Fail
         });
     }
     if status != 200 {
+        let message = redact(&api_error_message(status, &body), &[token]);
         return Err(Failure {
-            code: 4,
-            message: redact(&api_error_message(status, &body), &[token]),
+            code: if status >= 500 { 3 } else { 4 },
+            message,
         });
     }
     let count = body
@@ -1089,6 +1105,9 @@ async fn provider_use(matches: &ArgMatches, leaf: &ArgMatches, socket: &Path) ->
     let token = validate_model_token(&token)?;
 
     // Validate the token before changing any configuration when the gateway is reachable.
+    let _ = read_json_object(&auth_path(&agent_dir), "auth.json")?;
+    let _ = read_json_object(&models_path(&agent_dir), "models.json")?;
+    let _ = read_json_object(&settings_path(&agent_dir), "settings.json")?;
     let mut verified_models: Option<usize> = None;
     let mut verify_warning: Option<String> = None;
     match verify_gateway_token(&base_url, &token).await {
@@ -1299,6 +1318,8 @@ mod tests {
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(parsed["defaultProvider"], "axo-cloud");
         assert_eq!(parsed["defaultModel"], "axo-auto/automodel");
+        // A non-automodel model selected while on axo-cloud is cleared with the provider.
+        write_pi_default_provider(&dir, AXO_CLOUD_PROVIDER, "anthropic/claude-sonnet-4-6").unwrap();
         clear_pi_default_provider(&dir).unwrap();
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert!(parsed.get("defaultProvider").is_none());
@@ -1480,7 +1501,7 @@ mod tests {
         let failure = runtime
             .block_on(verify_gateway_token(&format!("{origin}/inference/v1"), SAMPLE_TOKEN))
             .unwrap_err();
-        assert_eq!(failure.code, 4);
+        assert_eq!(failure.code, 3);
         assert!(!failure.message.contains(SAMPLE_TOKEN), "{}", failure.message);
         assert!(failure.message.contains("[redacted]"));
     }
@@ -1563,6 +1584,12 @@ mod tests {
             gateway_url(leaf, "https://axo.leostera.dev", Some(&dir), true).unwrap(),
             "https://staging.example/inference/v1",
             "status should reflect the stored models.json gateway URL"
+        );
+        unsafe { std::env::set_var("AXO_RELAY_URL", "http://127.0.0.1:8787"); }
+        assert_eq!(
+            gateway_url(leaf, "http://127.0.0.1:8787", Some(&dir), true).unwrap(),
+            "http://127.0.0.1:8787/inference/v1",
+            "AXO_RELAY_URL must beat a stored models.json URL, matching pi-axo precedence"
         );
         for (name, value) in saved {
             unsafe {

@@ -288,6 +288,26 @@ test("refreshModels restores cache offline, respects cache TTL, refreshes on for
   );
 });
 
+test("forced refresh without a configured model token reports a clear error", async () => {
+  const config = createAxoCloudProviderConfig({
+    baseUrl: "http://127.0.0.1:8787/inference/v1",
+    environment: {},
+  });
+  const context: RefreshModelsContext = {
+    credential: undefined,
+    stored: undefined,
+    publish: async () => true,
+    allowNetwork: true,
+    force: true,
+    signal: new AbortController().signal,
+    baseUrl: "http://127.0.0.1:8787/inference/v1",
+  };
+  await assert.rejects(
+    () => config.refreshModels!(context),
+    /model token is not configured/i,
+  );
+});
+
 test("cache is invalidated by baseUrl change or a backward clock jump", async () => {
   let currentTime = 5_000_000;
   let fetchCalls = 0;
