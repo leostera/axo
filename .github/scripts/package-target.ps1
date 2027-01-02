@@ -63,9 +63,23 @@ $zip = Join-Path $out "axo-$Target.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path 'dist/Axo-Windows/*' -DestinationPath $zip -Force
 
+# The installer bundles Pi with a pinned Bun, which GitHub runners do not preinstall.
+$bunVersion = '1.4.5'
+$bunSha256 = '815ab45ec7f549abf87e6869584b506eab088e24225683957b7e150b47d6de30'
+$bunRoot = Join-Path $root "target/release-ci/bun-$bunVersion"
+$bunExe = Join-Path $bunRoot 'bun-windows-x64/bun.exe'
+if (Test-Path -LiteralPath $bunRoot) { Remove-Item -LiteralPath $bunRoot -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $bunRoot | Out-Null
+$bunZip = Join-Path $bunRoot 'bun.zip'
+Invoke-WebRequest -Uri "https://github.com/oven-sh/bun/releases/download/bun-v$bunVersion/bun-windows-x64.zip" `
+    -OutFile $bunZip -MaximumRetryCount 3 -RetryIntervalSec 5
+$actualSha256 = (Get-FileHash -LiteralPath $bunZip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualSha256 -ne $bunSha256) { throw "Bun $bunVersion checksum mismatch: $actualSha256" }
+Expand-Archive -LiteralPath $bunZip -DestinationPath $bunRoot -Force
+
 # Per-user Windows host installer (Inno Setup 6.3+ preinstalled on GitHub runners).
 & (Join-Path $root 'windows/installer/build.ps1') `
-    -PayloadDir $outDir -Version ([string]$buildConfig.version) -Commit $revision
+    -PayloadDir $outDir -Version ([string]$buildConfig.version) -Commit $revision -Bun $bunExe
 if (-not $?) { throw 'The Windows installer build failed.' }
 $installer = Join-Path $root "windows/installer/dist/axo-setup-$($buildConfig.version)-$($revision.Substring(0, 12))-x86_64-pc-windows-gnu.exe"
 if (-not (Test-Path -LiteralPath $installer)) { throw "Windows installer not found: $installer" }
