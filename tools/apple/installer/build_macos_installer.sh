@@ -78,6 +78,9 @@ if [[ -n "$INSTALLER_IDENTITY" && -z "$DMG_IDENTITY" ]] || [[ -z "$INSTALLER_IDE
 fi
 SIGNED=0
 if [[ -n "$INSTALLER_IDENTITY" ]]; then SIGNED=1; fi
+if [[ "$SIGNED" -eq 1 && "$ALLOW_DIRTY" -eq 1 ]]; then
+  die "--allow-dirty is only for unsigned local test builds"
+fi
 TEAM=""
 if [[ "$SIGNED" -eq 1 ]]; then
   TEAM=$(/usr/bin/python3 - "$REPO_ROOT/config.json" <<'PY'
@@ -335,10 +338,10 @@ if [[ "$SIGNED" -eq 1 ]]; then
 fi
 /bin/bash "$REPO_ROOT/tools/apple/installer/verify_macos_installer.sh" "${VERIFY_ARGS[@]}"
 
-/bin/cp "$STAGED_PRODUCT" "$FINAL_PKG"
 CREATED_PKG=1
-/bin/cp "$STAGED_DMG" "$FINAL_DMG"
+/bin/cp "$STAGED_PRODUCT" "$FINAL_PKG"
 CREATED_DMG=1
+/bin/cp "$STAGED_DMG" "$FINAL_DMG"
 PKG_SHA=$(/usr/bin/shasum -a 256 "$FINAL_PKG" | /usr/bin/awk '{print $1}')
 DMG_SHA=$(/usr/bin/shasum -a 256 "$FINAL_DMG" | /usr/bin/awk '{print $1}')
 SUCCESS=1
