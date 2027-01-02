@@ -7,7 +7,7 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/bin" "$root/artifacts"
 commit=0123456789abcdef0123456789abcdef01234567
 cat > "$root/config.json" <<'JSON'
-{"version":"0.71","builds":{"mac":342,"phone":1,"axod":94},"apple":{"team":"TESTTEAM"},"publish":{"bucket":"test-bucket","url":"https://axo.test/cdn/latest.json"}}
+{"version":"0.71","builds":{"mac":342,"phone":1,"axod":94},"apple":{"team":"TESTTEAM"},"windows":{"authenticode_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"publish":{"bucket":"test-bucket","url":"https://axo.test/cdn/latest.json"}}
 JSON
 cat > "$root/current.json" <<'JSON'
 {"version":"0.71","build":342,"axodBuild":94,"commit":"0123456789abcdef0123456789abcdef01234567","artifacts":{"aarch64-apple-darwin":"axo-0.71-0123456789ab-aarch64-apple-darwin.zip"},"integrity":{"aarch64-apple-darwin":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1024}}}
@@ -114,4 +114,40 @@ mkdir -p "$root/swap"; cp "$root/bin/curl-once" "$root/swap/curl"; chmod +x "$ro
 rm -f "$root/uploads" "$root/pointer-count"
 if PATH="$root/swap:$PATH" publish >/dev/null 2>&1; then echo "pointer change must abort" >&2; exit 1; fi
 [[ ! -e "$root/result.json" ]]
+# Windows signed installer support (Authenticode verifier gate; unsigned refused).
+cat > "$root/bin/verify-win" <<'VWIN'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FIXTURE_ROOT/verify-win.log"
+if [[ "${VERIFY_FAIL:-0}" == 1 ]]; then echo "unsigned Windows installer refused" >&2; exit 1; fi
+case "$*" in *--exe*) ;; *) echo "missing --exe" >&2; exit 1 ;; esac
+case "$*" in *--expected-sha256\ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*) ;; *) echo "missing expected signer" >&2; exit 1 ;; esac
+exit 0
+VWIN
+chmod +x "$root/bin/verify-win"
+win_exe="$root/artifacts/axo-setup-0.71-0123456789ab-x86_64-pc-windows-gnu.exe"
+python3 - "$win_exe" <<'PY'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_bytes(b"MZ" + b"\0" * 120 + b"AXOSETU1")
+PY
+win_publish() { bash "$publisher" --target x86_64-pc-windows-gnu --exe "$win_exe" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json --verify "$root/bin/verify-win" "$@"; }
+rm -f "$root/uploads" "$root/result.json"
+if VERIFY_FAIL=1 win_publish >/dev/null 2>&1; then echo "unsigned Windows installer must not publish" >&2; exit 1; fi
+[[ ! -e "$root/uploads" ]]
+win_publish
+expected_win='releases/axo-setup-0.71-0123456789ab-x86_64-pc-windows-gnu.exe
+latest.json'
+[[ "$(<"$root/uploads")" == "$expected_win" ]]
+python3 - "$root/result.json" "$win_exe" <<'PY'
+import hashlib, json, pathlib, sys
+release = json.loads(pathlib.Path(sys.argv[1]).read_text())
+exe = pathlib.Path(sys.argv[2])
+entry = release["installers"]["x86_64-pc-windows-gnu"]["exe"]
+assert entry["filename"] == "axo-setup-0.71-0123456789ab-x86_64-pc-windows-gnu.exe"
+assert entry["size"] == exe.stat().st_size
+assert entry["sha256"] == hashlib.sha256(exe.read_bytes()).hexdigest()
+assert "pkg" in release["installers"]["aarch64-apple-darwin"]
+PY
+grep -q -- '--exe' "$root/verify-win.log"
+# Default Windows verifier refuses unsigned / unverifiable public artifacts.
+if bash "$publisher" --target x86_64-pc-windows-gnu --exe "$win_exe" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "default unsigned Windows verifier must fail closed" >&2; exit 1; fi
 echo 'installer publication gate, ordering, manifest merge, immutability and failure tests pass'

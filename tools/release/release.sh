@@ -21,6 +21,9 @@ release_filename() {
     zip) printf 'axo-%s-%.12s-%s.zip\n' "$version" "$commit" "$target" ;;
     tar.gz) printf 'axo-%s-%.12s-%s.tar.gz\n' "$version" "$commit" "$target" ;;
     pkg|dmg) printf 'axo-%s-%.12s-%s.%s\n' "$version" "$commit" "$target" "$format" ;;
+    exe)
+      [[ "$target" == x86_64-pc-windows-gnu || "$target" == x86_64-pc-windows-msvc ]] || return 1
+      printf 'axo-setup-%s-%.12s-%s.exe\n' "$version" "$commit" "$target" ;;
     *) return 1 ;;
   esac
 }

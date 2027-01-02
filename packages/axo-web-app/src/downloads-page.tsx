@@ -118,7 +118,9 @@ export function DownloadsPage() {
                               ? `Download macOS installer (${ARCH_LABELS[entry.arch] ?? entry.arch}, .pkg)`
                               : entry.format === "dmg"
                                 ? `Download macOS disk image (${ARCH_LABELS[entry.arch] ?? entry.arch}, .dmg)`
-                                : `Download for ${platform.name} (${ARCH_LABELS[entry.arch] ?? entry.arch})`}
+                                : entry.format === "exe"
+                                  ? `Download Windows installer (${ARCH_LABELS[entry.arch] ?? entry.arch}, .exe)`
+                                  : `Download for ${platform.name} (${ARCH_LABELS[entry.arch] ?? entry.arch})`}
                           </a>
                           <div className="downloads-meta">
                             <span>{entry.filename}</span>
@@ -141,6 +143,9 @@ export function DownloadsPage() {
                   ) : null}
                   {platform.id === "linux" && entries.length > 0 ? (
                     <p className="downloads-note">Extract the archive and keep axo, axod, axo-askpass, and AxoPi together.</p>
+                  ) : null}
+                  {platform.id === "windows" && entries.some((entry) => entry.format === "exe") ? (
+                    <p className="downloads-note">The Windows installer is listed only when Authenticode signed.</p>
                   ) : null}
                   {platform.id === "windows" && entries.length > 0 ? (
                     <p className="downloads-note">Extract the archive and run axod.exe; see its bundled README for setup.</p>

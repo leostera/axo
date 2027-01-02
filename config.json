@@ -29,6 +29,9 @@
   "dist": {
     "mac_app": "dist/Axo.app"
   },
+  "windows": {
+    "authenticode_sha256": ""
+  },
   "publish": {
     "bucket": "axo-cdn",
     "url": "https://axo.leostera.dev/cdn/latest.json"

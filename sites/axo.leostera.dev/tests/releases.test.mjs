@@ -253,3 +253,32 @@ test("optional signed installer packages extend latest.json, downloads and check
   assert.equal(dmgResponse.status, 200);
   assert.equal(dmgResponse.headers.get("Content-Type"), "application/x-apple-diskimage");
 });
+
+test("optional Authenticode-signed Windows installer extends latest.json, downloads and checksums", async () => {
+  const exe = "axo-setup-0.71-0123456789ab-x86_64-pc-windows-gnu.exe";
+  const withExe = {
+    ...release,
+    installers: {
+      "x86_64-pc-windows-gnu": {
+        exe: { filename: exe, sha256: "d".repeat(64), size: 5120 },
+      },
+    },
+  };
+  const parsed = parseRelease(withExe);
+  assert.equal(parsed.installers["x86_64-pc-windows-gnu"].exe.filename, exe);
+  for (const change of [
+    { installers: { "x86_64-pc-windows-gnu": { pkg: { filename: exe, sha256: "d".repeat(64), size: 1 } } } },
+    { installers: { "aarch64-apple-darwin": { exe: { filename: exe, sha256: "d".repeat(64), size: 1 } } } },
+    { installers: { "x86_64-pc-windows-gnu": { exe: { filename: exe.replace("axo-setup-", "axo-"), sha256: "d".repeat(64), size: 1 } } } },
+    { installers: { "x86_64-pc-windows-gnu": { exe: { filename: exe, sha256: "D".repeat(64), size: 1 } } } },
+  ]) assert.throws(() => parseRelease({ ...release, ...change }));
+  const store = bucket({ "latest.json": JSON.stringify(withExe), ["releases/" + exe]: "MZ-exe" });
+  const downloads = await (await downloadsResponse(request("latest.json"), store)).json();
+  assert.deepEqual(downloads.downloads.map((entry) => [entry.platform, entry.format]), [["macos", "zip"], ["windows", "exe"]]);
+  assert.equal(await (await checksumsResponse(request("latest.json"), store)).text(),
+    `${digest}  ${arm}\n${"d".repeat(64)}  ${exe}\n`);
+  const response = await releaseArtifactResponse(request(exe), store, exe);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Content-Type"), "application/vnd.microsoft.portable-executable");
+  assert.match(response.headers.get("Cache-Control"), /immutable/);
+});

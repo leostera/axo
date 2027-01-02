@@ -437,6 +437,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
         { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.dmg", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.dmg", format: "dmg", sha256: "e".repeat(64), size: 4096 },
         { platform: "linux", arch: "x86_64", target: "x86_64-unknown-linux-gnu", filename: "axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", url: "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", format: "tar.gz", sha256: "b".repeat(64), size: 2048 },
         { platform: "windows", arch: "x86_64", target: "x86_64-pc-windows-gnu", filename: "axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", url: "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", format: "zip", sha256: "c".repeat(64), size: 4096 },
+        { platform: "windows", arch: "x86_64", target: "x86_64-pc-windows-gnu", filename: "axo-setup-0.133-0123456789ab-x86_64-pc-windows-gnu.exe", url: "/cdn/axo-setup-0.133-0123456789ab-x86_64-pc-windows-gnu.exe", format: "exe", sha256: "f".repeat(64), size: 5120 },
       ],
     };
     await page.route("**/api/downloads", (route) => route.fulfill({
@@ -451,6 +452,8 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await expect(page.getByText("PKG and DMG installers are listed only when signed and notarized."));
     assert.equal(await page.getByRole("link", { name: "Download for Linux (x86_64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz");
     assert.equal(await page.getByRole("link", { name: "Download for Windows (x86_64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip");
+    assert.equal(await page.getByRole("link", { name: "Download Windows installer (x86_64, .exe)" }).getAttribute("href"), "/cdn/axo-setup-0.133-0123456789ab-x86_64-pc-windows-gnu.exe");
+    await expect(page.getByText("The Windows installer is listed only when Authenticode signed."));
     assert.equal(await page.getByRole("link", { name: "Download SHA256SUMS.txt" }).getAttribute("href"), "/cdn/SHA256SUMS.txt");
     // Legacy pointers without integrity never advertise a checksum file that would 404.
     downloadsPayload.downloads = downloadsPayload.downloads.map((entry) => ({ ...entry, sha256: null, size: null }));

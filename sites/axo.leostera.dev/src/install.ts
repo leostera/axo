@@ -72,6 +72,7 @@ async function archiveResponse(request: Request, bucket: R2Bucket, key: string, 
     "Content-Type": filename.endsWith(".zip") ? "application/zip"
       : filename.endsWith(".tar.gz") ? "application/gzip"
       : filename.endsWith(".pkg") ? "application/octet-stream"
+      : filename.endsWith(".exe") ? "application/vnd.microsoft.portable-executable"
       : "application/x-apple-diskimage",
     "Content-Disposition": 'attachment; filename="' + filename + '"',
     "Content-Length": String(object.size), ETag: object.httpEtag,

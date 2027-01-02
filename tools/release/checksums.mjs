@@ -14,7 +14,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const VERSION = /^(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$/;
 const COMMIT = /^[a-f0-9]{40}$/;
 const TARGET = /^[a-z0-9_]+(?:-[a-z0-9]+){2,4}$/;
-const ARTIFACT = /^axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.(?:zip|tar\.gz|pkg|dmg)$/;
+const ARTIFACT = /^(?:axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.(?:zip|tar\.gz|pkg|dmg)|axo-setup-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.exe)$/;
 const MAX_ARTIFACT_BYTES = 512 * 1024 * 1024;
 
 function requireThat(value, message) {
@@ -75,7 +75,7 @@ export function checksumEntries(release) {
       return { target, filename, sha256: integrity.sha256, size: integrity.size };
     });
   for (const [target, formats] of Object.entries(release.installers ?? {})) {
-    for (const format of ["pkg", "dmg"]) {
+    for (const format of ["pkg", "dmg", "exe"]) {
       const installer = formats[format];
       if (installer) entries.push({ target, filename: installer.filename, sha256: installer.sha256, size: installer.size });
     }
@@ -192,14 +192,18 @@ function parseInstallers(value, version, commit) {
   const prefix = `axo-${version}-${commit.slice(0, 12)}-`;
   const installers = Object.create(null);
   for (const [target, formats] of entries) {
-    requireThat(TARGET.test(target) && target.endsWith("apple-darwin")
-      && formats !== null && typeof formats === "object" && !Array.isArray(formats), "invalid release installer target");
+    requireThat(TARGET.test(target) && formats !== null && typeof formats === "object" && !Array.isArray(formats),
+      "invalid release installer target");
     const parsedFormats = {};
     for (const [format, raw] of Object.entries(formats)) {
-      requireThat(format === "pkg" || format === "dmg", "invalid release installer format");
+      const allowed = (format === "pkg" || format === "dmg") ? target.endsWith("apple-darwin")
+        : format === "exe" ? (target === "x86_64-pc-windows-gnu" || target === "x86_64-pc-windows-msvc")
+        : false;
+      requireThat(allowed, "invalid release installer format");
       requireThat(raw !== null && typeof raw === "object" && !Array.isArray(raw), "invalid release installer artifact");
       requireThat(Object.keys(raw).every((key) => ["filename", "sha256", "size"].includes(key)), "invalid release installer artifact");
-      requireThat(raw.filename === `${prefix}${target}.${format}`, "invalid release installer artifact");
+      const expected = format === "exe" ? `axo-setup-${version}-${commit.slice(0, 12)}-${target}.exe` : `${prefix}${target}.${format}`;
+      requireThat(raw.filename === expected, "invalid release installer artifact");
       requireThat(typeof raw.sha256 === "string" && /^[a-f0-9]{64}$/.test(raw.sha256), "invalid release installer artifact");
       requireThat(Number.isSafeInteger(raw.size) && raw.size > 0, "invalid release installer artifact");
       parsedFormats[format] = Object.freeze({ filename: raw.filename, sha256: raw.sha256, size: raw.size });

@@ -63,6 +63,10 @@ test("checksums are sorted by filename in SHA256SUMS.txt format", () => {
     `${"e".repeat(64)}  ${dmg}\n${"d".repeat(64)}  ${pkg}\n${digest}  ${mac}\n${"c".repeat(64)}  ${windows}\n${"b".repeat(64)}  ${linux}\n`);
   assert.throws(() => parseLatestRelease({ ...release, installers: { "x86_64-unknown-linux-gnu": { pkg: { filename: pkg, sha256: "d".repeat(64), size: 1 } } } }));
   assert.throws(() => parseLatestRelease({ ...legacy, installers: release.installers ?? { "aarch64-apple-darwin": { pkg: { filename: "axo-0.134-0123456789ab-aarch64-apple-darwin.pkg", sha256: "d".repeat(64), size: 100 } } } }));
+  const exe = "axo-setup-0.134-0123456789ab-x86_64-pc-windows-gnu.exe";
+  const withExe = parseLatestRelease({ ...release, installers: { "x86_64-pc-windows-gnu": { exe: { filename: exe, sha256: "f".repeat(64), size: 300 } } } });
+  assert.ok(formatChecksums(withExe).includes(`${"f".repeat(64)}  ${exe}\n`));
+  assert.throws(() => parseLatestRelease({ ...release, installers: { "aarch64-apple-darwin": { exe: { filename: exe, sha256: "f".repeat(64), size: 300 } } } }));
 });
 
 test("public verification checks exact CDN bytes and fails closed", async () => {

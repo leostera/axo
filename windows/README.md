@@ -244,10 +244,16 @@ lists every advertised artifact), and is published into the same
 --target x86_64-pc-windows-gnu --file <zip> --commit <full-sha>`.
 
 The per-user installer is built as
-`axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe` (see above). Wiring that `.exe` into
-`latest.json`, the downloads API/page and the release workflows is coordinator follow-up; the
-existing `latest.json` schema only advertises archive artifacts plus signed macOS installers until
-that contract is extended.
+`axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe` (see above). `latest.json` now supports an
+optional `installers.x86_64-pc-windows-gnu.exe` entry with `{filename, sha256, size}` alongside the
+signed macOS `pkg`/`dmg` entries; `/api/downloads`, `/cdn/SHA256SUMS.txt` and `/download` advertise
+it only when present. Publish a signed installer after the ZIP release creates `latest.json` with
+`tools/release/publish_installers.sh --commit <sha> --target x86_64-pc-windows-gnu --exe <exe>`.
+The publisher refuses unsigned artifacts: configure the approved signer certificate SHA-256
+thumbprint in `config.json` as `windows.authenticode_sha256`, and its verifier requires a valid
+Authenticode signature, that signer identity, a timestamp, the `AXOSETU1` launcher payload and PE
+headers (`osslsigncode` on macOS/Linux or `Get-AuthenticodeSignature` on Windows). Unsigned local
+installers are never advertised publicly.
 
 `axod.exe` is a genuine Windows PE32+ Rust host daemon (named-pipe transport, Codex app-server
 adapter, computer use). Cross-building `axod.exe` from macOS uses the stable Rust toolchain's

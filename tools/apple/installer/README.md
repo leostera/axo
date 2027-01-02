@@ -157,10 +157,12 @@ from the app DMG retained as signing-SDK evidence; the existing ZIP publisher
 - `tools/release/release.sh`'s `release_filename` accepts `pkg` and `dmg`
   formats, so publication code derives the immutable target-qualified filenames.
 - `latest.json` keeps the existing `artifacts`/`integrity` ZIP map unchanged and
-  gains an optional `installers` object keyed by Apple target:
-  `{ "<target>": { "pkg": { filename, sha256, size }, "dmg": {...} } }`. Old
-  clients ignore it; the Worker `/api/downloads`, `/cdn/SHA256SUMS.txt`, and
-  `/download` page advertise these entries only when present.
+  gains an optional `installers` object keyed by target:
+  `{ "<target>": { "pkg": { filename, sha256, size }, "dmg": {...}, "exe": {...} } }`.
+  macOS targets carry `pkg`/`dmg`; `x86_64-pc-windows-gnu`/`msvc` carry the
+  Authenticode-signed `axo-setup-...exe`. Old clients ignore it; the Worker
+  `/api/downloads`, `/cdn/SHA256SUMS.txt`, and `/download` page advertise these
+  entries only when present.
 - Publish with `tools/release/publish_installers.sh --commit <sha> --target
   <apple-target> --pkg <pkg> --dmg <dmg>` after the ZIP release created
   `latest.json`. It runs `verify_macos_installer.sh` with
