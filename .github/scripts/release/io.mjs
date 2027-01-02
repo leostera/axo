@@ -169,6 +169,14 @@ export function inspectPayloads(root, manifest) {
         "./usr/bin/axo",
         "./usr/bin/axod",
       ]) requireThat(listing.includes(member), `${name} is missing ${member}`);
+    } else if (name.endsWith(".pkg")) {
+      const bytes = readFileSync(path);
+      requireThat(bytes.length > 1024 && bytes.subarray(0, 4).toString("ascii") === "xar!",
+        `${name} is not a xar product archive`);
+    } else if (name.endsWith(".dmg")) {
+      const bytes = readFileSync(path);
+      requireThat(bytes.length > 4096 && bytes.subarray(bytes.length - 512, bytes.length - 508).toString("ascii") === "koly",
+        `${name} is not a UDIF disk image`);
     } else if (name.endsWith(".zip")) {
       const members = listZip(path);
       requireMembers(name, members, ["axod.exe", "build-manifest.json"]);

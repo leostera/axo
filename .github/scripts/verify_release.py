@@ -162,6 +162,15 @@ def verify_public_release(release_tag, version, sha, manifest, tested, work):
     for name, digest in sorted(sums.items()):
         require(sha256_bytes(public[name]) == digest, f"checksum mismatch: {name}")
     verify_payloads(version, manifest["builds"], sha, public)
+    pkg = work / "axo-aarch64-apple-darwin.pkg"
+    dmg = work / "axo-aarch64-apple-darwin.dmg"
+    verify = subprocess.run([
+        "/bin/bash", "tools/apple/installer/verify_macos_installer.sh",
+        "--pkg", str(pkg), "--dmg", str(dmg),
+        "--expected-version", version, "--expected-build", str(manifest["builds"]["mac"]),
+        "--expected-commit", sha,
+    ], capture_output=True, text=True, timeout=180)
+    require(verify.returncode == 0, f"macOS installer verification failed: {verify.stderr.strip()}")
     print("Public release assets and SHA-256 verified: " + ", ".join(sorted(ARCHIVES)), flush=True)
 
 
@@ -250,6 +259,10 @@ def verify_payloads(version, builds, sha, archives):
     for member in ("Axo.app/Contents/MacOS/Axo", "Axo.app/Contents/Helpers/axod",
                    "Axo.app/Contents/Helpers/axo", "Axo.app/Contents/Helpers/axo-askpass"):
         check_macho(app[member], "darwin-arm64")
+    require(archives["axo-aarch64-apple-darwin.pkg"][:4] == b"xar!",
+            "macOS installer pkg is not a xar product archive")
+    require(archives["axo-aarch64-apple-darwin.dmg"][-512:-508] == b"koly",
+            "macOS installer dmg is not a UDIF disk image")
 
     for name, platform_name in (
         ("axo-aarch64-apple-darwin.tar.gz", "darwin-arm64"),

@@ -29,7 +29,7 @@ scripts (`tools/apple/build_mac_app.sh`, `linux/build_runtime.sh`,
 
 | Target | Archives |
 | --- | --- |
-| `aarch64-apple-darwin` | `axo-aarch64-apple-darwin.app.zip` (ad-hoc signed, not notarized), `axo-aarch64-apple-darwin.tar.gz` (unsigned `axod`/`axo`/`axo-askpass`/`AxoPi`) |
+| `aarch64-apple-darwin` | `axo-aarch64-apple-darwin.app.zip` (ad-hoc signed, not notarized), `axo-aarch64-apple-darwin.pkg` + `axo-aarch64-apple-darwin.dmg` (unsigned installer, not signed/notarized), `axo-aarch64-apple-darwin.tar.gz` (unsigned `axod`/`axo`/`axo-askpass`/`AxoPi`) |
 | `x86_64-apple-darwin` | `axo-x86_64-apple-darwin.tar.gz` |
 | `x86_64-unknown-linux-gnu` | `axo-x86_64-unknown-linux-gnu.tar.gz`, `axo-x86_64-unknown-linux-gnu.deb` (candidate, not release-eligible) |
 | `aarch64-unknown-linux-gnu` | `axo-aarch64-unknown-linux-gnu.tar.gz` |
@@ -37,7 +37,10 @@ scripts (`tools/apple/build_mac_app.sh`, `linux/build_runtime.sh`,
 
 `SHA256SUMS.txt` and the release manifest are frozen in `stage`; GitHub Release
 assets are exactly the archives above plus `SHA256SUMS.txt`. The manifest stays
-in Actions artifacts.
+in Actions artifacts. macOS pkg/dmg are built unsigned/adhoc in CI via
+`tools/apple/installer/build_macos_installer.sh`; signing, notarization and
+stapling remain a human gate. The `@leostera/atxf` workspace package is built
+before JS/typecheck/Worker steps and tested with Bun in `gates-atxf`.
 
 ## Safety boundaries
 

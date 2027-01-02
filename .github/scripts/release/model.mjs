@@ -8,7 +8,12 @@ export const ARCHIVE_DIR = `${OUTPUT}/archives`;
 // Every release archive is built from one canonical script per platform and is
 // named by target triple, mirroring spock's release matrix naming.
 export const TARGETS = {
-  "aarch64-apple-darwin": ["axo-aarch64-apple-darwin.app.zip", "axo-aarch64-apple-darwin.tar.gz"],
+  "aarch64-apple-darwin": [
+    "axo-aarch64-apple-darwin.app.zip",
+    "axo-aarch64-apple-darwin.pkg",
+    "axo-aarch64-apple-darwin.dmg",
+    "axo-aarch64-apple-darwin.tar.gz",
+  ],
   "x86_64-apple-darwin": ["axo-x86_64-apple-darwin.tar.gz"],
   "x86_64-unknown-linux-gnu": ["axo-x86_64-unknown-linux-gnu.tar.gz", "axo-x86_64-unknown-linux-gnu.deb"],
   "aarch64-unknown-linux-gnu": ["axo-aarch64-unknown-linux-gnu.tar.gz"],
@@ -19,6 +24,8 @@ export const ARCHIVE_NAMES = [...ARCHIVES, "SHA256SUMS.txt"];
 
 export const SIGNING = {
   "axo-aarch64-apple-darwin.app.zip": "ad-hoc (not notarized)",
+  "axo-aarch64-apple-darwin.pkg": "unsigned installer package (not signed/notarized)",
+  "axo-aarch64-apple-darwin.dmg": "unsigned installer disk image (not signed/notarized)",
   "axo-aarch64-apple-darwin.tar.gz": "unsigned",
   "axo-x86_64-apple-darwin.tar.gz": "unsigned",
   "axo-x86_64-unknown-linux-gnu.tar.gz": "unsigned",
@@ -80,6 +87,9 @@ export function workspaceCrates(root) {
     const toml = readFileSync(join(root, "crates", entry.name, "Cargo.toml"), "utf8");
     const name = toml.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
     requireThat(typeof name === "string" && name.length > 0, `missing crate name: crates/${entry.name}`);
+    // Independently versioned imported crates (e.g. atxf) keep their own version.
+    if (!/^\s*version\s*=\s*\{\s*workspace\s*=\s*true\s*\}/m.test(toml) &&
+        !/^\s*version\.workspace\s*=\s*true/m.test(toml)) continue;
     names.push(name);
   }
   return names;

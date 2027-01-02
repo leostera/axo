@@ -27,7 +27,7 @@ test("source SHAs are full lowercase hashes", () => {
 });
 
 test("release inventory matches the native target matrix", () => {
-  assert.equal(ARCHIVES.length, 7);
+  assert.equal(ARCHIVES.length, 9);
   assert.deepEqual([...ARCHIVE_NAMES].sort(), [...ARCHIVES, "SHA256SUMS.txt"].sort());
   assert.equal(new Set(ARCHIVE_NAMES).size, ARCHIVE_NAMES.length);
 });

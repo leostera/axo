@@ -26,6 +26,11 @@ case "$target" in
   aarch64-apple-darwin)
     ./tools/apple/build_mac_app.sh
     cp dist/Axo.app.zip "$out/axo-aarch64-apple-darwin.app.zip"
+    ./tools/apple/installer/build_macos_installer.sh --app dist/Axo.app
+    version=$(node -p 'require("./config.json").version')
+    short=$(git rev-parse HEAD | cut -c1-12)
+    cp "dist/installer/axo-${version}-${short}-aarch64-apple-darwin.pkg" "$out/axo-aarch64-apple-darwin.pkg"
+    cp "dist/installer/axo-${version}-${short}-aarch64-apple-darwin.dmg" "$out/axo-aarch64-apple-darwin.dmg"
     stage_host axo-aarch64-apple-darwin.tar.gz
     ;;
   x86_64-apple-darwin)
