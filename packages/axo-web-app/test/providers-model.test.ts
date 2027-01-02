@@ -13,7 +13,7 @@ const snapshot: CloudProvidersSnapshot = {
     models: [{ id: "test-model", label: "Test model" }],
     accounts: [accountId, secondAccountId].map((accountId, index) => ({
       accountId, provider: id, label: index ? "Work" : "Personal", connected: id !== "google" && index === 0,
-      authKind: "apiKey", defaultModel: null, generation: 1, createdAt: 1, updatedAt: 1,
+      authKind: "apiKey", defaultModel: null, modelPolicy: { allowed: [], forbidden: [] }, generation: 1, createdAt: 1, updatedAt: 1,
       models: [{ id: "test-model", label: "Test model" }],
     })),
   })), defaultModel: null, defaultSelection: null, fallbackPolicy: { enabled: false, primary: null, fallbacks: [] }, cooldowns: [],
@@ -128,6 +128,8 @@ test("account and routing operations keep account identity and explicit thinking
   const target = { provider: "openai" as const, accountId, model: "test-model", thinking: "off" as const };
   const changes = [
     { op: "rename" as const, provider: "openai" as const, accountId, label: "Work" },
+    { op: "setModelPolicy" as const, provider: "openai" as const, accountId, allowed: ["gpt-5.*"], forbidden: ["gpt-5.4"] },
+    { op: "setModelPolicy" as const, provider: "openai" as const, accountId, allowed: [], forbidden: [] },
     { op: "setAccountDefault" as const, ...target },
     { op: "setAccountDefault" as const, provider: "openai" as const, accountId, model: null },
     { op: "setDefaultSelection" as const, defaultSelection: { mode: "auto" as const } },

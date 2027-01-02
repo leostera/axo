@@ -949,3 +949,231 @@ test("model tokens survive SECRET_KEYS rotation (key 0 -> key 1)", async () => {
     await h.close();
   }
 });
+
+test("provider model policies filter catalogs, reject direct requests, constrain axo-auto fallbacks, and audit rejections", async () => {
+  const anthropicModels = ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"];
+  const openaiModels = ["gpt-5.4", "gpt-4o"];
+  const upstreamCalls: Array<{ provider: string; model: string; status: number }> = [];
+  let anthropicPrimary429 = false;
+
+  const anthropicSse = () => sseResponse([
+    { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 10 } } } },
+    { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+    { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
+    { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } } },
+    { event: "message_stop", data: { type: "message_stop" } },
+  ]);
+  const openaiSse = () => sseResponse([
+    { event: "response.output_item.added", data: { type: "response.output_item.added", output_index: 0, item: { type: "message", content: [] } } },
+    { event: "response.output_text.delta", data: { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "ok" } },
+    { event: "response.completed", data: { type: "response.completed", response: { status: "completed", usage: { input_tokens: 8, output_tokens: 2 } } } },
+  ]);
+
+  const h = await harness({
+    outbound: async (request) => {
+      const url = new URL(request.url);
+      if (url.hostname === "api.anthropic.com" && url.pathname === "/v1/models") {
+        return Response.json({ data: anthropicModels.map((id) => ({ id })) });
+      }
+      if (url.hostname === "api.openai.com" && url.pathname === "/v1/models") {
+        return Response.json({ data: openaiModels.map((id) => ({ id })) });
+      }
+      if (url.hostname === "api.anthropic.com" && url.pathname === "/v1/messages") {
+        const body = await request.json() as { model: string };
+        if (anthropicPrimary429 && body.model === "claude-opus-4-6") {
+          upstreamCalls.push({ provider: "anthropic", model: body.model, status: 429 });
+          return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 });
+        }
+        upstreamCalls.push({ provider: "anthropic", model: body.model, status: 200 });
+        return anthropicSse();
+      }
+      if (url.hostname === "api.openai.com" && url.pathname === "/v1/responses") {
+        const body = await request.json() as { model: string };
+        upstreamCalls.push({ provider: "openai", model: body.model, status: 200 });
+        return openaiSse();
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    const account = await signIn(h, "model-policy-user");
+    const snap1 = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "anthropic", apiKey: "sk-ant-policy" });
+    const snap2 = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "openai", apiKey: "sk-openai-policy" });
+    const providerAccounts = (snap: Record<string, unknown>, id: string) =>
+      (snap.providers as Array<{ id: string; accounts: Array<{ accountId: string }> }>).find((p) => p.id === id)!.accounts;
+    const anthropicAccountId = providerAccounts(snap1, "anthropic")[0]!.accountId;
+    const openaiAccountId = providerAccounts(snap2, "openai")[0]!.accountId;
+    const token = await createToken(h, account.headers, "Policy Token");
+    const auth = { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" };
+
+    const modelIds = async (path: string) => {
+      const res = await fetch(new URL(path, h.url), { headers: { Authorization: `Bearer ${token.token}` } });
+      assert.equal(res.status, 200);
+      return ((await res.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id);
+    };
+
+    // Baseline unrestricted: all connected provider models plus virtual auto.
+    assert.deepEqual((await modelIds("inference/v1/models")).filter((id) => id !== "axo-auto/automodel"), [
+      ...anthropicModels.map((id) => `anthropic/${id}`),
+      ...openaiModels.map((id) => `openai/${id}`),
+    ]);
+    assert.deepEqual(await modelIds("inference/providers/anthropic/v1/models"), anthropicModels);
+
+    // Allowlist + denylist on anthropic: deny wins on claude-opus-4-6, allowlist keeps only claude-sonnet-4-6.
+    await connectProvider(h, account.headers, {
+      op: "setModelPolicy",
+      provider: "anthropic",
+      accountId: anthropicAccountId,
+      allowed: ["claude-opus-*", "claude-sonnet-*"],
+      forbidden: ["claude-opus-4-6"],
+    });
+
+    const filteredAggregate = await modelIds("inference/v1/models");
+    assert.equal(filteredAggregate[0], "axo-auto/automodel");
+    assert.ok(filteredAggregate.includes("anthropic/claude-sonnet-4-6"));
+    assert.equal(filteredAggregate.includes("anthropic/claude-opus-4-6"), false, "deny wins over allow");
+    assert.equal(filteredAggregate.includes("anthropic/claude-haiku-4-5"), false, "non-allowed model omitted");
+    assert.ok(filteredAggregate.includes("openai/gpt-5.4"), "other providers unaffected");
+    assert.deepEqual(await modelIds("inference/providers/anthropic/v1/models"), ["claude-sonnet-4-6"]);
+    assert.deepEqual(await modelIds("inference/providers/openai/v1/models"), openaiModels);
+
+    // Direct aggregate requests to forbidden / non-allowed models are rejected before upstream.
+    const callsBefore = upstreamCalls.length;
+    const forbiddenAgg = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "anthropic/claude-opus-4-6", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(forbiddenAgg.status, 403);
+    const forbiddenAggError = (await forbiddenAgg.json() as { error: { type: string; code: string; message: string } }).error;
+    assert.equal(forbiddenAggError.type, "permission_error");
+    assert.equal(forbiddenAggError.code, "model_not_allowed");
+    assert.match(forbiddenAggError.message, /claude-opus-4-6/);
+    assert.match(forbiddenAggError.message, /anthropic/);
+    assert.match(forbiddenAggError.message, /policy/i);
+
+    const notAllowedAgg = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "anthropic/claude-haiku-4-5", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(notAllowedAgg.status, 403);
+    const notAllowedError = (await notAllowedAgg.json() as { error: { code: string; message: string } }).error;
+    assert.equal(notAllowedError.code, "model_not_allowed");
+    assert.match(notAllowedError.message, /not in the allowed models/);
+
+    const forbiddenPinned = await fetch(new URL("inference/providers/anthropic/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "claude-opus-4-6", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(forbiddenPinned.status, 403);
+    assert.equal((await forbiddenPinned.json() as { error: { code: string } }).error.code, "model_not_allowed");
+    assert.equal(upstreamCalls.length, callsBefore, "policy rejection must never forward to upstream");
+
+    // Audit log records the policy rejection.
+    const auditRes = await fetch(new URL("api/v1/account/activity?service=model_gateway", h.url), { headers: account.headers });
+    const auditRecords = (await auditRes.json() as { records: Array<{ tool: string; outcome: string; error: string | null; input: Record<string, unknown> }> }).records;
+    const rejection = auditRecords.find((r) => r.error === "model_not_allowed" && r.input.model === "anthropic/claude-opus-4-6");
+    assert.ok(rejection, "policy rejection recorded in audit log");
+    assert.equal(rejection.outcome, "error");
+    assert.equal(rejection.input.httpStatus, 403);
+
+    // axo-auto skips a forbidden primary and picks an allowed fallback.
+    await connectProvider(h, account.headers, {
+      op: "setFallbackPolicy",
+      fallbackPolicy: {
+        enabled: true,
+        primary: { provider: "anthropic", accountId: anthropicAccountId, model: "claude-opus-4-6" },
+        fallbacks: [
+          { provider: "anthropic", accountId: anthropicAccountId, model: "claude-sonnet-4-6" },
+          { provider: "openai", accountId: openaiAccountId, model: "gpt-5.4" },
+        ],
+      },
+    });
+    upstreamCalls.length = 0;
+    const autoRes = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(autoRes.status, 200);
+    assert.equal(autoRes.headers.get("X-Axo-Resolved-Model"), "anthropic/claude-sonnet-4-6");
+    assert.deepEqual(upstreamCalls, [{ provider: "anthropic", model: "claude-sonnet-4-6", status: 200 }]);
+
+    // Upstream 429 fallback respects policy: primary allowed, first fallback disallowed, next fallback allowed.
+    await connectProvider(h, account.headers, {
+      op: "setModelPolicy",
+      provider: "anthropic",
+      accountId: anthropicAccountId,
+      allowed: ["claude-opus-4-6"],
+      forbidden: [],
+    });
+    await connectProvider(h, account.headers, {
+      op: "setFallbackPolicy",
+      fallbackPolicy: {
+        enabled: true,
+        primary: { provider: "anthropic", accountId: anthropicAccountId, model: "claude-opus-4-6" },
+        fallbacks: [
+          { provider: "anthropic", accountId: anthropicAccountId, model: "claude-sonnet-4-6" },
+          { provider: "openai", accountId: openaiAccountId, model: "gpt-5.4" },
+        ],
+      },
+    });
+    anthropicPrimary429 = true;
+    upstreamCalls.length = 0;
+    const fallbackRes = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.headers.get("X-Axo-Resolved-Model"), "openai/gpt-5.4");
+    assert.deepEqual(upstreamCalls, [
+      { provider: "anthropic", model: "claude-opus-4-6", status: 429 },
+      { provider: "openai", model: "gpt-5.4", status: 200 },
+    ], "disallowed sonnet fallback is never tried");
+    anthropicPrimary429 = false;
+
+    // All axo-auto targets blocked by policy -> clear 403, no upstream call.
+    await connectProvider(h, account.headers, {
+      op: "setModelPolicy",
+      provider: "anthropic",
+      accountId: anthropicAccountId,
+      allowed: [],
+      forbidden: ["claude-*"],
+    });
+    await connectProvider(h, account.headers, {
+      op: "setModelPolicy",
+      provider: "openai",
+      accountId: openaiAccountId,
+      allowed: [],
+      forbidden: ["gpt-5.4"],
+    });
+    upstreamCalls.length = 0;
+    const blockedAuto = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(blockedAuto.status, 403);
+    const blockedAutoError = (await blockedAuto.json() as { error: { type: string; code: string; message: string } }).error;
+    assert.equal(blockedAutoError.type, "permission_error");
+    assert.equal(blockedAutoError.code, "model_not_allowed");
+    assert.match(blockedAutoError.message, /blocked by provider model policy/i);
+    assert.equal(upstreamCalls.length, 0);
+
+    // Clearing policies restores full catalogs and direct access.
+    await connectProvider(h, account.headers, { op: "setModelPolicy", provider: "anthropic", accountId: anthropicAccountId, allowed: [], forbidden: [] });
+    await connectProvider(h, account.headers, { op: "setModelPolicy", provider: "openai", accountId: openaiAccountId, allowed: [], forbidden: [] });
+    assert.deepEqual((await modelIds("inference/v1/models")).filter((id) => id !== "axo-auto/automodel"), [
+      ...anthropicModels.map((id) => `anthropic/${id}`),
+      ...openaiModels.map((id) => `openai/${id}`),
+    ]);
+    assert.deepEqual(await modelIds("inference/providers/anthropic/v1/models"), anthropicModels);
+  } finally {
+    await h.close();
+  }
+});

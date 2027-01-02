@@ -15,6 +15,93 @@ export type DefaultCloudModel = z.infer<typeof defaultCloudModelSchema>;
 
 const cloudModelIdSchema = defaultCloudModelSchema.shape.model;
 const cloudAccountLabelSchema = z.string().trim().min(1).max(128).regex(/^[^\u0000-\u001f\u007f]+$/);
+
+/** Per-provider-account model allow/deny patterns. Empty lists mean unrestricted. */
+export const CLOUD_MODEL_POLICY_LIMITS = {
+  maxPatternsPerList: 32,
+  maxPatternChars: 128,
+} as const;
+
+export const cloudModelPatternSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(CLOUD_MODEL_POLICY_LIMITS.maxPatternChars)
+  .regex(/^[^\s\u0000-\u001f\u007f]+$/, "Model patterns must not contain whitespace or control characters");
+
+/** Request-side list: trims entries and drops empty strings before strict pattern validation. */
+const cloudModelPatternListInputSchema = z.preprocess(
+  (value) => {
+    if (!Array.isArray(value)) return value;
+    return value
+      .map((entry) => (typeof entry === "string" ? entry.trim() : entry))
+      .filter((entry) => entry !== "");
+  },
+  z.array(cloudModelPatternSchema).max(CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList),
+);
+
+export const cloudModelPolicySchema = z
+  .object({
+    allowed: z.array(cloudModelPatternSchema).max(CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList).default([]),
+    forbidden: z.array(cloudModelPatternSchema).max(CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList).default([]),
+  })
+  .strict();
+export type CloudModelPolicy = z.infer<typeof cloudModelPolicySchema>;
+
+export const EMPTY_CLOUD_MODEL_POLICY: Readonly<CloudModelPolicy> = Object.freeze({ allowed: [], forbidden: [] });
+
+/** Trim, drop invalid/empty entries, preserve order and deduplicate; cap each list. */
+export function normalizeCloudModelPolicy(policy?: Partial<CloudModelPolicy> | null): CloudModelPolicy {
+  const clean = (values: unknown): string[] => {
+    if (!Array.isArray(values)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const value = raw.trim();
+      if (!value || value.length > CLOUD_MODEL_POLICY_LIMITS.maxPatternChars) continue;
+      if (/[\s\u0000-\u001f\u007f]/.test(value) || seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+      if (out.length >= CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList) break;
+    }
+    return out;
+  };
+  return { allowed: clean(policy?.allowed), forbidden: clean(policy?.forbidden) };
+}
+
+const modelGlobCache = new Map<string, RegExp>();
+
+/** `*` matches zero or more characters (including `/` and `:`); `?` matches one character; anchored, case-sensitive. */
+export function cloudModelPatternMatches(pattern: string, modelId: string): boolean {
+  if (pattern === modelId) return true;
+  let regex = modelGlobCache.get(pattern);
+  if (!regex) {
+    let source = "^";
+    for (const char of pattern) {
+      if (char === "*") source += ".*";
+      else if (char === "?") source += ".";
+      else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+    source += "$";
+    regex = new RegExp(source);
+    modelGlobCache.set(pattern, regex);
+  }
+  return regex.test(modelId);
+}
+
+/** Deny wins; an empty allowlist means allow all (except denied). */
+export function cloudModelPolicyReason(policy: CloudModelPolicy | undefined | null, modelId: string): "forbidden" | "not_allowed" | null {
+  const normalized = policy ?? EMPTY_CLOUD_MODEL_POLICY;
+  if (normalized.forbidden.some((pattern) => cloudModelPatternMatches(pattern, modelId))) return "forbidden";
+  if (normalized.allowed.length > 0 && !normalized.allowed.some((pattern) => cloudModelPatternMatches(pattern, modelId))) return "not_allowed";
+  return null;
+}
+
+export function cloudModelPolicyAllows(policy: CloudModelPolicy | undefined | null, modelId: string): boolean {
+  return cloudModelPolicyReason(policy, modelId) === null;
+}
+
 export const cloudAccountDefaultModelSchema = defaultCloudModelSchema.omit({ provider: true });
 export const cloudProviderTargetSchema = defaultCloudModelSchema.extend({ accountId: z.uuid() });
 export type CloudProviderTarget = z.infer<typeof cloudProviderTargetSchema>;
@@ -50,6 +137,7 @@ export const cloudProviderAccountSchema = z.object({
   connected: z.boolean(), authKind: z.enum(["deviceCode", "oauthCode", "apiKey", "appOAuth"]),
   keyHint: z.string().optional(), baseUrl: z.url().optional(),
   defaultModel: cloudAccountDefaultModelSchema.nullable(),
+  modelPolicy: cloudModelPolicySchema.default({ allowed: [], forbidden: [] }),
   generation: z.number().int().nonnegative(), createdAt: z.number().nonnegative(), updatedAt: z.number().nonnegative(),
   models: z.array(z.object({ id: z.string(), label: z.string() }).strict()),
   expiresAt: z.number().optional(),
@@ -116,6 +204,16 @@ export const cloudProviderRequestSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("disconnect"), provider: cloudProviderIdSchema, accountId: z.uuid().optional() }).strict(),
   z.object({ op: z.literal("test"), provider: cloudProviderIdSchema, accountId: z.uuid().optional() }).strict(),
   z.object({ op: z.literal("rename"), provider: cloudProviderIdSchema, accountId: z.uuid(), label: cloudAccountLabelSchema }).strict(),
+  z.object({
+    op: z.literal("setModelPolicy"),
+    provider: cloudProviderIdSchema,
+    accountId: z.uuid().optional(),
+    allowed: cloudModelPatternListInputSchema.optional(),
+    forbidden: cloudModelPatternListInputSchema.optional(),
+    allowedModels: cloudModelPatternListInputSchema.optional(),
+    forbiddenModels: cloudModelPatternListInputSchema.optional(),
+    modelPolicy: cloudModelPolicySchema.optional(),
+  }).strict(),
   z.object({ op: z.literal("setAccountDefault"), provider: cloudProviderIdSchema, accountId: z.uuid(), model: cloudModelIdSchema.nullable(), thinking: cloudThinkingSchema.optional() }).strict(),
   z.object({ op: z.literal("setDefaultSelection"), defaultSelection: cloudDefaultSelectionSchema.nullable() }).strict(),
   z.object({ op: z.literal("setFallbackPolicy"), fallbackPolicy: cloudFallbackPolicySchema }).strict(),

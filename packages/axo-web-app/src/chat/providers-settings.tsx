@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
-import { cloudProviderTargetKey, cloudProviderTargetSchema, type CloudProvider, type CloudProviderAccount, type CloudProviderId, type CloudProviderLogin, type CloudProvidersSnapshot, type CloudProviderTarget } from "@axo/protocol";
+import { cloudModelPolicyAllows, cloudModelPatternSchema, CLOUD_MODEL_POLICY_LIMITS, cloudProviderTargetKey, cloudProviderTargetSchema, type CloudProvider, type CloudProviderAccount, type CloudProviderId, type CloudProviderLogin, type CloudProvidersSnapshot, type CloudProviderTarget } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { ModelSearchList, type ModelSearchOption } from "./model-search.tsx";
 import { CloudProvidersClient, cloudTarget, cloudProviderOrder, cloudThinkingLevels, providerError } from "./providers.ts";
@@ -205,14 +205,56 @@ function authLabel(kind: CloudProviderAccount["authKind"]): string {
   return { apiKey: "API key", deviceCode: "Device sign-in", oauthCode: "OAuth", appOAuth: "ChatGPT App" }[kind];
 }
 
+function parsePolicyList(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of text.split(/[\n,]+/)) {
+    const value = raw.trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
 function AccountRow({ account, cooldowns, client, onSnapshot }: Shared & { account: CloudProviderAccount; cooldowns: CloudProvidersSnapshot["cooldowns"] }) {
   const { busy, notice, setNotice, act } = useAction();
   const [renaming, setRenaming] = useState(false);
+  const [policyOpen, setPolicyOpen] = useState(false);
   const [label, setLabel] = useState(account.label);
   const [model, setModel] = useState(account.defaultModel?.model ?? "");
   const [thinking, setThinking] = useState(account.defaultModel?.thinking ?? "");
+  const [allowedText, setAllowedText] = useState(account.modelPolicy.allowed.join("\n"));
+  const [forbiddenText, setForbiddenText] = useState(account.modelPolicy.forbidden.join("\n"));
+  const policyKey = JSON.stringify(account.modelPolicy);
+  useEffect(() => {
+    setAllowedText(account.modelPolicy.allowed.join("\n"));
+    setForbiddenText(account.modelPolicy.forbidden.join("\n"));
+  }, [policyKey]);
   const identity = { provider: account.provider, accountId: account.accountId };
   const parsed = cloudProviderTargetSchema.safeParse({ ...identity, model: model.trim(), ...(thinking ? { thinking } : {}) });
+  const allowed = parsePolicyList(allowedText);
+  const forbidden = parsePolicyList(forbiddenText);
+  const policyInvalid = [...allowed, ...forbidden].some(pattern => !cloudModelPatternSchema.safeParse(pattern).success)
+    || allowed.length > CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList
+    || forbidden.length > CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList;
+  const policySummary = account.modelPolicy.allowed.length === 0 && account.modelPolicy.forbidden.length === 0
+    ? "No restriction"
+    : `${account.modelPolicy.allowed.length ? `${account.modelPolicy.allowed.length} allowed` : "All allowed"}${account.modelPolicy.forbidden.length ? ` · ${account.modelPolicy.forbidden.length} forbidden` : ""}`;
+  const availableModels = account.models.filter(item => cloudModelPolicyAllows(account.modelPolicy, item.id));
+  const savePolicy = (clear = false) => {
+    const nextAllowed = clear ? [] : allowed;
+    const nextForbidden = clear ? [] : forbidden;
+    void act(
+      signal => client.change({ op: "setModelPolicy", ...identity, allowed: nextAllowed, forbidden: nextForbidden }, signal),
+      snapshot => {
+        onSnapshot(snapshot);
+        setAllowedText(nextAllowed.join("\n"));
+        setForbiddenText(nextForbidden.join("\n"));
+        setNotice({ error: false, text: clear ? "Model policy cleared." : "Model policy saved." });
+      },
+    );
+  };
   const saveDefault = (clear = false) => act(signal => client.change({ op: "setAccountDefault", ...identity, model: clear ? null : model.trim(), ...(!clear && parsed.success && parsed.data.thinking ? { thinking: parsed.data.thinking } : {}) }, signal), snapshot => {
     onSnapshot(snapshot);
     if (clear) { setModel(""); setThinking(""); }
@@ -262,13 +304,34 @@ function AccountRow({ account, cooldowns, client, onSnapshot }: Shared & { accou
       <details className="provider-account-default">
         <summary>Account default{account.defaultModel ? ` · ${account.defaultModel.model}${account.defaultModel.thinking ? ` · ${account.defaultModel.thinking}` : ""}` : " · Provider default"}</summary>
         <form className="provider-form" onSubmit={event => { event.preventDefault(); if (parsed.success) void saveDefault(); }}>
-          <ModelFields models={account.models} model={model} thinking={thinking} onModel={setModel} onThinking={setThinking} disabled={busy || !account.connected} />
+          <ModelFields models={availableModels} model={model} thinking={thinking} onModel={setModel} onThinking={setThinking} disabled={busy || !account.connected} />
           <div className="provider-actions">
             <button className="pill-button primary" disabled={busy || !account.connected || !parsed.success}>Save account default</button>
             {account.defaultModel ? <button className="pill-button" type="button" disabled={busy} onClick={() => void saveDefault(true)}>Clear account default</button> : null}
           </div>
         </form>
       </details>
+      <div className="provider-account-default provider-account-policy">
+        <button type="button" className="provider-policy-toggle" aria-expanded={policyOpen} onClick={() => setPolicyOpen(!policyOpen)}>
+          Model policy · {policySummary}
+        </button>
+        {policyOpen ? (
+          <form className="provider-form" onSubmit={event => { event.preventDefault(); if (!policyInvalid) savePolicy(); }}>
+            <label>Allowed models (optional allowlist)
+              <textarea rows={2} value={allowedText} disabled={busy || !account.connected} placeholder="e.g. claude-opus-*, @cf/meta/*" onChange={event => setAllowedText(event.target.value)} />
+            </label>
+            <label>Forbidden models (denylist)
+              <textarea rows={2} value={forbiddenText} disabled={busy || !account.connected} placeholder="e.g. gpt-5.*, workers-ai/@cf/mistral/*" onChange={event => setForbiddenText(event.target.value)} />
+            </label>
+            <p className="provider-detail">One model id or glob per line or comma. <code>*</code> matches any characters and <code>?</code> matches one; matching is case-sensitive. Forbidden always wins over allowed. Leave both empty for no restriction.</p>
+            {policyInvalid ? <p className="provider-notice warning" role="alert">Use model ids or globs without spaces (max {CLOUD_MODEL_POLICY_LIMITS.maxPatternChars} chars, {CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList} patterns per list).</p> : null}
+            <div className="provider-actions">
+              <button className="pill-button primary" disabled={busy || !account.connected || policyInvalid}>Save model policy</button>
+              {account.modelPolicy.allowed.length || account.modelPolicy.forbidden.length ? <button className="pill-button" type="button" disabled={busy} onClick={() => savePolicy(true)}>Clear restriction</button> : null}
+            </div>
+          </form>
+        ) : null}
+      </div>
       <ActionNotice notice={notice} />
     </div>
   );

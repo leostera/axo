@@ -34,7 +34,7 @@ async function mockProviders(page, options = {}) {
   state.addAccount = (id, label, authKind = "apiKey") => {
     const provider = state.snapshot.providers.find(item => item.id === id);
     const account = { accountId: sid(++accountCounter), provider: id, label, connected: true, authKind,
-      defaultModel: null, generation: 1, createdAt: Date.now(), updatedAt: Date.now(), models: structuredClone(provider.models),
+      defaultModel: null, modelPolicy: { allowed: [], forbidden: [] }, generation: 1, createdAt: Date.now(), updatedAt: Date.now(), models: structuredClone(provider.models),
       ...(authKind === "apiKey" ? { keyHint: "…1234" } : {}),
     };
     provider.accounts.push(account); provider.connected = true;
@@ -80,6 +80,7 @@ async function mockProviders(page, options = {}) {
         return respond({ ok: true });
       }
       case "setAccountDefault": assert.ok(account); account.defaultModel = body.model === null ? null : { model: body.model, ...(body.thinking ? { thinking: body.thinking } : {}) }; return respond(state.snapshot);
+      case "setModelPolicy": assert.ok(account); account.modelPolicy = { allowed: body.allowed ?? body.allowedModels ?? body.modelPolicy?.allowed ?? [], forbidden: body.forbidden ?? body.forbiddenModels ?? body.modelPolicy?.forbidden ?? [] }; return respond(state.snapshot);
       case "setDefaultSelection": state.snapshot.defaultSelection = body.defaultSelection; return respond(state.snapshot);
       case "setFallbackPolicy": state.snapshot.fallbackPolicy = body.fallbackPolicy; return respond(state.snapshot);
       case "clearCooldowns": state.snapshot.cooldowns = body.target ? state.snapshot.cooldowns.filter(item => item.targetKey !== cloudProviderTargetKey(body.target)) : []; return respond(state.snapshot);
@@ -701,5 +702,26 @@ test("Providers model picker never overlaps Thinking or gets clipped inside Acco
     await popover.getByRole("option", { name: /glm-5\.3/ }).click();
     await popover.waitFor({ state: "detached" });
     assert.match(await acctModelBtn.textContent(), /glm-5\.3/);
+  });
+});
+
+test("Provider account model policy editor saves allowlist/denylist and clears the restriction", browserOptions, async () => {
+  await fixture(async ({ app, page, state }) => {
+    await page.goto(app.appUrl + providersPath, { waitUntil: "networkidle" });
+    await openProvider(page, "OpenAI");
+    await addKey(page, "Policy", "fake-policy-key");
+    const row = accountGroup(page, "Policy");
+    await row.getByRole("button", { name: /Model policy/ }).click();
+    await row.getByLabel("Allowed models (optional allowlist)").fill("gpt-5.*\ngpt-4o");
+    await row.getByLabel("Forbidden models (denylist)").fill("gpt-5.4, gpt-5.4");
+    await row.getByRole("button", { name: "Save model policy", exact: true }).click();
+    await row.getByText("Model policy saved.", { exact: true }).waitFor();
+    const account = state.snapshot.providers.find(item => item.id === "openai").accounts.find(item => item.label === "Policy");
+    assert.deepEqual(account.modelPolicy, { allowed: ["gpt-5.*", "gpt-4o"], forbidden: ["gpt-5.4"] });
+    assert.match(await row.getByRole("button", { name: /Model policy/ }).textContent(), /2 allowed · 1 forbidden/);
+    await row.getByRole("button", { name: "Clear restriction", exact: true }).click();
+    await row.getByText("Model policy cleared.", { exact: true }).waitFor();
+    assert.deepEqual(account.modelPolicy, { allowed: [], forbidden: [] });
+    assert.match(await row.getByRole("button", { name: /Model policy/ }).textContent(), /No restriction/);
   });
 });

@@ -4,6 +4,9 @@ import {
   cloudProviderRequestSchema, cloudProvidersSnapshotSchema, cloudProviderLoginSchema,
   cloudProviderAccountSchema, cloudFallbackPolicySchema, cloudProviderCooldownSchema,
   cloudDefaultSelectionSchema, cloudProviderTargetKey,
+  cloudModelPolicySchema, cloudModelPatternSchema, cloudModelPatternMatches,
+  cloudModelPolicyAllows, cloudModelPolicyReason, normalizeCloudModelPolicy,
+  CLOUD_MODEL_POLICY_LIMITS,
 } from "../src/cloud-providers.ts";
 
 test("cloud provider operations have explicit, bounded, strict inputs", () => {
@@ -127,4 +130,61 @@ test("public account and cooldown metadata cannot contain credential material", 
   for (const authKind of ["apiKey", "deviceCode", "oauthCode", "appOAuth"]) {
     assert.ok(cloudProviderAccountSchema.safeParse({ ...account, authKind }).success);
   }
+});
+
+test("model policy matching supports exact ids, * and ? globs, deny precedence, and empty unrestricted", () => {
+  assert.equal(cloudModelPatternMatches("claude-opus-4-6", "claude-opus-4-6"), true);
+  assert.equal(cloudModelPatternMatches("claude-opus-*", "claude-opus-4-6"), true);
+  assert.equal(cloudModelPatternMatches("claude-opus-*", "claude-sonnet-4-6"), false);
+  assert.equal(cloudModelPatternMatches("@cf/meta/*", "@cf/meta/llama-3.1-8b-instruct"), true);
+  assert.equal(cloudModelPatternMatches("workers-ai/@cf/meta/*", "workers-ai/@cf/meta/llama-3.1-8b-instruct"), true);
+  assert.equal(cloudModelPatternMatches("gpt-5.?", "gpt-5.4"), true);
+  assert.equal(cloudModelPatternMatches("gpt-5.?", "gpt-5.40"), false);
+  assert.equal(cloudModelPatternMatches("claude-opus-*", "Claude-Opus-4-6"), false, "case-sensitive");
+  assert.equal(cloudModelPatternMatches("@cf/meta/*", "@cf/meta/llama-3.1-8b:free"), true);
+  assert.equal(cloudModelPatternMatches("a.b", "axb"), false, "regex metacharacters are literal");
+
+  assert.equal(cloudModelPolicyAllows({ allowed: [], forbidden: [] }, "anything"), true);
+  assert.equal(cloudModelPolicyAllows(null, "anything"), true);
+  assert.equal(cloudModelPolicyAllows({ allowed: ["claude-opus-*"], forbidden: [] }, "claude-opus-4-6"), true);
+  assert.equal(cloudModelPolicyAllows({ allowed: ["claude-opus-*"], forbidden: [] }, "claude-sonnet-4-6"), false);
+  assert.equal(cloudModelPolicyAllows({ allowed: [], forbidden: ["@cf/meta/*"] }, "@cf/meta/llama-3.1-8b-instruct"), false);
+  assert.equal(cloudModelPolicyAllows({ allowed: ["claude-*"], forbidden: ["claude-opus-*"] }, "claude-opus-4-6"), false, "deny wins over allow");
+  assert.equal(cloudModelPolicyAllows({ allowed: ["claude-*"], forbidden: ["claude-opus-*"] }, "claude-sonnet-4-6"), true);
+  assert.equal(cloudModelPolicyReason({ allowed: ["claude-*"], forbidden: ["claude-opus-*"] }, "claude-opus-4-6"), "forbidden");
+  assert.equal(cloudModelPolicyReason({ allowed: ["claude-*"], forbidden: [] }, "gpt-5.4"), "not_allowed");
+  assert.equal(cloudModelPolicyReason({ allowed: [], forbidden: [] }, "gpt-5.4"), null);
+
+  const normalized = normalizeCloudModelPolicy({
+    allowed: ["  claude-opus-*  ", "claude-opus-*", "", "has space", "gpt-5.4"],
+    forbidden: [" @cf/meta/* ", "@cf/meta/*", "bad\u0000pattern"],
+  });
+  assert.deepEqual(normalized, { allowed: ["claude-opus-*", "gpt-5.4"], forbidden: ["@cf/meta/*"] });
+  const capped = normalizeCloudModelPolicy({
+    allowed: Array.from({ length: CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList + 10 }, (_, i) => `model-${i}`),
+    forbidden: [],
+  });
+  assert.equal(capped.allowed.length, CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList);
+  assert.equal(cloudModelPolicySchema.safeParse({ allowed: ["ok"], forbidden: ["bad pattern"] }).success, false);
+  assert.equal(cloudModelPatternSchema.safeParse("x".repeat(CLOUD_MODEL_POLICY_LIMITS.maxPatternChars + 1)).success, false);
+});
+
+test("setModelPolicy request validates patterns, aliases, caps and defaults, and snapshots include modelPolicy", () => {
+  for (const input of [
+    { op: "setModelPolicy", provider: "cloudflare", accountId: personalId, allowed: ["@cf/meta/*"], forbidden: ["claude-opus-*"] },
+    { op: "setModelPolicy", provider: "openai", allowedModels: ["gpt-5.*"], forbiddenModels: ["gpt-5.4"] },
+    { op: "setModelPolicy", provider: "anthropic", accountId: workId, modelPolicy: { allowed: ["claude-*"], forbidden: [] } },
+    { op: "setModelPolicy", provider: "xai", accountId: workId, allowed: [], forbidden: [] },
+  ]) assert.ok(cloudProviderRequestSchema.safeParse(input).success, JSON.stringify(input));
+  for (const input of [
+    { op: "setModelPolicy", provider: "openai", accountId: "not-a-uuid" },
+    { op: "setModelPolicy", provider: "openai", allowed: ["bad pattern"] },
+    { op: "setModelPolicy", provider: "openai", allowed: ["a".repeat(CLOUD_MODEL_POLICY_LIMITS.maxPatternChars + 1)] },
+    { op: "setModelPolicy", provider: "openai", allowed: Array.from({ length: CLOUD_MODEL_POLICY_LIMITS.maxPatternsPerList + 1 }, (_, i) => `m-${i}`) },
+    { op: "setModelPolicy", provider: "openai", modelPolicy: { allowed: ["gpt-*"], forbidden: [], extra: true } },
+  ]) assert.equal(cloudProviderRequestSchema.safeParse(input).success, false, JSON.stringify(input));
+  const parsed = cloudProviderAccountSchema.parse(publicAccount());
+  assert.deepEqual(parsed.modelPolicy, { allowed: [], forbidden: [] });
+  const withPolicy = cloudProviderAccountSchema.parse({ ...publicAccount(), modelPolicy: { allowed: ["gpt-*"], forbidden: ["gpt-5.4"] } });
+  assert.deepEqual(withPolicy.modelPolicy, { allowed: ["gpt-*"], forbidden: ["gpt-5.4"] });
 });

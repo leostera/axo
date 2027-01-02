@@ -4,6 +4,7 @@ import {
   cloudflareAccountIdSchema, cloudflareGatewayIdSchema,
   cloudDefaultSelectionSchema, cloudFallbackPolicySchema, cloudProviderTargetSchema, cloudProviderTargetKey,
   cloudProviderCooldownSchema, cloudAccountDefaultModelSchema, cloudProviderAccountSchema,
+  cloudModelPolicySchema, normalizeCloudModelPolicy,
   type CloudProviderAccount, type CloudProviderTarget, type CloudDefaultSelection, type CloudFallbackPolicy, type CloudProviderCooldown,
   type CloudProviderId, type CloudProviderRequest, type CloudProviderResult,
   type CloudProvidersSnapshot, type CloudProviderLogin, type CloudProviderPoll,
@@ -290,7 +291,8 @@ type Credential = z.infer<typeof credentialSchema>;
 type LegacyRow = { id: CloudProviderId; generation: number; sealed: string | null; updated_at: number };
 type Row = { id: string; provider: CloudProviderId; generation: number; sealed: string | null; seal_purpose: string;
   label: string; custom_label: number; auth_kind: string; source_key: string | null; app_account: string | null;
-  active: number; created_at: number; updated_at: number; default_model_json: string | null; last_catalog_json: string | null };
+  active: number; created_at: number; updated_at: number; default_model_json: string | null; last_catalog_json: string | null;
+  model_policy_json: string | null };
 type FlowRow = { account_id: string; seal_purpose: string; id: string; provider: CloudProviderId; generation: number; sealed: string; expires_at: number; next_poll: number; interval_ms: number; status: string };
 const flowSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("openai"), deviceAuthId: secret, userCode: secret, intervalSeconds: z.number().positive() }),
@@ -354,6 +356,9 @@ export class CloudProviders {
     const accountColumns = new Set(deps.sql.exec<{ name: string }>("PRAGMA table_info(cloud_provider_accounts)").toArray().map(c => c.name));
     if (!accountColumns.has("last_catalog_json")) {
       deps.sql.exec("ALTER TABLE cloud_provider_accounts ADD COLUMN last_catalog_json TEXT");
+    }
+    if (!accountColumns.has("model_policy_json")) {
+      deps.sql.exec("ALTER TABLE cloud_provider_accounts ADD COLUMN model_policy_json TEXT");
     }
     const legacyAppOptOut = deps.sql.exec<{ sealed: string | null }>("SELECT sealed FROM cloud_providers WHERE id = 'openai'").toArray().some(row => row.sealed === null);
     const settingsColumns = new Set(deps.sql.exec<{ name: string }>("PRAGMA table_info(cloud_provider_settings)").toArray().map(c => c.name));
@@ -656,6 +661,7 @@ export class CloudProviders {
         authKind: this.authKind(row), generation: row.generation, createdAt: row.created_at, updatedAt: row.updated_at,
         baseUrl: this.definition(row.provider).baseUrl,
         defaultModel: this.parse(cloudAccountDefaultModelSchema, row.default_model_json), models: [],
+        modelPolicy: this.modelPolicyOf(row),
       };
       const applyConnection = (conn: CatalogConnection) => {
         const { credential, baseUrl } = conn.resolved;
@@ -689,7 +695,8 @@ export class CloudProviders {
       if (!row?.active || row.generation !== candidate.account.generation) return [];
       const valid = current[index] && (!candidate.connection || this.same(candidate.connection.row));
       const metadata = { label: this.publicLabel(row, candidate.connection?.resolved.credential), updatedAt: row.updated_at,
-        defaultModel: this.parse(cloudAccountDefaultModelSchema, row.default_model_json) };
+        defaultModel: this.parse(cloudAccountDefaultModelSchema, row.default_model_json),
+        modelPolicy: this.modelPolicyOf(row) };
       return [{ ...candidate.account, ...metadata, ...(!valid ? { connected: false, models: [] } : {}) }];
     });
     const selection = this.selection();
@@ -714,6 +721,9 @@ export class CloudProviders {
   private authKind(row: Row, credential?: Credential): CloudProviderAccount["authKind"] {
     if (credential) return credential.kind === "apiKey" ? "apiKey" : credential.kind === "anthropic" ? "oauthCode" : "deviceCode";
     return row.auth_kind === "deviceCode" || row.auth_kind === "oauthCode" ? row.auth_kind : "apiKey";
+  }
+  private modelPolicyOf(row: Pick<Row, "model_policy_json">) {
+    return normalizeCloudModelPolicy(this.parse(cloudModelPolicySchema, row.model_policy_json));
   }
   private publicLabel(row: Row, credential?: Credential) {
     if (row.custom_label) return row.label;
@@ -930,6 +940,16 @@ export class CloudProviders {
       case "rename": {
         const row = this.requireAccount(request.provider, request.accountId);
         this.deps.sql.exec("UPDATE cloud_provider_accounts SET label = ?, custom_label = 1, updated_at = ? WHERE id = ?", request.label, this.now(), row.id);
+        break;
+      }
+      case "setModelPolicy": {
+        const row = this.requireAccount(request.provider, request.accountId);
+        const policy = normalizeCloudModelPolicy({
+          allowed: request.allowed ?? request.allowedModels ?? request.modelPolicy?.allowed,
+          forbidden: request.forbidden ?? request.forbiddenModels ?? request.modelPolicy?.forbidden,
+        });
+        const stored = policy.allowed.length || policy.forbidden.length ? JSON.stringify(policy) : null;
+        this.deps.sql.exec("UPDATE cloud_provider_accounts SET model_policy_json = ?, updated_at = ? WHERE id = ?", stored, this.now(), row.id);
         break;
       }
       case "setAccountDefault": {

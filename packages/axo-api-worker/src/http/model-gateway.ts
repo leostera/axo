@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import {
+  cloudModelPolicyAllows,
+  cloudModelPolicyReason,
   cloudProviderIdSchema,
   cloudProvidersSnapshotSchema,
   type CloudProviderId,
@@ -29,6 +31,8 @@ import {
   CloudRoutesExhausted,
   CloudRunRouter,
   cloudRouteChain,
+  modelPolicyAllowsTarget,
+  modelPolicyRejectsTarget,
   safeCloudFailure,
   selectedTarget,
   targetUnavailable,
@@ -254,15 +258,17 @@ function buildOpenAiModelList(
     if (connected.length === 0) return null;
     for (const account of connected) {
       if (account.models.length > 0) {
-        for (const model of account.models) push(model.id);
-      } else if (account.defaultModel) {
+        for (const model of account.models) {
+          if (cloudModelPolicyAllows(account.modelPolicy, model.id)) push(model.id);
+        }
+      } else if (account.defaultModel && cloudModelPolicyAllows(account.modelPolicy, account.defaultModel.model)) {
         push(account.defaultModel.model);
       }
     }
     return data;
   }
 
-  // Aggregate gateway: `axo-auto/automodel` first, then every connected provider's models.
+  // Aggregate gateway: `axo-auto/automodel` first, then every connected provider's allowed models.
   push(`${AUTO_MODEL.provider}/${AUTO_MODEL.id}`);
   for (const provider of snapshot.providers) {
     const connected = provider.accounts.filter((account) => account.connected);
@@ -271,8 +277,10 @@ function buildOpenAiModelList(
     for (const account of connected) {
       const prefix = multiAccount ? `${provider.id}:${account.accountId}` : provider.id;
       if (account.models.length > 0) {
-        for (const model of account.models) push(`${prefix}/${model.id}`);
-      } else if (account.defaultModel) {
+        for (const model of account.models) {
+          if (cloudModelPolicyAllows(account.modelPolicy, model.id)) push(`${prefix}/${model.id}`);
+        }
+      } else if (account.defaultModel && cloudModelPolicyAllows(account.modelPolicy, account.defaultModel.model)) {
         push(`${prefix}/${account.defaultModel.model}`);
       }
     }
@@ -899,6 +907,56 @@ function applyExplicitThinking(
   return targets.map((target) => ({ ...target, thinking: normalized }));
 }
 
+function policyErrorMessage(provider: string, model: string, reason: "forbidden" | "not_allowed"): string {
+  return reason === "forbidden"
+    ? `Model "${model}" is forbidden by the ${provider} model policy.`
+    : `Model "${model}" is not in the allowed models for provider ${provider}.`;
+}
+
+function rejectPolicy(provider: string, model: string, reason: "forbidden" | "not_allowed" | null): void {
+  if (!reason) return;
+  throw new GatewayHttpError({
+    status: 403,
+    message: policyErrorMessage(provider, model, reason),
+    type: "permission_error",
+    code: "model_not_allowed",
+  });
+}
+
+function strongestPolicyReason(
+  accounts: ReadonlyArray<{ modelPolicy: Parameters<typeof cloudModelPolicyReason>[0] }>,
+  model: string,
+): "forbidden" | "not_allowed" | null {
+  const reasons = accounts.map((account) => cloudModelPolicyReason(account.modelPolicy, model)).filter((reason): reason is "forbidden" | "not_allowed" => reason !== null);
+  if (reasons.length === 0) return null;
+  return reasons.includes("forbidden") ? "forbidden" : "not_allowed";
+}
+
+function resolveAutoTargets(
+  snapshot: CloudProvidersSnapshot,
+  explicitThinking: ThinkingLevel | undefined,
+): CloudRouteTarget[] {
+  const rawTargets = cloudRouteChain(snapshot, AUTO_MODEL, explicitThinking, { ignoreModelPolicy: true });
+  if (rawTargets.length === 0) {
+    throw new GatewayHttpError({
+      status: 503,
+      message: "No primary route is configured for axo-auto/automodel.",
+      type: "service_unavailable_error",
+      code: "no_routes_configured",
+    });
+  }
+  const allowed = rawTargets.filter((target) => modelPolicyAllowsTarget(snapshot, target));
+  if (allowed.length === 0) {
+    throw new GatewayHttpError({
+      status: 403,
+      message: "All configured axo-auto/automodel targets are blocked by provider model policy.",
+      type: "permission_error",
+      code: "model_not_allowed",
+    });
+  }
+  return applyExplicitThinking(allowed, explicitThinking);
+}
+
 function resolveGatewayTargets(
   snapshot: CloudProvidersSnapshot,
   requestedModel: string,
@@ -907,15 +965,7 @@ function resolveGatewayTargets(
 ): ResolvedRoutePlan {
   if (pinned?.kind === "auto") {
     if (requestedModel === AUTO_MODEL.id || requestedModel === `${AUTO_MODEL.provider}/${AUTO_MODEL.id}`) {
-      const targets = applyExplicitThinking(cloudRouteChain(snapshot, AUTO_MODEL, explicitThinking), explicitThinking);
-      if (targets.length === 0) {
-        throw new GatewayHttpError({
-          status: 503,
-          message: "No primary route is configured for axo-auto/automodel.",
-          type: "service_unavailable_error",
-          code: "no_routes_configured",
-        });
-      }
+      const targets = resolveAutoTargets(snapshot, explicitThinking);
       return {
         targets,
         pinnedRouter: false,
@@ -1037,22 +1087,35 @@ function resolveGatewayTargets(
     let target = selectedTarget(snapshot, { provider: selector, id: bareModel }, explicitThinking);
     if (!target && !accountId && connected.length > 1) {
       const matching = connected.filter((account) => account.models.some((m) => m.id === bareModel));
-      if (matching.length === 1) {
+      if (matching.length === 0) {
+        if (connected.every((account) => !cloudModelPolicyAllows(account.modelPolicy, bareModel))) {
+          rejectPolicy(pinned.provider, bareModel, strongestPolicyReason(connected, bareModel));
+        }
+      } else {
+        const allowedMatching = matching.filter((account) => cloudModelPolicyAllows(account.modelPolicy, bareModel));
+        if (allowedMatching.length === 0) {
+          rejectPolicy(pinned.provider, bareModel, strongestPolicyReason(matching, bareModel));
+        }
+        if (allowedMatching.length > 1) {
+          throw new GatewayHttpError({
+            status: 400,
+            message: "Multiple accounts are connected for this provider; specify a provider account slug.",
+            type: "invalid_request_error",
+            code: "ambiguous_provider_account",
+          });
+        }
         target = selectedTarget(
           snapshot,
-          { provider: `${pinned.provider}:${matching[0]!.accountId}`, id: bareModel },
+          { provider: `${pinned.provider}:${allowedMatching[0]!.accountId}`, id: bareModel },
           explicitThinking,
         );
-      } else if (matching.length > 1) {
-        throw new GatewayHttpError({
-          status: 400,
-          message: "Multiple accounts are connected for this provider; specify a provider account slug.",
-          type: "invalid_request_error",
-          code: "ambiguous_provider_account",
-        });
       }
     }
     if (!target) {
+      if (accountId || connected.length === 1) {
+        const account = accountId ? connected.find((a) => a.accountId === accountId) : connected[0];
+        if (account) rejectPolicy(pinned.provider, bareModel, cloudModelPolicyReason(account.modelPolicy, bareModel));
+      }
       throw new GatewayHttpError({
         status: 404,
         message: "Model not found for this provider.",
@@ -1060,6 +1123,7 @@ function resolveGatewayTargets(
         code: "model_not_found",
       });
     }
+    rejectPolicy(pinned.provider, bareModel, modelPolicyRejectsTarget(snapshot, target));
     const unavailable = targetUnavailable(snapshot, target, Date.now(), {
       allowEmptyCatalog: true,
       ignoreCooldown: true,
@@ -1086,15 +1150,7 @@ function resolveGatewayTargets(
 
   // Aggregate gateway (`/inference/v1/chat/completions`)
   if (requestedModel === `${AUTO_MODEL.provider}/${AUTO_MODEL.id}`) {
-    const targets = applyExplicitThinking(cloudRouteChain(snapshot, AUTO_MODEL, explicitThinking), explicitThinking);
-    if (targets.length === 0) {
-      throw new GatewayHttpError({
-        status: 503,
-        message: "No primary route is configured for axo-auto/automodel.",
-        type: "service_unavailable_error",
-        code: "no_routes_configured",
-      });
-    }
+    const targets = resolveAutoTargets(snapshot, explicitThinking);
     return {
       targets,
       pinnedRouter: false,
@@ -1153,6 +1209,11 @@ function resolveGatewayTargets(
     });
   }
 
+  const primaryAccount = snapshot.providers
+    .find((p) => p.id === primaryTarget.provider)
+    ?.accounts.find((a) => a.accountId === primaryTarget.accountId);
+  rejectPolicy(baseProvider, modelId, cloudModelPolicyReason(primaryAccount?.modelPolicy, modelId));
+
   const primaryUnavailable = targetUnavailable(snapshot, primaryTarget, Date.now(), {
     allowEmptyCatalog: true,
     ignoreCooldown: true,
@@ -1166,7 +1227,8 @@ function resolveGatewayTargets(
     });
   }
 
-  const chain = cloudRouteChain(snapshot, { provider: normalizedProvider, id: modelId }, explicitThinking);
+  const rawChain = cloudRouteChain(snapshot, { provider: normalizedProvider, id: modelId }, explicitThinking, { ignoreModelPolicy: true });
+  const chain = rawChain.filter((target) => modelPolicyAllowsTarget(snapshot, target));
   const targets = explicitThinking
     ? chain.map((target, index) => (index === 0 ? { ...target, thinking: explicitThinking === "max" ? "xhigh" : explicitThinking } : target))
     : chain;
@@ -1269,6 +1331,14 @@ function buildCompletionResponse(
 function classifyExhaustedError(error: CloudRoutesExhausted): GatewayErrorSpec {
   const tried = error.attempts.filter((attempt) => attempt.tried);
   if (tried.length === 0) {
+    if (error.attempts.some((attempt) => attempt.outcome.startsWith("model not allowed by policy"))) {
+      return {
+        status: 403,
+        message: "Requested model is blocked by provider model policy.",
+        type: "permission_error",
+        code: "model_not_allowed",
+      };
+    }
     if (error.attempts.some((attempt) => attempt.outcome === "model unavailable")) {
       return {
         status: 404,

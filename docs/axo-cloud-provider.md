@@ -37,6 +37,40 @@ the account activity audit log), clearly distinct from a gateway limit. The gate
 retry the same provider target in a loop: `axo-auto/automodel` advances once through the
 configured fallback chain, and provider-pinned endpoints return the upstream 429 directly.
 
+## Model policies (allowed / forbidden models)
+
+Each connected Cloud provider account can restrict which models Axo Cloud may use. Policies are
+stored per provider account and are included in the provider settings snapshot as
+`account.modelPolicy: { allowed: string[], forbidden: string[] }`.
+
+- **Matching semantics:** each entry is an exact model id or a glob pattern. `*` matches zero or
+  more characters (including `/` and `:`), `?` matches exactly one character; matching is anchored
+  to the whole model id and case-sensitive. There is no regex or negation syntax. Patterns are
+  trimmed and deduplicated; up to 32 patterns per list and 128 characters per pattern.
+- **Precedence:** `forbidden` always wins. If `allowed` is non-empty, a model must match an allowed
+  pattern (and not match any forbidden pattern). If both lists are empty, the account is
+  unrestricted; existing accounts default to empty lists.
+- **API:** `POST /api/v1/account/providers` with
+  `{ "op": "setModelPolicy", "provider": "cloudflare", "accountId": "<uuid>", "allowed": [...], "forbidden": [...] }`.
+  `accountId` may be omitted when the provider has exactly one connected account. `allowedModels` /
+  `forbiddenModels` and a nested `modelPolicy` object are accepted as aliases; sending empty arrays
+  clears the restriction. The response is the updated provider settings snapshot.
+- **UI:** Settings → Providers → select a provider → account → **Model policy** (one pattern per line
+  or comma-separated; empty means no restriction).
+- **Catalog:** `GET /inference/v1/models` and `GET /inference/providers/:provider/v1/models` omit
+  forbidden models and, when an allowlist is set, list only allowed models. `axo-auto/automodel`
+  remains the virtual auto entry; its candidate and fallback chain is filtered by each account's
+  policy at request time.
+- **Requests:** `POST .../chat/completions` rejects a forbidden or non-allowed model of a pinned
+  provider or explicit aggregate model before contacting the upstream provider with HTTP 403
+  `{ "error": { "type": "permission_error", "code": "model_not_allowed", "message": "Model \"…\" is forbidden by the <provider> model policy." } }`
+  (or `is not in the allowed models for provider <provider>`). The rejection is recorded in the
+  account activity audit log as `model_not_allowed`.
+- **Auto and fallback:** `axo-auto/automodel` never routes to or falls back onto a disallowed model,
+  including after an upstream 429 (`upstream_rate_limited`). If no configured target is allowed,
+  the gateway returns HTTP 403 `model_not_allowed` rather than bypassing policy; if no auto route is
+  configured at all, it keeps returning HTTP 503 `no_routes_configured`.
+
 ## 1. Mint a model token
 
 On a host with an Axo account session (macOS Keychain item `dev.leostera.axo.access` /

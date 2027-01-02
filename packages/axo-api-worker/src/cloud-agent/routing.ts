@@ -1,4 +1,4 @@
-import { cloudProviderIdSchema, cloudProviderTargetSchema, cloudProviderTargetKey, type CloudProviderTarget, type CloudProviderId, type CloudProvidersSnapshot, type ThinkingLevel } from "@axo/protocol";
+import { cloudProviderIdSchema, cloudProviderTargetSchema, cloudProviderTargetKey, cloudModelPolicyAllows, cloudModelPolicyReason, type CloudProviderTarget, type CloudProviderId, type CloudProvidersSnapshot, type CloudModelPolicy, type ThinkingLevel } from "@axo/protocol";
 import type { ResolvedCloudProvider } from "../cloud-contracts/types";
 import type { CloudAssistantMessage } from "./providers/types";
 import { providerErrorStatus } from "./providers/transport";
@@ -26,20 +26,38 @@ export function selectedTarget(snapshot: CloudProvidersSnapshot, selected: { pro
   return target.success ? target.data : null;
 }
 
-export function cloudRouteChain(snapshot: CloudProvidersSnapshot, selected: { provider: string; id: string }, thinking?: ThinkingLevel): CloudRouteTarget[] {
+export function cloudRouteChain(snapshot: CloudProvidersSnapshot, selected: { provider: string; id: string }, thinking?: ThinkingLevel, options: { ignoreModelPolicy?: boolean } = {}): CloudRouteTarget[] {
   const policy = snapshot.fallbackPolicy;
-  const primary = selected.provider === AUTO_MODEL.provider && selected.id === AUTO_MODEL.id
+  const isAuto = selected.provider === AUTO_MODEL.provider && selected.id === AUTO_MODEL.id;
+  const primary = isAuto
     ? policy.primary : selectedTarget(snapshot, selected, thinking);
   // An ambiguous legacy identity is not authorization to select a sibling or a fallback.
   if (!primary && cloudProviderIdSchema.safeParse(selected.provider).success) return [];
   const targets = [primary, ...(policy.enabled ? policy.fallbacks : [])].filter((target): target is CloudRouteTarget => target !== null);
   const seen = new Set<string>();
-  return targets.filter(target => {
+  const chain = targets.filter(target => {
     const key = cloudTargetKey(target);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   }).map(target => ({ ...target, thinking: target.thinking ?? policy.thinking ?? cloudThinking(thinking) ?? "off" }));
+  if (options.ignoreModelPolicy) return chain;
+  // A directly selected physical model that its account's policy rejects must not silently
+  // fall back to a different model. Auto filters each candidate/fallback individually.
+  if (!isAuto && primary && !modelPolicyAllowsTarget(snapshot, primary)) return [];
+  return chain.filter(target => modelPolicyAllowsTarget(snapshot, target));
+}
+
+export function accountModelPolicy(snapshot: CloudProvidersSnapshot, target: Pick<CloudRouteTarget, "provider" | "accountId">): CloudModelPolicy | undefined {
+  return snapshot.providers.find(p => p.id === target.provider)?.accounts.find(a => a.accountId === target.accountId)?.modelPolicy;
+}
+
+export function modelPolicyRejectsTarget(snapshot: CloudProvidersSnapshot, target: CloudRouteTarget): "forbidden" | "not_allowed" | null {
+  return cloudModelPolicyReason(accountModelPolicy(snapshot, target), target.model);
+}
+
+export function modelPolicyAllowsTarget(snapshot: CloudProvidersSnapshot, target: CloudRouteTarget): boolean {
+  return cloudModelPolicyAllows(accountModelPolicy(snapshot, target), target.model);
 }
 
 export function targetUnavailable(
@@ -50,6 +68,8 @@ export function targetUnavailable(
 ): string | null {
   const account = snapshot.providers.find(p => p.id === target.provider)?.accounts.find(a => a.accountId === target.accountId);
   if (!account?.connected) return "account disconnected or missing";
+  const policyRejection = cloudModelPolicyReason(account.modelPolicy, target.model);
+  if (policyRejection) return `model not allowed by policy (${policyRejection})`;
   if (!options.ignoreCooldown && snapshot.cooldowns.some(c => c.targetKey === cloudTargetKey(target) && c.expiresAt > now)) return "cooldown active";
   if (!account.models.some(model => model.id === target.model)) {
     if (options.allowEmptyCatalog && account.models.length === 0) return null;

@@ -944,3 +944,65 @@ test("Cloudflare AI Gateway merges live Workers AI /ai/models/search models and 
   assert.equal(ids.includes("workers-ai/@cf/zai-org/glm-5.2"), false, "deprecated 410 models are dropped");
   assert.equal(ids.includes("workers-ai/@cf/deepseek-ai/deepseek-r1-distill-qwen-32b"), false, "deprecated 410 models are dropped");
 });
+
+test("model policy persists per account, normalizes, clears, and enforces account selection", async () => {
+  const f = fixture();
+  f.handle(async request => {
+    if (new URL(request.url).pathname === "/v1/models") return json({ data: [{ id: "gpt-5.4" }, { id: "gpt-5.3-codex" }] });
+    return null;
+  });
+  const connected = await f.providers.request({ op: "connectApiKey", provider: "openai", apiKey: "sk-policy-test" }) as CloudProvidersSnapshot;
+  const accountId = entry(connected).accounts[0]!.accountId;
+  assert.deepEqual(entry(connected).accounts[0]!.modelPolicy, { allowed: [], forbidden: [] });
+
+  const updated = await f.providers.request({
+    op: "setModelPolicy",
+    provider: "openai",
+    accountId,
+    allowed: [" gpt-5.* ", "gpt-5.*", ""],
+    forbidden: [" gpt-5.4 "],
+  }) as CloudProvidersSnapshot;
+  assert.deepEqual(entry(updated).accounts[0]!.modelPolicy, { allowed: ["gpt-5.*"], forbidden: ["gpt-5.4"] });
+
+  const restarted = new CloudProviders(f.deps);
+  assert.deepEqual(entry(await restarted.snapshot()).accounts[0]!.modelPolicy, { allowed: ["gpt-5.*"], forbidden: ["gpt-5.4"] });
+
+  const cleared = await restarted.request({ op: "setModelPolicy", provider: "openai", allowed: [], forbidden: [] }) as CloudProvidersSnapshot;
+  assert.deepEqual(entry(cleared).accounts[0]!.modelPolicy, { allowed: [], forbidden: [] });
+
+  await assert.rejects(
+    restarted.request({ op: "setModelPolicy", provider: "anthropic", accountId, allowed: [] }),
+    CloudProviderRefused,
+  );
+  await restarted.request({ op: "connectApiKey", provider: "openai", apiKey: "sk-policy-test-2" });
+  await assert.rejects(
+    restarted.request({ op: "setModelPolicy", provider: "openai", allowed: [] }),
+    /Choose a specific connected account/,
+  );
+});
+
+test("existing cloud provider account rows migrate to an empty model policy", async () => {
+  const sql = sqlStorage();
+  sql.exec(`CREATE TABLE cloud_provider_accounts (
+    id TEXT PRIMARY KEY, provider TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
+    sealed TEXT, seal_purpose TEXT NOT NULL, label TEXT NOT NULL, custom_label INTEGER NOT NULL DEFAULT 0,
+    auth_kind TEXT NOT NULL, source_key TEXT UNIQUE, app_account TEXT, active INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, default_model_json TEXT, last_catalog_json TEXT)`);
+  const id = crypto.randomUUID();
+  sql.exec(`INSERT INTO cloud_provider_accounts
+    (id, provider, generation, sealed, seal_purpose, label, custom_label, auth_kind, source_key, app_account, active, created_at, updated_at, default_model_json, last_catalog_json)
+    VALUES (?, 'openai', 1, NULL, 'legacy-purpose', 'Legacy account', 0, 'apiKey', NULL, NULL, 1, 1, 1, NULL, NULL)`, id);
+  const keys = Keyring.legacy("test-cloud-secret-at-least-thirty-two-bytes");
+  const store = new CloudProviders({
+    sql,
+    keys,
+    accountId: crypto.randomUUID(),
+    fetcher: (async () => { throw new Error("unexpected fetch"); }) as typeof fetch,
+    waitUntil: () => {},
+  });
+  const columns = sql.exec<{ name: string }>("PRAGMA table_info(cloud_provider_accounts)").toArray().map(c => c.name);
+  assert.ok(columns.includes("model_policy_json"));
+  const snapshot = cloudProvidersSnapshotSchema.parse(await store.snapshot());
+  const account = entry(snapshot).accounts.find(a => a.accountId === id)!;
+  assert.deepEqual(account.modelPolicy, { allowed: [], forbidden: [] });
+});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cloudProvidersSnapshotSchema, type CloudProviderTarget } from "@axo/protocol";
-import { AUTO_MODEL, CloudRunRouter, CloudRoutesExhausted, cloudRouteChain, cloudTargetKey, qualifiedProvider, safeCloudFailure, type CloudRouteFailure } from "../src/cloud-agent/routing";
+import { AUTO_MODEL, CloudRunRouter, CloudRoutesExhausted, cloudRouteChain, cloudTargetKey, qualifiedProvider, safeCloudFailure, targetUnavailable, type CloudRouteFailure } from "../src/cloud-agent/routing";
 import type { CloudAssistantMessage } from "../src/cloud-agent/providers";
 import type { ResolvedCloudProvider } from "../src/cloud-contracts/types";
 
@@ -280,4 +280,58 @@ test("explicitly pinned target bypasses cooldowns and clears on recovery, while 
   assert.equal(f3.cooled[0]!.failure.statusCode, 400);
   assert.equal(f3.resolved.includes(cloudTargetKey(firstFallback)), false);
   assert.equal(result3.accountId, chain3[2]!.accountId);
+});
+
+test("model policy filters auto/fallback chains, blocks explicit disallowed selections, and targetUnavailable reports policy", () => {
+  const anthropicId = "00000000-0000-4000-8000-000000000010";
+  const openaiId = "00000000-0000-4000-8000-000000000011";
+  const snapshot = cloudProvidersSnapshotSchema.parse({
+    providers: [
+      {
+        id: "anthropic", label: "Anthropic", connected: true, supportsDeviceLogin: false, supportsOAuthCodeLogin: false, supportsApiKey: true,
+        models: [{ id: "claude-opus-4-6", label: "opus" }, { id: "claude-sonnet-4-6", label: "sonnet" }],
+        accounts: [{
+          provider: "anthropic", accountId: anthropicId, label: "Anthropic", connected: true, authKind: "apiKey", defaultModel: null,
+          modelPolicy: { allowed: ["claude-*"], forbidden: ["claude-opus-4-6"] },
+          generation: 1, createdAt: 1, updatedAt: 1,
+          models: [{ id: "claude-opus-4-6", label: "opus" }, { id: "claude-sonnet-4-6", label: "sonnet" }],
+        }],
+      },
+      {
+        id: "openai", label: "OpenAI", connected: true, supportsDeviceLogin: true, supportsOAuthCodeLogin: false, supportsApiKey: true,
+        models: [{ id: "gpt-5.4", label: "gpt" }],
+        accounts: [{
+          provider: "openai", accountId: openaiId, label: "OpenAI", connected: true, authKind: "apiKey", defaultModel: null,
+          modelPolicy: { allowed: [], forbidden: ["gpt-5.4"] },
+          generation: 1, createdAt: 1, updatedAt: 1,
+          models: [{ id: "gpt-5.4", label: "gpt" }],
+        }],
+      },
+    ],
+    defaultModel: null,
+    defaultSelection: { mode: "auto" },
+    fallbackPolicy: {
+      enabled: true,
+      primary: { provider: "anthropic", accountId: anthropicId, model: "claude-opus-4-6" },
+      fallbacks: [
+        { provider: "openai", accountId: openaiId, model: "gpt-5.4" },
+        { provider: "anthropic", accountId: anthropicId, model: "claude-sonnet-4-6" },
+      ],
+    },
+    cooldowns: [],
+  });
+  assert.deepEqual(cloudRouteChain(snapshot, AUTO_MODEL).map(t => `${t.provider}/${t.model}`), ["anthropic/claude-sonnet-4-6"]);
+  assert.deepEqual(cloudRouteChain(snapshot, { provider: "anthropic", id: "claude-opus-4-6" }), []);
+  assert.equal(
+    targetUnavailable(snapshot, { provider: "anthropic", accountId: anthropicId, model: "claude-opus-4-6" }),
+    "model not allowed by policy (forbidden)",
+  );
+  assert.equal(
+    targetUnavailable(snapshot, { provider: "openai", accountId: openaiId, model: "gpt-5.4" }),
+    "model not allowed by policy (forbidden)",
+  );
+  assert.equal(
+    targetUnavailable(snapshot, { provider: "anthropic", accountId: anthropicId, model: "claude-sonnet-4-6" }),
+    null,
+  );
 });

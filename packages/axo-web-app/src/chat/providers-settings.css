@@ -371,6 +371,23 @@
 .provider-account-default[open] summary {
   color: var(--text);
 }
+.provider-policy-toggle {
+  display: block;
+  width: 100%;
+  padding: 8px 0 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--secondary);
+  font: inherit;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.provider-policy-toggle:hover,
+.provider-policy-toggle[aria-expanded="true"] {
+  color: var(--text);
+}
 .provider-account-default > .provider-form {
   margin-top: 10px;
   padding: 12px;
@@ -466,7 +483,8 @@
 }
 /* Override .preferences select narrow width inside Providers */
 .providers-settings input:not([type="checkbox"]),
-.providers-settings select {
+.providers-settings select,
+.providers-settings textarea {
   width: 100%;
   min-width: 0;
   height: 36px;
@@ -479,8 +497,14 @@
   font: inherit;
   font-size: 13.5px;
 }
+.providers-settings textarea {
+  height: auto;
+  min-height: 60px;
+  resize: vertical;
+}
 .providers-settings input:not([type="checkbox"]):focus-visible,
-.providers-settings select:focus-visible {
+.providers-settings select:focus-visible,
+.providers-settings textarea:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 1px;
 }
