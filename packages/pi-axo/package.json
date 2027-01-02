@@ -20,6 +20,7 @@
     "test": "npm run build && tsc -p tsconfig.tests.json && tsx --test --test-concurrency=1 test/*.test.ts"
   },
   "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {

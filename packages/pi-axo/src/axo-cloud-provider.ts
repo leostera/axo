@@ -3,10 +3,22 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
   ExtensionAPI,
+  ExtensionContext,
   ProviderConfig,
   ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
 import type { AnyModel, RefreshModelsContext } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  getApiProvider,
+  isContextOverflow,
+  type Api,
+  type AssistantMessage,
+  type AssistantMessageEventStream,
+  type Model,
+  type SimpleStreamOptions,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai/compat";
 
 export type AxoCloudChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
 
@@ -24,6 +36,13 @@ export const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
 export const MODELS_FETCH_TIMEOUT_MS = 10_000;
 export const MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_MODELS_COUNT = 2048;
+
+export const AXO_CLOUD_MAX_RETRIES = 8;
+export const AXO_CLOUD_RETRY_BASE_DELAY_MS = 1_000;
+export const AXO_CLOUD_RETRY_MAX_DELAY_MS = 60_000;
+export const AXO_CLOUD_RETRY_MAX_TOTAL_DELAY_MS = 240_000;
+export const AXO_CLOUD_RETRY_JITTER = 0.25;
+const MAX_ERROR_RESPONSE_BYTES = 64 * 1024;
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 16_384;
@@ -69,6 +88,48 @@ export interface AxoCloudProviderOptions {
   cacheTtlMs?: number;
   now?: () => number;
   timeoutMs?: number;
+  retry?: AxoCloudRetryOptions;
+}
+
+export interface AxoCloudRetryNotice {
+  provider: string;
+  route: string;
+  modelId: string;
+  status: number;
+  attempt: number;
+  maxRetries: number;
+  delayMs: number;
+  message: string;
+}
+
+export interface AxoCloudRetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  maxTotalDelayMs?: number;
+  now?: () => number;
+  random?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal | null) => Promise<void>;
+  onRetry?: (notice: AxoCloudRetryNotice) => void;
+}
+
+export interface AxoCloudHttpFailure {
+  status: number;
+  statusText: string;
+  message: string;
+  code?: string;
+  type?: string;
+  retryAfterMs?: number;
+  attempts: number;
+  waitedMs: number;
+  exhausted: boolean;
+  nextDelayMs?: number;
+}
+
+export interface AxoCloudErrorEnvelope {
+  message: string;
+  code?: string;
+  type?: string;
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -462,6 +523,519 @@ export async function fetchAxoCloudModels(options: {
   return parseAxoCloudModelsResponse(payload);
 }
 
+function stringField(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Parses an OpenAI-compatible error envelope, including Axo Cloud's top-level `{ message, type, code }` shape. */
+export function parseAxoCloudErrorBody(text: string, fallbackMessage: string): AxoCloudErrorEnvelope {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return { message: fallbackMessage };
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      const nested = record.error;
+      if (typeof nested === "string" && nested.trim().length > 0) {
+        return {
+          message: nested.trim(),
+          code: stringField(record.code),
+          type: stringField(record.type),
+        };
+      }
+      const source = typeof nested === "object" && nested !== null && !Array.isArray(nested)
+        ? nested as Record<string, unknown>
+        : record;
+      return {
+        message: stringField(source.message) ?? stringField(record.message) ?? fallbackMessage,
+        code: stringField(source.code) ?? stringField(record.code),
+        type: stringField(source.type) ?? stringField(record.type),
+      };
+    }
+  } catch {
+    // Not JSON: fall through to a bounded plain-text message.
+  }
+  return { message: trimmed.slice(0, 500) };
+}
+
+/** Parses `Retry-After` as delta-seconds or an HTTP-date into milliseconds. */
+export function parseRetryAfterMs(value: string | null | undefined, nowMs: number = Date.now()): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined;
+  }
+  const date = Date.parse(trimmed);
+  if (!Number.isFinite(date)) return undefined;
+  return Math.max(0, date - nowMs);
+}
+
+/**
+ * Delay before retry attempt `attempt` (1-based): server `Retry-After` when present, otherwise
+ * exponential backoff with +/-25% jitter, capped by `maxDelayMs`.
+ */
+export function computeAxoCloudRetryDelayMs(
+  attempt: number,
+  options: { retryAfterMs?: number; baseDelayMs?: number; maxDelayMs?: number; random?: () => number } = {},
+): number {
+  const maxDelayMs = Math.max(0, options.maxDelayMs ?? AXO_CLOUD_RETRY_MAX_DELAY_MS);
+  if (options.retryAfterMs !== undefined && Number.isFinite(options.retryAfterMs)) {
+    return Math.min(Math.max(0, Math.round(options.retryAfterMs)), maxDelayMs);
+  }
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? AXO_CLOUD_RETRY_BASE_DELAY_MS);
+  const raw = baseDelayMs * 2 ** Math.max(0, attempt - 1);
+  const capped = Math.min(Number.isFinite(raw) ? raw : Number.MAX_SAFE_INTEGER, maxDelayMs);
+  const sample = options.random?.() ?? Math.random();
+  const clamped = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0.5;
+  const factor = 1 - AXO_CLOUD_RETRY_JITTER + 2 * AXO_CLOUD_RETRY_JITTER * clamped;
+  return Math.min(maxDelayMs, Math.max(0, Math.round(capped * factor)));
+}
+
+function abortError(signal?: AbortSignal | null): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error("The operation was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timeout);
+      reject(abortError(signal));
+    };
+    const timeout = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function readBoundedErrorBody(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return await response.text();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (total + value.byteLength > MAX_ERROR_RESPONSE_BYTES) {
+        const remaining = MAX_ERROR_RESPONSE_BYTES - total;
+        if (remaining > 0) chunks.push(value.subarray(0, remaining));
+        total = MAX_ERROR_RESPONSE_BYTES;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+async function rebuildErrorResponse(
+  response: Response,
+  signal?: AbortSignal | null,
+): Promise<{ response: Response; text: string }> {
+  let text = "";
+  try {
+    text = await readBoundedErrorBody(response);
+  } catch (error) {
+    if (signal?.aborted) throw abortError(signal);
+    // A body read failure must not prevent retrying a retryable HTTP status.
+    await response.body?.cancel().catch(() => undefined);
+  }
+  if (signal?.aborted) throw abortError(signal);
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return {
+    response: new Response(text, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    }),
+    text,
+  };
+}
+
+function isRetryableAxoCloudStatus(status: number, code: string | undefined): boolean {
+  if (status === 429) return true;
+  if (status !== 503) return false;
+  return code === undefined || code === "routes_in_cooldown" || code === "upstream_unavailable";
+}
+
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
+}
+
+function routeFromBaseUrl(baseUrl: string | undefined): string {
+  if (!baseUrl) return "unknown route";
+  try {
+    return new URL(baseUrl).pathname || "/";
+  } catch {
+    return baseUrl;
+  }
+}
+
+function retryableStatusDescription(status: number, code: string | undefined): string {
+  if (status === 429) return "rate limited (HTTP 429)";
+  return code === "routes_in_cooldown"
+    ? "provider routes cooling down (HTTP 503)"
+    : "temporarily unavailable (HTTP 503)";
+}
+
+function logAxoCloudRetryNoticeFallback(notice: AxoCloudRetryNotice): void {
+  // Raw stderr corrupts Pi's interactive TUI; only log outside a TTY or when debugging.
+  if (
+    process.env.AXO_PI_BRIDGE_DEBUG === "1"
+    || process.env.AXO_CLOUD_RETRY_DEBUG === "1"
+    || !process.stderr.isTTY
+  ) {
+    console.error(notice.message);
+  }
+}
+
+function defaultRetryNoticeHandler(notice: AxoCloudRetryNotice): void {
+  logAxoCloudRetryNoticeFallback(notice);
+}
+
+async function inspectErrorResponse(
+  response: Response,
+  now: () => number,
+  signal?: AbortSignal | null,
+): Promise<{
+  response: Response;
+  failure: Omit<AxoCloudHttpFailure, "attempts" | "waitedMs" | "exhausted">;
+}> {
+  const rebuilt = await rebuildErrorResponse(response, signal);
+  const parsed = parseAxoCloudErrorBody(rebuilt.text, `HTTP ${response.status}`);
+  const retryAfterMs = parseRetryAfterMs(rebuilt.response.headers.get("retry-after"), now());
+  return {
+    response: rebuilt.response,
+    failure: {
+      status: response.status,
+      statusText: response.statusText,
+      message: parsed.message,
+      ...(parsed.code === undefined ? {} : { code: parsed.code }),
+      ...(parsed.type === undefined ? {} : { type: parsed.type }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    },
+  };
+}
+
+function makeAssistantError(
+  model: Model<Api>,
+  stopReason: "error" | "aborted",
+  errorMessage: string,
+) {
+  return {
+    role: "assistant" as const,
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    errorMessage,
+    timestamp: Date.now(),
+  };
+}
+
+/** Formats a final Axo Cloud HTTP failure without exposing the gateway's raw JSON envelope. */
+export function formatAxoCloudHttpFailure(
+  failure: AxoCloudHttpFailure,
+  context: { provider: string; route: string },
+): string {
+  const where = `Axo Cloud (${context.provider}, ${context.route})`;
+  const waited = formatDuration(failure.waitedMs);
+  const attempts = `${failure.attempts} attempt${failure.attempts === 1 ? "" : "s"}`;
+  const hint = failure.retryAfterMs === undefined
+    ? ""
+    : ` (server suggested waiting ${formatDuration(failure.retryAfterMs)})`;
+
+  if (failure.status === 429) {
+    if (failure.exhausted) {
+      return `${where} is still throttling requests after waiting ${waited} across ${attempts}${hint}; wait before sending another message.`;
+    }
+    return `${where} was throttled (HTTP 429).`;
+  }
+  if (failure.status === 503) {
+    if (failure.exhausted) {
+      if (failure.code === "routes_in_cooldown") {
+        return `${where} routes are still cooling down after waiting ${waited} across ${attempts}${hint}; wait before sending another message.`;
+      }
+      return `${where} is still unavailable after waiting ${waited} across ${attempts}${hint}; wait before sending another message.`;
+    }
+    if (failure.code === "no_routes_configured") {
+      return `${where} has no provider route configured for this model. Check the Axo Cloud provider configuration.`;
+    }
+    if (failure.code === "no_routes_available") {
+      return `${where} has no provider route currently available. Check the Axo Cloud provider configuration.`;
+    }
+    if (failure.code === "service_unavailable") {
+      return `${where} gateway is unavailable. Check the Axo Cloud gateway configuration or wait before sending another message.`;
+    }
+    return `${where} is temporarily unavailable.`;
+  }
+  const overflow = failure.code === "request_too_large"
+    || ((failure.status === 400 || failure.status === 413)
+      && isContextOverflow({ stopReason: "error", errorMessage: failure.message } as AssistantMessage));
+  if (overflow) {
+    const detail = failure.message.length > 0 ? `: ${failure.message}` : "";
+    const code = failure.code === "request_too_large" ? " (request_too_large)" : "";
+    return `${where} rejected the request as too large (HTTP ${failure.status})${code}${detail}. Try reducing the conversation or context.`;
+  }
+  if (failure.status === 402) {
+    return `${where} has no credits available (HTTP 402). Add credits or choose another model.`;
+  }
+  if (failure.status === 401) {
+    return `${where} rejected the model token (HTTP 401). Check the Axo Cloud model token.`;
+  }
+  if (failure.status === 403) {
+    if (failure.code === "model_not_allowed") {
+      return `${where} blocked this model by provider policy (HTTP 403). Choose another model or update the provider model policy.`;
+    }
+    return `${where} rejected the model token or model policy (HTTP 403). Check the Axo Cloud model token and provider model policy.`;
+  }
+  if (failure.status === 400) {
+    return `${where} rejected the request as invalid (HTTP 400). Check the model and request parameters.`;
+  }
+  if (failure.status === 404) {
+    return `${where} could not find the requested model or route (HTTP 404). Check the model and gateway URL.`;
+  }
+  if (failure.status >= 400 && failure.status < 500) {
+    return `${where} rejected the request (HTTP ${failure.status}).`;
+  }
+  const detail = failure.message.length > 0 ? `: ${failure.message}` : "";
+  return `${where} returned HTTP ${failure.status}${detail}.`;
+}
+
+/**
+ * Custom `streamSimple` for Axo Cloud models: delegates to Pi's built-in OpenAI-completions
+ * provider, retrying HTTP 429/503 before any stream event is emitted, and rewriting final HTTP
+ * failures into clear messages. Backoff sleeps happen outside the SDK fetch timeout, and once
+ * any stream event has been forwarded no retry occurs, so partial output cannot be duplicated.
+ */
+export function createAxoCloudStreamSimple(
+  options: AxoCloudProviderOptions = {},
+): (model: Model<Api>, context: TranscriptContext, streamOptions?: SimpleStreamOptions) => AssistantMessageEventStream {
+  const retryOptions = options.retry ?? {};
+  const maxRetries = Math.max(0, retryOptions.maxRetries ?? AXO_CLOUD_MAX_RETRIES);
+  const baseDelayMs = Math.max(0, retryOptions.baseDelayMs ?? AXO_CLOUD_RETRY_BASE_DELAY_MS);
+  const maxDelayMs = Math.max(0, retryOptions.maxDelayMs ?? AXO_CLOUD_RETRY_MAX_DELAY_MS);
+  const maxTotalDelayMs = Math.max(0, retryOptions.maxTotalDelayMs ?? AXO_CLOUD_RETRY_MAX_TOTAL_DELAY_MS);
+  const now = retryOptions.now ?? (() => Date.now());
+  const sleep = retryOptions.sleep ?? abortableSleep;
+  const onRetry = retryOptions.onRetry ?? defaultRetryNoticeHandler;
+  const defaultFetch = options.fetchImpl ?? fetch;
+
+  return (model, context, streamOptions) => {
+    const apiProvider = getApiProvider(model.api);
+    if (!apiProvider) {
+      throw new Error(`No API provider registered for api: ${model.api}`);
+    }
+    const route = routeFromBaseUrl(model.baseUrl);
+    const where = { provider: model.provider, route };
+    const whereLabel = `Axo Cloud (${model.provider}, ${route})`;
+    const callFetch = streamOptions?.fetch ?? defaultFetch;
+    const output = createAssistantMessageEventStream();
+
+    void (async () => {
+      let retries = 0;
+      let attempts = 0;
+      let waitedMs = 0;
+
+      for (;;) {
+        if (streamOptions?.signal?.aborted) {
+          output.push({
+            type: "error",
+            reason: "aborted",
+            error: makeAssistantError(model, "aborted", "Request was aborted"),
+          });
+          output.end();
+          return;
+        }
+
+        attempts += 1;
+        const attemptState: {
+          failure?: Omit<AxoCloudHttpFailure, "attempts" | "waitedMs" | "exhausted">;
+        } = {};
+        const attemptFetch: typeof fetch = async (input, init) => {
+          if (init?.signal?.aborted) throw abortError(init.signal);
+          const response = await callFetch(input, init);
+          if (init?.signal?.aborted) {
+            await response.body?.cancel().catch(() => undefined);
+            throw abortError(init.signal);
+          }
+          if (response.status < 400) return response;
+          const inspected = await inspectErrorResponse(response, now, init?.signal);
+          attemptState.failure = inspected.failure;
+          return inspected.response;
+        };
+
+        let inner: AssistantMessageEventStream;
+        try {
+          inner = apiProvider.streamSimple(model, context, {
+            ...streamOptions,
+            fetch: attemptFetch,
+            maxRetries: 0,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          output.push({
+            type: "error",
+            reason: "error",
+            error: makeAssistantError(model, "error", detail),
+          });
+          output.end();
+          return;
+        }
+
+        let forwarded = false;
+        let retrying = false;
+        try {
+          for await (const event of inner) {
+            if (event.type === "error") {
+              if (event.reason === "aborted" || streamOptions?.signal?.aborted) {
+                output.push(event);
+                output.end();
+                return;
+              }
+              const failure = attemptState.failure;
+              if (failure !== undefined) {
+                if (isRetryableAxoCloudStatus(failure.status, failure.code) && !forwarded) {
+                  const nextDelayMs = computeAxoCloudRetryDelayMs(retries + 1, {
+                    retryAfterMs: failure.retryAfterMs,
+                    baseDelayMs,
+                    maxDelayMs,
+                    random: retryOptions.random,
+                  });
+                  if (retries < maxRetries && waitedMs + nextDelayMs <= maxTotalDelayMs) {
+                    retries += 1;
+                    try {
+                      onRetry({
+                        provider: model.provider,
+                        route,
+                        modelId: model.id,
+                        status: failure.status,
+                        attempt: retries,
+                        maxRetries,
+                        delayMs: nextDelayMs,
+                        message: `${whereLabel}: ${retryableStatusDescription(failure.status, failure.code)}; retrying in ${formatDuration(nextDelayMs)} (attempt ${retries}/${maxRetries}).`,
+                      });
+                    } catch {
+                      // A broken UI notice must never abort the retry.
+                    }
+                    try {
+                      await sleep(nextDelayMs, streamOptions?.signal);
+                    } catch (error) {
+                      const detail = error instanceof Error ? error.message : "Request was aborted";
+                      output.push({
+                        type: "error",
+                        reason: "aborted",
+                        error: makeAssistantError(model, "aborted", detail),
+                      });
+                      output.end();
+                      return;
+                    }
+                    waitedMs += nextDelayMs;
+                    retrying = true;
+                    break;
+                  }
+                  const finalFailure: AxoCloudHttpFailure = {
+                    ...failure,
+                    attempts,
+                    waitedMs,
+                    exhausted: true,
+                    nextDelayMs,
+                  };
+                  output.push({
+                    ...event,
+                    error: {
+                      ...event.error,
+                      errorMessage: formatAxoCloudHttpFailure(finalFailure, where),
+                    },
+                  });
+                  output.end();
+                  return;
+                }
+                const finalFailure: AxoCloudHttpFailure = {
+                  ...failure,
+                  attempts,
+                  waitedMs,
+                  exhausted: false,
+                };
+                output.push({
+                  ...event,
+                  error: {
+                    ...event.error,
+                    errorMessage: formatAxoCloudHttpFailure(finalFailure, where),
+                  },
+                });
+                output.end();
+                return;
+              }
+              output.push(event);
+              output.end();
+              return;
+            }
+            output.push(event);
+            forwarded = true;
+            if (event.type === "done") {
+              output.end();
+              return;
+            }
+          }
+        } catch (error) {
+          const aborted = streamOptions?.signal?.aborted === true;
+          const detail = aborted
+            ? "Request was aborted"
+            : error instanceof Error ? error.message : String(error);
+          output.push({
+            type: "error",
+            reason: aborted ? "aborted" : "error",
+            error: makeAssistantError(model, aborted ? "aborted" : "error", detail),
+          });
+          output.end();
+          return;
+        }
+        if (retrying) continue;
+        output.end();
+        return;
+      }
+    })();
+    return output;
+  };
+}
+
 /**
  * Creates a Pi `ProviderConfig` for Axo Cloud (`/inference/v1` by default, or
  * `/inference/providers/:slug/v1` when `providerSlug` is specified) with cached,
@@ -487,6 +1061,7 @@ export function createAxoCloudProviderConfig(options: AxoCloudProviderOptions = 
     baseUrl: resolvedBaseUrl,
     apiKey: `$${AXO_CLOUD_TOKEN_ENV}`,
     api: "openai-completions",
+    streamSimple: createAxoCloudStreamSimple(options),
     models: baselineModels,
     async refreshModels(context: RefreshModelsContext): Promise<ProviderModelConfig[]> {
       const effectiveBaseUrl = context.baseUrl ? parseAxoCloudBaseUrl(context.baseUrl) : resolvedBaseUrl;
@@ -567,7 +1142,32 @@ export function registerAxoCloudProvider(
 ): { providerIds: string[]; baseUrl: string } {
   const environment = options.environment ?? process.env;
   const agentDir = options.agentDir ?? resolvePiAgentDir(environment);
-  const aggregateConfig = createAxoCloudProviderConfig({ ...options, environment, agentDir });
+  let sessionUi: ExtensionContext | undefined;
+  const baseRetry = options.retry ?? {};
+  const retry: AxoCloudRetryOptions = {
+    ...baseRetry,
+    onRetry: baseRetry.onRetry ?? (notice => {
+      if (sessionUi?.hasUI) {
+        try {
+          sessionUi.ui.notify(notice.message, "warning");
+          return;
+        } catch {
+          // Stale UI context: fall back to the non-TTY/debug logger.
+        }
+      }
+      logAxoCloudRetryNoticeFallback(notice);
+    }),
+  };
+  if (typeof pi.on === "function") {
+    pi.on("session_start", (_event, sessionContext) => {
+      sessionUi = sessionContext;
+    });
+    pi.on("session_shutdown", () => {
+      sessionUi = undefined;
+    });
+  }
+  const providerOptions: AxoCloudProviderOptions = { ...options, environment, agentDir, retry };
+  const aggregateConfig = createAxoCloudProviderConfig(providerOptions);
   const aggregateId = options.providerId ?? AXO_CLOUD_PROVIDER_ID;
   const baseUrl = aggregateConfig.baseUrl ?? DEFAULT_AXO_CLOUD_BASE_URL;
 
@@ -580,9 +1180,7 @@ export function registerAxoCloudProvider(
     pi.registerProvider(
       pinnedId,
       createAxoCloudProviderConfig({
-        ...options,
-        environment,
-        agentDir,
+        ...providerOptions,
         providerId: pinnedId,
         providerSlug: slug,
         baseUrl: providerPinnedBaseUrl(baseUrl, slug),
