@@ -329,6 +329,7 @@ export class CloudProviders {
   private readonly refreshing = new Map<string, Promise<{ credential: Credential; sealed: string } | null>>();
   private readonly catalogs = new Map<string, CatalogCache>();
   private readonly catalogDiagnostics = new Map<string, string>();
+  private readonly catalogBackoffUntil = new Map<string, number>();
   private readonly legacyAppOptOut: boolean;
   private chatgptMigrated = false;
   private migrating: Promise<ChatGPTMigrationResult> | null = null;
@@ -651,7 +652,7 @@ export class CloudProviders {
     return current;
   }
 
-  async snapshot(): Promise<CloudProvidersSnapshot> {
+  async snapshot(options: { staleWhileRevalidate?: boolean } = {}): Promise<CloudProvidersSnapshot> {
     await this.ensureMigrated();
     const rows = this.rows().filter(row => row.active);
     const candidates = await Promise.all(rows.map(async row => {
@@ -676,14 +677,48 @@ export class CloudProviders {
       try {
         // Decouple OAuth token refresh from the catalog fetch deadline so a slow cold-start refresh never starves model discovery.
         const resolveSignal = AbortSignal.timeout(RESOLVE_TIMEOUT_MS);
-        connection = await catalogDeadline(this.catalogConnection(row), resolveSignal);
+        // A stale-while-revalidate GET must not block on an OAuth refresh either; background catalog
+        // refresh retries the refresh on 401, and gateway/runtime resolution still refreshes on demand.
+        connection = await catalogDeadline(this.catalogConnection(row, { refresh: !options.staleWhileRevalidate }), resolveSignal);
         if (connection) {
-          applyConnection(connection);
-          const catalogSignal = AbortSignal.timeout(this.catalogTimeoutMs());
-          const result = await this.catalog(connection, catalogSignal);
-          connection = result.connection;
-          applyConnection(connection);
-          account.models = structuredClone(result.models);
+          const currentConnection = connection;
+          applyConnection(currentConnection);
+          if (options.staleWhileRevalidate) {
+            const cached = this.catalogs.get(row.id);
+            const fresh = cached?.identity === currentConnection.identity && !!cached.models && cached.expiresAt > this.now();
+            const stale = fresh ? cached!.models! : this.lastKnownGoodCatalog(currentConnection.row, cached);
+            const backoff = this.catalogBackoffUntil.get(row.id) ?? 0;
+            const inFlight = cached?.identity === currentConnection.identity && Boolean(cached.pending);
+            const scheduleRefresh = () => {
+              if (inFlight || this.now() < backoff) return;
+              const refreshSignal = AbortSignal.timeout(this.catalogTimeoutMs());
+              this.deps.waitUntil(this.catalog(currentConnection, refreshSignal).catch(() => undefined));
+            };
+            if (fresh) {
+              account.models = structuredClone(cached!.models!);
+            } else if (stale || this.catalogDiagnostics.has(row.id)) {
+              // Serve the persisted/last-known-good catalog immediately (or empty after a known
+              // failure) and refresh in the background. GET /api/v1/account/providers must not
+              // wait on upstream model listings once a catalog or failure is known.
+              if (stale) account.models = structuredClone(stale);
+              scheduleRefresh();
+            } else {
+              // First-ever catalog for this connected account (e.g. immediate GET after OAuth
+              // login): wait once for the bounded fetch so the settings page has models.
+              const catalogSignal = AbortSignal.timeout(this.catalogTimeoutMs());
+              const result = await this.catalog(currentConnection, catalogSignal);
+              connection = result.connection;
+              applyConnection(connection);
+              account.models = structuredClone(result.models);
+            }
+          } else {
+            // Synchronous snapshot (connect/login/mutations): wait for the bounded fetch.
+            const catalogSignal = AbortSignal.timeout(this.catalogTimeoutMs());
+            const result = await this.catalog(currentConnection, catalogSignal);
+            connection = result.connection;
+            applyConnection(connection);
+            account.models = structuredClone(result.models);
+          }
         }
       } catch { /* Public output never includes provider failure bodies or credentials. */ }
       return { row, account, connection };
@@ -736,8 +771,8 @@ export class CloudProviders {
   private catalogIdentity(row: Row, credential: Credential): string {
     return JSON.stringify([this.deps.accountId, row.id, row.generation, row.sealed, credential]);
   }
-  private async catalogConnection(before: Row): Promise<CatalogConnection | null> {
-    const resolved = await this.resolve(before.provider, before.id);
+  private async catalogConnection(before: Row, options: { refresh?: boolean } = {}): Promise<CatalogConnection | null> {
+    const resolved = await this.resolve(before.provider, before.id, options);
     const row = this.row(before.id);
     if (!resolved || !row || !row.active || before.generation !== row.generation) return null;
     return { resolved, row, identity: this.catalogIdentity(row, resolved.credential) };
@@ -798,6 +833,7 @@ export class CloudProviders {
           }
           const diagnostic = error instanceof CatalogError ? error.diagnostic : "timeout";
           this.catalogDiagnostics.set(id, diagnostic);
+          this.catalogBackoffUntil.set(id, this.now() + 30_000);
           return { models: [], connection, diagnostic };
         }
       }
@@ -855,14 +891,17 @@ export class CloudProviders {
             this.catalogs.set(id, fallbackSlot);
           }
           this.catalogDiagnostics.delete(id);
+          this.catalogBackoffUntil.delete(id);
           return { models: fallback, connection: activeConnection, diagnostic: null };
         }
       }
       if (this.catalogs.get(id) === slot) this.catalogs.delete(id);
       if (this.same(activeConnection.row)) {
         this.catalogDiagnostics.set(id, catalogError.diagnostic);
+        this.catalogBackoffUntil.set(id, this.now() + 30_000);
       } else {
         this.catalogDiagnostics.delete(id);
+        this.catalogBackoffUntil.delete(id);
       }
       return { models: [], connection: activeConnection, diagnostic: catalogError.diagnostic };
     })();
@@ -896,6 +935,7 @@ export class CloudProviders {
         );
       }
       this.catalogDiagnostics.delete(id);
+      this.catalogBackoffUntil.delete(id);
       return { models, connection: activeConnection, diagnostic: null };
     }
     if (this.catalogs.get(id) === slot) this.catalogs.delete(id);
@@ -907,8 +947,9 @@ export class CloudProviders {
     if (!parsed.success) throw new CloudProviderRefused("Invalid provider request");
     await this.ensureMigrated();
     const request = parsed.data;
+    const freshCatalog = request.op === "connectApiKey" || request.op === "completeLogin";
     switch (request.op) {
-      case "get": return this.snapshot();
+      case "get": return this.snapshot({ staleWhileRevalidate: true });
       case "startLogin": return this.startLogin(request.provider, request.label);
       case "pollLogin": return this.pollLogin(request.provider, request.flowId);
       case "completeLogin": await this.completeLogin(request.provider, request.flowId, request.code); break;
@@ -986,7 +1027,7 @@ export class CloudProviders {
         break;
       }
     }
-    return this.snapshot();
+    return this.snapshot({ staleWhileRevalidate: !freshCatalog });
   }
   private async validateTargets(targets: CloudProviderTarget[]) {
     const checked = await Promise.all(targets.map(async target => {
@@ -1007,6 +1048,7 @@ export class CloudProviders {
     if (!changed) throw new CloudProviderRefused("The connection changed. Start again.");
     this.catalogs.delete(row.id);
     this.catalogDiagnostics.delete(row.id);
+    this.catalogBackoffUntil.delete(row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE account_id = ?", row.id);
   }
   private async disconnect(row: Row) {
@@ -1022,6 +1064,7 @@ export class CloudProviders {
     if (this.deps.transaction) this.deps.transaction(remove); else remove();
     this.catalogs.delete(row.id);
     this.catalogDiagnostics.delete(row.id);
+    this.catalogBackoffUntil.delete(row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_flows WHERE account_id = ?", row.id);
     this.deps.sql.exec("DELETE FROM cloud_provider_cooldowns WHERE account_id = ?", row.id);
     const selection = this.selection();
@@ -1142,7 +1185,7 @@ export class CloudProviders {
   }
 
   /** Worker-only. An explicit account mismatch is never reinterpreted as a provider default. */
-  async resolve(provider?: CloudProviderId, accountId?: string): Promise<ResolvedCloudProvider | null> {
+  async resolve(provider?: CloudProviderId, accountId?: string, options: { refresh?: boolean } = {}): Promise<ResolvedCloudProvider | null> {
     await this.ensureMigrated();
     if (provider !== undefined && !cloudProviderIdSchema.safeParse(provider).success) return null;
     let row: Row | undefined;
@@ -1159,7 +1202,7 @@ export class CloudProviders {
     if (!row?.active || !this.owns(row)) return null;
     let credential = await this.open(row);
     if (!credential || !this.same(row)) return null;
-    if (credential.kind !== "apiKey" && credential.expiresAt !== null && credential.expiresAt - this.now() < MARGIN_MS) {
+    if (options.refresh !== false && credential.kind !== "apiKey" && credential.expiresAt !== null && credential.expiresAt - this.now() < MARGIN_MS) {
       const refreshed = await this.refresh(row, credential);
       const current = this.row(row.id);
       if (!refreshed || !current?.active || current.generation !== row.generation || current.sealed !== refreshed.sealed) return null;
@@ -1194,7 +1237,10 @@ export class CloudProviders {
         const sealed = await this.deps.keys.seal(row.seal_purpose, renewed);
         const changed = this.deps.sql.exec(`UPDATE cloud_provider_accounts SET sealed = ?, updated_at = ?
           WHERE id = ? AND active = 1 AND generation = ? AND sealed = ?`, sealed, this.now(), row.id, row.generation, row.sealed).rowsWritten;
-        if (changed) this.catalogs.delete(row.id);
+        if (changed) {
+          this.catalogs.delete(row.id);
+          this.catalogBackoffUntil.delete(row.id);
+        }
         return changed ? { credential: renewed as Credential, sealed } : null;
       } catch {
         if (invalidateOnFailure) {
@@ -1204,6 +1250,7 @@ export class CloudProviders {
           if (changed) {
             this.catalogs.delete(row.id);
             this.catalogDiagnostics.delete(row.id);
+            this.catalogBackoffUntil.delete(row.id);
           }
         }
         return null;
@@ -1231,6 +1278,10 @@ export class CloudProviders {
     const { url, headers } = catalogRequest(resolved);
     const models = new Map<string, CloudModel>();
     const seenPages = new Set<string>();
+    // Start the Workers AI catalog lookup in parallel with the AI Gateway compat catalog.
+    const workersAiPromise = resolved.provider === "cloudflare"
+      ? fetchCloudflareWorkersAiCatalog(resolved, this.deps.fetcher, signal)
+      : null;
     for (let page = 0; page < 10; page++) {
       let response: Response;
       try {
@@ -1278,8 +1329,11 @@ export class CloudProviders {
       }
       const parsedPage = parseCatalogModels(resolved, body);
       if (resolved.provider === "cloudflare") {
-        if (parsedPage.length === 0) return [];
-        const workersAi = await fetchCloudflareWorkersAiCatalog(resolved, this.deps.fetcher, signal);
+        if (parsedPage.length === 0) {
+          void workersAiPromise?.catch(() => undefined);
+          return [];
+        }
+        const workersAi = await workersAiPromise!;
         const compatWithoutStaleWorkersAi = workersAi.authoritative
           ? parsedPage.filter(m => !m.id.startsWith("workers-ai/"))
           : parsedPage;

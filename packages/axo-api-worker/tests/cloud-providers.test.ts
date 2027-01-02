@@ -610,7 +610,7 @@ test("all four stalled providers run in parallel under one bounded deadline, inc
   try {
     const pending = f.providers.snapshot();
     await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(started.length, 5, "one slow provider must not serialize the other requests");
+    assert.equal(started.length, 6, "one slow provider must not serialize the other requests (Cloudflare starts compat and Workers AI in parallel)");
     const snapshot = await pending;
     assert.ok(Date.now() - start < 750, "total catalog wait is bounded, not 4 x timeout");
     assert.ok(snapshot.providers.every(p => p.connected && p.models.length === 0));
@@ -1005,4 +1005,80 @@ test("existing cloud provider account rows migrate to an empty model policy", as
   const snapshot = cloudProvidersSnapshotSchema.parse(await store.snapshot());
   const account = entry(snapshot).accounts.find(a => a.accountId === id)!;
   assert.deepEqual(account.modelPolicy, { allowed: [], forbidden: [] });
+});
+
+test("GET provider snapshot serves persisted catalog immediately and refreshes in the background", async () => {
+  const f = fixture({ catalogTimeoutMs: 2_000 });
+  f.openai.modelCatalog = { models: [{ slug: "gpt-6.1-sol", display_name: "GPT 6.1 Sol" }] };
+  await f.login();
+  const initial = await f.providers.request({ op: "get" }) as CloudProvidersSnapshot;
+  assert.deepEqual(entry(initial).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+
+  // Cold Durable Object: empty in-memory cache, persisted last_catalog_json available.
+  const restarted = new CloudProviders(f.deps);
+  const gate = deferred<Response>();
+  const entered = deferred<void>();
+  f.handle(async request => {
+    if (request.url.includes("/codex/models")) { entered.resolve(); return gate.promise; }
+    return null;
+  });
+  const backgroundBefore = f.background.length;
+  const started = Date.now();
+  const fast = await Promise.race([
+    restarted.request({ op: "get" }) as Promise<CloudProvidersSnapshot>,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("GET providers blocked on upstream catalog")), 300)),
+  ]);
+  assert.ok(Date.now() - started < 300);
+  assert.deepEqual(entry(fast).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+  await entered.promise;
+  assert.ok(f.background.length > backgroundBefore, "a background refresh was scheduled");
+  gate.resolve(json({ models: [{ slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol" }] }));
+  await Promise.all(f.background.slice(backgroundBefore));
+  const refreshed = await restarted.request({ op: "get" }) as CloudProvidersSnapshot;
+  assert.deepEqual(entry(refreshed).models, [{ id: "gpt-6.2-sol", label: "GPT 6.2 Sol" }]);
+});
+
+test("Cloudflare compat and Workers AI catalog requests run in parallel", async () => {
+  const cfAccount = "0f436d2aabf1f872be90b8dd9d5715e6";
+  const f = fixture({ catalogTimeoutMs: 500 });
+  const compatGate = deferred<void>();
+  let workersAiStarted = false;
+  f.handle(async request => {
+    const url = new URL(request.url);
+    if (url.pathname === `/v1/${cfAccount}/default/compat/models`) {
+      await compatGate.promise;
+      return json({ object: "list", data: [{ id: "anthropic/claude-opus-4-6" }] });
+    }
+    if (url.pathname === `/client/v4/accounts/${cfAccount}/ai/models/search`) {
+      workersAiStarted = true;
+      compatGate.resolve();
+      return json({ success: true, result: [{ name: "@cf/openai/gpt-oss-120b", properties: [] }] });
+    }
+    return null;
+  });
+  const snapshot = await f.providers.request({
+    op: "connectApiKey",
+    provider: "cloudflare",
+    apiKey: "cf-parallel-token",
+    cloudflareAccountId: cfAccount,
+  }) as CloudProvidersSnapshot;
+  assert.equal(workersAiStarted, true, "Workers AI catalog request starts before compat catalog resolves");
+  const ids = entry(snapshot, "cloudflare").accounts[0]!.models.map(m => m.id);
+  assert.ok(ids.includes("anthropic/claude-opus-4-6"));
+  assert.ok(ids.includes("workers-ai/@cf/openai/gpt-oss-120b"));
+});
+
+test("GET provider snapshot does not block on a failing catalog with no last-known-good and backs off", async () => {
+  const f = fixture({ catalogTimeoutMs: 250 });
+  const gate = deferred<Response>();
+  f.handle(async () => gate.promise);
+  const connected = await f.providers.request({ op: "connectApiKey", provider: "xai", apiKey: "failing-catalog-key" }) as CloudProvidersSnapshot;
+  assert.equal(entry(connected, "xai").connected, true);
+  assert.deepEqual(entry(connected, "xai").models, []);
+  const callsBefore = f.calls.length;
+  const started = Date.now();
+  const fast = await f.providers.request({ op: "get" }) as CloudProvidersSnapshot;
+  assert.ok(Date.now() - started < 150, "GET must not block on the known failing catalog");
+  assert.deepEqual(entry(fast, "xai").models, []);
+  assert.equal(f.calls.length, callsBefore, "backoff suppresses repeated background catalog requests");
 });
