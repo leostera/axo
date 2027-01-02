@@ -372,6 +372,8 @@ test("cloud timers paginate with cursor and enforce owner quota", async () => {
   assert.deepEqual(seen, ids);
   assert.equal(pages, 3);
   assert.equal((await callError(f.runtime, "timers_list", { cursor: "bad" }, owner)).error.code, "invalid_argument");
+  const encoded = btoa(JSON.stringify({ v: 1, createdAt: "1970-01-01T00:00:00.000Z", id: "a_b-c:d" })).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  assert.equal((await call(f.runtime, "timers_list", { cursor: `tmrc:${encoded}` }, owner)).timers.length, 5);
 
   for (let i = 5; i < 32; i++) {
     await call(f.runtime, "timers_create_after", { text: `Timer ${i}`, delayMs: 60_000, target: "self" }, owner);

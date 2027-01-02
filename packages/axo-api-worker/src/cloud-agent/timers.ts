@@ -184,7 +184,7 @@ function decodeCursor(raw: string): { createdAt: string; id: string } {
   const body = raw.startsWith("tmrc:") ? raw.slice(5) : "";
   if (!body) fail("invalid_argument", "Invalid timer pagination cursor.");
   try {
-    const padded = body.replaceAll("-", "+").replaceAll("/", "_") + "=".repeat((4 - (body.length % 4)) % 4);
+    const padded = body.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (body.length % 4)) % 4);
     const parsed = JSON.parse(atob(padded)) as { v?: unknown; createdAt?: unknown; id?: unknown };
     if (parsed.v !== 1 || typeof parsed.createdAt !== "string" || typeof parsed.id !== "string") {
       fail("invalid_argument", "Invalid timer pagination cursor.");
@@ -443,18 +443,26 @@ export class CloudTimers {
   /** Resolve timers left mid-firing by eviction or a restart without duplicating admitted prompts. */
   recover(): void {
     const now = Date.now();
+    let changed = false;
     for (const row of this.deps.sql.exec<TimerRow>("SELECT * FROM cloud_timers WHERE status='firing'").toArray()) {
       const requestId = row.last_request_id ?? `timer:${row.id}:${row.fired_count + 1}`;
       const admitted = this.deps.sql.exec("SELECT 1 FROM cloud_prompts WHERE id=?", requestId).toArray().length > 0;
       if (admitted) {
         this.finalize(row, row.scheduled_for ?? now, now, "accepted");
+      } else if (row.cancel_requested) {
+        this.deps.sql.exec(
+          "UPDATE cloud_timers SET status='cancelled', next_fire_at=NULL, scheduled_for=NULL, retired_at=? WHERE id=?",
+          now, row.id,
+        );
       } else {
         this.deps.sql.exec(
           "UPDATE cloud_timers SET status='scheduled', next_fire_at=?, scheduled_for=NULL, last_request_id=NULL WHERE id=?",
           now, row.id,
         );
+        changed = true;
       }
     }
+    if (changed) this.deps.workChanged();
   }
 
   async runDue(now = Date.now()): Promise<void> {
