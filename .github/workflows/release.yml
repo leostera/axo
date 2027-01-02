@@ -1,0 +1,204 @@
+name: Release
+
+# Main pushes only run CI. The operator is the explicit release entrypoint:
+# create and push an immutable annotated tag vMAJOR.MINOR at frozen main.
+# Pushing the tag builds, stages, verifies and publishes unsigned CI artifacts
+# to a GitHub Release. It never writes the production CDN or cdn/latest.json;
+# canonical notarized Mac releases remain tools/release/publish.sh's job.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: axo-release
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  NODE_VERSION: "24"
+  PNPM_VERSION: "10.34.9"
+
+jobs:
+  source:
+    name: Release source preflight
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Require exact clean integrated version source, annotated tag and guarded environment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-ci.mjs preflight --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA"
+
+  build:
+    needs: source
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            arch: ARM64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: X64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: X64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: ARM64
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            arch: X64
+    steps:
+      - name: Disable CRLF checkout conversion
+        run: git config --global core.autocrlf false
+      - name: Enable Git long paths
+        if: contains(matrix.target, 'windows')
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Require matching native runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          ACTUAL_ARCH: ${{ runner.arch }}
+        run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+      - name: Install Linux build dependencies
+        if: contains(matrix.target, 'linux')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev \
+            libx11-dev libxi-dev libxtst-dev libxkbcommon-dev \
+            dpkg-dev fakeroot
+      - name: Install XcodeGen
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: brew install xcodegen
+      - name: Install JS dependencies
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: Build and package
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+        run: ./.github/scripts/package-target.sh ${{ matrix.target }}
+      - name: Build and package (Windows)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: ./.github/scripts/package-target.ps1 -Target ${{ matrix.target }} -Test
+      - name: Check exact binary version
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          axod_build=$(node -p 'require("./config.json").builds.axod')
+          case "$TARGET" in
+            *windows*) axo=dist/Axo-Windows/axo.exe; axod=dist/Axo-Windows/axod.exe ;;
+            *) axo=target/release/axo; axod=target/release/axod ;;
+          esac
+          node .github/scripts/release-ci.mjs binary-version \
+            --version "$version" --axo "$axo" --axod "$axod" --axod-build "$axod_build"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: target/release-ci/archives/*
+          if-no-files-found: error
+
+  stage:
+    needs: build
+    name: Stage tested release
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: target/release-ci/archives
+          merge-multiple: true
+      - name: Freeze complete tested file inventory
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-ci.mjs manifest --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA" --out target/release-ci/manifest.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-tested
+          path: target/release-ci
+          if-no-files-found: error
+
+  apply:
+    needs: stage
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+      deployments: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-tested
+          path: target/release-ci
+      - name: Reconcile GitHub release state before the first mutation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-ci.mjs reconcile --manifest target/release-ci/manifest.json
+      - name: Publish GitHub release from a complete draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-ci.mjs apply --channel github --manifest target/release-ci/manifest.json

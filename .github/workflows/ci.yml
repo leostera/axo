@@ -1,0 +1,322 @@
+name: CI
+
+# Main pushes run checks and build all release artifacts, but never publish.
+# Releases are cut by pushing an annotated vMAJOR.MINOR tag (see release.yml).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: axo-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  NODE_VERSION: "24"
+  PNPM_VERSION: "10.34.9"
+
+jobs:
+  release-tooling:
+    name: Release tooling tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+      - name: Test release guards, manifest and publisher without external actions
+        run: |
+          set -euo pipefail
+          node --test .github/scripts/release/*.test.mjs
+          python3 -c 'import ast; ast.parse(open(".github/scripts/verify_release.py").read())'
+          bash -n .github/scripts/package-target.sh
+          shellcheck .github/scripts/package-target.sh
+
+  gates-rust-linux:
+    name: Gates · Rust (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev \
+            libx11-dev libxi-dev libxtst-dev libxkbcommon-dev
+      - name: Prepare pinned third-party Rust dependencies
+        run: node tools/rust/prepare.mjs
+      - name: Rust workspace tests
+        run: cargo test --workspace --exclude axo-sudo --exclude axo-server
+      - name: Rust server tests (serialized)
+        run: cargo test -p axo-server -- --test-threads=1
+      - name: Rust sudo tests
+        run: cargo test -p axo-sudo
+
+  gates-js:
+    name: Gates · JS/TS, Spock, site & worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: JS/TS package tests
+        run: pnpm run test:js
+      - name: Spock specs and conformance
+        run: pnpm run test:spock
+      - name: Site typecheck
+        run: pnpm --dir sites/axo.leostera.dev run typecheck
+      - name: API worker typecheck
+        run: pnpm --dir packages/axo-api-worker run typecheck
+
+  gates-apple:
+    name: Gates · SwiftPM & tooling (macOS)
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: Prepare Rust daemon fixture for Swift interop tests
+        run: |
+          node tools/rust/prepare.mjs
+          cargo build -p axod --bin axod --bin fake_pi
+      - name: SwiftPM tests
+        run: swift test --package-path apple
+      - name: Tooling and release helper tests
+        run: pnpm run test:tools
+
+  build-macos:
+    name: Build · ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            arch: ARM64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: X64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Require matching native runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          ACTUAL_ARCH: ${{ runner.arch }}
+        run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: Install XcodeGen
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: brew install xcodegen
+      - name: Build and package
+        run: ./.github/scripts/package-target.sh ${{ matrix.target }}
+      - name: Check exact binary version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./config.json").version')
+          axod_build=$(node -p 'require("./config.json").builds.axod')
+          node .github/scripts/release-ci.mjs binary-version \
+            --version "$version" --axo target/release/axo --axod target/release/axod \
+            --axod-build "$axod_build"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: target/release-ci/archives/*
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    name: Build · ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: X64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: ARM64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Require matching native runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          ACTUAL_ARCH: ${{ runner.arch }}
+        run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev \
+            libx11-dev libxi-dev libxtst-dev libxkbcommon-dev \
+            dpkg-dev fakeroot
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: Build and package
+        run: ./.github/scripts/package-target.sh ${{ matrix.target }}
+      - name: Check exact binary version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./config.json").version')
+          axod_build=$(node -p 'require("./config.json").builds.axod')
+          node .github/scripts/release-ci.mjs binary-version \
+            --version "$version" --axo target/release/axo --axod target/release/axod \
+            --axod-build "$axod_build"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: target/release-ci/archives/*
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows:
+    name: Build · x86_64-pc-windows-msvc
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Enable Git long paths
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Require matching native runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: X64
+          ACTUAL_ARCH: ${{ runner.arch }}
+        run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+      - name: Build and package
+        shell: pwsh
+        run: ./.github/scripts/package-target.ps1 -Target x86_64-pc-windows-msvc -Test
+      - name: Check exact binary version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./config.json").version')
+          axod_build=$(node -p 'require("./config.json").builds.axod')
+          node .github/scripts/release-ci.mjs binary-version \
+            --version "$version" --axo dist/Axo-Windows/axo.exe --axod dist/Axo-Windows/axod.exe \
+            --axod-build "$axod_build"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: target/release-ci/archives/*
+          if-no-files-found: error
+          retention-days: 30
+
+  manifest:
+    name: Manifest
+    needs:
+      - release-tooling
+      - gates-rust-linux
+      - gates-js
+      - gates-apple
+      - build-macos
+      - build-linux
+      - build-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: target/release-ci/archives
+          merge-multiple: true
+      - name: Freeze manifest and checksums
+        run: node .github/scripts/ci-manifest.mjs
+      - name: Verify checksums
+        run: (cd target/release-ci/archives && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle
+          path: |
+            target/release-ci/manifest.json
+            target/release-ci/archives
+          if-no-files-found: error
+          retention-days: 30
+      - name: Write job summary
+        run: cat target/release-ci/manifest.json >> "$GITHUB_STEP_SUMMARY"
