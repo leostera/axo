@@ -41,4 +41,5 @@ jobs:
       - name: Verify CDN bytes, notarized macOS app and promote GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node .github/scripts/canonical-release.mjs --tag "${{ inputs.tag }}"
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: node .github/scripts/canonical-release.mjs --tag "$RELEASE_TAG"

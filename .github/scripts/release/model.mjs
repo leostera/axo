@@ -67,6 +67,18 @@ export function parseTag(tag) {
   return { tag, version: parseVersion(tag.slice(1)) };
 }
 
+// GitHub's "latest" release can still carry a pre-v0.13x legacy tag such as
+// mac-0.133-build402-20261231. New releases use canonical vMAJOR.MINOR tags.
+const LEGACY_LATEST_TAG = /^mac-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-build\d+-\d{8}$/;
+
+export function parseLatestTag(tag) {
+  requireThat(typeof tag === "string", "invalid current latest release tag");
+  const legacy = LEGACY_LATEST_TAG.exec(tag);
+  if (legacy) return { tag, version: parseVersion(legacy[1]) };
+  requireThat(tag.startsWith("v"), "invalid current latest release tag");
+  return parseTag(tag);
+}
+
 export function parseSha(value) {
   requireThat(/^[a-f0-9]{40}$/.test(value), "expected full lowercase source SHA");
   return value;
@@ -187,8 +199,7 @@ export function changelogFor(root, version) {
 
 export function latestDecision(version, latestTag) {
   if (latestTag === undefined || latestTag === null) return "advance";
-  requireThat(typeof latestTag === "string" && latestTag.startsWith("v"), "invalid current latest release tag");
-  const latest = parseTag(latestTag).version;
+  const latest = parseLatestTag(latestTag).version;
   const left = version.split(".").map(Number);
   const right = latest.split(".").map(Number);
   const index = left.findIndex((n, i) => n !== right[i]);

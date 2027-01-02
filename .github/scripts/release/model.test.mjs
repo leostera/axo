@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  ARCHIVES, ARCHIVE_NAMES, ARCHIVE_DIR, SIGNING, checkVersions, latestDecision, parseManifest,
+  ARCHIVES, ARCHIVE_NAMES, ARCHIVE_DIR, SIGNING, checkVersions, latestDecision, parseLatestTag, parseManifest,
   parseSha, parseTag, parseVersion, reconcileBytes, releaseNotes,
 } from "./model.mjs";
 import { assertReleaseEnvironment, assertSourceCi } from "./environment.mjs";
@@ -59,7 +59,33 @@ test("latest release never moves backwards", () => {
   assert.equal(latestDecision("0.134", undefined), "advance");
   assert.equal(latestDecision("0.134", "v0.133"), "advance");
   assert.equal(latestDecision("0.133", "v0.133"), "keep");
+  assert.equal(latestDecision("0.135", "v0.134"), "advance");
+  assert.equal(latestDecision("0.134", "v0.134"), "keep");
   assert.throws(() => latestDecision("0.132", "v0.133"));
+  assert.throws(() => latestDecision("0.134", "v0.135"));
+});
+
+test("legacy mac-* latest tags parse to their MAJOR.MINOR version", () => {
+  assert.deepEqual(parseLatestTag("mac-0.133-build402-20261231"), {
+    tag: "mac-0.133-build402-20261231", version: "0.133",
+  });
+  assert.deepEqual(parseLatestTag("v0.134"), { tag: "v0.134", version: "0.134" });
+  for (const invalid of [
+    "mac-0.133-build402", "mac-0.133-20261231", "mac-0.133.0-build1-20261231",
+    "mac-0.133-build0x1-20261231", "mac-0.133-build1-2026123", "v0.133.0", "0.133", "", null,
+  ]) {
+    assert.throws(() => parseLatestTag(invalid), `expected rejection: ${String(invalid)}`);
+  }
+});
+
+test("legacy latest release tags decide like canonical tags", () => {
+  // Live GitHub latest release is the legacy mac-0.133 build tag.
+  assert.equal(latestDecision("0.134", "mac-0.133-build402-20261231"), "advance");
+  assert.equal(latestDecision("0.134", "mac-0.134-build403-20261231"), "keep");
+  assert.throws(() => latestDecision("0.134", "mac-0.135-build404-20261231"));
+  assert.throws(() => latestDecision("0.134", "mac-0.135-build1-20260101"));
+  assert.equal(latestDecision("0.135", "mac-0.134-build403-20261231"), "advance");
+  assert.throws(() => latestDecision("0.134", "latest"), /invalid current latest release tag/);
 });
 
 test("published byte reconciliation fails closed on conflict", () => {

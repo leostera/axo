@@ -36,9 +36,10 @@ jobs:
       - name: Test release guards, manifest, publishers and packaging without external actions
         run: |
           set -euo pipefail
-          node --test .github/scripts/release/*.test.mjs tools/release/checksums_test.mjs tools/release/cut_test.mjs
+          node --test .github/scripts/release/*.test.mjs .github/scripts/canonical-release-lib.test.mjs tools/release/checksums_test.mjs tools/release/cut_test.mjs
           python3 -c 'import ast; ast.parse(open(".github/scripts/verify_release.py").read())'
-          node --check .github/scripts/canonical-release.mjs .github/scripts/ci-manifest.mjs .github/scripts/check-spock-ci.mjs
+          python3 -m unittest discover -s .github/scripts -p 'verify_release_test.py'
+          node --check .github/scripts/canonical-release.mjs .github/scripts/canonical-release-lib.mjs .github/scripts/ci-manifest.mjs .github/scripts/check-spock-ci.mjs
           bash -n .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
           shellcheck .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
           sh -n linux/packaging/install.sh

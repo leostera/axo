@@ -53,7 +53,7 @@ export async function reconcile(manifest, root, io = providers) {
   const latestRelease = await jsonFrom(io, `${API}/releases/latest`, true);
   if (latestRelease !== null) {
     const latest = object(latestRelease, "latest GitHub release").tag_name;
-    requireThat(typeof latest === "string" && latest.startsWith("v"), "invalid latest GitHub release tag");
+    requireThat(typeof latest === "string", "invalid latest GitHub release tag");
     latestDecision(manifest.version, latest);
   }
   const github = await githubState(manifest, io);

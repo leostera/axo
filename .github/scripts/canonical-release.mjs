@@ -11,6 +11,7 @@ import { basename, join, resolve } from "node:path";
 import {
   REPO, changelogFor, checkVersions, commitsSinceTag, parseTag, readConfig, requireThat,
 } from "./release/model.mjs";
+import { requireAppleTeam, verifyCodesignIdentity } from "./canonical-release-lib.mjs";
 import {
   checksumEntries, formatChecksums, parseLatestRelease,
 } from "../../tools/release/checksums.mjs";
@@ -55,6 +56,7 @@ async function download(url, cap = 512 * 1024 * 1024) {
 }
 
 function verifyNotarizedMac(zipPath, version, builds, source, team) {
+  const expectedTeam = requireAppleTeam(team);
   const work = mkdtempSync(join(tmpdir(), "axo-canonical-mac-"));
   try {
     execFileSync("/usr/bin/ditto", ["-x", "-k", zipPath, work], { stdio: "inherit" });
@@ -70,14 +72,7 @@ function verifyNotarizedMac(zipPath, version, builds, source, team) {
     const embedded = String(info.AXOGitCommit ?? "");
     requireThat(embedded.length >= 7 && source.startsWith(embedded), "canonical app commit differs");
     execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { stdio: "inherit" });
-    const details = execFileSync("/usr/bin/codesign", ["-dv", "--verbose=4", app], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    });
-    const actualTeam = details.split("\n").find((line) => line.startsWith("TeamIdentifier="))?.slice("TeamIdentifier=".length);
-    requireThat(actualTeam === team, `canonical app team differs: ${actualTeam}`);
-    requireThat(/Authority=Developer ID Application: /.test(execFileSync("/usr/bin/codesign", ["-dvv", app], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    })), "canonical app lacks Developer ID Application signature");
+    verifyCodesignIdentity(app, expectedTeam);
     execFileSync("/usr/sbin/spctl", ["--assess", "--type", "execute", app], { stdio: "inherit" });
     execFileSync("/usr/bin/xcrun", ["stapler", "validate", app], { stdio: "inherit" });
   } finally {
@@ -97,6 +92,7 @@ requireThat(git("cat-file", "-t", `refs/tags/${tag}`) === "tag", "release tag mu
 requireThat(git("rev-parse", `refs/tags/${tag}^{commit}`) === source, "tag points at a different commit");
 checkVersions(root, version);
 const config = JSON.parse(readFileSync(join(root, "config.json"), "utf8"));
+const appleTeam = requireAppleTeam(config.apple?.team);
 const { builds } = readConfig(root);
 const latestUrl = config.publish?.url;
 requireThat(typeof latestUrl === "string", "config.json publish.url is missing");
@@ -128,7 +124,7 @@ writeFileSync(sumsPath, formatChecksums(release));
 files.push(sumsPath);
 
 const macEntry = entries.find((entry) => entry.target === "aarch64-apple-darwin");
-verifyNotarizedMac(join(outDir, macEntry.filename), version, builds, source, config.apple?.team);
+verifyNotarizedMac(join(outDir, macEntry.filename), version, builds, source, appleTeam);
 
 const notes = [
   `# Axo ${version}`,

@@ -21,8 +21,12 @@ from pathlib import Path
 
 REPO = "leostera/axo"
 GITHUB = f"https://api.github.com/repos/{REPO}"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MACOS_INSTALLER_VERIFY = REPO_ROOT / "tools/apple/installer/verify_macos_installer.sh"
 ARCHIVES = {
     "axo-aarch64-apple-darwin.app.zip": "app",
+    "axo-aarch64-apple-darwin.pkg": "pkg",
+    "axo-aarch64-apple-darwin.dmg": "dmg",
     "axo-aarch64-apple-darwin.tar.gz": "host",
     "axo-x86_64-apple-darwin.tar.gz": "host",
     "axo-x86_64-unknown-linux-gnu.tar.gz": "host",
@@ -170,8 +174,9 @@ def verify_public_release(release_tag, version, sha, manifest, tested, work):
     require(script_check.returncode == 0, f"Linux install script syntax failed: {script_check.stderr.strip()}")
     pkg = work / "axo-aarch64-apple-darwin.pkg"
     dmg = work / "axo-aarch64-apple-darwin.dmg"
+    require(MACOS_INSTALLER_VERIFY.is_file(), f"missing macOS installer verifier: {MACOS_INSTALLER_VERIFY}")
     verify = subprocess.run([
-        "/bin/bash", "tools/apple/installer/verify_macos_installer.sh",
+        "/bin/bash", str(MACOS_INSTALLER_VERIFY),
         "--pkg", str(pkg), "--dmg", str(dmg),
         "--expected-version", version, "--expected-build", str(manifest["builds"]["mac"]),
         "--expected-commit", sha,

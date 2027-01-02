@@ -3,7 +3,7 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { ARCHIVE_NAMES, ARCHIVE_DIR } from "./model.mjs";
-import { githubState, publishGithub } from "./publish.mjs";
+import { githubState, publishGithub, reconcile } from "./publish.mjs";
 
 const bytes = new Uint8Array([120]);
 const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -22,7 +22,7 @@ function manifest() {
   };
 }
 
-function fakeGithub() {
+function fakeGithub({ latestTag = "mac-0.133-build402-20261231" } = {}) {
   let state = null;
   let prerelease = false;
   const calls = [];
@@ -35,8 +35,15 @@ function fakeGithub() {
   });
   const io = {
     env: { GH_TOKEN: "fixture-only" },
-    async read(url) {
+    async read(url, missing = false) {
       const encoded = (value) => new TextEncoder().encode(JSON.stringify(value));
+      if (url === "https://api.github.com/repos/leostera/axo/releases/latest") {
+        if (latestTag === null) {
+          if (missing) return null;
+          throw new Error("404 latest release");
+        }
+        return encoded({ tag_name: latestTag });
+      }
       if (url.startsWith("https://api.github.com/repos/leostera/axo/releases?per_page=100&page=")) {
         return encoded(state === null ? [] : [{
           id: 123,
@@ -89,4 +96,26 @@ test("existing draft assets are verified against the manifest", async () => {
   const state = await githubState(manifest(), io);
   assert.equal(state.draft, true);
   assert.equal(state.assets.length, ARCHIVE_NAMES.length);
+});
+
+test("reconcile advances past a legacy mac-* latest release", async () => {
+  const { io, setState } = fakeGithub({ latestTag: "mac-0.133-build402-20261231" });
+  setState("draft");
+  const result = await reconcile(manifest(), null, io);
+  assert.equal(result.githubAssets.length, ARCHIVE_NAMES.length);
+});
+
+test("reconcile keeps on a same-version legacy tag and rejects a newer one", async () => {
+  const same = fakeGithub({ latestTag: "mac-0.133-build402-20261231" });
+  same.setState("draft");
+  assert.equal((await reconcile(manifest(), null, same.io)).githubAssets.length, ARCHIVE_NAMES.length);
+  const newer = fakeGithub({ latestTag: "mac-0.135-build500-20270101" });
+  newer.setState("draft");
+  await assert.rejects(() => reconcile(manifest(), null, newer.io), /never downgrade latest/);
+  const bogus = fakeGithub({ latestTag: "not-a-release-tag" });
+  bogus.setState("draft");
+  await assert.rejects(() => reconcile(manifest(), null, bogus.io), /invalid current latest release tag/);
+  const absent = fakeGithub({ latestTag: null });
+  absent.setState("draft");
+  assert.equal((await reconcile(manifest(), null, absent.io)).githubAssets.length, ARCHIVE_NAMES.length);
 });
