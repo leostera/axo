@@ -1,7 +1,8 @@
-/* Axo web service worker. Generated at build time from sites/axo.leostera.dev/src/service-worker.js. */
+/* Axo web service worker template. Generated at build time by sites/axo.leostera.dev/vite.config.ts. */
+export const SERVICE_WORKER_TEMPLATE = `/* Axo web service worker. Generated at build time from sites/axo.leostera.dev/src/service-worker.ts. */
 const SW_VERSION = __AXO_SW_VERSION__;
 const CACHE_PREFIX = "axo-shell-";
-const CACHE_NAME = `${CACHE_PREFIX}${SW_VERSION}`;
+const CACHE_NAME = \`\${CACHE_PREFIX}\${SW_VERSION}\`;
 const PRECACHE_URLS = __AXO_SW_PRECACHE__;
 const OFFLINE_URL = "/offline.html";
 const PRECACHE_PATHS = new Set(PRECACHE_URLS.map((url) => new URL(url, self.location.origin).pathname));
@@ -39,7 +40,7 @@ async function cacheFirst(request, cache) {
 async function handleNavigation(request) {
   try {
     const response = await fetch(request);
-    if (response && response.ok && /text\/html/i.test(response.headers.get("content-type") || "")) {
+    if (response && response.ok && /text\\/html/i.test(response.headers.get("content-type") || "")) {
       const url = new URL(request.url);
       const shell = url.pathname === "/" ? "/" : "/app";
       const cache = await caches.open(CACHE_NAME);
@@ -53,7 +54,7 @@ async function handleNavigation(request) {
     const offline = await cache.match(OFFLINE_URL);
     if (offline) return offline;
     return new Response(
-      "<!doctype html><meta charset=\"utf-8\"><title>Axo — Offline</title><body style=\"font:16px system-ui;padding:3rem;text-align:center\"><h1>You’re offline</h1><p>Reconnect to reach Axo.</p><button onclick=\"location.reload()\">Try again</button></body>",
+      "<!doctype html><meta charset=\\"utf-8\\"><title>Axo — Offline</title><body style=\\"font:16px system-ui;padding:3rem;text-align:center\\"><h1>You’re offline</h1><p>Reconnect to reach Axo.</p><button onclick=\\"location.reload()\\">Try again</button></body>",
       { status: 503, headers: { "Content-Type": "text/html; charset=utf-8" } },
     );
   }
@@ -74,7 +75,7 @@ self.addEventListener("activate", (event) => {
     // hashed chunks; remove every older generation on activation. Generation names start with a
     // numeric build timestamp; non-numeric (dev) caches are never preferred as the previous build.
     const generation = (key) => {
-      const match = /^axo-shell-(\d+)-/.exec(key);
+      const match = /^axo-shell-(\\d+)-/.exec(key);
       return match ? Number(match[1]) : -1;
     };
     const previous = keys
@@ -110,3 +111,4 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(caches.open(CACHE_NAME).then((cache) => cacheFirst(request, cache)));
   }
 });
+`;

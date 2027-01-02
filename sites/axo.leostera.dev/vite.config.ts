@@ -2,9 +2,8 @@ import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
+import { SERVICE_WORKER_TEMPLATE } from "./src/service-worker.ts";
 
 /** The commit this build is from, shown on the sign-in page: "91ef481", or "91ef481+" with changes. */
 function webBuild(): string {
@@ -45,8 +44,7 @@ const PWA_PRECACHE_URLS = [
 ] as const;
 
 function renderServiceWorker(version: string, urls: readonly string[]): string {
-  const template = readFileSync(resolve(import.meta.dirname, "src/service-worker.js"), "utf8");
-  return template
+  return SERVICE_WORKER_TEMPLATE
     .replace("__AXO_SW_VERSION__", JSON.stringify(version))
     .replace("__AXO_SW_PRECACHE__", JSON.stringify(urls));
 }

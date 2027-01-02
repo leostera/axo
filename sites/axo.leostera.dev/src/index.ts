@@ -2,7 +2,7 @@ import api, { liveSnapshot } from "@axo/api-worker";
 import { installScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
 import { downloadsResponse } from "./downloads.ts";
 import { readStoredSnapshot, servableShare, sharePageHtml, shareRoute, transcriptResponse, type ShareRoute } from "./share-page.ts";
-import serviceWorkerTemplate from "./service-worker.js?raw";
+import { SERVICE_WORKER_TEMPLATE } from "./service-worker.ts";
 
 export {
   AxoAccountDirectory,
@@ -113,7 +113,7 @@ async function pwaAsset(request: Request, env: WorkerEnvironment, pathname: stri
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
       });
     }
-    const source = serviceWorkerTemplate
+    const source = SERVICE_WORKER_TEMPLATE
       .replace("__AXO_SW_VERSION__", JSON.stringify("dev"))
       .replace("__AXO_SW_PRECACHE__", JSON.stringify(DEV_SW_PRECACHE));
     return new Response(request.method === "HEAD" ? null : source, { status: 200, headers });

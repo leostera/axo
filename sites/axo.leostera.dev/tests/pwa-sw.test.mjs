@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { test } from "node:test";
 import vm from "node:vm";
+import { SERVICE_WORKER_TEMPLATE } from "../src/service-worker.ts";
 
 const ORIGIN = "https://axo.example";
 const PRECACHE = [
@@ -16,8 +15,7 @@ const PRECACHE = [
 const VERSION = "1000-test";
 
 function loadServiceWorker() {
-  const template = readFileSync(resolve(import.meta.dirname, "../src/service-worker.js"), "utf8");
-  const source = template
+  const source = SERVICE_WORKER_TEMPLATE
     .replace("__AXO_SW_VERSION__", JSON.stringify(VERSION))
     .replace("__AXO_SW_PRECACHE__", JSON.stringify(PRECACHE));
 
