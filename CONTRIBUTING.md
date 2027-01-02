@@ -4,17 +4,19 @@ Thanks for your interest in Axo. The project is under active development, so beh
 
 ## Before you start
 
-- Axo's native app, daemon, and iOS client are developed on macOS with Xcode.
+- Axo's native apps, daemon, and mobile clients are developed on macOS with Xcode; headless Linux and Windows hosts build from the same Rust workspace with their platform toolchains.
 - Axo uses native per-ecosystem toolchains: Cargo (workspace at `Cargo.toml`) for Rust, pnpm (`pnpm-lock.yaml`) for JavaScript/TypeScript/Workers/specs, and SwiftPM (`apple/Package.swift`) + XcodeGen (`apple/project.yml`) / `xcodebuild` for Apple apps. Install Xcode and its command-line tools for Apple development, and run `pnpm install --frozen-lockfile --config.strict-dep-builds=false` at the root.
-- `config.json` holds the version, build numbers, bundle ids and minimum OS versions. Settings for your own Mac (your phone, whether to install on it) go in `config.local.json`, which git ignores. Automatic phone installation requires both `phone.install: true` and `phone.install_bundle_id: "dev.leostera.axo"`; installation consent never carries over to a different app identifier.
+- `config.json` holds the version, build numbers, bundle ids, team, minimum OS versions, simulator, and distribution settings. Machine-specific release state, signing credentials, profiles, device inventories, and approval receipts stay outside Git.
 - Never commit API keys, OAuth secrets, signing credentials, personal session data, agent transcripts, or production configuration. Use local development fixtures and environment files, which should remain untracked.
 
 ## Build and test
 
-For the headless Windows host, follow [`windows/README.md`](windows/README.md) and run
-`./windows/build.ps1 -Test`. It builds `axod.exe` and `axo.exe` and runs the Rust test suites.
-Windows-specific behavior lives behind platform entry points in the existing Rust crates;
-the Mac implementation remains in `crates/axo-server/src/unix.rs` and `crates/axod/src/unix.rs`.
+For the headless Linux host, follow [`linux/README.md`](linux/README.md) and run
+`./linux/build_runtime.sh` and `./linux/check.sh`. For the headless Windows host, follow
+[`windows/README.md`](windows/README.md) and run `./windows/build.ps1 -Test`. It builds
+`axod.exe` and `axo.exe` and runs the Rust test suites. Windows-specific behavior lives behind
+platform entry points in the existing Rust crates; the Unix implementation remains in
+`crates/axo-server/src/unix.rs` and `crates/axod/src/unix.rs`.
 
 From the repository root:
 
@@ -41,11 +43,12 @@ Protocol models and scenario traces run with `pnpm run test:spock`. See
 [Checking Axo's protocols](specs/README.md) for focused gates, bounds and how to investigate a
 counterexample.
 
-The iPhone UI tests compare screenshots with reviewed baselines (see `apple/AxoMobile/Snapshots/README.md`):
+The iPhone UI tests compare screenshots with reviewed baselines (see
+[`apple/AxoMobile/Snapshots/README.md`](apple/AxoMobile/Snapshots/README.md)):
 
 ```sh
 xcodegen generate --spec apple/project.yml --project apple
-xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile -destination 'platform=iOS Simulator,name=iPhone 17' test -only-testing:AxoMobileUITests/AxoMobileUITests/testVisual
+xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
 ### Adding a dependency
@@ -54,19 +57,19 @@ xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile -destination 'platform
 - **Rust:** add it to the root `Cargo.toml` `[workspace.dependencies]` and the crate's `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
 - **Swift:** add the remote package to `apple/Package.swift` (and `apple/project.yml` if used by an Xcode app target), then run `swift package resolve` in `apple/`.
 
-Publishing the Mac app for `curl -fsSL https://axo.leostera.dev/install | sh` is its own step, from a clean checkout: `./tools/release/publish.sh` (or `pnpm run publish:mac`).
+Publishing the Mac app for `curl -fsSL https://axo.leostera.dev/install | sh` is its own step, from clean published `main`: `./tools/release/publish.sh` (or `pnpm run publish:mac`). Linux and Windows host archives merge into the same release with `tools/release/publish_host.sh`. See [`.github/RELEASE.md`](.github/RELEASE.md) for CI/tag/GitHub release automation and `tools/apple/README.md` for the operated Apple release checklist.
 
 ## Making a change
 
 1. Start with a focused issue or proposal for changes that affect user-visible behavior, architecture, API contracts, or data handling.
 2. Keep changes scoped and add or update tests for behavior that can be tested automatically.
-3. Update the relevant documentation when setup, user behavior, APIs, or development workflows change. Treat `docs/` architecture notes and proposals as design records; check their status before assuming they describe shipped behavior.
+3. Update the relevant documentation when setup, user behavior, APIs, or development workflows change. Treat `docs/rfds/` as historical design records; check their status before assuming they describe shipped behavior, and keep current operational docs such as `docs/axo-cloud-provider.md` accurate.
 4. Run the relevant checks and report any checks you could not run, including why.
 5. Review your diff before submitting. Remove generated artifacts, local configuration, logs, screenshots, and personal data unless a reviewed visual baseline is intentionally part of the change.
 
-## Pull requests and bug reports
+## Changes and bug reports
 
-A useful pull request includes:
+This project integrates validated work directly to `main`; do not open pull requests. A useful change includes:
 
 - A short explanation of the problem and the chosen approach.
 - The user-visible impact and any limitations or migration considerations.

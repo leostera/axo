@@ -1,15 +1,15 @@
 # Axo Cloud model provider
 
-Axo Cloud exposes every provider/model configured on Axo Cloud (Cloudflare AI Gateway, direct
-provider connections, and the `axo-auto/automodel` fallback policy) through one OpenAI-compatible
-gateway. Pi and axod can use it as the host's model provider.
+Axo Cloud exposes every provider/model configured on Axo Cloud (OpenAI, Anthropic, Grok/xAI,
+Google Gemini, Cloudflare AI Gateway, and the `axo-auto/automodel` fallback policy) through one
+OpenAI-compatible gateway. Pi and axod can use it as the host's model provider.
 
 ## Gateway contract
 
 | Purpose | Base URL / endpoint |
 |---|---|
 | Aggregate gateway (all Cloud providers) | `https://axo.leostera.dev/inference/v1` |
-| Aggregate models | `GET /inference/v1/models` (OpenAI list, ids `provider/model` + `axo-auto/automodel`) |
+| Aggregate models | `GET /inference/v1/models` (OpenAI list; ids `provider/model`, or `provider:accountId/model` for multi-account providers, plus `axo-auto/automodel`) |
 | Aggregate chat | `POST /inference/v1/chat/completions` (streaming SSE, tools, `reasoning_content`, `stream_options.include_usage`) |
 | Provider-pinned gateway | `https://axo.leostera.dev/inference/providers/:provider/v1` |
 | Provider-pinned models | `GET /inference/providers/:provider/v1/models` (bare ids) |
@@ -26,8 +26,9 @@ The Axo Cloud gateway imposes **no rate or concurrency limit** of its own on mod
 catalog requests (`/inference/v1/*` and `/inference/providers/:provider/v1/*`). There are no
 per-token or per-account gateway caps, no gateway-side concurrency leases, and no gateway 429
 codes (`rate_limit_exceeded` / `concurrency_limit_exceeded`). Token auth still validates the
-`axo_mp_…` bearer token and every request is still audit-logged with its token id, model, status,
-and usage.
+`axo_mp_…` bearer token, and every request is still audit-logged under service `model_gateway`:
+chat requests record the token id, requested/resolved model, HTTP status, outcome, and usage when
+available; catalog requests record the token id and status.
 
 Upstream provider capacity (Cloudflare AI Gateway, Workers AI, direct providers, or the
 `axo-auto/automodel` fallback chain) still applies independently. When an upstream provider
@@ -112,7 +113,7 @@ axo provider use axo-cloud
 
 It:
 
-1. Resolves the token from `AXO_CLOUD_MODEL_TOKEN`, `--token-file`, or the local Pi `auth.json`.
+1. Resolves the token from `--token-file`, `AXO_CLOUD_MODEL_TOKEN`, or the local Pi `auth.json`.
 2. Verifies the token against `GET <gateway>/models` when the gateway is reachable.
 3. Stores the token in Pi `auth.json`, writes the `axo-cloud` provider in `models.json`
    (`api: "openai-completions"`, baseline `axo-auto/automodel` model), and sets
@@ -169,7 +170,8 @@ gateway's `parsePinnedProviderSlug`). Store the token for those entries with
 | `AXO_CLOUD_MODEL_TOKEN` | `axo_mp_…` bearer token for the gateway |
 | `AXO_CLOUD_BASE_URL` | Gateway base URL override (default `https://axo.leostera.dev/inference/v1`; loopback `http://` allowed) |
 | `AXO_CLOUD_PINNED_PROVIDERS` | Comma-separated provider slugs to register pinned providers |
-| `AXO_RELAY_URL` | Axo origin; `<origin>/inference/v1` is used when `AXO_CLOUD_BASE_URL` is unset |
+| `AXO_RELAY_URL` | Axo origin for account API calls; `<origin>/inference/v1` is the gateway fallback when `AXO_CLOUD_BASE_URL` is unset |
+| `AXO_SESSION_TOKEN` | `axo1.…` account session token for `axo models token` commands (otherwise macOS Keychain) |
 | `PI_CODING_AGENT_DIR` | Pi agent directory (default `~/.pi/agent`) |
 | `<agent-dir>/auth.json` | Stored `axo-cloud` model token (`type: "api_key"`, mode `0600`) |
 | `<agent-dir>/models.json` | `providers["axo-cloud"]` gateway URL and baseline model |

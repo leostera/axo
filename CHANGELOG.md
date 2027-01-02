@@ -2,12 +2,6 @@
 
 What changed in each published version of Axo. Every publish raises the minor version; the build numbers are the Mac app's and axod's.
 
-### Windows preview (PR #2)
-
-- Windows computer use supports retained UI Automation input forms, device-signed sealed remote answers, and gated sequential operations. Filled secrets stay out of computer text results; screenshots are suppressed after an input request.
-- Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
-- The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
-
 ## 0.133 (Mac app build 402, axod 145, phone build 110 unchanged)
 
 - Add turnkey Axo Cloud model provider support across `pi-axo`, `axo` CLI, and `axod`: `axo-cloud` is registered dynamically against `/inference/v1` (with optional provider-pinned entries), tokens can be managed with `axo models token create|list|revoke`, and `axo provider use axo-cloud|default` / `axo provider status` configure Pi's `models.json`/`auth.json`/`settings.json` plus axod's `model.provider` setting.
