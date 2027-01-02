@@ -1082,3 +1082,33 @@ test("GET provider snapshot does not block on a failing catalog with no last-kno
   assert.deepEqual(entry(fast, "xai").models, []);
   assert.equal(f.calls.length, callsBefore, "backoff suppresses repeated background catalog requests");
 });
+
+test("stale GET does not block on OAuth refresh for a near-expiry grant", async () => {
+  const f = fixture();
+  f.openai.tokenLifetime = 3600;
+  f.openai.modelCatalog = { models: [{ slug: "gpt-6.1-sol", display_name: "GPT 6.1 Sol" }] };
+  await f.login();
+  const initial = await f.providers.snapshot();
+  assert.deepEqual(entry(initial).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+  f.tick(59 * 60_000); // Within the 5-minute refresh margin.
+  let refreshCalls = 0;
+  const gate = deferred<Response>();
+  f.handle(async request => {
+    if (new URL(request.url).pathname === "/oauth/token") {
+      refreshCalls++;
+      return (await f.openai.handle(request)) ?? null;
+    }
+    if (request.url.includes("/codex/models")) return gate.promise;
+    return null;
+  });
+  const started = Date.now();
+  const fast = await Promise.race([
+    f.providers.request({ op: "get" }) as Promise<CloudProvidersSnapshot>,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("stale GET blocked on OAuth refresh")), 300)),
+  ]);
+  assert.ok(Date.now() - started < 300);
+  assert.equal(refreshCalls, 0, "stale GET must not block on OAuth refresh");
+  assert.deepEqual(entry(fast).models, [{ id: "gpt-6.1-sol", label: "GPT 6.1 Sol" }]);
+  gate.resolve(json({ models: [{ slug: "gpt-6.2-sol" }] }));
+  await Promise.all(f.background);
+});

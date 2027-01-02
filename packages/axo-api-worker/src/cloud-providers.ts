@@ -891,7 +891,8 @@ export class CloudProviders {
             this.catalogs.set(id, fallbackSlot);
           }
           this.catalogDiagnostics.delete(id);
-          this.catalogBackoffUntil.delete(id);
+          // Keep the stale catalog served without hammering a degraded upstream on every GET.
+          this.catalogBackoffUntil.set(id, this.now() + 30_000);
           return { models: fallback, connection: activeConnection, diagnostic: null };
         }
       }
