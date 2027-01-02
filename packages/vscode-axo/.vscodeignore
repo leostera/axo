@@ -1,0 +1,6 @@
+src/**
+test/**
+scripts/**
+tsconfig.json
+dist/*.map
+dist/*.vsix

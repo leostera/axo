@@ -1,0 +1,84 @@
+{
+  "name": "vscode-axo",
+  "displayName": "Axo Cloud",
+  "description": "Use Axo Cloud models in VS Code Chat and Agent mode",
+  "version": "0.1.0",
+  "publisher": "axo",
+  "type": "module",
+  "private": true,
+  "main": "./dist/extension.cjs",
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "keywords": [
+    "axo",
+    "axo-cloud",
+    "language-model",
+    "chat",
+    "agent"
+  ],
+  "activationEvents": [
+    "onLanguageModelChatProvider:axo-cloud"
+  ],
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "axo-cloud",
+        "displayName": "Axo Cloud"
+      }
+    ],
+    "configuration": {
+      "title": "Axo Cloud",
+      "properties": {
+        "axoCloud.baseUrl": {
+          "type": "string",
+          "default": "https://axo.leostera.dev/inference/v1",
+          "description": "Axo Cloud OpenAI-compatible gateway base URL. Leave at the default to honor AXO_CLOUD_BASE_URL, AXO_RELAY_URL, and ~/.pi/agent/models.json.",
+          "scope": "application"
+        },
+        "axoCloud.defaultModel": {
+          "type": "string",
+          "default": "axo-auto/automodel",
+          "description": "Preferred Axo Cloud model id. Shown first in the model picker and used as the fallback model when the catalog is unavailable.",
+          "scope": "application"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "axoCloud.setModelToken",
+        "title": "Axo: Set Model Token"
+      },
+      {
+        "command": "axoCloud.clearModelToken",
+        "title": "Axo: Clear Model Token"
+      },
+      {
+        "command": "axoCloud.refreshModels",
+        "title": "Axo: Refresh Models"
+      },
+      {
+        "command": "axoCloud.showStatus",
+        "title": "Axo: Show Status"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm run typecheck && pnpm run build && tsx --test test/*.test.ts",
+    "package": "pnpm run build && vsce package --allow-missing-repository --no-dependencies --out dist/vscode-axo.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/vscode": "^1.106.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.20.0",
+    "typescript": "^7.0.2"
+  }
+}
