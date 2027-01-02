@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { streamCloudCompletion, type CloudAssistantMessage, type CloudCompletionInput } from "../src/cloud-agent/providers";
 import type { ResolvedCloudProvider } from "../src/cloud-contracts/types";
-import { readSSE } from "../src/cloud-agent/providers/transport";
+import { parseRetryAfterMs, readSSE } from "../src/cloud-agent/providers/transport";
 
 const secret = "private-credential-do-not-reflect";
 const schema = { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object",
@@ -313,6 +313,34 @@ test("opaque SDK machine status is retained without its message or body", async 
   assert.equal(result.statusCode, 503);
   assert.equal(result.stopReason, "error");
   assert.equal(JSON.stringify(result).includes(secret), false);
+});
+
+test("HTTP Retry-After and 402 quota failures are retained as safe machine data", async () => {
+  const f = fixture();
+  f.response(() => new Response(JSON.stringify({ error: { message: secret } }), {
+    status: 429,
+    headers: { "Retry-After": "3" },
+  }));
+  const result = await f.run();
+  assert.equal(result.stopReason, "error");
+  assert.equal(result.statusCode, 429);
+  assert.equal(result.retryAfterMs, 3_000);
+  assert.equal(JSON.stringify(result).includes(secret), false);
+
+  const quota = fixture();
+  quota.response(() => new Response(JSON.stringify({ error: { message: secret } }), { status: 402 }));
+  const quotaResult = await quota.run();
+  assert.equal(quotaResult.stopReason, "error");
+  assert.equal(quotaResult.statusCode, 402);
+  assert.match(quotaResult.errorMessage!, /out of credits or quota/);
+  assert.equal(JSON.stringify(quotaResult).includes(secret), false);
+
+  assert.equal(parseRetryAfterMs("2"), 2_000);
+  assert.equal(parseRetryAfterMs("0.5"), 500);
+  assert.equal(parseRetryAfterMs(new Date(5_000).toUTCString(), 2_000), 3_000);
+  assert.equal(parseRetryAfterMs("not-a-date"), undefined);
+  assert.equal(parseRetryAfterMs("-1"), undefined);
+  assert.equal(parseRetryAfterMs(null), undefined);
 });
 
 test("malformed final tool arguments cannot become an executable toolUse", async () => {

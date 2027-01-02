@@ -563,6 +563,12 @@ test("defaults, explicit policy, cooldown duration/minimum, expiry and scoped cl
   const primary: CloudProviderTarget = { provider: "xai", accountId: a.accountId, model: "primary", thinking: "low" };
   const fallback: CloudProviderTarget = { provider: "xai", accountId: b.accountId, model: "fallback" };
   await providers.recordCooldown(primary, { reason: "rate_limit", statusCode: 429 });
+  assert.equal((await providers.snapshot()).cooldowns[0]!.expiresAt - f.now(), 5_000);
+  await providers.request({ op: "clearCooldowns" });
+  await providers.recordCooldown(primary, { reason: "rate_limit", statusCode: 429, retryAfterMs: 12_000 });
+  assert.equal((await providers.snapshot()).cooldowns[0]!.expiresAt - f.now(), 12_000);
+  await providers.request({ op: "clearCooldowns" });
+  await providers.recordCooldown(primary, { reason: "quota", statusCode: 402 });
   assert.equal((await providers.snapshot()).cooldowns[0]!.expiresAt - f.now(), 300_000);
   await providers.request({ op: "clearCooldowns" });
   const policy = { enabled: false, primary, fallbacks: [fallback], thinking: "high" as const, cooldownMs: 2000 };
@@ -578,6 +584,19 @@ test("defaults, explicit policy, cooldown duration/minimum, expiry and scoped cl
   let snapshot = await f.store().snapshot();
   assert.equal(snapshot.cooldowns.find(c => c.targetKey === cloudProviderTargetKey(primary))!.expiresAt - f.now(), 900_000);
   assert.equal(snapshot.cooldowns.find(c => c.targetKey === cloudProviderTargetKey(fallback))!.expiresAt - f.now(), 2000);
+  // Explicit policy is a floor for transient Retry-After, and a shorter failure never rewrites a longer cooldown's metadata.
+  await restarted.recordCooldown(fallback, { reason: "rate_limit", statusCode: 429, retryAfterMs: 500 });
+  snapshot = await f.store().snapshot();
+  assert.equal(snapshot.cooldowns.find(c => c.targetKey === cloudProviderTargetKey(fallback))!.expiresAt - f.now(), 2000);
+  await restarted.recordCooldown(primary, { reason: "rate_limit", statusCode: 429 });
+  snapshot = await f.store().snapshot();
+  const primaryCooldown = snapshot.cooldowns.find(c => c.targetKey === cloudProviderTargetKey(primary))!;
+  assert.equal(primaryCooldown.statusCode, 401);
+  assert.equal(primaryCooldown.expiresAt - f.now(), 900_000);
+  await restarted.clearCooldown(primary, { reason: "provider HTTP 429", statusCode: 429 });
+  assert.ok((await f.store().snapshot()).cooldowns.some(c => c.targetKey === cloudProviderTargetKey(primary)), "mismatched clear is ignored");
+  await restarted.clearCooldown(primary, { reason: "authentication", statusCode: 401 });
+  assert.equal((await f.store().snapshot()).cooldowns.some(c => c.targetKey === cloudProviderTargetKey(primary)), false);
   await restarted.request({ op: "clearCooldowns", target: { ...primary, thinking: "xhigh" } });
   snapshot = await restarted.snapshot();
   assert.deepEqual(snapshot.cooldowns.map(c => c.targetKey), [cloudProviderTargetKey(fallback)]);

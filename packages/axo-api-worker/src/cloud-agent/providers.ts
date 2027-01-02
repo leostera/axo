@@ -5,7 +5,7 @@ import { openaiAdapter } from "./providers/openai";
 import { xaiAdapter } from "./providers/xai";
 import { googleAdapter } from "./providers/google";
 import { cloudflareAdapter } from "./providers/cloudflare";
-import { abortable, readSSE, ProviderStreamError, providerErrorStatus } from "./providers/transport";
+import { abortable, parseRetryAfterMs, providerRetryAfterMs, readSSE, ProviderStreamError, providerErrorStatus } from "./providers/transport";
 
 /** Classify only known machine codes. Never reflect upstream messages, prompts or credentials. */
 async function providerFailure(response: Response, signal: AbortSignal): Promise<string> {
@@ -38,6 +38,7 @@ async function providerFailure(response: Response, signal: AbortSignal): Promise
     return prefix;
   }
   await response.body?.cancel();
+  if (response.status === 402) return `${prefix}. The provider account is out of credits or quota.`;
   return response.status === 429 ? `${prefix}. The provider is rate limited or its quota is exhausted. Try later or switch providers.` : prefix;
 }
 
@@ -57,7 +58,8 @@ export async function streamCloudCompletion(input: CloudCompletionInput): Promis
       body: JSON.stringify(adapter.body), signal: input.signal, redirect: "manual",
     }), input.signal);
     if (!response.ok) {
-      throw new ProviderStreamError(await providerFailure(response, input.signal), response.status);
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+      throw new ProviderStreamError(await providerFailure(response, input.signal), response.status, retryAfterMs);
     }
     if (!response.body) throw new ProviderStreamError("Provider returned no stream");
     await readSSE(response.body, input.signal, async (event) => {
@@ -81,6 +83,8 @@ export async function streamCloudCompletion(input: CloudCompletionInput): Promis
     message.errorMessage = input.signal.aborted ? "Request aborted" : error instanceof ProviderStreamError ? error.message : "Provider stream failed";
     const statusCode = providerErrorStatus(error);
     if (!input.signal.aborted && statusCode !== undefined) message.statusCode = statusCode;
+    const retryAfterMs = providerRetryAfterMs(error);
+    if (!input.signal.aborted && retryAfterMs !== undefined) message.retryAfterMs = retryAfterMs;
   }
   await emit();
   return structuredClone(message);

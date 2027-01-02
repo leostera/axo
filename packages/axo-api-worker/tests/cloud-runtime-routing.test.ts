@@ -255,8 +255,10 @@ test("completed tool side effects survive failover without replay, and fallback 
     bodies.push(JSON.parse(init.body as string));
     switch (++calls) {
       case 1: return sse(tool("first", true) + done);
-      case 2: return new Response("private upstream token/body", { status: 503 });
-      case 3: return sse(tool("second", true) + done);
+      case 2:
+      case 3:
+      case 4: return new Response("private upstream token/body", { status: 503 });
+      case 5: return sse(tool("second", true) + done);
       default: return sse(text("Finished", true) + done);
     }
   });
@@ -264,8 +266,8 @@ test("completed tool side effects survive failover without replay, and fallback 
   await f.runtime.prompt(session.sessionId, "Do work");
   await f.flush();
   assert.equal(tools, 2, "each successfully committed tool call executes once");
-  assert.deepEqual(accounts, [primary, primary, backup, backup].map(target => `Bearer ${target.accountId}`));
-  assert.ok(bodies[2].messages.some((m: any) => m.role === "tool" && m.tool_call_id === "first" && m.content === "saved once"));
+  assert.deepEqual(accounts, [primary, primary, primary, primary, backup, backup].map(target => `Bearer ${target.accountId}`));
+  assert.ok(bodies[4].messages.some((m: any) => m.role === "tool" && m.tool_call_id === "first" && m.content === "saved once"));
   assert.equal(f.snapshot.cooldowns[0]!.statusCode, 503);
   assert.deepEqual(assistants(f, session.sessionId).map(m => m.accountId), [primary.accountId, backup.accountId, backup.accountId]);
 });

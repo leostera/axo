@@ -26,6 +26,34 @@ class CatalogError extends CloudProviderRefused {
 const PURPOSE = "axo-cloud-provider-v1";
 const MARGIN_MS = 5 * 60_000;
 const TTL_MS = 15 * 60_000;
+const DEFAULT_COOLDOWN_MS = 15_000;
+const TRANSIENT_DEFAULT_COOLDOWN_MS = 5_000;
+const TRANSIENT_MAX_COOLDOWN_MS = 60_000;
+const RETRY_AFTER_COOLDOWN_MAX_MS = 300_000;
+const QUOTA_COOLDOWN_MS = 300_000;
+const TRANSIENT_STATUS = new Set([408, 429, 500, 502, 503, 504, 529]);
+
+export function cloudTransientCooldownMs(cooldownMs?: number): number {
+  return Math.min(TRANSIENT_MAX_COOLDOWN_MS, Math.max(1_000, cooldownMs ?? TRANSIENT_DEFAULT_COOLDOWN_MS));
+}
+
+/** Transient provider pressure cools a route briefly; auth/quota failures and Retry-After stay bounded. */
+export function cloudCooldownDurationMs(
+  failure: { statusCode?: number; retryAfterMs?: number },
+  policy: { cooldownMs?: number },
+): number {
+  const base = policy.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+  const status = failure.statusCode;
+  if (status === 401 || status === 403) return Math.max(TTL_MS, base);
+  if (status === 402) return Math.max(QUOTA_COOLDOWN_MS, base);
+  if (status !== undefined && TRANSIENT_STATUS.has(status)) {
+    if (failure.retryAfterMs !== undefined) {
+      return Math.min(RETRY_AFTER_COOLDOWN_MAX_MS, Math.max(1_000, failure.retryAfterMs, policy.cooldownMs ?? 0));
+    }
+    return cloudTransientCooldownMs(policy.cooldownMs);
+  }
+  return base;
+}
 const CATALOG_TTL_MS = 5 * 60_000;
 export const CATALOG_TIMEOUT_MS = 8_000;
 const RESOLVE_TIMEOUT_MS = 15_000;
@@ -1261,16 +1289,36 @@ export class CloudProviders {
     return attempt;
   }
 
-  async recordCooldown(input: CloudProviderTarget, failure: { reason: string; statusCode?: number }): Promise<void> {
+  async clearCooldown(input: CloudProviderTarget, expected?: { reason: string; statusCode?: number }): Promise<void> {
     const target = cloudProviderTargetSchema.parse(input);
-    const parsed = z.object({ reason: z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/), statusCode: z.number().int().min(100).max(599).optional() }).strict().parse(failure);
+    await this.ensureMigrated();
+    const key = cloudProviderTargetKey(target);
+    if (expected) {
+      const current = this.cooldowns().find(c => c.targetKey === key);
+      if (!current || current.reason !== expected.reason || current.statusCode !== expected.statusCode) return;
+    }
+    this.deps.sql.exec("DELETE FROM cloud_provider_cooldowns WHERE target_key = ?", key);
+  }
+
+  async recordCooldown(input: CloudProviderTarget, failure: { reason: string; statusCode?: number; retryAfterMs?: number }): Promise<void> {
+    const target = cloudProviderTargetSchema.parse(input);
+    const parsed = z.object({
+      reason: z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/),
+      statusCode: z.number().int().min(100).max(599).optional(),
+      retryAfterMs: z.number().int().min(0).max(86_400_000).optional(),
+    }).strict().parse(failure);
     await this.ensureMigrated();
     if (!this.account(target.provider, target.accountId)) return; // A late failure cannot recreate removed state.
     const failedAt = this.now();
-    const duration = Math.max(this.policy().cooldownMs ?? 300_000, parsed.statusCode === 401 || parsed.statusCode === 403 ? TTL_MS : 0);
+    const duration = cloudCooldownDurationMs(parsed, this.policy());
     const targetKey = cloudProviderTargetKey(target);
     const previous = this.cooldowns().find(c => c.targetKey === targetKey);
-    const cooldown: CloudProviderCooldown = { targetKey, ...parsed, failedAt, expiresAt: Math.max(failedAt + duration, previous?.expiresAt ?? 0) };
+    const { retryAfterMs: _retryAfterMs, ...persisted } = parsed;
+    const expiresAt = failedAt + duration;
+    // A longer-lived cooldown (for example an auth failure) keeps its own reason/status metadata.
+    const cooldown: CloudProviderCooldown = previous && previous.expiresAt > expiresAt
+      ? previous
+      : { targetKey, ...persisted, failedAt, expiresAt };
     this.deps.sql.exec(`INSERT INTO cloud_provider_cooldowns (target_key, provider, account_id, model, cooldown_json)
       VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key) DO UPDATE SET cooldown_json = excluded.cooldown_json`, targetKey, target.provider, target.accountId, target.model, JSON.stringify(cooldown));
   }

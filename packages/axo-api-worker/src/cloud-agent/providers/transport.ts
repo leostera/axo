@@ -1,7 +1,26 @@
 import type { CloudAssistantMessage, CloudCompletionInput, CloudContent, SSEEvent, Wire } from "./types";
 
 export class ProviderStreamError extends Error {
-  constructor(message: string, readonly statusCode?: number) { super(message); }
+  constructor(message: string, readonly statusCode?: number, readonly retryAfterMs?: number) { super(message); }
+}
+/** Parse only a bounded machine Retry-After value (delta seconds or HTTP date); never retain the raw header. */
+export function parseRetryAfterMs(value: string | null, now = Date.now()): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("-")) return undefined;
+  const seconds = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(trimmed) - now;
+  if (!Number.isFinite(ms)) return undefined;
+  return Math.min(86_400_000, Math.max(0, Math.ceil(ms)));
+}
+/** Read numeric machine retry timing only; never retain upstream messages or bodies. */
+export function providerRetryAfterMs(error: unknown): number | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  try {
+    const value = (error as Record<string, unknown>).retryAfterMs;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 86_400_000) return Math.ceil(value);
+  } catch { /* Opaque errors can have throwing accessors. */ }
+  return undefined;
 }
 /** Read numeric machine status fields only; never retain upstream messages or bodies. */
 export function providerErrorStatus(error: unknown): number | undefined {

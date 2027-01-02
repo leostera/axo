@@ -18,6 +18,8 @@ export type CloudAssistantMessage = {
   errorMessage?: string;
   /** Safe machine status only; upstream bodies and credentials must never be retained. */
   statusCode?: number;
+  /** Safe machine Retry-After delay in milliseconds, when the upstream sent one. */
+  retryAfterMs?: number;
   accountId?: string;
   provider: string;
   model: string;

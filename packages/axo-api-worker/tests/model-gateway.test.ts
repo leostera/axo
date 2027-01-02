@@ -697,7 +697,7 @@ test("axo-auto/automodel routes through fallback policy on primary failure in st
       .map((f) => f.choices[0]?.delta?.content ?? "")
       .join("");
     assert.equal(text, "Served by fallback OpenAI");
-    assert.equal(primaryCalls, 1);
+    assert.equal(primaryCalls, 3, "transient 429 retries the same route before falling back");
     assert.equal(fallbackCalls, 1);
 
     // Pinned /inference/providers/axo-auto/v1/chat/completions accepts bare "automodel" and respects persisted cooldown!
@@ -710,7 +710,7 @@ test("axo-auto/automodel routes through fallback policy on primary failure in st
     const pinnedAutoBody = await pinnedAuto.json() as { model: string; choices: Array<{ message: { content: string } }> };
     assert.equal(pinnedAutoBody.model, "openai/gpt-5.4");
     assert.equal(pinnedAutoBody.choices[0]!.message.content, "Served by fallback OpenAI");
-    assert.equal(primaryCalls, 1, "primary was skipped due to persisted cooldown");
+    assert.equal(primaryCalls, 3, "primary was skipped due to persisted cooldown");
     assert.equal(fallbackCalls, 2);
 
     // Pinned /inference/providers/anthropic/v1/chat/completions MUST NOT fail over to OpenAI!
@@ -911,6 +911,7 @@ test("security: body limits, SSRF rejection, upstream secret redaction, upstream
         }),
       });
       assert.equal(upstream429.status, 429);
+      assert.equal(upstream429.headers.get("Retry-After"), "5", "final 429 carries a bounded retry hint");
       const upstream429Text = await upstream429.text();
       assert.equal(upstream429Text.includes(secretKey), false, "provider key never leaks on upstream 429");
       const error = (JSON.parse(upstream429Text) as { error: { type: string; code: string } }).error;
@@ -1142,8 +1143,10 @@ test("provider model policies filter catalogs, reject direct requests, constrain
     assert.equal(fallbackRes.headers.get("X-Axo-Resolved-Model"), "openai/gpt-5.4");
     assert.deepEqual(upstreamCalls, [
       { provider: "anthropic", model: "claude-opus-4-6", status: 429 },
+      { provider: "anthropic", model: "claude-opus-4-6", status: 429 },
+      { provider: "anthropic", model: "claude-opus-4-6", status: 429 },
       { provider: "openai", model: "gpt-5.4", status: 200 },
-    ], "disallowed sonnet fallback is never tried");
+    ], "transient 429 retries the same allowed route, then falls back; disallowed sonnet fallback is never tried");
     anthropicPrimary429 = false;
 
     // All axo-auto targets blocked by policy -> clear 403, no upstream call.
@@ -1242,6 +1245,280 @@ test("multi-account pinned provider policy disambiguates allowed account and rej
     assert.equal(modelsRes.status, 200);
     const ids = ((await modelsRes.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id);
     assert.deepEqual(ids, ["gpt-4o"]);
+  } finally {
+    await h.close();
+  }
+});
+
+
+test("upstream 429 bursts retry transparently without client-visible 429/503 or route cooldowns", async () => {
+  let messagesCalls = 0;
+  const anthropicSse = () => sseResponse([
+    { event: "message_start", data: { type: "message_start", message: { usage: { input_tokens: 10 } } } },
+    { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+    { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Recovered" } } },
+    { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } } },
+    { event: "message_stop", data: { type: "message_stop" } },
+  ]);
+  const h = await harness({
+    outbound: async (request) => {
+      if (request.url === "https://api.anthropic.com/v1/models") {
+        return Response.json({ data: [{ id: "claude-opus-4-6" }] });
+      }
+      if (request.url === "https://api.anthropic.com/v1/messages") {
+        messagesCalls++;
+        if (messagesCalls <= 8) {
+          return new Response(JSON.stringify({ error: { message: "busy" } }), {
+            status: 429,
+            headers: { "Retry-After": "0" },
+          });
+        }
+        return anthropicSse();
+      }
+      return undefined;
+    },
+  });
+  try {
+    const account = await signIn(h, "gateway-burst-user");
+    const snap = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "anthropic", apiKey: "sk-ant-burst" });
+    const anthropicAccountId = (snap.providers as Array<{ id: string; accounts: Array<{ accountId: string }> }>)
+      .find((p) => p.id === "anthropic")!.accounts[0]!.accountId;
+    await connectProvider(h, account.headers, {
+      op: "setFallbackPolicy",
+      fallbackPolicy: {
+        enabled: true,
+        primary: { provider: "anthropic", accountId: anthropicAccountId, model: "claude-opus-4-6" },
+        fallbacks: [],
+      },
+    });
+    const token = await createToken(h, account.headers, "Burst Token");
+    const auth = { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" };
+
+    const burst = Array.from({ length: 12 }, (_, index) =>
+      fetch(new URL("inference/v1/chat/completions", h.url), {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          model: "axo-auto/automodel",
+          stream: index % 2 === 0,
+          messages: [{ role: "user", content: `burst ${index}` }],
+        }),
+      }),
+    );
+    const responses = await Promise.all(burst);
+    for (const response of responses) {
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert.equal(text.includes("rate_limit_error"), false);
+      assert.equal(text.includes("routes_in_cooldown"), false);
+      assert.match(text, /Recovered/);
+    }
+    assert.ok(messagesCalls > 12, "the burst hit upstream pressure and retried");
+    const providers = await (await fetch(new URL("api/v1/account/providers", h.url), { headers: account.headers })).json() as {
+      cooldowns: Array<{ statusCode?: number }>;
+    };
+    assert.deepEqual(providers.cooldowns, [], "transient pressure recovered without cooling the route");
+
+    // A follow-up burst after recovery is served without any retries or cooldown 503s.
+    const callsAfterRecovery = messagesCalls;
+    const followUp = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      fetch(new URL("inference/v1/chat/completions", h.url), {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: `after ${index}` }] }),
+      }),
+    ));
+    for (const response of followUp) assert.equal(response.status, 200);
+    assert.equal(messagesCalls - callsAfterRecovery, 8);
+  } finally {
+    await h.close();
+  }
+});
+
+test("upstream 503 retries then falls back to a healthy route with a short cooldown", async () => {
+  const anthropicModels = ["claude-opus-4-6"];
+  let anthropicCalls = 0;
+  let openaiCalls = 0;
+  const h = await harness({
+    outbound: async (request) => {
+      if (request.url === "https://api.anthropic.com/v1/models") return Response.json({ data: anthropicModels.map((id) => ({ id })) });
+      if (request.url === "https://api.openai.com/v1/models") return Response.json({ data: [{ id: "gpt-5.4" }] });
+      if (request.url === "https://api.anthropic.com/v1/messages") {
+        anthropicCalls++;
+        return new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503 });
+      }
+      if (request.url === "https://api.openai.com/v1/responses") {
+        openaiCalls++;
+        return sseResponse([
+          { event: "response.output_item.added", data: { type: "response.output_item.added", output_index: 0, item: { type: "message", content: [] } } },
+          { event: "response.output_text.delta", data: { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Fallback answer" } },
+          { event: "response.completed", data: { type: "response.completed", response: { status: "completed", usage: { input_tokens: 8, output_tokens: 2 } } } },
+        ]);
+      }
+      return undefined;
+    },
+  });
+  try {
+    const account = await signIn(h, "gateway-503-fallback");
+    const snap1 = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "anthropic", apiKey: "sk-ant-503" });
+    const snap2 = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "openai", apiKey: "sk-openai-503" });
+    const providerAccounts = (snap: Record<string, unknown>, id: string) =>
+      (snap.providers as Array<{ id: string; accounts: Array<{ accountId: string }> }>).find((p) => p.id === id)!.accounts;
+    const anthropicAccountId = providerAccounts(snap1, "anthropic")[0]!.accountId;
+    const openaiAccountId = providerAccounts(snap2, "openai")[0]!.accountId;
+    await connectProvider(h, account.headers, {
+      op: "setFallbackPolicy",
+      fallbackPolicy: {
+        enabled: true,
+        primary: { provider: "anthropic", accountId: anthropicAccountId, model: "claude-opus-4-6" },
+        fallbacks: [{ provider: "openai", accountId: openaiAccountId, model: "gpt-5.4" }],
+      },
+    });
+    const token = await createToken(h, account.headers, "Fallback Token");
+    const response = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("X-Axo-Resolved-Model"), "openai/gpt-5.4");
+    assert.equal(anthropicCalls, 3);
+    assert.equal(openaiCalls, 1);
+    const providers = await (await fetch(new URL("api/v1/account/providers", h.url), { headers: account.headers })).json() as {
+      cooldowns: Array<{ statusCode?: number; failedAt: number; expiresAt: number }>;
+    };
+    assert.equal(providers.cooldowns.length, 1);
+    assert.equal(providers.cooldowns[0]!.statusCode, 503);
+    assert.equal(providers.cooldowns[0]!.expiresAt - providers.cooldowns[0]!.failedAt, 5_000);
+  } finally {
+    await h.close();
+  }
+});
+
+test("upstream 402 is non-retryable, final 429 keeps Retry-After, and cooled routes return Retry-After 503", async () => {
+  let quotaCalls = 0;
+  let rateLimitCalls = 0;
+  const h = await harness({
+    outbound: async (request) => {
+      if (request.url === "https://api.anthropic.com/v1/models") {
+        return Response.json({ data: [{ id: "claude-opus-4-6" }, { id: "claude-quota-402" }] });
+      }
+      if (request.url === "https://api.anthropic.com/v1/messages") {
+        const body = await request.json() as { model: string };
+        if (body.model === "claude-quota-402") {
+          quotaCalls++;
+          return new Response(JSON.stringify({ error: { message: "credit balance is too low" } }), { status: 402 });
+        }
+        rateLimitCalls++;
+        return new Response(JSON.stringify({ error: { message: "slow down" } }), {
+          status: 429,
+          headers: { "Retry-After": "2" },
+        });
+      }
+      return undefined;
+    },
+  });
+  try {
+    const account = await signIn(h, "gateway-402-429");
+    const snap = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "anthropic", apiKey: "sk-ant-402" });
+    const anthropicAccountId = (snap.providers as Array<{ id: string; accounts: Array<{ accountId: string }> }>)
+      .find((p) => p.id === "anthropic")!.accounts[0]!.accountId;
+    await connectProvider(h, account.headers, {
+      op: "setFallbackPolicy",
+      fallbackPolicy: {
+        enabled: true,
+        primary: { provider: "anthropic", accountId: anthropicAccountId, model: "claude-opus-4-6" },
+        fallbacks: [],
+      },
+    });
+    const token = await createToken(h, account.headers, "Quota Token");
+    const auth = { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" };
+
+    const quota = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "anthropic/claude-quota-402", messages: [{ role: "user", content: "quota" }] }),
+    });
+    assert.equal(quota.status, 402);
+    const quotaError = (await quota.json() as { error: { type: string; code: string; message: string } }).error;
+    assert.equal(quotaError.type, "insufficient_quota");
+    assert.equal(quotaError.code, "upstream_quota_exhausted");
+    assert.match(quotaError.message, /quota|credits/i);
+    assert.equal(quotaCalls, 1, "402 is never retried");
+
+    const limited = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "anthropic/claude-opus-4-6", messages: [{ role: "user", content: "rate" }] }),
+    });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get("Retry-After"), "2");
+    const limitedError = (await limited.json() as { error: { code: string } }).error;
+    assert.equal(limitedError.code, "upstream_rate_limited");
+    assert.equal(rateLimitCalls, 3, "429 retries the same route before surfacing");
+
+    const auto = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "cooled" }] }),
+    });
+    assert.equal(auto.status, 503);
+    assert.equal(auto.headers.get("Retry-After"), "2");
+    const autoError = (await auto.json() as { error: { code: string } }).error;
+    assert.equal(autoError.code, "routes_in_cooldown");
+    assert.equal(rateLimitCalls, 3, "cooled route is skipped instead of hammering upstream");
+  } finally {
+    await h.close();
+  }
+});
+
+
+test("402 on a primary route is reported clearly even when fallbacks fail, including cooled 402 routes", async () => {
+  let calls = 0;
+  const h = await harness({
+    outbound: async (request) => {
+      if (request.url === "https://api.anthropic.com/v1/models") {
+        return Response.json({ data: [{ id: "claude-quota-402" }, { id: "claude-opus-4-6" }] });
+      }
+      if (request.url === "https://api.anthropic.com/v1/messages") {
+        calls++;
+        return new Response(JSON.stringify({ error: { message: "credit balance is too low" } }), { status: 402 });
+      }
+      return undefined;
+    },
+  });
+  try {
+    const account = await signIn(h, "gateway-402-mixed");
+    const snap = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "anthropic", apiKey: "sk-ant-402-mixed" });
+    const anthropicAccountId = (snap.providers as Array<{ id: string; accounts: Array<{ accountId: string }> }>)
+      .find((p) => p.id === "anthropic")!.accounts[0]!.accountId;
+    await connectProvider(h, account.headers, {
+      op: "setFallbackPolicy",
+      fallbackPolicy: {
+        enabled: true,
+        primary: { provider: "anthropic", accountId: anthropicAccountId, model: "claude-quota-402" },
+        fallbacks: [{ provider: "anthropic", accountId: anthropicAccountId, model: "claude-opus-4-6" }],
+      },
+    });
+    const token = await createToken(h, account.headers, "Mixed 402 Token");
+    const auth = { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" };
+    const first = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "first" }] }),
+    });
+    assert.equal(first.status, 402);
+    assert.equal((await first.json() as { error: { code: string } }).error.code, "upstream_quota_exhausted");
+    assert.equal(calls, 2, "both routes fail once without retrying 402");
+    const second = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "second" }] }),
+    });
+    assert.equal(second.status, 402);
+    assert.equal((await second.json() as { error: { code: string } }).error.code, "upstream_quota_exhausted");
+    assert.equal(calls, 2, "cooled 402 routes report quota without hammering upstream");
   } finally {
     await h.close();
   }

@@ -934,8 +934,13 @@ export class AxoAccountManager extends DurableObject<Env> {
   }
 
   /** Worker-internal routing feedback; duration is owned by the persisted fallback policy. */
-  async recordCloudProviderCooldown(target: CloudProviderTarget, failure: { reason: string; statusCode?: number }): Promise<void> {
+  async recordCloudProviderCooldown(target: CloudProviderTarget, failure: { reason: string; statusCode?: number; retryAfterMs?: number }): Promise<void> {
     await this.cloudProviders().recordCooldown(target, failure);
+  }
+
+  /** Worker-internal only. Conditional clear prevents an older recovery from wiping a newer failure's cooldown. */
+  async clearCloudProviderCooldown(target: CloudProviderTarget, expected?: { reason: string; statusCode?: number }): Promise<void> {
+    await this.cloudProviders().clearCooldown(target, expected);
   }
 
   // ─── Scoped Model Gateway Tokens & Usage Audit ─────────────────────────────

@@ -494,7 +494,9 @@ export class CloudAgentRuntime {
     const routingAccount: CloudRoutingAccount = {
       resolveCloudProvider: (provider, accountId) => this.deps.account.resolveCloudProvider(provider, accountId),
       recordCloudProviderCooldown: (target, failure) => this.deps.account.recordCloudProviderCooldown(target, failure),
-      clearCloudProviderCooldown: target => this.deps.account.cloudProviderRequest({ op: "clearCooldowns", target }),
+      clearCloudProviderCooldown: (target, expected) => this.deps.account.clearCloudProviderCooldown
+        ? this.deps.account.clearCloudProviderCooldown(target, expected)
+        : this.deps.account.cloudProviderRequest({ op: "clearCooldowns", target }),
     };
     const router = new CloudRunRouter(cloudRouteChain(providerSnapshot, selected, pi.thinkingLevel), routingAccount, () => this.providers(), signal, { pinned });
     const maxToolRounds = this.maxToolRounds;

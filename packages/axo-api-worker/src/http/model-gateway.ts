@@ -26,6 +26,7 @@ import {
   type CloudUserContent,
   type CloudUserPart,
 } from "../cloud-agent/providers";
+import { cloudTransientCooldownMs } from "../cloud-providers";
 import {
   AUTO_MODEL,
   CloudRoutesExhausted,
@@ -1328,7 +1329,37 @@ function buildCompletionResponse(
   };
 }
 
-function classifyExhaustedError(error: CloudRoutesExhausted): GatewayErrorSpec {
+const MAX_UPSTREAM_RETRY_AFTER_SECONDS = 300;
+const MAX_COOLDOWN_RETRY_AFTER_SECONDS = 86_400;
+
+function retryAfterHeaders(retryAfterMs: number | undefined, maxSeconds = MAX_UPSTREAM_RETRY_AFTER_SECONDS): Record<string, string> {
+  if (retryAfterMs === undefined) return {};
+  return { "Retry-After": String(Math.min(maxSeconds, Math.max(1, Math.ceil(retryAfterMs / 1000)))) };
+}
+
+function transientRetryAfterMs(upstreamRetryAfterMs: number | undefined, policyCooldownMs: number | undefined): number {
+  if (upstreamRetryAfterMs !== undefined) {
+    return Math.min(MAX_UPSTREAM_RETRY_AFTER_SECONDS * 1000, Math.max(1_000, upstreamRetryAfterMs, policyCooldownMs ?? 0));
+  }
+  return cloudTransientCooldownMs(policyCooldownMs);
+}
+
+function quotaExhaustedSpec(): GatewayErrorSpec {
+  return {
+    status: 402,
+    message: "Upstream provider quota or credits exhausted. Check the provider account or switch models.",
+    type: "insufficient_quota",
+    code: "upstream_quota_exhausted",
+  };
+}
+
+function attemptStatus(attempt: { statusCode?: number; outcome: string }): number | undefined {
+  if (attempt.statusCode !== undefined) return attempt.statusCode;
+  const match = /^provider HTTP (\d{3})$/.exec(attempt.outcome);
+  return match ? Number(match[1]) : undefined;
+}
+
+function classifyExhaustedError(error: CloudRoutesExhausted, policyCooldownMs?: number): GatewayErrorSpec {
   const tried = error.attempts.filter((attempt) => attempt.tried);
   if (tried.length === 0) {
     if (error.attempts.some((attempt) => attempt.outcome.startsWith("model not allowed by policy"))) {
@@ -1348,11 +1379,17 @@ function classifyExhaustedError(error: CloudRoutesExhausted): GatewayErrorSpec {
       };
     }
     if (error.attempts.some((attempt) => attempt.outcome === "cooldown active")) {
+      const cooldownAttempts = error.attempts.filter((attempt) => attempt.outcome === "cooldown active");
+      if (cooldownAttempts.some((attempt) => attemptStatus(attempt) === 402)) return quotaExhaustedSpec();
+      const remaining = cooldownAttempts
+        .filter((attempt) => attempt.retryAfterMs !== undefined)
+        .map((attempt) => attempt.retryAfterMs!);
       return {
         status: 503,
         message: "All configured provider routes are temporarily in cooldown. Try again later.",
         type: "service_unavailable_error",
         code: "routes_in_cooldown",
+        headers: retryAfterHeaders(remaining.length > 0 ? Math.min(...remaining) : undefined, MAX_COOLDOWN_RETRY_AFTER_SECONDS),
       };
     }
     return {
@@ -1364,14 +1401,15 @@ function classifyExhaustedError(error: CloudRoutesExhausted): GatewayErrorSpec {
   }
 
   const last = tried.at(-1)!;
-  const statusMatch = /^provider HTTP (\d{3})$/.exec(last.outcome);
-  const upstreamStatus = statusMatch ? Number(statusMatch[1]) : undefined;
+  const upstreamStatus = attemptStatus(last);
+  if (tried.some((attempt) => attemptStatus(attempt) === 402)) return quotaExhaustedSpec();
   if (upstreamStatus === 429) {
     return {
       status: 429,
       message: "Upstream provider rate limit exceeded.",
       type: "rate_limit_error",
       code: "upstream_rate_limited",
+      headers: retryAfterHeaders(transientRetryAfterMs(last.retryAfterMs, policyCooldownMs)),
     };
   }
   if (upstreamStatus === 401 || upstreamStatus === 403) {
@@ -1403,6 +1441,7 @@ function classifyExhaustedError(error: CloudRoutesExhausted): GatewayErrorSpec {
     message: "Upstream provider failed to complete the request.",
     type: "upstream_error",
     code: "upstream_unavailable",
+    headers: retryAfterHeaders(transientRetryAfterMs(last.retryAfterMs, policyCooldownMs)),
   };
 }
 
@@ -1496,6 +1535,7 @@ export async function serveOpenAiChatCompletions(
 
   let requestedModel: string | undefined;
   let streamFlag: boolean | undefined;
+  let gatewaySnapshot: CloudProvidersSnapshot | undefined;
 
   try {
     const pinned = pinnedSlug !== undefined ? parsePinnedProviderSlug(pinnedSlug) : null;
@@ -1531,6 +1571,7 @@ export async function serveOpenAiChatCompletions(
     streamFlag = parsed.stream;
 
     const snapshot = await fetchProviderSnapshot(stub);
+    gatewaySnapshot = snapshot;
     const plan = resolveGatewayTargets(snapshot, parsed.model, pinned, parsed.explicitThinking);
 
     const routingAccount: CloudRoutingAccount = {
@@ -1544,7 +1585,7 @@ export async function serveOpenAiChatCompletions(
         }
       },
       recordCloudProviderCooldown: (target, failure) => stub.recordCloudProviderCooldown(target, failure),
-      clearCloudProviderCooldown: (target) => stub.cloudProviderRequest({ op: "clearCooldowns", target }),
+      clearCloudProviderCooldown: (target, expected) => stub.clearCloudProviderCooldown(target, expected),
     };
 
     const completionId = `chatcmpl-${requestId.replaceAll("-", "")}`;
@@ -1838,7 +1879,7 @@ export async function serveOpenAiChatCompletions(
           });
         } else {
           const spec = error instanceof CloudRoutesExhausted
-            ? classifyExhaustedError(error)
+            ? classifyExhaustedError(error, gatewaySnapshot?.fallbackPolicy.cooldownMs)
             : error instanceof GatewayHttpError
               ? error.spec
               : {
@@ -1886,7 +1927,7 @@ export async function serveOpenAiChatCompletions(
     const spec = error instanceof GatewayHttpError
       ? error.spec
       : error instanceof CloudRoutesExhausted
-        ? classifyExhaustedError(error)
+        ? classifyExhaustedError(error, gatewaySnapshot?.fallbackPolicy.cooldownMs)
         : {
             status: 503,
             message: "Gateway request failed.",

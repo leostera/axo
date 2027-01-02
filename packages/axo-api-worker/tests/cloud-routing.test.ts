@@ -34,15 +34,26 @@ function fixture() {
     },
     async recordCloudProviderCooldown(target: CloudProviderTarget, failure: CloudRouteFailure) {
       cooled.push({ target, failure });
-      state.cooldowns.push({ targetKey: cloudTargetKey(target), ...failure, failedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+      const key = cloudTargetKey(target);
+      const { retryAfterMs: _retryAfterMs, ...stored } = failure;
+      const failedAt = Date.now();
+      const previous = state.cooldowns.find(c => c.targetKey === key);
+      state.cooldowns = state.cooldowns.filter(c => c.targetKey !== key);
+      state.cooldowns.push({ targetKey: key, ...stored, failedAt, expiresAt: Math.max(failedAt + 60_000, previous?.expiresAt ?? 0) });
     },
-    async clearCloudProviderCooldown(target: CloudProviderTarget) {
+    async clearCloudProviderCooldown(target: CloudProviderTarget, expected?: CloudRouteFailure) {
       cleared.push(target);
       const key = cloudTargetKey(target);
+      if (expected) {
+        const current = state.cooldowns.find(c => c.targetKey === key);
+        if (!current || current.reason !== expected.reason || current.statusCode !== expected.statusCode) return;
+      }
       state.cooldowns = state.cooldowns.filter(c => c.targetKey !== key);
     },
   };
-  const router = () => new CloudRunRouter(cloudRouteChain(state, AUTO_MODEL), account, async () => state, controller.signal);
+  // Most failover tests exercise one attempt per target; retry behavior has dedicated tests below.
+  const router = (options: ConstructorParameters<typeof CloudRunRouter>[4] = { retry: { maxAttempts: 1 } }) =>
+    new CloudRunRouter(cloudRouteChain(state, AUTO_MODEL), account, async () => state, controller.signal, options);
   return { state, controller, resolved, cooled, cleared, account, router };
 }
 
@@ -213,6 +224,10 @@ test("status extraction cannot reflect messages, headers, malformed codes or thr
   for (const error of [null, "secret", { statusCode: "429" }, { status: 999 }, { statusCode: NaN }, { get statusCode() { throw new Error("secret"); } }])
     assert.deepEqual(safeCloudFailure(error), { reason: "provider completion failed" });
   assert.deepEqual(safeCloudFailure({ status: 401, message: "secret" }), { reason: "provider HTTP 401", statusCode: 401 });
+  assert.deepEqual(safeCloudFailure({ statusCode: 429, retryAfterMs: 2500, message: "secret" }), { reason: "provider HTTP 429", statusCode: 429, retryAfterMs: 2500 });
+  for (const retryAfterMs of ["10", -1, NaN, Infinity, 86_400_001]) {
+    assert.deepEqual(safeCloudFailure({ statusCode: 429, retryAfterMs }), { reason: "provider HTTP 429", statusCode: 429 });
+  }
 });
 
 test("explicitly pinned target is still attempted when connected account has transiently empty catalog", async () => {
@@ -334,4 +349,278 @@ test("model policy filters auto/fallback chains, blocks explicit disallowed sele
     targetUnavailable(snapshot, { provider: "anthropic", accountId: anthropicId, model: "claude-sonnet-4-6" }),
     null,
   );
+});
+
+
+test("transient provider failures retry the same route with jittered backoff before succeeding", async () => {
+  const f = fixture();
+  const delays: number[] = [];
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (ms, signal) => { signal.throwIfAborted(); delays.push(ms); },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  let calls = 0;
+  const result = await router.complete(async () => {
+    calls++;
+    if (calls === 1) return message("error", 429);
+    if (calls === 2) return message("error", 503);
+    return message();
+  });
+  assert.equal(calls, 3);
+  assert.equal(result.accountId, targets[0]!.accountId);
+  assert.deepEqual(delays, [50, 100], "full jitter scales with attempt number");
+  assert.equal(f.cooled.length, 1, "transient pressure is briefly visible to concurrent requests");
+  assert.equal(f.cleared.length, 1, "recovery clears the early cooldown");
+  assert.deepEqual(f.state.cooldowns, [], "a recovered route ends uncooled");
+  assert.equal(f.resolved.length, 1, "credentials resolve once per route across retries");
+});
+
+test("Retry-After is honored within the wait budget and a long Retry-After advances immediately", async () => {
+  const f = fixture();
+  const delays: number[] = [];
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 10_000, maxRetryAfterWaitMs: 5_000 },
+    sleep: async (ms, signal) => { signal.throwIfAborted(); delays.push(ms); },
+    random: () => 0,
+    now: () => 1_000,
+  });
+  let calls = 0;
+  const result = await router.complete(async () => {
+    calls++;
+    if (calls === 1) return { ...message("error", 429), retryAfterMs: 1_200 };
+    return message();
+  });
+  assert.equal(result.accountId, targets[0]!.accountId);
+  assert.deepEqual(delays, [1_200], "Retry-After seconds are honored instead of short jitter");
+
+  const f2 = fixture();
+  const delays2: number[] = [];
+  const router2 = new CloudRunRouter(cloudRouteChain(f2.state, AUTO_MODEL), f2.account, async () => f2.state, f2.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 10_000, maxRetryAfterWaitMs: 5_000 },
+    sleep: async (ms, signal) => { signal.throwIfAborted(); delays2.push(ms); },
+    random: () => 0,
+    now: () => 1_000,
+  });
+  let calls2 = 0;
+  const result2 = await router2.complete(async () => {
+    calls2++;
+    if (calls2 === 1) return { ...message("error", 429), retryAfterMs: 30_000 };
+    return message();
+  });
+  assert.equal(calls2, 2, "long Retry-After skips same-route retries and falls back");
+  assert.equal(result2.accountId, targets[1]!.accountId);
+  assert.deepEqual(delays2, []);
+  assert.equal(f2.cooled[0]!.failure.retryAfterMs, 30_000);
+});
+
+test("Retry-After beyond the remaining retry budget advances instead of retrying early", async () => {
+  const f = fixture();
+  const delays: number[] = [];
+  let now = 1_000;
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 1_000, maxRetryAfterWaitMs: 5_000 },
+    sleep: async (ms, signal) => { signal.throwIfAborted(); delays.push(ms); now += ms; },
+    random: () => 0,
+    now: () => now,
+  });
+  let calls = 0;
+  const result = await router.complete(async () => {
+    calls++;
+    if (calls === 1) return { ...message("error", 429), retryAfterMs: 1_500 };
+    return message();
+  });
+  assert.equal(calls, 2, "long Retry-After skips the retry and advances");
+  assert.equal(result.accountId, targets[1]!.accountId);
+  assert.deepEqual(delays, []);
+  assert.equal(f.cooled.at(-1)!.failure.retryAfterMs, 1_500);
+});
+
+test("user cancellation during retry sleep stops without dispatching or cooling a single-route chain", async () => {
+  const f = fixture();
+  f.state.fallbackPolicy = { enabled: false, primary: targets[0]!, fallbacks: [], thinking: "high" };
+  let calls = 0;
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (_ms, signal) => { f.controller.abort(); signal.throwIfAborted(); },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  await assert.rejects(router.complete(async () => { calls++; return message("error", 429); }));
+  assert.equal(calls, 1);
+  assert.deepEqual(f.state.cooldowns, []);
+});
+
+test("exhausted retries advance once with the last failure, and non-retryable 402 advances immediately", async () => {
+  const f = fixture();
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (ms, signal) => { signal.throwIfAborted(); },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  let calls = 0;
+  const result = await router.complete(async () => {
+    calls++;
+    return calls <= 3 ? message("error", 503) : message();
+  });
+  assert.equal(calls, 4);
+  assert.equal(result.accountId, targets[1]!.accountId);
+  assert.equal(f.cooled.at(-1)!.failure.statusCode, 503);
+  assert.ok(f.state.cooldowns.every(c => c.targetKey === cloudTargetKey(targets[0]!)));
+
+  const f2 = fixture();
+  const router2 = new CloudRunRouter(cloudRouteChain(f2.state, AUTO_MODEL), f2.account, async () => f2.state, f2.controller.signal, {
+    retry: { maxAttempts: 3 },
+    sleep: async () => { throw new Error("402 must not retry"); },
+  });
+  let calls2 = 0;
+  const result2 = await router2.complete(async () => {
+    calls2++;
+    return calls2 === 1 ? message("error", 402) : message();
+  });
+  assert.equal(calls2, 2);
+  assert.equal(result2.accountId, targets[1]!.accountId);
+  assert.equal(f2.cooled[0]!.failure.statusCode, 402);
+});
+
+test("cooldown skips carry remaining Retry-After timing for routes_in_cooldown responses", async () => {
+  const f = fixture();
+  const now = 10_000;
+  f.state.cooldowns = [
+    { targetKey: cloudTargetKey(targets[0]!), reason: "provider HTTP 429", statusCode: 429, failedAt: now, expiresAt: now + 2_500 },
+    { targetKey: cloudTargetKey(targets[1]!), reason: "provider HTTP 429", statusCode: 429, failedAt: now, expiresAt: now + 7_000 },
+  ];
+  const chain = cloudRouteChain(f.state, AUTO_MODEL).slice(0, 2);
+  const router = new CloudRunRouter(chain, f.account, async () => f.state, f.controller.signal, {
+    now: () => now,
+  });
+  await assert.rejects(router.complete(async () => message()), (error: unknown) => {
+    assert.ok(error instanceof CloudRoutesExhausted);
+    assert.equal(error.attempts[0]!.retryAfterMs, 2_500);
+    assert.equal(error.attempts[1]!.retryAfterMs, 7_000);
+    return true;
+  });
+});
+
+
+test("all retryable provider statuses retry the same route with backoff", async () => {
+  for (const status of [408, 429, 500, 502, 503, 504, 529]) {
+    const f = fixture();
+    const delays: number[] = [];
+    const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+      retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+      sleep: async (ms, signal) => { signal.throwIfAborted(); delays.push(ms); },
+      random: () => 0.5,
+      now: () => 1_000,
+    });
+    let calls = 0;
+    const result = await router.complete(async () => ++calls === 1 ? message("error", status) : message());
+    assert.equal(calls, 2, `status ${status}`);
+    assert.equal(result.accountId, targets[0]!.accountId);
+    assert.deepEqual(delays, [50], `status ${status}`);
+  }
+});
+
+test("Retry-After equal to the remaining budget still dispatches the retry after sleeping", async () => {
+  const f = fixture();
+  const delays: number[] = [];
+  let now = 1_000;
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 1_000, maxRetryAfterWaitMs: 5_000 },
+    sleep: async (ms, signal) => { signal.throwIfAborted(); delays.push(ms); now += ms; },
+    random: () => 0,
+    now: () => now,
+  });
+  let calls = 0;
+  const result = await router.complete(async () => {
+    calls++;
+    if (calls === 1) return { ...message("error", 429), retryAfterMs: 1_000 };
+    return message();
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.accountId, targets[0]!.accountId);
+  assert.deepEqual(delays, [1_000]);
+});
+
+test("concurrent requests see early cooldown and use the fallback while the first request retries", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const sleeping = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const sleepStarted = new Promise<void>(resolve => { entered = resolve; });
+  const router1 = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (ms, signal) => {
+      entered();
+      await sleeping;
+      signal.throwIfAborted();
+    },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  let calls1 = 0;
+  const first = router1.complete(async () => ++calls1 === 1 ? message("error", 429) : message());
+  await sleepStarted;
+  assert.equal(f.state.cooldowns.length, 1, "early cooldown is visible before the retry sleep completes");
+  assert.equal(f.state.cooldowns[0]!.statusCode, 429);
+
+  const second = await new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 1 },
+  }).complete(async () => message());
+  assert.equal(second.accountId, targets[1]!.accountId, "concurrent request skips the cooling primary");
+
+  release();
+  assert.equal((await first).accountId, targets[0]!.accountId);
+  assert.deepEqual(f.state.cooldowns, [], "recovery clears only the cooldown it recorded");
+});
+
+test("conditional clear cannot wipe a newer 402 cooldown recorded while a request was retrying", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const sleeping = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const sleepStarted = new Promise<void>(resolve => { entered = resolve; });
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (ms, signal) => { entered(); await sleeping; signal.throwIfAborted(); },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  let calls = 0;
+  const first = router.complete(async () => ++calls === 1 ? message("error", 429) : message());
+  await sleepStarted;
+  await f.account.recordCloudProviderCooldown(targets[0]!, { reason: "provider HTTP 402", statusCode: 402 });
+  release();
+  assert.equal((await first).accountId, targets[0]!.accountId);
+  assert.equal(f.state.cooldowns.length, 1);
+  assert.equal(f.state.cooldowns[0]!.statusCode, 402, "newer quota cooldown survives the older recovery");
+});
+
+test("cooldown RPC failures never abort retries, fallback, or successful completions", async () => {
+  const f = fixture();
+  f.account.recordCloudProviderCooldown = async () => { throw new Error("cooldown RPC unavailable"); };
+  const router = new CloudRunRouter(cloudRouteChain(f.state, AUTO_MODEL), f.account, async () => f.state, f.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (_ms, signal) => { signal.throwIfAborted(); },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  let calls = 0;
+  const result = await router.complete(async () => ++calls === 1 ? message("error", 429) : message());
+  assert.equal(calls, 2);
+  assert.equal(result.accountId, targets[0]!.accountId);
+
+  const f2 = fixture();
+  f2.account.recordCloudProviderCooldown = async () => { throw new Error("cooldown RPC unavailable"); };
+  const router2 = new CloudRunRouter(cloudRouteChain(f2.state, AUTO_MODEL), f2.account, async () => f2.state, f2.controller.signal, {
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 1_000, maxElapsedMs: 5_000 },
+    sleep: async (_ms, signal) => { signal.throwIfAborted(); },
+    random: () => 0.5,
+    now: () => 1_000,
+  });
+  let calls2 = 0;
+  const fallback = await router2.complete(async () => ++calls2 <= 3 ? message("error", 503) : message());
+  assert.equal(fallback.accountId, targets[1]!.accountId);
 });

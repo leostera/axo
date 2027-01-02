@@ -29,7 +29,7 @@ test("persisted physical cooldowns survive provider-store restart, skip next tur
   const requests: string[] = [];
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
     requests.push(new Headers(init.headers).get("authorization")!);
-    if (requests.length === 1) return new Response("opaque provider body", { status: 429 });
+    if (requests.length <= 3) return new Response("opaque provider body", { status: 429 });
     return new Response('data: {"choices":[{"index":0,"delta":{"content":"Answered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "Content-Type": "text/event-stream" } });
   });
   const session = await f.runtime.create();
@@ -39,14 +39,14 @@ test("persisted physical cooldowns survive provider-store restart, skip next tur
   assert.equal(cooled.length, 1);
   assert.equal(cooled[0].targetKey, cloudProviderTargetKey(primary));
   assert.equal(cooled[0].statusCode, 429);
-  assert.equal(cooled[0].expiresAt - cooled[0].failedAt, 300000);
-  assert.deepEqual(requests, ["Bearer primary-test-key", "Bearer backup-test-key"]);
+  assert.equal(cooled[0].expiresAt - cooled[0].failedAt, 5000);
+  assert.deepEqual(requests, ["Bearer primary-test-key", "Bearer primary-test-key", "Bearer primary-test-key", "Bearer backup-test-key"]);
 
   store = new CloudProviders(deps);
   assert.deepEqual((await snapshot()).cooldowns, cooled);
   await f.runtime.prompt(session.sessionId, "Second turn after store restart");
   await f.flush();
-  assert.deepEqual(requests, ["Bearer primary-test-key", "Bearer backup-test-key", "Bearer backup-test-key"]);
+  assert.deepEqual(requests, ["Bearer primary-test-key", "Bearer primary-test-key", "Bearer primary-test-key", "Bearer backup-test-key", "Bearer backup-test-key"]);
   assert.equal(f.runtime.snapshot(session.sessionId).pi!.actualModel!.accountId, backup.accountId);
 
   await store.request({ op: "clearCooldowns", target: primary });
