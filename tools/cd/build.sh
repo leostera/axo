@@ -29,14 +29,7 @@ case "$service" in
   axo)
     site=sites/axo.leostera.dev
     step "atxf package" pnpm --dir packages/atxf-ts run build
-    step "protocol schemas" pnpm --dir packages/axo-api run schema:check
-    step "protocol tests" bash -c "cd packages/axo-api && node --test tests/*.test.ts"
     step "runtime types" pnpm --dir "$site" run types
-    step "worker typecheck" pnpm --dir packages/axo-api-worker run typecheck
-    step "site typecheck" bash -c "cd $site && npx tsc --noEmit"
-    step "web typecheck" pnpm --dir packages/axo-web-app run typecheck
-    step "web model tests" pnpm --dir packages/axo-web-app run test:model
-    step "site tests" bash -c "cd $site && node --import tsx --test tests/*.test.mjs"
 
     # The clients people have installed: the release cdn/latest.json names. Its protocol package
     # is what the Mac and the apps of that release read and send (tests/shipped-client.test.ts).
@@ -49,9 +42,21 @@ case "$service" in
 
     # The Worker's own core suite (packages/axo-api-worker/package.json test:core), the Session
     # storage it keeps, and the shipped clients. The relay end-to-end tests need a macOS axod and
-    # run on a Mac before a release, not here.
+    # run on a Mac before a release, not here. Workers Builds has 4 vCPUs and each test file runs
+    # its own miniflare/workerd process, so four files run at once.
     core="$(node -e 'const s=require("./packages/axo-api-worker/package.json").scripts["test:core"]; console.log([...new Set(s.match(/tests\/[a-z0-9-]+\.test\.ts/g))].join(" "))')"
-    step "worker tests" bash -c "cd packages/axo-api-worker && npx tsx --test --test-concurrency=1 $core tests/session-storage.test.ts tests/session-atxf.test.ts tests/health.test.ts tests/shipped-client.test.ts"
+    worker_tests="cd packages/axo-api-worker && npx tsx --test --test-concurrency=4 $core tests/session-storage.test.ts tests/session-atxf.test.ts tests/health.test.ts tests/shipped-client.test.ts"
+
+    # Independent checks run together; the slowest (worker tests) sets the wall clock.
+    parallel_steps \
+      "protocol schemas" "pnpm --dir packages/axo-api run schema:check" \
+      "protocol tests" "cd packages/axo-api && node --test tests/*.test.ts" \
+      "worker typecheck" "pnpm --dir packages/axo-api-worker run typecheck" \
+      "site typecheck" "cd $site && npx tsc --noEmit" \
+      "web typecheck" "pnpm --dir packages/axo-web-app run typecheck" \
+      "web model tests" "pnpm --dir packages/axo-web-app run test:model" \
+      "site tests" "cd $site && node --import tsx --test tests/*.test.mjs" \
+      "worker tests" "$worker_tests"
 
     # The tree must still be the commit: nothing above may have changed a tracked file.
     exact_source

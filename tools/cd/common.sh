@@ -10,6 +10,32 @@ step() {
   "$@" || fail "$name"
 }
 
+# Runs named checks concurrently, keeping each check's output together, and fails if any failed.
+# Arguments are pairs of name and bash -c command.
+parallel_steps() {
+  local dir; dir="$(mktemp -d)"
+  local -a names=() pids=() logs=()
+  while [ "$#" -gt 0 ]; do
+    local name="$1" command="$2"; shift 2
+    local log="$dir/${#names[@]}.log"
+    names+=("$name"); logs+=("$log")
+    ( log "check: $name"; bash -c "$command" ) >"$log" 2>&1 &
+    pids+=("$!")
+  done
+  local failed=0 i code
+  for i in "${!pids[@]}"; do
+    code=0
+    wait "${pids[$i]}" || code=$?
+    cat "${logs[$i]}"
+    if [ "$code" -ne 0 ]; then
+      log "FAILED: ${names[$i]}"
+      failed=1
+    fi
+  done
+  rm -rf "$dir"
+  [ "$failed" -eq 0 ] || exit 1
+}
+
 # Only the commit pushed to main, as it is in Git: no other branch, no other commit, no change.
 exact_source() {
   local commit
