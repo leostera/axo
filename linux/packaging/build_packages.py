@@ -93,8 +93,9 @@ def package_identity(config):
 
 
 def elf_arch(path):
-    header = path.read_bytes()[:20]
-    if header[:4] != b"\x7fELF" or header[4] != 2 or header[5] != 1:
+    with path.open("rb") as stream:
+        header = stream.read(20)
+    if len(header) < 20 or header[:4] != b"\x7fELF" or header[4] != 2 or header[5] != 1:
         raise ValueError(f"{path.name} is not a 64-bit little-endian ELF executable")
     machine = int.from_bytes(header[18:20], "little")
     arch = {62: "x86_64", 183: "aarch64"}.get(machine)

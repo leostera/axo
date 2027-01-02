@@ -27,7 +27,8 @@ The script reads the same `/cdn/latest.json` as the Mac installer, detects
 size and SHA-256 from `integrity[target]`, validates the filename against
 `version`/`commit`, and only then validates and extracts the archive. It never
 extracts unverified bytes. `AXO_ORIGIN` overrides the default
-`https://axo.leostera.dev` for tests or a private mirror; `AXO_PAIRING_CODE` is
+`https://axo.leostera.dev` for tests or a private HTTPS mirror; plain `http://`
+is refused except loopback (`127.0.0.1`/`localhost`/`[::1]`) for tests; `AXO_PAIRING_CODE` is
 accepted for site-injected `?code=` links (the script does not read query
 strings itself). A truncated download runs nothing because all logic sits in
 functions and `main` is called last.
@@ -76,7 +77,7 @@ not written to disk or echoed. `--unpair` uses `axo --yes relay unlink`.
 ### System layout (`--system`)
 
 ```text
-/opt/axo/runtimes/<version>.0-<axodBuild>-<commit12>/
+/opt/axo/<version>.0-<axodBuild>-<commit12>/
 /opt/axo/current
 /usr/local/bin/axo -> /opt/axo/current/axo
 /usr/lib/systemd/user/axod.service
@@ -138,11 +139,19 @@ the same allowlist as `linux/build_deb.py`, and writes `.sha256` and `.json`
 provenance next to each package.
 
 - `.deb` requires Linux `x86_64`/`aarch64` native builder with `dpkg-deb` and
-  `dpkg-shlibdeps`.
-- `.rpm` requires `rpmbuild` (Fedora: `dnf install rpm-build`). On Debian/Ubuntu
-  build the `.rpm` inside a Fedora container or on a Fedora builder using the
-  same runtime archive and source commit; the output bytes are independent of
-  where `rpmbuild` runs.
+  `dpkg-shlibdeps` (`apt-get install -y dpkg-dev`).
+- `.rpm` requires `rpmbuild` with its ELF requires generator. Validated on
+  Fedora 42 (`dnf install -y rpm-build`) and Ubuntu 26.04 (`apt-get install -y rpm`,
+  which provides `rpmbuild` and `/usr/lib/rpm/find-requires`).
+- The build host must be able to execute the runtime binaries so the builder can
+  check `axod --version`/`axo --version`: install the runtime shared libraries
+  (`libx11-6 libxi6 libxkbcommon0 libssl3t64` on Ubuntu 26.04, or the Fedora
+  equivalents) and `ca-certificates`. `dpkg-shlibdeps` resolves system
+  libraries, so build in a clean target distro/container: a host with a private
+  `/home/linuxbrew` RPATH (like a developer host) may fail to resolve brew libs.
+  Package dependencies reflect the build host ABI; the Ubuntu 26.04 build
+  declares `libc6 (>= 2.39)` (Ubuntu 24.04+, Debian 13+, Fedora 40+, RHEL 10+).
+  For older supported distros, build in that distro's container.
 - `linux/build_deb.py` remains the guarded candidate `.deb` builder used by
   existing CI until the coordinator switches CI to `build_packages.py`.
 
@@ -192,9 +201,34 @@ Installer tests start a loopback HTTP server, serve synthetic immutable
 archives/manifests, use a fake `systemctl` and fake `axo`/`axod` binaries, and
 cover SHA/size/archive rejection, conflicts, legacy migration/restore,
 service activation, upgrade, pair/unpair, version and uninstall without
-touching real user state. Real package smoke uses `linux/deb_smoke.py` for
-Debian and a Fedora container with `dnf`/`rpm` for RPM; see the validation
-notes in the task/RFD. Unit tests skip installer execution on non-Linux hosts.
+touching real user state. Unit tests skip installer execution on non-Linux
+hosts.
+
+Real package smoke uses the existing private sysroot for `.deb`:
+
+```sh
+python3 linux/deb_smoke.py /abs/axo_<...>.deb --old-runtime /abs/prior/runtime \
+  --pi-fixture crates/axod/testdata/pi-fixture.sh --output /tmp/axo-deb-smoke.json
+```
+
+For real apt/dnf install, upgrade and remove, run `linux/packaging/package_smoke.py`
+as root inside a disposable target container with the repo and an older runtime
+mounted (remove container docs excludes first if checking `release.json`):
+
+```sh
+# Ubuntu 26.04: apt-get install -y python3 dpkg-dev libx11-6 libxi6 libxkbcommon0 libssl3t64
+# Fedora 42: dnf install -y python3 rpm-build
+python3 linux/packaging/package_smoke.py --manager apt \
+  --package /work/axo_0.133.0-145_amd64.candidate.deb \
+  --old-runtime /work/old-runtime --pi-fixture crates/axod/testdata/pi-fixture.sh \
+  --output /work/deb-real-smoke.json
+```
+
+The smoke builds an older fixture package from the real old runtime, seeds
+private daemon state, upgrades to the supplied package, verifies host identity,
+Session/pane IDs, settings, sentinel, binary hashes, unit/symlinks and bundled
+runtime smoke, then removes the package and verifies programs are gone while
+user state remains.
 
 ## Trade-offs and limits
 

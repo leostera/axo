@@ -40,10 +40,20 @@ unit_legacy=0
 cli_legacy=0
 legacy_cli_target=''
 systemd_available=0
+state_changed=0
+service_stopped=0
+install_committed=0
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
-fail() { printf '\033[31maxo install:\033[0m %s\n' "$*" >&2; exit 1; }
+fail() {
+  if [ "${state_changed:-0}" = 1 ]; then
+    state_changed=0
+    rollback_install
+  fi
+  printf '\033[31maxo install:\033[0m %s\n' "$*" >&2
+  exit 1
+}
 usage_fail() { printf '\033[31maxo install:\033[0m %s\n' "$*" >&2; exit 2; }
 
 usage() {
@@ -67,6 +77,10 @@ cleanup() {
   fi
   if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then
     rm -rf -- "$tmp_dir"
+  fi
+  if [ "${install_committed:-0}" = 0 ] && [ "${target_created:-0}" = 1 ] \
+      && [ -n "${target_dir:-}" ] && [ -e "$target_dir" ]; then
+    rm -rf -- "$target_dir"
   fi
   if [ "${runtime_created:-0}" = 1 ] && [ -n "${runtime_root:-}" ] && [ -d "$runtime_root" ]; then
     if [ -z "$(ls -A "$runtime_root" 2>/dev/null)" ]; then
@@ -104,12 +118,15 @@ normalize_code() {
 sd_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g'
 }
+sd_exec_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g; s/\$/$$/g'
+}
 
 write_unit_file() {
   unit_parent=${unit_path%/*}
   mkdir -p "$unit_parent" || fail "could not create $unit_parent"
-  unit_tmp="$unit_path.tmp.$$"
-  exec_path=$(sd_escape "$runtime_root/current/axod")
+  unit_tmp=$(mktemp "$unit_path.XXXXXX") || fail "could not create temporary unit file"
+  exec_path=$(sd_exec_escape "$runtime_root/current/axod")
   runtime_env=$(sd_escape "$runtime_root/current")
   if ! printf '%s\n' \
     '# Managed by Axo installer (linux/packaging/install.sh)' \
@@ -251,6 +268,12 @@ compare_tree() {
     base=${file##*/}
     [ -f "$left/AxoPi/$base" ] || return 1
   done
+  for entry in "$right"/*; do
+    case "${entry##*/}" in
+      axo|axod|axo-askpass|AxoPi) ;;
+      *) return 1 ;;
+    esac
+  done
   return 0
 }
 
@@ -267,7 +290,7 @@ wait_ready() {
   return 1
 }
 
-rollback_service() {
+rollback_install() {
   if [ -n "${old_current:-}" ]; then
     if ln -s "$old_current" "$runtime_root/.current.rollback.$$" 2>/dev/null; then
       mv -fT -- "$runtime_root/.current.rollback.$$" "$runtime_root/current" 2>/dev/null || true
@@ -275,17 +298,24 @@ rollback_service() {
   else
     rm -f -- "$runtime_root/current"
   fi
-  if [ "${had_old_unit:-0}" = 1 ] && [ -f "$tmp_dir/old.unit" ]; then
+  if [ "${had_old_unit:-0}" = 1 ] && [ -n "${tmp_dir:-}" ] && [ -f "$tmp_dir/old.unit" ]; then
     cp -p "$tmp_dir/old.unit" "$unit_path" 2>/dev/null || true
-    if [ "$backup_created" = 1 ]; then rm -f -- "$unit_path.pre-installer"; fi
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
-    systemctl --user restart axod.service >/dev/null 2>&1 || true
+    if [ "${backup_created:-0}" = 1 ]; then rm -f -- "$unit_path.pre-installer"; fi
   else
     rm -f -- "$unit_path"
+  fi
+  if [ "${service_stopped:-0}" = 1 ]; then
+    if [ "${had_old_unit:-0}" = 0 ]; then
+      systemctl --user disable axod.service >/dev/null 2>&1 || true
+    fi
     systemctl --user daemon-reload >/dev/null 2>&1 || true
+    if [ "${had_old_unit:-0}" = 1 ]; then
+      systemctl --user restart axod.service >/dev/null 2>&1 || true
+    fi
   fi
   if [ "${target_created:-0}" = 1 ] && [ -n "${target_dir:-}" ]; then
     rm -rf -- "$target_dir"
+    target_created=0
   fi
 }
 
@@ -294,8 +324,10 @@ install_runtime() {
   check_commands
   origin=${AXO_ORIGIN%/}
   case "$origin" in
-    https://*|http://*) ;;
-    *) fail "AXO_ORIGIN must start with https:// or http://" ;;
+    https://*) ;;
+    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|http://localhost|http://localhost:*|http://localhost/*|http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*) ;;
+    http://*) fail "AXO_ORIGIN must use https:// (plain http is only allowed for loopback tests)" ;;
+    *) fail "AXO_ORIGIN must start with https:// or a loopback http://" ;;
   esac
   if [ "$action" = pair ]; then
     normalize_code "$pair_code"
@@ -313,10 +345,10 @@ install_runtime() {
   compact="$tmp_dir/latest.compact.json"
   tr -d '\r\n' < "$latest" > "$compact"
 
-  version=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$compact" | head -n 1)
-  build=$(sed -n 's/.*"build":\([0-9][0-9]*\).*/\1/p' "$compact" | head -n 1)
-  axod_build=$(sed -n 's/.*"axodBuild":\([0-9][0-9]*\).*/\1/p' "$compact" | head -n 1)
-  commit=$(sed -n 's/.*"commit":"\([^"]*\)".*/\1/p' "$compact" | head -n 1)
+  version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$compact" | head -n 1)
+  build=$(sed -n 's/.*"build"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$compact" | head -n 1)
+  axod_build=$(sed -n 's/.*"axodBuild"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$compact" | head -n 1)
+  commit=$(sed -n 's/.*"commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$compact" | head -n 1)
   printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+$' || fail "invalid release version"
   printf '%s' "$build" | grep -Eq '^[1-9][0-9]*$' || fail "invalid release build"
   printf '%s' "$axod_build" | grep -Eq '^[1-9][0-9]*$' || fail "invalid release daemon build"
@@ -327,12 +359,12 @@ install_runtime() {
     aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
     *) fail "unsupported Linux architecture: $(uname -m)" ;;
   esac
-  artifact=$(sed -n 's/.*"artifacts":{[^}]*"'"$target"'":"\([^"]*\)".*/\1/p' "$compact" | head -n 1)
+  artifact=$(sed -n 's/.*"artifacts"[[:space:]]*:{[^}]*"'"$target"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$compact" | head -n 1)
   [ -n "$artifact" ] || fail "this release has no Linux artifact for $target"
-  integrity=$(sed -n 's/.*"'"$target"'":{"sha256":"\([a-f0-9]*\)","size":\([0-9]*\)}.*/\1 \2/p' "$compact" | head -n 1)
-  [ -n "$integrity" ] || fail "this release has no integrity for $target"
-  expected_sha=${integrity%% *}
-  expected_size=${integrity#* }
+  integrity_entry=$(sed -n 's/.*"'"$target"'"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p' "$compact" | head -n 1)
+  [ -n "$integrity_entry" ] || fail "this release has no integrity for $target"
+  expected_sha=$(printf '%s' "$integrity_entry" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([a-f0-9]*\)".*/\1/p' | head -n 1)
+  expected_size=$(printf '%s' "$integrity_entry" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1)
   case "$expected_sha" in *[!a-f0-9]*|'') fail "invalid release digest" ;; esac
   [ "${#expected_sha}" -eq 64 ] || fail "invalid release digest"
   case "$expected_size" in *[!0-9]*|''|0*) fail "invalid release size" ;; esac
@@ -366,8 +398,8 @@ install_runtime() {
   for file in "$stage_dir"/AxoPi/*; do
     [ -f "$file" ] && [ ! -L "$file" ] || fail "archive member is not a regular file: $file"
   done
-  chmod 755 "$stage_dir/axo" "$stage_dir/axod" "$stage_dir/axo-askpass"
-  chmod 644 "$stage_dir"/AxoPi/*
+  chmod 755 "$stage_dir" "$stage_dir/AxoPi" "$stage_dir/axo" "$stage_dir/axod" "$stage_dir/axo-askpass" || fail "could not set runtime permissions"
+  chmod 644 "$stage_dir"/AxoPi/* || fail "could not set runtime permissions"
   got=$(HOME="${HOME:-/nonexistent}" "$stage_dir/axod" --version 2>/dev/null || true)
   [ "$got" = "axod $version.0 (build $axod_build)" ] || fail "the downloaded daemon does not match the release (got: ${got:-no version}); glibc may be too old"
   got=$(HOME="${HOME:-/nonexistent}" "$stage_dir/axo" --version 2>/dev/null || true)
@@ -385,6 +417,7 @@ install_runtime() {
     stage_dir=''
     target_created=1
   fi
+  chmod 755 "$target_dir" "$target_dir/AxoPi" || fail "could not set runtime directory permissions"
 
   if [ -L "$runtime_root/current" ]; then
     old_current=$(readlink "$runtime_root/current")
@@ -393,10 +426,12 @@ install_runtime() {
     had_old_unit=1
     cp -p "$unit_path" "$tmp_dir/old.unit" || fail "could not save the existing systemd unit"
   fi
+  state_changed=1
   if [ "$scope" = user ] && [ "$no_start" = 0 ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       systemd_available=1
       systemctl --user stop axod.service >/dev/null 2>&1 || true
+      service_stopped=1
       if [ -S "$HOME/.axo/server/axod.sock" ] && [ -x "$runtime_root/current/axo" ]; then
         if "$runtime_root/current/axo" --socket "$HOME/.axo/server/axod.sock" --json --timeout-ms 1500 daemon status >/dev/null 2>&1; then
           fail "an axod is already running outside the Axo systemd service; stop it and rerun"
@@ -417,19 +452,15 @@ install_runtime() {
   if [ "$scope" = user ] && [ "$no_start" = 0 ]; then
     if [ "$systemd_available" = 1 ]; then
       if ! systemctl --user daemon-reload >/dev/null 2>&1; then
-        rollback_service
         fail "systemd user daemon-reload failed"
       fi
       if ! systemctl --user enable axod.service >/dev/null 2>&1; then
-        rollback_service
         fail "could not enable axod.service"
       fi
       if ! systemctl --user restart axod.service >/dev/null 2>&1; then
-        rollback_service
         fail "could not start axod.service; inspect: systemctl --user status axod.service"
       fi
       if ! wait_ready; then
-        rollback_service
         fail "axod.service did not become ready; inspect: systemctl --user status axod.service"
       fi
     else
@@ -439,20 +470,23 @@ install_runtime() {
   elif [ "$scope" = system ]; then
     say "Installed system-wide files and the user unit"
     say "Each user can enable it with: systemctl --user daemon-reload && systemctl --user enable --now axod.service"
-    if [ -f "$HOME/.config/systemd/user/axod.service" ]; then
-      warn "an existing per-user unit at $HOME/.config/systemd/user/axod.service overrides $unit_path"
+    user_unit_path="${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/systemd/user/axod.service"
+    if [ -f "$user_unit_path" ]; then
+      warn "an existing per-user unit at $user_unit_path overrides $unit_path"
     fi
   fi
 
   mkdir -p "$bin_dir" || fail "could not create $bin_dir"
-  if [ -L "$bin_dir/axo" ]; then
-    rm -f -- "$bin_dir/axo" || fail "could not replace $bin_dir/axo"
-  fi
   if [ "$cli_legacy" = 1 ] && [ -n "$legacy_cli_target" ]; then
-    printf '%s\n' "$legacy_cli_target" > "$runtime_root/.legacy-cli-target" || fail "could not record the previous CLI link"
+    legacy_tmp=$(mktemp "$runtime_root/.legacy-cli-target.XXXXXX") || fail "could not record the previous CLI link"
+    printf '%s\n' "$legacy_cli_target" > "$legacy_tmp" || { rm -f -- "$legacy_tmp"; fail "could not record the previous CLI link"; }
+    chmod 644 "$legacy_tmp"
+    mv -f -- "$legacy_tmp" "$runtime_root/.legacy-cli-target" || { rm -f -- "$legacy_tmp"; fail "could not record the previous CLI link"; }
   fi
   ln -s "$runtime_root/current/axo" "$bin_dir/.axo.$$" || fail "could not create CLI link"
   mv -fT -- "$bin_dir/.axo.$$" "$bin_dir/axo" || { rm -f -- "$bin_dir/.axo.$$"; fail "could not install $bin_dir/axo"; }
+  install_committed=1
+  state_changed=0
 
   if ! command -v pi >/dev/null 2>&1; then
     warn "Pi is not on your PATH. Axo Sessions run it; install it with:"
@@ -515,6 +549,13 @@ unpair_host() {
 
 uninstall_install() {
   uid=$(current_uid)
+  if [ -L "$runtime_root" ]; then
+    fail "refusing to remove symlinked runtime path $runtime_root"
+  fi
+  if [ -e "$runtime_root" ]; then
+    [ -d "$runtime_root" ] || fail "runtime path is not a directory: $runtime_root"
+    [ "$(owner_uid "$runtime_root")" = "$uid" ] || fail "runtime directory is not owned by you: $runtime_root"
+  fi
   unit_is_ours=0
   if [ -f "$unit_path" ] && [ ! -L "$unit_path" ] && grep -q '^# Managed by Axo installer' "$unit_path"; then
     unit_is_ours=1
@@ -524,10 +565,11 @@ uninstall_install() {
     systemctl --user disable --now axod.service >/dev/null 2>&1 || true
   fi
   if [ "$unit_is_ours" = 1 ]; then
-    rm -f -- "$unit_path" || fail "could not remove $unit_path"
-    if [ -f "$unit_path.pre-installer" ]; then
+    if [ -f "$unit_path.pre-installer" ] && [ ! -L "$unit_path.pre-installer" ]; then
       mv -f -- "$unit_path.pre-installer" "$unit_path" || fail "could not restore previous unit"
       warn "restored the previous systemd unit from $unit_path.pre-installer"
+    else
+      rm -f -- "$unit_path" || fail "could not remove $unit_path"
     fi
     if [ "$scope" = user ] && command -v systemctl >/dev/null 2>&1 \
         && systemctl --user show-environment >/dev/null 2>&1; then
@@ -566,15 +608,9 @@ uninstall_install() {
   fi
 
   removed_runtime=0
-  if [ -L "$runtime_root" ]; then
-    fail "refusing to remove symlinked runtime path $runtime_root"
-  fi
   if [ -d "$runtime_root" ]; then
-    [ "$(owner_uid "$runtime_root")" = "$uid" ] || fail "runtime directory is not owned by you: $runtime_root"
     rm -rf -- "$runtime_root" || fail "could not remove $runtime_root"
     removed_runtime=1
-  elif [ -e "$runtime_root" ]; then
-    fail "runtime path is not a directory: $runtime_root"
   fi
 
   if [ "$removed_runtime" = 0 ] && [ "$removed_link" = 0 ] && [ "$unit_is_ours" = 0 ]; then

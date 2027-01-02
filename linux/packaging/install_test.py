@@ -90,6 +90,7 @@ printf '%s\\n' "$*" >> "$AXO_TEST_SYSTEMCTL_LOG"
 case " $* " in
   *" show-environment "*) exit 0 ;;
   *" is-active "*) echo active; exit 0 ;;
+  *" restart "*) if [ "${AXO_TEST_RESTART_FAIL:-0}" = 1 ]; then exit 1; fi ;;
 esac
 exit 0
 """)
@@ -173,6 +174,8 @@ exit 0
         installed = runtime_root / "current"
         self.assertTrue((installed / "axod").is_file())
         self.assertTrue((installed / "AxoPi/index.js").is_file())
+        self.assertEqual((runtime_root / "0.133.0-145-abcdefabcdef").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((runtime_root / "0.133.0-145-abcdefabcdef/AxoPi").stat().st_mode & 0o777, 0o755)
         self.assertEqual(os.readlink(self.prefix / "bin/axo"), str(runtime_root / "current/axo"))
         unit = self.home / ".config/systemd/user/axod.service"
         text = unit.read_text()
@@ -347,6 +350,58 @@ exit 0
         self.assertFalse((self.prefix / "bin/axo").exists())
         self.assertFalse((self.home / ".config/systemd/user/axod.service").exists())
         self.assertEqual(sentinel.read_text(), "keep\n")
+
+
+    def test_failed_service_start_rolls_back_previous_install(self):
+        self.serve()
+        result = self.run_installer("--prefix", str(self.prefix))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtime_root = self.prefix / "lib/axo"
+        self.assertEqual(os.readlink(runtime_root / "current"), "0.133.0-145-abcdefabcdef")
+        unit = self.home / ".config/systemd/user/axod.service"
+        old_unit = unit.read_text()
+        self.serve(version="0.134", build=146, commit="1234567890abcdef1234567890abcdef12345678")
+        failed = self.run_installer("--prefix", str(self.prefix),
+                                    env_extra={"AXO_TEST_RESTART_FAIL": "1"})
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("could not start axod.service", failed.stderr)
+        self.assertEqual(os.readlink(runtime_root / "current"), "0.133.0-145-abcdefabcdef")
+        self.assertTrue((runtime_root / "0.133.0-145-abcdefabcdef").is_dir())
+        self.assertFalse((runtime_root / "0.134.0-146-1234567890ab").exists())
+        self.assertEqual(unit.read_text(), old_unit)
+        self.assertEqual(self.log_text(self.axo_log).count("relay link"), 0)
+
+
+    def test_plain_http_origin_is_refused_and_dollar_is_escaped(self):
+        prefix = self.root / "dollar $prefix"
+        self.serve()
+        refused = self.run_installer("--prefix", str(prefix), "--no-start",
+                                     env_extra={"AXO_ORIGIN": "http://example.test"})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("https://", refused.stderr)
+        self.assertFalse((prefix / "lib/axo").exists())
+        result = self.run_installer("--prefix", str(prefix), "--no-start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtime_root = prefix / "lib/axo"
+        unit = (self.home / ".config/systemd/user/axod.service").read_text()
+        escaped = str(runtime_root).replace("$", "$$")
+        self.assertIn(f'ExecStart="{escaped}/current/axod"', unit)
+        self.assertIn(f"PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:{runtime_root}/current", unit)
+
+    def test_uninstall_refuses_foreign_runtime_and_keeps_unit_and_link(self):
+        self.serve()
+        prefix = self.root / "uninstall-conflict"
+        result = self.run_installer("--prefix", str(prefix), "--no-start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtime_root = prefix / "lib/axo"
+        shutil.rmtree(runtime_root)
+        runtime_root.symlink_to(self.root)
+        unit = self.home / ".config/systemd/user/axod.service"
+        removed = self.run_installer("--uninstall", "--prefix", str(prefix))
+        self.assertNotEqual(removed.returncode, 0)
+        self.assertIn("symlinked runtime path", removed.stderr)
+        self.assertTrue(unit.is_file())
+        self.assertTrue((prefix / "bin/axo").is_symlink())
 
     def test_syntax_and_help(self):
         check = subprocess.run(["sh", "-n", str(INSTALL)], capture_output=True, text=True)
