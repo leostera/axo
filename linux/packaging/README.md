@@ -11,8 +11,9 @@ This directory owns the Linux host distribution surface:
 
 ## One-line installer
 
-Proposed public route (coordinator wiring): serve this file at
-`https://axo.leostera.dev/install/linux` with `text/x-shellscript`.
+The intended public route is `https://axo.leostera.dev/install/linux` with `text/x-shellscript`;
+the site Worker does not serve that route yet, so CI currently uploads the script as the
+`axo-install-linux.sh` artifact and it can also be run from a checkout.
 
 ```sh
 curl -fsSL https://axo.leostera.dev/install/linux | sh
@@ -152,8 +153,9 @@ provenance next to each package.
   Package dependencies reflect the build host ABI; the Ubuntu 26.04 build
   declares `libc6 (>= 2.39)` (Ubuntu 24.04+, Debian 13+, Fedora 40+, RHEL 10+).
   For older supported distros, build in that distro's container.
-- `linux/build_deb.py` remains the guarded candidate `.deb` builder used by
-  existing CI until the coordinator switches CI to `build_packages.py`.
+- `linux/build_deb.py` remains the older guarded candidate `.deb` builder used by
+  compatibility tests and the existing `.deb` smoke path; CI now uses
+  `linux/packaging/build_packages.py` for `.deb` and `.rpm` candidates.
 
 ### Signing and repository hook (human approval required)
 
@@ -174,19 +176,20 @@ No signing key or repository credential is used here.
   wiring (see `sites/axo.leostera.dev/src/releases.ts` and
   `tools/release/publish_host.sh`).
 
-### CI and site wiring needed (coordinator)
+### CI and site wiring status
 
-1. Build both packages on the Linux x86_64 runner with `rpm-build` available
-   (`apt-get install rpm` or a Fedora step/container), using the release commit
-   and canonical runtime archive; upload `.deb`, `.rpm`, `.sha256`, `.json` as
-   release/CI artifacts. Do not publish from CI without the approval gates above.
-2. Serve `linux/packaging/install.sh` at `/install/linux` (or chosen public
-   route) with `Content-Type: text/x-shellscript; charset=utf-8`,
-   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`; optionally
-   inject `AXO_PAIRING_CODE` for `?code=` links. No `install.ts` edit was made.
-3. Add package links to `/api/downloads` / the downloads page if desired.
-4. Replace the existing `.deb` candidate step in `.github/scripts/package-target.sh`
-   with `build_packages.py` when ready; the old builder stays compatible.
+- CI (`package-target.sh`) builds candidate `.deb`/`.rpm` packages with
+  `linux/packaging/build_packages.py --format all --candidate`, uploads them as
+  `axo-x86_64-unknown-linux-gnu.deb`/`.rpm`, and uploads the installer script as
+  `axo-install-linux.sh`; `.github/scripts/release/model.mjs` includes all three.
+- The site Worker still needs a `/install/linux` route (serving the script with
+  `text/x-shellscript; charset=utf-8`, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`, and optional `AXO_PAIRING_CODE` injection)
+  before `curl -fsSL https://axo.leostera.dev/install/linux | sh` works publicly.
+- `/api/downloads` and the downloads page do not advertise `.deb`/`.rpm` packages
+  yet; adding those links requires coordinator/site wiring.
+- Release packages remain unsigned direct-download artifacts; signing keys,
+  repositories and public package publication remain human approval gates.
 
 ## Validation and tests
 
