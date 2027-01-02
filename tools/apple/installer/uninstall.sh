@@ -77,7 +77,20 @@ TARGET_USER=""
 TARGET_UID=""
 HOME_DIR=""
 if [ "$ROOT" != "/" ]; then
-  HOME_DIR="${AXO_UNINSTALL_HOME:-}"
+  if [ -n "${AXO_UNINSTALL_HOME:-}" ]; then
+    if [ ! -d "$AXO_UNINSTALL_HOME" ]; then
+      echo "axo-uninstall: AXO_UNINSTALL_HOME is not a directory: $AXO_UNINSTALL_HOME" >&2
+      exit 1
+    fi
+    canonical_home=$(cd "$AXO_UNINSTALL_HOME" && /bin/pwd -P)
+    case "$canonical_home/" in
+      "$ROOT"/*) HOME_DIR="$canonical_home" ;;
+      *)
+        echo "axo-uninstall: sandbox AXO_UNINSTALL_HOME must be inside $ROOT" >&2
+        exit 1
+        ;;
+    esac
+  fi
 else
   if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
@@ -96,9 +109,7 @@ else
     resolved=$(/usr/bin/dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory: //p' || true)
     if [ -n "$resolved" ]; then HOME_DIR="$resolved"; fi
   fi
-  if [ -n "${AXO_UNINSTALL_HOME:-}" ]; then
-    HOME_DIR="$AXO_UNINSTALL_HOME"
-  elif [ -z "$HOME_DIR" ]; then
+  if [ -z "$HOME_DIR" ]; then
     HOME_DIR="${HOME:-/var/root}"
   fi
 fi

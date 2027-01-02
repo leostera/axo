@@ -125,7 +125,7 @@ ok "expanded payload, Bom, and scripts inspected"
 
 # Fresh install in a disposable root, idempotent postinstall, clean uninstall preserving data.
 ROOT1="$WORK/root1"
-HOME1="$WORK/home1"
+HOME1="$ROOT1/home"
 mkdir -p "$ROOT1" "$HOME1/.axo/sessions" "$HOME1/Library/Preferences"
 /bin/cp -R "$PAYLOAD/." "$ROOT1/"
 printf 'session-sentinel\n' > "$HOME1/.axo/sessions/keep.jsonl"
@@ -163,7 +163,7 @@ ok "uninstall is idempotent and --purge removes local data"
 
 # Existing conflicting commands are preserved by both install and uninstall.
 ROOT2="$WORK/root2"
-HOME2="$WORK/home2"
+HOME2="$ROOT2/home"
 mkdir -p "$ROOT2/usr/local/bin" "$HOME2"
 /bin/cp -R "$PAYLOAD/." "$ROOT2/"
 printf 'foreign-command\n' > "$ROOT2/usr/local/bin/axo"
@@ -180,7 +180,7 @@ ok "foreign commands are never replaced or removed"
 
 # A different bundle at /Applications/Axo.app is refused by preinstall and preserved by uninstall.
 ROOT3="$WORK/root3"
-HOME3="$WORK/home3"
+HOME3="$ROOT3/home"
 mkdir -p "$ROOT3/Applications/Axo.app/Contents" "$HOME3"
 cat > "$ROOT3/Applications/Axo.app/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -200,7 +200,7 @@ ok "foreign app at /Applications/Axo.app is refused and preserved"
 
 # An installed newer Axo build is never silently downgraded by preinstall.
 ROOT4="$WORK/root4"
-HOME4="$WORK/home4"
+HOME4="$ROOT4/home"
 mkdir -p "$ROOT4" "$HOME4"
 /bin/cp -R "$PAYLOAD/." "$ROOT4/"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 9999' "$ROOT4/Applications/Axo.app/Contents/Info.plist"
@@ -212,7 +212,7 @@ ok "preinstall refuses a newer installed build"
 
 # An existing app without an Info.plist is not assumed to be ours.
 ROOT6="$WORK/root6"
-HOME6="$WORK/home6"
+HOME6="$ROOT6/home"
 mkdir -p "$ROOT6/Applications/Axo.app" "$HOME6"
 if AXO_INSTALL_ROOT="$ROOT6" /bin/bash "$SCRIPTS/preinstall" "$PKG" "$ROOT6" "$ROOT6" >/dev/null 2>&1; then
   fail "preinstall accepted an existing app with no Info.plist"
@@ -221,7 +221,7 @@ ok "preinstall fails closed on an unidentified existing app"
 
 # Installing to a non-boot target volume keeps links relative to that volume.
 ROOT5="$WORK/root5"
-HOME5="$WORK/home5"
+HOME5="$ROOT5/home"
 mkdir -p "$ROOT5" "$HOME5"
 /bin/cp -R "$PAYLOAD/." "$ROOT5/"
 /bin/bash "$SCRIPTS/preinstall" "$PKG" / "$ROOT5"
