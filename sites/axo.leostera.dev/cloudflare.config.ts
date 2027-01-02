@@ -16,7 +16,7 @@ export default defineConfig(({ isPreview }) => {
       previewUrls: target.previewUrls,
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/api", "/api/*", "/inference", "/inference/*", "/mcp", "/mcp/*", "/oauth/*", "/.well-known/*", "/install", "/cdn/*", "/s/*"],
+        runWorkerFirst: ["/api", "/api/*", "/inference", "/inference/*", "/mcp", "/mcp/*", "/oauth/*", "/.well-known/*", "/install", "/cdn/*", "/s/*", "/sw.js", "/manifest.webmanifest"],
       },
       observability: {
         enabled: true,

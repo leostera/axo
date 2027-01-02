@@ -33,6 +33,8 @@ import { assetUploader } from "./assets.ts";
 import { ChatCache } from "./cache.ts";
 import { ElicitationInbox } from "./elicitation-inbox.tsx";
 import { NotificationSettings } from "./notification-settings.tsx";
+import { InstallAppSettings } from "./install-app.tsx";
+import { activateWaitingServiceWorker, pwaStore } from "../pwa.ts";
 import { ProvidersSettings } from "./providers-settings.tsx";
 import { IntegrationsSettings, mcpfsNotice } from "./integrations.tsx";
 import { ProjectDefaultsSettings } from "./project-defaults-settings.tsx";
@@ -212,8 +214,10 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
       : dictationBusy
         ? "Finish dictation before reloading"
         : null;
+  const pwa = useSyncExternalStore(pwaStore.subscribe, pwaStore.getSnapshot, pwaStore.getSnapshot);
   const reloadForUpdate = useCallback(() => {
     if (workbench.hasUploadsInFlight || workbench.hasSendsInFlight || dictation?.voice.isBusy) return;
+    void activateWaitingServiceWorker();
     workbench.flushCache();
     if (onReload) onReload();
     else window.location.reload();
@@ -450,6 +454,9 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ac
       <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
         {buildUpdate.promptVisible ? "New version available." : ""}
       </span>
+      {!pwa.online ? (
+        <div className="update-banner offline-banner" role="status">You’re offline. Reconnect to send messages and sync chats.</div>
+      ) : null}
       {buildUpdate.promptVisible ? (
         <BuildUpdateBanner
           blockedReason={reloadBlockedReason}
@@ -1179,6 +1186,7 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
                 ))}
               </div>
               <NotificationSettings />
+              <InstallAppSettings />
             </>
           ) : section === "Chats" ? <ChatListSettings /> : section === "Projects" ? projectsPanel : section === "Providers" ? providersPanel : children}
         </section>

@@ -2,6 +2,7 @@ import api, { liveSnapshot } from "@axo/api-worker";
 import { installScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
 import { downloadsResponse } from "./downloads.ts";
 import { readStoredSnapshot, servableShare, sharePageHtml, shareRoute, transcriptResponse, type ShareRoute } from "./share-page.ts";
+import serviceWorkerTemplate from "./service-worker.js?raw";
 
 export {
   AxoAccountDirectory,
@@ -77,6 +78,49 @@ async function sharePage(request: Request, env: WorkerEnvironment, route: ShareR
 }
 
 const AUTH_PATH = "/api/auth";
+const DEV_SW_PRECACHE = [
+  "/",
+  "/app",
+  "/manifest.webmanifest",
+  "/offline.html",
+  "/favicon-32.png",
+  "/favicon-192.png",
+  "/apple-touch-icon.png",
+  "/icon-512.png",
+  "/icon-maskable-192.png",
+  "/icon-maskable-512.png",
+];
+
+/** PWA metadata and the service worker need explicit content types and revalidation headers. */
+async function pwaAsset(request: Request, env: WorkerEnvironment, pathname: string): Promise<Response> {
+  const response = await env.ASSETS!.fetch(request);
+  const headers = new Headers(response.headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Cache-Control", "no-cache");
+  if (pathname === "/manifest.webmanifest") {
+    headers.set("Content-Type", "application/manifest+json; charset=utf-8");
+    return new Response(request.method === "HEAD" ? null : response.body, { status: response.status, headers });
+  }
+  headers.set("Content-Type", "text/javascript; charset=utf-8");
+  headers.set("Service-Worker-Allowed", "/");
+  if (!response.ok || /^text\/html/i.test(response.headers.get("content-type") ?? "")) {
+    // Under `cf dev` the build plugin has not emitted sw.js; serve the template with the static shell.
+    // In production a missing sw.js is a build regression: fail loudly rather than serving a stale worker.
+    const dev = (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV === true;
+    if (!dev) {
+      return new Response(request.method === "HEAD" ? null : "Not found", {
+        status: 404,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const source = serviceWorkerTemplate
+      .replace("__AXO_SW_VERSION__", JSON.stringify("dev"))
+      .replace("__AXO_SW_PRECACHE__", JSON.stringify(DEV_SW_PRECACHE));
+    return new Response(request.method === "HEAD" ? null : source, { status: 200, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : response.body, { status: response.status, headers });
+}
+
 function apiNotFound(): Response {
   return new Response(JSON.stringify({ error: "Not found" }), {
     status: 404,
@@ -92,6 +136,7 @@ export default {
   async fetch(request: Request, env: WorkerEnvironment, executionContext: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/install") return installScriptResponse(request);
+    if (pathname === "/sw.js" || pathname === "/manifest.webmanifest") return await pwaAsset(request, env, pathname);
     if (pathname === "/api/downloads") return await downloadsResponse(request, env.CDN);
     if (pathname === "/cdn/Axo.app" || pathname === "/cdn/Axo.app.zip")
       return await macAppResponse(request, env.CDN);

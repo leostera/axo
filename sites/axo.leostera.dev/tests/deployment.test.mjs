@@ -73,8 +73,63 @@ test("single site serves landing/app assets and keeps account APIs fail-closed",
   for (const path of ["/", "/app"]) {
     const response = await fetch(`${url}${path}`);
     assert.equal(response.status, 200, path);
-    assert.match(await response.text(), /axo — your agentic experience olotl/);
+    const html = await response.text();
+    assert.match(html, /axo — your agentic experience olotl/);
+    assert.match(html, /<link rel="manifest" href="\/manifest\.webmanifest" \/>/);
+    assert.match(html, /<meta name="theme-color" content="#ffffff"/);
+    assert.match(html, /<meta name="apple-mobile-web-app-capable" content="yes" \/>/);
+    assert.match(html, /<meta name="apple-mobile-web-app-status-bar-style" content="default" \/>/);
+    assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon\.png" \/>/);
   }
+
+  // PWA manifest: correct content type, revalidation headers, and installable fields.
+  const manifestResponse = await fetch(`${url}/manifest.webmanifest`);
+  assert.equal(manifestResponse.status, 200);
+  assert.match(manifestResponse.headers.get("Content-Type") ?? "", /^application\/manifest\+json/);
+  assert.equal(manifestResponse.headers.get("Cache-Control"), "no-cache");
+  assert.equal(manifestResponse.headers.get("X-Content-Type-Options"), "nosniff");
+  const manifest = await manifestResponse.json();
+  assert.equal(manifest.name, "Axo");
+  assert.equal(manifest.short_name, "Axo");
+  assert.equal(manifest.start_url, "/app");
+  assert.equal(manifest.scope, "/");
+  assert.equal(manifest.display, "standalone");
+  assert.match(manifest.description, /Axo/);
+  assert.match(manifest.background_color, /^#[0-9a-f]{6}$/i);
+  assert.match(manifest.theme_color, /^#[0-9a-f]{6}$/i);
+  for (const size of ["192x192", "512x512"]) {
+    for (const purpose of ["any", "maskable"]) {
+      assert.ok(manifest.icons.some((icon) => icon.sizes === size && icon.type === "image/png" && (icon.purpose ?? "any").split(/\s+/).includes(purpose)), `${size} ${purpose}`);
+    }
+  }
+  for (const icon of manifest.icons) {
+    const response = await fetch(`${url}${icon.src}`);
+    assert.equal(response.status, 200, icon.src);
+    assert.match(response.headers.get("Content-Type") ?? "", /^image\/png/i, icon.src);
+    assert.ok((await response.arrayBuffer()).byteLength > 1000, icon.src);
+  }
+  for (const path of ["/favicon-32.png", "/favicon-192.png", "/apple-touch-icon.png"]) {
+    const response = await fetch(`${url}${path}`);
+    assert.equal(response.status, 200, path);
+    assert.match(response.headers.get("Content-Type") ?? "", /^image\/png/i, path);
+    await response.arrayBuffer();
+  }
+
+  // Service worker and offline fallback are served at the origin root with explicit headers.
+  const swResponse = await fetch(`${url}/sw.js`);
+  assert.equal(swResponse.status, 200);
+  assert.match(swResponse.headers.get("Content-Type") ?? "", /^(?:text|application)\/javascript/i);
+  assert.equal(swResponse.headers.get("Cache-Control"), "no-cache");
+  assert.equal(swResponse.headers.get("Service-Worker-Allowed"), "/");
+  const sw = await swResponse.text();
+  assert.match(sw, /self\.addEventListener\("install"/);
+  assert.doesNotMatch(sw, /__AXO_SW_/);
+  assert.ok(sw.includes("/manifest.webmanifest"));
+  assert.ok(sw.includes("/offline.html"));
+  const offline = await fetch(`${url}/offline.html`);
+  assert.equal(offline.status, 200);
+  assert.match(offline.headers.get("Content-Type") ?? "", /^text\/html/i);
+  assert.match(await offline.text(), /You’re offline/);
 
   const health = await fetch(`${url}/api/health`);
   assert.equal(health.status, 200);

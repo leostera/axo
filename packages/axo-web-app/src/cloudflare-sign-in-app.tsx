@@ -76,7 +76,10 @@ export function CloudflareSignInApp() {
     } catch (cause) {
       if (signal?.aborted) return;
       setSession(null);
-      setError(cause instanceof Error ? cause.message : "Could not check Axo sign-in status");
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      setError(offline
+        ? "You’re offline. Reconnect to sign in."
+        : cause instanceof Error ? cause.message : "Could not check Axo sign-in status");
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -86,6 +89,12 @@ export function CloudflareSignInApp() {
     const controller = new AbortController();
     void refreshSession(controller.signal);
     return () => controller.abort();
+  }, [refreshSession]);
+
+  useEffect(() => {
+    const onOnline = () => { void refreshSession(); };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
   }, [refreshSession]);
 
   // Ends this browser's sign-in only; the server forgets it, and the cookie is cleared.

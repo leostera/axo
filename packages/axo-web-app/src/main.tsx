@@ -4,6 +4,7 @@ import { parseWebviewRoute } from "@axo/protocol";
 import { CloudflareSignInApp } from "./cloudflare-sign-in-app";
 import { LandingPage } from "./landing-page";
 import { DownloadsPage } from "./downloads-page";
+import { initPwa } from "./pwa";
 import { isSessionsPath, projectPath } from "./chat/route";
 import { SharedSession } from "./chat/shared-session";
 import { WidgetRoute } from "./chat/widget-frame";
@@ -26,6 +27,8 @@ const agentPage = parseWebviewRoute(path) ?? undefined;
 
 // A shared session scrolls as a document; set before the first paint so nothing moves.
 if (sharedSessionId) document.documentElement.classList.add("share-document");
+
+initPwa();
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
