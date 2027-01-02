@@ -170,7 +170,11 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_agents_are_reported_without_failing_discovery() {
-        let listed = list(Path::new("C:\\nonexistent-axo-agent-fixture\\codex.exe"), None).await;
+        let listed = list(
+            Path::new("C:\\nonexistent-axo-agent-fixture\\codex.exe"),
+            None,
+        )
+        .await;
         assert_eq!(
             listed
                 .agents

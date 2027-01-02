@@ -194,7 +194,10 @@ pub fn set_pi_session_file(database: &Connection, id: SessionId, path: &Path) ->
         ));
     }
     let path = path.to_str().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Pi transcript path must be UTF-8")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Pi transcript path must be UTF-8",
+        )
     })?;
     let changed = database
         .execute(

@@ -31,7 +31,8 @@ impl Backend {
         }
         let session = self.session(p.session_id)?;
         let _operation = session.operation.lock().unwrap();
-        let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), p.session_id)?;
+        let (agent_kind, _) =
+            axo_store::open_session_agent(&self.database.lock().unwrap(), p.session_id)?;
         if agent_kind == AgentKind::Pi {
             return self.prompt_pi(p, &session);
         }
@@ -174,7 +175,11 @@ impl Backend {
                         }
                     }
                     if let Some(effort) = preferences["effort"].as_str() {
-                        if let Ok(level) = serde_json::from_value(json!(if effort == "none" { "off" } else { effort })) {
+                        if let Ok(level) = serde_json::from_value(json!(if effort == "none" {
+                            "off"
+                        } else {
+                            effort
+                        })) {
                             runtime_model.thinking_level = level;
                         }
                     }
@@ -209,7 +214,8 @@ impl Backend {
         let run = || -> io::Result<bool> {
             let s = self.session(id)?;
             let _operation = s.operation.lock().unwrap();
-            let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
+            let (agent_kind, _) =
+                axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
             if agent_kind == AgentKind::Pi {
                 return Ok(false);
             }
@@ -330,9 +336,17 @@ impl Backend {
             return Ok(json!({"models":models}));
         }
         let effort = params.get("effort").filter(|v| !v.is_null());
-        let current_model = s.runtime.lock().unwrap().model.as_ref()
-            .and_then(|runtime| runtime.model.as_ref()).map(|model| json!(model.id));
-        let model = params.get("model").filter(|v| !v.is_null())
+        let current_model = s
+            .runtime
+            .lock()
+            .unwrap()
+            .model
+            .as_ref()
+            .and_then(|runtime| runtime.model.as_ref())
+            .map(|model| json!(model.id));
+        let model = params
+            .get("model")
+            .filter(|v| !v.is_null())
             .or_else(|| effort.and(current_model.as_ref()));
         if let Some(model) = model {
             let offered = models

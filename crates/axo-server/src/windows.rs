@@ -18,8 +18,8 @@ mod terminal;
 mod transcript;
 
 use axo_agent::codex::{Codex, message_text};
-use axo_protocol::rpc::{self, method};
 use axo_protocol::agent::AgentKind;
+use axo_protocol::rpc::{self, method};
 use axo_protocol::{Event, SessionId, SessionStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -188,7 +188,11 @@ pub fn serve(
             fork_import::converter().is_some() && agents::import_supported(&codex).await;
         let pi_bundle = pi::PiBundle::resolve();
         if let Some(bundle) = &pi_bundle {
-            log::info!("event=pi.bundle path={} version={}", bundle.bun.display(), bundle.version);
+            log::info!(
+                "event=pi.bundle path={} version={}",
+                bundle.bun.display(),
+                bundle.version
+            );
         }
         let backend = Arc::new(Backend {
             computer: computer::Computer::load(&directory)?,
@@ -609,7 +613,11 @@ impl Backend {
         let id = SessionId::new_v4()?;
         let name = {
             let db = self.database.lock().unwrap();
-            let label = if agent == AgentKind::Pi { "Pi" } else { "Codex" };
+            let label = if agent == AgentKind::Pi {
+                "Pi"
+            } else {
+                "Codex"
+            };
             match request.name.as_ref() {
                 Some(name) => name.as_str().to_owned(),
                 None => format!("{label} {}", axo_store::next_session_ordinal(&db, &folder)?),
@@ -889,7 +897,8 @@ impl Backend {
                 self.computer.cancel_session(self, id);
                 let session = self.session(id)?;
                 let _operation = session.operation.lock().unwrap();
-                let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
+                let (agent_kind, _) =
+                    axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
                 if agent_kind == AgentKind::Pi {
                     return self.interrupt_pi(&session).map_err(Into::into);
                 }
@@ -1670,7 +1679,10 @@ mod tests {
         }
         let messages =
             axo_store::coding::messages(&backend.database.lock().unwrap(), id, 0).unwrap();
-        let texts: Vec<_> = messages.iter().map(|m| m["text"].as_str().unwrap()).collect();
+        let texts: Vec<_> = messages
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect();
         assert_eq!(texts, ["before restart", "after restart"]);
     }
 

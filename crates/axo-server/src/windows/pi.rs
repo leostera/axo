@@ -274,13 +274,20 @@ impl Backend {
             runtime.status = Some(SessionStatus::Working);
             runtime.turn = Some("pi".into());
             runtime.error = None;
-            runtime.pending_user_commands.push_back(p.command_id.clone());
+            runtime
+                .pending_user_commands
+                .push_back(p.command_id.clone());
         }
-        let result = pi.request(|rpc| match (busy && delivery != PromptDelivery::Interrupt, delivery) {
-            (true, PromptDelivery::Steer) => rpc.prompt_with_behavior(&message, "steer"),
-            (true, PromptDelivery::FollowUp) => rpc.prompt_with_behavior(&message, "followUp"),
-            _ => rpc.prompt(&message),
-        });
+        let result =
+            pi.request(
+                |rpc| match (busy && delivery != PromptDelivery::Interrupt, delivery) {
+                    (true, PromptDelivery::Steer) => rpc.prompt_with_behavior(&message, "steer"),
+                    (true, PromptDelivery::FollowUp) => {
+                        rpc.prompt_with_behavior(&message, "followUp")
+                    }
+                    _ => rpc.prompt(&message),
+                },
+            );
         if let Err(error) = result {
             let mut runtime = session.runtime.lock().unwrap();
             runtime.pending_user_commands.pop_back();
@@ -301,10 +308,7 @@ impl Backend {
         }))
     }
 
-    pub(super) fn interrupt_pi(
-        &self,
-        session: &Arc<LiveSession>,
-    ) -> io::Result<Value> {
+    pub(super) fn interrupt_pi(&self, session: &Arc<LiveSession>) -> io::Result<Value> {
         let pi = session
             .runtime
             .lock()
@@ -320,7 +324,9 @@ impl Backend {
         let id: SessionId = serde_json::from_value(params["sessionId"].clone())?;
         match name {
             "axo.session.models" => Ok(json!({"models": []})),
-            "axo.session.model" => axo_store::coding::preferences(&self.database.lock().unwrap(), id),
+            "axo.session.model" => {
+                axo_store::coding::preferences(&self.database.lock().unwrap(), id)
+            }
             "axo.session.model.set" => {
                 let mut preferences =
                     axo_store::coding::preferences(&self.database.lock().unwrap(), id)?;
@@ -337,9 +343,9 @@ impl Backend {
                 Ok(json!({"saved": true}))
             }
             "axo.session.queue" => Ok(json!({"messages": []})),
-            "axo.session.queue.cancel" => {
-                Err(invalid("Pi queues its own messages; clear them from the Session"))
-            }
+            "axo.session.queue.cancel" => Err(invalid(
+                "Pi queues its own messages; clear them from the Session",
+            )),
             _ => Err(invalid(&format!("Unsupported Pi control: {name}"))),
         }
     }
@@ -358,7 +364,10 @@ impl Backend {
         }
         let mut saved: Option<(String, String, String, Option<String>, i64)> = None;
         match kind.as_str() {
-            "agent_start" | "turn_start" | "message_start" | "tool_execution_start"
+            "agent_start"
+            | "turn_start"
+            | "message_start"
+            | "tool_execution_start"
             | "tool_execution_update" => {
                 runtime.status = Some(SessionStatus::Working);
                 if runtime.turn.is_none() {
@@ -381,13 +390,7 @@ impl Backend {
                         } else {
                             None
                         };
-                        saved = Some((
-                            item,
-                            role.to_owned(),
-                            text,
-                            command,
-                            started_at_ms,
-                        ));
+                        saved = Some((item, role.to_owned(), text, command, started_at_ms));
                     }
                 }
             }
@@ -441,7 +444,12 @@ impl Backend {
                 },
             ) {
                 Ok(_) if role == "user" => {
-                    session.runtime.lock().unwrap().pending_user_commands.pop_front();
+                    session
+                        .runtime
+                        .lock()
+                        .unwrap()
+                        .pending_user_commands
+                        .pop_front();
                 }
                 Ok(_) => {}
                 Err(error) => {
