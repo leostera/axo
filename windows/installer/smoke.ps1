@@ -75,6 +75,10 @@ try {
     Assert ((Get-ScheduledTask -TaskName $trayTask -ErrorAction SilentlyContinue) -ne $null) 'missing tray scheduled task'
     $tray = @(Get-Process -Name Axo -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -ieq (Join-Path $dir 'Axo.exe') } catch { $false } })
     Assert ($tray.Count -gt 0) 'tray app is not running after install'
+    $profile = Get-Content -LiteralPath (Join-Path $dir 'install-profile.json') -Raw | ConvertFrom-Json
+    Assert ($profile.ServerDirectory -eq $server) 'install profile server dir differs'
+    Assert ($profile.PipeName -eq $pipe.Substring(9)) 'install profile pipe differs'
+    Assert ($null -eq $profile.CodexExecutable -or [IO.Path]::IsPathRooted([string]$profile.CodexExecutable)) 'install profile has a non-absolute Codex executable'
     $reg = Get-ItemProperty -LiteralPath 'HKCU:\Software\Axo\Host'
     Assert ($reg.TaskName -eq $task) 'registry task name differs'
     Assert ($reg.ServerDir -eq $server) 'registry server dir differs'

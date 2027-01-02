@@ -260,8 +260,8 @@ function Write-LaunchProfile {
         ServerDirectory = $ServerDir
         DesktopConfig = $desktop
         PipeName = (Get-PipeName $Pipe)
-        CodexExecutable = $Codex
     }
+    if ($Codex -and [IO.Path]::IsPathRooted($Codex)) { $profile.CodexExecutable = $Codex }
     [IO.File]::WriteAllText($ProfilePath, ($profile | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 }
 
