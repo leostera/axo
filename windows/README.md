@@ -185,8 +185,10 @@ adapter, computer use). The Windows `axo.exe` CLI is not yet portable in this re
 currently links Unix PTY/attach code and `axo-client` uses Unix sockets, so a full Windows CLI
 needs those modules gated/ported to named pipes before it can be included. Cross-building
 `axod.exe` from macOS uses the stable Rust toolchain's `x86_64-pc-windows-gnu` target and
-mingw-w64 (`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc`); the native
-Windows path remains `./windows/build.ps1`.
+mingw-w64 (`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc`); on Windows,
+`./windows/build.ps1 -HostRuntimeOnly` builds only the headless `axod.exe` host runtime and
+its README/licenses, while the default `./windows/build.ps1` still attempts the full client
+build (including `axo-cli`, which needs the Windows CLI port).
 
 An installed shortcut preserves a configured profile through `Axo.exe --profile <absolute JSON path>`.
 The file contains only `ServerDirectory`, `DesktopConfig`, `PipeName` and an optional

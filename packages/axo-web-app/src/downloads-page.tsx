@@ -55,7 +55,16 @@ export function DownloadsPage() {
       .then(async (response) => {
         if (!response.ok) throw new Error(response.status === 404 ? "No release has been published yet." : `Downloads are unavailable (${response.status}).`);
         const payload = await response.json() as Partial<DownloadsPayload>;
-        if (typeof payload.version !== "string" || typeof payload.build !== "number" || !Array.isArray(payload.downloads)) {
+        const validDownloads = Array.isArray(payload.downloads) && payload.downloads.every((entry) =>
+          entry !== null && typeof entry === "object"
+          && typeof entry.platform === "string" && typeof entry.arch === "string"
+          && typeof entry.target === "string" && typeof entry.filename === "string"
+          && typeof entry.url === "string" && typeof entry.format === "string"
+          && (entry.sha256 === null || typeof entry.sha256 === "string")
+          && (entry.size === null || typeof entry.size === "number"));
+        if (typeof payload.version !== "string" || typeof payload.build !== "number"
+          || typeof payload.axodBuild !== "number" || typeof payload.commit !== "string"
+          || !validDownloads) {
           throw new Error("The download manifest is invalid.");
         }
         if (controller.signal.aborted) return;

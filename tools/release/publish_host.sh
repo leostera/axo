@@ -40,9 +40,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ ${#targets[@]} -gt 0 && ${#targets[@]} -eq ${#files[@]} ]] || usage
+[[ -n "$commit" ]] || { echo "Pass --commit with the published release commit" >&2; exit 1; }
 if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   [[ -z "$(git -C "$root" status --porcelain)" ]] || { echo "Commit checkout changes before publishing host artifacts." >&2; exit 1; }
   [[ "$(git -C "$root" rev-parse HEAD)" == "$(git -C "$root" rev-parse origin/main)" ]] || { echo "Push integrated main before publishing host artifacts" >&2; exit 1; }
+  git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null || { echo "Release commit is not in this repository: $commit" >&2; exit 1; }
+  git -C "$root" merge-base --is-ancestor "$commit" HEAD || { echo "Release commit is not integrated in HEAD: $commit" >&2; exit 1; }
+  git -C "$root" diff --quiet "$commit" HEAD -- crates Cargo.toml Cargo.lock third_party || { echo "Host artifacts must be built from the release commit (Rust source differs between $commit and HEAD)" >&2; exit 1; }
 fi
 cdn=${url%/*}
 work=$(mktemp -d "${TMPDIR:-/tmp}/axo-host-publish.XXXXXX")
@@ -50,9 +54,6 @@ trap 'rm -rf "$work"' EXIT
 
 status=$(curl -sS -o "$work/current.json" -w '%{http_code}' "$url")
 [[ "$status" == 200 ]] || { echo "Could not inspect published release (HTTP $status)" >&2; exit 1; }
-if [[ -z "$commit" ]]; then
-  commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$work/current.json")
-fi
 [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || { echo "Invalid release commit" >&2; exit 1; }
 python3 - "$work/current.json" "$version" "$build" "$axod_build" "$commit" <<'PY'
 import json, sys
@@ -112,7 +113,7 @@ elif target.endswith("-windows-gnu") or target.endswith("-windows-msvc"):
                 raise SystemExit(f"unsafe Windows archive path: {name}")
             if info.is_dir():
                 continue
-            if name == "README.md" or name.startswith("licenses/"):
+            if name == "README.md" or name == "build-manifest.json" or name.startswith("licenses/"):
                 names.append(name)
                 continue
             if name not in {"axod.exe", "axo.exe", "atxf-0.2.0.exe"}:
@@ -141,6 +142,10 @@ PY
   printf '%s\t%s\t%s\t%s\n' "$target" "$filename" "$sha" "$size" >> "$work/additions.tsv"
 done
 
+# Refuse to overwrite a pointer that another publisher changed while artifacts uploaded.
+status=$(curl -sS -o "$work/current-again.json" -w '%{http_code}' "$url")
+[[ "$status" == 200 ]] || { echo "Could not re-check published release (HTTP $status)" >&2; exit 1; }
+cmp -s "$work/current.json" "$work/current-again.json" || { echo "latest.json changed during host publication; rerun to merge without overwriting" >&2; exit 1; }
 python3 - "$work/current.json" "$work/additions.tsv" "$work/latest.json" <<'PY'
 import json, pathlib, sys
 current = json.loads(pathlib.Path(sys.argv[1]).read_text())

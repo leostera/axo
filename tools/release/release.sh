@@ -24,8 +24,17 @@ release_filename() {
   esac
 }
 # The SHA-256 (lowercase hex) and size in bytes of an archive, as `release_manifest` takes them.
-release_digest() { /usr/bin/shasum -a 256 "$1" | cut -d' ' -f1; }
-release_size() { stat -L -f %z "$1"; }
+release_digest() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else sha256sum "$1" | cut -d' ' -f1
+  fi
+}
+release_size() {
+  case "$(uname -s)" in
+    Darwin) stat -L -f %z "$1" ;;
+    *) stat -L -c %s "$1" ;;
+  esac
+}
 # `sha256` and `size` describe the exact bytes served at the artifact's URL (RFD0075).
 release_manifest() {
   local output=$1 version=$2 build=$3 axod=$4 commit=$5 target=$6 sha256=$7 size=$8 filename

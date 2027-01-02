@@ -60,36 +60,30 @@ async function latest(bucket: R2Bucket): Promise<Release | null> {
 }
 
 const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-function json(value: unknown, status = 200): Response {
-  return new Response(JSON.stringify(value), { status, headers: { ...noStore, "Content-Type": "application/json; charset=utf-8" } });
+function json(request: Request, value: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(request.method === "HEAD" ? null : JSON.stringify(value), {
+    status,
+    headers: { ...noStore, ...extra, "Content-Type": "application/json; charset=utf-8" },
+  });
 }
 
 /** Public download directory for every advertised host platform (RFD0048/RFD0075). */
 export async function downloadsResponse(request: Request, bucket: R2Bucket): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response(JSON.stringify({ error: "Method not allowed" }), {
-      status: 405,
-      headers: { ...noStore, Allow: "GET, HEAD", "Content-Type": "application/json; charset=utf-8" },
-    });
+    return json(request, { error: "Method not allowed" }, 405, { Allow: "GET, HEAD" });
   }
   try {
     const release = await latest(bucket);
-    if (!release) return json({ error: "No release published" }, 404);
-    const body = {
+    if (!release) return json(request, { error: "No release published" }, 404);
+    return json(request, {
       version: release.version,
       build: release.build,
       axodBuild: release.axodBuild,
       commit: release.commit,
       downloads: hostDownloads(release),
-    };
-    return new Response(request.method === "HEAD" ? null : JSON.stringify(body), {
-      headers: { ...noStore, "Content-Type": "application/json; charset=utf-8" },
     });
   } catch {
-    return new Response(JSON.stringify({ error: "Invalid release manifest" }), {
-      status: 503,
-      headers: { ...noStore, "Content-Type": "application/json; charset=utf-8" },
-    });
+    return json(request, { error: "Invalid release manifest" }, 503);
   }
 }
 

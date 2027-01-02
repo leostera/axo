@@ -73,7 +73,8 @@ for target, path in [("x86_64-unknown-linux-gnu", linux), ("x86_64-pc-windows-gn
     assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 PY
 if publish --target x86_64-unknown-linux-gnu --file "$root/artifacts/$windows" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "wrong filename must fail" >&2; exit 1; fi
-bad="$root/artifacts/axo-0.71-0123456789ab-x86_64-unknown-linux-gnu.tar.gz"
+mkdir -p "$root/bad"
+bad="$root/bad/$linux"
 python3 - "$bad" <<'PY'
 import io, sys, tarfile
 with tarfile.open(sys.argv[1], "w:gz") as archive:
@@ -81,7 +82,16 @@ with tarfile.open(sys.argv[1], "w:gz") as archive:
 PY
 if publish --target x86_64-unknown-linux-gnu --file "$bad" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "incomplete archive must fail" >&2; exit 1; fi
 if publish --target x86_64-unknown-linux-gnu --file "$root/artifacts/$linux" --commit 1111111111111111111111111111111111111111 --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "wrong release commit must fail" >&2; exit 1; fi
+if publish --target x86_64-unknown-linux-gnu --file "$root/artifacts/$linux" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "missing --commit must fail" >&2; exit 1; fi
 mkdir -p "$root/cdn"; cp "$root/artifacts/$linux" "$root/cdn/$linux"; printf different > "$root/cdn/$linux"
 if publish --target x86_64-unknown-linux-gnu --file "$root/artifacts/$linux" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "conflicting immutable content must fail" >&2; exit 1; fi
 if POINTER_STATUS=503 publish --target x86_64-unknown-linux-gnu --file "$root/artifacts/$linux" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "pointer errors must fail closed" >&2; exit 1; fi
+# Verified reuse: existing immutable objects with identical bytes need only the pointer update.
+cp "$root/artifacts/$linux" "$root/cdn/$linux"
+cp "$root/artifacts/$windows" "$root/cdn/$windows"
+cp "$root/result.json" "$root/current.json"
+rm -f "$root/uploads"
+publish --target x86_64-unknown-linux-gnu --file "$root/artifacts/$linux" \
+  --target x86_64-pc-windows-gnu --file "$root/artifacts/$windows" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null
+[[ "$(<"$root/uploads")" == latest.json ]]
 echo 'host publication ordering, manifest merge, validation and failure tests pass'

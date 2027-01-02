@@ -159,10 +159,17 @@ test("downloads API exposes Mac, Linux and Windows in stable order with integrit
 });
 
 test("downloads API reports missing/malformed pointers and unknown targets cleanly", async () => {
-  assert.equal((await downloadsResponse(request("latest.json"), bucket({}))).status, 404);
+  const missing = await downloadsResponse(request("latest.json"), bucket({}));
+  assert.equal(missing.status, 404);
+  const missingHead = await downloadsResponse(request("latest.json", "HEAD"), bucket({}));
+  assert.equal(missingHead.status, 404);
+  assert.equal(await missingHead.text(), "");
   const malformed = await downloadsResponse(request("latest.json"), bucket({ "latest.json": '{"artifacts":{}}' }));
   assert.equal(malformed.status, 503);
   assert.deepEqual(await malformed.json(), { error: "Invalid release manifest" });
+  const malformedHead = await downloadsResponse(request("latest.json", "HEAD"), bucket({ "latest.json": '{"artifacts":{}}' }));
+  assert.equal(malformedHead.status, 503);
+  assert.equal(await malformedHead.text(), "");
   assert.deepEqual(classifyTarget("x86_64-unknown-linux-gnu"), { platform: "linux", arch: "x86_64" });
   assert.deepEqual(classifyTarget("aarch64-apple-darwin"), { platform: "macos", arch: "arm64" });
   assert.deepEqual(classifyTarget("x86_64-pc-windows-gnu"), { platform: "windows", arch: "x86_64" });
