@@ -55,6 +55,10 @@ The publisher checks clean primary pushed main, embedded source, Developer ID/te
 
 After the Mac release creates `latest.json`, add Linux and Windows host archives to the same release with `tools/release/publish_host.sh` (see `sites/axo.leostera.dev/README.md`). It preserves the Mac entry and merges `artifacts`/`integrity` entries for the host targets, uploading immutable host archives before advancing `latest.json` again.
 
+### Installer packages (`.pkg` / `.dmg`)
+
+For a standard Installer.app flow, build the product archive and installer DMG from the signed `dist/Axo.app` with `tools/apple/installer/build_macos_installer.sh`. It installs `/Applications/Axo.app`, adds conflict-safe `/usr/local/bin/{axo,axod,axo-uninstall}` links, lets the app register its SMAppService LaunchAgents on launch, and ships an uninstall helper. Unsigned local builds are allowed for testing; signing and notarization hooks, the human approval gate, and Clankmail comparison notes are in [installer/README.md](installer/README.md). Run `bash tools/apple/installer/test_installer.sh` for the disposable-root payload/install/uninstall checks. Existing ZIP and `/install` consumers remain unchanged.
+
 ## Install without resetting identities
 
 Approval receipts are **correlation records, not cryptographic authorization tokens**. The operator must obtain real fresh scoped human acceptance through the supported approval mechanism. A JSON file cannot manufacture consent. Publication, Apple uploads, restarting active Macs and a legacy Watch account cutover are separate decisions. Check draft/recording safety near cutover; respect locks and protected input.

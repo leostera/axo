@@ -20,6 +20,7 @@ release_filename() {
   case "$format" in
     zip) printf 'axo-%s-%.12s-%s.zip\n' "$version" "$commit" "$target" ;;
     tar.gz) printf 'axo-%s-%.12s-%s.tar.gz\n' "$version" "$commit" "$target" ;;
+    pkg|dmg) printf 'axo-%s-%.12s-%s.%s\n' "$version" "$commit" "$target" "$format" ;;
     *) return 1 ;;
   esac
 }

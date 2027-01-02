@@ -1,0 +1,108 @@
+#!/bin/bash
+# Links the bundled CLI/daemon into /usr/local/bin and lets the app register its own
+# LaunchAgents. This script never writes launchd plists or runs the app as root.
+set -euo pipefail
+umask 022
+
+ROOT="${AXO_INSTALL_ROOT:-${2:-/}}"
+[ -n "$ROOT" ] || ROOT=/
+if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
+ROOT_PREFIX=""
+if [ "$ROOT" != "/" ]; then ROOT_PREFIX="$ROOT"; fi
+
+APP="$ROOT_PREFIX/Applications/Axo.app"
+BIN_DIR="$ROOT_PREFIX/usr/local/bin"
+UNINSTALL_TARGET="/usr/local/share/axo/uninstall.sh"
+
+log() { printf 'axo installer: %s\n' "$*" >&2; }
+warn() { printf 'axo installer: warning: %s\n' "$*" >&2; }
+
+if [ ! -d "$APP" ]; then
+  echo "axo installer: Axo.app was not installed at $APP" >&2
+  exit 1
+fi
+if [ ! -x "$APP/Contents/Helpers/axo" ]; then
+  echo "axo installer: bundled axo command is missing" >&2
+  exit 1
+fi
+if [ ! -x "$APP/Contents/Helpers/axod" ]; then
+  echo "axo installer: bundled axod daemon is missing" >&2
+  exit 1
+fi
+
+link_if_safe() {
+  local name=$1 target=$2
+  local dest="$BIN_DIR/$name"
+  if [ -L "$dest" ]; then
+    local current
+    current=$(/usr/bin/readlink "$dest" 2>/dev/null || true)
+    if [ "$current" = "$target" ]; then
+      return 0
+    fi
+    warn "$dest already exists (-> ${current:-?}); leaving it unchanged"
+    return 0
+  fi
+  if [ -e "$dest" ]; then
+    warn "$dest already exists; leaving it unchanged"
+    return 0
+  fi
+  if [ ! -d "$BIN_DIR" ]; then
+    /bin/mkdir -p "$BIN_DIR" 2>/dev/null || true
+    /bin/chmod 755 "$BIN_DIR" 2>/dev/null || true
+  fi
+  if /bin/ln -s "$target" "$dest" 2>/dev/null; then
+    log "installed $dest -> $target"
+    return 0
+  fi
+  if [ -L "$dest" ] && [ "$(/usr/bin/readlink "$dest" 2>/dev/null || true)" = "$target" ]; then
+    return 0
+  fi
+  warn "could not create $dest; no existing path was replaced"
+}
+
+link_if_safe axo "/Applications/Axo.app/Contents/Helpers/axo"
+link_if_safe axod "/Applications/Axo.app/Contents/Helpers/axod"
+if [ -f "$ROOT_PREFIX$UNINSTALL_TARGET" ]; then
+  link_if_safe axo-uninstall "$UNINSTALL_TARGET"
+fi
+
+if [ "$ROOT" = "/" ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
+fi
+
+# Axo registers dev.leostera.axo.app and dev.leostera.axo.axod through SMAppService when
+# it opens. Launch it as the console user only on a fresh, idle install; never write
+# launchd plists here or interrupt a running app/daemon (upgrades preserve active Sessions).
+if [ "$ROOT" = "/" ] && [ "${AXO_INSTALL_SKIP_LAUNCH:-0}" != "1" ]; then
+  console_user=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)
+  case "$console_user" in
+    ""|root|loginwindow|_mbsetupuser) console_user="" ;;
+  esac
+  if [ -n "$console_user" ]; then
+    uid=$(/usr/bin/id -u "$console_user" 2>/dev/null || true)
+    if [ -n "$uid" ]; then
+      running=0
+      if /bin/launchctl print "gui/$uid/dev.leostera.axo.app" >/dev/null 2>&1; then running=1; fi
+      if /bin/launchctl print "gui/$uid/dev.leostera.axo.axod" >/dev/null 2>&1; then running=1; fi
+      if /usr/bin/pgrep -f '/Applications/Axo\.app/Contents/MacOS/Axo' >/dev/null 2>&1; then running=1; fi
+      if [ "$running" -eq 0 ]; then
+        if /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$console_user" -H /usr/bin/open -a "$APP" >/dev/null 2>&1; then
+          log "opened Axo for $console_user; axod registers at login on first launch"
+          waited=0
+          while [ "$waited" -lt 10 ]; do
+            if /bin/launchctl print "gui/$uid/dev.leostera.axo.axod" 2>/dev/null | /usr/bin/grep -q 'state = running'; then
+              log "axod is running"
+              break
+            fi
+            /bin/sleep 1
+            waited=$((waited + 1))
+          done
+        else
+          warn "could not open Axo for $console_user; open /Applications/Axo.app once to register axod"
+        fi
+      else
+        log "Axo is already running; quit and reopen Axo to finish updating"
+      fi
+    fi
+  fi
+fi
