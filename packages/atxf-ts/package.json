@@ -6,11 +6,11 @@
   "author": "Leo Ostera",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/leostera/atxf.git",
+    "url": "git+https://github.com/leostera/axo.git",
     "directory": "packages/atxf-ts"
   },
   "homepage": "https://atxf.leostera.dev",
-  "bugs": "https://github.com/leostera/atxf/issues",
+  "bugs": "https://github.com/leostera/axo/issues",
   "keywords": [
     "agents",
     "transcripts",
@@ -37,8 +37,9 @@
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
-    "prepack": "bun run build && rm schema LICENSE && cp -R ../../schema schema && cp ../../LICENSE LICENSE",
-    "postpack": "rm -rf schema LICENSE && ln -s ../../schema schema && ln -s ../../LICENSE LICENSE"
+    "prepare": "npm run build",
+    "prepack": "npm run build",
+    "test": "bun test"
   },
   "exports": {
     ".": {
@@ -94,6 +95,11 @@
   "dependencies": {
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "fast-check": "^4.10.2",
+    "typescript": "^7.0.2"
   },
   "peerDependencies": {
     "fast-check": "^4.10.2"

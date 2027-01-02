@@ -28,6 +28,7 @@ pnpm install --frozen-lockfile
 case "$service" in
   axo)
     site=sites/axo.leostera.dev
+    step "atxf package" pnpm --dir packages/atxf-ts run build
     step "protocol schemas" pnpm --dir packages/axo-api run schema:check
     step "protocol tests" bash -c "cd packages/axo-api && node --test tests/*.test.ts"
     step "runtime types" pnpm --dir "$site" run types

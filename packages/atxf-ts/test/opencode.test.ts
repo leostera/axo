@@ -5,7 +5,7 @@ import { describeConverterLaws } from "../src/laws.ts";
 import { arbitraryTranscript, noisyJsonDocument } from "../src/testing.ts";
 import { opencode } from "../src/formats/opencode.ts";
 
-const fixture = (name: string) => ({ name, text: readFileSync(new URL(`../../../fixtures/opencode/${name}`, import.meta.url), "utf8") });
+const fixture = (name: string) => ({ name, text: readFileSync(new URL(`../fixtures/opencode/${name}`, import.meta.url), "utf8") });
 
 describeConverterLaws(opencode, {
   fixtures: [fixture("export-hand-built.json"), fixture("export-2.0.20.json")],

@@ -63,7 +63,7 @@ service_worker() {
 service_paths() {
   local shared="package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json tools/cd"
   case "$1" in
-    axo) echo "sites/axo.leostera.dev packages/axo-api-worker packages/axo-api packages/axo-web-app packages/axo-app packages/axo-apps packages/pi-axo assets $shared" ;;
+    axo) echo "sites/axo.leostera.dev packages/axo-api-worker packages/axo-api packages/axo-web-app packages/axo-app packages/axo-apps packages/pi-axo packages/atxf-ts assets $shared" ;;
     *) fail "unknown service $1" ;;
   esac
 }

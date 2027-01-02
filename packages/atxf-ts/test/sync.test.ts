@@ -11,7 +11,7 @@ import { validateTranscript } from "../src/validate.ts";
 import { serializeTranscript } from "../src/jsonl.ts";
 import { appendPrompt } from "./converters.ts";
 
-const example = readFileSync(new URL("../../../examples/minimal.atxf.jsonl", import.meta.url), "utf8");
+const example = readFileSync(new URL("../examples/minimal.atxf.jsonl", import.meta.url), "utf8");
 const sharedPath = () => join(mkdtempSync(join(tmpdir(), "atxf-sync-")), "session.atxf.jsonl");
 const texts = (t: Transcript) => t.records.flatMap((r) => (r.type === "message" && r.role === "user" ? [contentText(r.content)] : []));
 

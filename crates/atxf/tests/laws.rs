@@ -14,7 +14,7 @@ use atxf::transcript::Record;
 use atxf::{Severity, Transcript, formats, parse_transcript, serialize_transcript, validate_transcript};
 
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
 }
 
 fn read(path: &str) -> String {

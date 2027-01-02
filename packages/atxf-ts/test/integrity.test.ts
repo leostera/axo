@@ -13,7 +13,7 @@ import { parseTranscript, serializeTranscript } from "../src/jsonl.ts";
 import type { EntryRecord, Transcript } from "../src/types.ts";
 import { validateTranscript } from "../src/validate.ts";
 
-const examplesDir = new URL("../../../examples/", import.meta.url);
+const examplesDir = new URL("../examples/", import.meta.url);
 const examples = readdirSync(examplesDir).filter((file) => file.endsWith(".atxf.jsonl"));
 const load = (file: string) => parseTranscript(readFileSync(new URL(file, examplesDir), "utf8"));
 const branching = () => load("branching.atxf.jsonl");

@@ -29,7 +29,7 @@ try {
     if ($Test) {
         & $cargo build --release -p axo-agent --bin fake_codex
         if ($LASTEXITCODE -ne 0) { throw 'Building fake_codex failed.' }
-        & $cargo test -p axo-protocol -p axo-agent -p axo-store -p axo-ipc -p axo-relay -p axo-server -p axo-computer -p axo-seal -p axo-questions -p axo-computer-use -p axo-cli
+        & $cargo test -p atxf -p axo-protocol -p axo-agent -p axo-store -p axo-ipc -p axo-relay -p axo-server -p axo-computer -p axo-seal -p axo-questions -p axo-computer-use -p axo-cli
         if ($LASTEXITCODE -ne 0) { throw 'The Rust tests failed.' }
     }
     $buildConfig = Get-Content -LiteralPath 'config.json' -Raw | ConvertFrom-Json
@@ -38,14 +38,13 @@ try {
     Copy-Item -LiteralPath 'target\release\axod.exe' -Destination (Join-Path $outDir 'axod.exe') -Force
     Copy-Item -LiteralPath 'target\release\axo.exe' -Destination (Join-Path $outDir 'axo.exe') -Force
     if ($ForkCodex) {
-        $converter = Join-Path $repo 'dist\atxf-0.2.0'
-        & $cargo install atxf --version '=0.2.0' --locked --root $converter --registry crates-io
-        if ($LASTEXITCODE) { throw 'Could not install the pinned ATXF converter.' }
-        Copy-Item -LiteralPath (Join-Path $converter 'bin\atxf.exe') -Destination (Join-Path $outDir 'atxf-0.2.0.exe') -Force
+        & $cargo build --release -p atxf --bin atxf
+        if ($LASTEXITCODE) { throw 'The ATXF converter build failed.' }
+        Copy-Item -LiteralPath 'target\release\atxf.exe' -Destination (Join-Path $outDir 'atxf-0.2.0.exe') -Force
     }
     New-Item -ItemType Directory -Path (Join-Path $outDir 'licenses') -Force | Out-Null
     if ($ForkCodex) {
-        Copy-Item -LiteralPath 'third_party/atxf/LICENSE-0.2.0' -Destination (Join-Path $outDir 'licenses/ATXF-LICENSE.txt') -Force
+        Copy-Item -LiteralPath 'crates/atxf/LICENSE' -Destination (Join-Path $outDir 'licenses/ATXF-LICENSE.txt') -Force
     }
     Copy-Item -LiteralPath 'third_party/cua/LICENSE.md' -Destination (Join-Path $outDir 'licenses/Cua-LICENSE.md') -Force
     Copy-Item -LiteralPath 'third_party/cua/THIRD_PARTY_NOTICES.md' -Destination (Join-Path $outDir 'licenses/Cua-THIRD_PARTY_NOTICES.md') -Force

@@ -20,6 +20,7 @@ members = [
     "crates/axo-store",
     "crates/axo-sudo",
     "crates/axo-vt",
+    "crates/atxf",
     "crates/axod",
     "crates/axod-loadtest",
 ]
@@ -42,6 +43,7 @@ default-members = [
     "crates/axo-signin",
     "crates/axo-store",
     "crates/axo-vt",
+    "crates/atxf",
     "crates/axod",
     "crates/axod-loadtest",
 ]
@@ -73,9 +75,9 @@ axo-signin = { path = "crates/axo-signin" }
 axo-store = { path = "crates/axo-store" }
 axo-sudo = { path = "crates/axo-sudo" }
 axo-vt = { path = "crates/axo-vt" }
+atxf = { path = "crates/atxf" }
 
 # External crates (migrated directly from MODULE.bazel)
-atxf = { git = "https://github.com/leostera/atxf", rev = "2993930f22ef0693ae3401fe4eba7d4a50c33932" }
 clap = { version = "4.5", features = ["derive", "string"] }
 core-foundation = "0.10.1"
 env_logger = "0.11"

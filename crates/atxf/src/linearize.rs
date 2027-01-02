@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn every_example_linearizes_to_one_valid_path() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/examples");
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let source = parse_transcript(&std::fs::read_to_string(&path).unwrap()).unwrap();
