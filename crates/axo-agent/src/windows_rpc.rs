@@ -106,9 +106,10 @@ impl PiRpc {
         let pending = Pending::new(Mutex::new(Some(HashMap::new())));
         let reader_pending = pending.clone();
         std::thread::spawn(move || {
-            read_frames(BufReader::new(output), &reader_pending, on_event);
+            read_frames(BufReader::new(output), &reader_pending, &on_event);
             // Dropping every outstanding sender wakes waiters without replaying anything.
             reader_pending.lock().unwrap().take();
+            on_event(json!({"type":"axo/pi/exited"}));
         });
         Ok(Self {
             _job: job,
@@ -128,8 +129,14 @@ impl PiRpc {
     pub fn prompt(&self, message: &str) -> io::Result<Value> {
         self.request(json!({"type":"prompt", "message":message}))
     }
+    pub fn prompt_with_behavior(&self, message: &str, behavior: &str) -> io::Result<Value> {
+        self.request(json!({"type":"prompt", "message":message, "streamingBehavior":behavior}))
+    }
     pub fn abort(&self) -> io::Result<Value> {
         self.request(json!({"type":"abort"}))
+    }
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
     }
 
     fn request(&self, mut body: Value) -> io::Result<Value> {
@@ -176,7 +183,7 @@ fn closed() -> io::Error {
     )
 }
 
-fn read_frames(mut reader: impl BufRead, pending: &Pending, on_event: impl Fn(Value)) {
+fn read_frames(mut reader: impl BufRead, pending: &Pending, on_event: &impl Fn(Value)) {
     loop {
         let mut frame = Vec::new();
         match reader
@@ -312,7 +319,7 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let pending = Pending::new(Mutex::new(Some(HashMap::from([(1, send)]))));
         let events = std::cell::RefCell::new(Vec::new());
-        read_frames(&b"{\"type\":\"response\",\"id\":\"2\",\"success\":false}\n{\"type\":\"agent_settled\"}\r\n{\"type\":\"response\",\"id\":\"1\",\"success\":true,\"data\":123}\n"[..], &pending, |event| events.borrow_mut().push(event));
+        read_frames(&b"{\"type\":\"response\",\"id\":\"2\",\"success\":false}\n{\"type\":\"agent_settled\"}\r\n{\"type\":\"response\",\"id\":\"1\",\"success\":true,\"data\":123}\n"[..], &pending, &|event| events.borrow_mut().push(event));
         assert_eq!(receive.try_recv().unwrap(), Ok(json!(123)));
         assert_eq!(events.into_inner(), [json!({"type":"agent_settled"})]);
     }
