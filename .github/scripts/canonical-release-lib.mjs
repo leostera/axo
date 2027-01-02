@@ -7,12 +7,14 @@ import { requireThat } from "./release/model.mjs";
 /**
  * Parses `codesign -dv --verbose=4` output. On macOS codesign writes this
  * identity block to stderr, so callers pass stderr (never just stdout).
+ * Ad-hoc signatures report `TeamIdentifier=not set`, which is not a team.
  */
 export function parseCodesignDetails(text) {
   const lines = String(text ?? "").split("\n");
   const teamLine = lines.find((line) => line.startsWith("TeamIdentifier="));
+  const rawTeam = teamLine === undefined ? undefined : teamLine.slice("TeamIdentifier=".length).trim();
   return {
-    team: teamLine === undefined ? undefined : teamLine.slice("TeamIdentifier=".length).trim(),
+    team: rawTeam === "not set" ? undefined : rawTeam,
     developerIdApplication: /Authority=Developer ID Application: /.test(String(text ?? "")),
   };
 }

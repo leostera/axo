@@ -34,10 +34,14 @@ test("codesign details parse from stderr output", () => {
 test("codesign details reject ad-hoc or teamless signatures", () => {
   const adHoc = parseCodesignDetails("Identifier=dev.leostera.axo\nSignature=adhoc\nTeamIdentifier=not set\n");
   assert.equal(adHoc.developerIdApplication, false);
-  assert.equal(adHoc.team, "not set");
+  assert.equal(adHoc.team, undefined);
   const empty = parseCodesignDetails("");
   assert.equal(empty.team, undefined);
   assert.equal(empty.developerIdApplication, false);
+  // `TeamIdentifier=not set` is codesign's ad-hoc placeholder, never a real team.
+  assert.throws(() => verifyCodesignIdentity("/tmp/Axo.app", "not set",
+    () => ({ status: 0, stdout: "", stderr: "TeamIdentifier=not set\nAuthority=Developer ID Application: X (not set)\n" })),
+  /canonical app has no signing team/);
 });
 
 test("codesign identity reads stderr, not stdout, with one call", () => {
