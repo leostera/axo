@@ -403,6 +403,21 @@ exit 0
         self.assertTrue(unit.is_file())
         self.assertTrue((prefix / "bin/axo").is_symlink())
 
+
+    def test_fresh_install_failure_stops_started_service_and_cleans_up(self):
+        self.serve()
+        prefix = self.root / "fresh-fail"
+        prefix.mkdir()
+        (prefix / "bin").write_text("not a directory\n")
+        result = self.run_installer("--prefix", str(prefix))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not create", result.stderr)
+        log = self.log_text(self.systemctl_log)
+        self.assertIn("--user disable --now axod.service", log)
+        self.assertFalse((prefix / "lib/axo").exists())
+        self.assertFalse((self.home / ".config/systemd/user/axod.service").exists())
+        self.assertEqual((prefix / "bin").read_text(), "not a directory\n")
+
     def test_syntax_and_help(self):
         check = subprocess.run(["sh", "-n", str(INSTALL)], capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stderr)

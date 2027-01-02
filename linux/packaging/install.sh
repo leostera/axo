@@ -154,7 +154,7 @@ write_unit_file() {
     rm -f -- "$unit_tmp"
     fail "could not write $unit_path"
   fi
-  chmod 644 "$unit_tmp"
+  chmod 644 "$unit_tmp" || { rm -f -- "$unit_tmp"; fail "could not set unit permissions"; }
   mv -f -- "$unit_tmp" "$unit_path" || { rm -f -- "$unit_tmp"; fail "could not install $unit_path"; }
 }
 
@@ -291,31 +291,42 @@ wait_ready() {
 }
 
 rollback_install() {
+  if [ "${service_stopped:-0}" = 1 ] && [ "${had_old_unit:-0}" = 0 ]; then
+    systemctl --user disable --now axod.service >/dev/null 2>&1 \
+      || systemctl --user stop axod.service >/dev/null 2>&1 || true
+  fi
+  restore_ok=1
   if [ -n "${old_current:-}" ]; then
-    if ln -s "$old_current" "$runtime_root/.current.rollback.$$" 2>/dev/null; then
-      mv -fT -- "$runtime_root/.current.rollback.$$" "$runtime_root/current" 2>/dev/null || true
+    if ln -s "$old_current" "$runtime_root/.current.rollback.$$" 2>/dev/null \
+        && mv -fT -- "$runtime_root/.current.rollback.$$" "$runtime_root/current" 2>/dev/null; then
+      :
+    else
+      rm -f -- "$runtime_root/.current.rollback.$$"
+      restore_ok=0
     fi
   else
-    rm -f -- "$runtime_root/current"
+    rm -f -- "$runtime_root/current" || restore_ok=0
   fi
   if [ "${had_old_unit:-0}" = 1 ] && [ -n "${tmp_dir:-}" ] && [ -f "$tmp_dir/old.unit" ]; then
-    cp -p "$tmp_dir/old.unit" "$unit_path" 2>/dev/null || true
+    cp -p "$tmp_dir/old.unit" "$unit_path" 2>/dev/null || restore_ok=0
     if [ "${backup_created:-0}" = 1 ]; then rm -f -- "$unit_path.pre-installer"; fi
   else
-    rm -f -- "$unit_path"
+    rm -f -- "$unit_path" || restore_ok=0
   fi
   if [ "${service_stopped:-0}" = 1 ]; then
-    if [ "${had_old_unit:-0}" = 0 ]; then
-      systemctl --user disable axod.service >/dev/null 2>&1 || true
-    fi
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     if [ "${had_old_unit:-0}" = 1 ]; then
       systemctl --user restart axod.service >/dev/null 2>&1 || true
     fi
   fi
   if [ "${target_created:-0}" = 1 ] && [ -n "${target_dir:-}" ]; then
-    rm -rf -- "$target_dir"
-    target_created=0
+    if [ "$restore_ok" = 1 ]; then
+      rm -rf -- "$target_dir"
+      target_created=0
+    else
+      warn "rollback could not fully restore the previous install; keeping $target_dir"
+      install_committed=1
+    fi
   fi
 }
 
@@ -480,7 +491,7 @@ install_runtime() {
   if [ "$cli_legacy" = 1 ] && [ -n "$legacy_cli_target" ]; then
     legacy_tmp=$(mktemp "$runtime_root/.legacy-cli-target.XXXXXX") || fail "could not record the previous CLI link"
     printf '%s\n' "$legacy_cli_target" > "$legacy_tmp" || { rm -f -- "$legacy_tmp"; fail "could not record the previous CLI link"; }
-    chmod 644 "$legacy_tmp"
+    chmod 644 "$legacy_tmp" || { rm -f -- "$legacy_tmp"; fail "could not record the previous CLI link"; }
     mv -f -- "$legacy_tmp" "$runtime_root/.legacy-cli-target" || { rm -f -- "$legacy_tmp"; fail "could not record the previous CLI link"; }
   fi
   ln -s "$runtime_root/current/axo" "$bin_dir/.axo.$$" || fail "could not create CLI link"
