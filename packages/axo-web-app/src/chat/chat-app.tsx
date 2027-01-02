@@ -680,7 +680,7 @@ const ChatsPanel = memo(function ChatsPanel({
             <div className="panel-empty">
               <Icon name="laptop" size={28} />
               <strong>No machines yet</strong>
-              <p>On a Mac, open Axo → Settings → Remote Access and link it with a pairing code.</p>
+              <p>On your host, open Axo → Settings → Remote Access and link it with a pairing code.</p>
               <button className="pill-button" onClick={onMachines}>Manage machines</button>
             </div>
           ) : <p className="panel-note">{hostsPhase === "loading" ? "Loading chats…" : "Your chats will appear here."}</p>
@@ -800,7 +800,7 @@ function MachineSettings({ workbench, onOpen, onPair }: {
     <>
       <div className="preferences-machines">
         <h3>Machines</h3>
-        {onPair ? <button className="pill-button" onClick={onPair}><Icon name="pair" size={16} /> Pair a Mac</button> : null}
+        {onPair ? <button className="pill-button" onClick={onPair}><Icon name="pair" size={16} /> Pair a host</button> : null}
       </div>
       {workbench.hostsPhase === "failed" ? <p className="panel-warning" role="alert">{workbench.failure}</p> : null}
       {workbench.hosts.length > 0 ? (
@@ -814,7 +814,7 @@ function MachineSettings({ workbench, onOpen, onPair }: {
           </div>
         </>
       ) : workbench.hostsPhase === "loaded" ? (
-        <p className="sheet-note">No machines yet.{onPair ? " Pair a Mac to start chatting." : ""}</p>
+        <p className="sheet-note">No machines yet.{onPair ? " Pair a host to start chatting." : ""}</p>
       ) : workbench.hostsPhase === "loading" ? <p className="sheet-note" role="status">Loading machines…</p> : null}
     </>
   );
@@ -1167,7 +1167,7 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
                 <Profile profile={profile} />
                 {onSignOut ? <button className="pill-button" onClick={onSignOut}><Icon name="signOut" size={16} /> Sign out</button> : null}
               </div>
-              {onSignOut ? <p className="sheet-note">Signing out ends this browser's session. Your Macs and conversations stay on your account.</p> : null}
+              {onSignOut ? <p className="sheet-note">Signing out ends this browser's session. Your hosts and conversations stay on your account.</p> : null}
               <h4 id="appearance">Appearance</h4>
               <div className="preferences-themes" role="radiogroup" aria-labelledby="appearance">
                 {(["system", "light", "dark"] as const).map(theme => (
@@ -1382,7 +1382,7 @@ function PairMacSheet({ workbench, pairingUrl, onClose }: { workbench: ChatWorkb
   };
 
   return (
-    <Sheet title="Pair a Mac" onClose={onClose}>
+    <Sheet title="Pair a host" onClose={onClose}>
       <div className="pairing">
         {pairing.kind === "creating" ? (
           <>
@@ -1392,16 +1392,16 @@ function PairMacSheet({ workbench, pairingUrl, onClose }: { workbench: ChatWorkb
         ) : null}
         {pairing.kind === "waiting" ? (
           <>
-            <p className="pairing-note">On your Mac, open Axo → Settings → Remote Access, and enter this code under Link this Mac.</p>
+            <p className="pairing-note">On your host, open Axo → Settings → Remote Access, and enter this code.</p>
             <strong className="pairing-code" aria-label="Pairing code">{pairing.code}</strong>
             <p className="pairing-countdown">Expires in {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</p>
             <div className="pairing-actions">
               <button className="bordered-button" onClick={() => void copy(pairing.code)}><Icon name={copied ? "check" : "copy"} size={17} /> {copied ? "Copied" : "Copy"}</button>
-              <a className="bordered-button" href={`axo://pair/${pairing.code}`}><Icon name="laptop" size={17} /> Open on this Mac</a>
+              <a className="bordered-button" href={`axo://pair/${pairing.code}`}><Icon name="laptop" size={17} /> Open in Axo</a>
             </div>
-            <p className="pairing-waiting"><span className="spinner" aria-hidden="true" /> Waiting for your Mac…</p>
+            <p className="pairing-waiting"><span className="spinner" aria-hidden="true" /> Waiting for your host…</p>
             <div className="pairing-install">
-              <p className="pairing-note">No Axo on that Mac yet? The Terminal command installs it, starts it and fills in this code.</p>
+              <p className="pairing-note">No Axo on that host yet? The Terminal command installs Axo on macOS, starts it and fills in this code.</p>
               <code className="pairing-command">{installCommand(pairing.code)}</code>
               <div className="pairing-actions">
                 <button className="bordered-button" onClick={() => void copyInstall(installCommand(pairing.code))}><Icon name={copiedInstall ? "check" : "terminal"} size={17} /> {copiedInstall ? "Copied" : "Copy command"}</button>
@@ -1421,7 +1421,7 @@ function PairMacSheet({ workbench, pairingUrl, onClose }: { workbench: ChatWorkb
         {pairing.kind === "expired" || pairing.kind === "failed" ? (
           <>
             <strong className="pairing-done">{pairing.kind === "expired" ? "The code expired" : "No code"}</strong>
-            <p className="pairing-note">{pairing.kind === "expired" ? "Codes last ten minutes. Get a new one and enter it on your Mac." : pairing.message}</p>
+            <p className="pairing-note">{pairing.kind === "expired" ? "Codes last ten minutes. Get a new one and enter it on your host." : pairing.message}</p>
             <button className="pill-button primary" onClick={() => void create()}>Get a new code</button>
           </>
         ) : null}

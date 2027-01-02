@@ -129,7 +129,7 @@ export function ToolCard({ tool, working, enter, group, rowId }: {
           <div className="tool-actions">
             {running || lines > FOLDED_OUTPUT_LINES
               ? <button className="tool-action" onClick={() => setViewing(true)}>See full output ({lines} {lines === 1 ? "line" : "lines"})</button> : null}
-            {tool.outputTruncated ? <span className="tool-note">Cut short here; the rest is on your Mac.</span> : null}
+            {tool.outputTruncated ? <span className="tool-note">Cut short here; the rest is on your host.</span> : null}
           </div>
         </div>
       ) : running && (glance || lastLine) ? (
@@ -252,7 +252,7 @@ function OutputViewer({ tool, running, onClose }: { tool: ToolActivity; running:
           <span>{lines} {lines === 1 ? "line" : "lines"}{running ? ", still running" : ""}</span>
         </p>
         <pre ref={box} className="tool-output output-sheet-text"><OutputText tool={tool} /></pre>
-        {tool.outputTruncated ? <p className="tool-note">Cut short here; the rest is on your Mac.</p> : null}
+        {tool.outputTruncated ? <p className="tool-note">Cut short here; the rest is on your host.</p> : null}
       </section>
     </div>,
     document.body,

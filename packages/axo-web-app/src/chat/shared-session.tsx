@@ -458,7 +458,7 @@ export function SharedSession({ shareId }: { shareId: string }) {
           </ShowRedactionMarkers.Provider>
         </section>
         <footer className="share-footer">
-          <span>Shared from <a href="/">Axo</a>, your agents on your Macs, from anywhere.</span>
+          <span>Shared from <a href="/">Axo</a>, your agents on your hosts, from anywhere.</span>
           <a href={transcriptHref} download>Download the transcript (ATXF)</a>
         </footer>
       </main>

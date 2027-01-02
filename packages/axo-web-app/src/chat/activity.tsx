@@ -105,7 +105,7 @@ function Calls({ activityUrl, limit = 50 }: { activityUrl: string; limit?: numbe
 const SERVICE_TITLES: Record<string, string> = {
   bash: "Terminal",
   computer: "Computer use",
-  hosts: "Macs",
+  hosts: "Hosts",
   assets: "Assets",
   notify: "Notifications",
   ai: "Local AI",

@@ -2309,7 +2309,7 @@ test("a Mac is named by the person, and a name that could not be saved says so",
   account.failNext = new Error("offline");
   assert.equal(await workbench.renameHost(hostId, "Other"), false);
   assert.equal(workbench.hosts[0]!.label, "Mac Studio", "unchanged");
-  assert.match(workbench.failure ?? "", /Could not rename the Mac/);
+  assert.match(workbench.failure ?? "", /Could not rename the host/);
 });
 
 // MARK: - Attachments (RFD0030)

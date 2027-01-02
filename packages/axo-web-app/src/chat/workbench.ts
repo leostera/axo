@@ -1619,7 +1619,7 @@ export class ChatWorkbench {
       this.changed();
       return true;
     } catch (error) {
-      this.failure = `Could not rename the Mac: ${describe(error)}`;
+      this.failure = `Could not rename the host: ${describe(error)}`;
       this.changed();
       return false;
     }
@@ -3430,7 +3430,7 @@ export class ChatWorkbench {
     const host = this.openHost;
     const chat = this.chat(sessionId);
     if (!host || host.status !== "online" || !this.connection?.active) {
-      chat[key] = { kind: "failed", message: `${host?.label ?? "The Mac"} is offline.` };
+      chat[key] = { kind: "failed", message: `${host?.label ?? "The host"} is offline.` };
       this.changed();
       return;
     }
@@ -3465,7 +3465,7 @@ export class ChatWorkbench {
     } catch (error) {
       const code = (error as { code?: unknown }).code;
       this.failure = this.providerMissing(host, error) ? cloudProviderMessage
-        : code === -32007 ? "Pi is not signed in to that model's provider on your Mac."
+        : code === -32007 ? "Pi is not signed in to that model's provider on your host."
         : code === -32602 ? "Pi does not have that model." : `Could not switch the model: ${describe(error)}`;
       this.changed();
       return false;

@@ -67,7 +67,7 @@ export function ElicitationInbox({ workbench }: { workbench: ChatWorkbench }) {
             const host = workbench.hosts.find(host => host.hostId === question.hostId);
             const session = host?.sessions.find(session => session.sessionId === question.elicitation.sessionId);
             return <article key={question.elicitation.id}>
-              <p className="elicitation-origin">{host?.label ?? "Mac"} · {chatTitle(session)}</p>
+              <p className="elicitation-origin">{host?.label ?? "Host"} · {chatTitle(session)}</p>
               <ElicitationCard question={question} canAnswer={host?.status === "online" && workbench.link === "connected"}
                 onAnswer={(action, values, content) => void workbench.answerQuestion(question.elicitation.id, action, values, content)} />
             </article>;

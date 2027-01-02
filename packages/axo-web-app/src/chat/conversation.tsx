@@ -669,7 +669,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
             assistant ? <AssistantWelcome workbench={workbench} resolving={resolvingAssistant} /> : <div className="empty-chat">
               <AxoMascot className="empty-chat-mascot" />
               <h2>{coordinator ? "What should we coordinate?" : "What are we working on?"}</h2>
-              <p>{session ? "Nothing here yet." : !host ? "Pair a Mac to start chatting." : host.status === "online" ? (coordinator ? "Send a message to start this project’s coordinator." : "Send a message to start a chat.") : "Your Mac is offline."}</p>
+              <p>{session ? "Nothing here yet." : !host ? "Pair a host to start chatting." : host.status === "online" ? (coordinator ? "Send a message to start this project’s coordinator." : "Send a message to start a chat.") : "Your host is offline."}</p>
             </div>
           ) : null}
 
@@ -728,7 +728,7 @@ export function Conversation({ coordinator, basePath, workbench, wide, visible, 
         {!readOnly && <Composer
           workbench={workbench}
           dictation={dictation}
-          placeholder={!host ? "Choose a Mac to start a draft" : "Message Axo"}
+          placeholder={!host ? "Choose a host to start a draft" : "Message Axo"}
           canCompose={canCompose}
           autoFocus={visible && !focusBlocked && !projects.dialogOpen && !workbench.hostFork}
           projectId={project?.id ?? projects.activeId}
@@ -753,7 +753,7 @@ function AssistantWelcome({ workbench, resolving }: { workbench: ChatWorkbench; 
       {resolving ? workbench.assistantError
         ? <p role="alert">{workbench.assistantError} <button className="link" onClick={() => workbench.openAssistant()}>Try again</button></p>
         : <p role="status">Opening your assistant…</p>
-        : !host ? <p>Pair a Mac to start your assistant.</p>
+        : !host ? <p>Pair a host to start your assistant.</p>
         : <>
           <p>Check on your projects or send work to a coordinator.</p>
           <p>Axo runs on <strong>{host.label}</strong> and uses Axo MCP to reach your projects.</p>

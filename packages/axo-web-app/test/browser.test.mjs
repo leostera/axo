@@ -869,16 +869,20 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await nameField.press("Enter");
     await expect(machines.getByText("Leo's Studio", { exact: true }));
     assert.ok(methods.includes("axo.client.host.rename"));
-    await machines.getByRole("button", { name: "Pair a Mac" }).click();
-    const pairing = page.getByRole("dialog", { name: "Pair a Mac" });
+    await machines.getByRole("button", { name: "Pair a host" }).click();
+    const pairing = page.getByRole("dialog", { name: "Pair a host" });
     await expect(pairing.getByText("B26A-NRKT", { exact: true }));
+    assert.equal(await pairing.getByText(/\bMac\b/).count(), 0, "pairing copy is host-neutral");
+    await expect(pairing.getByText("On your host, open Axo → Settings → Remote Access, and enter this code.", { exact: true }));
+    await expect(pairing.getByText("Waiting for your host…", { exact: true }));
+    await expect(pairing.getByText("No Axo on that host yet? The Terminal command installs Axo on macOS, starts it and fills in this code.", { exact: true }));
     assert.equal(pairingRequestCount, 1);
     await shot("pairing");
-    assert.equal(await pairing.getByRole("link", { name: "Open on this Mac" }).getAttribute("href"), "axo://pair/B26A-NRKT");
+    assert.equal(await pairing.getByRole("link", { name: "Open in Axo" }).getAttribute("href"), "axo://pair/B26A-NRKT");
     // A Mac without Axo: download it, or install it from Terminal with this code.
     assert.equal(await pairing.getByRole("link", { name: "Download Axo" }).getAttribute("href"), "/cdn/Axo.app.zip");
     await expect(pairing.getByText(/^curl -fsSL 'http:\/\/[^']+\/install\?code=B26A-NRKT' \| sh$/));
-    await pairing.getByRole("button", { name: "Close Pair a Mac" }).click();
+    await pairing.getByRole("button", { name: "Close Pair a host" }).click();
     await expect(machines.getByText("Leo's Studio", { exact: true }));
     await machines.getByRole("button", { name: /^Leo's Studio/ }).click();
     await preferences.waitFor({ state: "hidden" });
@@ -973,7 +977,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.ok(await sections.evaluate(nav => nav.scrollWidth <= nav.clientWidth));
     await sections.getByRole("button", { name: "Machines" }).click();
     assert.ok(await machines.evaluate(el => el.scrollWidth <= el.clientWidth));
-    await expect(preferences.getByRole("button", { name: "Pair a Mac" }));
+    await expect(preferences.getByRole("button", { name: "Pair a host" }));
     await page.setViewportSize({ width: 1440, height: 960 });
     assert.equal(await sections.getByRole("button", { name: "Apps", exact: true }).count(), 0);
     await sections.getByRole("button", { name: "Integrations" }).click();
