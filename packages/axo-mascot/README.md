@@ -14,10 +14,10 @@ npm test          # types, committed file up to date, encoding, and a headless C
 
 | Artboard | Use |
 | --- | --- |
-| `Icon` | The macOS app icon (rounded square at 80% of a 1024 canvas); replaces the Dock icon. |
-| `Face` | The axolotl alone, in colour, for in-app and web use. 1064 x 604. |
-| `Mark` | Black outlines only, drawn as a template image in the menu bar. 1064 x 604. |
-| `Loader` | A square with room to hop and spin, for loading. 1080 x 1080. |
+| `Icon` | Rounded-square axolotl artwork (retained contract artboard; the Mac app no longer replaces its Dock icon with it). |
+| `Face` | The axolotl alone, in colour, for the web mascot and exported Watch frames. 1064 x 604. |
+| `Mark` | Black outlines only, drawn as a template image in the Mac menu bar and as the Watch complication geometry. 1064 x 604. |
+| `Loader` | A square with room to hop and spin, for web loading states. 1080 x 1080. |
 
 The crops (`MascotBounds`) hold every pose the animations reach, so nothing is clipped mid-jump
 or mid-shake: `test/bounds.test.ts` renders a widened build, plays every behaviour and fails if
@@ -53,5 +53,6 @@ The tests render the native shape in red at complication size and reject an opaq
 canvas, check feature geometry, and ensure the generated paths stay in sync. This avoids confusing
 bitmap/template-placeholder rendering with watch-face accent colors.
 
-On the Mac, `AxoMascot` (apple/AxoMac) plays `Mark` and `Icon` offscreen through
-`AxoMascotRive` and publishes the frames as images. Earlier objects in an artboard draw on top.
+On the Mac, `AxoMascot` (apple/AxoMac) plays only the `Mark` artboard offscreen through
+`AxoMascotRive` and publishes the menu bar frames as template images. The web app uses `Face` and
+`Loader` through the Rive web runtime. Earlier objects in an artboard draw on top.

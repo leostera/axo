@@ -1,6 +1,6 @@
 # Linux parity worklist
 
-Linux ships as a headless host (`axod`, `axo`, `axo-askpass`, `AxoPi/`) and a manual systemd user `.deb`; there is no native Linux desktop UI. Clients reach a Linux host through the CLI, web, iPhone/iPad, or account-wide MCP. See [linux/README.md](README.md) for build, packaging, computer-use and host-download contracts.
+Linux ships as a headless host (`axod`, `axo`, `axo-askpass`, `AxoPi/`) and a manual systemd user `.deb`; there is no native Linux desktop UI. Clients reach a Linux host through the CLI, web, iPhone/iPad, or account-wide MCP at `https://axo.leostera.dev/mcp`. See [linux/README.md](README.md) for build, packaging, computer-use and host-download contracts.
 
 ## Implemented
 
@@ -14,7 +14,7 @@ Linux ships as a headless host (`axod`, `axo`, `axo-askpass`, `AxoPi/`) and a ma
 
 ## Remaining work
 
-- [ ] Linux GUI secure form binding acceptance (in progress; `RFD0080`) beyond the isolated GTK fixture, including browser coverage.
+- [ ] Linux GUI secure form binding acceptance (in progress; `RFD0080`) beyond the isolated AT-SPI/GTK computer-use test fixture, including browser coverage.
 - [ ] Native Wayland/GPU/scaling/keyboard/IME/clipboard/accessibility acceptance; X11 fixture results are not desktop parity.
 - [ ] Real GNOME/Wayland capture and focus-bound input without the disabled GNOME 50 WinRects helper.
 - [ ] Broader supported kernel/distribution matrix and full cold-restart/process-failure matrix.

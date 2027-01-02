@@ -7,7 +7,7 @@ when the paths it serves changed, with Cloudflare Workers Builds. Nothing else d
 
 | Service | Worker | Serves | Config | Deploys on changes to (`service_paths` in `common.sh`) |
 |---|---|---|---|---|
-| Axo web, API and relay | `axo-public-app` | `axo.leostera.dev` | `sites/axo.leostera.dev/cloudflare.config.ts` | `sites/axo.leostera.dev`, `packages/axo-api-worker`, `packages/axo-api`, `packages/axo-web-app`, `packages/axo-app`, `packages/axo-apps`, `packages/pi-axo`, `assets`, the workspace files, `tools/cd` |
+| Axo web, API and relay | `axo-public-app` | `axo.leostera.dev` | `sites/axo.leostera.dev/cloudflare.config.ts` | `sites/axo.leostera.dev`, `packages/axo-api-worker`, `packages/axo-api`, `packages/axo-web-app`, `packages/axo-app`, `packages/axo-apps`, `packages/atxf-ts`, `packages/pi-axo`, `assets`, the workspace files, `tools/cd` |
 
 The web app, the API and the relay are one Worker, so they deploy together, atomically: a
 version serves all three or none.

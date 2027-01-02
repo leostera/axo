@@ -1,7 +1,7 @@
 # atxf
 
 The Rust implementation of [ATXF](https://atxf.leostera.dev), the Agent Transcript Exchange Format: coding-agent
-sessions as a JSONL tree of records. It mirrors [`@leostera/atxf`](../atxf-ts) and writes the same bytes and hashes.
+sessions as a JSONL tree of records. It mirrors [`@leostera/atxf`](../../packages/atxf-ts) and writes the same bytes and hashes.
 
 - `atxf::transcript`: read and write `.atxf.jsonl`.
 - `atxf::validate`: the JSON Schema and the cross-record rules of the spec.
@@ -27,10 +27,10 @@ atxf reconcile studio.atxf.jsonl laptop.atxf.jsonl > merged.atxf.jsonl
 
 ## Parity with TypeScript
 
-`scripts/cross-check.sh` and `scripts/cross-check-generated.ts` at the repository root run both implementations on
-fixtures, examples and generated transcripts. They fail on any difference in output. JSON follows JavaScript semantics
-where it shows: key order, number printing, UTF-16 string ordering and `Date.parse`. Schema validation messages are
-worded by each validator; which transcripts pass is the same.
+Both implementations are exercised against the same fixtures, examples and schemas by `cargo test -p atxf` and
+`bun test` in `packages/atxf-ts`. JSON follows JavaScript semantics where it shows: key order, number printing,
+UTF-16 string ordering and `Date.parse`. Schema validation messages are worded by each validator; which transcripts
+pass is the same.
 
 ## License
 

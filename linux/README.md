@@ -1,6 +1,6 @@
 # Linux host
 
-The shared Rust daemon and CLI live in `crates/`; Linux packaging and acceptance scripts live here. Linux ships as a **headless host** (`axod`, `axo`, `axo-askpass`, and the `AxoPi/` Pi extension). There is no native Linux desktop UI; interact with the host through `axo`, the web app, iPhone/iPad, or account-wide MCP.
+The shared Rust daemon and CLI live in `crates/`; Linux packaging and acceptance scripts live here. Linux ships as a **headless host** (`axod`, `axo`, `axo-askpass`, and the `AxoPi/` Pi extension). There is no native Linux desktop UI; interact with the host through `axo`, the web app, iPhone/iPad, or account-wide MCP at `https://axo.leostera.dev/mcp`.
 
 ## Build
 
@@ -131,7 +131,7 @@ linux/computer-smoke.sh target/debug/deps/axo_computer-<hash>
 
 The launcher owns a private X11/D-Bus session and harmless GTK window; it never unlocks or reads the real desktop. It checks enumeration, accessibility, screenshot capture, edit/readback, a button action, stale-token rejection and lock changes during a script. Its test-only guard models that owned virtual session, not the host's logind session. This is **X11 evidence, not GNOME Wayland parity**. A separate ignored test verifies the actual locked-session refusal without capturing user content.
 
-`linux/check.sh` builds the runtime archive and checks the serialized Rust workspace, packager and runtime contract, plus the Linux sudo/restart/pinned-session Spock models and computer-use gates. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
+`linux/check.sh` builds the runtime archive and checks the serialized Rust workspace, the Linux sudo/restart/pinned-session Spock models, the Debian packager and runtime contracts, computer-use gates and the headless smoke test. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
 
 ## Terminal teardown on Linux
 
