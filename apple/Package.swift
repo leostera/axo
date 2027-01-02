@@ -23,8 +23,6 @@ let package = Package(
     .library(name: "AxoSessionUI", targets: ["AxoSessionUI"]),
     .library(name: "AxoCompanion", targets: ["AxoCompanion"]),
     .library(name: "AxoDaemonManager", targets: ["AxoDaemonManager"]),
-    .library(name: "AxoRubber", targets: ["AxoRubber"]),
-    .library(name: "AxoSquishy", targets: ["AxoSquishy"]),
     .library(name: "AxoMobileModel", targets: ["AxoMobileModel"]),
     .library(name: "AxoMigrationUI", targets: ["AxoMigrationUI"]),
     .library(name: "AxoVoiceUI", targets: ["AxoVoiceUI"]),
@@ -34,31 +32,11 @@ let package = Package(
     .library(name: "AxoMacMainLib", targets: ["AxoMacMainLib"]),
   ],
   dependencies: [
-    .package(path: "../third_party"),
     .package(url: "https://github.com/ordo-one/FuzzyMatch.git", from: "1.4.0"),
     .package(url: "https://github.com/rive-app/rive-ios.git", exact: "6.28.1"),
     .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.7"),
   ],
   targets: [
-    // MARK: - C++ Physics Bridges
-    .target(
-      name: "AxoRubber",
-      dependencies: [.product(name: "LiquidFun", package: "third_party")],
-      path: "AxoRubber",
-      exclude: ["Tests"],
-      sources: ["src"],
-      publicHeadersPath: "include",
-      cxxSettings: [.unsafeFlags(["-O2"])]
-    ),
-    .target(
-      name: "AxoSquishy",
-      dependencies: [.product(name: "Bullet", package: "third_party")],
-      path: "AxoSquishy",
-      sources: ["src"],
-      publicHeadersPath: "include",
-      cxxSettings: [.unsafeFlags(["-O2"])]
-    ),
-
     // MARK: - Shared Libraries
     .target(
       name: "AxoProtocol",
@@ -145,7 +123,6 @@ let package = Package(
     .target(
       name: "AxoMac",
       dependencies: [
-        "AxoSquishy",
         "AxoDaemonManager",
         "AxoProtocol",
         "AxoClient",
@@ -248,17 +225,10 @@ let package = Package(
       swiftSettings: swift5
     ),
     .testTarget(
-      name: "AxoRubberTests",
-      dependencies: ["AxoRubber"],
-      path: "AxoRubber/Tests",
-      swiftSettings: swift5
-    ),
-    .testTarget(
       name: "AxoMacTests",
       dependencies: ["AxoMac"],
       path: "AxoMac/Tests/AxoMacTests",
       swiftSettings: swift5
     ),
-  ],
-  cxxLanguageStandard: .cxx17
+  ]
 )

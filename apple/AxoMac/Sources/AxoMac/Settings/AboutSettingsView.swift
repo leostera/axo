@@ -44,8 +44,6 @@ struct AboutSettingsView: View {
 
       HStack(spacing: 8) {
         AboutMascotView(pointer: pointer, paneSize: paneSize)
-        // The squishy 3D Axo, to try out next to the flat one.
-        AboutSquishyView(pointer: pointer, paneSize: paneSize)
       }
 
       VStack(spacing: 6) {
