@@ -1577,6 +1577,7 @@ dialog.chat-action {
 .downloads-header h1 { margin: 0 0 8px; font-size: clamp(32px, 6vw, 48px); line-height: 1; }
 .downloads-header p { margin: 0 0 8px; color: var(--secondary); font-size: 16px; line-height: 1.45; }
 .downloads-version { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.downloads-checksums-link { color: var(--secondary); text-decoration: underline; }
 .downloads-status, .downloads-error, .downloads-missing { color: var(--secondary); font-size: 14px; }
 .downloads-error { color: var(--red); }
 .downloads-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }

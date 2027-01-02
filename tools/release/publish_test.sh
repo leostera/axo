@@ -19,7 +19,15 @@ printf other > "$root/wrong/Axo.app/Contents/identity"
 /usr/bin/ditto -c -k --keepParent "$root/wrong/Axo.app" "$root/wrong.zip"
 cat > "$root/bin/git" <<'SH'
 #!/usr/bin/env bash
-case "$*" in *status*) exit 0 ;; *branch*) echo main ;; *rev-parse*) printf '%040d\n' 0 | tr 0 a ;; *) exit 1 ;; esac
+case "$*" in
+  *status*) exit 0 ;;
+  *branch*) echo main ;;
+  *cat-file*) if [[ "${MOCK_TAG_MISSING:-}" == 1 ]]; then exit 1; else echo "${MOCK_TAG_TYPE:-tag}"; fi ;;
+  *rev-parse*)
+    if [[ "$*" == *"refs/tags/"* && -n "${MOCK_TAG_COMMIT:-}" ]]; then echo "$MOCK_TAG_COMMIT";
+    else printf '%040d\n' 0 | tr 0 a; fi ;;
+  *) exit 1 ;;
+esac
 SH
 cat > "$root/bin/codesign" <<'SH'
 #!/usr/bin/env bash
@@ -81,6 +89,12 @@ if MOCK_DEVELOPMENT=1 publish; then echo "Development signatures must not publis
 if MISSING_STAPLE=1 publish; then echo "Missing notarization must not publish" >&2; exit 1; fi
 [[ ! -e "$root/uploads" ]]
 if GATEKEEPER_DENIED=1 publish; then echo "Gatekeeper rejection must not publish" >&2; exit 1; fi
+[[ ! -e "$root/uploads" ]]
+if MOCK_TAG_TYPE=commit publish; then echo "Lightweight release tag must not publish" >&2; exit 1; fi
+[[ ! -e "$root/uploads" ]]
+if MOCK_TAG_MISSING=1 publish; then echo "Missing release tag must not publish" >&2; exit 1; fi
+[[ ! -e "$root/uploads" ]]
+if MOCK_TAG_COMMIT=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb publish; then echo "Mismatched release tag must not publish" >&2; exit 1; fi
 [[ ! -e "$root/uploads" ]]
 publish
 expected='releases/axo-0.71-aaaaaaaaaaaa-aarch64-apple-darwin.zip

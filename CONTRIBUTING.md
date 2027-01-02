@@ -57,7 +57,7 @@ xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile -destination 'platform
 - **Rust:** add it to the root `Cargo.toml` `[workspace.dependencies]` and the crate's `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
 - **Swift:** add the remote package to `apple/Package.swift` (and `apple/project.yml` if used by an Xcode app target), then run `swift package resolve` in `apple/`.
 
-Publishing the Mac app for `curl -fsSL https://axo.leostera.dev/install | sh` is its own step, from clean published `main`: `./tools/release/publish.sh` (or `pnpm run publish:mac`). Linux and Windows host archives merge into the same release with `tools/release/publish_host.sh`. See [`.github/RELEASE.md`](.github/RELEASE.md) for CI/tag/GitHub release automation and `tools/apple/README.md` for the operated Apple release checklist.
+Publishing the Mac app for `curl -fsSL https://axo.leostera.dev/install | sh` is its own step, from clean published `main` with the annotated `v<version>` tag at `HEAD`: `./tools/release/publish.sh` (or `pnpm run publish:mac`). Linux and Windows host archives merge into the same release with `tools/release/publish_host.sh`; signed, notarized `.pkg`/`.dmg` installers merge with `tools/release/publish_installers.sh`. See [`.github/RELEASE.md`](.github/RELEASE.md) for CI/tag/GitHub release automation and `tools/apple/README.md` for the operated Apple release checklist.
 
 ## Making a change
 

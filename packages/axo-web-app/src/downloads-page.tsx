@@ -85,10 +85,17 @@ export function DownloadsPage() {
           <h1>Download Axo</h1>
           <p>Run an Axo host on your Mac, Linux server, or Windows PC.</p>
           {state.status === "ready" ? (
-            <p className="downloads-version">
-              Version {state.data.version} · Mac build {state.data.build} · axod build {state.data.axodBuild} ·{" "}
-              <code>{state.data.commit.slice(0, 12)}</code>
-            </p>
+            <>
+              <p className="downloads-version">
+                Version {state.data.version} · Mac build {state.data.build} · axod build {state.data.axodBuild} ·{" "}
+                <code>{state.data.commit.slice(0, 12)}</code>
+              </p>
+              {state.data.downloads.some((entry) => entry.sha256 !== null) ? (
+                <p className="downloads-version">
+                  <a className="downloads-checksums-link" href="/cdn/SHA256SUMS.txt" download>Download SHA256SUMS.txt</a>
+                </p>
+              ) : null}
+            </>
           ) : null}
         </header>
 
@@ -105,9 +112,13 @@ export function DownloadsPage() {
                   {entries.length === 0 ? <p className="downloads-missing">Not available in this release.</p> : (
                     <ul className="downloads-list">
                       {entries.map((entry) => (
-                        <li key={entry.target}>
+                        <li key={`${entry.target}-${entry.format}`}>
                           <a className="downloads-button" href={entry.url} download={entry.filename}>
-                            Download for {platform.name} ({ARCH_LABELS[entry.arch] ?? entry.arch})
+                            {entry.format === "pkg"
+                              ? `Download macOS installer (${ARCH_LABELS[entry.arch] ?? entry.arch}, .pkg)`
+                              : entry.format === "dmg"
+                                ? `Download macOS disk image (${ARCH_LABELS[entry.arch] ?? entry.arch}, .dmg)`
+                                : `Download for ${platform.name} (${ARCH_LABELS[entry.arch] ?? entry.arch})`}
                           </a>
                           <div className="downloads-meta">
                             <span>{entry.filename}</span>
@@ -120,6 +131,9 @@ export function DownloadsPage() {
                       ))}
                     </ul>
                   )}
+                  {platform.id === "macos" && entries.some((entry) => entry.format === "pkg" || entry.format === "dmg") ? (
+                    <p className="downloads-note">PKG and DMG installers are listed only when signed and notarized.</p>
+                  ) : null}
                   {platform.id === "macos" && entries.length > 0 ? (
                     <p className="downloads-note">
                       Or install from Terminal: <code>curl -fsSL {window.location.origin}/install | sh</code>

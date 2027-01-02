@@ -180,7 +180,8 @@ The public host download for Windows x64 is a ZIP named
 `axo-<version>-<sha12>-x86_64-pc-windows-gnu.zip` containing `axod.exe`, `README.md`, and
 `licenses/` (a full `windows/build.ps1` output also has `build-manifest.json`, which the
 publisher accepts). It is listed by `https://axo.leostera.dev/download` and
-`https://axo.leostera.dev/api/downloads` with its size and SHA-256, and is published into the same
+`https://axo.leostera.dev/api/downloads` with its size and SHA-256 (and `/cdn/SHA256SUMS.txt`
+lists every advertised artifact), and is published into the same
 `latest.json` release as the Mac and Linux artifacts with `tools/release/publish_host.sh
 --target x86_64-pc-windows-gnu --file <zip> --commit <full-sha>`.
 

@@ -429,22 +429,34 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.ok((await page.getByRole("link", { name: "Continue with Cloudflare" }).getAttribute("href"))
       .endsWith("/api/auth/cloudflare/start"), "the landing page starts the Worker's Cloudflare sign-in");
     assert.equal(await page.getByRole("link", { name: "Download for Mac, Linux & Windows" }).getAttribute("href"), "/download");
+    const downloadsPayload = {
+      version: "0.133", build: 402, axodBuild: 145, commit: "0123456789abcdef0123456789abcdef01234567",
+      downloads: [
+        { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.zip", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.zip", format: "zip", sha256: "a".repeat(64), size: 1024 },
+        { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.pkg", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.pkg", format: "pkg", sha256: "d".repeat(64), size: 3072 },
+        { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.dmg", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.dmg", format: "dmg", sha256: "e".repeat(64), size: 4096 },
+        { platform: "linux", arch: "x86_64", target: "x86_64-unknown-linux-gnu", filename: "axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", url: "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", format: "tar.gz", sha256: "b".repeat(64), size: 2048 },
+        { platform: "windows", arch: "x86_64", target: "x86_64-pc-windows-gnu", filename: "axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", url: "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", format: "zip", sha256: "c".repeat(64), size: 4096 },
+      ],
+    };
     await page.route("**/api/downloads", (route) => route.fulfill({
       contentType: "application/json",
-      body: JSON.stringify({
-        version: "0.133", build: 402, axodBuild: 145, commit: "0123456789abcdef0123456789abcdef01234567",
-        downloads: [
-          { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.zip", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.zip", format: "zip", sha256: "a".repeat(64), size: 1024 },
-          { platform: "linux", arch: "x86_64", target: "x86_64-unknown-linux-gnu", filename: "axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", url: "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", format: "tar.gz", sha256: "b".repeat(64), size: 2048 },
-          { platform: "windows", arch: "x86_64", target: "x86_64-pc-windows-gnu", filename: "axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", url: "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", format: "zip", sha256: "c".repeat(64), size: 4096 },
-        ],
-      }),
+      body: JSON.stringify(downloadsPayload),
     }));
     await page.goto(`${appUrl}/download`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: "Download Axo" }));
     assert.equal(await page.getByRole("link", { name: "Download for macOS (arm64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.zip");
+    assert.equal(await page.getByRole("link", { name: "Download macOS installer (arm64, .pkg)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.pkg");
+    assert.equal(await page.getByRole("link", { name: "Download macOS disk image (arm64, .dmg)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.dmg");
+    await expect(page.getByText("PKG and DMG installers are listed only when signed and notarized."));
     assert.equal(await page.getByRole("link", { name: "Download for Linux (x86_64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz");
     assert.equal(await page.getByRole("link", { name: "Download for Windows (x86_64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip");
+    assert.equal(await page.getByRole("link", { name: "Download SHA256SUMS.txt" }).getAttribute("href"), "/cdn/SHA256SUMS.txt");
+    // Legacy pointers without integrity never advertise a checksum file that would 404.
+    downloadsPayload.downloads = downloadsPayload.downloads.map((entry) => ({ ...entry, sha256: null, size: null }));
+    await page.goto(`${appUrl}/download`, { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: "Download Axo" }));
+    assert.equal(await page.getByRole("link", { name: "Download SHA256SUMS.txt" }).count(), 0);
 
     await page.addInitScript(mockDictation, { text: "and check the logs", needsDownload: true });
     await page.goto(`${appUrl}/__tests__/chat`, { waitUntil: "networkidle" });

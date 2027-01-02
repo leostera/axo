@@ -47,8 +47,8 @@ A publish is safe when all of these hold:
 
 Then:
 
-1. Raise `version`'s minor and `builds.mac` (and `builds.axod` in its own commit if axod changed), add a `CHANGELOG.md` entry that covers everything shipping since the last publish, including other Sessions' changes, then commit and push.
-2. Run `./tools/apple/build_mac_app.sh`, sign & notarize with `bun tools/apple/sign_macos.ts --mode release ...`, then run `AXO_NOTARIZED_ARCHIVE=... ./tools/release/publish.sh` and confirm `https://axo.leostera.dev/cdn/latest.json`.
+1. Bump `builds.axod` in its own commit first if axod changed, and add a `CHANGELOG.md` entry that covers everything shipping since the last publish, including other Sessions' changes. Then either run `node tools/release/cut.mjs --version <next> --plan` and run it (or `--confirm v<next>`) from the clean primary `main` clone — it raises `version`/`builds.mac`, updates Cargo.toml/Cargo.lock, commits/pushes, waits for main CI, and pushes the annotated `v<version>` tag — or do those edits and commits manually, wait for CI, and create/push that annotated tag at the release commit before publishing.
+2. Run `./tools/apple/build_mac_app.sh`, sign & notarize with `bun tools/apple/sign_macos.ts --mode release ...`, then run `AXO_NOTARIZED_ARCHIVE=... ./tools/release/publish.sh` and confirm `https://axo.leostera.dev/cdn/latest.json`. `publish.sh` refuses a commit without the annotated `v<version>` tag. Add signed, notarized `.pkg`/`.dmg` installers only with `tools/release/publish_installers.sh`; never advertise unsigned installer artifacts.
 3. Deploy whatever else changed, following its own procedure: the phone app ([phone deploy](../axo-phone-deploy/SKILL.md)), and Workers or sites under the Cloudflare Access rules.
 4. In your reply, give the version, the builds and the commit. If axod's build changed, say that updating restarts axod: turns in progress and terminal processes are lost, and Pi Sessions resume, with interrupted ones told they may continue.
 

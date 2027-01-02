@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { parseRelease, macArtifact } from "../src/releases.ts";
 import { latestReleaseResponse, releaseArtifactResponse, macAppManifestResponse, macAppResponse, installScript, archiveCheckScript, MAC_APP_KEY, MAC_APP_MANIFEST_KEY } from "../src/install.ts";
-import { classifyTarget, downloadsResponse, hostDownloads } from "../src/downloads.ts";
+import { checksumsResponse, classifyTarget, downloadsResponse, formatChecksums, hostDownloads } from "../src/downloads.ts";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -177,4 +177,79 @@ test("downloads API reports missing/malformed pointers and unknown targets clean
   const legacy = parseRelease({ ...release, integrity: undefined });
   assert.equal(hostDownloads(legacy)[0].sha256, null);
   assert.equal(hostDownloads(legacy)[0].size, null);
+});
+
+test("canonical SHA256SUMS.txt is derived from latest.json with spock's checksum layout", async () => {
+  const linux = "axo-0.71-0123456789ab-x86_64-unknown-linux-gnu.tar.gz";
+  const windows = "axo-0.71-0123456789ab-x86_64-pc-windows-gnu.zip";
+  const multi = {
+    ...release,
+    artifacts: { ...release.artifacts, "x86_64-unknown-linux-gnu": linux, "x86_64-pc-windows-gnu": windows },
+    integrity: {
+      ...release.integrity,
+      "x86_64-unknown-linux-gnu": { sha256: "b".repeat(64), size: 2048 },
+      "x86_64-pc-windows-gnu": { sha256: "c".repeat(64), size: 4096 },
+    },
+  };
+  const expected = `${digest}  ${arm}\n${"c".repeat(64)}  ${windows}\n${"b".repeat(64)}  ${linux}\n`;
+  assert.equal(formatChecksums(parseRelease(multi)), expected);
+  const store = bucket({ "latest.json": JSON.stringify(multi) });
+  const response = await checksumsResponse(request("latest.json"), store);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("Content-Type"), /^text\/plain/);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.equal(await response.text(), expected);
+  const head = await checksumsResponse(request("latest.json", "HEAD"), store);
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("Content-Length"), String(Buffer.byteLength(expected)));
+  assert.equal(await head.text(), "");
+  assert.equal((await checksumsResponse(request("latest.json", "POST"), store)).status, 405);
+  assert.equal((await checksumsResponse(request("latest.json"), bucket({}))).status, 404);
+  const legacy = parseRelease({ ...release, integrity: undefined });
+  assert.equal((await checksumsResponse(request("latest.json"), bucket({ "latest.json": JSON.stringify(legacy) }))).status, 404);
+  assert.equal((await checksumsResponse(request("latest.json"), bucket({ "latest.json": '{"artifacts":{}}' }))).status, 503);
+});
+
+test("optional signed installer packages extend latest.json, downloads and checksums without changing ZIP selection", async () => {
+  const pkg = "axo-0.71-0123456789ab-aarch64-apple-darwin.pkg";
+  const dmg = "axo-0.71-0123456789ab-aarch64-apple-darwin.dmg";
+  const withInstallers = {
+    ...release,
+    installers: {
+      "aarch64-apple-darwin": {
+        pkg: { filename: pkg, sha256: "b".repeat(64), size: 2048 },
+        dmg: { filename: dmg, sha256: "c".repeat(64), size: 4096 },
+      },
+    },
+  };
+  const parsed = parseRelease(withInstallers);
+  assert.equal(parsed.artifacts["aarch64-apple-darwin"], arm);
+  assert.equal(macArtifact(parsed), arm);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.installers)), withInstallers.installers);
+  assert.throws(() => parseRelease({ ...withInstallers, integrity: undefined }), /integrity/);
+  for (const change of [
+    { installers: [] },
+    { installers: { "aarch64-apple-darwin": {} } },
+    { installers: { "x86_64-unknown-linux-gnu": { pkg: { filename: pkg, sha256: "b".repeat(64), size: 1 } } } },
+    { installers: { "aarch64-apple-darwin": { exe: { filename: pkg, sha256: "b".repeat(64), size: 1 } } } },
+    { installers: { "aarch64-apple-darwin": { pkg: { filename: dmg, sha256: "b".repeat(64), size: 1 } } } },
+    { installers: { "aarch64-apple-darwin": { pkg: { filename: pkg, sha256: "B".repeat(64), size: 1 } } } },
+    { installers: { "aarch64-apple-darwin": { pkg: { filename: pkg, sha256: "b".repeat(64), size: 0 } } } },
+  ]) assert.throws(() => parseRelease({ ...release, ...change }));
+
+  const store = bucket({ "latest.json": JSON.stringify(withInstallers), ["releases/" + pkg]: "pkg bytes", ["releases/" + dmg]: "dmg bytes" });
+  const downloads = await (await downloadsResponse(request("latest.json"), store)).json();
+  assert.deepEqual(downloads.downloads.map((entry) => [entry.format, entry.filename]), [
+    ["zip", arm], ["pkg", pkg], ["dmg", dmg],
+  ]);
+  assert.deepEqual(downloads.downloads.slice(1).map((entry) => [entry.sha256, entry.size]), [["b".repeat(64), 2048], ["c".repeat(64), 4096]]);
+  assert.equal(await (await checksumsResponse(request("latest.json"), store)).text(),
+    `${"c".repeat(64)}  ${dmg}\n${"b".repeat(64)}  ${pkg}\n${digest}  ${arm}\n`);
+  const pkgResponse = await releaseArtifactResponse(request(pkg), store, pkg);
+  assert.equal(pkgResponse.status, 200);
+  assert.equal(pkgResponse.headers.get("Content-Type"), "application/octet-stream");
+  assert.match(pkgResponse.headers.get("Cache-Control"), /immutable/);
+  const dmgResponse = await releaseArtifactResponse(request(dmg), store, dmg);
+  assert.equal(dmgResponse.status, 200);
+  assert.equal(dmgResponse.headers.get("Content-Type"), "application/x-apple-diskimage");
 });

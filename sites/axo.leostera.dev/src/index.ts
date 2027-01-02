@@ -1,6 +1,6 @@
 import api, { liveSnapshot } from "@axo/api-worker";
 import { installScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
-import { downloadsResponse } from "./downloads.ts";
+import { checksumsResponse, downloadsResponse } from "./downloads.ts";
 import { readStoredSnapshot, servableShare, sharePageHtml, shareRoute, transcriptResponse, type ShareRoute } from "./share-page.ts";
 import { SERVICE_WORKER_TEMPLATE } from "./service-worker.ts";
 
@@ -138,6 +138,7 @@ export default {
     if (pathname === "/install") return installScriptResponse(request);
     if (pathname === "/sw.js" || pathname === "/manifest.webmanifest") return await pwaAsset(request, env, pathname);
     if (pathname === "/api/downloads") return await downloadsResponse(request, env.CDN);
+    if (pathname === "/cdn/SHA256SUMS.txt") return await checksumsResponse(request, env.CDN);
     if (pathname === "/cdn/Axo.app" || pathname === "/cdn/Axo.app.zip")
       return await macAppResponse(request, env.CDN);
     if (pathname === "/cdn/Axo.app.json") return await macAppManifestResponse(request, env.CDN);

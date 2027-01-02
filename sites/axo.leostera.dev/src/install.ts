@@ -69,7 +69,10 @@ async function archiveResponse(request: Request, bucket: R2Bucket, key: string, 
   const object = request.method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
   if (!object) return new Response("Not found", { status: 404, headers: noStore });
   return new Response("body" in object ? (object as R2ObjectBody).body : null, { headers: {
-    "Content-Type": filename.endsWith(".zip") ? "application/zip" : "application/gzip",
+    "Content-Type": filename.endsWith(".zip") ? "application/zip"
+      : filename.endsWith(".tar.gz") ? "application/gzip"
+      : filename.endsWith(".pkg") ? "application/octet-stream"
+      : "application/x-apple-diskimage",
     "Content-Disposition": 'attachment; filename="' + filename + '"',
     "Content-Length": String(object.size), ETag: object.httpEtag,
     "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-store",

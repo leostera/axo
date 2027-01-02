@@ -77,6 +77,9 @@ embedded_commit=$(/usr/libexec/PlistBuddy -c 'Print :AXOGitCommit' "$plist")
 commit=$(git -C "$root" rev-parse --verify "$embedded_commit^{commit}")
 [[ "$commit" == "$(git -C "$root" rev-parse HEAD)" ]] || { echo "Artifact source differs from published main" >&2; exit 1; }
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+tag="v$version"
+[[ "$(git -C "$root" cat-file -t "refs/tags/$tag" 2>/dev/null)" == tag ]] || { echo "Release commit must have an annotated $tag tag" >&2; exit 1; }
+[[ "$(git -C "$root" rev-parse "refs/tags/$tag^{commit}")" == "$(git -C "$root" rev-parse HEAD)" ]] || { echo "$tag does not point to the release commit" >&2; exit 1; }
 target=$(release_target "$(lipo -archs "$app/Contents/MacOS/Axo")")
 filename=$(release_filename "$version" "$commit" "$target")
 manifest=$work/latest.json
