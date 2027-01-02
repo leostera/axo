@@ -1,11 +1,19 @@
 #!/bin/bash
+# axo-installer-uninstall-helper
 # Removes Axo installed by the pkg installer. User data and credentials are preserved
 # unless --purge is passed. Safe to run repeatedly; never replaces or deletes foreign paths.
 set -euo pipefail
 umask 022
 
-ROOT="${AXO_INSTALL_ROOT:-/}"
-[ -n "$ROOT" ] || ROOT=/
+if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
+  if [ ! -d "$AXO_INSTALL_ROOT" ]; then
+    echo "axo-uninstall: AXO_INSTALL_ROOT is not a directory: $AXO_INSTALL_ROOT" >&2
+    exit 1
+  fi
+  ROOT=$(cd "$AXO_INSTALL_ROOT" && /bin/pwd -P)
+else
+  ROOT=/
+fi
 if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
 ROOT_PREFIX=""
 if [ "$ROOT" != "/" ]; then ROOT_PREFIX="$ROOT"; fi
@@ -36,16 +44,41 @@ log() { printf 'axo-uninstall: %s\n' "$*"; }
 warn() { printf 'axo-uninstall: warning: %s\n' "$*" >&2; }
 FAILED=0
 
-if [ -n "${AXO_UNINSTALL_HOME:-}" ]; then
-  HOME_DIR="$AXO_UNINSTALL_HOME"
-  TARGET_USER=""
-  TARGET_UID=""
-elif [ "$ROOT" != "/" ]; then
+is_axo_app() {
+  local app=$1
+  if [ ! -d "$app" ] || [ -L "$app" ]; then return 1; fi
+  local plist="$app/Contents/Info.plist"
+  if [ ! -f "$plist" ]; then return 1; fi
+  local bundle
+  bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)
+  [ "$bundle" = "dev.leostera.axo" ]
+}
+
+VERIFIED_APP_PATHS=()
+
+axo_process_ids() {
+  if [ -z "${TARGET_USER:-}" ] || [ "${#VERIFIED_APP_PATHS[@]}" -eq 0 ]; then return 0; fi
+  /bin/ps -axo pid=,user=,comm= | /usr/bin/awk -v user="$TARGET_USER" -v paths="$(printf '%s\n' "${VERIFIED_APP_PATHS[@]}")" '
+    BEGIN { n = split(paths, app, "\n") }
+    {
+      pid = $1; u = $2; $1 = ""; $2 = ""; comm = $0; sub(/^ +/, "", comm)
+      if (u != user) next
+      for (i = 1; i <= n; i++) {
+        if (comm == app[i] "/Contents/MacOS/Axo" || comm == app[i] "/Contents/Helpers/axod") {
+          print pid
+          break
+        }
+      }
+    }
+  '
+}
+
+TARGET_USER=""
+TARGET_UID=""
+HOME_DIR=""
+if [ "$ROOT" != "/" ]; then
   HOME_DIR="${AXO_UNINSTALL_HOME:-}"
-  TARGET_USER=""
-  TARGET_UID=""
 else
-  TARGET_USER=""
   if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
       TARGET_USER="$SUDO_USER"
@@ -58,12 +91,15 @@ else
   else
     TARGET_USER=$(/usr/bin/id -un)
   fi
-  TARGET_UID=""
-  HOME_DIR="${HOME:-/var/root}"
   if [ -n "$TARGET_USER" ]; then
     TARGET_UID=$(/usr/bin/id -u "$TARGET_USER" 2>/dev/null || true)
-    resolved=$(/usr/bin/dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || true)
+    resolved=$(/usr/bin/dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed -n 's/^NFSHomeDirectory: //p' || true)
     if [ -n "$resolved" ]; then HOME_DIR="$resolved"; fi
+  fi
+  if [ -n "${AXO_UNINSTALL_HOME:-}" ]; then
+    HOME_DIR="$AXO_UNINSTALL_HOME"
+  elif [ -z "$HOME_DIR" ]; then
+    HOME_DIR="${HOME:-/var/root}"
   fi
 fi
 
@@ -72,6 +108,16 @@ if [ "$ROOT" = "/" ] && [ "${AXO_UNINSTALL_SKIP_LAUNCHCTL:-0}" != "1" ]; then
   LIVE=1
 fi
 
+if is_axo_app "$ROOT_PREFIX/Applications/Axo.app"; then
+  VERIFIED_APP_PATHS+=("/Applications/Axo.app")
+fi
+if [ -n "$HOME_DIR" ] && is_axo_app "$HOME_DIR/Applications/Axo.app"; then
+  VERIFIED_APP_PATHS+=("$HOME_DIR/Applications/Axo.app")
+fi
+
+if [ "$LIVE" -eq 1 ] && [ -z "$TARGET_UID" ]; then
+  warn "no target user identified; user LaunchAgents and processes were not stopped"
+fi
 if [ "$LIVE" -eq 1 ] && [ -n "$TARGET_UID" ]; then
   /bin/launchctl bootout "gui/$TARGET_UID/dev.leostera.axo.app" >/dev/null 2>&1 || true
   /bin/launchctl bootout "gui/$TARGET_UID/dev.leostera.axo.axod" >/dev/null 2>&1 || true
@@ -88,21 +134,23 @@ if [ "$LIVE" -eq 1 ] && [ -n "$TARGET_UID" ]; then
     fi
   done
 
-  pids=$(/bin/ps -axo pid=,command= | /usr/bin/awk '$2 ~ /^\/Applications\/Axo\.app\/Contents\/(MacOS\/Axo|Helpers\/axod)( |$)/ {print $1}')
-  if [ -n "$pids" ]; then
-    for pid in $pids; do
-      /bin/kill -TERM "$pid" 2>/dev/null || true
-    done
-    for _ in 1 2 3 4 5; do
-      /bin/sleep 1
-      pids=$(/bin/ps -axo pid=,command= | /usr/bin/awk '$2 ~ /^\/Applications\/Axo\.app\/Contents\/(MacOS\/Axo|Helpers\/axod)( |$)/ {print $1}')
-      if [ -z "$pids" ]; then break; fi
-    done
+  if [ "${#VERIFIED_APP_PATHS[@]}" -gt 0 ]; then
+    pids=$(axo_process_ids)
     if [ -n "$pids" ]; then
       for pid in $pids; do
-        /bin/kill -KILL "$pid" 2>/dev/null || true
+        /bin/kill -TERM "$pid" 2>/dev/null || true
       done
-      warn "forced remaining Axo processes to stop"
+      for _ in 1 2 3 4 5; do
+        /bin/sleep 1
+        pids=$(axo_process_ids)
+        if [ -z "$pids" ]; then break; fi
+      done
+      if [ -n "$pids" ]; then
+        for pid in $pids; do
+          /bin/kill -KILL "$pid" 2>/dev/null || true
+        done
+        warn "forced remaining Axo processes to stop"
+      fi
     fi
   fi
 fi
@@ -182,15 +230,26 @@ if [ -n "$HOME_DIR" ]; then
 fi
 
 SHARE_DIR="$ROOT_PREFIX/usr/local/share/axo"
-if [ -f "$SHARE_DIR/uninstall.sh" ] || [ -L "$SHARE_DIR/uninstall.sh" ]; then
-  if rm -f "$SHARE_DIR/uninstall.sh"; then
-    log "removed $SHARE_DIR/uninstall.sh"
+SHARE_HELPER="$SHARE_DIR/uninstall.sh"
+REMOVED_SHARE_HELPER=0
+if [ -L "$SHARE_HELPER" ]; then
+  warn "not removing $SHARE_HELPER: it is a symlink"
+elif [ -f "$SHARE_HELPER" ]; then
+  if /usr/bin/grep -q '^# axo-installer-uninstall-helper$' "$SHARE_HELPER" 2>/dev/null; then
+    if rm -f "$SHARE_HELPER"; then
+      log "removed $SHARE_HELPER"
+      REMOVED_SHARE_HELPER=1
+    else
+      warn "could not remove $SHARE_HELPER; run with sudo"
+      FAILED=1
+    fi
   else
-    warn "could not remove $SHARE_DIR/uninstall.sh; run with sudo"
-    FAILED=1
+    warn "not removing $SHARE_HELPER: it is not the Axo uninstall helper"
   fi
 fi
-rmdir "$SHARE_DIR" 2>/dev/null || true
+if [ "$REMOVED_SHARE_HELPER" -eq 1 ]; then
+  rmdir "$SHARE_DIR" 2>/dev/null || true
+fi
 
 if [ "$LIVE" -eq 1 ] && [ "${EUID:-$(id -u)}" -eq 0 ]; then
   /usr/sbin/pkgutil --forget dev.leostera.axo.pkg >/dev/null 2>&1 || true
@@ -232,7 +291,11 @@ if [ "$PURGE" -eq 1 ]; then
     fi
     if [ -x /usr/bin/security ]; then
       for service in dev.leostera.axo.host-credential dev.leostera.axo.access dev.leostera.axo.phone.access; do
-        /usr/bin/security delete-generic-password -s "$service" >/dev/null 2>&1 || true
+        if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "$TARGET_USER" != "$(/usr/bin/id -un)" ]; then
+          /usr/bin/sudo -u "$TARGET_USER" -H /usr/bin/security delete-generic-password -s "$service" >/dev/null 2>&1 || true
+        else
+          /usr/bin/security delete-generic-password -s "$service" >/dev/null 2>&1 || true
+        fi
       done
     fi
   fi

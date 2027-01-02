@@ -15,6 +15,7 @@ APP="$REPO_ROOT/dist/Axo.app"
 OUT_DIR="$REPO_ROOT/dist/installer"
 INSTALLER_IDENTITY=""
 DMG_IDENTITY=""
+ALLOW_DIRTY=0
 
 usage() {
   cat <<'EOF'
@@ -25,6 +26,7 @@ Options:
   --output-dir DIR           Output directory (default: dist/installer)
   --installer-identity NAME  Sign the product archive with this Developer ID Installer identity
   --dmg-identity NAME        Sign the DMG with this Developer ID Application identity
+  --allow-dirty              Permit a local test build from a dirty checkout
   -h, --help                 Show this help
 
 Outputs target-qualified immutable files:
@@ -57,6 +59,10 @@ while [[ $# -gt 0 ]]; do
       DMG_IDENTITY=$2
       shift 2
       ;;
+    --allow-dirty)
+      ALLOW_DIRTY=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -66,6 +72,21 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$INSTALLER_IDENTITY" && -z "$DMG_IDENTITY" ]] || [[ -z "$INSTALLER_IDENTITY" && -n "$DMG_IDENTITY" ]]; then
+  die "provide both --installer-identity and --dmg-identity for a signed build (or neither for an unsigned local build)"
+fi
+SIGNED=0
+if [[ -n "$INSTALLER_IDENTITY" ]]; then SIGNED=1; fi
+TEAM=""
+if [[ "$SIGNED" -eq 1 ]]; then
+  TEAM=$(/usr/bin/python3 - "$REPO_ROOT/config.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1])).get('apple', {}).get('team', ''))
+PY
+)
+  [[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]] || die "signing requires a valid apple.team in config.json"
+fi
 
 [[ "$(uname -s)" == "Darwin" ]] || die "building macOS installers requires macOS"
 for tool in pkgbuild productbuild hdiutil ditto codesign lipo plutil shasum; do
@@ -99,6 +120,11 @@ AXOD_BUILD=$(read_plist AXODBuildNumber)
 EMBEDDED_COMMIT=$(read_plist AXOGitCommit)
 [[ "$EMBEDDED_COMMIT" =~ ^[a-f0-9]{7,40}$ ]] || die "invalid AXOGitCommit: '$EMBEDDED_COMMIT'"
 COMMIT=$(git -C "$REPO_ROOT" rev-parse --verify "$EMBEDDED_COMMIT^{commit}" 2>/dev/null) || die "embedded commit $EMBEDDED_COMMIT is not in this repository"
+HEAD_COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD)
+[[ "$COMMIT" == "$HEAD_COMMIT" ]] || die "app commit ${COMMIT:0:12} differs from checkout HEAD ${HEAD_COMMIT:0:12}; rebuild Axo.app from this commit"
+if [[ "$ALLOW_DIRTY" -eq 0 && -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+  die "checkout has uncommitted changes; commit them or pass --allow-dirty for local test builds"
+fi
 MACOS_MIN=$(read_plist LSMinimumSystemVersion)
 if [[ -z "$MACOS_MIN" ]]; then MACOS_MIN=14.0; fi
 [[ "$MACOS_MIN" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "invalid LSMinimumSystemVersion: '$MACOS_MIN'"
@@ -116,7 +142,30 @@ done
 codesign --verify --deep --strict "$APP" || die "app signature does not verify: $APP"
 
 ARCHS=$(/usr/bin/lipo -archs "$APP/Contents/MacOS/Axo")
+for rel in Contents/Helpers/axod Contents/Helpers/axo Contents/Helpers/axo-askpass; do
+  helper_archs=$(/usr/bin/lipo -archs "$APP/$rel")
+  [[ "$helper_archs" == "$ARCHS" ]] || die "architecture mismatch: $rel is '$helper_archs', app is '$ARCHS'"
+done
 TARGET=$(release_target "$ARCHS") || die "unsupported app architecture: $ARCHS"
+if [[ "$SIGNED" -eq 1 ]]; then
+  verify_distribution_target() {
+    local path=$1 details
+    /usr/bin/codesign --verify --strict "$path" || die "signature does not verify: $path"
+    details=$(/usr/bin/codesign -dv --verbose=4 "$path" 2>&1) || die "cannot inspect signature: $path"
+    /usr/bin/grep -q '^Authority=Developer ID Application: ' <<<"$details" || die "signed installer requires Developer ID Application signing: $path"
+    /usr/bin/grep -q "^TeamIdentifier=$TEAM$" <<<"$details" || die "signature team differs from $TEAM: $path"
+    /usr/bin/grep -Eq 'flags=.*runtime' <<<"$details" || die "signature lacks Hardened Runtime: $path"
+    if ! /usr/bin/grep -q '^Timestamp=' <<<"$details" || /usr/bin/grep -q '^Timestamp=none' <<<"$details"; then
+      die "signature lacks a secure timestamp: $path"
+    fi
+  }
+  for path in "$APP" "$APP"/Contents/Helpers/* "$APP"/Contents/Frameworks/*.framework; do
+    [[ -e "$path" ]] || continue
+    verify_distribution_target "$path"
+  done
+  /usr/bin/xcrun stapler validate "$APP" >/dev/null || die "app notarization ticket is not valid"
+  /usr/sbin/spctl --assess --type execute "$APP" >/dev/null || die "Gatekeeper rejects the app"
+fi
 case "$ARCHS" in
   arm64) HOST_ARCHS="arm64" ;;
   x86_64) HOST_ARCHS="x86_64" ;;
@@ -133,8 +182,15 @@ mkdir -p "$OUT_DIR"
 [[ ! -e "$FINAL_PKG" ]] || die "refusing to overwrite existing $FINAL_PKG"
 [[ ! -e "$FINAL_DMG" ]] || die "refusing to overwrite existing $FINAL_DMG"
 
+CREATED_PKG=0
+CREATED_DMG=0
+SUCCESS=0
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/axo-installer.XXXXXX")
 cleanup() {
+  if [ "$SUCCESS" -ne 1 ]; then
+    if [ "$CREATED_PKG" -eq 1 ]; then rm -f "$FINAL_PKG" || true; fi
+    if [ "$CREATED_DMG" -eq 1 ]; then rm -f "$FINAL_DMG" || true; fi
+  fi
   chmod -R u+w "$STAGE" 2>/dev/null || true
   rm -rf "$STAGE"
 }
@@ -240,11 +296,10 @@ if [[ -n "$INSTALLER_IDENTITY" ]]; then
 fi
 STAGED_PRODUCT="$STAGE/Axo.pkg"
 /usr/bin/productbuild "${PRODUCT_ARGS[@]}" "$STAGED_PRODUCT"
-/bin/cp "$STAGED_PRODUCT" "$FINAL_PKG"
 
 DMG_STAGE="$STAGE/dmg"
 mkdir -p "$DMG_STAGE"
-/bin/cp "$FINAL_PKG" "$DMG_STAGE/Axo.pkg"
+/bin/cp "$STAGED_PRODUCT" "$DMG_STAGE/Axo.pkg"
 cat > "$DMG_STAGE/README.txt" <<EOF
 Axo ${VERSION} (build ${BUILD}, axod ${AXOD_BUILD})
 
@@ -272,23 +327,21 @@ STAGED_DMG="$STAGE/Axo.dmg"
 if [[ -n "$DMG_IDENTITY" ]]; then
   /usr/bin/codesign --force --timestamp --sign "$DMG_IDENTITY" "$STAGED_DMG"
 fi
-/bin/cp "$STAGED_DMG" "$FINAL_DMG"
-
-VERIFY_ARGS=(--pkg "$FINAL_PKG" --dmg "$FINAL_DMG" --expected-version "$VERSION" --expected-build "$BUILD" --expected-commit "$COMMIT")
+VERIFY_ARGS=(--pkg "$STAGED_PRODUCT" --dmg "$STAGED_DMG" --expected-version "$VERSION" --expected-build "$BUILD" --expected-commit "$COMMIT")
 if [[ -n "$INSTALLER_IDENTITY" ]]; then VERIFY_ARGS+=(--require-pkg-signed); fi
 if [[ -n "$DMG_IDENTITY" ]]; then VERIFY_ARGS+=(--require-dmg-signed); fi
-if [[ -n "$INSTALLER_IDENTITY" || -n "$DMG_IDENTITY" ]]; then
-  TEAM=$(/usr/bin/python3 - "$REPO_ROOT/config.json" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1])).get('apple', {}).get('team', ''))
-PY
-)
-  if [[ -n "$TEAM" ]]; then VERIFY_ARGS+=(--expected-team "$TEAM"); fi
+if [[ "$SIGNED" -eq 1 ]]; then
+  VERIFY_ARGS+=(--expected-team "$TEAM")
 fi
 /bin/bash "$REPO_ROOT/tools/apple/installer/verify_macos_installer.sh" "${VERIFY_ARGS[@]}"
 
+/bin/cp "$STAGED_PRODUCT" "$FINAL_PKG"
+CREATED_PKG=1
+/bin/cp "$STAGED_DMG" "$FINAL_DMG"
+CREATED_DMG=1
 PKG_SHA=$(/usr/bin/shasum -a 256 "$FINAL_PKG" | /usr/bin/awk '{print $1}')
 DMG_SHA=$(/usr/bin/shasum -a 256 "$FINAL_DMG" | /usr/bin/awk '{print $1}')
+SUCCESS=1
 printf 'Built Axo installer %s (build %s, axod %s, %s)\n' "$VERSION" "$BUILD" "$AXOD_BUILD" "$TARGET"
 printf 'pkg: %s\nsha256: %s\n' "$FINAL_PKG" "$PKG_SHA"
 printf 'dmg: %s\nsha256: %s\n' "$FINAL_DMG" "$DMG_SHA"

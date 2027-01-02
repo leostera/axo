@@ -28,7 +28,11 @@ Outputs are immutable, target-qualified names matching Axo's release convention
 
 `<target>` is `aarch64-apple-darwin`, `x86_64-apple-darwin`, or
 `universal-apple-darwin`, derived from `lipo -archs` of the app executable. The
-builder refuses to overwrite an existing output.
+builder refuses to overwrite an existing output and verifies staged artifacts
+before copying them to the output directory. It requires the app's embedded
+`AXOGitCommit` to match the checkout `HEAD` and a clean working tree; local
+fixture tests pass `--allow-dirty` explicitly. All shipped native executables
+must have matching architectures.
 
 ## What the package installs
 
@@ -84,15 +88,18 @@ Default uninstall stops/unregisters the user's `dev.leostera.axo.app` and
 `dev.leostera.axo.axod` LaunchAgents, removes exact-label hand-made plists if
 present, removes `/Applications/Axo.app` (and `~/Applications/Axo.app` only when
 its bundle identifier is `dev.leostera.axo`), removes only symlinks that point at
-Axo's installed paths, removes the installed uninstall helper, and forgets the
-`dev.leostera.axo.pkg` receipt when run as root. It is idempotent and never
-deletes foreign files.
+Axo's installed paths, removes the installed uninstall helper only when it
+carries Axo's helper marker, and forgets the `dev.leostera.axo.pkg` receipt when
+run as root. Process termination is limited to the target user and only happens
+after the app bundle is confirmed to be Axo. It is idempotent and never deletes
+foreign files.
 
 User data is preserved by default: `~/.axo` (Sessions, assets, server state),
 `~/Library/Application Support/Axo`, preferences, and Keychain credentials.
 `--purge` additionally removes `~/.axo`, the app support/cache/saved-state
 directories, the `dev.leostera.axo` preferences, and known Axo Keychain items
-when accessible.
+when accessible. Under `sudo`, preference and Keychain cleanup runs as the
+invoking user rather than root.
 
 Trade-off: there is no supported per-app way to clear a Background Task
 Management login-item record from a shell script; the script uses `launchctl
@@ -134,7 +141,12 @@ tools/apple/installer/verify_macos_installer.sh \
 `build_macos_installer.sh` never creates, exports or reads certificates or
 notary credentials. `--installer-identity` passes the identity name to
 `productbuild --sign --timestamp`; `--dmg-identity` passes it to `codesign
---force --timestamp --sign`. Notarization is deliberately not automatic: Apple
+--force --timestamp --sign`. Signed builds require both flags, a valid
+`apple.team` in `config.json`, and an app plus helpers/frameworks already signed
+with Developer ID Application for that team, Hardened Runtime, secure timestamps,
+a valid stapled ticket and Gatekeeper acceptance. The builder verifies the app,
+package and DMG signatures against that team before writing final outputs.
+Notarization of the installer pkg/dmg is deliberately not automatic: Apple
 submission and device installation remain separate human approval gates. Do not
 put `.p8` files, keychains or private keys in Git. The installer DMG is separate
 from the app DMG retained as signing-SDK evidence; the existing ZIP publisher

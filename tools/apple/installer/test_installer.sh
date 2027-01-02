@@ -88,7 +88,7 @@ ok "fixture app signed ad hoc"
 
 OUT="$WORK/out"
 /bin/bash "$REPO_ROOT/tools/apple/installer/build_macos_installer.sh" \
-  --app "$FIXTURE" --output-dir "$OUT"
+  --app "$FIXTURE" --output-dir "$OUT" --allow-dirty
 TARGET=$(release_target "$ARCH") || fail "could not derive target"
 PKG_NAME=$(release_filename "$VERSION" "$COMMIT" "$TARGET" pkg)
 DMG_NAME=$(release_filename "$VERSION" "$COMMIT" "$TARGET" dmg)

@@ -36,8 +36,11 @@ validate_existing() {
 }
 
 if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
-  ROOT="$AXO_INSTALL_ROOT"
-  [ -n "$ROOT" ] || ROOT=/
+  if [ ! -d "$AXO_INSTALL_ROOT" ]; then
+    echo "axo installer: AXO_INSTALL_ROOT is not a directory: $AXO_INSTALL_ROOT" >&2
+    exit 1
+  fi
+  ROOT=$(cd "$AXO_INSTALL_ROOT" && /bin/pwd -P)
   if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
   PREFIX=""
   if [ "$ROOT" != "/" ]; then PREFIX="$ROOT"; fi

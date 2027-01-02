@@ -5,7 +5,11 @@ set -euo pipefail
 umask 022
 
 if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
-  ROOT="$AXO_INSTALL_ROOT"
+  if [ ! -d "$AXO_INSTALL_ROOT" ]; then
+    echo "axo installer: AXO_INSTALL_ROOT is not a directory: $AXO_INSTALL_ROOT" >&2
+    exit 1
+  fi
+  ROOT=$(cd "$AXO_INSTALL_ROOT" && /bin/pwd -P)
 elif [ -n "${2:-}" ] && [ "${2%/}" != "/" ] && [ -n "${2%/}" ] && [ -d "${2%/}/Applications/Axo.app" ]; then
   ROOT="${2%/}"
 elif [ -n "${3:-}" ] && [ "${3%/}" != "/" ] && [ -n "${3%/}" ] && [ -d "${3%/}/Applications/Axo.app" ]; then
