@@ -25,7 +25,7 @@ The `AxoMac` library has no `@main`; the shipped app's entry is `Sources/AxoMacM
 
 `apple/AxoProtocol` holds the wire models (typed: `PaneRole`, `PaneAvailability`), events, layouts, `AxodMethodName` (the only place a method name is spelled) and the protocol version, with no I/O; `apple/AxoClient` holds the client for hosts: a pluggable `AxoTransport` (`UnixSocketTransport` to the local axod; a relay WebSocket next), `JSONRPCConnection` (one persistent connection, many calls in flight; a timeout retires the connection, so a wedged one is replaced without failing calls still on it), `AxodConnection` (axod's typed API; its methods are one table, `AxodMethods`, pairing each name with its params and result types; the app's `AxodClient` protocol is a conformance of it), and `TerminalAttachment`. Probes that must test a fresh connection (health) use `AxodConnection.withFreshConnection`; `apple/AxoDaemonManager` holds `DaemonController` (LaunchAgent registration and health); `apple/AxoSearch` holds client-side ranking (`SearchIndex` over `SearchDocument`s, on FuzzyMatch's Smith-Waterman mode), shared with iOS.
 
-Remote Swift packages are listed in `apple/Package.swift` (pinned in `apple/Package.resolved`) and mirrored in `apple/project.yml` when used by an Xcode app target; add a dependency there and run `swift package resolve` in `apple/`. Local C++ packages (`LiquidFun`, `Bullet`) live in `third_party/Package.swift`.
+Remote Swift packages are listed in `apple/Package.swift` (pinned in `apple/Package.resolved`) and mirrored in `apple/project.yml` when used by an Xcode app target; add a dependency there and run `swift package resolve` in `apple/`.
 
 ## State and data flow
 

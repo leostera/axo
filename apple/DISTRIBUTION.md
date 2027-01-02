@@ -86,23 +86,22 @@ Apple's current response guidance defers 5xx retries for 15 minutes; a short-liv
 usually expire before then. `TooManyRequests` defers at least a minute. Provider-auth errors
 are not treated as a reason to mint tokens repeatedly or switch endpoints.
 
-The approved canonical, topic-specific sandbox key is configured in server secrets. The Worker
-and iPhone 0.71 (69) are deployed: native enrollment and a fixed foreground receipt prove APNs
-transport to the device. The person reports that no notification was visible; neither a banner
-nor lock-screen presentation is verified. Receipt must not be reported as visible delivery. The iPad
-remains on build 68; neither Watch app was changed. Other-device rollout, Watch forwarding and
-production distribution remain independent gates. Local fake-APNs tests alone are never delivery proof.
+The approved canonical, topic-specific sandbox key is configured in server secrets. Native
+enrollment and fixed foreground receipts prove APNs transport, not visible delivery: neither a
+banner nor lock-screen presentation is verified. Receipt must not be reported as visible delivery.
+Other-device rollout, Watch forwarding and production distribution remain independent gates.
+Local fake-APNs tests alone are never delivery proof.
 
 Focused executable gates:
 
 ```sh
-node specs/check-spock.mjs specs/push/
+pnpm run test:spock  # includes specs/api/push-registration.spock
 pnpm --dir packages/axo-api-worker exec tsx --test tests/apns-registration.test.ts tests/elicitations.test.ts
 swift test --package-path apple --filter 'AxoMobileModelTests|AxoClientTests'
 python3 -m unittest tools/apple/distribution_preflight_test.py
 ```
 
-`node specs/check-spock.mjs` runs the finite admission models with the checksum-pinned Spock checker (`tools/spock/ensure-spock.mjs`); it does not use a global Bun installation.
+`node specs/check-spock.mjs` runs the full Spock gate (check, prove, DST and drive) with the checksum-pinned Spock checker (`tools/spock/ensure-spock.mjs`); it does not use a global Bun installation.
 Native development launch may set `AXO_PUSH_TEST_RUN_ID` to copy only the fixed non-secret
 `Documents/axo-push-test.json` report. An `enrolled` status is not delivery: only a received status
 or direct on-device observation establishes receipt. Do not export the OS notification contents,
@@ -189,12 +188,13 @@ or physical cross-app proof**. The staged preservation probe described above sha
 existing encrypted reference and proves its use in the other signed app; no account migration
 is enabled by it.
 
-Still required: an explicitly enabled old-ID exporter, allowlisted device-only shared-Keychain
-envelope, strict importer and exclusive startup gate before any signer creation, conflict and
-locked-storage handling, idempotent crash recovery, preferences and pending-recording
-preservation, and physical public-key/approval validation on both devices. Leave source state
-intact. Sharing a session token also shares its revocation: do not sign out the old app as
-"cleanup" while the canonical app still uses that same token. Retirement is separate approval.
+The source exporter, device-only shared-Keychain envelope, strict importer and exclusive startup
+gate exist behind explicit environment switches and injected tests. Still required: physical
+public-key/approval validation on both devices, locked-storage and crash-recovery acceptance,
+pending-recording preservation, and explicit approval before claiming migration complete. Leave
+source state intact. Sharing a session token also shares its revocation: do not sign out the old
+app as "cleanup" while the canonical app still uses that same token. Retirement is separate
+approval.
 
 Apple documents storing a Secure Enclave's encrypted representation as a generic Keychain
 item and restoring it on the same Enclave. That is not a promise that Axo's existing reference
