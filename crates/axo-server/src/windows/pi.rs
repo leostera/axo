@@ -39,7 +39,6 @@ impl PiBundle {
         let package = cli
             .parent()
             .and_then(Path::parent)
-            .and_then(Path::parent)
             .map(|directory| directory.join("package.json"));
         let version = package
             .and_then(|path| std::fs::read_to_string(path).ok())
