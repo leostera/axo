@@ -185,8 +185,8 @@ Interactive installs run the setup exe normally. Unattended and scripting use:
 # Link this PC immediately with a one-time code from a signed-in Axo client.
 .\axo-setup-0.133-<sha12>-x86_64-pc-windows-gnu.exe /quiet --pair-code ABCD-EFGH
 
-# Interactive --pair asks for the XXXX-YYYY code in the wizard. Pair later with the Start menu
-# shortcut or:
+# Interactive --pair asks for the XXXX-YYYY code in the wizard. Pair later from the Start menu
+# status shortcut's command or:
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Axo\axo-host.ps1" pair
 
 # Uninstall silently (the interactive /uninstall opens the standard uninstaller UI).
@@ -204,7 +204,7 @@ and leaves the server directory intact. `axo-host.ps1` also exposes `run`, `regi
 
 ### Build the installer
 
-Inno Setup 6 is required (matching the Cinex Windows packaging). Build it on Windows with:
+Inno Setup 6.3 or newer is required (matching the Cinex Windows packaging; `x64compatible`). Build it on Windows with:
 
 ```powershell
 ./windows/build.ps1 -Installer
@@ -213,8 +213,9 @@ Inno Setup 6 is required (matching the Cinex Windows packaging). Build it on Win
 ```
 
 `build.ps1` finds `ISCC.exe` on `PATH`, under `%LOCALAPPDATA%\Programs\Inno Setup 6`, or under
-Program Files; pass `-InnoCompiler <path>` to override. The output is
-`windows/installer/dist/axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe`. On a Windows
+Program Files; pass `-InnoCompiler <path>` to override. `-ArtifactTarget` defaults to
+`x86_64-pc-windows-gnu` (the public host target) and may be set to `x86_64-pc-windows-msvc`. The
+output is `windows/installer/dist/axo-setup-<version>-<sha12>-<artifact-target>.exe`. On a Windows
 machine with no existing Axo Host installer entry, `windows/installer/smoke.ps1 -Installer <exe>`
 runs an isolated install/reinstall/uninstall cycle with unique task, pipe and directories and
 refuses to overwrite an existing install. The public exe is
@@ -226,9 +227,10 @@ Trade-offs: Inno Setup gives the standard per-user Windows installer, Add/Remove
 uninstaller and `/VERYSILENT` behavior used by Cinex without an MSI toolchain or custom action
 framework. A scheduled task (rather than Cinex's `HKCU\...\Run`) keeps the headless `axod.exe`
 console hidden and restarts it on failure. The build is unsigned by default; `build.ps1 -SignTool
-<signtool command>` configures Inno Setup's `SignTool=axo` and signs the uninstaller, while the
-outer launcher must be signed after the payload is appended. Obtaining or using a certificate and
-changing trust settings remain a separate human approval gate.
+<signtool command>` configures Inno Setup's `SignTool=axo` and signs the inner setup/uninstaller,
+and `-SignOuter <command using $f>` signs the final public launcher after the payload is appended
+(the launcher still finds its footer before an Authenticode signature). Obtaining or using a
+certificate and changing trust settings remain a separate human approval gate.
 
 ### Host download artifact
 

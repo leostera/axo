@@ -5,7 +5,9 @@ param(
     [string] $OutputDir = '',
     [string] $InnoCompiler = '',
     [string] $Target = '',
-    [string] $SignTool = ''
+    [string] $ArtifactTarget = 'x86_64-pc-windows-gnu',
+    [string] $SignTool = '',
+    [string] $SignOuter = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +21,7 @@ if (-not $Version) {
     $Version = [string] $config.version
 }
 if ($Version -notmatch '^\d+\.\d+$') { throw 'Version must be major.minor, matching config.json.' }
+if ($ArtifactTarget -notmatch '^x86_64-pc-windows-(gnu|msvc)$') { throw 'ArtifactTarget must be x86_64-pc-windows-gnu or x86_64-pc-windows-msvc.' }
 $appVersion = "$Version.0"
 $versionInfo = "$Version.0.0"
 if (-not $Commit) {
@@ -66,7 +69,7 @@ if (-not $InnoCompiler) {
     }
 }
 if (-not $InnoCompiler -or -not (Test-Path -LiteralPath $InnoCompiler)) {
-    throw 'Install Inno Setup 6 or pass -InnoCompiler with the path to ISCC.exe.'
+    throw 'Install Inno Setup 6.3 or newer, or pass -InnoCompiler with the path to ISCC.exe.'
 }
 
 $staging = Join-Path $PSScriptRoot '.payload'
@@ -117,7 +120,7 @@ if ($Target) {
 if (-not (Test-Path -LiteralPath $launcherExe)) { throw "Cargo did not produce $launcherExe" }
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-$final = Join-Path $OutputDir "axo-setup-$Version-$sha12-x86_64-pc-windows-gnu.exe"
+$final = Join-Path $OutputDir "axo-setup-$Version-$sha12-$ArtifactTarget.exe"
 $launcherBytes = [IO.File]::ReadAllBytes($launcherExe)
 $innerBytes = [IO.File]::ReadAllBytes($innerExe)
 $out = [IO.File]::Open($final, [IO.FileMode]::Create)
@@ -129,6 +132,12 @@ try {
     $magic = [Text.Encoding]::ASCII.GetBytes('AXOSETU1')
     $out.Write($magic, 0, $magic.Length)
 } finally { $out.Dispose() }
+if ($SignOuter) {
+    $quotedFinal = '"' + ($final -replace '"', '\"') + '"'
+    $signCommand = $SignOuter.Replace('$f', $quotedFinal)
+    & cmd.exe /d /s /c $signCommand
+    if ($LASTEXITCODE -ne 0) { throw 'Signing the public installer failed.' }
+}
 $hash = (Get-FileHash -LiteralPath $final -Algorithm SHA256).Hash.ToLowerInvariant()
 $size = (Get-Item -LiteralPath $final).Length
 Write-Host "Built $final ($size bytes, sha256 $hash)"

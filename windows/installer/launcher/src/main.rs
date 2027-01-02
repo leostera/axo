@@ -291,6 +291,17 @@ fn uninstall(args: &[String], silent: bool) -> ! {
     }
 }
 
+fn is_pe(data: &[u8]) -> bool {
+    if data.len() < 0x40 || &data[..2] != b"MZ" {
+        return false;
+    }
+    let offset = u32::from_le_bytes([data[0x3c], data[0x3d], data[0x3e], data[0x3f]]) as usize;
+    offset
+        .checked_add(4)
+        .map(|end| end <= data.len() && &data[offset..offset + 4] == b"PE\0\0")
+        .unwrap_or(false)
+}
+
 fn read_embedded_setup() -> Result<Vec<u8>, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("could not locate the installer executable: {error}"))?;
@@ -308,9 +319,9 @@ fn read_embedded_setup() -> Result<Vec<u8>, String> {
             let mut length_bytes = [0u8; 8];
             length_bytes.copy_from_slice(&file[length_at..pos]);
             let payload_len = u64::from_le_bytes(length_bytes) as usize;
-            if payload_len > 0 && payload_len <= length_at {
+            if payload_len > 0 && payload_len < length_at {
                 let start = length_at - payload_len;
-                if file[start..start + 2] == *b"MZ" {
+                if start > 0 && is_pe(&file[start..length_at]) {
                     return Ok(file[start..length_at].to_vec());
                 }
             }

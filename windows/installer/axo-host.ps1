@@ -49,15 +49,35 @@ function Get-PipeName {
 
 function Quote-Arg {
     param([string] $Value)
-    if ($Value -match '[\s"]') {
-        return '"' + ($Value -replace '"', '\"') + '"'
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void] $builder.Append('"')
+    $backslashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($character -eq '"') {
+            [void] $builder.Append([char] '\', (2 * $backslashes + 1))
+            $backslashes = 0
+            [void] $builder.Append('"')
+            continue
+        }
+        if ($backslashes -gt 0) {
+            [void] $builder.Append([char] '\', $backslashes)
+            $backslashes = 0
+        }
+        [void] $builder.Append($character)
     }
-    return $Value
+    if ($backslashes -gt 0) { [void] $builder.Append([char] '\', (2 * $backslashes)) }
+    [void] $builder.Append('"')
+    return $builder.ToString()
 }
 
 function Invoke-Rpc {
     param([string] $Method, [hashtable] $Params = @{}, [int] $TimeoutMs = 5000)
-    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', (Get-PipeName $Pipe), [System.IO.Pipes.PipeDirection]::InOut)
+    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', (Get-PipeName $Pipe), [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
     try {
         $client.Connect($TimeoutMs)
         $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -67,7 +87,9 @@ function Invoke-Rpc {
             $writer.AutoFlush = $true
             $request = @{ jsonrpc = '2.0'; id = 1; method = $Method; params = $Params } | ConvertTo-Json -Compress -Depth 10
             $writer.WriteLine($request)
-            $line = $reader.ReadLine()
+            $read = $reader.ReadLineAsync()
+            if (-not $read.Wait($TimeoutMs)) { throw 'The daemon did not reply in time.' }
+            $line = $read.Result
             if ($null -eq $line) { throw 'The daemon closed the pipe without replying.' }
             $reply = $line | ConvertFrom-Json
             if ($null -ne $reply.error) {
@@ -298,6 +320,7 @@ switch ($Command) {
                     $line = "Account: " + $relay.state
                     if ($relay.lastError) { $line += " (" + $relay.lastError + ")" }
                     Write-Output $line
+                    Write-Output ("Pair this PC: powershell -NoProfile -ExecutionPolicy Bypass -File `"" + $ScriptPath + "`" pair")
                 }
             } catch {
                 Write-Output ("Account: status unavailable (" + $_.Exception.Message + ")")

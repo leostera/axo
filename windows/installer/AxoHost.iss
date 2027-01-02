@@ -68,6 +68,7 @@ Source: "axo-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Axo Host"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\axo-host.ps1"" status -Pause"; WorkingDir: "{app}"; IconFilename: "{app}\Axo.ico"; Comment: "Axo Host status and pairing"
 
 [Registry]
+Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "Version"; ValueData: "{#AxoVersion}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "Commit"; ValueData: "{#AxoCommit}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "AxodBuild"; ValueData: "{#AxoAxodBuild}"; Flags: uninsdeletevalue
@@ -184,8 +185,8 @@ begin
       if NextToken(Tail, Index, Value) then PairCode := TrimText(Value);
     end else if Copy(Low, 1, 12) = '--pair-code=' then begin
       PairCode := TrimText(Copy(Token, 13, Length(Token)));
-    end else if Copy(Low, 1, 12) = '/pair-code=' then begin
-      PairCode := TrimText(Copy(Token, 13, Length(Token)));
+    end else if Copy(Low, 1, 11) = '/pair-code=' then begin
+      PairCode := TrimText(Copy(Token, 12, Length(Token)));
     end else if (Low = '--pair') or (Low = '-pair') or (Low = '/pair') then begin
       PairRequested := True;
     end else if Copy(Low, 1, 7) = '--pair=' then begin
@@ -256,7 +257,7 @@ begin
     PairPage := CreateInputQueryPage(wpSelectDir,
       'Pair this PC',
       'Link this PC to your Axo account',
-      'Enter the one-time XXXX-YYYY pairing code from a signed-in Axo client. You can also pair later from the Axo Host Start menu shortcut.');
+      'Enter the one-time XXXX-YYYY pairing code from a signed-in Axo client. You can also pair later with axo-host.ps1 pair or by rerunning setup with --pair-code.');
     PairPage.Add('Pairing code:', False);
   end;
 end;
@@ -273,22 +274,28 @@ begin
   end;
 end;
 
-function RunHostHelper(const CommandLine: String; var ExitCode: Integer): Boolean;
+function RunHostHelperAt(const Dir, CommandLine: String; var ExitCode: Integer): Boolean;
 var
   Params: String;
 begin
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\axo-host.ps1') + '" ' + CommandLine;
+  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + Dir + '\axo-host.ps1" ' + CommandLine;
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
-    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
+    Dir, SW_HIDE, ewWaitUntilTerminated, ExitCode);
   if Result then
     Log('axo-host.ps1 ' + CommandLine + ' -> ' + IntToStr(ExitCode))
   else
     Log('axo-host.ps1 ' + CommandLine + ' could not start: ' + SysErrorMessage(ExitCode));
 end;
 
+function RunHostHelper(const CommandLine: String; var ExitCode: Integer): Boolean;
+begin
+  Result := RunHostHelperAt(ExpandConstant('{app}'), CommandLine, ExitCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
+  OldDir, LowRelay, HostPart: String;
 begin
   Result := '';
   NeedsRestart := False;
@@ -297,25 +304,52 @@ begin
     Result := 'The scheduled task name cannot be empty.';
     Exit;
   end;
-  if Pos(#13, TaskNameValue) > 0 then begin
+  if (Pos(#13, TaskNameValue) > 0) or (Pos(#10, TaskNameValue) > 0) then begin
     Result := 'The scheduled task name cannot contain a line break.';
     Exit;
   end;
-  if (ServerDirValue <> '') and (Pos(':', ServerDirValue) = 0) and (Copy(ServerDirValue, 1, 2) <> '\\') then begin
-    Result := 'The server directory must be an absolute path.';
-    Exit;
+  if ServerDirValue <> '' then begin
+    if (Copy(ServerDirValue, 1, 2) <> '\\') and
+       not ((Length(ServerDirValue) >= 3) and (ServerDirValue[2] = ':') and
+            ((ServerDirValue[3] = '\') or (ServerDirValue[3] = '/'))) then begin
+      Result := 'The server directory must be an absolute path.';
+      Exit;
+    end;
   end;
   if (PipeValue <> '') and (Copy(Lowercase(PipeValue), 1, 9) <> '\\.\pipe\') then begin
     Result := 'The pipe must be a local Windows named pipe such as \\.\pipe\Axo-<SID>.';
     Exit;
   end;
-  if (RelayUrlValue <> '') and (Pos('://', RelayUrlValue) = 0) then begin
-    Result := 'The relay URL must include a scheme.';
-    Exit;
+  if RelayUrlValue <> '' then begin
+    LowRelay := Lowercase(RelayUrlValue);
+    if (Copy(LowRelay, 1, 8) = 'https://') or (Copy(LowRelay, 1, 6) = 'wss://') then begin
+      // Remote relays require TLS.
+    end else if Copy(LowRelay, 1, 7) = 'http://' then begin
+      HostPart := Copy(LowRelay, 8, Length(LowRelay));
+      if not ((Copy(HostPart, 1, 4) = '127.') or (Copy(HostPart, 1, 9) = 'localhost') or (Copy(HostPart, 1, 5) = '[::1]')) then begin
+        Result := 'Plain HTTP relay URLs are allowed only for loopback relays.';
+        Exit;
+      end;
+    end else if Copy(LowRelay, 1, 5) = 'ws://' then begin
+      HostPart := Copy(LowRelay, 6, Length(LowRelay));
+      if not ((Copy(HostPart, 1, 4) = '127.') or (Copy(HostPart, 1, 9) = 'localhost') or (Copy(HostPart, 1, 5) = '[::1]')) then begin
+        Result := 'Plain WS relay URLs are allowed only for loopback relays.';
+        Exit;
+      end;
+    end else begin
+      Result := 'The relay URL must use https (plain http is allowed only for loopback).';
+      Exit;
+    end;
   end;
 
-  if FileExists(ExpandConstant('{app}\axo-host.ps1')) and FileExists(ExpandConstant('{app}\axod.exe')) then begin
-    RunHostHelper('stop', Code);
+  OldDir := '';
+  RegQueryStringValue(HKCU, 'Software\Axo\Host', 'InstallDir', OldDir);
+  if (OldDir <> '') and (Uppercase(OldDir) <> Uppercase(ExpandConstant('{app}'))) then begin
+    if FileExists(OldDir + '\axo-host.ps1') and FileExists(OldDir + '\axod.exe') then begin
+      RunHostHelperAt(OldDir, 'uninstall', Code);
+    end;
+  end else if FileExists(ExpandConstant('{app}\axo-host.ps1')) and FileExists(ExpandConstant('{app}\axod.exe')) then begin
+    RunHostHelperAt(ExpandConstant('{app}'), 'uninstall', Code);
   end;
 end;
 
@@ -326,6 +360,7 @@ var
 begin
   if CurStep = ssPostInstall then begin
     AppDir := ExpandConstant('{app}');
+    RegWriteStringValue(HKCU, 'Software\Axo\Host', 'InstallDir', AppDir);
     RegWriteStringValue(HKCU, 'Software\Axo\Host', 'TaskName', TaskNameValue);
     RegWriteStringValue(HKCU, 'Software\Axo\Host', 'ServerDir', ServerDirValue);
     RegWriteStringValue(HKCU, 'Software\Axo\Host', 'Pipe', PipeValue);
