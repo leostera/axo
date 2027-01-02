@@ -60,6 +60,23 @@ impl Backend {
     }
 
     pub(super) fn write_transcript(&self, id: SessionId) -> io::Result<PathBuf> {
+        let row = axo_store::open_session_row(&self.database.lock().unwrap(), id)?;
+        if row.agent == axo_protocol::agent::AgentKind::Pi {
+            let path = match row.pi_session_file {
+                Some(path) => path,
+                None => {
+                    let folder = row.folder.clone();
+                    let path = self.pi_session_file(id, &folder)?;
+                    axo_store::coding::set_pi_session_file(
+                        &self.database.lock().unwrap(),
+                        id,
+                        &path,
+                    )?;
+                    path
+                }
+            };
+            return Ok(path);
+        }
         // Desktop reads and relay rounds must not race the same atomic replacement.
         let mut cache = self.transcripts.lock().unwrap();
         let (presentation, source, header) = self.text_presentation(id)?;
@@ -112,7 +129,7 @@ impl Backend {
         // Keep the existing header byte-for-byte, including its agent hint.
         let mut lines = vec![
             json!({"type":"session","version":3,"id":id,
-            "timestamp":header.timestamp,"cwd":header.cwd,"agent":"codex"})
+            "timestamp":header.timestamp,"cwd":header.cwd,"agent":row["agent"].as_str().unwrap_or("codex")})
             .to_string(),
         ];
         let mut cursor = 0;

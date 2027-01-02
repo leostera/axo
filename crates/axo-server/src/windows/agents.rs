@@ -1,8 +1,9 @@
 //! Launchable Windows agents, using the same executable configured for Session startup.
+use super::pi::PiBundle;
 use axo_agent::{AgentKind, version::AgentVersion};
 use axo_protocol::rpc::{AgentAvailability, AgentsList};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -16,13 +17,13 @@ const MINIMUM_CODEX: AgentVersion = AgentVersion {
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VERSION_BYTES: u64 = 4096;
 
-pub(super) async fn list(codex: &Path) -> AgentsList {
+pub(super) async fn list(codex: &Path, pi: Option<&PiBundle>) -> AgentsList {
     let found = probe(codex, VERSION_TIMEOUT).await;
     let agents = AgentKind::ALL
         .into_iter()
         .map(|agent| {
-            let (installed, executable, version, problem) = if agent == AgentKind::Codex {
-                match &found {
+            let (installed, executable, version, problem) = match agent {
+                AgentKind::Codex => match &found {
                     Ok(version) => (
                         true,
                         Some(codex.display().to_string()),
@@ -30,14 +31,45 @@ pub(super) async fn list(codex: &Path) -> AgentsList {
                         None,
                     ),
                     Err(error) => (false, None, None, Some(error.to_string())),
+                },
+                AgentKind::Pi => match pi {
+                    Some(bundle) => (
+                        true,
+                        Some(bundle.bun.display().to_string()),
+                        Some(bundle.version.clone()),
+                        None,
+                    ),
+                    None => (
+                        false,
+                        None,
+                        None,
+                        Some("Bundled Pi (AxoPi) is missing. Reinstall Axo Host.".into()),
+                    ),
+                },
+                AgentKind::ClaudeCode | AgentKind::OpenCode => {
+                    let name = if agent == AgentKind::ClaudeCode {
+                        "claude.exe"
+                    } else {
+                        "opencode.exe"
+                    };
+                    match find_on_path(name) {
+                        Some(path) => (
+                            false,
+                            Some(path.display().to_string()),
+                            None,
+                            Some(format!(
+                                "Found at {}; this harness is not yet supported by the Windows host",
+                                path.display()
+                            )),
+                        ),
+                        None => (
+                            false,
+                            None,
+                            None,
+                            Some("Not installed; this harness is not yet supported by the Windows host".into()),
+                        ),
+                    }
                 }
-            } else {
-                (
-                    false,
-                    None,
-                    None,
-                    Some("This agent is not supported by the Windows preview".into()),
-                )
             };
             AgentAvailability {
                 agent,
@@ -50,6 +82,13 @@ pub(super) async fn list(codex: &Path) -> AgentsList {
         })
         .collect();
     AgentsList { agents }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 pub(super) async fn import_supported(codex: &Path) -> bool {
@@ -131,7 +170,7 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_agents_are_reported_without_failing_discovery() {
-        let listed = list(Path::new("C:\\nonexistent-axo-agent-fixture\\codex.exe")).await;
+        let listed = list(Path::new("C:\\nonexistent-axo-agent-fixture\\codex.exe"), None).await;
         assert_eq!(
             listed
                 .agents

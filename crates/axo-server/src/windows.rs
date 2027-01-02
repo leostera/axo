@@ -11,6 +11,7 @@ mod elicitation;
 mod events;
 mod fork_import;
 mod panes;
+mod pi;
 mod relay;
 mod security;
 mod terminal;
@@ -18,6 +19,7 @@ mod transcript;
 
 use axo_agent::codex::{Codex, message_text};
 use axo_protocol::rpc::{self, method};
+use axo_protocol::agent::AgentKind;
 use axo_protocol::{Event, SessionId, SessionStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,6 +89,7 @@ struct Runtime {
     model: Option<axo_protocol::PiRuntime>,
     generation: u64,
     agent: Option<Arc<Codex>>,
+    pi: Option<Arc<pi::PiSession>>,
     status: Option<SessionStatus>,
     turn: Option<String>,
     pending: HashMap<String, Value>,
@@ -140,6 +143,7 @@ struct Backend {
     sessions: Mutex<HashMap<SessionId, Arc<LiveSession>>>,
     transcripts: Mutex<HashMap<SessionId, transcript::Fingerprint>>,
     codex: PathBuf,
+    pi_bundle: Option<pi::PiBundle>,
     fork_codex: bool,
     stop: tokio::sync::Notify,
     directory: PathBuf,
@@ -182,6 +186,10 @@ pub fn serve(
         axo_store::coding::initialize_forks(&database)?;
         let fork_codex =
             fork_import::converter().is_some() && agents::import_supported(&codex).await;
+        let pi_bundle = pi::PiBundle::resolve();
+        if let Some(bundle) = &pi_bundle {
+            log::info!("event=pi.bundle path={} version={}", bundle.bun.display(), bundle.version);
+        }
         let backend = Arc::new(Backend {
             computer: computer::Computer::load(&directory)?,
             pipe: pipe.clone(),
@@ -189,6 +197,7 @@ pub fn serve(
             transcripts: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             codex,
+            pi_bundle,
             fork_codex,
             stop: tokio::sync::Notify::new(),
             directory,
@@ -232,6 +241,7 @@ pub fn serve(
             if let Some(agent) = runtime.agent.take() {
                 agent.stop();
             }
+            runtime.pi.take();
             for (_, pty) in std::mem::take(&mut runtime.terminals) {
                 pty.stop();
             }
@@ -525,7 +535,7 @@ impl Backend {
         if !axo_store::coding::session_exists(&self.database.lock().unwrap(), id)? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "Open Codex session not found",
+                "Open Session not found",
             ));
         }
         Ok(self.sessions.lock().unwrap().entry(id).or_default().clone())
@@ -533,34 +543,57 @@ impl Backend {
 
     fn agents(&self) -> rpc::AgentsList {
         // Local dispatch and remote adapters already own a blocking worker.
-        tokio::runtime::Handle::current().block_on(agents::list(&self.codex))
+        tokio::runtime::Handle::current()
+            .block_on(agents::list(&self.codex, self.pi_bundle.as_ref()))
     }
 
     fn record(&self, id: SessionId) -> io::Result<Value> {
         let row = axo_store::open_session_row(&self.database.lock().unwrap(), id)?;
         let session = self.session(id)?;
-        let thread = axo_store::coding::thread_id(&self.database.lock().unwrap(), id)?;
+        let thread = if row.agent == AgentKind::Codex {
+            axo_store::coding::thread_id(&self.database.lock().unwrap(), id)?
+        } else {
+            None
+        };
         let runtime = session.runtime.lock().unwrap();
         let mut pending = self.computer.pending(id);
         let attention = !pending.is_empty();
         pending.extend(runtime.pending.values().cloned());
+        let connected = if row.agent == AgentKind::Pi {
+            runtime.pi.as_ref().is_some_and(|pi| pi.is_alive())
+        } else {
+            runtime.agent.as_ref().is_some_and(|a| a.is_alive())
+        };
+        let process_id = if row.agent == AgentKind::Pi {
+            runtime.pi.as_ref().map(|pi| pi.pid())
+        } else {
+            runtime.agent.as_ref().map(|a| a.process_id())
+        };
         let shells=runtime.terminals.values().map(|t| json!({"id":t.shell,"paneId":null,"role":"terminal","processId":t.pid,"initialPwd":row.folder,"ptyDevice":"ConPTY","attachSocketPath":"","available":t.is_alive(),"availabilityReason":if t.is_alive() {Value::Null} else {json!("Terminal exited")}})).into_iter().collect::<Vec<_>>();
         Ok(
-            json!({"id":id,"agent":"codex","name":row.manual_name.clone().unwrap_or(row.name),
-            "manualName":row.manual_name,"emoji":row.emoji,"piSessionFile":null,"piSessionId":null,"shells":shells,"layout":axo_store::read_session_layout(&self.database.lock().unwrap(),id)?,
+            json!({"id":id,"agent":row.agent.as_str(),"name":row.manual_name.clone().unwrap_or(row.name),
+            "manualName":row.manual_name,"emoji":row.emoji,
+            "piSessionFile":row.pi_session_file.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "piSessionId":row.pi_session_id,"shells":shells,"layout":axo_store::read_session_layout(&self.database.lock().unwrap(),id)?,
             "folder":row.folder,
             "createdAt":row.created_at,"lastMessageAt":row.last_message_at,
             "status":if attention {SessionStatus::NeedsAttention} else {runtime.status.unwrap_or(SessionStatus::Ready)},"error":runtime.error,
-            "connected":runtime.agent.as_ref().is_some_and(|a| a.is_alive()),
-            "agentProcessId":runtime.agent.as_ref().map(|a|a.process_id()),
-            "threadId":thread,"pi":runtime.model.as_ref().filter(|_| runtime.agent.as_ref().is_some_and(|a| a.is_alive())),
+            "connected":connected,
+            "agentProcessId":process_id,
+            "threadId":thread,"pi":runtime.model.as_ref().filter(|_| connected),
             "pendingRequests":pending,"eventSequence":runtime.sequence}),
         )
     }
 
     fn create_session(&self, request: rpc::CreateSession) -> io::Result<Value> {
-        if request.agent != axo_protocol::agent::AgentKind::Codex {
-            return Err(invalid("The Windows preview supports Codex Sessions only"));
+        let agent = request.agent;
+        if agent != AgentKind::Codex && agent != AgentKind::Pi {
+            return Err(invalid("The Windows host supports Pi and Codex Sessions"));
+        }
+        if agent == AgentKind::Pi && self.pi_bundle.is_none() {
+            return Err(invalid(
+                "Bundled Pi is not available. Reinstall Axo Host to restore AxoPi.",
+            ));
         }
         let folder = match request.location {
             rpc::SessionLocation::InFolder(folder) => folder,
@@ -573,14 +606,35 @@ impl Backend {
                 .ok_or_else(|| invalid("The user's home directory is unavailable"))?,
         };
         let folder = canonical_directory(&folder)?;
-        let db = self.database.lock().unwrap();
         let id = SessionId::new_v4()?;
-        let name = match request.name.as_ref() {
-            Some(name) => name.as_str().to_owned(),
-            None => format!("Codex {}", axo_store::next_session_ordinal(&db, &folder)?),
+        let name = {
+            let db = self.database.lock().unwrap();
+            let label = if agent == AgentKind::Pi { "Pi" } else { "Codex" };
+            match request.name.as_ref() {
+                Some(name) => name.as_str().to_owned(),
+                None => format!("{label} {}", axo_store::next_session_ordinal(&db, &folder)?),
+            }
         };
-        axo_store::coding::insert_session(&db, id, &folder, &name, request.name.as_ref())?;
-        drop(db);
+        let file = if agent == AgentKind::Pi {
+            Some(self.pi_session_file(id, &folder)?)
+        } else {
+            None
+        };
+        {
+            let db = self.database.lock().unwrap();
+            axo_store::coding::insert_session_for_agent(
+                &db,
+                id,
+                &folder,
+                &name,
+                request.name.as_ref(),
+                agent,
+            )?;
+            if let Some(file) = file {
+                axo_store::coding::set_pi_session_file(&db, id, &file)?;
+                axo_store::bind_pi_session_id(&db, id, &id.to_string())?;
+            }
+        }
         self.record(id)
     }
 
@@ -811,10 +865,17 @@ impl Backend {
                 let id = sid(params)?;
                 let session = self.session(id)?;
                 let _operation = session.operation.lock().unwrap();
-                self.connect(id, &session)?;
+                let (agent, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
+                if agent == AgentKind::Pi {
+                    self.connect_pi(id, &session)?;
+                } else {
+                    self.connect(id, &session)?;
+                }
                 self.restore_shells(id, &session)?;
-                let backend = self.clone();
-                std::thread::spawn(move || backend.drain(id));
+                if agent == AgentKind::Codex {
+                    let backend = self.clone();
+                    std::thread::spawn(move || backend.drain(id));
+                }
                 self.record(id).map_err(Into::into)
             }
             method::SESSION_PROMPT => self.prompt(parse(params)?).map_err(Into::into),
@@ -828,6 +889,10 @@ impl Backend {
                 self.computer.cancel_session(self, id);
                 let session = self.session(id)?;
                 let _operation = session.operation.lock().unwrap();
+                let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
+                if agent_kind == AgentKind::Pi {
+                    return self.interrupt_pi(&session).map_err(Into::into);
+                }
                 let (agent, turn) = {
                     let r = session.runtime.lock().unwrap();
                     (r.agent.clone(), r.turn.clone())
@@ -981,15 +1046,17 @@ impl Backend {
                 self.computer.cancel_session(self, id);
                 let session = self.session(id)?;
                 let _operation = session.operation.lock().unwrap();
-                let (agent, terminal, pty) = {
+                let (agent, pi, terminal, pty) = {
                     let mut r = session.runtime.lock().unwrap();
                     r.generation += 1;
                     (
                         r.agent.take(),
+                        r.pi.take(),
                         r.terminal.take(),
                         std::mem::take(&mut r.terminals),
                     )
                 };
+                drop(pi);
                 for (_, pty) in pty {
                     pty.stop();
                 }
@@ -1036,7 +1103,7 @@ impl Backend {
         }
         let last_message_timestamp =
             axo_store::coding::last_message_timestamp(&self.database.lock().unwrap(), id)?;
-        let (generation, old_agent) = {
+        let (generation, old_agent, old_pi) = {
             let mut runtime = session.runtime.lock().unwrap();
             runtime.generation += 1;
             runtime.last_message_timestamp_ms = runtime
@@ -1049,11 +1116,12 @@ impl Backend {
             runtime.remote_command = None;
             runtime.progress.clear();
             runtime.turn_entries.clear();
-            (runtime.generation, runtime.agent.take())
+            (runtime.generation, runtime.agent.take(), runtime.pi.take())
         };
         // Drop outside the runtime lock. The old reader may still report an exit; its
         // generation must not overwrite the new process's state or displayed conversation.
         drop(old_agent);
+        drop(old_pi);
         match self.start_agent(id, session, generation) {
             Ok(agent) => Ok(agent),
             Err(error) => {
@@ -1446,6 +1514,7 @@ mod tests {
             transcripts: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             codex: PathBuf::from("codex"),
+            pi_bundle: None,
             fork_codex: false,
             stop: tokio::sync::Notify::new(),
             directory: std::env::temp_dir(),

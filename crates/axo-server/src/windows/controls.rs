@@ -1,5 +1,6 @@
 //! Codex controls shared by the desktop and the relay. Only the daemon owns the queue.
 use super::*;
+use axo_protocol::agent::AgentKind;
 use axo_protocol::rpc::PromptDelivery;
 
 #[derive(Deserialize, serde::Serialize)]
@@ -30,6 +31,10 @@ impl Backend {
         }
         let session = self.session(p.session_id)?;
         let _operation = session.operation.lock().unwrap();
+        let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), p.session_id)?;
+        if agent_kind == AgentKind::Pi {
+            return self.prompt_pi(p, &session);
+        }
         let agent = self.connect(p.session_id, &session)?;
         // Snapshot file content on receipt, so later edits cannot change a queued attachment.
         let input = self.input(&p.text, &p.attachments)?;
@@ -204,6 +209,10 @@ impl Backend {
         let run = || -> io::Result<bool> {
             let s = self.session(id)?;
             let _operation = s.operation.lock().unwrap();
+            let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
+            if agent_kind == AgentKind::Pi {
+                return Ok(false);
+            }
             {
                 let r = s.runtime.lock().unwrap();
                 if r.turn.is_some() || r.status != Some(SessionStatus::Ready) {
@@ -269,6 +278,10 @@ impl Backend {
         let id: SessionId = serde_json::from_value(params["sessionId"].clone())?;
         let s = self.session(id)?;
         let _operation = s.operation.lock().unwrap();
+        let (agent_kind, _) = axo_store::open_session_agent(&self.database.lock().unwrap(), id)?;
+        if agent_kind == AgentKind::Pi {
+            return self.controls_pi(name, params);
+        }
         if name == "axo.session.queue" {
             return Ok(
                 json!({"messages":axo_store::coding::queued(&self.database.lock().unwrap(),id)?}),

@@ -1,5 +1,6 @@
 //! Windows conversation presentation and durable commands. Session folders, agent kinds and
 //! conversation identities use the shared catalog; only messages and controls need adjunct tables.
+use axo_agent::AgentKind;
 use axo_protocol::SessionId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -157,20 +158,51 @@ pub fn insert_session(
     name: &str,
     manual_name: Option<&axo_protocol::rpc::SessionName>,
 ) -> io::Result<()> {
+    insert_session_for_agent(database, id, cwd, name, manual_name, AgentKind::Codex)
+}
+
+pub fn insert_session_for_agent(
+    database: &Connection,
+    id: SessionId,
+    cwd: &Path,
+    name: &str,
+    manual_name: Option<&axo_protocol::rpc::SessionName>,
+    agent: AgentKind,
+) -> io::Result<()> {
     database
         .execute(
             "INSERT INTO sessions(id, initial_pwd, name, manual_name, agent, state, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'codex', 'open', ?5)",
+         VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
             params![
                 id.to_string(),
                 cwd.to_string_lossy(),
                 name,
                 manual_name.map(|name| name.as_str()),
+                agent.as_str(),
                 crate::unix_timestamp()
             ],
         )
         .map(|_| ())
         .map_err(io::Error::other)
+}
+
+pub fn set_pi_session_file(database: &Connection, id: SessionId, path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Pi transcript path must be absolute",
+        ));
+    }
+    let path = path.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Pi transcript path must be UTF-8")
+    })?;
+    let changed = database
+        .execute(
+            "UPDATE sessions SET pi_session_file = ?1 WHERE id = ?2",
+            params![path, id.to_string()],
+        )
+        .map_err(io::Error::other)?;
+    crate::expect_one_row(changed, "Session missing")
 }
 
 /// The request and completed reply share the catalog database. A pending receipt must never
@@ -256,7 +288,7 @@ pub fn set_thread_id(database: &Connection, id: SessionId, thread: &str) -> io::
 
 pub fn list_sessions(database: &Connection, archived: bool) -> io::Result<Vec<SessionId>> {
     let mut q = database.prepare("SELECT id FROM sessions
-        WHERE state=?1 AND agent='codex' ORDER BY COALESCE(last_message_at,created_at) DESC, rowid DESC").map_err(io::Error::other)?;
+        WHERE state=?1 AND agent IN ('codex','pi') ORDER BY COALESCE(last_message_at,created_at) DESC, rowid DESC").map_err(io::Error::other)?;
     q.query_map(params![if archived { "archived" } else { "open" }], |r| {
         crate::stored_session_id(r.get(0)?)
     })
@@ -395,17 +427,17 @@ pub fn reopen(database: &Connection, id: SessionId) -> io::Result<()> {
     let changed = database
         .execute(
             "UPDATE sessions SET state='open',archived_at=NULL,termination_reason=NULL
-        WHERE id=?1 AND state='archived' AND agent='codex'",
+        WHERE id=?1 AND state='archived' AND agent IN ('codex','pi')",
             params![id.to_string()],
         )
         .map_err(io::Error::other)?;
-    crate::expect_one_row(changed, "archived Codex session missing")
+    crate::expect_one_row(changed, "archived Session missing")
 }
 
 pub fn session_exists(database: &Connection, id: SessionId) -> io::Result<bool> {
     database
         .query_row(
-            "SELECT 1 FROM sessions WHERE id=?1 AND state='open' AND agent='codex'",
+            "SELECT 1 FROM sessions WHERE id=?1 AND state='open' AND agent IN ('codex','pi')",
             params![id.to_string()],
             |_| Ok(true),
         )
@@ -451,11 +483,11 @@ pub fn submit_command(database: &Connection, id: SessionId, command: &str) -> io
 
 /// Includes archived sessions for the relay uploader; never mixes Pi-owned sessions.
 pub fn catalog(database: &Connection) -> io::Result<Vec<Value>> {
-    let mut q = database.prepare("SELECT id,COALESCE(manual_name,name),emoji,created_at,last_message_at,state,initial_pwd
-        FROM sessions WHERE agent='codex' ORDER BY rowid").map_err(io::Error::other)?;
+    let mut q = database.prepare("SELECT id,COALESCE(manual_name,name),emoji,created_at,last_message_at,state,initial_pwd,agent
+        FROM sessions WHERE agent IN ('codex','pi') ORDER BY rowid").map_err(io::Error::other)?;
     q.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"emoji":r.get::<_,Option<String>>(2)?,
         "createdAt":r.get::<_,i64>(3)?,"lastMessageAt":r.get::<_,Option<i64>>(4)?,
-        "archived":r.get::<_,String>(5)? == "archived","folder":r.get::<_,String>(6)?})))
+        "archived":r.get::<_,String>(5)? == "archived","folder":r.get::<_,String>(6)?,"agent":r.get::<_,String>(7)?})))
         .map_err(io::Error::other)?.collect::<Result<Vec<_>,_>>().map_err(io::Error::other)
 }
 
