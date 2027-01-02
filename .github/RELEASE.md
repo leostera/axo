@@ -33,7 +33,7 @@ scripts (`tools/apple/build_mac_app.sh`, `linux/build_runtime.sh`,
 | `x86_64-apple-darwin` | `axo-x86_64-apple-darwin.tar.gz` |
 | `x86_64-unknown-linux-gnu` | `axo-x86_64-unknown-linux-gnu.tar.gz`, `axo-x86_64-unknown-linux-gnu.deb` (candidate, not release-eligible) |
 | `aarch64-unknown-linux-gnu` | `axo-aarch64-unknown-linux-gnu.tar.gz` |
-| `x86_64-pc-windows-msvc` | `axo-x86_64-pc-windows-msvc.zip` (unsigned `NotSigned`) |
+| `x86_64-pc-windows-msvc` | `axo-x86_64-pc-windows-msvc.zip` (unsigned `NotSigned`; ships portable `axod.exe` host runtime only — Windows `axo` CLI port pending) |
 
 `SHA256SUMS.txt` and the release manifest are frozen in `stage`; GitHub Release
 assets are exactly the archives above plus `SHA256SUMS.txt`. The manifest stays

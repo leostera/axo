@@ -274,14 +274,15 @@ def verify_payloads(version, builds, sha, archives):
     check_elf(deb["usr/lib/axo/axod"], "linux-x64")
 
     windows = zip_files(archives["axo-x86_64-pc-windows-msvc.zip"])
-    for member in ("axod.exe", "axo.exe", "build-manifest.json"):
+    for member in ("axod.exe", "build-manifest.json"):
         require(member in windows, f"Windows package is missing {member}")
     build_manifest = json.loads(windows["build-manifest.json"])
     require(build_manifest.get("version") == f"{version}.0", "Windows package version differs")
     require(build_manifest.get("gitCommit") == sha, "Windows package commit differs")
     require(build_manifest.get("signature") == "NotSigned", "Windows package signature differs")
-    check_pe(windows["axo.exe"], "win32-x64")
     check_pe(windows["axod.exe"], "win32-x64")
+    if "axo.exe" in windows:
+        check_pe(windows["axo.exe"], "win32-x64")
     print("Archive payloads, architectures and source metadata verified", flush=True)
 
 

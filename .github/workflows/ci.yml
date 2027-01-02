@@ -63,6 +63,8 @@ jobs:
             libx11-dev libxi-dev libxtst-dev libxkbcommon-dev
       - name: Prepare pinned third-party Rust dependencies
         run: node tools/rust/prepare.mjs
+      - name: Build workspace test fixture binaries
+        run: cargo build --workspace --bins --exclude axod-loadtest
       - name: Rust workspace tests
         run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod-loadtest
       - name: Rust server tests (serialized)

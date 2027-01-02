@@ -171,7 +171,7 @@ export function inspectPayloads(root, manifest) {
       ]) requireThat(listing.includes(member), `${name} is missing ${member}`);
     } else if (name.endsWith(".zip")) {
       const members = listZip(path);
-      requireMembers(name, members, ["axod.exe", "axo.exe", "build-manifest.json"]);
+      requireMembers(name, members, ["axod.exe", "build-manifest.json"]);
       const buildManifest = zipJson(path, "build-manifest.json");
       requireThat(buildManifest.version === `${manifest.version}.0`, "Windows package version differs");
       requireThat(buildManifest.gitCommit === manifest.source, "Windows package commit differs");

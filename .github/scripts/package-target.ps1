@@ -6,7 +6,57 @@ $ErrorActionPreference = 'Stop'
 $root = (git rev-parse --show-toplevel).Trim()
 Set-Location $root
 if ($Target -ne 'x86_64-pc-windows-msvc') { throw "unsupported Windows target: $Target" }
-if ($Test) { ./windows/build.ps1 -Test } else { ./windows/build.ps1 }
+$cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+if (-not $cargo) { $cargo = Join-Path $HOME '.cargo\bin\cargo.exe' }
+if (-not (Test-Path -LiteralPath $cargo)) { throw 'Install Rust/Cargo.' }
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) { throw 'Install Node.js.' }
+$git = (Get-Command git -ErrorAction Stop).Source
+$env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+if ((& $git config --get core.longpaths) -ne 'true') {
+    throw 'Enable Git long paths first: git config --global core.longpaths true'
+}
+& $node tools/rust/prepare.mjs
+if ($LASTEXITCODE -ne 0) { throw 'Preparing third-party Rust dependencies failed.' }
+
+# windows/build.ps1 still asks Cargo for axo-cli, which links Unix PTY/attach
+# code and is documented as not yet portable on Windows. Build the portable
+# axod.exe host runtime only (the artifact published by tools/release/publish_host.sh).
+$outDir = Join-Path $root 'dist/Axo-Windows'
+$manifestPath = Join-Path $outDir 'build-manifest.json'
+if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath }
+& $cargo build --release -p axod --bin axod
+if ($LASTEXITCODE -ne 0) { throw 'The Rust axod build failed.' }
+
+$buildConfig = Get-Content -LiteralPath 'config.json' -Raw | ConvertFrom-Json
+$revision = (& $git rev-parse HEAD).Trim()
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+Copy-Item -LiteralPath 'target\release\axod.exe' -Destination (Join-Path $outDir 'axod.exe') -Force
+New-Item -ItemType Directory -Path (Join-Path $outDir 'licenses') -Force | Out-Null
+Copy-Item -LiteralPath 'third_party/cua/LICENSE.md' -Destination (Join-Path $outDir 'licenses/Cua-LICENSE.md') -Force
+Copy-Item -LiteralPath 'third_party/cua/THIRD_PARTY_NOTICES.md' -Destination (Join-Path $outDir 'licenses/Cua-THIRD_PARTY_NOTICES.md') -Force
+Copy-Item -LiteralPath 'windows/README.md' -Destination (Join-Path $outDir 'README.md') -Force
+$packageRoot = (Resolve-Path $outDir).Path
+$packageFiles = @(Get-ChildItem -LiteralPath $packageRoot -File -Recurse |
+    Where-Object { $_.Name -ne 'build-manifest.json' } |
+    Sort-Object FullName |
+    ForEach-Object {
+        [ordered]@{
+            path = [IO.Path]::GetRelativePath($packageRoot, $_.FullName).Replace('\', '/')
+            bytes = $_.Length
+            sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    })
+$manifest = [ordered]@{
+    version = "$($buildConfig.version).0"
+    axodBuild = $buildConfig.builds.axod
+    gitCommit = "$revision"
+    signature = 'NotSigned'
+    tests = 'Windows host build only; axo CLI port pending'
+    files = $packageFiles
+}
+$manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+
 $out = Join-Path $root 'target/release-ci/archives'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $zip = Join-Path $out "axo-$Target.zip"
