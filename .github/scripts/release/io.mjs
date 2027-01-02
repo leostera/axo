@@ -141,7 +141,7 @@ export function inspectPayloads(root, manifest) {
 
   for (const name of ARCHIVES) {
     const path = resolve(root, manifest.archives[name].path);
-    if (name.endsWith("-app.zip")) {
+    if (name.endsWith(".app.zip") || name.endsWith("-app.zip")) {
       const members = listZip(path);
       requireMembers(name, members, [
         "Axo.app/Contents/Info.plist",
