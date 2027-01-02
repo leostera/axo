@@ -17,7 +17,8 @@ notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+# assets and the sync uploader use tokio::fs; on Windows nothing else enables it.
+tokio = { workspace = true, features = ["fs"] }
 tokio-native-tls.workspace = true
 tokio-tungstenite.workspace = true
 tungstenite.workspace = true
