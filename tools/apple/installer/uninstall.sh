@@ -11,6 +11,16 @@ if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
     exit 1
   fi
   ROOT=$(cd "$AXO_INSTALL_ROOT" && /bin/pwd -P)
+  if [ "$ROOT" = "/" ]; then
+    echo "axo-uninstall: AXO_INSTALL_ROOT must not resolve to /" >&2
+    exit 1
+  fi
+  for rel in Applications usr usr/local usr/local/bin usr/local/share usr/local/share/axo; do
+    if [ -L "$ROOT/$rel" ]; then
+      echo "axo-uninstall: refusing symlink in sandbox root: $ROOT/$rel" >&2
+      exit 1
+    fi
+  done
 else
   ROOT=/
 fi
