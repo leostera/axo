@@ -86,4 +86,3 @@ export async function downloadsResponse(request: Request, bucket: R2Bucket): Pro
     return json(request, { error: "Invalid release manifest" }, 503);
   }
 }
-
