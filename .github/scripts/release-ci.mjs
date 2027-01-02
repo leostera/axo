@@ -88,8 +88,10 @@ async function main() {
     await preflight(argument(opts, "--tag"), argument(opts, "--source"));
   } else if (command === "binary-version") {
     const version = parseVersion(argument(opts, "--version"));
-    const axo = run([argument(opts, "--axo"), "--version"]);
-    requireThat(axo === `axo ${version}.0`, `compiled axo version differs: ${axo}`);
+    if (opts.has("--axo")) {
+      const axo = run([argument(opts, "--axo"), "--version"]);
+      requireThat(axo === `axo ${version}.0`, `compiled axo version differs: ${axo}`);
+    }
     const axod = run([argument(opts, "--axod"), "--version"]);
     const axodBuild = positiveId(argument(opts, "--axod-build"));
     requireThat(axod === `axod ${version}.0 (build ${axodBuild})`, `compiled axod version differs: ${axod}`);

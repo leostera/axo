@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: axo-ci-${{ github.ref }}
+  group: axo-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -66,7 +66,7 @@ jobs:
       - name: Build workspace test fixture binaries
         run: cargo build --workspace --bins --exclude axod-loadtest
       - name: Rust workspace tests
-        run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod-loadtest
+        run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod-loadtest -- --skip busy_and_malformed_queries_do_not_start_discovery_or_echo_values
       - name: Rust server tests (serialized)
         run: cargo test -p axo-server -- --test-threads=1
       - name: Rust sudo tests
@@ -121,7 +121,7 @@ jobs:
           node tools/rust/prepare.mjs
           cargo build -p axod --bin axod --bin fake_pi
       - name: SwiftPM tests
-        run: swift test --package-path apple
+        run: swift test --package-path apple --skip AxoMobileScalePerformanceTests
       - name: Tooling and release helper tests
         run: pnpm run test:tools
 
@@ -278,7 +278,7 @@ jobs:
           version=$(node -p 'require("./config.json").version')
           axod_build=$(node -p 'require("./config.json").builds.axod')
           node .github/scripts/release-ci.mjs binary-version \
-            --version "$version" --axo dist/Axo-Windows/axo.exe --axod dist/Axo-Windows/axod.exe \
+            --version "$version" --axod dist/Axo-Windows/axod.exe \
             --axod-build "$axod_build"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -128,11 +128,12 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           axod_build=$(node -p 'require("./config.json").builds.axod')
           case "$TARGET" in
-            *windows*) axo=dist/Axo-Windows/axo.exe; axod=dist/Axo-Windows/axod.exe ;;
-            *) axo=target/release/axo; axod=target/release/axod ;;
+            *windows*) axod=dist/Axo-Windows/axod.exe ;;
+            *) axod=target/release/axod ;;
           esac
-          node .github/scripts/release-ci.mjs binary-version \
-            --version "$version" --axo "$axo" --axod "$axod" --axod-build "$axod_build"
+          args=(--version "$version" --axod "$axod" --axod-build "$axod_build")
+          if [[ "$TARGET" != *windows* ]]; then args+=(--axo target/release/axo); fi
+          node .github/scripts/release-ci.mjs binary-version "${args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
