@@ -198,7 +198,7 @@ function Start-Tray {
     }
     # Fall back to launching in the current interactive session when Task Scheduler
     # cannot attach to a desktop (for example a remote automation session).
-    try { Start-Process -FilePath $Axo -ArgumentList '--background' -WorkingDirectory $AppDir -WindowStyle Hidden | Out-Null } catch { }
+    try { Start-Process -FilePath $Axo -ArgumentList ('--background --profile "' + $ProfilePath + '"') -WorkingDirectory $AppDir -WindowStyle Hidden | Out-Null } catch { }
     $deadline = (Get-Date).AddSeconds(8)
     while ((Get-Date) -lt $deadline) {
         if (@(Get-OwnedTrayProcesses).Count -gt 0) { return }
@@ -250,6 +250,19 @@ function Start-Daemon {
 function XmlEscape {
     param([string] $Value)
     return [System.Security.SecurityElement]::Escape($Value)
+}
+
+$ProfilePath = Join-Path $AppDir 'install-profile.json'
+
+function Write-LaunchProfile {
+    $desktop = Join-Path $env:LOCALAPPDATA 'Axo\desktop.json'
+    $profile = [ordered]@{
+        ServerDirectory = $ServerDir
+        DesktopConfig = $desktop
+        PipeName = (Get-PipeName $Pipe)
+        CodexExecutable = $Codex
+    }
+    [IO.File]::WriteAllText($ProfilePath, ($profile | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Register-HostTask {
@@ -305,6 +318,7 @@ function Register-HostTask {
     } finally {
         Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
     }
+    Write-LaunchProfile
     if (Test-Path -LiteralPath $Axo) { Register-TrayTask }
 }
 
@@ -344,7 +358,7 @@ function Register-TrayTask {
   <Actions Context="Author">
     <Exec>
       <Command>$(XmlEscape $Axo)</Command>
-      <Arguments>--background</Arguments>
+      <Arguments>$(XmlEscape ('--background --profile "' + $ProfilePath + '"'))</Arguments>
       <WorkingDirectory>$(XmlEscape $AppDir)</WorkingDirectory>
     </Exec>
   </Actions>
