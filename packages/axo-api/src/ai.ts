@@ -106,7 +106,7 @@ const answer = z.union([
   z.object({ type: z.literal("choice"), choice: z.string(), probabilities: z.record(z.string(), probability) }).passthrough(),
   z.object({ type: z.literal("score"), score: z.number().min(0) }).passthrough(),
 ]);
-/** The accelerator llama.cpp was compiled for (third_party/llama.cpp/repository.bzl). */
+/** The accelerator llama.cpp was compiled for. */
 const compiledAccelerator = z.enum(["cpu", "metal", "cuda"]);
 export const aiResults = {
   capabilities: z.object({

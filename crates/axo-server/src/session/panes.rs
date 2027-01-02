@@ -225,14 +225,10 @@ fn app_resources_directory() -> Option<PathBuf> {
     Some(executable.parent()?.parent()?.join("Resources"))
 }
 
-/// Points terminal programs at the app's bundled Ghostty shell integration and terminfo.
+/// Points terminal programs at the app's bundled terminfo.
 pub(crate) fn terminal_environment() -> Vec<(&'static str, PathBuf)> {
     let mut environment = Vec::new();
     if let Some(resources) = app_resources_directory() {
-        let ghostty = resources.join("ghostty-resources");
-        if ghostty.join("shell-integration").is_dir() {
-            environment.push(("GHOSTTY_RESOURCES_DIR", ghostty));
-        }
         let terminfo = resources.join("terminfo");
         if terminfo.join("78/xterm-ghostty").is_file() {
             environment.push(("TERMINFO", terminfo));
