@@ -28,6 +28,7 @@ const manifest = {
   channel: "ci-dev",
   releaseEligible: false,
   productionCdnUntouched: true,
+  source: commit,
   commit,
   shortCommit: commit.slice(0, 12),
   ref: process.env.GITHUB_REF || "",
