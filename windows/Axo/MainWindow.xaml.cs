@@ -233,6 +233,8 @@ public partial class MainWindow : Window
 
     async Task LoadMessagesAsync(string id)
     {
+        // Pi's transcript is authoritative and already contains every message and tool result.
+        if (selectedAgent == "pi") return;
         while (selected == id && !closed)
         {
             var result = await daemon.CallAsync("axo.session.messages", new { sessionId = id, after = messageCursor });

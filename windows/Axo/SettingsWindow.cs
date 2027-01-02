@@ -78,6 +78,13 @@ public sealed class SettingsWindow : Window
             var folder = Path.Combine(AppContext.BaseDirectory, "AxoPi");
             if (Directory.Exists(folder)) Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
         };
+        var openPiData = new Button { Content = "Open Pi data folder", HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 8, 0, 0) };
+        openPiData.Click += (_, _) =>
+        {
+            var folder = Environment.GetEnvironmentVariable("PI_CODING_AGENT_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pi", "agent");
+            Directory.CreateDirectory(folder);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
+        };
         async Task RefreshHarnesses()
         {
             refreshHarnesses.IsEnabled = false;
@@ -102,7 +109,7 @@ public sealed class SettingsWindow : Window
             finally { refreshHarnesses.IsEnabled = true; }
         }
         refreshHarnesses.Click += async (_, _) => await RefreshHarnesses();
-        harnesses.Children.Add(refreshHarnesses); harnesses.Children.Add(harnessList); harnesses.Children.Add(harnessStatus); harnesses.Children.Add(openPi);
+        harnesses.Children.Add(refreshHarnesses); harnesses.Children.Add(harnessList); harnesses.Children.Add(harnessStatus); harnesses.Children.Add(openPi); harnesses.Children.Add(openPiData);
 
         var hostPanel = new StackPanel();
         var hostInfo = new TextBlock { TextWrapping = TextWrapping.Wrap };
