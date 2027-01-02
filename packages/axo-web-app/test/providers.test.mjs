@@ -712,6 +712,9 @@ test("Provider account model policy editor saves allowlist/denylist and clears t
     await addKey(page, "Policy", "fake-policy-key");
     const row = accountGroup(page, "Policy");
     await row.getByRole("button", { name: /Model policy/ }).click();
+    await row.getByLabel("Allowed models (optional allowlist)").fill("bad pattern");
+    assert.equal(await row.getByRole("button", { name: "Save model policy", exact: true }).isEnabled(), false);
+    await row.getByText(/without spaces/).waitFor();
     await row.getByLabel("Allowed models (optional allowlist)").fill("gpt-5.*\ngpt-4o");
     await row.getByLabel("Forbidden models (denylist)").fill("gpt-5.4, gpt-5.4");
     await row.getByRole("button", { name: "Save model policy", exact: true }).click();

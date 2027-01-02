@@ -1021,6 +1021,15 @@ test("provider model policies filter catalogs, reject direct requests, constrain
     ]);
     assert.deepEqual(await modelIds("inference/providers/anthropic/v1/models"), anthropicModels);
 
+    // No auto route configured yet: 503 no_routes_configured, distinct from policy blocking.
+    const unconfiguredAuto = await fetch(new URL("inference/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "axo-auto/automodel", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(unconfiguredAuto.status, 503);
+    assert.equal((await unconfiguredAuto.json() as { error: { code: string } }).error.code, "no_routes_configured");
+
     // Allowlist + denylist on anthropic: deny wins on claude-opus-4-6, allowlist keeps only claude-sonnet-4-6.
     await connectProvider(h, account.headers, {
       op: "setModelPolicy",
@@ -1173,6 +1182,66 @@ test("provider model policies filter catalogs, reject direct requests, constrain
       ...openaiModels.map((id) => `openai/${id}`),
     ]);
     assert.deepEqual(await modelIds("inference/providers/anthropic/v1/models"), anthropicModels);
+  } finally {
+    await h.close();
+  }
+});
+
+test("multi-account pinned provider policy disambiguates allowed account and rejects when all accounts forbid the model", async () => {
+  const authSeen: Array<string | null> = [];
+  const h = await harness({
+    outbound: async (request) => {
+      const url = new URL(request.url);
+      if (url.hostname === "api.openai.com" && url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "gpt-5.4" }, { id: "gpt-4o" }] });
+      }
+      if (url.hostname === "api.openai.com" && url.pathname === "/v1/responses") {
+        authSeen.push(request.headers.get("Authorization"));
+        return sseResponse([
+          { event: "response.output_item.added", data: { type: "response.output_item.added", output_index: 0, item: { type: "message", content: [] } } },
+          { event: "response.output_text.delta", data: { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "ok" } },
+          { event: "response.completed", data: { type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 1 } } } },
+        ]);
+      }
+      return undefined;
+    },
+  });
+  try {
+    const account = await signIn(h, "multi-account-policy");
+    await connectProvider(h, account.headers, { op: "connectApiKey", provider: "openai", apiKey: "sk-openai-1" });
+    const snap = await connectProvider(h, account.headers, { op: "connectApiKey", provider: "openai", apiKey: "sk-openai-2" });
+    const accounts = (snap.providers as Array<{ id: string; accounts: Array<{ accountId: string }> }>).find((p) => p.id === "openai")!.accounts;
+    assert.equal(accounts.length, 2);
+    const [firstAccountId, secondAccountId] = [accounts[0]!.accountId, accounts[1]!.accountId];
+    const token = await createToken(h, account.headers, "Multi Account Policy");
+    const auth = { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" };
+
+    await connectProvider(h, account.headers, { op: "setModelPolicy", provider: "openai", accountId: firstAccountId, allowed: [], forbidden: ["gpt-5.4"] });
+
+    // Pinned provider without accountId selects the single account whose policy allows gpt-5.4.
+    const allowedRes = await fetch(new URL("inference/providers/openai/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "gpt-5.4", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(allowedRes.status, 200);
+    assert.deepEqual(authSeen, ["Bearer sk-openai-2"]);
+
+    // Once both accounts forbid gpt-5.4, pinned direct request is rejected before upstream.
+    await connectProvider(h, account.headers, { op: "setModelPolicy", provider: "openai", accountId: secondAccountId, allowed: [], forbidden: ["gpt-5.4"] });
+    const rejected = await fetch(new URL("inference/providers/openai/v1/chat/completions", h.url), {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ model: "gpt-5.4", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rejected.status, 403);
+    assert.equal((await rejected.json() as { error: { code: string } }).error.code, "model_not_allowed");
+    assert.deepEqual(authSeen, ["Bearer sk-openai-2"]);
+
+    const modelsRes = await fetch(new URL("inference/providers/openai/v1/models", h.url), { headers: { Authorization: `Bearer ${token.token}` } });
+    assert.equal(modelsRes.status, 200);
+    const ids = ((await modelsRes.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id);
+    assert.deepEqual(ids, ["gpt-4o"]);
   } finally {
     await h.close();
   }

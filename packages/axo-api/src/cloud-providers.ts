@@ -48,6 +48,13 @@ export const cloudModelPolicySchema = z
   .strict();
 export type CloudModelPolicy = z.infer<typeof cloudModelPolicySchema>;
 
+const cloudModelPolicyInputSchema = z
+  .object({
+    allowed: cloudModelPatternListInputSchema.optional(),
+    forbidden: cloudModelPatternListInputSchema.optional(),
+  })
+  .strict();
+
 export const EMPTY_CLOUD_MODEL_POLICY: Readonly<CloudModelPolicy> = Object.freeze({ allowed: [], forbidden: [] });
 
 /** Trim, drop invalid/empty entries, preserve order and deduplicate; cap each list. */
@@ -78,13 +85,20 @@ export function cloudModelPatternMatches(pattern: string, modelId: string): bool
   let regex = modelGlobCache.get(pattern);
   if (!regex) {
     let source = "^";
+    let lastStar = false;
     for (const char of pattern) {
-      if (char === "*") source += ".*";
-      else if (char === "?") source += ".";
+      if (char === "*") {
+        if (!lastStar) source += ".*";
+        lastStar = true;
+        continue;
+      }
+      lastStar = false;
+      if (char === "?") source += ".";
       else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
     source += "$";
     regex = new RegExp(source);
+    if (modelGlobCache.size >= 1024) modelGlobCache.clear();
     modelGlobCache.set(pattern, regex);
   }
   return regex.test(modelId);
@@ -212,7 +226,7 @@ export const cloudProviderRequestSchema = z.discriminatedUnion("op", [
     forbidden: cloudModelPatternListInputSchema.optional(),
     allowedModels: cloudModelPatternListInputSchema.optional(),
     forbiddenModels: cloudModelPatternListInputSchema.optional(),
-    modelPolicy: cloudModelPolicySchema.optional(),
+    modelPolicy: cloudModelPolicyInputSchema.optional(),
   }).strict(),
   z.object({ op: z.literal("setAccountDefault"), provider: cloudProviderIdSchema, accountId: z.uuid(), model: cloudModelIdSchema.nullable(), thinking: cloudThinkingSchema.optional() }).strict(),
   z.object({ op: z.literal("setDefaultSelection"), defaultSelection: cloudDefaultSelectionSchema.nullable() }).strict(),

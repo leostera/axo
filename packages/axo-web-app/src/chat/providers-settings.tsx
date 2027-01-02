@@ -662,20 +662,25 @@ function validTarget(snapshot: CloudProvidersSnapshot, target: CloudProviderTarg
 function TargetFields({ snapshot, value, onChange, disabled }: { snapshot: CloudProvidersSnapshot; value: CloudProviderTarget | null; onChange: (value: CloudProviderTarget) => void; disabled: boolean }) {
   const accounts = snapshot.providers.flatMap(provider => provider.accounts.filter(account => account.connected).map(account => ({ provider, account })));
   const selected = accounts.find(item => item.provider.id === value?.provider && item.account.accountId === value.accountId);
+  const allowedModels = selected ? selected.account.models.filter(item => cloudModelPolicyAllows(selected.account.modelPolicy, item.id)) : [];
   const accountKey = value ? `${value.provider}:${value.accountId}` : "";
   return (
     <div className="provider-form provider-target">
       <label>Account
         <select aria-label="Account" value={accountKey} disabled={disabled} onChange={event => {
           const item = accounts.find(item => `${item.provider.id}:${item.account.accountId}` === event.target.value);
-          if (item) onChange({ provider: item.provider.id, accountId: item.account.accountId, model: item.account.defaultModel?.model ?? item.account.models[0]?.id ?? "", ...(item.account.defaultModel?.thinking ? { thinking: item.account.defaultModel.thinking } : {}) });
+          if (item) {
+            const models = item.account.models.filter(model => cloudModelPolicyAllows(item.account.modelPolicy, model.id));
+            const preferred = item.account.defaultModel && cloudModelPolicyAllows(item.account.modelPolicy, item.account.defaultModel.model) ? item.account.defaultModel : null;
+            onChange({ provider: item.provider.id, accountId: item.account.accountId, model: preferred?.model ?? models[0]?.id ?? "", ...(preferred?.thinking ? { thinking: preferred.thinking } : {}) });
+          }
         }}>
           <option value="" disabled>Choose account</option>
           {value && !selected ? <option value={accountKey} disabled>Account unavailable</option> : null}
           {accounts.map(({ provider, account }) => <option key={account.accountId} value={`${provider.id}:${account.accountId}`}>{provider.label} · {account.label}</option>)}
         </select>
       </label>
-      <ModelFields key={accountKey} models={selected?.account.models ?? []} model={value?.model ?? ""} thinking={value?.thinking ?? ""} disabled={disabled || !selected} onModel={model => { if (value) onChange({ ...value, model }); }} onThinking={thinking => {
+      <ModelFields key={accountKey} models={allowedModels} model={value?.model ?? ""} thinking={value?.thinking ?? ""} disabled={disabled || !selected} onModel={model => { if (value) onChange({ ...value, model }); }} onThinking={thinking => {
         if (value) { const { thinking: _, ...target } = value; onChange({ ...target, ...(thinking ? { thinking: thinking as CloudProviderTarget["thinking"] } : {}) }); }
       }} />
     </div>

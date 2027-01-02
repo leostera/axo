@@ -1,5 +1,5 @@
 import {
-  cloudProviderLoginSchema, cloudProviderPollSchema, cloudProvidersSnapshotSchema, defaultCloudModelSchema, cloudProviderTargetSchema,
+  cloudModelPolicyAllows, cloudProviderLoginSchema, cloudProviderPollSchema, cloudProvidersSnapshotSchema, defaultCloudModelSchema, cloudProviderTargetSchema,
   type CloudProviderId, type CloudProviderRequest, type CloudProvidersSnapshot, type DefaultCloudModel, type CloudProviderTarget, type PiModel,
 } from "@axo/protocol";
 
@@ -62,7 +62,8 @@ export function cloudDefault(snapshot: CloudProvidersSnapshot, provider: string,
 
 /** Account identity is mandatory: two credentials for one provider must never collapse. */
 export function cloudTarget(snapshot: CloudProvidersSnapshot, provider: string, accountId: string, model: string, thinking: string): CloudProviderTarget | null {
-  if (!snapshot.providers.some(item => item.id === provider && item.accounts.some(account => account.accountId === accountId && account.connected))) return null;
+  const account = snapshot.providers.find(item => item.id === provider)?.accounts.find(account => account.accountId === accountId && account.connected);
+  if (!account || !cloudModelPolicyAllows(account.modelPolicy, model.trim())) return null;
   const parsed = cloudProviderTargetSchema.safeParse({ provider, accountId, model: model.trim(), ...(thinking ? { thinking } : {}) });
   return parsed.success ? parsed.data : null;
 }
