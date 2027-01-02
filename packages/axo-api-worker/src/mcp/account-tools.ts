@@ -1079,8 +1079,13 @@ async function handleFleetAgentsList(
         return jsonRpcResult(rpcId, managedAgentsErrorResult(self.code, self.message, "never"));
       }
       addRef(self.ref);
-      const sups = await manager.supervisionsList({ involving: self.ref });
-      for (const sup of sups) {
+      const [asSupervisor, asWorker] = await Promise.all([
+        manager.supervisionsList({ supervisor: self.ref }),
+        manager.supervisionsList({ worker: self.ref }),
+      ]);
+      const byId = new Map(asSupervisor.map((sup) => [sup.id, sup]));
+      for (const sup of asWorker) byId.set(sup.id, sup);
+      for (const sup of byId.values()) {
         addRef(sup.supervisor);
         addRef(sup.worker);
       }
@@ -1758,8 +1763,13 @@ async function handleFleetTargetedAgentTool(
     const manager = exports.AxoAccountManager?.getByName(accountId);
     if (manager?.supervisionsList) {
       try {
-        const sups = await manager.supervisionsList({ involving: ref });
-        const wireSupervisions = sups.map(
+        const [asSupervisor, asWorker] = await Promise.all([
+          manager.supervisionsList({ supervisor: ref }),
+          manager.supervisionsList({ worker: ref }),
+        ]);
+        const byId = new Map(asSupervisor.map((sup) => [sup.id, sup]));
+        for (const sup of asWorker) byId.set(sup.id, sup);
+        const wireSupervisions = [...byId.values()].map(
           (sup) => formatWireSupervision(supervisionCtx, sup) as unknown as Record<string, unknown>,
         );
         response = await enrichAgentGetResponse(response, wireSupervisions);

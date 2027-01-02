@@ -17,6 +17,9 @@ import {
   type StoredSupervision,
   type SupervisionDelivery,
   type SupervisionEvent,
+  type SupervisionListFilter,
+  type SupervisionRemoveInput,
+  type SupervisionRemoveOutcome,
 } from "../supervision-store";
 
 export const SUPERVISION_TOOL_NAMES = new Set([
@@ -326,6 +329,97 @@ function afterSupervisionCursor(sup: StoredSupervision, cursor: { createdAt: str
   return sup.createdAt > cursor.createdAt || (sup.createdAt === cursor.createdAt && sup.id > cursor.id);
 }
 
+type SupervisionDirectory = {
+  supervisionsList(filter?: SupervisionListFilter): Promise<StoredSupervision[]>;
+  supervisionsRemove(input: SupervisionRemoveInput): Promise<{
+    removed: boolean;
+    supervisionId?: string;
+    supervisionIds?: string[];
+    removedCount?: number;
+  }>;
+};
+
+function sortSupervisions(list: StoredSupervision[]): StoredSupervision[] {
+  return list.slice().sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+/**
+ * Works with older AccountManager DO code that predates the `involving` filter by
+ * querying the two indexed sides separately and deduplicating.
+ */
+async function listSupervisions(
+  directory: SupervisionDirectory,
+  filter: SupervisionListFilter,
+): Promise<StoredSupervision[]> {
+  if (!filter.involving) return directory.supervisionsList(filter);
+  const [asSupervisor, asWorker] = await Promise.all([
+    directory.supervisionsList({ supervisor: filter.involving }),
+    directory.supervisionsList({ worker: filter.involving }),
+  ]);
+  const byId = new Map<string, StoredSupervision>();
+  for (const sup of [...asSupervisor, ...asWorker]) byId.set(sup.id, sup);
+  return sortSupervisions([...byId.values()]);
+}
+
+function normalizeRemove(res: {
+  removed: boolean;
+  supervisionId?: string;
+  supervisionIds?: string[];
+  removedCount?: number;
+}): SupervisionRemoveOutcome {
+  const supervisionIds = res.supervisionIds ?? (res.supervisionId ? [res.supervisionId] : []);
+  return {
+    removed: res.removed,
+    ...(res.supervisionId ? { supervisionId: res.supervisionId } : {}),
+    supervisionIds,
+    removedCount: res.removedCount ?? (res.removed ? supervisionIds.length : 0),
+  };
+}
+
+/**
+ * Uses indexed lookups and single-id deletes for one-sided/involving removals so it
+ * works even while an older AccountManager DO instance is still live during rollout.
+ */
+async function removeSupervisions(
+  directory: SupervisionDirectory,
+  input: SupervisionRemoveInput,
+): Promise<SupervisionRemoveOutcome> {
+  if (input.supervisionId) {
+    if (input.involving) {
+      const matches = await listSupervisions(directory, { involving: input.involving });
+      if (!matches.some((sup) => sup.id === input.supervisionId)) {
+        return { removed: false, supervisionIds: [], removedCount: 0 };
+      }
+    }
+    return normalizeRemove(await directory.supervisionsRemove({
+      supervisionId: input.supervisionId,
+      ...(input.supervisor ? { supervisor: input.supervisor } : {}),
+      ...(input.worker ? { worker: input.worker } : {}),
+    }));
+  }
+  if (input.supervisor && input.worker) {
+    return normalizeRemove(await directory.supervisionsRemove({
+      supervisor: input.supervisor,
+      worker: input.worker,
+    }));
+  }
+  const targets = await listSupervisions(directory, input);
+  const supervisionIds: string[] = [];
+  for (const sup of targets) {
+    const res = await directory.supervisionsRemove({ supervisionId: sup.id });
+    if (res.removed) supervisionIds.push(res.supervisionId ?? sup.id);
+  }
+  return {
+    removed: supervisionIds.length > 0,
+    ...(supervisionIds.length === 1 ? { supervisionId: supervisionIds[0] } : {}),
+    supervisionIds,
+    removedCount: supervisionIds.length,
+  };
+}
+
 async function verifyAgentExists(
   ctx: FleetSupervisionContext,
   ref: AgentRef,
@@ -510,18 +604,16 @@ export async function handleFleetSupervisionToolCall(
         }
       }
 
-      const res = await manager.supervisionsRemove({
+      const res = await removeSupervisions(manager as SupervisionDirectory, {
         ...(supervisionId ? { supervisionId } : {}),
         ...(supervisor ? { supervisor } : {}),
         ...(worker ? { worker } : {}),
         ...(involving ? { involving } : {}),
       });
-      const supervisionIds = res.supervisionIds ?? (res.supervisionId ? [res.supervisionId] : []);
-      const removedCount = res.removedCount ?? (res.removed ? supervisionIds.length : 0);
       return okResult({
         removed: res.removed,
-        removedCount,
-        supervisionIds,
+        removedCount: res.removedCount,
+        supervisionIds: res.supervisionIds,
         ...(res.supervisionId ? { supervisionId: res.supervisionId } : {}),
       });
     }
@@ -575,7 +667,7 @@ export async function handleFleetSupervisionToolCall(
           worker = parsed.ref;
         }
       }
-      const list = await manager.supervisionsList({
+      const list = await listSupervisions(manager as SupervisionDirectory, {
         ...(supervisor ? { supervisor } : {}),
         ...(worker ? { worker } : {}),
         ...(involving ? { involving } : {}),

@@ -874,9 +874,10 @@ test("cloud caller identity binds self defaults for agents_*, supervision, and t
   const tools = await createCloudTools(f.options);
   const selfId = `studio:${SESSION}`;
 
+  const selfRef = { hostId: HOST, sessionId: SESSION };
   assert.equal(data(await tools.call("agents_get", { mine: true })).agent.id, selfId);
   assert.deepEqual(f.calls.at(-1), { name: "agents_get", args: { agentId: SESSION }, access: "all" });
-  assert.deepEqual(supervisionFilters.at(-1), { involving: { hostId: HOST, sessionId: SESSION } });
+  assert.deepEqual(supervisionFilters.slice(-2), [{ supervisor: selfRef }, { worker: selfRef }]);
   assert.equal(data(await tools.call("agents_get", { agentId: "self" })).agent.id, selfId);
 
   assert.equal(data(await tools.call("agents_cancel", {})).stopped, true);
@@ -887,12 +888,26 @@ test("cloud caller identity binds self defaults for agents_*, supervision, and t
   assert.deepEqual(f.calls.at(-1), { name: "agents_delete", args: { agentId: SESSION, mode: "archive" }, access: "all" });
 
   assert.deepEqual(data(await tools.call("agents_supervisions", { mine: true })).supervisions, []);
-  assert.deepEqual(supervisionFilters.at(-1), { involving: { hostId: HOST, sessionId: SESSION } });
-  assert.deepEqual(data(await tools.call("agents_unsupervise", { mine: true })).removedCount, 1);
-  assert.deepEqual(supervisionRemoves.at(-1), { worker: { hostId: HOST, sessionId: SESSION } });
+  assert.deepEqual(supervisionFilters.slice(-2), [{ supervisor: selfRef }, { worker: selfRef }]);
+
+  // Simulate an older AccountManager DO that only knows supervisor/worker filters and
+  // single-id removal: one-sided removal must still find and remove the link by id.
+  (f.manager as any).supervisionsList = async (filter: any) => {
+    supervisionFilters.push(filter);
+    if (filter?.worker) {
+      return [{
+        id: "sup_1", supervisor: { hostId: HOST, sessionId: "other" }, worker: selfRef,
+        on: ["completed"], delivery: "followUp", once: false,
+        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+      }];
+    }
+    return [];
+  };
+  assert.equal(data(await tools.call("agents_unsupervise", { mine: true })).removedCount, 1);
+  assert.deepEqual(supervisionRemoves.at(-1), { supervisionId: "sup_1" });
 
   assert.equal(data(await tools.call("agents_list", { mine: true })).agents[0].id, selfId);
-  assert.deepEqual(supervisionFilters.at(-1), { involving: { hostId: HOST, sessionId: SESSION } });
+  assert.deepEqual(supervisionFilters.slice(-2), [{ supervisor: selfRef }, { worker: selfRef }]);
 
   assert.equal(data(await tools.call("timers_list", { mine: true })).timers[0].id, "studio:timer1");
   assert.equal(f.calls.at(-1)?.name, "timers_list");
