@@ -85,6 +85,9 @@ jobs:
       - name: Rust server tests (serialized)
         run: cargo test -p axo-server -- --test-threads=1 --skip scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers --skip scenarios::prompts::stopping_axod_ends_a_blocked_input_writer
       - name: Rust sudo tests
+        env:
+          AXO_TEST_SUDO: ${{ github.workspace }}/target/debug/fake_sudo
+          AXO_TEST_ASKPASS: ${{ github.workspace }}/target/debug/axo-askpass
         run: cargo test -p axo-sudo
 
   gates-js:

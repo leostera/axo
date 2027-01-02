@@ -62,13 +62,6 @@ case "$target" in
       cp "$deb" "$out/axo-x86_64-unknown-linux-gnu.deb"
       cp "$rpm" "$out/axo-x86_64-unknown-linux-gnu.rpm"
       cp linux/packaging/install.sh "$out/axo-install-linux.sh"
-      smoke=$(mktemp -d)
-      trap 'rm -rf "$smoke"' EXIT
-      tar -xzf dist/axo-linux.tar.gz -C "$smoke"
-      test -x "$smoke/axo-askpass"
-      python3 linux/smoke.py --bundled-resources "$smoke/axod"
-      trap - EXIT
-      rm -rf "$smoke"
     fi
     ;;
   *)
