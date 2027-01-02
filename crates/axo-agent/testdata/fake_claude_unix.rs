@@ -1,15 +1,15 @@
-//! A stand-in for Claude Code 2.1.327's TUI in tests: `--version`, and the interactive TUI
-//! (`--session-id ID | --resume ID`, `--settings`, `--mcp-config`, `--append-system-prompt`).
-//! It posts its hooks to the HTTP URL in `--settings`, reads its terminal raw, and takes a
-//! bracketed paste followed by Enter as a prompt: `UserPromptSubmit`, a transcript in Claude's
-//! format under `$CLAUDE_CONFIG_DIR/projects` (or `$HOME/.claude/projects`), then `Stop` with `echo: <text>`, and only then (as Claude does) the reply in the transcript. The prompt `hang`
-//! runs until Escape, which (as Claude does) posts no hook.
-//!
-//! In a folder its `.claude.json` (in `$CLAUDE_CONFIG_DIR`, or the home) does not trust, as
-//! Claude does, it first asks whether to trust it, with "No, exit" chosen, and runs no hook
-//! until answered: Down then Enter trusts the folder (and records it), Enter alone exits.
-//!
-//! It logs to `$AXO_FAKE_CLAUDE_LOG`, or `fake-claude.log` in its working directory.
+// A stand-in for Claude Code 2.1.327's TUI in tests: `--version`, and the interactive TUI
+// (`--session-id ID | --resume ID`, `--settings`, `--mcp-config`, `--append-system-prompt`).
+// It posts its hooks to the HTTP URL in `--settings`, reads its terminal raw, and takes a
+// bracketed paste followed by Enter as a prompt: `UserPromptSubmit`, a transcript in Claude's
+// format under `$CLAUDE_CONFIG_DIR/projects` (or `$HOME/.claude/projects`), then `Stop` with `echo: <text>`, and only then (as Claude does) the reply in the transcript. The prompt `hang`
+// runs until Escape, which (as Claude does) posts no hook.
+//
+// In a folder its `.claude.json` (in `$CLAUDE_CONFIG_DIR`, or the home) does not trust, as
+// Claude does, it first asks whether to trust it, with "No, exit" chosen, and runs no hook
+// until answered: Down then Enter trusts the folder (and records it), Enter alone exits.
+//
+// It logs to `$AXO_FAKE_CLAUDE_LOG`, or `fake-claude.log` in its working directory.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
