@@ -2,6 +2,11 @@
 
 What changed in each published version of Axo. Every publish raises the minor version; the build numbers are the Mac app's and axod's.
 
+## Unreleased
+
+- Windows: bring back the desktop app, with a tray companion and Settings, and include it in the per-user installer. The installer starts `axod` and the tray app at logon.
+- Windows: run Pi Sessions with a bundled Pi, without a separate install. Codex remains optional. Choosing a Pi model, Claude Code and OpenCode Sessions, the `axo` CLI, code signing and automatic updates are not available on Windows yet.
+
 ## 0.134 (Mac app build 403, axod 146, phone build 110 unchanged)
 
 - Retry Axo Cloud `429`/`503` responses with backoff in the bundled `pi-axo` extension, so long model turns and Cloud rate-limit bursts recover instead of ending the Session.

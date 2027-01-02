@@ -1,6 +1,6 @@
 # Windows parity worklist
 
-Windows is an additional **headless Axo host** driven by Codex CLI, not a replacement for macOS or Linux. Existing platform functionality, public contracts, data, security boundaries and release paths must remain supported. A Windows-only test pass is not a cross-platform release gate. The Windows WPF desktop client was removed; there is no Windows desktop UI or portable `axo` CLI yet.
+Windows is an additional Axo host with a WPF desktop app, tray companion, bundled Pi and optional Codex CLI, not a replacement for macOS or Linux. Existing platform functionality, public contracts, data, security boundaries and release paths must remain supported. A Windows-only test pass is not a cross-platform release gate. There is no portable Windows `axo` CLI yet.
 
 Compare against the macOS implementation in main. The scope includes the daemon, agent adapters, host capabilities and interoperability with existing iPhone/iPad/Watch/web clients. Keep the [Linux worklist](../linux/PARITY.md) independent.
 
@@ -28,20 +28,21 @@ Historical RFDs can describe proposals rather than shipped features. Do not revi
 Windows reference: [backend](../crates/axo-server/src/windows.rs),
 [agents](../crates/axo-server/src/windows/agents.rs),
 [Codex controls](../crates/axo-server/src/windows/controls.rs),
+[Pi sessions](../crates/axo-server/src/windows/pi.rs),
 [conversation storage](../crates/axo-store/src/coding.rs).
 
 | ID | macOS capability | Windows | Remaining work | Priority |
 | --- | --- | --- | --- | --- |
-| S01 | Pi, Codex, Claude Code and OpenCode adapters | Partial: Codex only (0.168+) | Port the other adapters with their actual capabilities, transports, lifecycle and caller identity. Never silently substitute Codex. | P1 |
+| S01 | Pi, Codex, Claude Code and OpenCode adapters | Partial: bundled Pi over stdio RPC and Codex (0.168+); Claude Code and OpenCode are detected but refused | Port the Claude Code and OpenCode adapters with their actual capabilities, transports, lifecycle and caller identity. Never silently substitute Codex. | P1 |
 | S02 | Shared Session actors, agent interface and AXP operations | Partial: separate stdio/JSON-RPC backend with named-pipe polling | Bring Windows onto the common Session/agent contracts through Windows process/PTY/IPC adapters; eliminate semantic drift without replacing Unix implementations. | P0 |
 | S03 | Folder-based create, name, rename, archive and restore | Present, with API differences | Conform catalog/reopen/result semantics to the shared contract; Windows polling methods are not a drop-in AXP stream. | P1 |
-| S04 | Agent TUI inside the terminal workbench | Missing (headless host; Codex chat is via clients) | Decide whether a native agent pane is needed; do not claim client rendering is a local TUI. | P2 |
-| S05 | Model/reasoning selection, steering, follow-up queue, interrupt and stop | Present for Codex | Publish effective model/effort on Session listings and updates consistently with shared contract. | P1 |
+| S04 | Agent TUI inside the terminal workbench | Missing: the desktop app renders chat; it is not an agent TUI | Decide whether a native agent pane is needed; do not claim client rendering is a local TUI. | P2 |
+| S05 | Model/reasoning selection, steering, follow-up queue, interrupt and stop | Present for Codex. Partial for Pi: steer, follow-up and interrupt are implemented; the model list is empty, a saved model/effort is not applied, and the queue cannot be listed or cancelled | Apply Pi model/effort and expose its queue. Publish effective model/effort on Session listings and updates consistently with shared contract. | P1 |
 | S06 | Agent runtime command/slash-command discovery | Missing equivalent catalog | Expose supported commands; an empty placeholder is not command parity. | P1 |
-| S07 | Durable conversation identity and reconnect | Present for Codex | Retain the same conversation on every adapter's recovery path; expand failure/recovery coverage. | P1 |
-| S08 | Canonical transcript/history pipeline and ATXF integration | Present for Codex: shared ATXF native activity and relay projection | Extend to other agent adapters; preserve tool/reasoning history, prompt receipts and reply timestamps across replay, source moves and restart. Only provider-exposed reasoning is displayable. | P1 |
+| S07 | Durable conversation identity and reconnect | Present for Codex; Pi reopens the same transcript file, with limited recovery coverage | Retain the same conversation on every adapter's recovery path; expand failure/recovery coverage. | P1 |
+| S08 | Canonical transcript/history pipeline and ATXF integration | Present for Codex: shared ATXF native activity and relay projection. Pi's own `pi/3` transcript is read directly | Extend to other agent adapters; preserve tool/reasoning history, prompt receipts and reply timestamps across replay, source moves and restart. Only provider-exposed reasoning is displayable. | P1 |
 | S09 | Cloud-backed archived history, eviction and restoration | Partial: uploads; local projections retained | Restore cloud-only archives and implement safe retention/eviction without losing the authoritative agent conversation. | P1 |
-| S10 | Idle Pi limits, dormant panes and foreground-only wake | Missing | Port idle/dormant lifecycle, wake admission and pin exemptions when Pi is supported. | P2 |
+| S10 | Idle Pi limits, dormant panes and foreground-only wake | Missing | Port idle/dormant lifecycle, wake admission and pin exemptions for bundled Pi. | P2 |
 | S11 | Session brief/capability discovery | Missing shared brief | Expose the actual reachable Windows capabilities and actionable unsupported/offline states. | P1 |
 
 ### Terminals and workbench
@@ -65,13 +66,13 @@ Windows reference: [relay adapters](../crates/axo-server/src/windows/relay/adapt
 
 | ID | macOS capability | Windows | Remaining work | Priority |
 | --- | --- | --- | --- | --- |
-| R01 | Short-code host linking, reconnect and account-authorized answers | Present: `axo.relay.link/status/connect` over the pipe | Keep local operation account-independent and preserve human-versus-machine admission under RFD0079. | P0 |
+| R01 | Short-code host linking, reconnect and account-authorized answers | Present: `axo.relay.link/status/connect` over the pipe, desktop Settings and the installer | Keep local operation account-independent and preserve human-versus-machine admission under RFD0079. | P0 |
 | R02 | Unlink/disconnect account lifecycle | Missing Windows local unlink method/UI | Port shared unlink and retired-credential cleanup, including uncertain network outcomes and restart. | P1 |
 | R03 | Browse account hosts/Sessions and open remote panes | Missing Windows peer UI/operations | Add peer catalog/following, remote panes, host labels and local-view versus remote-Session close distinctions. | P1 |
 | R04 | Incoming account Session/prompt/terminal/model commands | Partial: Windows/Codex subset | Exercise every advertised remote operation against real existing clients, including capability-specific refusals and stale generations. | P1 |
 | R05 | Full Axo MCP/SDK tool surface | Missing local MCP bridge (local stdio `axod mcp` was retired) | Use account-wide `https://axo.leostera.dev/mcp` or add caller-scoped local operations through shared contracts; keep caller scope intact. | P1 |
 | R06 | Apps discovery, tool search, account selection, cloud codemode and remote MCP connections | Missing Windows daemon extension | Reuse the shared apps/mcpfs routes and run limits; do not bake provider-specific catalogs into Windows code. | P1 |
-| R07 | Cross-Session prompts and runtime timers | Missing tool surface | Add bounded timers and caller-scoped messaging/list/cancel semantics without automatic uncertain-write replay. | P1 |
+| R07 | Cross-Session prompts and runtime timers | Missing tool surface; agent-to-agent prompts to Pi are refused | Add bounded timers and caller-scoped messaging/list/cancel semantics without automatic uncertain-write replay. | P1 |
 | R08 | Bounded account host shell execution (`axo.apps.bash`) | Missing: Windows route refuses it | Design the Windows shell equivalent with deadline, cancellation, process-tree cleanup and bounded output. A terminal pane or Codex shell tool is not this API. | P1 |
 | R09 | Asset save/webviews and redacted conversation sharing | Partial: prompt attachments and captured-image relay uploads | Add agent-created assets/webview publication and explicit redacted sharing, with account/hash/size/path checks. | P2 |
 | R10 | Portable local inference operations and model lifecycle | Not applicable: local inference is retired across Axo; hosts use Axo Cloud `/inference/v1/*` | Do not reintroduce host-side model runtimes just for Windows parity. | P2 |
@@ -100,14 +101,14 @@ Windows reference: [pipe security](../crates/axo-server/src/windows/security.rs)
 
 ### Client experience and lifecycle
 
-The WPF desktop client was removed. Existing web/iPhone/iPad clients and account-wide MCP are the client surface for a Windows host; there is no Windows desktop UI to port.
+Windows reference: [desktop app](Axo), [installer](installer). Existing web/iPhone/iPad clients and account-wide MCP also work with a Windows host.
 
 | ID | macOS capability | Windows | Remaining work | Priority |
 | --- | --- | --- | --- | --- |
-| D01 | Native sidebar/terminal workbench, palette and shortcuts | Removed with WPF UI | Do not revive a Windows-specific client; improve existing web/iPhone/iPad clients instead. | P3 |
-| D02 | OS notifications, request actions and settlement/retraction | Missing Windows host notifications | Implement through existing client/account request surfaces without adding a local UI. | P2 |
-| D03 | Managed single daemon, login/startup registration and recovery | Partial: headless daemon is started manually; no managed lifecycle | Add opt-in Windows lifecycle ownership, singleton/version coordination and restart recovery without losing running work. | P1 |
-| D04 | Immutable releases, publisher trust and safe handover/downgrade refusal | Partial: packaged `axod.exe` is unsigned and has no installed updater | Add Authenticode/trust and deliberate update/downgrade/data-preservation gates. Hash integrity is not publisher identity. | P1 |
+| D01 | Native sidebar/terminal workbench, palette and shortcuts | Partial: WPF Sessions, chat, attachments, approvals, nested ConPTY terminals, tray and Settings | Compare palette, shortcuts and navigation with the Mac app; add automated UI coverage. | P2 |
+| D02 | OS notifications, request actions and settlement/retraction | Partial: tray icon and in-app requests; no OS notifications | Add Windows notifications with request settlement and retraction. | P2 |
+| D03 | Managed single daemon, login/startup registration and recovery | Partial: the installer registers per-user logon tasks for `axod` (restart on failure) and the tray app | Add version coordination and updates that do not lose running work; an upgrade stops the daemon. | P1 |
+| D04 | Immutable releases, publisher trust and safe handover/downgrade refusal | Partial: per-user installer with in-place upgrade and uninstall that keep server data; unsigned, no downgrade refusal | Add Authenticode/trust and deliberate update/downgrade/data-preservation gates. Hash integrity is not publisher identity. | P1 |
 | D05 | Published-release discovery and automatic update flow | Missing equivalent feed/check/download flow | Implement identity-pinned downloads, archive checks, progress, consent and restart policy; do not replace a running release in place. | P2 |
 | D06 | User CLI installation and stable command routing | Missing: Windows `axo` CLI port pending | Port `axo-client`/`axo-cli` off Unix sockets and PTYs or provide an explicit Windows launcher; do not advertise unimplemented commands. | P2 |
 | D07 | Real-device display scaling, touch, IME and accessibility acceptance | Unverified beyond fixture coverage | Add real-device, display-scaling and assistive-technology acceptance, separately from RDP/headless fixture lanes. | P1 |

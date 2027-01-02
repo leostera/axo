@@ -5,7 +5,7 @@ using System.Windows.Threading;
 
 namespace Axo;
 
-/// <summary>Original Axo Rive artboards sampled by tools/generate-mascot.mjs.
+/// <summary>Original Axo Rive artboards sampled by the former tools/generate-mascot.mjs.
 /// Frame atlases keep release builds independent of a browser or Rive installation.</summary>
 public sealed class Mascot : Image
 {
