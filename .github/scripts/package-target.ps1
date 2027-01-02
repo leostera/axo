@@ -47,12 +47,20 @@ $packageFiles = @(Get-ChildItem -LiteralPath $packageRoot -File -Recurse |
             sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         }
     })
+if ($Test) {
+    # Windows-compilable crates only: axod's Unix test harness and the axo CLI do not
+    # build here yet.
+    & $cargo build -p axo-agent --bin fake_codex
+    if ($LASTEXITCODE -ne 0) { throw 'Building fake_codex failed.' }
+    & $cargo test -p atxf -p axo-protocol -p axo-agent -p axo-store -p axo-ipc -p axo-relay -p axo-server -p axo-computer -p axo-seal -p axo-questions -p axo-computer-use
+    if ($LASTEXITCODE -ne 0) { throw 'The Windows Rust tests failed.' }
+}
 $manifest = [ordered]@{
     version = "$($buildConfig.version).0"
     axodBuild = $buildConfig.builds.axod
     gitCommit = "$revision"
     signature = 'NotSigned'
-    tests = 'Windows host build only; axo CLI port pending'
+    tests = $(if ($Test) { 'Windows Rust tests passed' } else { 'Not run by this build' })
     files = $packageFiles
 }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8

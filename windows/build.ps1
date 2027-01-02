@@ -26,19 +26,20 @@ try {
     $outDir = Join-Path $repo 'dist/Axo-Windows'
     $manifestPath = Join-Path $outDir 'build-manifest.json'
     if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath }
-    & $cargo build --release -p axod --bin axod -p axo-cli --bin axo
-    if ($LASTEXITCODE -ne 0) { throw 'The Rust axod/axo build failed.' }
+    # axo-cli links Unix PTY/attach code and is not portable to Windows yet; the
+    # published Windows artifact is the axod host runtime only.
+    & $cargo build --release -p axod --bin axod
+    if ($LASTEXITCODE -ne 0) { throw 'The Rust axod build failed.' }
     if ($Test) {
         & $cargo build --release -p axo-agent --bin fake_codex
         if ($LASTEXITCODE -ne 0) { throw 'Building fake_codex failed.' }
-        & $cargo test -p atxf -p axo-protocol -p axo-agent -p axo-store -p axo-ipc -p axo-relay -p axo-server -p axo-computer -p axo-seal -p axo-questions -p axo-computer-use -p axo-cli
+        & $cargo test -p atxf -p axo-protocol -p axo-agent -p axo-store -p axo-ipc -p axo-relay -p axo-server -p axo-computer -p axo-seal -p axo-questions -p axo-computer-use
         if ($LASTEXITCODE -ne 0) { throw 'The Rust tests failed.' }
     }
     $buildConfig = Get-Content -LiteralPath 'config.json' -Raw | ConvertFrom-Json
     $revision = & $git rev-parse HEAD
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     Copy-Item -LiteralPath 'target\release\axod.exe' -Destination (Join-Path $outDir 'axod.exe') -Force
-    Copy-Item -LiteralPath 'target\release\axo.exe' -Destination (Join-Path $outDir 'axo.exe') -Force
     if ($ForkCodex) {
         & $cargo build --release -p atxf --bin atxf
         if ($LASTEXITCODE) { throw 'The ATXF converter build failed.' }
@@ -64,7 +65,7 @@ try {
         files = $packageFiles
     }
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
-    Write-Host "Built $(Join-Path $outDir 'axod.exe') and $(Join-Path $outDir 'axo.exe')"
+    Write-Host "Built $(Join-Path $outDir 'axod.exe')"
     if ($Installer) {
         $installerArgs = @{
             PayloadDir = $outDir
