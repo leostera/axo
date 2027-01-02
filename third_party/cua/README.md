@@ -1,20 +1,18 @@
 # Embedded native computer runtime
 
-Axo embeds Cua Driver's MIT-licensed `platform-macos` / `platform-windows` runtime
-and core at the revision pinned in `tools/rust/prepare.mjs`. Run `node tools/rust/prepare.mjs`
-to fetch, patch, and link `third_party/cua/checkout` before running `cargo`. Axo does not run
-Cua's daemon or MCP server; `axod` owns the allowlist, permissions and approval gate. Windows
-omits composite scripts and secret input forms until those paths can be gated end to end.
+Axo embeds Cua Driver's MIT-licensed `platform-macos`, `platform-linux` and `platform-windows`
+runtime and core at the revision pinned in `tools/rust/prepare.mjs`. Run
+`node tools/rust/prepare.mjs` to fetch, patch, and link `third_party/cua/checkout` before running
+`cargo`. Axo does not run Cua's daemon or MCP server; `axod` owns the allowlist, permissions and
+approval gate. Windows excludes `run_script`; it supports gated `run_steps` and retained UI
+Automation private-input forms.
 
-`cua-driver-core-skills.patch` carries the pinned runtime's out-of-crate guides into the fetched
-crate. `msvc-spectre-path.patch` lets the Rust Spectre-library locator accept an explicit
-`AXO_MSVC_SPECTRE_LIB_DIR` runtime input; the default locator remains unchanged when unset and
-missing libraries still fail the build. No mitigation is disabled.
+`tools/rust/prepare.mjs` applies these tracked patches to the pinned checkout:
 
-`windows-import-libraries.patch` copies the Windows bindings' import libraries into the build
-script's declared `OUT_DIR`.
+- `cua-driver-core-host-boundary.patch`
+- `cua-driver-core-launch-command.patch`
+- `platform-linux-launch-command.patch`
 
-On Windows x64, `windows/build.ps1` uses Microsoft's Visual Studio 2022 17.14 Spectre CRT
-libraries (`Microsoft.VC.14.44.17.14.CRT.x64.Desktop.spectre.base`, version 14.44.35226, MSVC
-directory 14.44.35207) as compiler link inputs, not files copied into the application.
-See Microsoft's [Spectre library documentation](https://learn.microsoft.com/en-us/cpp/build/reference/qspectre).
+The older Bazel-era patches (`cua-driver-core-skills.patch`, `msvc-spectre-path.patch`,
+`windows-import-libraries.patch`) remain in `third_party/cua/` for provenance but are not applied
+by the current native prepare script.

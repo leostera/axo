@@ -3,7 +3,7 @@
 Run `pnpm run test:spock`. It runs `specs/check-spock.mjs` (four Spock gates) and then
 `vitest run --config specs/vitest.config.mts` for the trace conformance suite.
 `tools/spock/ensure-spock.mjs` downloads the checksum-pinned **Spock 0.22.0** binary into
-`~/.cache/axo/spock/` for the host; Vitest uses the same binary through **vitest-spock 0.22.0**.
+`~/.cache/axo/spock/v0.22.0/<platform-arch>/` for the host; Vitest uses the same binary through **vitest-spock 0.22.0**.
 No globally installed checker, account, daemon or cloud resources are required.
 
 The gates in `specs/check-spock.mjs`:

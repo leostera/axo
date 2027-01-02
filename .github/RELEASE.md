@@ -25,7 +25,9 @@ version is two-part and its Cargo workspace version is `<config version>.0`.
 
 Every target is built on its native GitHub-hosted runner by the canonical
 scripts (`tools/apple/build_mac_app.sh`, `linux/build_runtime.sh`,
-`linux/build_deb.py`, `windows/build.ps1`) via `.github/scripts/package-target.*`:
+`linux/build_deb.py`, and `windows/build.ps1` locally) via `.github/scripts/package-target.*`;
+the Windows CI packager builds the portable `axod.exe` host directly because the Windows `axo`
+CLI port is pending:
 
 | Target | Archives |
 | --- | --- |

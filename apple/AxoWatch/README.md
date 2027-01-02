@@ -1,13 +1,13 @@
 # Axo Watch companion
 
-The Watch is a companion client, not a host: it does not run Sessions or enroll as a Mac. The full iPhone companion artifact embeds the Watch app; the current mobile-only identity-transfer artifact deliberately does not update the Watch. Sign in on the iPhone and open Axo on the Watch; WatchConnectivity synchronizes that same native sign-in automatically. There is no Watch login, pairing code, or separate account enrollment.
+The Watch is a companion client, not a host: it does not run Sessions or enroll as a host. The full iPhone companion artifact embeds the Watch app. Sign in on the iPhone and open Axo on the Watch; WatchConnectivity synchronizes that same native sign-in automatically. There is no Watch login, pairing code, or separate account enrollment.
 
-The companion verifies the account with the existing `/api/auth/me` endpoint on foreground and every 30 seconds while active. A signed-in Watch uses an acknowledged HTTPS mailbox for its account/session stream, with the same native client and conversation models as the iPhone. watchOS blocks ordinary apps from opening WebSockets (Apple TN3135); Mac/iPhone clients retain their existing WebSocket transport. It never runs an agent locally.
+The companion verifies the account with the existing `/api/auth/me` endpoint on foreground and periodically while active. A signed-in Watch uses an acknowledged HTTPS mailbox for its account/session stream, with the same native client and conversation models as the iPhone. watchOS blocks ordinary apps from opening WebSockets (Apple TN3135); Mac/iPhone clients retain their existing WebSocket transport. It never runs an agent locally.
 
 ## Talk into one Session
 
 1. Sign in on the iPhone if needed, then open Axo on the Watch.
-2. Choose an existing agent Session from the account-wide **Active** and **Earlier** groups, using the shared iPhone/web rules. Machines are secondary row labels, never groups. The account-bound selection and title survive relaunches; the in-memory catalog and conversation survive foreground changes. The same Session can reopen after its Mac restarts, but an old recording cannot cross that host-generation boundary. A disappeared Session never silently reroutes.
+2. Choose an existing agent Session from the account-wide **Active** and **Earlier** groups, using the shared iPhone/web rules. Machines are secondary row labels, never groups. The account-bound selection and title survive relaunches; the in-memory catalog and conversation survive foreground changes. The same Session can reopen after its host restarts, but an old recording cannot cross that host-generation boundary. A disappeared Session never silently reroutes.
 3. Tap the **microphone** and allow microphone access on the Watch. A fixed 44-point bottom row shows small Cancel/Send icons and a 10-point metered waveform—no system dictation sheet, keyboard, or live transcript. The conversation scrolls beneath a transparent glass overlay, with bottom content spacing to keep the newest line unobscured, and stays scrollable with the Digital Crown throughout preparation, recording, and transcription; its Session title sits in a quiet, single-line label at the very bottom. Your messages—including pending and queued prompts—use right-aligned blue bubbles like iPhone, with agent replies on the left. Tools, reasoning, and empty messages are filtered before layout, rather than leaving blank rows. Recording is capped at 90 seconds.
 4. Tap **↑ Send** to stop the microphone, transcribe on the paired iPhone, and send directly to that Session. There is no review sheet. **× Cancel** discards the attempt, including during transcription. An unsent message remains explicitly retryable without displaying a transcript preview.
 5. Read the streamed conversation. Tools and reasoning remain hidden. Scroll with the Digital Crown; there is no Latest/down-scroll button.
@@ -16,62 +16,19 @@ Audio is recorded as bounded mono AAC and leaves the Watch **only after Send**, 
 
 Requests/results are bound to the account, exact sign-in fingerprint, request ID, and expiry. Cancellation fences late callbacks. Audio/file size, duration, reply size, cached replies, and outstanding work are bounded.
 
-Prompts use the shared command-ID/retry logic and follow-up delivery, so they do not interrupt an agent already working on the Mac. Uncertain delivery is shown instead of inviting a duplicate send. Offline hosts remain readable but cannot receive a prompt. Elicitation answers, voice playback, and a routing agent are not implemented; questions currently direct you to the iPhone.
+Prompts use the shared command-ID/retry logic and follow-up delivery, so they do not interrupt an agent already working on the host. Uncertain delivery is shown instead of inviting a duplicate send. Offline hosts remain readable but cannot receive a prompt. Elicitation answers, voice playback, and a routing agent are not implemented; questions currently direct you to the iPhone.
 
-Agent replies use the same parsed Markdown blocks and inline styles as iPhone: headings,
-paragraphs, bullets/numbered lists, quotes, rules, code fences, and tables. Code wraps for the small
-screen; tables become labeled row cards rather than requiring sideways scrolling. Bold, italics,
-inline code, and web links retain their styles. Links do not fetch anything automatically, and
-only HTTP(S) URLs may open from the renderer.
+Agent replies use the same parsed Markdown blocks and inline styles as iPhone: headings, paragraphs, bullets/numbered lists, quotes, rules, code fences, and tables. Code wraps for the small screen; tables become labeled row cards rather than requiring sideways scrolling. Bold, italics, inline code, and web links retain their styles. Links do not fetch anything automatically, and only HTTP(S) URLs may open from the renderer.
 
-Build 50 uses 14-point base message text and 12-point code, both Dynamic Type scaled. On watchOS
-26 the voice controls use clear Liquid Glass (translucent material on older systems), with no solid
-rectangular backing. Scrolling towards the top now loads older pages through the same history API
-as iPhone. Stable message IDs retain the reading anchor. Loading requires a reader gesture, is
-single-flight, and scans at most three automatic pages per gesture when pages contain only hidden
-tools. A failed window is not retried in a loop; a fresh gesture or the Earlier messages button
-can retry it. No paging runs automatically just from opening a chat at its newest messages.
-
-Build 50’s signed bundle installed on both devices and was fresh-launched on the physical Watch.
-Its runtime report confirmed build `50`, marker `glass-footer-v4-history`, and the full-height
-conversation viewport. Shared iPhone history tests and the Watch paging-gate tests pass, including
-no initial eager load, duplicate/failure suppression, explicit/new-gesture retries, and bounded
-tool-only scans. Physical Crown paging, glass appearance, and complication colors still need the
-person’s visual check. The final phone relaunch was denied while it was locked; the Watch launch
-and runtime-version check succeeded.
+Message text uses Dynamic Type-scaled sizes. On watchOS 26 the voice controls use clear Liquid Glass (translucent material on older systems), with no solid rectangular backing. Scrolling towards the top loads older pages through the same history API as iPhone. Stable message IDs retain the reading anchor. Loading requires a reader gesture, is single-flight, and scans at most three automatic pages per gesture when pages contain only hidden tools. A failed window is not retried in a loop; a fresh gesture or the Earlier messages button can retry it. No paging runs automatically just from opening a chat at its newest messages.
 
 ## Brand and watch-face mascot
 
-The Watch uses Axo’s existing app-icon artwork, Fredoka wordmark, and actual Rive mascot frames.
-The mascot lives in the app header; tapping it gets a small happy reaction, respecting Reduce
-Motion. It is not a separate drawing or a bundled Rive runtime.
+The Watch uses Axo's existing app-icon artwork, Fredoka wordmark, and actual Rive mascot frames. The mascot lives in the app header; tapping it gets a small happy reaction, respecting Reduce Motion. It is not a separate drawing or a bundled Rive runtime.
 
-A lightweight WidgetKit extension provides the mascot for **circular** and **corner** complication
-slots. On the Watch, edit a compatible face → Complications → select a small circular/corner slot
-→ **Axo**. Tapping the mascot opens the app and its remembered session; it never starts recording.
-The complication is a static launcher, not a live status indicator: no polling, shared credentials,
-account details, or microphone access. The complication draws native SwiftUI vector paths from
-the same geometry that generates the Rive Mark artboard, with no bitmap/template-image mask.
-The mascot stays in WidgetKit’s default foreground group (normally white), not the personal
-watch-face accent group. No user-selected accent is hard-coded. Public artwork is unredacted for Always On,
-and installing a new build/renderer requests a single timeline refresh (not one per wrist raise).
+A lightweight WidgetKit extension provides the mascot for **circular** and **corner** complication slots. On the Watch, edit a compatible face → Complications → select a small circular/corner slot → **Axo**. Tapping the mascot opens the app and its remembered session; it never starts recording. The complication is a static launcher, not a live status indicator: no polling, shared credentials, account details, or microphone access. The complication draws native SwiftUI vector paths from the same geometry that generates the Rive Mark artboard, with no bitmap/template-image mask. The mascot stays in WidgetKit's default foreground group (normally white), not the personal watch-face accent group. No user-selected accent is hard-coded. Public artwork is unredacted for Always On, and installing a new build/renderer requests a single timeline refresh (not one per wrist raise).
 
-**No continuous blinking/head animation:** Apple explicitly says complications show snapshots and
-do not support animation. Live mascot animation belongs inside the app, not a watch-face timeline
-loop. See [Apple’s complication design constraints](https://developer.apple.com/documentation/widgetkit/converting-a-clockkit-app#Design-the-complication-using-SwiftUI).
-
-Build 51 addresses the person-reported accent-colored square. The source PNGs were confirmed to
-have transparent canvases, so the complication now bypasses the bitmap/redaction path entirely.
-A native red-accent rendering regression test verifies transparent corners, bounded ink coverage,
-and eye/mouth geometry; generated Swift paths and the unchanged Rive file are checked against
-`mascot.ts`. The signed bundle installed and the physical Watch reported build 51, the native
-renderer marker, and one configured `accessoryCircular` Axo complication. This confirms discovery
-and the running version, not a visual watch-face check. `watch-complication.json` stores only that
-non-sensitive discovery status; no face identifiers, account data, or arbitrary errors.
-
-Build 52 removes accent-group opt-in from the mascot. Red is used only as a rendering-test
-input to detect rectangular masks; production uses the normal semantic foreground, not a
-hard-coded personal color.
+**No continuous blinking/head animation:** Apple explicitly says complications show snapshots and do not support animation. Live mascot animation belongs inside the app, not a watch-face timeline loop. See [Apple's complication design constraints](https://developer.apple.com/documentation/widgetkit/converting-a-clockkit-app#Design-the-complication-using-SwiftUI).
 
 ## Sign-in behavior
 
@@ -100,16 +57,11 @@ All Apple app targets (`Axo`, `AxoMobile`, `AxoWatch`, `AxoWatchComplication`) a
 
 ## Run on devices
 
-Xcode must already trust both devices, Developer Mode must be enabled, and the development profiles named by `apple.phone_profile`, `apple.watch_profile`, and `apple.watch_complication_profile` in `config.json` must be installed. Profile creation/registration is an explicit Apple-account operation; the script below never does it automatically. Signing credentials and profiles stay outside Git. The canonical identifiers are now `dev.leostera.axo` (phone), `dev.leostera.axo.watch` (watch), and `dev.leostera.axo.watch.complications` (WidgetKit). Old `.phone` profiles do not authorize these targets. Automatic phone installation also requires `phone.install_bundle_id` to match the canonical phone ID; do not enable it before the identity/data migration is ready.
+Xcode must already trust both devices, Developer Mode must be enabled, and the development profiles named by `apple.phone_profile`, `apple.watch_profile`, and `apple.watch_complication_profile` in `config.json` must be installed. Profile creation/registration is an explicit Apple-account operation; build and install scripts never do it automatically. Signing credentials and profiles stay outside Git. The canonical identifiers are `dev.leostera.axo` (phone), `dev.leostera.axo.watch` (watch), and `dev.leostera.axo.watch.complications` (WidgetKit). Old `.phone` profiles do not authorize these targets.
 
-```sh
-xcrun devicectl list devices
-apple/AxoWatch/run_device.sh <iPhone-identifier> <Watch-identifier>
-```
+Build the signed companion IPA with `tools/apple/build_mobile_app.py`, then use `tools/apple/install_mobile.py` for read-only checking and approved in-place installation (including the Watch after a matching phone build). See [tools/apple/README.md](../../tools/apple/README.md). The legacy `apple/AxoWatch/run_device.sh` script still references removed Bazel targets and is not part of the native flow.
 
-**Do not run this installer against an unresolved existing Watch identity.** It checks bundle signatures and versions, not preservation of the installed app's credentials. First follow [the distribution preservation gates](../DISTRIBUTION.md#preservation-probes-before-migration). A bundle-ID change is a separate identity migration, not a display-name cleanup; never uninstall or reset the existing app to make installation pass.
-
-The script verifies signatures on the signed iPhone bundle with its embedded arm64 Watch app, installs and launches both apps, and checks that the newly launched Watch PID is running. It preserves bundles and JSON verification results in the temporary directory it prints. The first sign-in, if needed, is performed by the person on the iPhone; the Watch never asks for a password.
+**Do not run an installer against an unresolved existing Watch identity.** The installer checks bundle signatures, versions and existing installed identity, not preservation of the installed app's credentials. First follow [the distribution preservation gates](../DISTRIBUTION.md#preservation-probes-before-migration). A bundle-ID change is a separate identity migration, not a display-name cleanup; never uninstall or reset the existing app to make installation pass.
 
 The Watch shares the iPhone build/version because Apple requires companion bundle versions to match. Its bundle ID is `dev.leostera.axo.watch`; the companion iPhone is `dev.leostera.axo`.
 
@@ -120,42 +72,10 @@ The Watch shares the iPhone build/version because Apple requires companion bundl
 ```sh
 pnpm --dir packages/axo-api-worker run test:core
 (cd sites/axo.leostera.dev && npx cf build)
-# Production deployment requires explicit approval and a Cloudflare login:
-(cd sites/axo.leostera.dev && npx cf deploy --prebuilt --no-provision)
 ```
 
 A small `Library/Application Support/watch-connection.json` report in the Watch app container contains only build, transport, connection state, and timestamps—never tokens, account IDs, Session names, transcripts, or arbitrary errors. `lastConnectedAt` records a completed account hello, not merely process launch. It can be retrieved with `devicectl device copy from` for physical-device verification.
 
 ## Verification
 
-Build 44 verified authenticated HTTPS connectivity on an iPhone 15 Pro and Apple Watch Series 10 (watchOS 26.6), followed by a person-sent Watch message and reply. Build 41's WebSocket version could launch but not connect, so launch alone is not connectivity evidence.
-
-Build 45 adds custom recording/phone transcription, warm-session continuity, and automatic same-Session restoration after a Mac restart. Its signed device bundle builds, installs on both devices, and launches on the physical Watch. Build 45's physical connection report verified `state: connected`, `transport: https`, and a completed account hello at `2026-11-12T20:12:10Z`. Automated tests cover authentication, account/host fencing, cached selection/title, suspend retention, stale voice requests/replies, audio message budgets, no speech, oversized input, and locked-phone identity/sign-out behavior. For the current runtime's opt-in speech fixture see [Parakeet verification](../AxoMobile/PARAKEET.md#verification).
-
-Build 46 restores brand assets and embeds the signed WidgetKit mascot extension. Its signed
-bundle installed on the iPhone and Watch and the Watch process launched successfully. Its
-physical report recorded a completed HTTPS account hello at `2026-11-12T20:30:47Z` before
-normal wrist-down suspension. The extra
-development identifier/profile was created only after explicit approval. Physical watch-face
-selection/rendering still needs a person to add the complication; installation alone does not
-prove the complication has been selected or rendered.
-
-A person reported sending a spoken message from the physical Watch on build 46, confirming the recording → WatchConnectivity → iPhone transcription → Session prompt path. This is user-reported hardware evidence, separate from the Mac file-transcription tests.
-
-Build 47 keeps that same voice pipeline but moves its controls into a compact bottom bar. The conversation ScrollView is no longer replaced during capture, and the recording-specific Axo title is removed in favor of the Session title. The person subsequently reported that this still did not give the intended physical UX.
-
-Build 48 replaces the inset with an explicitly sized footer sibling of the persistent conversation.
-The waveform is clipped to 14 points including its padding, with 28-point visual buttons inside
-44-point touch targets. Sending/queued prompts now retain their full words in user bubbles;
-regression tests cover both sides and hidden tool/reasoning/empty rows. Device launches explicitly
-terminate the prior app process. `Library/Application Support/watch-layout.json` records only the
-runtime layout marker, build, voice activity flags, and measured conversation/footer heights—no
-message content or identifiers. It supports checking the physical layout rather than inferring
-it from launch success. The person subsequently confirmed the two-sided chat was working on the physical Watch.
-
-Build 49 adds block-level Markdown rendering using the shared iPhone parser and moves the Session
-title below the voice controls, removing the top title. Shared parser/conversation tests and the
-signed device build pass. After intermittent CoreDevice tunnel failures, a retry installed and
-fresh-launched build 49 on the physical Watch. Its runtime layout report confirmed build 49 and
-`fixed-footer-v3-markdown`. This verifies the running version, not a visual inspection of Markdown
-or the title placement; those still need the person's check.
+Automated tests cover authentication, account/host fencing, cached selection/title, suspend retention, stale voice requests/replies, audio message budgets, no speech, oversized input, and locked-phone identity/sign-out behavior. The opt-in speech fixture is described in [Parakeet verification](../AxoMobile/PARAKEET.md#verification). Device installation and launch are verified separately through `tools/apple/install_mobile.py` receipts; launch alone is not connectivity evidence.

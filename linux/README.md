@@ -1,10 +1,10 @@
-# Linux host (initial bring-up)
+# Linux host
 
-The shared Rust daemon stays in `crates/`; Linux distribution, service and desktop integration live here. This is an initial x86-64 GNU/Linux build, not a Linux desktop-app release.
+The shared Rust daemon and CLI live in `crates/`; Linux packaging and acceptance scripts live here. Linux ships as a **headless host** (`axod`, `axo`, `axo-askpass`, and the `AxoPi/` Pi extension). There is no native Linux desktop UI; interact with the host through `axo`, the web app, iPhone/iPad, or account-wide MCP.
 
 ## Build
 
-Requirements: Linux 5.11 or newer with `/proc` and devpts, Rust/Cargo, Node.js/pnpm, Zig `0.16.0`, a C/C++ compiler, OpenSSL development headers and pkg-config. Computer use also needs X11, Xi, Xtst and xkbcommon runtime/development libraries (Ubuntu: `libx11-dev libxi-dev libxtst-dev libxkbcommon-dev`). No display server is required for terminal-only daemon operation.
+Requirements: Linux 5.11 or newer with `/proc` and devpts, Rust/Cargo, Node.js and pnpm (bun or corepack also work), a C/C++ compiler, OpenSSL development headers, pkg-config, `curl`, `tar` and `sha256sum`. Computer use also needs X11, Xi, Xtst and xkbcommon runtime/development libraries (Ubuntu: `libx11-dev libxi-dev libxtst-dev libxkbcommon-dev`). No display server is required for terminal-only daemon operation. `crates/axo-vt/build.rs` downloads the pinned Zig 0.16.0 toolchain and Ghostty source into `~/.cache/axo` when no prebuilt `libghostty-vt.a` is supplied with `AXO_GHOSTTY_VT_LIB_DIR`.
 
 ```sh
 ./linux/build_runtime.sh
@@ -21,27 +21,13 @@ The archive contains the `axo` CLI, `axod`, `axo-askpass` for sudo input, and th
 ./linux/check.sh
 ```
 
-This uses private HOME/XDG directories, sockets and an owned Pi fixture. It checks
-CLI-to-daemon health, unlinked status, non-overwriting/idempotent `axo cli install`,
-and catalog/host-identity/settings preservation after a graceful stop and restart
-from a relocated candidate directory. It neither registers a service nor touches
-the installed runtime. Relocation of the same build is not cross-version migration,
-signed-update or rollback acceptance. No native terminal or display server is needed.
+This builds the runtime and runs the serialized Rust workspace tests, the Linux sudo/restart/pinned-session Spock models, the Debian packager tests, the runtime contract test, and the headless smoke test with private HOME/XDG directories, sockets and an owned Pi fixture. It neither registers a service nor touches the installed runtime. Relocation of the same build is not cross-version migration, signed-update or rollback acceptance. No native terminal or display server is needed.
 
-`node specs/check-spock.mjs specs/recovery/` checks the shared restart/pinned-process
-admission models with the pinned Spock checker on Linux or Mac. It requires
-exhaustive exploration of the bounded models, not just passing sampled walks,
-and has unsafe-model negative controls. This is not an exactly-once delivery
-claim across process or network crashes.
-
-After extraction, `./axo --socket /absolute/path/to/axod.sock daemon status` checks
-a running host. `./axo cli install` adds a non-overwriting link in `~/.local/bin`;
-it does not install/update a daemon service. An existing different command/link
-is refused. A supported Linux service installer and authenticated update/rollback
-flow remain separate work; do not treat CLI link installation as an updater.
+After extraction, `./axo --socket /absolute/path/to/axod.sock daemon status` checks a running host. `./axo cli install` adds a non-overwriting link in `~/.local/bin`; it does not install/update a daemon service. An existing different command/link is refused. A supported Linux service installer and authenticated update/rollback flow remain separate work; do not treat CLI link installation as an updater.
 
 ### Linux packages and one-line installer
 
+<<<<<<< HEAD
 `linux/packaging/` builds `.deb` (Debian/Ubuntu) and `.rpm` (Fedora/RHEL) from
 the same runtime archive, plus the self-contained `install.sh` one-line installer
 with `--pair CODE`, `--unpair`, `--uninstall`, `--version`, per-user or
@@ -51,6 +37,11 @@ automatic activation, user-state cleanup, repository or signing keys. Stop an
 existing daemon before updating a package; manual user units and `~/.local/bin`
 overrides are retained. The installer manages and migrates its own per-user
 files and unit; `~/.axo` state and pairings are preserved.
+=======
+The headless installer is a `.deb` with the CLI, daemon, helpers and a systemd **user** unit. It has no maintainer scripts, automatic activation, root daemon, user-state cleanup, APT repository, or shared `latest.json` writer. Stop an existing daemon before updating; manual user units and `~/.local/bin` overrides are retained. The package records its ABI dependencies from `dpkg-shlibdeps`; do not advertise support for distributions older than those dependencies allow.
+
+After integration, from clean primary main matching freshly fetched origin/main:
+>>>>>>> ef74bfca (docs: audit nested documentation surfaces against current main)
 
 ```sh
 ./linux/build_runtime.sh
@@ -58,6 +49,7 @@ python3 linux/packaging/build_packages.py --source . --runtime dist/axo-linux.ta
   --cli target/release/axo --output /absolute/path/to/artifacts --format all
 ```
 
+<<<<<<< HEAD
 Local development must add `--candidate`; filenames and JSON provenance remain
 explicitly non-release-eligible. Release mode requires clean primary main matching
 freshly fetched origin/main, the transcript-retention/reopen ancestors and automatic
@@ -65,6 +57,9 @@ transcript eviction disabled. See [linux/packaging/README.md](packaging/README.m
 for layouts, trade-offs, tests, signing/repository hooks and the coordinator's CI/site
 wiring. The previous `.deb`-only candidate path (`linux/build_deb.py`) remains in place
 for existing CI compatibility.
+=======
+Local development must add `--candidate`; the filename and JSON provenance then remain explicitly non-release-eligible. Both modes require the transcript-retention and reopen-regression ancestors and automatic transcript eviction disabled. The output includes package SHA256, binary hashes, source and native build environment. The coordinator alone sequences publication and chooses the immutable platform path.
+>>>>>>> ef74bfca (docs: audit nested documentation surfaces against current main)
 
 ```sh
 python3 -m unittest linux/build_deb_test.py
@@ -74,16 +69,20 @@ python3 linux/deb_smoke.py /absolute/path/to/installer.deb \
   --pi-fixture crates/axod/testdata/pi-fixture.sh --output /tmp/axo-deb-smoke.json
 ```
 
+<<<<<<< HEAD
 Debian smoke requires `fakeroot`, `dpkg`, `dpkg-deb` and Python, and only changes a
 temporary package database/sysroot. It executes the installed native binaries on the
 host ABI with private HOME/state, tests reinstall and upgrade from the older real
 runtime, and preserves Session/pane IDs, identity, settings and a user-state sentinel.
 See [RFD0090](../docs/rfds/RFD0090-linux-native-debian-installer.md) and
 [RFD0107](../docs/rfds/RFD0107-linux-host-packages-and-installer.md).
+=======
+Smoke requires `fakeroot`, `dpkg`, `dpkg-deb` and Python, and only changes a temporary package database/sysroot. It executes the installed native binaries on the host ABI with private HOME/state, tests reinstall and upgrade from the older real runtime, and preserves Session/pane IDs, identity, settings and a user-state sentinel. Empty-sysroot dependency records are omitted with `--force-depends`; this is not full dependency-resolution or VM/systemd-activation acceptance. No live service, account, credentials, unlock/reboot or host package installation is performed. See [RFD0090](../docs/rfds/RFD0090-linux-native-debian-installer.md).
+>>>>>>> ef74bfca (docs: audit nested documentation surfaces against current main)
 
-### Local inference note
+### Local inference
 
-Local `axod-infer` / `llama.cpp` helpers were retired from the default Linux runtime; `./linux/build_runtime.sh` builds the headless `axod`, `axo`, `axo-askpass`, and `AxoPi/` bundle.
+Current Axo ships no local inference helpers: `axod` refuses every `ai.*` request. Use the Axo Cloud model gateway (`/inference/v1/*`) instead; see [Axo Cloud model provider](../docs/axo-cloud-provider.md).
 
 ## Isolated bring-up
 
@@ -121,79 +120,40 @@ Start from the graphical user's session or its systemd user manager so the daemo
 
 **GUI input (in progress):** native Linux form binding is being implemented through exact AT-SPI objects, numeric password roles, process/window/document checks and direct accessibility edits. The isolated GTK fixture exercises real email/password delivery, submit and stale-field refusal. Browser acceptance is not complete: the Firefox fixture currently rejects edits that it cannot confirm. Do not substitute keyboard/clipboard typing or claim all browsers work. The conservative privacy path withholds screenshots after GUI input and persists salted substring fingerprints before any fill, so restart cannot discard protection. See [RFD0080](../docs/rfds/RFD0080-linux-gui-input.md). Existing terminal prompts remain unsupported.
 
-Use `computer({tool:"input_targets",args:{pid}})` to discover an application\'s 64-bit AT-SPI window handles, then `input_targets` with `{pid,window_id}` to inspect its executable, title, document origin, field labels, secure roles and buttons. Discovery is read-only, available in nested scripts, and does not collect or return field values. `binding_available` describes the inspected fields, not a promise that the application will accept a write; each requested fill must still confirm delivery. Unsupported bindings return errors before any person-input request. Compositor IDs are not interchangeable with these handles, and discovery IDs can become stale. Standard observation is promptless; permission modes requiring scoped observation grants fail closed until exact AT-SPI grant scopes are implemented.
+Use `computer({tool:"input_targets",args:{pid}})` to discover an application's 64-bit AT-SPI window handles, then `input_targets` with `{pid,window_id}` to inspect its executable, title, document origin, field labels, secure roles and buttons. Discovery is read-only, available in nested scripts, and does not collect or return field values. `binding_available` describes the inspected fields, not a promise that the application will accept a write; each requested fill must still confirm delivery. Unsupported bindings return errors before any person-input request. Compositor IDs are not interchangeable with these handles, and discovery IDs can become stale. Standard observation is promptless; permission modes requiring scoped observation grants fail closed until exact AT-SPI grant scopes are implemented.
 
-For an isolated desktop acceptance test, install Xvfb, Openbox, xauth, D-Bus, system Python GI and GTK 4 introspection data (`xvfb openbox xauth dbus-x11 python3-gi gir1.2-gtk-4.0` on Ubuntu). Then:
+For an isolated desktop acceptance test, install Xvfb, Openbox, xauth, D-Bus, system Python GI and GTK 4 introspection data (`xvfb openbox xauth dbus-x11 python3-gi gir1.2-gtk-4.0` on Ubuntu). Build the test binary and run it through the isolated launcher:
 
 ```sh
-cargo test -p axo-computer --no-run --test linux_desktop_smoke
+cargo test -p axo-computer --no-run
+linux/computer-smoke.sh target/debug/deps/axo_computer-<hash>
 ```
 
-Pass the same CUDA repository options if testing a CUDA build. The launcher owns a private X11/D-Bus session and harmless GTK window; it never unlocks or reads the real desktop. It checks enumeration, accessibility, screenshot capture, edit/readback, a button action, stale-token rejection and lock changes during a script. Its test-only guard models that owned virtual session, not the host's logind session. This is **X11 evidence, not GNOME Wayland parity**. A separate ignored test verifies the actual locked-session refusal without capturing user content.
+The launcher owns a private X11/D-Bus session and harmless GTK window; it never unlocks or reads the real desktop. It checks enumeration, accessibility, screenshot capture, edit/readback, a button action, stale-token rejection and lock changes during a script. Its test-only guard models that owned virtual session, not the host's logind session. This is **X11 evidence, not GNOME Wayland parity**. A separate ignored test verifies the actual locked-session refusal without capturing user content.
 
-`linux/check.sh` builds the runtime archive and checks the focused shared Rust, packager, and Spock suites, including computer-use gates. The serialized relay conformance suite has a separate 300-second budget because it includes a real heartbeat interval; the other shared suites retain their 120-second budget. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
+`linux/check.sh` builds the runtime archive and checks the serialized Rust workspace, packager and runtime contract, plus the Linux sudo/restart/pinned-session Spock models and computer-use gates. It does not run interactive desktop/model acceptance or restart/install the paired daemon.
 
-## Blocked-input hardening gate
+## Terminal teardown on Linux
 
-`scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers`
-now passes on this branch, together with `stopping_axod_ends_a_blocked_input_writer`.
-Both run in owned subprocesses with 25-second parent watchdogs: a stranded Tokio
-blocking-pool thread becomes a named test failure rather than hanging the suite.
-The parent kills/reaps only its own worker; each fixture owns its database,
-directory and PTYs. This fix has **not** replaced/restarted the installed runtime.
+`scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers` and `stopping_axod_ends_a_blocked_input_writer` run in owned subprocesses with 25-second parent watchdogs, so a stranded Tokio blocking-pool thread becomes a named test failure instead of hanging the suite. The parent kills/reaps only its own worker; each fixture owns its database, directory and PTYs.
+
+The Linux pane owner stops its child, stops the output pump and retires the **exited** terminal using `TIOCSETD(N_NULL)` off the async thread. This irreversible kernel error-handling line discipline wakes existing I/O and refuses subsequent reads/writes, including through retained attachment copies. The helper verifies child exit and refuses a live/unconfirmed child. It never runs on widget detach, selection change, resize or live input. The worker owns the pane/descriptors until retirement completes, with correlated failure logs and no unsafe fallback.
+
+Linux can report `EAGAIN` on a blocking master while its line discipline changes; the writer returns that error rather than polling a retired terminal for `POLLOUT`. Readiness waiting remains supported for already-nonblocking descriptors; production never sets shared master `O_NONBLOCK`. CLOEXEC/ownership, v2/v3 framing and normal live input are unchanged. This does **not** make an active write to a live, non-reading child deadline-bound; the fix is for pane/daemon teardown, not arbitrary request cancellation or automatic write retry.
+
 Run the focused prompt stall test with:
 
 ```sh
 cargo test -p axo-server scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers -- --exact --nocapture
 ```
 
-Investigation on starbase2 found a blocking 48,000-byte master write returning
-15,872 bytes as the fixture pane closed, then blocking again on the remaining
-32,128 bytes. The per-pane Condvar deadline works for a waiting writer; it cannot
-interrupt the active libc write. An async timeout likewise cannot stop that
-blocking task, so runtime destruction can hang after the scenario panics.
-
-A zero-time `poll` hangup check before each write was tried and **discarded**:
-it passed one complete server/PTY run but still timed out in one of ten isolated
-reruns. A separate raw-writer probe could remain in its first write after child
-exit. Polling before a blocking syscall does not establish a cancellation contract.
-Input flushing likewise did not release a first blocked write in an owned probe.
-
-The Linux pane owner now stops its child, stops the output pump and retires the
-**exited** terminal using `TIOCSETD(N_NULL)`, off the async thread. This irreversible
-kernel error-handling line discipline wakes existing I/O and refuses subsequent
-reads/writes, including through retained attachment copies. The helper verifies
-child exit and refuses a live/unconfirmed child. It never runs on widget detach,
-selection change, resize or live input. The worker owns the pane/descriptors until
-retirement completes, with correlated failure logs and no unsafe fallback.
-
-Linux can report `EAGAIN` on a blocking master while its line discipline changes.
-The writer now returns that error rather than polling a retired terminal for
-`POLLOUT`. Readiness waiting remains supported for already-nonblocking descriptors;
-production never sets shared master `O_NONBLOCK`. CLOEXEC/ownership, v2/v3 framing,
-normal live input and Mac's existing runtime path are unchanged. This does **not**
-make an active write to a live, non-reading child deadline-bound; the fix is for
-pane/daemon teardown, not arbitrary request cancellation or automatic write retry.
-
-On starbase2/Linux 7.0, all 90 server and 54 PTY cases pass in ten complete repeated
-runs, with no skipped regression. Tests cover daemon shutdown, another pane staying
-responsive, live-retirement refusal, retained master copies/late writes and unchanged
-status/CLOEXEC flags. Native Mac tests and a broader Linux kernel/distribution matrix
-have not been rerun. All eight focused suites (server, PTY, IPC, protocol,
-client, CLI unit/e2e and desktop units) pass, as do all five isolated GTK drivers.
-Those drivers validate real Ghostty rendering/detach behavior under Xvfb and a
-simulated tray host, not native GNOME/Wayland or hardware-panel acceptance.
-No installed daemon or real Session was used as a fixture.
-
 ## Boundaries
 
 - PTY creation uses Linux grantpt/unlockpt/ptsname_r. Child descriptor inheritance uses `close_range(CLOSE_RANGE_CLOEXEC)` and fails closed if unsupported.
 - Process identities include the kernel's start time; a matching PID alone is not sufficient for cleanup after daemon restarts.
-- Computer use is compositor-dependent as described above. GNOME 50 window capture/focus-bound input and Linux secure form input are not implemented/validated parity.
-- Privileged local IPC calls still fail closed outside macOS. A Linux tray must not bypass those checks or treat a matching Unix UID as equivalent to an Apple code signature. Linux client authorization needs a separate design before enabling question answers or other privileged app actions.
-- Apple model metadata is omitted. Pairing, registration and daemon status identify Linux explicitly on the wire; some account clients may still present a macOS label. General Linux model/OS identification, browser launching, XDG model/cache paths, persistent systemd user-service installation, and Linux CI remain follow-up work.
-Linux hosts run the headless `axod` daemon and `axo` CLI (plus `axo-askpass` and `AxoPi/`); the GTK desktop prototype has been removed.
-
+- Computer use is compositor-dependent as described above. GNOME 50 window capture/focus-bound input and Linux GUI form input are not implemented/validated parity.
+- Signed-app authority is macOS-only. Linux local privileged IPC calls still fail closed; account answers arrive through the authenticated relay, and a matching Unix UID is not treated as an Apple code signature.
+- Apple model metadata is omitted. Pairing, registration and daemon status identify Linux explicitly on the wire; some account clients may still present a macOS label. General Linux model/OS identification, browser launching, XDG model/cache paths and automatic systemd user-service activation remain follow-up work.
 
 ## Host download artifact
 

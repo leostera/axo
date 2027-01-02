@@ -2,7 +2,7 @@
 
 Everything axod knows about running a coding agent for a Session. The goal is one crate that launches, supervises and steers any agent (Pi, Codex, Claude Code, OpenCode) and turns its session into ATXF records, so nothing above it knows which agent runs; see RFD0072 and RFD0101 (`dev.leostera.mcp/managed-agents`). Pi, Codex, OpenCode and Claude Code all have adapters.
 
-Today it holds Pi processes for axod: launching Pi for a Session, the transcript writer lock that proves whether one is alive, its bridge socket, the bridge protocol and its async link, and the lifeline that ends a Pi when axod does (RFD0041). It knows nothing of the catalog; callers decide which Pi to launch and what its events mean.
+It holds the adapters axod uses to launch and supervise Pi, Codex, OpenCode and Claude Code, the transcript writer lock that proves whether one is alive, Pi's bridge socket/protocol/async link, and the lifeline that ends an agent when axod does (RFD0041). It knows nothing of the catalog; callers decide which agent to launch and what its events mean.
 
 | Module | Owns |
 | --- | --- |
@@ -18,14 +18,14 @@ Today it holds Pi processes for axod: launching Pi for a Session, the transcript
 | `channel` | The command channel shared by every adapter other than Pi's, and `ServerProcess`, the guarded server a link owns |
 | `opencode` | OpenCode: `client` (the v2 HTTP API with the server's password), `sse` (the event stream's framing), `session` (the session's state and OpenCode's events as Axo events, pure), `launch` (`opencode serve` under the lifeline guard, then the TUI with `--server`), `link` (follows `/api/event`, keeps the export for the transcript) |
 | `claude` | Claude Code: `hooks` (the loopback listener for its HTTP hooks and the `--settings` that points them at it), `session` (hooks as Axo events and what to type, pure), `launch` (the TUI holding the lock, new or `--resume`), `link` (receives hooks, types prompts as bracketed pastes) |
-| `transcript`, `axo_mcp` | Other agents' conversations as Pi lines through ATXF; Axo's MCP server in each agent's configuration format |
+| `transcript`, `fork_history` | Other agents' conversations as Pi lines through ATXF, and Pi fork/import history handling |
 | `pi` | Pi itself: `launch` (Pi on a PTY with the pi-axo extension; `STOP_GRACE`), `socket` (`BridgeSocketPath`), `protocol` (shared with `packages/pi-axo/src/protocol.ts`), `connection` (the connection as a state machine), `link` (the async bridge link for one running Pi: events out, `LinkCommands` in), `pi3` (record identity and hashing for Pi files, the upload's wire format, shared with `packages/axo-api/src/pi3.ts`) and `TranscriptFile` (a Session's Pi file read and hashed for upload; `transcript_chain`) |
 
 Code outside `pi` serves any agent; each agent's adapter is a module beside `pi`, and `AgentCommands` is an enum over their links: the set of agents is closed, so every command's handling for every agent stays in one `match`.
 
 ## Rules
 
-- Only the intended Pi inherits its writer lock across exec; every other descriptor stays close-on-exec.
+- Only the intended agent child inherits its transcript writer lock across exec; every other descriptor stays close-on-exec.
 - axod signals only an agent whose pid and start time match the identity it stored when it launched it; a lock held by anything else leaves the pane unavailable.
 
 ## Build and test

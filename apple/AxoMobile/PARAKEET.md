@@ -1,7 +1,9 @@
 # English on-device dictation
 
 Axo uses NVIDIA **Parakeet TDT 0.6B v2** for live iPhone/iPad dictation and for
-Watch recordings transcribed on the paired iPhone. The first tap requests microphone permission
+Watch recordings transcribed on the paired iPhone. The Mac menu-bar bubble uses a separate
+NVIDIA **Parakeet Unified EN 0.6B** Core ML INT8 export (`BubbleTranscriber`) with the same
+verified local-asset policy and no upload. The first tap requests microphone permission
 and sets up any missing model. Once installed, tapping starts capture before the model files are
 verified and loaded. The waveform means the mic is running, even if the first words haven't
 appeared yet. No microphone is active before the tap.
@@ -23,9 +25,9 @@ Neither path uploads audio or falls back to another recognizer.
 - The 21 files in the [size/SHA-256 manifest](../AxoCompanion/Sources/ParakeetAssets.swift) total
   464,413,247 bytes (443 MiB): Preprocessor, Encoder, Decoder, JointDecision and vocabulary.
   They download on demand into a single, purgeable Caches revision; partial downloads aren't used.
-- [FluidAudio 0.14.0](https://github.com/FluidInference/FluidAudio/tree/b10bdcb51dcfeedb8001353b4ba363da1a616d6d)
-  (MIT) is pinned by `apple/Package.resolved`. Core ML loads only the verified local assets.
-  One recognizer is loaded per recording/request and released afterward. No model runs on Watch.
+- FluidAudio `0.18.7` (MIT, revision `a4a2679591e9c9c2fa73c417f60c5cdc1930bdfb`)
+  is pinned by `apple/Package.resolved`. Core ML loads only the verified local assets.
+  One recognizer is leased per recording/request and released afterward. No model runs on Watch.
 
 ## Verification
 

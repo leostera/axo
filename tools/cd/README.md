@@ -1,7 +1,7 @@
 # Continuous delivery
 
-Every push to `main` on GitHub (`leostera/axo`) builds, checks and deploys the sites it touches,
-with Cloudflare Workers Builds. Nothing else deploys them.
+Every push to `main` on GitHub (`leostera/axo`) builds, checks and deploys the public Axo Worker
+when the paths it serves changed, with Cloudflare Workers Builds. Nothing else deploys it.
 
 ## What deploys
 
@@ -13,8 +13,9 @@ The web app, the API and the relay are one Worker, so they deploy together, atom
 version serves all three or none.
 
 Not deployed from here: the Mac app, axod and their manifest (`cdn/latest.json`, published by
-`./tools/release/publish.sh`) and the phone apps. `axo-public-app-preview` is declared but has no
-Worker.
+`./tools/release/publish.sh`), the phone apps, and the private `axo-keystone` Worker. The preview
+deployment configuration (`axo-public-app-preview`) has its own buckets, no domain and no Workers
+Builds trigger, so it is not reachable.
 
 `cloudflare.config.ts` declares each Worker: its bindings, domains, secrets (by name) and Durable
 Objects. It cannot connect a repository; the Workers Builds triggers below do, and they are kept
@@ -22,7 +23,7 @@ here, since they live in Cloudflare.
 
 ## A push
 
-1. Workers Builds starts both services on every push and runs `tools/cd/build.sh <service>`:
+1. Workers Builds starts the `axo-public-app` trigger on every push and runs `tools/cd/build.sh axo`:
    - **Affected.** It compares the commit with the one the live version is tagged with, over the
      paths the service is built from. Unchanged, it stops, and the deploy step does nothing. A
      live version without a commit tag counts as changed. (Workers Builds' own watch paths are
@@ -36,15 +37,15 @@ here, since they live in Cloudflare.
      request is one those clients send, and every answer must read with their schemas (a field
      they don't know is fine; they ignore it).
    - **Build.** `cf build`; the Worker must carry the commit (`/api/health` reports it).
-2. Then `tools/cd/deploy.sh <service>`:
+2. Then `tools/cd/deploy.sh axo`:
    - Deploys only if the commit is still `main`'s tip. An older build that finishes late does not
      land over a newer one.
    - Records the version live before, and how to serve it again.
    - `cf deploy --prebuilt --no-provision`, tagged with the commit: no bucket or other resource is
      created, and the bindings, domains and secrets stay what they are. Cloudflare Access is not
      part of the deployment, so it is untouched.
-   - Waits until the site is healthy and serves the commit (`/api/health` for Axo; the version tag
-     for AXP). If it doesn't within 2.5 minutes, it serves the previous version again and fails.
+   - Waits until the site is healthy and serves the commit (`/api/health`). If it doesn't within
+     2.5 minutes, it serves the previous version again and fails.
 
 ## Rollback
 
@@ -63,11 +64,11 @@ version reads what a newer one wrote (`packages/axo-api-worker/src/schema.ts`).
 The relay's end-to-end tests run a macOS axod, and Workers Builds runs Linux; run
 `pnpm --dir packages/axo-api-worker run test:relay` on a Mac before a native release. The phone
 apps have no release manifest the build can read, so their shipped protocol is assumed to be the
-Mac release's.
+Mac release's. The build also does not run the Linux/Windows host smoke lanes.
 
 ## Triggers
 
-Each Worker is connected to `leostera/axo` with Workers Builds (`cf builds workers get <tag>`),
+`axo-public-app` is connected to `leostera/axo` with Workers Builds (`cf builds workers get <tag>`),
 production branch `main`, previews off, watch paths `*`, build cache off, build variables
 `NODE_VERSION=24` and `SKIP_DEPENDENCY_INSTALL=1` (the build installs with pnpm itself), and the
 build token "axo Workers Builds (tools/cd)":

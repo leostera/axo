@@ -43,9 +43,9 @@ Remote Swift packages are listed in `apple/Package.swift` (pinned in `apple/Pack
 | --- | --- |
 | `swift test --package-path apple --filter AxoMacTests` | Unit tests: catalog, Sessions model, Quick Open, approvals, setup, updates, settings. |
 | `./tools/apple/build_mac_app.sh` (runs `tools/apple/package_test.sh`) | The signed bundle: versions, helpers, signatures, terminfo, no inference helpers. |
-| `swift test --package-path apple` | All 14 SwiftPM suites: `AxoProtocolTests`, `AxoClientTests`, `AxoClientDaemonInteropTests`, `AxoDaemonManagerTests`, `AxoSearchTests`, `AxoMacTests`, `AxoMobileModelTests`, etc. |
+| `swift test --package-path apple` | All SwiftPM suites: `AxoProtocolTests`, `AxoClientTests`, `AxoClientDaemonInteropTests`, `AxoDaemonManagerTests`, `AxoSearchTests`, `AxoMacTests`, `AxoMobileModelTests`, etc. |
 
-- Test fixtures must not depend on ambient Pi configuration, the user's login shell or the user's database: use `crates/axo-server/testdata/pi-extension` and `crates/axod/testdata/pi-fixture.sh`, and a private `HOME`.
+- Test fixtures must not depend on ambient Pi configuration, the user's login shell or the user's database: use `crates/axo-server/testdata/pi-extension.js` and `crates/axod/testdata/pi-fixture.sh`, and a private `HOME`.
 - A daemon fixture is ready when its socket accepts a `connect()`, not when the socket file exists (the file appears at `bind()`, before `listen()`). Give every fixture its own directory; never derive one from a timestamp alone.
 - Component tests do not prove real AppKit, IME, VoiceOver or physical-device behavior. Match claims to the lane that ran.
 - Keep Axo's own code free of compiler warnings (`swift build --package-path apple`); remaining warnings come from external dependencies.

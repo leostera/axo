@@ -1,4 +1,4 @@
-# Axo Phone visual references
+# Axo Mobile visual references
 
 `Phone/` holds the reviewed iPhone 17 simulator screenshots the `AxoMobile` UI is compared against. The scenarios are deterministic and use `PreviewFixture`; they do not sign in or contact a real Mac.
 
@@ -6,12 +6,18 @@
 xcodegen generate --spec apple/project.yml --project apple
 xcodebuild -project apple/Axo.xcodeproj -scheme AxoMobile \
   -destination 'platform=iOS Simulator,name=iPhone 17' \
-  test -only-testing:AxoMobileUITests/AxoMobileUITests/testVisual
+  test \
+  -only-testing:AxoMobileUITests/AxoMobileUITests/testVisualSnapshotBlankChatLight \
+  -only-testing:AxoMobileUITests/AxoMobileUITests/testVisualSnapshotConversationDark \
+  -only-testing:AxoMobileUITests/AxoMobileUITests/testVisualSnapshotComposerWithKeyboard \
+  -only-testing:AxoMobileUITests/AxoMobileUITests/testVisualInteractionSequence \
+  -only-testing:AxoMobileUITests/AxoMobileSessionControlsTests/testVisualSnapshotComposerWithTextLight \
+  -only-testing:AxoMobileUITests/AxoMobileSessionControlsTests/testVisualSnapshotComposerWithTextDark
 ```
 
-Each `testVisual…` case takes a screenshot and compares it with its baseline here (`UITests/Snapshots.swift`), which the test bundle carries. The comparison ignores per-channel differences up to 18 and allows at most 0.3% changed pixels, for rendering noise; it still fails on a change of size, geometry or colour. A failure says how many pixels changed and attaches both images to the XCTest result.
+Each visual snapshot test takes a screenshot and compares it with its baseline here (`UITests/Snapshots.swift`), which the test bundle carries; screenshots are also attached to the XCTest result. The comparison ignores per-channel differences up to 18 and allows at most 0.3% changed pixels, for rendering noise; it still fails on a change of size, geometry or colour. A failure says how many pixels changed and attaches both images to the XCTest result.
 
-After reviewing updated screenshots in the XCTest result bundle, copy the approved PNGs into `apple/AxoMobile/Snapshots/Phone/` and inspect `git diff -- apple/AxoMobile/Snapshots`.
+After reviewing updated screenshots in the XCTest result bundle, copy the approved PNGs into `apple/AxoMobile/Snapshots/Phone/` and inspect `git diff -- apple/AxoMobile/Snapshots`. The legacy `record_snapshots.sh` script still assumes removed Bazel test logs; use the Xcode result bundle.
 
 The references are tied to an **iPhone 17 / iOS 27.0 simulator** (`apple.simulator` in `config.json`). When changing that device or runtime, record and review the whole set together. Keep changed screenshots in the same commit as the UI change that explains them.
 

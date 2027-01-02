@@ -1,10 +1,8 @@
 # axo
 
-Control Axo Sessions from a shell. `axo` is a thin local client of axod, shipped as the signed `Axo.app/Contents/Helpers/axo` helper; it never starts a second daemon or reads pairing credentials. The `models token` and `provider` commands manage Axo Cloud model tokens and per-host provider configuration directly (see [Axo Cloud model provider](../../docs/axo-cloud-provider.md)); account token management uses the existing account session (`AXO_SESSION_TOKEN` or macOS Keychain), never host pairing credentials.
+Control Axo Sessions from a shell. `axo` is a thin local client of axod, shipped as the signed `Axo.app/Contents/Helpers/axo` helper on macOS and in the Linux runtime archive; it never starts a second daemon or reads pairing credentials. The `models token` and `provider` commands manage Axo Cloud model tokens and per-host provider configuration directly (see [Axo Cloud model provider](../../docs/axo-cloud-provider.md)); account token management uses the existing account session (`AXO_SESSION_TOKEN` or macOS Keychain), never host pairing credentials.
 
-Request/event framing lives in [`axo-client`](../axo-client/README.md), shared with
-the native Linux workbench. This crate owns command parsing, output and exit codes;
-it does not maintain another transport implementation.
+Request/event framing lives in [`axo-client`](../axo-client/README.md). This crate owns command parsing, output and exit codes; it does not maintain another transport implementation. The CLI is currently Unix-only; the Windows `axo` port is pending.
 
 ## Install the command
 
@@ -83,7 +81,7 @@ axo apps --help
 axo peer --help
 ```
 
-Included groups: Session list/catalog/show/whoami/create/close/reopen/rename/prompt/recover/brief/share; shells; terminal input/write/screen/resize; layouts; daemon settings; peer/host discovery and remote calls; apps list/search/run/log/add/remove; questions list/ask; relay link/status/unlink; and bounded Session event watching. Close archives a Session; reopen selects the most recently closed Session, not an arbitrary ID. Listings use the passive catalog and do not consume the app's pending resume focus.
+Included groups: Session list/catalog/show/whoami/create/ping/fork/close/reopen/rename/prompt/recover/share; agents; shells; terminal write/input/screen/resize; layouts; daemon status/permissions/restart; config get/set; peer list/open/close/watch/call and host list; apps list/search/run/log/add/remove; question list/ask; relay link/status/unlink; and bounded Session event watching. Close archives a Session; reopen selects the most recently closed Session, not an arbitrary ID. Listings use the passive catalog and do not consume the app's pending resume focus. `axo models token create|list|revoke` and `axo provider use|status` manage the Axo Cloud model provider.
 
 Bare `axo` requires foreground terminal input/output, an available registered daemon and no `--json`; it refuses nested implicit creation in a managed Session. Scripts keep using explicit `axo session create`. Signed Mac clients authenticate axod before sending requests. Explicit terminal creation/import gives its exact creating process attachment permission for only its new Session; ordinary background Session creation grants none. Attaching to an existing open Session on this Mac asks nothing (RFD0100): the terminal process gets an attachment grant for that Session only. Processes running inside a Session can attach only to it, and no grant, CLI signature or `--yes` answers the person's questions. A new terminal requires a daemon with the terminal attachment authorization contract; old blocking PTY masters are rejected without changing their shared descriptor flags.
 

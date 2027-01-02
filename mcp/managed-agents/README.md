@@ -30,8 +30,8 @@ Optional session and supervision tools are registered only when their respective
 
 Conformance implementations (the draft suite also checks metadata, session links, pagination, strict validation, capability gating, attachment behavior, and ownership):
 
-1. **Axo (`axod` + `axo-api-worker`)** ([RFD0101](../../docs/rfds/RFD0101-managed-agents-over-mcp.md)) — local stdio (`//mcp/managed-agents:axod_conformance_test`) and remote Streamable HTTP over relay (`//packages/axo-api-worker:managed_agents_mcp_test`).
-2. **Worker Reference Server** ([`reference-worker/server.ts`](reference-worker/server.ts)) — standalone Web-Standards / Cloudflare Workers Streamable HTTP server (`//mcp/managed-agents:worker_conformance_test`).
+1. **Axo (`axod` + `axo-api-worker`)** ([RFD0101](../../docs/rfds/RFD0101-managed-agents-over-mcp.md)) — local JSON-RPC conformance in `crates/axod/tests/conformance/managed_agents.rs` (`cargo test -p axod --test conformance_managed_agents`) and remote Streamable HTTP over relay in `packages/axo-api-worker/tests/managed-agents-mcp-e2e.test.ts` (`pnpm --dir packages/axo-api-worker run test:relay`).
+2. **Worker Reference Server** ([`reference-worker/server.ts`](reference-worker/server.ts)) — standalone Web-Standards / Cloudflare Workers Streamable HTTP server (`node --import tsx --test mcp/managed-agents/tests/worker-conformance.test.ts`).
 
 Executable artifacts:
 

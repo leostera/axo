@@ -1,27 +1,11 @@
-# Update the existing phone and test on iPad
+# Legacy old-ID phone update artifacts
 
-The installed phone is still `dev.leostera.axo.phone`. The person requested shipping the
-existing improvements before making AxoMobile or migrating to the new Apple identity.
+The old phone identity (`dev.leostera.axo.phone`, with `.watchkitapp` and `.complications`) predates the canonical `dev.leostera.axo` graph. The native build and install path in `tools/apple/README.md` builds and installs the canonical companion graph; old-ID artifacts are legacy and were produced only by the removed Bazel targets.
 
-This **manual-only** identity-preserving bundle layout signs the current shared universal implementation with the
-installed phone/watch/widget identifiers and development profiles. Explicitly approved owned-device
-testing uses the same build on iPhone and iPad; each device must be included in its provisioning. It preserves the app container,
-default UserDefaults (including the Secure Enclave representation), exact phone Keychain group
-and token-service name. There is no new signer, credential export, importer or second codebase.
-The canonical targets and generated Xcode project remain under `dev.leostera.axo`.
+`apple/ExistingPhoneUpdate/archive_test.sh` remains as a read-only verifier for an existing old-ID archive: it checks the old identity graph, universal iPhone/iPad device family, signatures, profiles, versions and phone Keychain group against `config.json`. `tools/apple/distribution_preflight.py --existing-installation` performs the equivalent preflight inspection. Neither command builds, installs, launches or restarts any app.
+
+Do not uninstall the old app, reset its container, replace its credential namespace, or install the canonical identity as if it were an in-place update. The canonical identity migration and preservation gates are described in [apple/DISTRIBUTION.md](../DISTRIBUTION.md) and [RFD0067](../../docs/rfds/RFD0067-preserving-apple-identity-migration.md). Never upload a development IPA to a public CDN: embedded profiles contain device metadata.
 
 ```sh
 python3 -m unittest tools/apple/preservation_probe_info_test.py tools/apple/distribution_preflight_test.py
 ```
-
-The universal main app uses the manually managed **Axo owned devices development** profile. It retains the existing development signing certificate and original device coverage, adding the owned iPad. The Xcode-managed phone-only profile is left intact; watch/widget profiles and all bundle/Keychain identities are unchanged. Install the downloaded profile locally in Xcode’s provisioning-profile directory before building. Never commit or publicly upload a development profile or IPA: it contains private device metadata.
-
-Neither command installs, launches or restarts any app. Installation is a separately approved
-device operation after checking the installed identity, recording state and signed archive.
-**Never upload this development IPA to a public CDN:** embedded profiles contain device metadata.
-
-Remove this package and `PhoneStorageIdentity.existingPhone` only after the explicit canonical
-migration is implemented, validated on the owned device and approved for retirement. Updating
-the old app is not evidence that cross-identifier migration or APNs works. AxoMobile/iPad work
-started after that release was installed. This target now lets the person test AxoMobile on both
-owned devices without using the product rename as an implicit phone-credential migration.

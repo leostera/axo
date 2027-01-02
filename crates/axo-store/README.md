@@ -10,11 +10,12 @@ Axod's SQLite catalog: the schema and its migrations, and every read and write t
 | --- | --- |
 | `schema` | `open`, `initialize_database`, the current tables and indexes, `SCHEMA_VERSION` |
 | `migrations` | Upgrading older catalogs: added columns, the Workspace cutover (v4), rekeying Sessions by UUID (v9, RFD0017) |
-| `sessions` | Session rows: creating a Session with its panes, reading open and archived Sessions, names, layouts, archiving and reopening |
+| `sessions`, `session_ext` | Session rows: creating a Session with its panes, reading open and archived Sessions, names, layouts, archiving and reopening |
 | `shells` | Shell (pane) rows: inserting terminals, archiving one pane and pruning it from the layout |
-| `pi` | Each Session's Pi history file, bridge socket path and bridge credential |
+| `pi`, `coding` | Each Session's agent history file, Pi bridge socket path and credential, and Codex/Windows conversation storage |
 | `metadata` | `daemon_metadata`: settings, the host ID, the last client viewport |
 | `host_link` | The host's link to an Axo account (one row) |
+| `managed_agents` | Managed-agent records, session logs, branches and idempotency keys |
 | `sync` | `relay_sync`: what the cloud acknowledged of each transcript (RFD0018, RFD0027) |
 | `rows` | Parsed IDs and lifecycle states, timestamps, the "exactly one row changed" check |
 

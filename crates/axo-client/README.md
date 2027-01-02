@@ -1,8 +1,6 @@
 # Shared local axod client
 
-`//crates/axo-client:axo_client` is the Rust transport used by the shipped CLI and
-Linux native workbench. It is extracted from the CLI, not a CLI subprocess wrapper,
-new daemon, session store, account manager or application-authentication scheme.
+`axo-client` is the shared Rust local axod transport used by the shipped CLI. It is extracted from the CLI, not a CLI subprocess wrapper, new daemon, session store, account manager or application-authentication scheme.
 
 - Negotiates the existing protocol and checks advertised request methods.
 - Limits outgoing requests to 8 MiB and incoming newline JSON frames to 32 MiB;
@@ -13,7 +11,7 @@ new daemon, session store, account manager or application-authentication scheme.
   deadlines; connect/negotiation/stream-opening also have five-second bounds.
 - Settings reads/writes check that replies name the requested key. Commands/ranges
   remain daemon-validated and persisted; a lost write acknowledgement is unknown,
-  not failure proof. The GTK caller requires reload before offering a retry.
+  not failure proof. Callers require reload before offering a retry.
 - Opens event streams as the first request on their own connection; parses batches
   into shared protocol events and ends lagged/cancelled/invalid subscriptions.
   Consumers must relist and resubscribe, not display stale state as live.
@@ -57,8 +55,8 @@ Dropping the reporter cancels its socket/delivery, not a write already admitted.
 
 A private socket/same UID does **not** grant privileged-app identity. This client
 never impersonates `Peer::Relay`, launches/upgrades axod, reads credentials or
-changes pairing. Native workbench policy and presentation remain separate from
-wire framing. Swift currently retains its existing native client implementation.
+changes pairing. Client policy and presentation remain separate from wire framing;
+Swift and the Windows backend retain their own client implementations.
 
 Run `cargo test -p axo-client -p axo-cli` (the CLI e2e target
 requires the platform daemon build dependencies).

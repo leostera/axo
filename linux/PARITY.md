@@ -1,48 +1,32 @@
 # Linux parity worklist
 
-Source-only development on `leostera/linux-support`; not a Linux release claim.
-Installed executables are immutable older snapshots. No live restart/replacement,
-main integration, push or publication without approval. One installed Axo only.
+Linux ships as a headless host (`axod`, `axo`, `axo-askpass`, `AxoPi/`) and a manual systemd user `.deb`; there is no native Linux desktop UI. Clients reach a Linux host through the CLI, web, iPhone/iPad, or account-wide MCP. See [linux/README.md](README.md) for build, packaging, computer-use and host-download contracts.
 
-## Completed source checkpoints
+## Implemented
 
-- [x] Real pinned Ghostty/GTK rendering, shared v2/v3 attachment ownership/captured grid.
-- [x] Persisted split workbench, detach-only selection/quit, native settings and guarded tray.
-- [x] Blocked-input pane/daemon teardown with bounded regression workers (`2d26f6a8`).
-- [x] Shared live catalog/readiness/reconnect policy (`49fa4499`).
-- [x] Native output-EOF retry, stale attachment cancellation, no input replay (`a2682177`).
-- [x] Exact-layout pane-state reconciliation: retain healthy native widgets/attachments and fence superseded slot callbacks.
+- [x] Shared Rust daemon, SQLite catalog, agent adapters, relay host and local IPC (`crates/`).
+- [x] Headless runtime archive and smoke/runtime contracts (`linux/build_runtime.sh`, `linux/smoke.py`, `linux/runtime_test.py`).
+- [x] Native Debian/Ubuntu user-unit package with source/binary provenance and install/upgrade smoke (`linux/build_deb.py`, `linux/deb_smoke.py`).
+- [x] Non-overwriting `axo cli install` and headless daemon status checks.
+- [x] Pinned Cua computer use for X11/AT-SPI with logind lock checks, GNOME 50 helper refusal, and explicit native-Wayland opt-in.
+- [x] Sudo input through `axo-askpass` and sealed, receipt-only `request_input` (`RFD0059`).
+- [x] Blocked-input pane/daemon teardown on Linux using `TIOCSETD(N_NULL)` after confirmed child exit.
 
-## Ordered implementation
+## Remaining work
 
-- [x] Native viewport publication: actual metrics, coalescing, reconnect and unattached panes (RFD0058); source-only, no guessed metrics in an empty cold workbench.
-- [x] Session creation in current context/Home/native folder, one pending intent and explicit uncertain-write review (isolated source acceptance).
-- [x] Foreground-only dormant Pi wake; no background initiation, automatic uncertain retry or force fallback (isolated source acceptance).
-- [ ] Layout editing and ordered persistence; ratio/topology reconciliation, focus/navigation and split/close availability.
-- [ ] Busy-aware archive/close/reopen, captured IDs and unknown-busy refusal.
-- [ ] Grouping/order/seen policy, palette, peer hosts and remote-view/session distinctions.
-- [ ] Remaining general/appearance/agent/remote-access preferences; supported controls only.
-- [ ] Attention/notifications/branding and single-instance/reopen UX.
-- [ ] Reproducible install/update artifacts, supported dependency/kernel matrix, consented upgrade and rollback.
+- [ ] Linux GUI secure form binding acceptance (in progress; `RFD0080`) beyond the isolated GTK fixture, including browser coverage.
+- [ ] Native Wayland/GPU/scaling/keyboard/IME/clipboard/accessibility acceptance; X11 fixture results are not desktop parity.
+- [ ] Real GNOME/Wayland capture and focus-bound input without the disabled GNOME 50 WinRects helper.
+- [ ] Broader supported kernel/distribution matrix and full cold-restart/process-failure matrix.
+- [ ] Consented in-place update/rollback workflow for installed runtimes; `.deb` installation remains manual.
+- [ ] Linux-native acceptance lanes beyond the current CI Rust/JS/Spock gates and packaging tests.
 
-## Acceptance gates (not replaced by fixture tests)
+## Acceptance gates
 
-- [ ] Native Mac regression/behavior comparison for changed shared contracts.
-- [ ] Real Linux Wayland/GPU/scaling/keyboard/IME/clipboard/accessibility acceptance.
-- [ ] Real supported desktop panels, absent-tray behavior and desktop lifecycle.
-- [ ] Full cold daemon restart/process/runtime failure matrix (owned dormant-wake restore is covered).
-- [ ] Broader supported kernels/distributions and installation/rollback/data preservation.
-- [ ] Approved single installed-runtime update/dogfood, without resetting identity or data.
+- [ ] Native macOS regression/behavior comparison for changed shared contracts.
+- [ ] Isolated Xvfb/D-Bus tests and real-hardware desktop acceptance kept separate; never count software X11 rendering as physical desktop acceptance.
+- [ ] Preserve host identity, Sessions, panes and user settings across approved runtime updates.
 
 ## Deliberate blockers
 
-Linux privileged approval/secure input stays fail-closed until application
-identity and field/origin binding have a reviewed implementation. GNOME 50
-capture/focus/input guards stay enabled; missing safe upstream support is a blocker,
-not permission to bypass. Authentication secrets, real transcripts/screenshots,
-private logs and backups do not belong in commits.
-
-Use private HOME/Xvfb/D-Bus/sockets/fixture daemons for tests. Advance this list with
-specific checks and honest limits, never by counting a simulated tray or software
-X11 rendering as real desktop acceptance. Progress timers should re-arm only while
-work is active, and stop at an approval/platform blocker rather than idle-looping.
+Local signed-app authority is macOS-only, so privileged local IPC stays fail-closed on Linux; person answers arrive through the authenticated relay. GNOME 50 capture/focus/input guards stay enabled; missing safe upstream support is a blocker, not permission to bypass. Authentication secrets, real transcripts/screenshots, private logs and backups do not belong in commits. Use private HOME/Xvfb/D-Bus/sockets/fixture daemons for tests.

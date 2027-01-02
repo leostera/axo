@@ -1,6 +1,6 @@
 # Axo protocol schemas
 
-This directory is the versioned wire-contract source for Axo clients and relays. Protocol v1 is defined by the JSON Schemas under [`v1/`](v1/): common host/session values, AxoMac↔axod local JSON-RPC, host-scoped remote RPC, and server-to-client events.
+This directory is the versioned wire-contract source for Axo clients and relays. Protocol v1 is defined by the JSON Schemas under [`v1/`](v1/): common host/session values (`common.schema.json`), local AxoMac↔axod JSON-RPC (`local-rpc.schema.json`), host-scoped remote RPC (`host-relay.schema.json`), server-to-client events (`events.schema.json`), pairing (`pairing.schema.json`) and apps (`apps.schema.json`). The current daemon negotiates protocol 2 (`axo.protocol.negotiate` in `crates/axo-protocol/src/rpc.rs`) and keeps v1 compatibility; newer methods such as forks, shares, timers and managed agents are documented by `crates/axo-protocol/src/rpc.rs` and `packages/axo-api/src`.
 
 ## Versioning
 

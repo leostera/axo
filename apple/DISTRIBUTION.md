@@ -6,15 +6,17 @@ migration, a restart, notarization, TestFlight/App Store upload, or public publi
 
 ## Current delivery path
 
-Continue direct, identity-preserving development installs using
-`//apple/ExistingPhoneUpdate:ipa`. It is the universal old-ID phone/iPad build with its
-existing watch/widget graph. Do not uninstall it, replace its credential namespace, or
-install the canonical identity as if it were an in-place update. Follow
-[AxoMobile/AGENTS.md](AxoMobile/AGENTS.md).
+Build and install the canonical companion graph (`dev.leostera.axo`, `.watch`,
+`.watch.complications`) with the native tooling in [tools/apple/README.md](../tools/apple/README.md):
+`tools/apple/build_mobile_app.py` produces the signed development IPA and source-bound evidence,
+and `tools/apple/install_mobile.py` performs the identity-preserving in-place device check/install.
+Follow [AxoMobile/AGENTS.md](AxoMobile/AGENTS.md).
 
-The canonical graph remains `dev.leostera.axo`, `.watch`, `.watch.complications`.
-Identifier preparation is not credential migration. No app submissions are required for
-these foundations, and none are performed by these commands.
+The old-ID (`dev.leostera.axo.phone`) archive path is legacy; verify old artifacts read-only with
+`apple/ExistingPhoneUpdate/archive_test.sh` or `distribution_preflight.py --existing-installation`.
+Do not uninstall the old app, replace its credential namespace, or install the canonical identity
+as if it were an in-place update of the old ID. Identifier preparation is not credential migration.
+No app submissions are required for these foundations, and none are performed by these commands.
 
 ## Direct-download Mac releases
 
@@ -120,21 +122,20 @@ python3 -m unittest tools/apple/preservation_probe_info_test.py
 The canonical development profile names in `config.json` are **Axo canonical mobile development**,
 **Axo canonical watch development** and **Axo canonical complications development**. Download
 these privately from the approved team; profiles and their device lists never belong in Git.
-The canonical device target is `//apple/AxoMobile:AxoMobile_ipa`. Its executable signing gate is
-`//apple/AxoMobile:preservation_archive_test` with the same probe switch; use
-`--watchos_cpus=device_arm64` for the owned Watch graph. The normal, non-probe signing gate is
-`//apple/AxoMobile:distribution_archive_test` without that switch. A skipped target or missing
-IPA is not a successful build. Inspect both signed graphs and require the source and destination
-migration groups to match for each device role before installing either. Canonical Watch/widget
-signatures use exact default groups, never the profile wildcard or `com.apple.token` grant;
-this is not permission to narrow an already-installed Watch namespace without preservation proof.
+The Bazel-era preservation/migration archive targets were removed with Bazel. The source gates
+(`AXOIdentityMigrationMode`, `MobileTransferRuntime`, `EnclavePreservationProbe`) and the Python
+preflight/probe checks remain; build signed artifacts with XcodeGen/xcodebuild as documented in
+[tools/apple/README.md](../tools/apple/README.md), then inspect them with
+`tools/apple/distribution_preflight.py` before installing anything. A missing IPA is not a
+successful build. Inspect both signed graphs and require the source and destination migration
+groups to match for each device role before installing either. Canonical Watch/widget signatures
+use exact default groups, never the profile wildcard or `com.apple.token` grant; this is not
+permission to narrow an already-installed Watch namespace without preservation proof.
 
 If the Watch already has a canonical app whose signed scope/state is unresolved, do not replace
-it as a side effect of a phone probe. `//apple/AxoMobile:AxoMobilePreservation_ipa` is a gated,
-mobile-only probe with no Watch/widget payload. Verify it with
-`//apple/AxoMobile:mobile_preservation_archive_test` and the preservation switch; direct inspection
-also requires `--migration --mobile-probe-only`. It fails to build without the staging switch and
-cannot pass the ordinary full-family distribution gate. It is not a shipping app or Watch migration.
+it as a side effect of a phone probe. A mobile-only preservation probe has no Watch/widget
+payload and must be inspected with `--migration --mobile-probe-only`; it is not a shipping app or
+Watch migration.
 
 The source retains its default Keychain group first, adds only the migration group, and keeps
 its normal UI. The canonical probe has a separate read-only root: no account, workbench,
