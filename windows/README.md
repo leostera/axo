@@ -171,6 +171,23 @@ you are ready; terminal processes and active turns stop at that point. Previous 
 on disk. There is no automatic download/update feed, startup registration or Authenticode signature
 yet; the manifest checks package integrity, not publisher identity.
 
+### Host download artifact
+
+The public host download for Windows x64 is a ZIP named
+`axo-<version>-<sha12>-x86_64-pc-windows-gnu.zip` containing `axod.exe`, `README.md`, and
+`licenses/`. It is listed by `https://axo.leostera.dev/download` and
+`https://axo.leostera.dev/api/downloads` with its size and SHA-256, and is published into the same
+`latest.json` release as the Mac and Linux artifacts with `tools/release/publish_host.sh
+--target x86_64-pc-windows-gnu --file <zip> --commit <full-sha>`.
+
+`axod.exe` is a genuine Windows PE32+ Rust host daemon (named-pipe transport, Codex app-server
+adapter, computer use). The Windows `axo.exe` CLI is not yet portable in this release: `axo-cli`
+currently links Unix PTY/attach code and `axo-client` uses Unix sockets, so a full Windows CLI
+needs those modules gated/ported to named pipes before it can be included. Cross-building
+`axod.exe` from macOS uses the stable Rust toolchain's `x86_64-pc-windows-gnu` target and
+mingw-w64 (`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc`); the native
+Windows path remains `./windows/build.ps1`.
+
 An installed shortcut preserves a configured profile through `Axo.exe --profile <absolute JSON path>`.
 The file contains only `ServerDirectory`, `DesktopConfig`, `PipeName` and an optional
 `CodexExecutable`; it points at existing data rather than copying conversations or credentials.

@@ -6,6 +6,9 @@ Axo is an agentic workspace for working with coding agents across your Mac, iPho
 
 Headless Linux and Windows hosts run the same Rust `axod` daemon and `axo` CLI. See
 [`linux/README.md`](linux/README.md) and [`windows/README.md`](windows/README.md) for setup and builds.
+Host downloads for macOS, Linux, and Windows are listed at [`/download`](https://axo.leostera.dev/download)
+and as JSON at [`/api/downloads`](https://axo.leostera.dev/api/downloads), backed by the same
+`latest.json` release pointer and per-artifact SHA-256/size integrity.
 
 ## What is in this repository?
 

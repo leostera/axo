@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { parseWebviewRoute } from "@axo/protocol";
 import { CloudflareSignInApp } from "./cloudflare-sign-in-app";
 import { LandingPage } from "./landing-page";
+import { DownloadsPage } from "./downloads-page";
 import { isSessionsPath, projectPath } from "./chat/route";
 import { SharedSession } from "./chat/shared-session";
 import { WidgetRoute } from "./chat/widget-frame";
@@ -19,6 +20,7 @@ const isAppPath = path === "/app" || path.startsWith("/app/") || isSessionsPath(
 // The signed-in app without signing in, for the browser tests against a fake API.
 const chatTestPath = "/__tests__/chat";
 const isChatTestPath = import.meta.env.DEV && (path === chatTestPath || path.startsWith(`${chatTestPath}/`));
+const isDownloadsPath = path === "/download" || path === "/downloads";
 const sharedSessionId = /^\/s\/([A-Za-z0-9_-]{22})(?:\/[^/]+)?\/?$/.exec(path)?.[1];
 const agentPage = parseWebviewRoute(path) ?? undefined;
 
@@ -27,7 +29,9 @@ if (sharedSessionId) document.documentElement.classList.add("share-document");
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {agentPage ? <WidgetRoute asset={agentPage} /> : isAppPath
+    {agentPage ? <WidgetRoute asset={agentPage} /> : isDownloadsPath
+      ? <DownloadsPage />
+      : isAppPath
       ? <CloudflareSignInApp />
       : sharedSessionId
         ? <SharedSession shareId={sharedSessionId} />

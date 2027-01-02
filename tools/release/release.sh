@@ -15,8 +15,13 @@ release_target() {
   esac
 }
 release_filename() {
-  release_version "$1" && [[ "$2" =~ ^[a-f0-9]{40}$ ]] && [[ "$3" =~ ^[a-z0-9_]+(-[a-z0-9]+){2,4}$ ]] || return 1
-  printf 'axo-%s-%.12s-%s.zip\n' "$1" "$2" "$3"
+  local version=$1 commit=$2 target=$3 format=${4:-zip}
+  release_version "$version" && [[ "$commit" =~ ^[a-f0-9]{40}$ ]] && [[ "$target" =~ ^[a-z0-9_]+(-[a-z0-9]+){2,4}$ ]] || return 1
+  case "$format" in
+    zip) printf 'axo-%s-%.12s-%s.zip\n' "$version" "$commit" "$target" ;;
+    tar.gz) printf 'axo-%s-%.12s-%s.tar.gz\n' "$version" "$commit" "$target" ;;
+    *) return 1 ;;
+  esac
 }
 # The SHA-256 (lowercase hex) and size in bytes of an archive, as `release_manifest` takes them.
 release_digest() { /usr/bin/shasum -a 256 "$1" | cut -d' ' -f1; }

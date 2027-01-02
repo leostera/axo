@@ -10,7 +10,9 @@ if release_newer 0.71 0.71 || release_newer 0.9 0.71 || release_newer bad 0.71; 
 if release_target amd64; then exit 1; fi
 commit=0123456789abcdef0123456789abcdef01234567
 [[ "$(release_filename 0.71 "$commit" aarch64-apple-darwin)" == axo-0.71-0123456789ab-aarch64-apple-darwin.zip ]]
-if release_filename 0.71 short aarch64-apple-darwin || release_filename 0.71 "$commit" ../escape; then exit 1; fi
+[[ "$(release_filename 0.71 "$commit" x86_64-unknown-linux-gnu tar.gz)" == axo-0.71-0123456789ab-x86_64-unknown-linux-gnu.tar.gz ]]
+[[ "$(release_filename 0.71 "$commit" x86_64-pc-windows-gnu zip)" == axo-0.71-0123456789ab-x86_64-pc-windows-gnu.zip ]]
+if release_filename 0.71 short aarch64-apple-darwin || release_filename 0.71 "$commit" ../escape || release_filename 0.71 "$commit" x86_64-unknown-linux-gnu exe; then exit 1; fi
 file="${TEST_TMPDIR:-${TMPDIR:-/tmp}}/release-manifest-$$.json"
 trap 'rm -f "$file" "$file.bad" "$file.data"' EXIT
 digest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

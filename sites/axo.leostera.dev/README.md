@@ -12,6 +12,28 @@ The unified site is deployed at `axo.leostera.dev`. `deployment.ts` names each d
 
 `./tools/release/publish.sh` (or `pnpm run publish:mac`) derives the target from the built executable, uploads its immutable `releases/axo-<version>-<sha>-<triplet>.zip`, and writes `latest.json` last. The pointer has `{version,build,axodBuild,commit,artifacts:{[triplet]:filename}}`; commit is the full SHA and filenames use its first 12 characters. Only platforms actually built are advertised. Publication remains single-writer and versions/builds must increase; a partial retry may reuse matching signed content but cannot overwrite an immutable artifact with different content. The bucket is `publish.bucket` in `config.json`.
 
+## Host downloads (Mac, Linux, Windows)
+
+The public download directory is `GET /api/downloads` (JSON, no-store): it reads `latest.json` and returns `version`, `build`, `axodBuild`, `commit`, and one entry per advertised artifact with `platform` (`macos`/`linux`/`windows`), `arch`, `target`, `filename`, immutable `url`, `format`, `sha256`, and `size`. The `/download` page renders these entries with checksums and sizes; `/install` remains the Mac app shell installer.
+
+After the Mac release creates `latest.json`, add Linux/Windows host archives to the same release with `tools/release/publish_host.sh` (it preserves the Mac entry and every other target):
+
+```sh
+# Build the Linux runtime on an x86_64 Linux host from the release commit, then package it
+# with a target-qualified filename (axod, axo, axo-askpass, AxoPi/).
+./linux/build_runtime.sh dist/axo-<version>-<sha12>-x86_64-unknown-linux-gnu.tar.gz
+
+# Build Windows x64 axod.exe on Windows (or cross-build with Rust's x86_64-pc-windows-gnu
+# target and mingw-w64) and zip it with README.md and licenses/ as
+# axo-<version>-<sha12>-x86_64-pc-windows-gnu.zip.
+
+./tools/release/publish_host.sh --commit <full-sha> \
+  --target x86_64-unknown-linux-gnu --file dist/axo-<version>-<sha12>-x86_64-unknown-linux-gnu.tar.gz \
+  --target x86_64-pc-windows-gnu --file dist/axo-<version>-<sha12>-x86_64-pc-windows-gnu.zip
+```
+
+The host publisher validates archive members (Linux tar.gz requires `axod`, `axo`, `axo-askpass`, and `AxoPi/index.js`; Windows zip requires a PE `axod.exe`), uploads immutable `releases/<filename>` objects first, refuses to overwrite different bytes, merges `artifacts` and `integrity` into the existing pointer, and writes `latest.json` last. Keep all artifacts in one release on the same version, build, and commit.
+
 Old `/cdn/Axo.app.json` and `/cdn/Axo.app[.zip]` URLs are derived compatibility views, not separately published mutable copies. Before the first new-format publication, those views and the ARM shell installer can bootstrap from existing `mac/Axo.app.*` objects. Malformed new pointers fail closed. Deploy these Worker routes before the first new-format publication. New native updaters use only `latest.json` and verify captured release metadata and signatures before swapping. See [RFD0048](../../docs/rfds/RFD0048-release-artifacts.md).
 
 ## Shared-session viewer prototype

@@ -1,5 +1,6 @@
 import api, { liveSnapshot } from "@axo/api-worker";
 import { installScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
+import { downloadsResponse } from "./downloads.ts";
 import { readStoredSnapshot, servableShare, sharePageHtml, shareRoute, transcriptResponse, type ShareRoute } from "./share-page.ts";
 
 export {
@@ -91,6 +92,7 @@ export default {
   async fetch(request: Request, env: WorkerEnvironment, executionContext: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/install") return installScriptResponse(request);
+    if (pathname === "/api/downloads") return await downloadsResponse(request, env.CDN);
     if (pathname === "/cdn/Axo.app" || pathname === "/cdn/Axo.app.zip")
       return await macAppResponse(request, env.CDN);
     if (pathname === "/cdn/Axo.app.json") return await macAppManifestResponse(request, env.CDN);

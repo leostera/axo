@@ -191,3 +191,14 @@ No installed daemon or real Session was used as a fixture.
 - Privileged local IPC calls still fail closed outside macOS. A Linux tray must not bypass those checks or treat a matching Unix UID as equivalent to an Apple code signature. Linux client authorization needs a separate design before enabling question answers or other privileged app actions.
 - Apple model metadata is omitted. Pairing, registration and daemon status identify Linux explicitly on the wire; some account clients may still present a macOS label. General Linux model/OS identification, browser launching, XDG model/cache paths, persistent systemd user-service installation, and Linux CI remain follow-up work.
 Linux hosts run the headless `axod` daemon and `axo` CLI (plus `axo-askpass` and `AxoPi/`); the GTK desktop prototype has been removed.
+
+
+## Host download artifact
+
+For a published host download, build the runtime from the release commit and pass a target-qualified output path:
+
+```sh
+./linux/build_runtime.sh dist/axo-<version>-<sha12>-x86_64-unknown-linux-gnu.tar.gz
+```
+
+The archive contains `axo`, `axod`, `axo-askpass`, and `AxoPi/`. Verify the published size and SHA-256 from `https://axo.leostera.dev/api/downloads` (or `/cdn/latest.json`), then extract and keep the files beside each other. Add it to an existing release with `tools/release/publish_host.sh --commit <full-sha> --target x86_64-unknown-linux-gnu --file <archive>`; the publisher preserves the Mac entry and uploads the immutable archive before updating `latest.json`. The `/download` page and `/api/downloads` expose Linux alongside macOS and Windows.

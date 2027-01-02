@@ -1566,6 +1566,30 @@ dialog.chat-action {
 .signin-status { margin: 0; color: var(--signin-secondary); font-size: 14px; }
 .signin-error { margin: 0; color: #ff3b30; font-size: 12px; line-height: 1.4; }
 .signin-build { margin: 0; color: var(--signin-tertiary); font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.signin-download { color: var(--signin-secondary); font-size: 14px; font-weight: 500; text-decoration: none; }
+.signin-download:hover { color: var(--signin-text); text-decoration: underline; }
+.downloads { width: 100%; height: 100%; overflow: auto; color: var(--text); background: var(--bg); }
+.downloads-inner { width: min(860px, 100%); margin: 0 auto; padding: 32px 20px 64px; }
+.downloads-header { margin-bottom: 28px; }
+.downloads-back { display: inline-block; margin-bottom: 24px; color: var(--secondary); font-size: 14px; text-decoration: none; }
+.downloads-back:hover { color: var(--text); }
+.downloads-header h1 { margin: 0 0 8px; font-size: clamp(32px, 6vw, 48px); line-height: 1; }
+.downloads-header p { margin: 0 0 8px; color: var(--secondary); font-size: 16px; line-height: 1.45; }
+.downloads-version { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.downloads-status, .downloads-error, .downloads-missing { color: var(--secondary); font-size: 14px; }
+.downloads-error { color: var(--red); }
+.downloads-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.downloads-card { padding: 20px; border: 0.5px solid var(--separator); border-radius: 18px; background: var(--surface); }
+.downloads-card h2 { margin: 0 0 6px; font-size: 20px; }
+.downloads-card p { margin: 0 0 14px; color: var(--secondary); font-size: 14px; line-height: 1.45; }
+.downloads-list { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; }
+.downloads-list li { display: grid; gap: 6px; }
+.downloads-button { display: flex; min-height: 44px; align-items: center; justify-content: center; padding: 8px 14px; border-radius: 12px; color: var(--bg); background: var(--text); font-size: 14px; font-weight: 600; text-align: center; text-decoration: none; }
+.downloads-button:hover { opacity: 0.85; }
+.downloads-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; color: var(--secondary); font-size: 12px; overflow-wrap: anywhere; }
+.downloads-checksum { display: block; color: var(--secondary); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.downloads-note { margin: 14px 0 0; font-size: 12px; }
+.downloads-note code { overflow-wrap: anywhere; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* Apps (RFD0016) */

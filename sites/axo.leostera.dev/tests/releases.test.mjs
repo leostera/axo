@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { parseRelease, macArtifact } from "../src/releases.ts";
 import { latestReleaseResponse, releaseArtifactResponse, macAppManifestResponse, macAppResponse, installScript, archiveCheckScript, MAC_APP_KEY, MAC_APP_MANIFEST_KEY } from "../src/install.ts";
+import { classifyTarget, downloadsResponse, hostDownloads } from "../src/downloads.ts";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -109,4 +110,64 @@ test("installer parses and selects an immutable target without executing install
   assert.ok(script.includes("/cdn/latest.json"));
   assert.ok(script.includes('"$AXO_ORIGIN/cdn/$artifact"'));
   assert.ok(script.includes('"$build" = "$expected_build"'));
+});
+
+test("release parsing accepts Linux tarballs and Windows zips alongside Mac archives", () => {
+  const linux = "axo-0.71-0123456789ab-x86_64-unknown-linux-gnu.tar.gz";
+  const windows = "axo-0.71-0123456789ab-x86_64-pc-windows-gnu.zip";
+  const multi = {
+    ...release,
+    artifacts: { ...release.artifacts, "x86_64-unknown-linux-gnu": linux, "x86_64-pc-windows-gnu": windows },
+    integrity: {
+      ...release.integrity,
+      "x86_64-unknown-linux-gnu": { sha256: digest, size: 2048 },
+      "x86_64-pc-windows-gnu": { sha256: digest, size: 4096 },
+    },
+  };
+  const parsed = parseRelease(multi);
+  assert.equal(parsed.artifacts["x86_64-unknown-linux-gnu"], linux);
+  assert.equal(parsed.artifacts["x86_64-pc-windows-gnu"], windows);
+  assert.throws(() => parseRelease({ ...release, artifacts: { "aarch64-apple-darwin": "axo-0.71-0123456789ab-aarch64-apple-darwin.tar.gz" }, integrity: { "aarch64-apple-darwin": { sha256: digest, size: 1 } } }));
+});
+
+test("downloads API exposes Mac, Linux and Windows in stable order with integrity", async () => {
+  const linux = "axo-0.71-0123456789ab-x86_64-unknown-linux-gnu.tar.gz";
+  const windows = "axo-0.71-0123456789ab-x86_64-pc-windows-gnu.zip";
+  const multi = {
+    ...release,
+    artifacts: { ...release.artifacts, "x86_64-unknown-linux-gnu": linux, "x86_64-pc-windows-gnu": windows },
+    integrity: {
+      ...release.integrity,
+      "x86_64-unknown-linux-gnu": { sha256: digest, size: 2048 },
+      "x86_64-pc-windows-gnu": { sha256: digest, size: 4096 },
+    },
+  };
+  const store = bucket({ "latest.json": JSON.stringify(multi), ["releases/" + arm]: "archive" });
+  const response = await downloadsResponse(request("latest.json"), store);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const payload = await response.json();
+  assert.deepEqual(payload.downloads.map((entry) => entry.target), ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]);
+  assert.deepEqual(payload.downloads.map((entry) => entry.url), ["/cdn/" + arm, "/cdn/" + linux, "/cdn/" + windows]);
+  assert.deepEqual(payload.downloads.map((entry) => entry.format), ["zip", "tar.gz", "zip"]);
+  assert.deepEqual(payload.downloads.map((entry) => entry.size), [1024, 2048, 4096]);
+  assert.equal(payload.downloads[0].sha256, digest);
+  const head = await downloadsResponse(request("latest.json", "HEAD"), store);
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  assert.equal((await downloadsResponse(request("latest.json", "POST"), store)).status, 405);
+});
+
+test("downloads API reports missing/malformed pointers and unknown targets cleanly", async () => {
+  assert.equal((await downloadsResponse(request("latest.json"), bucket({}))).status, 404);
+  const malformed = await downloadsResponse(request("latest.json"), bucket({ "latest.json": '{"artifacts":{}}' }));
+  assert.equal(malformed.status, 503);
+  assert.deepEqual(await malformed.json(), { error: "Invalid release manifest" });
+  assert.deepEqual(classifyTarget("x86_64-unknown-linux-gnu"), { platform: "linux", arch: "x86_64" });
+  assert.deepEqual(classifyTarget("aarch64-apple-darwin"), { platform: "macos", arch: "arm64" });
+  assert.deepEqual(classifyTarget("x86_64-pc-windows-gnu"), { platform: "windows", arch: "x86_64" });
+  assert.equal(classifyTarget("weird"), null);
+  const legacy = parseRelease({ ...release, integrity: undefined });
+  assert.equal(hostDownloads(legacy)[0].sha256, null);
+  assert.equal(hostDownloads(legacy)[0].size, null);
 });

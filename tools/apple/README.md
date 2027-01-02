@@ -53,6 +53,8 @@ AXO_NOTARIZED_ARCHIVE="$VERIFIED_STAPLED_ZIP" ./tools/release/publish.sh
 
 The publisher checks clean primary pushed main, embedded source, Developer ID/team/runtime/timestamps, app ticket/Gatekeeper, code-directory equivalence before/after repacking, immutable content and exact served-byte integrity. It advances `latest.json` last. The updater remains ZIP-based; the SDK's DMG is retained separately rather than silently changing the download protocol.
 
+After the Mac release creates `latest.json`, add Linux and Windows host archives to the same release with `tools/release/publish_host.sh` (see `sites/axo.leostera.dev/README.md`). It preserves the Mac entry and merges `artifacts`/`integrity` entries for the host targets, uploading immutable host archives before advancing `latest.json` again.
+
 ## Install without resetting identities
 
 Approval receipts are **correlation records, not cryptographic authorization tokens**. The operator must obtain real fresh scoped human acceptance through the supported approval mechanism. A JSON file cannot manufacture consent. Publication, Apple uploads, restarting active Macs and a legacy Watch account cutover are separate decisions. Check draft/recording safety near cutover; respect locks and protected input.

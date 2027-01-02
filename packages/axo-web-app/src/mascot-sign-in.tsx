@@ -34,6 +34,7 @@ export function MascotSignIn({ signInUrl, status, error, onSignIn }: { signInUrl
             Continue with Cloudflare
           </a>
         )}
+        <a className="signin-download" href="/download">Download for Mac, Linux &amp; Windows</a>
         <p className="signin-build">axo web · {__AXO_WEB_BUILD__}</p>
       </div>
     </main>
