@@ -53,10 +53,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             arch: ARM64
-          - os: macos-15-intel
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             arch: X64
           - os: ubuntu-24.04
@@ -109,6 +109,9 @@ jobs:
       - name: Install JS dependencies
         if: matrix.target != 'x86_64-pc-windows-msvc'
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: Prepare Ghostty VT for aarch64 Linux
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: ./.github/scripts/prepare-ghostty-vt.sh
       - name: Build and package
         if: matrix.target != 'x86_64-pc-windows-msvc'
         run: ./.github/scripts/package-target.sh ${{ matrix.target }}

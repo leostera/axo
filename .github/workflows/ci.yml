@@ -38,8 +38,8 @@ jobs:
           set -euo pipefail
           node --test .github/scripts/release/*.test.mjs
           python3 -c 'import ast; ast.parse(open(".github/scripts/verify_release.py").read())'
-          bash -n .github/scripts/package-target.sh
-          shellcheck .github/scripts/package-target.sh
+          bash -n .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
+          shellcheck .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
 
   gates-rust-linux:
     name: Gates · Rust (Linux)
@@ -64,7 +64,7 @@ jobs:
       - name: Prepare pinned third-party Rust dependencies
         run: node tools/rust/prepare.mjs
       - name: Rust workspace tests
-        run: cargo test --workspace --exclude axo-sudo --exclude axo-server
+        run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod-loadtest
       - name: Rust server tests (serialized)
         run: cargo test -p axo-server -- --test-threads=1
       - name: Rust sudo tests
@@ -97,7 +97,7 @@ jobs:
 
   gates-apple:
     name: Gates · SwiftPM & tooling (macOS)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -129,10 +129,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             arch: ARM64
-          - os: macos-15-intel
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             arch: X64
     runs-on: ${{ matrix.os }}
@@ -222,6 +222,9 @@ jobs:
             dpkg-dev fakeroot
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - name: Prepare Ghostty VT for aarch64 Linux
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: ./.github/scripts/prepare-ghostty-vt.sh
       - name: Build and package
         run: ./.github/scripts/package-target.sh ${{ matrix.target }}
       - name: Check exact binary version
