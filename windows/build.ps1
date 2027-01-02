@@ -1,6 +1,8 @@
 param(
     [switch]$Test,
-    [switch]$ForkCodex
+    [switch]$ForkCodex,
+    [switch]$Installer,
+    [string]$InnoCompiler = ''
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -63,5 +65,15 @@ try {
     }
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
     Write-Host "Built $(Join-Path $outDir 'axod.exe') and $(Join-Path $outDir 'axo.exe')"
+    if ($Installer) {
+        $installerArgs = @{
+            PayloadDir = $outDir
+            Version = [string]$buildConfig.version
+            Commit = "$revision"
+        }
+        if ($InnoCompiler) { $installerArgs.InnoCompiler = $InnoCompiler }
+        & (Join-Path $PSScriptRoot 'installer/build.ps1') @installerArgs
+        if (-not $?) { throw 'The Windows installer build failed.' }
+    }
 }
 finally { Pop-Location }

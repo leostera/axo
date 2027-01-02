@@ -166,13 +166,69 @@ results, not arbitrary shell commands allowed by Full Access.
 
 ## Install and update
 
-**Settings → About → Install This Build** verifies the bundled SHA-256 manifest, stages a release
-under %LOCALAPPDATA%/Programs/Axo/releases, and adds a Start menu shortcut. **Update from Package…**
-accepts a locally selected Axo ZIP with the manifest at its root. Neither action needs Administrator
-rights, stops a process, nor replaces the running release. Relaunch and restart the daemon when
-you are ready; terminal processes and active turns stop at that point. Previous releases remain
-on disk. There is no automatic download/update feed, startup registration or Authenticode signature
-yet; the manifest checks package integrity, not publisher identity.
+The Windows host installer is `axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe`.
+It is per-user and never requires Administrator: it installs `axod.exe`, `axo-host.ps1`, `Axo.ico`,
+`README.md` and `licenses/` under `%LOCALAPPDATA%\Programs\Axo`, registers the per-user scheduled
+task `Axo Host` to start `axod.exe` at logon, adds the `Axo Host` Start menu shortcut and adds an
+Add/Remove Programs entry. The task runs `axod.exe` hidden through a per-process PowerShell wrapper
+(no machine-wide execution-policy or trust changes) and restarts it on failure. The standard
+per-user server directory is `%LOCALAPPDATA%\Axo\server` and the pipe is
+`\\.\pipe\Axo-<SID>`. Data, profiles, conversations and credentials are never deleted by
+install, upgrade or uninstall.
+
+Interactive installs run the setup exe normally. Unattended and scripting use:
+
+```powershell
+# Install silently (per-user, no UAC). /quiet is an alias for /VERYSILENT /SUPPRESSMSGBOXES /NORESTART.
+.\axo-setup-0.133-<sha12>-x86_64-pc-windows-gnu.exe /quiet
+
+# Link this PC immediately with a one-time code from a signed-in Axo client.
+.\axo-setup-0.133-<sha12>-x86_64-pc-windows-gnu.exe /quiet --pair-code ABCD-EFGH
+
+# Interactive --pair asks for the XXXX-YYYY code in the wizard. Pair later with the Start menu
+# shortcut or:
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Axo\axo-host.ps1" pair
+
+# Uninstall silently (the interactive /uninstall opens the standard uninstaller UI).
+.\axo-setup-0.133-<sha12>-x86_64-pc-windows-gnu.exe /uninstall /quiet
+```
+
+`/DIR=<path>`, `/LOG=<path>`, `/TASKNAME=<name>`, `/SERVERDIR=<absolute path>`, `/PIPE=<pipe>`,
+`/CODEX=<path>` and `/RELAYURL=<url>` are available for development and isolated test installs.
+Installing over an existing install stops only the daemon launched from the target install
+directory (matched by executable path), replaces the files, re-registers the task, starts the new
+daemon and preserves the server directory and pairing. The uninstaller stops the owned daemon and
+task, removes the Start menu shortcut, files, registry configuration and Add/Remove Programs entry,
+and leaves the server directory intact. `axo-host.ps1` also exposes `run`, `register`, `start`,
+`stop`, `pair`, `status` and `uninstall` for operators.
+
+### Build the installer
+
+Inno Setup 6 is required (matching the Cinex Windows packaging). Build it on Windows with:
+
+```powershell
+./windows/build.ps1 -Installer
+# or, for a prebuilt payload directory containing axod.exe, README.md and licenses/:
+./windows/installer/build.ps1 -PayloadDir <dir> -Version 0.133 -Commit <full-sha>
+```
+
+`build.ps1` finds `ISCC.exe` on `PATH`, under `%LOCALAPPDATA%\Programs\Inno Setup 6`, or under
+Program Files; pass `-InnoCompiler <path>` to override. The output is
+`windows/installer/dist/axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe`. On a Windows
+machine with no existing Axo Host installer entry, `windows/installer/smoke.ps1 -Installer <exe>`
+runs an isolated install/reinstall/uninstall cycle with unique task, pipe and directories and
+refuses to overwrite an existing install. The public exe is
+a small Rust launcher with the Inno setup appended as a payload (`AXOSETU1` footer), so it can
+accept `/quiet` and `/uninstall` on the same artifact as standard Inno flags. Inno Setup has no
+native `/quiet` or `/uninstall` switch and cannot re-exec itself before installation starts.
+
+Trade-offs: Inno Setup gives the standard per-user Windows installer, Add/Remove Programs entry,
+uninstaller and `/VERYSILENT` behavior used by Cinex without an MSI toolchain or custom action
+framework. A scheduled task (rather than Cinex's `HKCU\...\Run`) keeps the headless `axod.exe`
+console hidden and restarts it on failure. The build is unsigned by default; `build.ps1 -SignTool
+<signtool command>` configures Inno Setup's `SignTool=axo` and signs the uninstaller, while the
+outer launcher must be signed after the payload is appended. Obtaining or using a certificate and
+changing trust settings remain a separate human approval gate.
 
 ### Host download artifact
 
@@ -184,6 +240,12 @@ publisher accepts). It is listed by `https://axo.leostera.dev/download` and
 lists every advertised artifact), and is published into the same
 `latest.json` release as the Mac and Linux artifacts with `tools/release/publish_host.sh
 --target x86_64-pc-windows-gnu --file <zip> --commit <full-sha>`.
+
+The per-user installer is built as
+`axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe` (see above). Wiring that `.exe` into
+`latest.json`, the downloads API/page and the release workflows is coordinator follow-up; the
+existing `latest.json` schema only advertises archive artifacts plus signed macOS installers until
+that contract is extended.
 
 `axod.exe` is a genuine Windows PE32+ Rust host daemon (named-pipe transport, Codex app-server
 adapter, computer use). Cross-building `axod.exe` from macOS uses the stable Rust toolchain's
@@ -251,7 +313,7 @@ are additive and are not yet the generic AXP agent protocol or wire-compatible r
 Pi's terminal panes; the Apple client is unchanged.
 
 Not included: raw computer scripts, local inference, the Pi bridge, voice,
-full Ghostty terminal features/configuration, automatic updates or startup registration. Tool history
+full Ghostty terminal features/configuration, automatic updates or Authenticode signing. Tool history
 is reconstructed from Codex's native rollout on reconnect, including activity predating this adapter.
 In-flight output not yet recorded by Codex cannot be recovered after a crash. Providers may expose
 no reasoning summaries; encrypted reasoning records are not a substitute for public summaries. Terminal replay is bounded to 2 MiB per shell and the native VT surface is a
