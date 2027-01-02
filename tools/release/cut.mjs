@@ -119,9 +119,9 @@ export function checkEnvironment(raw, policies) {
 }
 
 export async function protectedEnvironment(run) {
-  const prefix = ["gh", "api", `repos/${REPO}/environments/release`];
-  const env = JSON.parse(await run(prefix));
-  const policies = JSON.parse(await run([...prefix, "deployment-branch-policies"]));
+  const base = `repos/${REPO}/environments/release`;
+  const env = JSON.parse(await run(["gh", "api", base]));
+  const policies = JSON.parse(await run(["gh", "api", `${base}/deployment-branch-policies`]));
   checkEnvironment(env, policies);
 }
 
