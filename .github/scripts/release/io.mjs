@@ -177,6 +177,21 @@ export function inspectPayloads(root, manifest) {
       const bytes = readFileSync(path);
       requireThat(bytes.length > 4096 && bytes.subarray(bytes.length - 512, bytes.length - 508).toString("ascii") === "koly",
         `${name} is not a UDIF disk image`);
+    } else if (name.endsWith(".rpm")) {
+      const bytes = readFileSync(path);
+      requireThat(bytes.length > 1024 && bytes.subarray(0, 4).toString("hex") === "edabeedb",
+        `${name} is not an RPM package`);
+    } else if (name.endsWith(".sh")) {
+      const bytes = readFileSync(path);
+      requireThat(bytes.subarray(0, 9).toString("ascii") === "#!/bin/sh", `${name} is not a sh installer`);
+    } else if (name.endsWith(".exe")) {
+      const bytes = readFileSync(path);
+      requireThat(bytes.length > 0x40 && bytes.subarray(0, 2).toString("ascii") === "MZ",
+        `${name} is not a Windows PE executable`);
+      const pe = bytes.readUInt32LE(0x3c);
+      requireThat(pe + 6 <= bytes.length && bytes.subarray(pe, pe + 4).toString("hex") === "50450000" &&
+        bytes.subarray(pe + 4, pe + 6).toString("hex") === "6486", `${name} is not an x64 PE executable`);
+      requireThat(bytes.includes(Buffer.from("AXOSETU1")), `${name} is missing the Axo setup footer`);
     } else if (name.endsWith(".zip")) {
       const members = listZip(path);
       requireMembers(name, members, ["axod.exe", "build-manifest.json"]);

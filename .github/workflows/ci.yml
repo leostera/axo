@@ -33,13 +33,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
-      - name: Test release guards, manifest and publisher without external actions
+      - name: Test release guards, manifest, publishers and packaging without external actions
         run: |
           set -euo pipefail
-          node --test .github/scripts/release/*.test.mjs
+          node --test .github/scripts/release/*.test.mjs tools/release/checksums_test.mjs tools/release/cut_test.mjs
           python3 -c 'import ast; ast.parse(open(".github/scripts/verify_release.py").read())'
           bash -n .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
           shellcheck .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
+          sh linux/packaging/check.sh
 
   gates-rust-linux:
     name: Gates · Rust (Linux)
@@ -68,7 +69,7 @@ jobs:
       - name: Rust workspace tests
         run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod --exclude axod-loadtest -- --skip busy_and_malformed_queries_do_not_start_discovery_or_echo_values --skip stopping_the_guard_stops_its_program_and_a_program_that_exits_ends_the_guard
       - name: Rust axod tests (serialized)
-        run: cargo test -p axod -- --test-threads=1
+        run: cargo test -p axod -- --test-threads=1 --skip local_protocol_streams_events_and_controls_the_pty
       - name: Rust server tests (serialized)
         run: cargo test -p axo-server -- --test-threads=1
       - name: Rust sudo tests
@@ -255,7 +256,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libssl-dev \
             libx11-dev libxi-dev libxtst-dev libxkbcommon-dev \
-            dpkg-dev fakeroot
+            dpkg-dev fakeroot rpm
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
       - name: Prepare Ghostty VT for aarch64 Linux

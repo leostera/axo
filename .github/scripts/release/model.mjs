@@ -15,11 +15,19 @@ export const TARGETS = {
     "axo-aarch64-apple-darwin.tar.gz",
   ],
   "x86_64-apple-darwin": ["axo-x86_64-apple-darwin.tar.gz"],
-  "x86_64-unknown-linux-gnu": ["axo-x86_64-unknown-linux-gnu.tar.gz", "axo-x86_64-unknown-linux-gnu.deb"],
+  "x86_64-unknown-linux-gnu": [
+    "axo-x86_64-unknown-linux-gnu.tar.gz",
+    "axo-x86_64-unknown-linux-gnu.deb",
+    "axo-x86_64-unknown-linux-gnu.rpm",
+  ],
   "aarch64-unknown-linux-gnu": ["axo-aarch64-unknown-linux-gnu.tar.gz"],
-  "x86_64-pc-windows-msvc": ["axo-x86_64-pc-windows-msvc.zip"],
+  "x86_64-pc-windows-msvc": [
+    "axo-x86_64-pc-windows-msvc.zip",
+    "axo-setup-x86_64-pc-windows-msvc.exe",
+  ],
 };
-export const ARCHIVES = Object.values(TARGETS).flat();
+export const EXTRA_ARCHIVES = ["axo-install-linux.sh"];
+export const ARCHIVES = [...Object.values(TARGETS).flat(), ...EXTRA_ARCHIVES];
 export const ARCHIVE_NAMES = [...ARCHIVES, "SHA256SUMS.txt"];
 
 export const SIGNING = {
@@ -30,8 +38,11 @@ export const SIGNING = {
   "axo-x86_64-apple-darwin.tar.gz": "unsigned",
   "axo-x86_64-unknown-linux-gnu.tar.gz": "unsigned",
   "axo-x86_64-unknown-linux-gnu.deb": "unsigned candidate (not release-eligible)",
+  "axo-x86_64-unknown-linux-gnu.rpm": "unsigned candidate (not release-eligible)",
   "axo-aarch64-unknown-linux-gnu.tar.gz": "unsigned",
+  "axo-install-linux.sh": "unsigned install script",
   "axo-x86_64-pc-windows-msvc.zip": "unsigned (NotSigned)",
+  "axo-setup-x86_64-pc-windows-msvc.exe": "unsigned installer executable (not Authenticode signed)",
 };
 
 export function requireThat(value, message) {

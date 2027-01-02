@@ -52,13 +52,16 @@ case "$target" in
           exit 1
         }
       fi
-      mkdir -p dist/deb
-      python3 linux/build_deb.py \
+      mkdir -p dist/packaging
+      python3 linux/packaging/build_packages.py \
         --source . --runtime dist/axo-linux.tar.gz \
-        --cli target/release/axo --output dist/deb --candidate
-      deb=$(find dist/deb -maxdepth 1 -type f -name '*.candidate.deb' | head -n 1)
-      [[ -n "$deb" ]]
+        --cli target/release/axo --output dist/packaging --format all --candidate
+      deb=$(find dist/packaging -maxdepth 1 -type f -name '*.candidate.deb' | head -n 1)
+      rpm=$(find dist/packaging -maxdepth 1 -type f -name '*.candidate.rpm' | head -n 1)
+      [[ -n "$deb" && -n "$rpm" ]]
       cp "$deb" "$out/axo-x86_64-unknown-linux-gnu.deb"
+      cp "$rpm" "$out/axo-x86_64-unknown-linux-gnu.rpm"
+      cp linux/packaging/install.sh "$out/axo-install-linux.sh"
       smoke=$(mktemp -d)
       trap 'rm -rf "$smoke"' EXIT
       tar -xzf dist/axo-linux.tar.gz -C "$smoke"

@@ -62,4 +62,14 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $zip = Join-Path $out "axo-$Target.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path 'dist/Axo-Windows/*' -DestinationPath $zip -Force
+
+# Per-user Windows host installer (Inno Setup 6.3+ preinstalled on GitHub runners).
+$installerOut = Join-Path $root 'dist/installer-windows'
+& (Join-Path $root 'windows/installer/build.ps1') `
+    -PayloadDir $outDir -Version ([string]$buildConfig.version) -Commit $revision `
+    -ArtifactTarget 'x86_64-pc-windows-msvc' -OutputDir $installerOut
+if (-not $?) { throw 'The Windows installer build failed.' }
+$installer = Join-Path $installerOut "axo-setup-$($buildConfig.version)-$($revision.Substring(0, 12))-x86_64-pc-windows-msvc.exe"
+if (-not (Test-Path -LiteralPath $installer)) { throw "Windows installer not found: $installer" }
+Copy-Item -LiteralPath $installer -Destination (Join-Path $out 'axo-setup-x86_64-pc-windows-msvc.exe') -Force
 Write-Host "Packaged $Target into $out"

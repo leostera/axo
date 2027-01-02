@@ -31,16 +31,21 @@ scripts (`tools/apple/build_mac_app.sh`, `linux/build_runtime.sh`,
 | --- | --- |
 | `aarch64-apple-darwin` | `axo-aarch64-apple-darwin.app.zip` (ad-hoc signed, not notarized), `axo-aarch64-apple-darwin.pkg` + `axo-aarch64-apple-darwin.dmg` (unsigned installer, not signed/notarized), `axo-aarch64-apple-darwin.tar.gz` (unsigned `axod`/`axo`/`axo-askpass`/`AxoPi`) |
 | `x86_64-apple-darwin` | `axo-x86_64-apple-darwin.tar.gz` |
-| `x86_64-unknown-linux-gnu` | `axo-x86_64-unknown-linux-gnu.tar.gz`, `axo-x86_64-unknown-linux-gnu.deb` (candidate, not release-eligible) |
+| `x86_64-unknown-linux-gnu` | `axo-x86_64-unknown-linux-gnu.tar.gz`, `axo-x86_64-unknown-linux-gnu.deb` + `axo-x86_64-unknown-linux-gnu.rpm` (candidate, not release-eligible), `axo-install-linux.sh` |
 | `aarch64-unknown-linux-gnu` | `axo-aarch64-unknown-linux-gnu.tar.gz` |
-| `x86_64-pc-windows-msvc` | `axo-x86_64-pc-windows-msvc.zip` (unsigned `NotSigned`; ships portable `axod.exe` host runtime only — Windows `axo` CLI port pending) |
+| `x86_64-pc-windows-msvc` | `axo-x86_64-pc-windows-msvc.zip` (unsigned `NotSigned`; ships portable `axod.exe` host runtime only — Windows `axo` CLI port pending), `axo-setup-x86_64-pc-windows-msvc.exe` (unsigned per-user Inno Setup installer, not Authenticode signed) |
 
 `SHA256SUMS.txt` and the release manifest are frozen in `stage`; GitHub Release
 assets are exactly the archives above plus `SHA256SUMS.txt`. The manifest stays
 in Actions artifacts. macOS pkg/dmg are built unsigned/adhoc in CI via
 `tools/apple/installer/build_macos_installer.sh`; signing, notarization and
-stapling remain a human gate. The `@leostera/atxf` workspace package is built
-before JS/typecheck/Worker steps and tested with Bun in `gates-atxf`.
+stapling remain a human gate. Linux `.deb`/`.rpm` are built candidate-mode via
+`linux/packaging/build_packages.py --format all --candidate`, and the one-line
+`linux/packaging/install.sh` is uploaded as `axo-install-linux.sh`. The Windows
+per-user installer is built via `windows/installer/build.ps1` using the runner's
+preinstalled Inno Setup; Authenticode signing remains a human gate. The
+`@leostera/atxf` workspace package is built before JS/typecheck/Worker steps and
+tested with Bun in `gates-atxf`.
 
 ## Safety boundaries
 

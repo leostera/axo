@@ -27,8 +27,11 @@ ARCHIVES = {
     "axo-x86_64-apple-darwin.tar.gz": "host",
     "axo-x86_64-unknown-linux-gnu.tar.gz": "host",
     "axo-x86_64-unknown-linux-gnu.deb": "deb",
+    "axo-x86_64-unknown-linux-gnu.rpm": "rpm",
     "axo-aarch64-unknown-linux-gnu.tar.gz": "host",
+    "axo-install-linux.sh": "script",
     "axo-x86_64-pc-windows-msvc.zip": "windows",
+    "axo-setup-x86_64-pc-windows-msvc.exe": "windows-installer",
 }
 ARCHIVE_NAMES = [*ARCHIVES, "SHA256SUMS.txt"]
 SUMS = "SHA256SUMS.txt"
@@ -162,6 +165,9 @@ def verify_public_release(release_tag, version, sha, manifest, tested, work):
     for name, digest in sorted(sums.items()):
         require(sha256_bytes(public[name]) == digest, f"checksum mismatch: {name}")
     verify_payloads(version, manifest["builds"], sha, public)
+    script_check = subprocess.run(["/bin/sh", "-n", str(work / "axo-install-linux.sh")],
+                                  capture_output=True, text=True, timeout=30)
+    require(script_check.returncode == 0, f"Linux install script syntax failed: {script_check.stderr.strip()}")
     pkg = work / "axo-aarch64-apple-darwin.pkg"
     dmg = work / "axo-aarch64-apple-darwin.dmg"
     verify = subprocess.run([
@@ -285,6 +291,30 @@ def verify_payloads(version, builds, sha, archives):
                    "usr/lib/axo/AxoPi/index.js", "usr/bin/axo", "usr/bin/axod"):
         require(member in deb, f"Debian package is missing {member}")
     check_elf(deb["usr/lib/axo/axod"], "linux-x64")
+
+    require(archives["axo-x86_64-unknown-linux-gnu.rpm"][:4] == bytes.fromhex("edabeedb"),
+            "Linux RPM package has wrong magic")
+    require(archives["axo-install-linux.sh"][:9] == b"#!/bin/sh",
+            "Linux install script has wrong shebang")
+
+    setup = archives["axo-setup-x86_64-pc-windows-msvc.exe"]
+    check_pe(setup, "win32-x64")
+    magic = b"AXOSETU1"
+    pos = setup.rfind(magic)
+    found_inner = False
+    while pos >= 16:
+        length_at = pos - 8
+        payload_len = int.from_bytes(setup[length_at:pos], "little")
+        if 0 < payload_len < length_at:
+            start = length_at - payload_len
+            inner = setup[start:length_at]
+            if len(inner) >= 0x40 and inner[:2] == b"MZ":
+                inner_pe = int.from_bytes(inner[0x3c:0x40], "little")
+                if inner_pe + 6 <= len(inner) and inner[inner_pe:inner_pe + 6] == b"PE\x00\x00\x64\x86":
+                    found_inner = True
+                    break
+        pos = setup.rfind(magic, 0, pos)
+    require(found_inner, "Windows setup launcher has no valid AXOSETU1 inner payload")
 
     windows = zip_files(archives["axo-x86_64-pc-windows-msvc.zip"])
     for member in ("axod.exe", "build-manifest.json"):
