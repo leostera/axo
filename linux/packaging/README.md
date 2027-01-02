@@ -11,9 +11,11 @@ This directory owns the Linux host distribution surface:
 
 ## One-line installer
 
-The intended public route is `https://axo.leostera.dev/install/linux` with `text/x-shellscript`;
-the site Worker does not serve that route yet, so CI currently uploads the script as the
-`axo-install-linux.sh` artifact and it can also be run from a checkout.
+The public route is `https://axo.leostera.dev/install/linux` with `text/x-shellscript;
+charset=utf-8`; `?code=ABCD-EFGH` injects `AXO_PAIRING_CODE` and the request origin is injected as
+`AXO_ORIGIN`. The Worker embeds a synced copy (`sites/axo.leostera.dev/src/linux-install-script.ts`);
+run `node tools/release/sync_linux_install.mjs` after editing this file. CI also uploads the script
+as `axo-install-linux.sh`.
 
 ```sh
 curl -fsSL https://axo.leostera.dev/install/linux | sh
@@ -170,11 +172,17 @@ No signing key or repository credential is used here.
   `InRelease` (or detached `Release.gpg`) with an approved repository key and
   credentials. To publish a DNF repository, generate `repodata` and publish
   the GPG key with approval. Neither repository nor credentials exist yet.
-- The immutable tarball remains the only artifact in `latest.json`; the
-  installer therefore works without package publication. Publishing `.deb`/
-  `.rpm` through `/cdn` would need a manifest/schema extension and coordinator
-  wiring (see `sites/axo.leostera.dev/src/releases.ts` and
-  `tools/release/publish_host.sh`).
+- The immutable tarball remains the primary Linux artifact in `latest.json`;
+  the installer works without package publication. `latest.json` supports
+  optional `installers.<linux-target>.{deb,rpm}` entries with `{filename,
+  sha256, size}`, and `/api/downloads`, `/cdn/SHA256SUMS.txt` and `/download`
+  expose them when present.
+- Publish packages with `tools/release/publish_installers.sh --commit <sha>
+  --target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu> --deb <deb>
+  --rpm <rpm>`. Because packages are unsigned direct downloads, publication is
+  gated by `config.json` `linux.allow_unsigned_packages: true` (default false)
+  and `tools/release/verify_linux_packages.sh` checks embedded `release.json`
+  provenance (format, version, build, source commit, target, release-eligible).
 
 ### CI and site wiring status
 
@@ -182,12 +190,12 @@ No signing key or repository credential is used here.
   `linux/packaging/build_packages.py --format all --candidate`, uploads them as
   `axo-x86_64-unknown-linux-gnu.deb`/`.rpm`, and uploads the installer script as
   `axo-install-linux.sh`; `.github/scripts/release/model.mjs` includes all three.
-- The site Worker still needs a `/install/linux` route (serving the script with
-  `text/x-shellscript; charset=utf-8`, `Cache-Control: no-store`,
-  `X-Content-Type-Options: nosniff`, and optional `AXO_PAIRING_CODE` injection)
-  before `curl -fsSL https://axo.leostera.dev/install/linux | sh` works publicly.
-- `/api/downloads` and the downloads page do not advertise `.deb`/`.rpm` packages
-  yet; adding those links requires coordinator/site wiring.
+- The site Worker serves `/install/linux` with `text/x-shellscript; charset=utf-8`,
+  `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, injected origin
+  and optional `AXO_PAIRING_CODE`.
+- `/api/downloads`, `/cdn/SHA256SUMS.txt` and `/download` support optional
+  `.deb`/`.rpm` entries and offer the one-line installer; unsigned packages are
+  clearly labelled and publication stays gated by `linux.allow_unsigned_packages`.
 - Release packages remain unsigned direct-download artifacts; signing keys,
   repositories and public package publication remain human approval gates.
 

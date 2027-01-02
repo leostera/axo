@@ -3,7 +3,7 @@ export type ArtifactIntegrity = Readonly<{ sha256: string; size: number }>;
 
 /** A signed installer artifact named by the release (macOS pkg/dmg or Windows exe). */
 export type InstallerArtifact = Readonly<{ filename: string; sha256: string; size: number }>;
-export type InstallerFormat = "pkg" | "dmg" | "exe";
+export type InstallerFormat = "pkg" | "dmg" | "exe" | "deb" | "rpm";
 export type ReleaseInstallers = Readonly<Record<string, Readonly<Partial<Record<InstallerFormat, InstallerArtifact>>>>>;
 
 /** The one mutable pointer; filenames are immutable basenames relative to /cdn/. */
@@ -21,7 +21,7 @@ export type Release = Readonly<{
 export const LATEST_RELEASE_KEY = "latest.json";
 export const ARTIFACT_PREFIX = "releases/";
 export const TARGET = /^[a-z0-9_]+(?:-[a-z0-9]+){2,4}$/;
-export const ARTIFACT = /^(?:axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.(?:zip|tar\.gz|pkg|dmg)|axo-setup-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.exe)$/;
+export const ARTIFACT = /^(?:axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.(?:zip|tar\.gz|pkg|dmg)|axo-setup-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.exe|axo_(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.0-(?:[1-9][0-9]{0,8})_(?:amd64|arm64)\.deb|axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.0-(?:[1-9][0-9]{0,8})\.(?:x86_64|aarch64)\.rpm)$/;
 
 export function parseRelease(value: unknown): Release {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid release manifest");
@@ -43,7 +43,7 @@ export function parseRelease(value: unknown): Release {
     artifacts[target] = file;
   }
   const parsed = { version: record.version, build: Number(record.build), axodBuild: Number(record.axodBuild), commit: record.commit, artifacts: Object.freeze(artifacts) };
-  const installers = record.installers === undefined ? undefined : parseInstallers(record.installers, record.version, record.commit);
+  const installers = record.installers === undefined ? undefined : parseInstallers(record.installers, record.version, record.commit, Number(record.axodBuild));
   if (record.integrity === undefined) {
     if (installers) throw new Error("release installers require release integrity");
     return Object.freeze(parsed);
@@ -72,7 +72,7 @@ export function macArtifact(release: Release, target = "aarch64-apple-darwin"): 
 }
 
 /** Optional signed installers: target-qualified macOS pkg/dmg or Windows exe per entry. */
-function parseInstallers(value: unknown, version: string, commit: string): ReleaseInstallers {
+function parseInstallers(value: unknown, version: string, commit: string, axodBuild: number): ReleaseInstallers {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid release installers");
   const entries = Object.entries(value);
   if (entries.length < 1 || entries.length > 8) throw new Error("invalid release installer count");
@@ -84,13 +84,20 @@ function parseInstallers(value: unknown, version: string, commit: string): Relea
     }
     const parsedFormats: Partial<Record<InstallerFormat, InstallerArtifact>> = {};
     for (const [format, raw] of Object.entries(formats)) {
+      const linux = target === "x86_64-unknown-linux-gnu" || target === "aarch64-unknown-linux-gnu";
       const allowed = (format === "pkg" || format === "dmg") ? target.endsWith("apple-darwin")
         : format === "exe" ? (target === "x86_64-pc-windows-gnu" || target === "x86_64-pc-windows-msvc")
+        : (format === "deb" || format === "rpm") ? linux
         : false;
       if (!allowed) throw new Error("invalid release installer format");
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid release installer artifact");
       const { filename, sha256, size, ...rest } = raw as Record<string, unknown>;
-      const expected = format === "exe" ? `axo-setup-${version}-${commit.slice(0, 12)}-${target}.exe` : `${prefix}${target}.${format}`;
+      const debArch = target === "aarch64-unknown-linux-gnu" ? "arm64" : "amd64";
+      const rpmArch = target === "aarch64-unknown-linux-gnu" ? "aarch64" : "x86_64";
+      const expected = format === "exe" ? `axo-setup-${version}-${commit.slice(0, 12)}-${target}.exe`
+        : format === "deb" ? `axo_${version}.0-${axodBuild}_${debArch}.deb`
+        : format === "rpm" ? `axo-${version}.0-${axodBuild}.${rpmArch}.rpm`
+        : `${prefix}${target}.${format}`;
       if (Object.keys(rest).length > 0 || filename !== expected
         || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)
         || !Number.isSafeInteger(size) || Number(size) <= 0) throw new Error("invalid release installer artifact");

@@ -14,7 +14,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const VERSION = /^(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$/;
 const COMMIT = /^[a-f0-9]{40}$/;
 const TARGET = /^[a-z0-9_]+(?:-[a-z0-9]+){2,4}$/;
-const ARTIFACT = /^(?:axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.(?:zip|tar\.gz|pkg|dmg)|axo-setup-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.exe)$/;
+const ARTIFACT = /^(?:axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.(?:zip|tar\.gz|pkg|dmg)|axo-setup-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{12}-[a-z0-9_]+(?:-[a-z0-9]+){2,4}\.exe|axo_(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.0-(?:[1-9][0-9]{0,8})_(?:amd64|arm64)\.deb|axo-(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.0-(?:[1-9][0-9]{0,8})\.(?:x86_64|aarch64)\.rpm)$/;
 const MAX_ARTIFACT_BYTES = 512 * 1024 * 1024;
 
 function requireThat(value, message) {
@@ -43,7 +43,7 @@ export function parseLatestRelease(value) {
       "artifact does not match release identity/target");
     artifacts[target] = filename;
   }
-  const installers = value.installers === undefined ? undefined : parseInstallers(value.installers, value.version, value.commit);
+  const installers = value.installers === undefined ? undefined : parseInstallers(value.installers, value.version, value.commit, value.axodBuild);
   const release = { version: value.version, build: value.build, axodBuild: value.axodBuild, commit: value.commit, artifacts, ...(installers ? { installers } : {}) };
   if (value.integrity === undefined) {
     requireThat(!installers, "release installers require release integrity");
@@ -75,7 +75,7 @@ export function checksumEntries(release) {
       return { target, filename, sha256: integrity.sha256, size: integrity.size };
     });
   for (const [target, formats] of Object.entries(release.installers ?? {})) {
-    for (const format of ["pkg", "dmg", "exe"]) {
+    for (const format of ["pkg", "dmg", "exe", "deb", "rpm"]) {
       const installer = formats[format];
       if (installer) entries.push({ target, filename: installer.filename, sha256: installer.sha256, size: installer.size });
     }
@@ -185,7 +185,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   });
 }
 
-function parseInstallers(value, version, commit) {
+function parseInstallers(value, version, commit, axodBuild) {
   requireThat(value !== null && typeof value === "object" && !Array.isArray(value), "invalid release installers");
   const entries = Object.entries(value);
   requireThat(entries.length >= 1 && entries.length <= 8, "invalid release installer count");
@@ -196,13 +196,20 @@ function parseInstallers(value, version, commit) {
       "invalid release installer target");
     const parsedFormats = {};
     for (const [format, raw] of Object.entries(formats)) {
+      const linux = target === "x86_64-unknown-linux-gnu" || target === "aarch64-unknown-linux-gnu";
       const allowed = (format === "pkg" || format === "dmg") ? target.endsWith("apple-darwin")
         : format === "exe" ? (target === "x86_64-pc-windows-gnu" || target === "x86_64-pc-windows-msvc")
+        : (format === "deb" || format === "rpm") ? linux
         : false;
       requireThat(allowed, "invalid release installer format");
       requireThat(raw !== null && typeof raw === "object" && !Array.isArray(raw), "invalid release installer artifact");
       requireThat(Object.keys(raw).every((key) => ["filename", "sha256", "size"].includes(key)), "invalid release installer artifact");
-      const expected = format === "exe" ? `axo-setup-${version}-${commit.slice(0, 12)}-${target}.exe` : `${prefix}${target}.${format}`;
+      const debArch = target === "aarch64-unknown-linux-gnu" ? "arm64" : "amd64";
+      const rpmArch = target === "aarch64-unknown-linux-gnu" ? "aarch64" : "x86_64";
+      const expected = format === "exe" ? `axo-setup-${version}-${commit.slice(0, 12)}-${target}.exe`
+        : format === "deb" ? `axo_${version}.0-${axodBuild}_${debArch}.deb`
+        : format === "rpm" ? `axo-${version}.0-${axodBuild}.${rpmArch}.rpm`
+        : `${prefix}${target}.${format}`;
       requireThat(raw.filename === expected, "invalid release installer artifact");
       requireThat(typeof raw.sha256 === "string" && /^[a-f0-9]{64}$/.test(raw.sha256), "invalid release installer artifact");
       requireThat(Number.isSafeInteger(raw.size) && raw.size > 0, "invalid release installer artifact");

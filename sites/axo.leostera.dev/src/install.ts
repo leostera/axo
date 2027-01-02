@@ -8,6 +8,7 @@
  */
 
 import { ARTIFACT, ARTIFACT_PREFIX, LATEST_RELEASE_KEY, macArtifact, parseRelease, type Release } from "./releases.ts";
+import { LINUX_INSTALL_SCRIPT } from "./linux-install-script.ts";
 
 /** Bootstrap-only archive retained for pre-latest.json releases. Never written by the new publisher. */
 export const MAC_APP_KEY = "mac/Axo.app.zip";
@@ -35,6 +36,29 @@ const SCRIPT_HEADERS = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
 };
+
+/** Serve the Linux host installer with the request origin and optional pairing code injected. */
+export function linuxInstallScriptResponse(request: Request): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { ...SCRIPT_HEADERS, Allow: "GET, HEAD" } });
+  }
+  const url = new URL(request.url);
+  const code = parsePairingCode(url.searchParams.get("code"));
+  if (code === undefined) {
+    return new Response("#!/bin/sh\necho 'axo install: the pairing code should look like ABCD-EFGH' >&2\nexit 1\n", {
+      status: 400,
+      headers: SCRIPT_HEADERS,
+    });
+  }
+  const lines = LINUX_INSTALL_SCRIPT.split("\n");
+  const injected = [
+    lines[0],
+    `AXO_ORIGIN=${shellQuote(url.origin)}`,
+    ...(code ? [`AXO_PAIRING_CODE=${shellQuote(code.value)}`] : []),
+    ...lines.slice(1),
+  ].join("\n");
+  return new Response(request.method === "HEAD" ? null : injected, { status: 200, headers: SCRIPT_HEADERS });
+}
 
 export function installScriptResponse(request: Request): Response {
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -73,6 +97,8 @@ async function archiveResponse(request: Request, bucket: R2Bucket, key: string, 
       : filename.endsWith(".tar.gz") ? "application/gzip"
       : filename.endsWith(".pkg") ? "application/octet-stream"
       : filename.endsWith(".exe") ? "application/vnd.microsoft.portable-executable"
+      : filename.endsWith(".deb") ? "application/vnd.debian.binary-package"
+      : filename.endsWith(".rpm") ? "application/x-rpm"
       : "application/x-apple-diskimage",
     "Content-Disposition": 'attachment; filename="' + filename + '"',
     "Content-Length": String(object.size), ETag: object.httpEtag,

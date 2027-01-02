@@ -2,7 +2,7 @@ import { LATEST_RELEASE_KEY, parseRelease, type Release } from "./releases.ts";
 
 export type DownloadPlatform = "macos" | "linux" | "windows";
 export type DownloadArch = "arm64" | "x86_64" | "universal";
-export type DownloadFormat = "zip" | "tar.gz" | "pkg" | "dmg" | "exe";
+export type DownloadFormat = "zip" | "tar.gz" | "pkg" | "dmg" | "exe" | "deb" | "rpm";
 export type HostDownload = Readonly<{
   platform: DownloadPlatform;
   arch: DownloadArch;
@@ -16,7 +16,7 @@ export type HostDownload = Readonly<{
 
 const PLATFORM_ORDER: Record<DownloadPlatform, number> = { macos: 0, linux: 1, windows: 2 };
 const ARCH_ORDER: Record<DownloadArch, number> = { arm64: 0, x86_64: 1, universal: 2 };
-const FORMAT_ORDER: Record<DownloadFormat, number> = { zip: 0, "tar.gz": 0, pkg: 1, dmg: 2, exe: 3 };
+const FORMAT_ORDER: Record<DownloadFormat, number> = { zip: 0, "tar.gz": 0, deb: 1, rpm: 2, pkg: 1, dmg: 2, exe: 3 };
 
 /** Classifies a target triplet into a download platform/architecture, or null when unknown. */
 export function classifyTarget(target: string): { platform: DownloadPlatform; arch: DownloadArch } | null {
@@ -51,7 +51,7 @@ export function hostDownloads(release: Release): HostDownload[] {
   for (const [target, formats] of Object.entries(release.installers ?? {})) {
     const classified = classifyTarget(target);
     if (!classified) continue;
-    for (const format of ["pkg", "dmg", "exe"] as const) {
+    for (const format of ["pkg", "dmg", "exe", "deb", "rpm"] as const) {
       const installer = formats[format];
       if (!installer) continue;
       downloads.push({
@@ -96,7 +96,7 @@ export function formatChecksums(release: Release): string {
     return { filename, sha256: integrity.sha256 };
   });
   for (const formats of Object.values(release.installers ?? {})) {
-    for (const format of ["pkg", "dmg", "exe"] as const) {
+    for (const format of ["pkg", "dmg", "exe", "deb", "rpm"] as const) {
       const installer = formats[format];
       if (installer) entries.push({ filename: installer.filename, sha256: installer.sha256 });
     }

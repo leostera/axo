@@ -1,5 +1,5 @@
 import api, { liveSnapshot } from "@axo/api-worker";
-import { installScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
+import { installScriptResponse, linuxInstallScriptResponse, macAppManifestResponse, macAppResponse, latestReleaseResponse, releaseArtifactResponse } from "./install.ts";
 import { checksumsResponse, downloadsResponse } from "./downloads.ts";
 import { readStoredSnapshot, servableShare, sharePageHtml, shareRoute, transcriptResponse, type ShareRoute } from "./share-page.ts";
 import { SERVICE_WORKER_TEMPLATE } from "./service-worker.ts";
@@ -136,6 +136,7 @@ export default {
   async fetch(request: Request, env: WorkerEnvironment, executionContext: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/install") return installScriptResponse(request);
+    if (pathname === "/install/linux") return linuxInstallScriptResponse(request);
     if (pathname === "/sw.js" || pathname === "/manifest.webmanifest") return await pwaAsset(request, env, pathname);
     if (pathname === "/api/downloads") return await downloadsResponse(request, env.CDN);
     if (pathname === "/cdn/SHA256SUMS.txt") return await checksumsResponse(request, env.CDN);

@@ -120,7 +120,11 @@ export function DownloadsPage() {
                                 ? `Download macOS disk image (${ARCH_LABELS[entry.arch] ?? entry.arch}, .dmg)`
                                 : entry.format === "exe"
                                   ? `Download Windows installer (${ARCH_LABELS[entry.arch] ?? entry.arch}, .exe)`
-                                  : `Download for ${platform.name} (${ARCH_LABELS[entry.arch] ?? entry.arch})`}
+                                  : entry.format === "deb"
+                                    ? `Download Linux package (${ARCH_LABELS[entry.arch] ?? entry.arch}, .deb)`
+                                    : entry.format === "rpm"
+                                      ? `Download Linux package (${ARCH_LABELS[entry.arch] ?? entry.arch}, .rpm)`
+                                      : `Download for ${platform.name} (${ARCH_LABELS[entry.arch] ?? entry.arch})`}
                           </a>
                           <div className="downloads-meta">
                             <span>{entry.filename}</span>
@@ -141,8 +145,16 @@ export function DownloadsPage() {
                       Or install from Terminal: <code>curl -fsSL {window.location.origin}/install | sh</code>
                     </p>
                   ) : null}
+                  {platform.id === "linux" && entries.some((entry) => entry.format === "deb" || entry.format === "rpm") ? (
+                    <p className="downloads-note">Debian/Ubuntu .deb and Fedora/RHEL .rpm packages are unsigned direct downloads.</p>
+                  ) : null}
                   {platform.id === "linux" && entries.length > 0 ? (
                     <p className="downloads-note">Extract the archive and keep axo, axod, axo-askpass, and AxoPi together.</p>
+                  ) : null}
+                  {platform.id === "linux" && entries.length > 0 ? (
+                    <p className="downloads-note">
+                      Or install from Terminal: <code>curl -fsSL {window.location.origin}/install/linux | sh</code>
+                    </p>
                   ) : null}
                   {platform.id === "windows" && entries.some((entry) => entry.format === "exe") ? (
                     <p className="downloads-note">The Windows installer is listed only when Authenticode signed.</p>

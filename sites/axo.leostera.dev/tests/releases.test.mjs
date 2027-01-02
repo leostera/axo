@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { parseRelease, macArtifact } from "../src/releases.ts";
-import { latestReleaseResponse, releaseArtifactResponse, macAppManifestResponse, macAppResponse, installScript, archiveCheckScript, MAC_APP_KEY, MAC_APP_MANIFEST_KEY } from "../src/install.ts";
+import { latestReleaseResponse, releaseArtifactResponse, macAppManifestResponse, macAppResponse, installScript, linuxInstallScriptResponse, archiveCheckScript, MAC_APP_KEY, MAC_APP_MANIFEST_KEY } from "../src/install.ts";
 import { checksumsResponse, classifyTarget, downloadsResponse, formatChecksums, hostDownloads } from "../src/downloads.ts";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { LINUX_INSTALL_SCRIPT } from "../src/linux-install-script.ts";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -281,4 +282,63 @@ test("optional Authenticode-signed Windows installer extends latest.json, downlo
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Content-Type"), "application/vnd.microsoft.portable-executable");
   assert.match(response.headers.get("Cache-Control"), /immutable/);
+});
+
+test("optional unsigned Linux deb/rpm packages extend latest.json, downloads and checksums", async () => {
+  const deb = "axo_0.71.0-94_amd64.deb";
+  const rpm = "axo-0.71.0-94.x86_64.rpm";
+  const withLinux = {
+    ...release,
+    installers: {
+      "x86_64-unknown-linux-gnu": {
+        deb: { filename: deb, sha256: "e".repeat(64), size: 6144 },
+        rpm: { filename: rpm, sha256: "f".repeat(64), size: 7168 },
+      },
+    },
+  };
+  const parsed = parseRelease(withLinux);
+  assert.equal(parsed.installers["x86_64-unknown-linux-gnu"].deb.filename, deb);
+  for (const change of [
+    { installers: { "x86_64-unknown-linux-gnu": { pkg: { filename: deb, sha256: "e".repeat(64), size: 1 } } } },
+    { installers: { "aarch64-apple-darwin": { deb: { filename: deb, sha256: "e".repeat(64), size: 1 } } } },
+    { installers: { "x86_64-unknown-linux-gnu": { deb: { filename: deb.replace("94", "95"), sha256: "e".repeat(64), size: 1 } } } },
+    { installers: { "x86_64-unknown-linux-gnu": { rpm: { filename: rpm.replace("0.71.0", "0.72.0"), sha256: "f".repeat(64), size: 1 } } } },
+  ]) assert.throws(() => parseRelease({ ...release, ...change }));
+  const store = bucket({ "latest.json": JSON.stringify(withLinux), ["releases/" + deb]: "deb", ["releases/" + rpm]: "rpm" });
+  const downloads = await (await downloadsResponse(request("latest.json"), store)).json();
+  assert.deepEqual(downloads.downloads.map((entry) => [entry.platform, entry.format]), [["macos", "zip"], ["linux", "deb"], ["linux", "rpm"]]);
+  assert.equal(await (await checksumsResponse(request("latest.json"), store)).text(),
+    `${"e".repeat(64)}  ${deb}\n${digest}  ${arm}\n${"f".repeat(64)}  ${rpm}\n`);
+  const debResponse = await releaseArtifactResponse(request(deb), store, deb);
+  assert.equal(debResponse.status, 200);
+  assert.equal(debResponse.headers.get("Content-Type"), "application/vnd.debian.binary-package");
+  const rpmResponse = await releaseArtifactResponse(request(rpm), store, rpm);
+  assert.equal(rpmResponse.status, 200);
+  assert.equal(rpmResponse.headers.get("Content-Type"), "application/x-rpm");
+});
+
+test("Linux installer route serves the synced script with origin and optional pairing code", () => {
+  assert.equal(LINUX_INSTALL_SCRIPT, readFileSync(new URL("../../../linux/packaging/install.sh", import.meta.url), "utf8"));
+  const plain = linuxInstallScriptResponse(new Request("https://axo.test/install/linux"));
+  assert.equal(plain.status, 200);
+  assert.equal(plain.headers.get("Content-Type"), "text/x-shellscript; charset=utf-8");
+  assert.equal(plain.headers.get("Cache-Control"), "no-store");
+  assert.equal(plain.headers.get("X-Content-Type-Options"), "nosniff");
+  const body = plain.text();
+  return body.then(async (script) => {
+    assert.ok(script.startsWith("#!/bin/sh\nAXO_ORIGIN='https://axo.test'\n"));
+    assert.ok(script.includes("AXO_PAIRING_CODE"));
+    const spawn = await import("node:child_process");
+    assert.equal(spawn.spawnSync("sh", ["-n"], { input: script }).status, 0);
+    const paired = linuxInstallScriptResponse(new Request("https://axo.test/install/linux?code=abcd-efgh"));
+    assert.equal(paired.status, 200);
+    assert.match(await paired.text(), /^#!\/bin\/sh\nAXO_ORIGIN='https:\/\/axo\.test'\nAXO_PAIRING_CODE='ABCD-EFGH'\n/);
+    const invalid = linuxInstallScriptResponse(new Request("https://axo.test/install/linux?code=bad"));
+    assert.equal(invalid.status, 400);
+    assert.match(await invalid.text(), /pairing code/);
+    const head = linuxInstallScriptResponse(new Request("https://axo.test/install/linux", { method: "HEAD" }));
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+    assert.equal(linuxInstallScriptResponse(new Request("https://axo.test/install/linux", { method: "POST" })).status, 405);
+  });
 });

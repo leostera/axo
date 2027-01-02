@@ -150,3 +150,6 @@ For a published host download, build the runtime from the release commit and pas
 ```
 
 The archive contains `axo`, `axod`, `axo-askpass`, and `AxoPi/`. Verify the published size and SHA-256 from `https://axo.leostera.dev/api/downloads` (or `/cdn/latest.json`), or check the archive against `https://axo.leostera.dev/cdn/SHA256SUMS.txt`, then extract and keep the files beside each other. Add it to an existing release with `tools/release/publish_host.sh --commit <full-sha> --target x86_64-unknown-linux-gnu --file <archive>`; the publisher preserves the Mac entry and uploads the immutable archive before updating `latest.json`. The `/download` page and `/api/downloads` expose Linux alongside macOS and Windows.
+
+
+The Linux host installer is served at `https://axo.leostera.dev/install/linux` (`curl -fsSL https://axo.leostera.dev/install/linux | sh`); see `linux/packaging/README.md`. Optional `.deb`/`.rpm` entries in `latest.json` are gated by `linux.allow_unsigned_packages` and published only with `tools/release/publish_installers.sh`.

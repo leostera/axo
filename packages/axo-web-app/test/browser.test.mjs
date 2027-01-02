@@ -436,6 +436,8 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
         { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.pkg", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.pkg", format: "pkg", sha256: "d".repeat(64), size: 3072 },
         { platform: "macos", arch: "arm64", target: "aarch64-apple-darwin", filename: "axo-0.133-0123456789ab-aarch64-apple-darwin.dmg", url: "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.dmg", format: "dmg", sha256: "e".repeat(64), size: 4096 },
         { platform: "linux", arch: "x86_64", target: "x86_64-unknown-linux-gnu", filename: "axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", url: "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz", format: "tar.gz", sha256: "b".repeat(64), size: 2048 },
+        { platform: "linux", arch: "x86_64", target: "x86_64-unknown-linux-gnu", filename: "axo_0.133.0-145_amd64.deb", url: "/cdn/axo_0.133.0-145_amd64.deb", format: "deb", sha256: "1".repeat(64), size: 6144 },
+        { platform: "linux", arch: "x86_64", target: "x86_64-unknown-linux-gnu", filename: "axo-0.133.0-145.x86_64.rpm", url: "/cdn/axo-0.133.0-145.x86_64.rpm", format: "rpm", sha256: "2".repeat(64), size: 7168 },
         { platform: "windows", arch: "x86_64", target: "x86_64-pc-windows-gnu", filename: "axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", url: "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip", format: "zip", sha256: "c".repeat(64), size: 4096 },
         { platform: "windows", arch: "x86_64", target: "x86_64-pc-windows-gnu", filename: "axo-setup-0.133-0123456789ab-x86_64-pc-windows-gnu.exe", url: "/cdn/axo-setup-0.133-0123456789ab-x86_64-pc-windows-gnu.exe", format: "exe", sha256: "f".repeat(64), size: 5120 },
       ],
@@ -451,6 +453,10 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     assert.equal(await page.getByRole("link", { name: "Download macOS disk image (arm64, .dmg)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-aarch64-apple-darwin.dmg");
     await expect(page.getByText("PKG and DMG installers are listed only when signed and notarized."));
     assert.equal(await page.getByRole("link", { name: "Download for Linux (x86_64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-x86_64-unknown-linux-gnu.tar.gz");
+    assert.equal(await page.getByRole("link", { name: "Download Linux package (x86_64, .deb)" }).getAttribute("href"), "/cdn/axo_0.133.0-145_amd64.deb");
+    assert.equal(await page.getByRole("link", { name: "Download Linux package (x86_64, .rpm)" }).getAttribute("href"), "/cdn/axo-0.133.0-145.x86_64.rpm");
+    await expect(page.getByText("Debian/Ubuntu .deb and Fedora/RHEL .rpm packages are unsigned direct downloads."));
+    await expect(page.getByText(/\/install\/linux \| sh/));
     assert.equal(await page.getByRole("link", { name: "Download for Windows (x86_64)" }).getAttribute("href"), "/cdn/axo-0.133-0123456789ab-x86_64-pc-windows-gnu.zip");
     assert.equal(await page.getByRole("link", { name: "Download Windows installer (x86_64, .exe)" }).getAttribute("href"), "/cdn/axo-setup-0.133-0123456789ab-x86_64-pc-windows-gnu.exe");
     await expect(page.getByText("The Windows installer is listed only when Authenticode signed."));

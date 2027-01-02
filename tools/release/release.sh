@@ -27,6 +27,21 @@ release_filename() {
     *) return 1 ;;
   esac
 }
+# Linux package filenames derive from upstream version + axod build + package architecture.
+release_linux_package_filename() {
+  local version=$1 axod=$2 target=$3 format=$4 arch rpm_arch
+  release_version "$version" && [[ "$axod" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+  case "$target" in
+    x86_64-unknown-linux-gnu) arch=amd64; rpm_arch=x86_64 ;;
+    aarch64-unknown-linux-gnu) arch=arm64; rpm_arch=aarch64 ;;
+    *) return 1 ;;
+  esac
+  case "$format" in
+    deb) printf 'axo_%s.0-%s_%s.deb\n' "$version" "$axod" "$arch" ;;
+    rpm) printf 'axo-%s.0-%s.%s.rpm\n' "$version" "$axod" "$rpm_arch" ;;
+    *) return 1 ;;
+  esac
+}
 # The SHA-256 (lowercase hex) and size in bytes of an archive, as `release_manifest` takes them.
 release_digest() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1

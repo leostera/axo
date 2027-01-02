@@ -11,7 +11,8 @@ source "$helper"
 usage() {
   cat >&2 <<'EOF'
 usage: tools/release/publish_installers.sh --commit SHA --target TARGET
-  [--pkg PATH] [--dmg PATH] [--exe PATH] [--manifest-url URL] [--cf PATH] [--bucket NAME] [--verify PATH]
+  [--pkg PATH] [--dmg PATH] [--exe PATH] [--deb PATH] [--rpm PATH]
+  [--manifest-url URL] [--cf PATH] [--bucket NAME] [--verify PATH]
 EOF
   exit 2
 }
@@ -32,12 +33,16 @@ target=""
 pkg=""
 dmg=""
 exe=""
+deb=""
+rpm=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) [[ $# -ge 2 ]] || usage; target=$2; shift 2 ;;
     --pkg) [[ $# -ge 2 ]] || usage; pkg=$2; shift 2 ;;
     --dmg) [[ $# -ge 2 ]] || usage; dmg=$2; shift 2 ;;
     --exe) [[ $# -ge 2 ]] || usage; exe=$2; shift 2 ;;
+    --deb) [[ $# -ge 2 ]] || usage; deb=$2; shift 2 ;;
+    --rpm) [[ $# -ge 2 ]] || usage; rpm=$2; shift 2 ;;
     --commit) [[ $# -ge 2 ]] || usage; commit=$2; shift 2 ;;
     --manifest-url) [[ $# -ge 2 ]] || usage; url=$2; shift 2 ;;
     --cf) [[ $# -ge 2 ]] || usage; cf=$2; shift 2 ;;
@@ -47,19 +52,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$commit" && -n "$target" ]] || usage
-[[ -n "$pkg" || -n "$dmg" || -n "$exe" ]] || usage
+[[ -n "$pkg" || -n "$dmg" || -n "$exe" || -n "$deb" || -n "$rpm" ]] || usage
 [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || { echo "Invalid release commit" >&2; exit 1; }
 case "$target" in
   *-apple-darwin)
-    [[ -z "$exe" ]] || { echo "--exe is only for Windows targets" >&2; exit 1; }
+    [[ -z "$exe" && -z "$deb" && -z "$rpm" ]] || { echo "--exe/--deb/--rpm are not valid for macOS targets" >&2; exit 1; }
     [[ -z "$dmg" || -n "$pkg" ]] || { echo "Publishing a DMG requires --pkg so the inner package is verified" >&2; exit 1; }
     verify=${verify:-"$root/tools/apple/installer/verify_macos_installer.sh"}
     ;;
   x86_64-pc-windows-gnu|x86_64-pc-windows-msvc)
-    [[ -n "$exe" && -z "$pkg" && -z "$dmg" ]] || { echo "Windows installer publication requires --exe only" >&2; exit 1; }
+    [[ -n "$exe" && -z "$pkg" && -z "$dmg" && -z "$deb" && -z "$rpm" ]] || { echo "Windows installer publication requires --exe only" >&2; exit 1; }
     windows_signer=$(read_cfg windows.authenticode_sha256 2>/dev/null || true)
     [[ "$windows_signer" =~ ^[a-f0-9]{64}$ ]] || { echo "config.json windows.authenticode_sha256 is not configured; refusing to publish an unsigned Windows installer" >&2; exit 1; }
     verify=${verify:-"$root/tools/release/verify_windows_installer.sh"}
+    ;;
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
+    [[ -z "$pkg" && -z "$dmg" && -z "$exe" ]] || { echo "Linux package publication requires --deb/--rpm only" >&2; exit 1; }
+    [[ -n "$deb" || -n "$rpm" ]] || { echo "Linux package publication requires --deb and/or --rpm" >&2; exit 1; }
+    allow_unsigned=$(read_cfg linux.allow_unsigned_packages 2>/dev/null | tr "[:upper:]" "[:lower:]" || echo false)
+    [[ "$allow_unsigned" == true ]] || { echo "config.json linux.allow_unsigned_packages is not true; unsigned Linux packages require explicit policy confirmation" >&2; exit 1; }
+    verify=${verify:-"$root/tools/release/verify_linux_packages.sh"}
     ;;
   *) echo "Unsupported installer target: $target" >&2; exit 1 ;;
 esac
@@ -68,7 +80,7 @@ if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   [[ "$(git -C "$root" rev-parse HEAD)" == "$(git -C "$root" rev-parse origin/main)" ]] || { echo "Push integrated main before publishing installer artifacts" >&2; exit 1; }
   git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null || { echo "Release commit is not in this repository: $commit" >&2; exit 1; }
   git -C "$root" merge-base --is-ancestor "$commit" HEAD || { echo "Release commit is not integrated in HEAD: $commit" >&2; exit 1; }
-  git -C "$root" diff --quiet "$commit" HEAD -- crates Cargo.toml Cargo.lock third_party packages/pi-axo apple tools/apple tools/release windows || { echo "Installer artifacts must be built from the release commit (source differs between $commit and HEAD)" >&2; exit 1; }
+  git -C "$root" diff --quiet "$commit" HEAD -- crates Cargo.toml Cargo.lock third_party packages/pi-axo apple tools/apple tools/release windows linux || { echo "Installer artifacts must be built from the release commit (source differs between $commit and HEAD)" >&2; exit 1; }
 fi
 [[ -x "$verify" ]] || { echo "Missing installer verifier: $verify" >&2; exit 1; }
 cdn=${url%/*}
@@ -107,16 +119,35 @@ if [[ "$target" == *-apple-darwin ]]; then
     [[ -f "$dmg" ]] || { echo "Installer dmg not found: $dmg" >&2; exit 1; }
     verify_args+=(--dmg "$dmg" --require-dmg-signed)
   fi
-else
+elif [[ "$target" == *-windows-* ]]; then
   [[ -f "$exe" ]] || { echo "Windows installer not found: $exe" >&2; exit 1; }
   verify_args+=(--exe "$exe" --expected-sha256 "$windows_signer")
+else
+  verify_args+=(
+    --expected-version "$version"
+    --expected-build "$axod_build"
+    --expected-commit "$commit"
+    --expected-target "$target"
+  )
+  if [[ -n "$deb" ]]; then
+    [[ -f "$deb" ]] || { echo "Linux deb package not found: $deb" >&2; exit 1; }
+    verify_args+=(--deb "$deb")
+  fi
+  if [[ -n "$rpm" ]]; then
+    [[ -f "$rpm" ]] || { echo "Linux rpm package not found: $rpm" >&2; exit 1; }
+    verify_args+=(--rpm "$rpm")
+  fi
 fi
 "$verify" "${verify_args[@]}"
 
 printf '' > "$work/additions.tsv"
 add_artifact() {
   local format=$1 file=$2 content_type=$3 filename sha size status existing
-  filename=$(release_filename "$version" "$commit" "$target" "$format") || { echo "Invalid installer filename for $format" >&2; exit 1; }
+  if [[ "$format" == deb || "$format" == rpm ]]; then
+    filename=$(release_linux_package_filename "$version" "$axod_build" "$target" "$format") || { echo "Invalid Linux package filename for $format" >&2; exit 1; }
+  else
+    filename=$(release_filename "$version" "$commit" "$target" "$format") || { echo "Invalid installer filename for $format" >&2; exit 1; }
+  fi
   [[ "$(basename "$file")" == "$filename" ]] || { echo "Installer filename must be $filename (got $(basename "$file"))" >&2; exit 1; }
   sha=$(release_digest "$file")
   size=$(release_size "$file")
@@ -137,6 +168,8 @@ add_artifact() {
 if [[ -n "$pkg" ]]; then add_artifact pkg "$pkg" application/octet-stream; fi
 if [[ -n "$dmg" ]]; then add_artifact dmg "$dmg" application/x-apple-diskimage; fi
 if [[ -n "$exe" ]]; then add_artifact exe "$exe" application/vnd.microsoft.portable-executable; fi
+if [[ -n "$deb" ]]; then add_artifact deb "$deb" application/vnd.debian.binary-package; fi
+if [[ -n "$rpm" ]]; then add_artifact rpm "$rpm" application/x-rpm; fi
 
 status=$(curl -sS -o "$work/current-again.json" -w '%{http_code}' "$url")
 [[ "$status" == 200 ]] || { echo "Could not re-check published release (HTTP $status)" >&2; exit 1; }

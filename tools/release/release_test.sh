@@ -15,6 +15,8 @@ commit=0123456789abcdef0123456789abcdef01234567
 [[ "$(release_filename 0.71 "$commit" aarch64-apple-darwin pkg)" == axo-0.71-0123456789ab-aarch64-apple-darwin.pkg ]]
 [[ "$(release_filename 0.71 "$commit" universal-apple-darwin dmg)" == axo-0.71-0123456789ab-universal-apple-darwin.dmg ]]
 [[ "$(release_filename 0.71 "$commit" x86_64-pc-windows-gnu exe)" == axo-setup-0.71-0123456789ab-x86_64-pc-windows-gnu.exe ]]
+[[ "$(release_linux_package_filename 0.71 94 x86_64-unknown-linux-gnu deb)" == axo_0.71.0-94_amd64.deb ]]
+[[ "$(release_linux_package_filename 0.71 94 aarch64-unknown-linux-gnu rpm)" == axo-0.71.0-94.aarch64.rpm ]]
 if release_filename 0.71 short aarch64-apple-darwin || release_filename 0.71 "$commit" ../escape || release_filename 0.71 "$commit" x86_64-unknown-linux-gnu exe; then exit 1; fi
 file="${TEST_TMPDIR:-${TMPDIR:-/tmp}}/release-manifest-$$.json"
 trap 'rm -f "$file" "$file.bad" "$file.data"' EXIT

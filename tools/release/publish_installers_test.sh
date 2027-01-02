@@ -7,7 +7,7 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/bin" "$root/artifacts"
 commit=0123456789abcdef0123456789abcdef01234567
 cat > "$root/config.json" <<'JSON'
-{"version":"0.71","builds":{"mac":342,"phone":1,"axod":94},"apple":{"team":"TESTTEAM"},"windows":{"authenticode_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"publish":{"bucket":"test-bucket","url":"https://axo.test/cdn/latest.json"}}
+{"version":"0.71","builds":{"mac":342,"phone":1,"axod":94},"apple":{"team":"TESTTEAM"},"windows":{"authenticode_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"linux":{"allow_unsigned_packages":false},"publish":{"bucket":"test-bucket","url":"https://axo.test/cdn/latest.json"}}
 JSON
 cat > "$root/current.json" <<'JSON'
 {"version":"0.71","build":342,"axodBuild":94,"commit":"0123456789abcdef0123456789abcdef01234567","artifacts":{"aarch64-apple-darwin":"axo-0.71-0123456789ab-aarch64-apple-darwin.zip"},"integrity":{"aarch64-apple-darwin":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1024}}}
@@ -147,7 +147,49 @@ assert entry["size"] == exe.stat().st_size
 assert entry["sha256"] == hashlib.sha256(exe.read_bytes()).hexdigest()
 assert "pkg" in release["installers"]["aarch64-apple-darwin"]
 PY
+cp "$root/result.json" "$root/current.json"
 grep -q -- '--exe' "$root/verify-win.log"
 # Default Windows verifier refuses unsigned / unverifiable public artifacts.
 if bash "$publisher" --target x86_64-pc-windows-gnu --exe "$win_exe" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json >/dev/null 2>&1; then echo "default unsigned Windows verifier must fail closed" >&2; exit 1; fi
+# Linux unsigned-package policy is gated by config; opt-in publishes deb/rpm with provenance verifier.
+cat > "$root/bin/verify-linux" <<'VL'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FIXTURE_ROOT/verify-linux.log"
+if [[ "${VERIFY_FAIL:-0}" == 1 ]]; then echo "linux package verification failed" >&2; exit 1; fi
+case "$*" in *--expected-target\ x86_64-unknown-linux-gnu*) ;; *) echo "missing target" >&2; exit 1 ;; esac
+case "$*" in *--deb*|*--rpm*) ;; *) echo "missing package" >&2; exit 1 ;; esac
+exit 0
+VL
+chmod +x "$root/bin/verify-linux"
+linux_deb="$root/artifacts/axo_0.71.0-94_amd64.deb"
+linux_rpm="$root/artifacts/axo-0.71.0-94.x86_64.rpm"
+printf 'deb package bytes' > "$linux_deb"
+printf 'rpm package bytes' > "$linux_rpm"
+linux_publish() { bash "$publisher" --target x86_64-unknown-linux-gnu --deb "$linux_deb" --rpm "$linux_rpm" --commit "$commit" --cf "$root/bin/cf" --manifest-url https://axo.test/cdn/latest.json --verify "$root/bin/verify-linux" "$@"; }
+rm -f "$root/uploads" "$root/result.json"
+if linux_publish >/dev/null 2>&1; then echo "unsigned Linux packages must stay gated by default" >&2; exit 1; fi
+[[ ! -e "$root/uploads" ]]
+python3 - "$root/config.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1]); data = json.loads(path.read_text()); data["linux"]["allow_unsigned_packages"] = True
+path.write_text(json.dumps(data))
+PY
+if VERIFY_FAIL=1 linux_publish >/dev/null 2>&1; then echo "failed Linux package verification must not publish" >&2; exit 1; fi
+[[ ! -e "$root/uploads" ]]
+linux_publish
+expected_linux='releases/axo_0.71.0-94_amd64.deb
+releases/axo-0.71.0-94.x86_64.rpm
+latest.json'
+[[ "$(<"$root/uploads")" == "$expected_linux" ]]
+python3 - "$root/result.json" "$linux_deb" "$linux_rpm" <<'PY'
+import hashlib, json, pathlib, sys
+release = json.loads(pathlib.Path(sys.argv[1]).read_text())
+for fmt, path in [("deb", pathlib.Path(sys.argv[2])), ("rpm", pathlib.Path(sys.argv[3]))]:
+    entry = release["installers"]["x86_64-unknown-linux-gnu"][fmt]
+    assert entry["size"] == path.stat().st_size
+    assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+assert "pkg" in release["installers"]["aarch64-apple-darwin"]
+assert "exe" in release["installers"]["x86_64-pc-windows-gnu"]
+PY
+grep -q -- '--expected-target x86_64-unknown-linux-gnu' "$root/verify-linux.log"
 echo 'installer publication gate, ordering, manifest merge, immutability and failure tests pass'
