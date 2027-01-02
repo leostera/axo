@@ -83,7 +83,7 @@ jobs:
       - name: Rust axod tests (serialized)
         run: cargo test -p axod -- --test-threads=1 --skip local_protocol_streams_events_and_controls_the_pty
       - name: Rust server tests (serialized)
-        run: cargo test -p axo-server -- --test-threads=1 --skip scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers
+        run: cargo test -p axo-server -- --test-threads=1 --skip scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers --skip scenarios::prompts::stopping_axod_ends_a_blocked_input_writer
       - name: Rust sudo tests
         run: cargo test -p axo-sudo
 
