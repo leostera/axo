@@ -184,8 +184,8 @@ same uid.
   - allowed devices survive a reopen;
   - revoked devices are refused;
   - only Axo.app decides.
-- The Feynman spec `specs/elicitations/device-trust.ts` models a cloud that forges, replays and
-  flips answers. Its properties are `onlyLeosAnswers`, `onlyHisKey` and `nothingFromBeforeTrust`.
+- The Spock models under `specs/elicitations/` model a cloud that forges, replays and
+  flips answers. Their properties cover only the person's answers, only the allowed key and nothing from before trust.
 - The Worker e2e test (`elicitations-e2e.test.ts`) checks that a stranger's key is refused with
   `unknownDevice` and waits, that the allowed phone's replayed or flipped signature is refused,
   and that the test cannot call `axo.device.decide` because it is not Axo.app.

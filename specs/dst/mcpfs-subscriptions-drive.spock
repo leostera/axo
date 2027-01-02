@@ -1,0 +1,79 @@
+// DRIVE model for the real MCPFS event subscription store: subscriptions, one-shot
+// triggering/removal, explicit unsubscribe and host cleanup stay bounded and consistent.
+struct State {
+    subs: 0..=2,
+    oneShot: 0..=2,
+    triggers: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { subs: 0, oneShot: 0, triggers: 0 }
+    }
+
+    action subscribe(self, oneShot: Bool) -> State {
+        require self.subs < 2;
+        if oneShot {
+            Self { ..self, subs: self.subs + 1, oneShot: self.oneShot + 1 }
+        } else {
+            Self { ..self, subs: self.subs + 1 }
+        }
+    }
+
+    action trigger(self, oneShot: Bool) -> State {
+        require self.triggers < 2;
+        require if oneShot { self.oneShot > 0 } else { self.subs > self.oneShot };
+        if oneShot {
+            Self { ..self, subs: self.subs - 1, oneShot: self.oneShot - 1, triggers: self.triggers + 1 }
+        } else {
+            Self { ..self, triggers: self.triggers + 1 }
+        }
+    }
+
+    action unsubscribe(self, oneShot: Bool) -> State {
+        require if oneShot { self.oneShot > 0 } else { self.subs > self.oneShot };
+        if oneShot {
+            Self { ..self, subs: self.subs - 1, oneShot: self.oneShot - 1 }
+        } else {
+            Self { ..self, subs: self.subs - 1 }
+        }
+    }
+
+    action remove_host(self) -> State {
+        require self.subs > 0;
+        Self { ..self, subs: 0, oneShot: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            any os in {true, false} { self.subscribe(os) },
+            any os in {true, false} { self.trigger(os) },
+            any os in {true, false} { self.unsubscribe(os) },
+            self.remove_host(),
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.subs <= 2 && self.oneShot <= self.subs && self.triggers <= 2
+    }
+}
+
+model mcpfs_subscriptions_drive {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bounded];
+    deadlock = false;
+}
+
+test mcpfs_subscriptions_drive_run {
+    model = mcpfs_subscriptions_drive;
+    mode = drive;
+    runtime = node;
+    entry = "specs/drivers/mcpfs-subscriptions-drive.mjs";
+    strategy = coverage;
+    seeds = 8;
+    steps = 12;
+    shrink = true;
+    coverage = strict;
+    expect = ok;
+}

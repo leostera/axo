@@ -1,0 +1,265 @@
+// OpenAI-compatible model gateway under /inference/v1/* and /inference/providers/:provider/v1/*.
+// A model token routes to its own account; gateway responses are JSON envelopes; bodies are
+// bounded; the legacy gateway-side rate/concurrency limiter tables are never touched.
+const AUTH_REQUIRED: Bool;
+const ACCOUNT_BOUND: Bool;
+const REVOCATION_ENFORCED: Bool;
+const JSON_ERRORS: Bool;
+const BODY_BOUNDED: Bool;
+const NO_GATEWAY_LIMITER: Bool;
+const SECRETS_SAFE: Bool;
+
+type RequestKind =
+    | Models
+    | Chat
+
+struct State {
+    tokenActive: Bool,
+    tokenRevoked: Bool,
+    tokenAccount: 0..=1,
+    callerAccount: 0..=1,
+    requestKind: RequestKind,
+    bodyBytes: 0..=2,
+    maxBody: 0..=2,
+    streamOpen: Bool,
+    streamDone: Bool,
+    auditDone: Bool,
+    limiterTouched: Bool,
+    providerResolved: Bool,
+    providerAccount: 0..=1,
+    served: Bool,
+    unauthorizedServed: Bool,
+    revokedServed: Bool,
+    crossAccountServed: Bool,
+    htmlError: Bool,
+    oversizedServed: Bool,
+    secretLeaked: Bool,
+    usage: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            tokenActive: true,
+            tokenRevoked: false,
+            tokenAccount: 0,
+            callerAccount: 0,
+            requestKind: Models,
+            bodyBytes: 0,
+            maxBody: 1,
+            streamOpen: false,
+            streamDone: false,
+            auditDone: false,
+            limiterTouched: false,
+            providerResolved: false,
+            providerAccount: 0,
+            served: false,
+            unauthorizedServed: false,
+            revokedServed: false,
+            crossAccountServed: false,
+            htmlError: false,
+            oversizedServed: false,
+            secretLeaked: false,
+            usage: 0,
+        }
+    }
+
+    action authenticate(self, active: Bool, revoked: Bool, account: 0..=1) -> State {
+        Self {
+            ..self,
+            tokenActive: active,
+            tokenRevoked: revoked,
+            tokenAccount: account,
+            providerResolved: false,
+            served: false,
+            streamOpen: false,
+        }
+    }
+
+    action revoke(self) -> State {
+        Self { ..self, tokenRevoked: true, providerResolved: false, served: false, streamOpen: false }
+    }
+
+    action call(self, kind: RequestKind, bytes: 0..=2, caller: 0..=1) -> State {
+        require bytes <= 2;
+        require !ACCOUNT_BOUND || self.tokenAccount == caller;
+        let unauthorized = !self.tokenActive;
+        let revoked = self.tokenRevoked;
+        let tooLarge = bytes > self.maxBody;
+        if unauthorized && AUTH_REQUIRED {
+            if JSON_ERRORS {
+                Self { ..self, requestKind: kind, bodyBytes: bytes, providerResolved: false, served: false }
+            } else {
+                Self { ..self, requestKind: kind, bodyBytes: bytes, htmlError: true, providerResolved: false, served: false }
+            }
+        } else if revoked && REVOCATION_ENFORCED {
+            if JSON_ERRORS {
+                Self { ..self, requestKind: kind, bodyBytes: bytes, providerResolved: false, served: false }
+            } else {
+                Self { ..self, requestKind: kind, bodyBytes: bytes, htmlError: true, providerResolved: false, served: false }
+            }
+        } else if tooLarge && BODY_BOUNDED {
+            if JSON_ERRORS {
+                Self { ..self, requestKind: kind, bodyBytes: bytes, providerResolved: false, served: false }
+            } else {
+                Self { ..self, requestKind: kind, bodyBytes: bytes, htmlError: true, providerResolved: false, served: false }
+            }
+        } else if !ACCOUNT_BOUND && self.tokenAccount != caller {
+            Self {
+                ..self,
+                requestKind: kind,
+                bodyBytes: bytes,
+                callerAccount: caller,
+                crossAccountServed: true,
+                served: true,
+                providerResolved: false,
+            }
+        } else {
+            Self {
+                ..self,
+                requestKind: kind,
+                bodyBytes: bytes,
+                callerAccount: caller,
+                served: true,
+                unauthorizedServed: self.unauthorizedServed || unauthorized,
+                revokedServed: self.revokedServed || revoked,
+                oversizedServed: self.oversizedServed || (tooLarge && !BODY_BOUNDED),
+                streamOpen: kind == Chat,
+                providerResolved: false,
+                auditDone: true,
+                usage: self.usage + (if self.usage < 2 { 1 } else { 0 }),
+            }
+        }
+    }
+
+    action resolveProvider(self, resolved: Bool, account: 0..=1) -> State {
+        require self.served;
+        require !SECRETS_SAFE || !self.secretLeaked;
+        require !ACCOUNT_BOUND || account == self.callerAccount;
+        Self { ..self, providerResolved: resolved, providerAccount: account }
+    }
+
+    action finishStream(self, aborted: Bool) -> State {
+        require self.streamOpen;
+        Self { ..self, streamOpen: false, streamDone: true }
+    }
+
+    action touchLegacyLimiter(self) -> State {
+        require !NO_GATEWAY_LIMITER;
+        Self { ..self, limiterTouched: true }
+    }
+
+    action next(self) -> State {
+        any {
+            any active in {true, false}, revoked in {true, false}, account in 0..=1 {
+                self.authenticate(active, revoked, account)
+            },
+            self.revoke(),
+            any k in {Models, Chat}, b in 0..=2, c in 0..=1 { self.call(k, b, c) },
+            any r in {true, false}, a in 0..=1 { self.resolveProvider(r, a) },
+            any aborted in {true, false} { self.finishStream(aborted) },
+            self.touchLegacyLimiter(),
+        }
+    }
+
+    fn never_unauthorized(self) -> Bool {
+        !self.unauthorizedServed
+    }
+
+    fn never_cross_account(self) -> Bool {
+        !self.crossAccountServed && (!self.providerResolved || self.providerAccount == self.callerAccount)
+    }
+
+    fn never_revoked(self) -> Bool {
+        !self.revokedServed
+    }
+
+    fn json_errors_only(self) -> Bool {
+        !self.htmlError
+    }
+
+    fn body_limit_kept(self) -> Bool {
+        !self.oversizedServed
+    }
+
+    fn limiter_untouched(self) -> Bool {
+        !self.limiterTouched
+    }
+
+    fn no_secret_leak(self) -> Bool {
+        !self.secretLeaked
+    }
+}
+
+model safe {
+    const AUTH_REQUIRED = true;
+    const ACCOUNT_BOUND = true;
+    const REVOCATION_ENFORCED = true;
+    const JSON_ERRORS = true;
+    const BODY_BOUNDED = true;
+    const NO_GATEWAY_LIMITER = true;
+    const SECRETS_SAFE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_unauthorized,
+        State::never_cross_account,
+        State::never_revoked,
+        State::json_errors_only,
+        State::body_limit_kept,
+        State::limiter_untouched,
+        State::no_secret_leak,
+    ];
+    inductive = [
+        State::never_unauthorized,
+        State::never_cross_account,
+        State::never_revoked,
+        State::json_errors_only,
+        State::body_limit_kept,
+        State::limiter_untouched,
+        State::no_secret_leak,
+    ];
+    deadlock = false;
+}
+
+model serves_unauthorized {
+    ..safe;
+    const AUTH_REQUIRED = false;
+    inductive = [];
+    expect = invariant(State::never_unauthorized);
+}
+
+model serves_cross_account {
+    ..safe;
+    const ACCOUNT_BOUND = false;
+    inductive = [];
+    expect = invariant(State::never_cross_account);
+}
+
+model serves_revoked {
+    ..safe;
+    const REVOCATION_ENFORCED = false;
+    inductive = [];
+    expect = invariant(State::never_revoked);
+}
+
+model html_errors {
+    ..safe;
+    const JSON_ERRORS = false;
+    inductive = [];
+    expect = invariant(State::json_errors_only);
+}
+
+model unbounded_body {
+    ..safe;
+    const BODY_BOUNDED = false;
+    inductive = [];
+    expect = invariant(State::body_limit_kept);
+}
+
+model touches_limiter {
+    ..safe;
+    const NO_GATEWAY_LIMITER = false;
+    inductive = [];
+    expect = invariant(State::limiter_untouched);
+}

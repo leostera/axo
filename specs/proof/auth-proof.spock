@@ -1,0 +1,90 @@
+// Unbounded proof model of sign-in leases: a socket's lease never exceeds the session expiry,
+// and revoked sessions never keep an active lease.
+type Session;
+const TTL: Nat;
+const LEASE: Nat;
+
+struct State {
+    sessions: Set<Session>,
+    revoked: Set<Session>,
+    leaseUntil: Map<Session, Nat>,
+    expiresAt: Map<Session, Nat>,
+    active: Map<Session, Bool>,
+    now: Nat,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            sessions: {},
+            revoked: {},
+            leaseUntil: { s -> 0 for s: Session },
+            expiresAt: { s -> 0 for s: Session },
+            active: { s -> false for s: Session },
+            now: 0,
+        }
+    }
+
+    action establish(self, s: Session) -> State {
+        require !(s in self.sessions) && !(s in self.revoked);
+        Self {
+            ..self,
+            sessions: self.sessions | {s},
+            active: self.active.update(s, true),
+            expiresAt: self.expiresAt.update(s, self.now + TTL),
+            leaseUntil: self.leaseUntil.update(s, self.now + TTL),
+        }
+    }
+
+    action renew(self, s: Session) -> State {
+        require s in self.sessions && self.active[s] && !(s in self.revoked);
+        let nextLease = if self.now + LEASE < self.expiresAt[s] { self.now + LEASE } else { self.expiresAt[s] };
+        Self {
+            ..self,
+            leaseUntil: self.leaseUntil.update(s, nextLease),
+        }
+    }
+
+    action revoke(self, s: Session) -> State {
+        require s in self.sessions;
+        Self {
+            ..self,
+            revoked: self.revoked | {s},
+            active: self.active.update(s, false),
+            leaseUntil: self.leaseUntil.update(s, 0),
+        }
+    }
+
+    action tick(self) -> State {
+        Self { ..self, now: self.now + 1 }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Session { self.establish(s) },
+            any s: Session { self.renew(s) },
+            any s: Session { self.revoke(s) },
+            self.tick(),
+        }
+    }
+
+    fn lease_within_expiry(self) -> Bool {
+        all s: Session { !self.active[s] || self.leaseUntil[s] <= self.expiresAt[s] }
+    }
+
+    fn revoked_inactive(self) -> Bool {
+        all s: Session { !(s in self.revoked && self.active[s]) }
+    }
+
+    fn revoked_subset_sessions(self) -> Bool {
+        all s: Session { !(s in self.revoked) || s in self.sessions }
+    }
+}
+
+model proof_auth {
+    init = State::init;
+    next = State::next;
+    invariants = [State::lease_within_expiry, State::revoked_inactive, State::revoked_subset_sessions];
+    inductive = [State::lease_within_expiry, State::revoked_inactive, State::revoked_subset_sessions];
+    deadlock = false;
+}

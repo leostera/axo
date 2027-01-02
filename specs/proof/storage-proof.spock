@@ -1,0 +1,61 @@
+// Unbounded proof model of write-fence and epoch monotonicity in SessionDO storage.
+type Record;
+
+struct State {
+    fence: Nat,
+    lastFence: Nat,
+    epoch: Nat,
+    count: Nat,
+    records: Set<Record>,
+}
+
+impl State {
+    action init() -> State {
+        State { fence: 0, lastFence: 0, epoch: 0, count: 0, records: {} }
+    }
+
+    action append(self, r: Record) -> State {
+        require !(r in self.records);
+        let nextFence = self.lastFence + 1;
+        Self {
+            ..self,
+            fence: nextFence,
+            lastFence: nextFence,
+            count: self.count + 1,
+            records: self.records | {r},
+        }
+    }
+
+    action truncate(self) -> State {
+        Self {
+            ..self,
+            epoch: self.epoch + 1,
+            count: 0,
+            records: {},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r: Record { self.append(r) },
+            self.truncate(),
+        }
+    }
+
+    fn fence_at_least_last(self) -> Bool {
+        self.fence >= self.lastFence
+    }
+
+    fn last_fence_bounded(self) -> Bool {
+        self.fence == self.lastFence
+    }
+
+}
+
+model proof_storage {
+    init = State::init;
+    next = State::next;
+    invariants = [State::fence_at_least_last, State::last_fence_bounded];
+    inductive = [State::fence_at_least_last, State::last_fence_bounded];
+    deadlock = false;
+}

@@ -1141,5 +1141,6 @@ model drop_before_reading {
 model no_checkpoint {
     ..storage_in_r2;
     const CHECKPOINTS = false;
+    properties = [State::translation_catches_up];
     expect = property(State::translation_catches_up);
 }

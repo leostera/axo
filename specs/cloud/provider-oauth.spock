@@ -1,0 +1,239 @@
+// Cloud provider sign-in (cloud-provider-oauth.ts): Anthropic copy-code PKCE state binding,
+// xAI device-code polling, refresh preserving an unrotated refresh token, and sanitized errors.
+const BIND_STATE: Bool;
+const SINGLE_USE_CODE: Bool;
+const KEEP_REFRESH: Bool;
+const SANITIZE_ERRORS: Bool;
+const EXPIRE_GRANTS: Bool;
+const LEAK_VERIFIER: Bool;
+
+type Phase =
+    | Idle
+    | Login
+    | Polling
+    | Connected
+    | Refreshing
+    | Failed
+
+struct State {
+    phase: Phase,
+    state: 0..=1,
+    expectedState: 0..=1,
+    codeUsed: Bool,
+    verifierInUrl: Bool,
+    hasGrant: Bool,
+    refreshToken: Bool,
+    accountLabel: Bool,
+    expired: Bool,
+    revoked: Bool,
+    secretLeaked: Bool,
+    grantUsedWhileDead: Bool,
+    codeReuseAccepted: Bool,
+    stateMismatchAccepted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Idle,
+            state: 0,
+            expectedState: 0,
+            codeUsed: false,
+            verifierInUrl: false,
+            hasGrant: false,
+            refreshToken: false,
+            accountLabel: false,
+            expired: false,
+            revoked: false,
+            secretLeaked: false,
+            grantUsedWhileDead: false,
+            codeReuseAccepted: false,
+            stateMismatchAccepted: false,
+        }
+    }
+
+    action startAnthropic(self, state: 0..=1) -> State {
+        require self.phase == Idle || self.phase == Failed;
+        Self { ..self, phase: Login, state: state, expectedState: state, codeUsed: false }
+    }
+
+    action startXai(self) -> State {
+        require self.phase == Idle || self.phase == Failed;
+        Self { ..self, phase: Polling, codeUsed: false }
+    }
+
+    action completeAnthropic(self, pastedState: 0..=1, verifierUrl: Bool) -> State {
+        require self.phase == Login || (!SINGLE_USE_CODE && self.phase == Connected);
+        require !(SINGLE_USE_CODE && self.codeUsed);
+        let stateOk = !BIND_STATE || pastedState == self.expectedState;
+        if stateOk {
+            Self {
+                ..self,
+                phase: Connected,
+                codeUsed: true,
+                codeReuseAccepted: self.codeReuseAccepted || (self.codeUsed && !SINGLE_USE_CODE),
+                verifierInUrl: self.verifierInUrl || (verifierUrl && LEAK_VERIFIER),
+                hasGrant: true,
+                refreshToken: true,
+                stateMismatchAccepted: self.stateMismatchAccepted || (pastedState != self.expectedState),
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Failed,
+                secretLeaked: self.secretLeaked || !SANITIZE_ERRORS,
+            }
+        }
+    }
+
+    action pollXai(self, result: Int) -> State {
+        require self.phase == Polling;
+        if result == 0 {
+            Self { ..self, phase: Connected, hasGrant: true, refreshToken: true }
+        } else if result == 1 {
+            Self { ..self, phase: Polling }
+        } else {
+            Self { ..self, phase: Failed, secretLeaked: self.secretLeaked || !SANITIZE_ERRORS }
+        }
+    }
+
+    action refresh(self, returnsRefresh: Bool, keepsLabel: Bool) -> State {
+        require self.phase == Connected || self.phase == Refreshing;
+        let nextRefresh = self.refreshToken && (returnsRefresh || KEEP_REFRESH);
+        if !KEEP_REFRESH && !returnsRefresh {
+            Self { ..self, phase: Connected, refreshToken: false, secretLeaked: self.secretLeaked || !SANITIZE_ERRORS }
+        } else {
+            Self {
+                ..self,
+                phase: Connected,
+                refreshToken: nextRefresh,
+                accountLabel: self.accountLabel || keepsLabel,
+                expired: false,
+            }
+        }
+    }
+
+    action expire(self) -> State {
+        Self { ..self, expired: true }
+    }
+
+    action revoke(self) -> State {
+        Self { ..self, revoked: true, hasGrant: false }
+    }
+
+    action useGrant(self) -> State {
+        require self.hasGrant;
+        if (EXPIRE_GRANTS && (self.expired || self.revoked)) {
+            self
+        } else {
+            Self { ..self, grantUsedWhileDead: self.expired || self.revoked }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s in 0..=1 { self.startAnthropic(s) },
+            self.startXai(),
+            any s in 0..=1, v in {true, false} { self.completeAnthropic(s, v) },
+            any r in 0..=2 { self.pollXai(r) },
+            any rr in {true, false}, kl in {true, false} { self.refresh(rr, kl) },
+            self.expire(),
+            self.revoke(),
+            self.useGrant(),
+        }
+    }
+
+    fn state_bound(self) -> Bool {
+        !self.stateMismatchAccepted
+    }
+
+    fn code_single_use(self) -> Bool {
+        !self.codeReuseAccepted
+    }
+
+    fn verifier_never_in_url(self) -> Bool {
+        !self.verifierInUrl
+    }
+
+    fn refresh_token_kept(self) -> Bool {
+        (self.phase == Connected || self.phase == Refreshing) ==> self.refreshToken
+    }
+
+    fn no_secret_leak(self) -> Bool {
+        !self.secretLeaked
+    }
+
+    fn dead_grants_not_used(self) -> Bool {
+        !self.grantUsedWhileDead
+    }
+}
+
+model safe {
+    const BIND_STATE = true;
+    const SINGLE_USE_CODE = true;
+    const KEEP_REFRESH = true;
+    const SANITIZE_ERRORS = true;
+    const EXPIRE_GRANTS = true;
+    const LEAK_VERIFIER = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::state_bound,
+        State::code_single_use,
+        State::verifier_never_in_url,
+        State::refresh_token_kept,
+        State::no_secret_leak,
+        State::dead_grants_not_used,
+    ];
+    inductive = [
+        State::state_bound,
+        State::code_single_use,
+        State::verifier_never_in_url,
+        State::refresh_token_kept,
+        State::no_secret_leak,
+        State::dead_grants_not_used,
+    ];
+    deadlock = false;
+}
+
+model skips_state_binding {
+    ..safe;
+    const BIND_STATE = false;
+    inductive = [];
+    expect = invariant(State::state_bound);
+}
+
+model leaks_verifier_in_url {
+    ..safe;
+    const LEAK_VERIFIER = true;
+    inductive = [];
+    expect = invariant(State::verifier_never_in_url);
+}
+
+model reuses_code {
+    ..safe;
+    const SINGLE_USE_CODE = false;
+    inductive = [];
+    expect = invariant(State::code_single_use);
+}
+
+model drops_refresh_token {
+    ..safe;
+    const KEEP_REFRESH = false;
+    inductive = [];
+    expect = invariant(State::refresh_token_kept);
+}
+
+model leaks_provider_error {
+    ..safe;
+    const SANITIZE_ERRORS = false;
+    inductive = [];
+    expect = invariant(State::no_secret_leak);
+}
+
+model uses_dead_grant {
+    ..safe;
+    const EXPIRE_GRANTS = false;
+    inductive = [];
+    expect = invariant(State::dead_grants_not_used);
+}

@@ -1,0 +1,217 @@
+// MCP OAuth 2.1 (auth/mcp-oauth.ts): redirect URI allowlist, consent bound to the signed-in
+// account, PKCE S256, single-use authorization codes, scope attenuation to agents:own, and
+// revocation ending refresh/access tokens.
+const ALLOW_REDIRECTS: Bool;
+const BIND_ACCOUNT: Bool;
+const PKCE_REQUIRED: Bool;
+const SINGLE_USE_CODE: Bool;
+const SCOPE_ATTENUATION: Bool;
+const REVOKE_TOKENS: Bool;
+
+struct State {
+    clientRegistered: Bool,
+    redirectAllowed: Bool,
+    expectedAccount: 0..=1,
+    consentAccount: 0..=1,
+    challenge: 0..=1,
+    expectedChallenge: 0..=1,
+    codeUsed: Bool,
+    scopeOwned: Bool,
+    granted: Bool,
+    revoked: Bool,
+    badRedirectAccepted: Bool,
+    wrongAccountGranted: Bool,
+    pkceBypassed: Bool,
+    codeReused: Bool,
+    scopeEscalated: Bool,
+    tokenUsedAfterRevoke: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            clientRegistered: false,
+            redirectAllowed: true,
+            expectedAccount: 0,
+            consentAccount: 0,
+            challenge: 0,
+            expectedChallenge: 0,
+            codeUsed: false,
+            scopeOwned: false,
+            granted: false,
+            revoked: false,
+            badRedirectAccepted: false,
+            wrongAccountGranted: false,
+            pkceBypassed: false,
+            codeReused: false,
+            scopeEscalated: false,
+            tokenUsedAfterRevoke: false,
+        }
+    }
+
+    action register(self, redirectOk: Bool) -> State {
+        if ALLOW_REDIRECTS && !redirectOk {
+            self
+        } else if !ALLOW_REDIRECTS && !redirectOk {
+            Self { ..self, clientRegistered: true, redirectAllowed: false, badRedirectAccepted: true }
+        } else {
+            Self { ..self, clientRegistered: true, redirectAllowed: true }
+        }
+    }
+
+    action authorize(self, account: 0..=1, challenge: 0..=1, scopeOwned: Bool) -> State {
+        require self.clientRegistered;
+        let mismatch = account != self.expectedAccount;
+        if mismatch && BIND_ACCOUNT {
+            self
+        } else {
+            Self {
+                ..self,
+                consentAccount: account,
+                expectedChallenge: challenge,
+                challenge: challenge,
+                scopeOwned: scopeOwned,
+                wrongAccountGranted: self.wrongAccountGranted || (mismatch && !BIND_ACCOUNT),
+                scopeEscalated: self.scopeEscalated || (!scopeOwned && !SCOPE_ATTENUATION),
+            }
+        }
+    }
+
+    action redeem(self, account: 0..=1, challenge: 0..=1) -> State {
+        require self.clientRegistered;
+        require !(SINGLE_USE_CODE && self.codeUsed);
+        let challengeMismatch = challenge != self.expectedChallenge;
+        let accountMismatch = account != self.expectedAccount;
+        if (PKCE_REQUIRED && challengeMismatch) || (BIND_ACCOUNT && accountMismatch) {
+            self
+        } else {
+            Self {
+                ..self,
+                codeUsed: true,
+                granted: true,
+                codeReused: self.codeReused || (self.codeUsed && !SINGLE_USE_CODE),
+                pkceBypassed: self.pkceBypassed || (challengeMismatch && !PKCE_REQUIRED),
+                wrongAccountGranted: self.wrongAccountGranted || (accountMismatch && !BIND_ACCOUNT),
+            }
+        }
+    }
+
+    action revoke(self) -> State {
+        Self { ..self, revoked: true, granted: false }
+    }
+
+    action useToken(self) -> State {
+        if self.revoked && REVOKE_TOKENS {
+            self
+        } else if self.revoked && !REVOKE_TOKENS {
+            Self { ..self, tokenUsedAfterRevoke: true }
+        } else {
+            require self.granted;
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r in {true, false} { self.register(r) },
+            any a in 0..=1, c in 0..=1, s in {true, false} { self.authorize(a, c, s) },
+            any a in 0..=1, c in 0..=1 { self.redeem(a, c) },
+            self.revoke(),
+            self.useToken(),
+        }
+    }
+
+    fn redirect_allowlisted(self) -> Bool {
+        !self.badRedirectAccepted
+    }
+
+    fn account_bound(self) -> Bool {
+        !self.wrongAccountGranted
+    }
+
+    fn pkce_enforced(self) -> Bool {
+        !self.pkceBypassed
+    }
+
+    fn code_single_use(self) -> Bool {
+        !self.codeReused
+    }
+
+    fn scope_attenuated(self) -> Bool {
+        !self.scopeEscalated
+    }
+
+    fn revocation_ends_tokens(self) -> Bool {
+        !self.tokenUsedAfterRevoke
+    }
+}
+
+model safe {
+    const ALLOW_REDIRECTS = true;
+    const BIND_ACCOUNT = true;
+    const PKCE_REQUIRED = true;
+    const SINGLE_USE_CODE = true;
+    const SCOPE_ATTENUATION = true;
+    const REVOKE_TOKENS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::redirect_allowlisted,
+        State::account_bound,
+        State::pkce_enforced,
+        State::code_single_use,
+        State::scope_attenuated,
+        State::revocation_ends_tokens,
+    ];
+    inductive = [
+        State::redirect_allowlisted,
+        State::account_bound,
+        State::pkce_enforced,
+        State::code_single_use,
+        State::scope_attenuated,
+        State::revocation_ends_tokens,
+    ];
+    deadlock = false;
+}
+
+model bad_redirect {
+    ..safe;
+    const ALLOW_REDIRECTS = false;
+    inductive = [];
+    expect = invariant(State::redirect_allowlisted);
+}
+
+model wrong_account_grant {
+    ..safe;
+    const BIND_ACCOUNT = false;
+    inductive = [];
+    expect = invariant(State::account_bound);
+}
+
+model skips_pkce {
+    ..safe;
+    const PKCE_REQUIRED = false;
+    inductive = [];
+    expect = invariant(State::pkce_enforced);
+}
+
+model reuses_code {
+    ..safe;
+    const SINGLE_USE_CODE = false;
+    inductive = [];
+    expect = invariant(State::code_single_use);
+}
+
+model escalates_scope {
+    ..safe;
+    const SCOPE_ATTENUATION = false;
+    inductive = [];
+    expect = invariant(State::scope_attenuated);
+}
+
+model revoke_keeps_tokens {
+    ..safe;
+    const REVOKE_TOKENS = false;
+    inductive = [];
+    expect = invariant(State::revocation_ends_tokens);
+}

@@ -27,7 +27,6 @@ local/
 apple/.xcodebuild/
 third_party/cua/checkout
 xcuserdata/
-.feynman/
 config.local.json
 
 # Native Windows client build outputs.

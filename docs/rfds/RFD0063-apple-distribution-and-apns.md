@@ -68,7 +68,7 @@ A pending request produces a private, generic native alert even when the phone's
 
 ## Validation and rollout
 
-First configure and verify the chosen identity/signing graph without installing over active clients. Build the thinnest phone-to-provider slice with injected authorization/registration/network effects, deterministic outbox/rotation/sign-out races and Feynman properties. Mock APNs locally. A workerd maintainer reports production fetch HTTP/2 behavior differs from local workerd, so an explicitly approved deployed test remains necessary.
+First configure and verify the chosen identity/signing graph without installing over active clients. Build the thinnest phone-to-provider slice with injected authorization/registration/network effects, deterministic outbox/rotation/sign-out races and Spock properties. Mock APNs locally. A workerd maintainer reports production fetch HTTP/2 behavior differs from local workerd, so an explicitly approved deployed test remains necessary.
 
 Only after approval: enable portal capabilities, create/store keys, regenerate profiles, install an owned device build and validate foreground/background/locked behavior with real APNs. Test cross-device answers and stale alerts without promising unconditional OS withdrawal. No automatic TestFlight upload, production push or daemon restart.
 

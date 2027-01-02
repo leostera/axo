@@ -132,7 +132,7 @@ model readiness {
         State::onlyOneRequestIsOwned,
         State::agentsCannotRequestGrants,
     ];
-    // Feynman guarded transitions are weakly fair by default, unlike user actions.
+    // Guarded transitions are weakly fair by default, unlike user actions.
     fairness = [
         weakly_fair(State::currentGranted),
         weakly_fair(State::currentUnknown),

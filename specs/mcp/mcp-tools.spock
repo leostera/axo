@@ -1,0 +1,253 @@
+// MCP tool dispatch (mcp/account-tools.ts, cloud-tools.ts, managed-agents): account and
+// principal isolation, owned-agent scope, Cloud hiding local host-only tools, bounded tool
+// output and pagination, sender metadata escaping, mutation consent, and idempotent prompts.
+const ACCOUNT_BOUND: Bool;
+const AGENT_SCOPE: Bool;
+const CLOUD_HIDES_HOST_ONLY: Bool;
+const OUTPUT_BOUNDED: Bool;
+const PAGE_BOUNDED: Bool;
+const SENDER_ESCAPED: Bool;
+const CONSENT_REQUIRED: Bool;
+const IDEMPOTENT_PROMPTS: Bool;
+const AUDIT_RECORDED: Bool;
+
+type Tool =
+    | Fleet
+    | App
+    | Mcpfs
+    | HostOnly
+
+type Access =
+    | All
+    | Owned
+
+struct State {
+    accountId: 0..=1,
+    crossAccountServed: Bool,
+    ownedEscalated: Bool,
+    hostOnlyExposed: Bool,
+    outputOverflow: Bool,
+    pageOverflow: Bool,
+    senderInjected: Bool,
+    mutationWithoutConsent: Bool,
+    duplicatePrompt: Bool,
+    auditMissing: Bool,
+    started: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            accountId: 0,
+            crossAccountServed: false,
+            ownedEscalated: false,
+            hostOnlyExposed: false,
+            outputOverflow: false,
+            pageOverflow: false,
+            senderInjected: false,
+            mutationWithoutConsent: false,
+            duplicatePrompt: false,
+            auditMissing: false,
+            started: {},
+        }
+    }
+
+    action callTool(self, tool: Tool, caller: 0..=1, access: Access, owner: 0..=1, cloud: Bool, bytes: 0..=2, page: 0..=2, hostileSender: Bool) -> State {
+        require bytes <= 2 && page <= 2;
+        let cross = caller != self.accountId;
+        let owned = access == Owned && owner != caller;
+        let hostOnly = cloud && tool == HostOnly;
+        let tooBig = bytes > 1;
+        let tooPage = page > 1;
+        if ACCOUNT_BOUND && cross {
+            Self { ..self }
+        } else if AGENT_SCOPE && owned {
+            Self { ..self }
+        } else if CLOUD_HIDES_HOST_ONLY && hostOnly {
+            Self { ..self }
+        } else if OUTPUT_BOUNDED && tooBig {
+            Self { ..self }
+        } else if PAGE_BOUNDED && tooPage {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                crossAccountServed: self.crossAccountServed || cross,
+                ownedEscalated: self.ownedEscalated || owned,
+                hostOnlyExposed: self.hostOnlyExposed || hostOnly,
+                outputOverflow: self.outputOverflow || tooBig,
+                pageOverflow: self.pageOverflow || tooPage,
+                senderInjected: self.senderInjected || (hostileSender && !SENDER_ESCAPED),
+                auditMissing: self.auditMissing || !AUDIT_RECORDED,
+            }
+        }
+    }
+
+    action promptAgent(self, caller: 0..=1, commandId: Int) -> State {
+        require commandId >= 0 && commandId <= 1;
+        require !ACCOUNT_BOUND || caller == self.accountId;
+        if IDEMPOTENT_PROMPTS && commandId in self.started {
+            self
+        } else if !IDEMPOTENT_PROMPTS && commandId in self.started {
+            Self { ..self, duplicatePrompt: true, started: self.started | {commandId} }
+        } else {
+            Self { ..self, started: self.started | {commandId} }
+        }
+    }
+
+    action mutate(self, consent: Bool) -> State {
+        if CONSENT_REQUIRED && !consent {
+            self
+        } else if !CONSENT_REQUIRED && !consent {
+            Self { ..self, mutationWithoutConsent: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t in {Fleet, App, Mcpfs, HostOnly}, c in 0..=1, a in {All, Owned}, o in 0..=1, cl in {true, false}, b in 0..=2, p in 0..=2, h in {true, false} {
+                self.callTool(t, c, a, o, cl, b, p, h)
+            },
+            any c in 0..=1, id in 0..=1 { self.promptAgent(c, id) },
+            any consent in {true, false} { self.mutate(consent) },
+        }
+    }
+
+    fn account_isolated(self) -> Bool {
+        !self.crossAccountServed
+    }
+
+    fn owned_scope_kept(self) -> Bool {
+        !self.ownedEscalated
+    }
+
+    fn host_only_hidden(self) -> Bool {
+        !self.hostOnlyExposed
+    }
+
+    fn output_bounded(self) -> Bool {
+        !self.outputOverflow
+    }
+
+    fn pagination_bounded(self) -> Bool {
+        !self.pageOverflow
+    }
+
+    fn sender_header_safe(self) -> Bool {
+        !self.senderInjected
+    }
+
+    fn mutation_consented(self) -> Bool {
+        !self.mutationWithoutConsent
+    }
+
+    fn prompts_once(self) -> Bool {
+        !self.duplicatePrompt
+    }
+
+    fn audit_present(self) -> Bool {
+        !self.auditMissing
+    }
+}
+
+model safe {
+    const ACCOUNT_BOUND = true;
+    const AGENT_SCOPE = true;
+    const CLOUD_HIDES_HOST_ONLY = true;
+    const OUTPUT_BOUNDED = true;
+    const PAGE_BOUNDED = true;
+    const SENDER_ESCAPED = true;
+    const CONSENT_REQUIRED = true;
+    const IDEMPOTENT_PROMPTS = true;
+    const AUDIT_RECORDED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::account_isolated,
+        State::owned_scope_kept,
+        State::host_only_hidden,
+        State::output_bounded,
+        State::pagination_bounded,
+        State::sender_header_safe,
+        State::mutation_consented,
+        State::prompts_once,
+        State::audit_present,
+    ];
+    inductive = [
+        State::account_isolated,
+        State::owned_scope_kept,
+        State::host_only_hidden,
+        State::output_bounded,
+        State::pagination_bounded,
+        State::sender_header_safe,
+        State::mutation_consented,
+        State::prompts_once,
+        State::audit_present,
+    ];
+    deadlock = false;
+}
+
+model cross_account_tool {
+    ..safe;
+    const ACCOUNT_BOUND = false;
+    inductive = [];
+    expect = invariant(State::account_isolated);
+}
+
+model owned_agent_escalates {
+    ..safe;
+    const AGENT_SCOPE = false;
+    inductive = [];
+    expect = invariant(State::owned_scope_kept);
+}
+
+model exposes_host_only_tool {
+    ..safe;
+    const CLOUD_HIDES_HOST_ONLY = false;
+    inductive = [];
+    expect = invariant(State::host_only_hidden);
+}
+
+model unbounded_output {
+    ..safe;
+    const OUTPUT_BOUNDED = false;
+    inductive = [];
+    expect = invariant(State::output_bounded);
+}
+
+model unbounded_pagination {
+    ..safe;
+    const PAGE_BOUNDED = false;
+    inductive = [];
+    expect = invariant(State::pagination_bounded);
+}
+
+model sender_injection {
+    ..safe;
+    const SENDER_ESCAPED = false;
+    inductive = [];
+    expect = invariant(State::sender_header_safe);
+}
+
+model unconsented_mutation {
+    ..safe;
+    const CONSENT_REQUIRED = false;
+    inductive = [];
+    expect = invariant(State::mutation_consented);
+}
+
+model duplicate_prompt {
+    ..safe;
+    const IDEMPOTENT_PROMPTS = false;
+    inductive = [];
+    expect = invariant(State::prompts_once);
+}
+
+model missing_audit {
+    ..safe;
+    const AUDIT_RECORDED = false;
+    inductive = [];
+    expect = invariant(State::audit_present);
+}

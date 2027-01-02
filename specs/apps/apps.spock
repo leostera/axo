@@ -1,6 +1,6 @@
 // RFD0016: Sessions -> axod -> socket owner -> AccountManager -> script Worker.
 // The Worker has no direct access to either Linear or the host relays.
-// As in Feynman, bound scripts to two serial calls (production: 100, up to
+// As in the original model, bound scripts to two serial calls (production: 100, up to
 // four concurrent). Deadlines are action races, not a wall clock: Session
 // and script five minutes, socket-owner callHost wait ten minutes.
 type Account =

@@ -433,5 +433,6 @@ model accepts_oversized {
 model never_expires {
     ..relay_fragments;
     const RUN_EXPIRY = false;
+    properties = [State::partials_drain];
     expect = property(State::partials_drain);
 }

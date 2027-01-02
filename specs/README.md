@@ -1,10 +1,60 @@
 # Checking Axo's protocols
 
-Run `pnpm run test:spock` (which runs `node specs/check-spock.mjs` and `vitest run --config specs/vitest.config.mts`). `tools/spock/ensure-spock.mjs` downloads the checksum-pinned **Spock 0.20.0** binary into `~/.cache/axo/spock/` for the host; Vitest uses the same binary through **vitest-spock 0.20.0**. No globally installed checker, account, daemon or cloud resources are required. For a quick check, pass specific paths to `node specs/check-spock.mjs specs/push/` (or `specs/recovery/`, `specs/elicitations/`, etc.).
+Run `pnpm run test:spock`. It runs `specs/check-spock.mjs` (four Spock gates) and then
+`vitest run --config specs/vitest.config.mts` for the trace conformance suite.
+`tools/spock/ensure-spock.mjs` downloads the checksum-pinned **Spock 0.22.0** binary into
+`~/.cache/axo/spock/` for the host; Vitest uses the same binary through **vitest-spock 0.22.0**.
+No globally installed checker, account, daemon or cloud resources are required.
 
-- **Models** are in `<suite>/<protocol>.spock`. Read the model configuration as well as the state machine: it identifies finite bounds, rules and fairness assumptions. An `expect = invariant(...)` model is usually a negative control: removing the rule must produce that counterexample. A few check reachability by requiring a counterexample to the inverse property.
-- **Traces** in `conformance/` replay scenarios or observations. Most are model witnesses, not production instrumentation. The run-limits test also drives Axo's actual dispatcher and scope in-process. A valid trace says *this behavior is allowed*, not *all executions are safe*. That is why both gates run.
-- **Debug one model:** `"$(node tools/spock/ensure-spock.mjs)" check specs/setup/session-timers.spock --model timer --json`. On a safe, finite model, look for an OK outcome and an empty `unchecked` array. To inspect raw counterexample exit codes rather than grading the model's expectation, add `--ignore-expect`. The `--json` output contains one full verdict per line.
+The gates in `specs/check-spock.mjs`:
+
+1. `spock check --workers 2 --cache-dir <cache> --json .` — every model, including negative
+   controls whose `expect` names the property/invariant they must violate.
+2. `spock prove --workers 2 --cache-dir <cache> --json ...` — unbounded proof models under
+   `specs/proof/` and the inductive invariants of the new safety models (the script lists
+   them explicitly).
+3. `spock test --local --mode dst --json .` — deterministic simulation tests against real Axo
+   code in `specs/drivers/` (model-token storage/rotation and MCPFS event dedup/framing).
+4. `spock test --local --mode drive --json .` — closed-loop model-driven tests with `ddmin`
+   shrinking against the real `ProjectStore` and MCPFS subscription store.
+
+For a quick check, run
+`"$(node tools/spock/ensure-spock.mjs)" check specs/cloud/model-tokens.spock --model safe --json`.
+The `--json` output contains one full verdict per line (plus cache note lines, which the gate
+filters).
+
+- **Models** are in `<suite>/<protocol>.spock`. Read the model configuration as well as the
+  state machine: it identifies finite bounds, rules and fairness assumptions. An
+  `expect = invariant(...)` model is usually a negative control: removing the rule must produce
+  that counterexample. A few check reachability by requiring a counterexample to the inverse
+  property.
+- **Latest Spock features:** concurrent protocols use `actor` declarations, structural
+  `receive`/`send`, and configured mailboxes (`Ordered`/`Unordered`/`Durable`/`Cap` plus
+  `drop`/`duplicate`/`reorder` faults) in `api/host-pairing.spock`, `mcp/mcpfs-events.spock`,
+  and `relay/host-socket.spock`. New safety models declare `inductive` invariants for
+  `spock prove`. `specs/proof/` contains abstract unbounded models (tokens, auth leases,
+  storage fences, MCPFS dedup) proved for arbitrary types/sizes.
+- **Traces** in `conformance/` replay scenarios or observations. Most are model witnesses, not
+  production instrumentation. The run-limits test also drives Axo's actual dispatcher and scope
+  in-process. A valid trace says *this behavior is allowed*, not *all executions are safe*. That
+  is why both gates run.
+- **Debug one model:** `"$(node tools/spock/ensure-spock.mjs)" check specs/setup/session-timers.spock --model timer --json`.
+  On a safe, finite model, look for an OK outcome and an empty `unchecked` array. To inspect raw
+  counterexample exit codes rather than grading the model's expectation, add `--ignore-expect`.
+
+## Coverage inventory
+
+Existing suites cover agents, apps, assets, cancellation, elicitations, inference, relay,
+sessions, setup and shares. The exhaustive pass adds:
+
+- `cloud/`: model tokens, model gateway, provider OAuth, provider accounts/catalog, cloud agent runtime.
+- `api/`: auth sessions/leases, host pairing, HTTP routes, projects, key rotation, push registration.
+- `mcp/`: MCP OAuth, tool dispatch/safety, MCPFS connection, MCPFS event delivery, prompt framing.
+- `cli/`: command catalog/confirmation/output contract and `axo cloud setup`.
+- `storage/`: SessionDO schema/fence/cuts and Durable Object lifecycle/eviction/row bounds.
+- `relay/host-socket.spock`, `shares/share-media.spock`, `agents/supervision.spock`.
+- `proof/`: unbounded inductive proof models.
+- `dst/` + `drivers/`: `mode = dst` and `mode = drive` tests against real TypeScript modules.
 
 ## Reading the migration
 
@@ -20,8 +70,8 @@ The ports check protocol obligations, not identity of the two engines' transitio
 ### Known counterexamples and comparison specs
 
 - In `sessions/client-delivery.spock`, `legacy_cutback` can strand a tab that opened on a tail window: the sender clamps to a cursor the tab never received. The record remains available by paging older history; it is not lost. `proposed_cutback_replay` checks replaying the missing prefix; it is a design alternative, not a shipped fix.
-- In `sessions/session-sync.spock`, the `legacy_unordered_*` models admit stale replies across handshakes. An old acknowledgement can clear a new append's in-flight count; losing that append can leave the two copies different with no pending retry. A delayed cut can also invalidate an acknowledged prefix. The archive-only safe configuration does **not** prove upload progress. The stale-ack sequence also violates `syncedOnceQuiet` in a 16-step replay against the original Feynman model: one message loss and no timer firings. This is not evidence that an ordered production socket admits that sequence.
+- In `sessions/session-sync.spock`, the `legacy_unordered_*` models admit stale replies across handshakes. An old acknowledgement can clear a new append's in-flight count; losing that append can leave the two copies different with no pending retry. A delayed cut can also invalidate an acknowledged prefix. The archive-only safe configuration does **not** prove upload progress. The stale-ack sequence also violates `syncedOnceQuiet` in a 16-step replay with one message loss and no timer firings. This is not evidence that an ordered production socket admits that sequence.
 
-Every original protocol has a Spock file. Fifteen originals remain directly runnable for comparisons whose fault schedules or bounds differ: `apps/{apps,connection-sign-in}`, `assets/assets`, `elicitations/{ask-rules,ask-the-person,tools-ask}`, `relay/{account-gateway,host-lease,planned-restart,relay-fragments,remote-access}`, and `sessions/{client-delivery,push-delivery,remote-sessions,session-sync}`. For example, `pnpm exec feynman check specs/relay/planned-restart.ts --walks 0 --brief`. The old remote-access playground still consumes that spec. Retire each comparison once its combined workloads, fairness and independently scheduled failures are covered or shown irrelevant to its properties; don't retire it merely because a narrower model passes.
+Every original protocol has a Spock model. Keep each model's fault schedules, bounds and fairness assumptions aligned with the production protocol it covers; do not treat a narrower model as a substitute for a missing workload.
 
 When changing a protocol, change its spec and add an observable trace. For a safety rule, also demonstrate that an unsafe variant actually violates the intended property. Do not treat a timeout, state limit, disabled property or missing checker as a pass.

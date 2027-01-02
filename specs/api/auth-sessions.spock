@@ -1,0 +1,264 @@
+// API auth/session contract (auth/account-access.ts, session.ts, sign-in-lease.ts,
+// keys.ts): bearer alone decides, cookie changes require the app origin, sessions verify
+// across key rotation, sockets enforce a sign-in lease, revoked hosts close, and agent
+// scopes stay restricted.
+const BEARER_DECIDES_ALONE: Bool;
+const COOKIE_ORIGIN_REQUIRED: Bool;
+const LEASE_ENFORCED: Bool;
+const KEY_ROTATION_VERIFIES: Bool;
+const HOST_REVOKE_CLOSES: Bool;
+const AGENT_SCOPE_ENFORCED: Bool;
+
+type Requirement =
+    | Read
+    | Change
+
+type Access =
+    | All
+    | Owned
+
+struct State {
+    sessionPresent: Bool,
+    sessionExpired: Bool,
+    sessionRevoked: Bool,
+    keyRotated: Bool,
+    oldKeyStillVerifies: Bool,
+    bearerPresent: Bool,
+    bearerValid: Bool,
+    cookieValid: Bool,
+    originOk: Bool,
+    requirement: Requirement,
+    agentAccess: Access,
+    socketOpen: Bool,
+    leaseExpired: Bool,
+    revokedHost: Bool,
+    unauthorizedServed: Bool,
+    csrfBypassed: Bool,
+    staleLeaseServed: Bool,
+    badBearerFellBack: Bool,
+    ownedEscalated: Bool,
+    revokedHostServed: Bool,
+    rotationLostSessions: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            sessionPresent: true,
+            sessionExpired: false,
+            sessionRevoked: false,
+            keyRotated: false,
+            oldKeyStillVerifies: true,
+            bearerPresent: false,
+            bearerValid: false,
+            cookieValid: true,
+            originOk: true,
+            requirement: Read,
+            agentAccess: All,
+            socketOpen: true,
+            leaseExpired: false,
+            revokedHost: false,
+            unauthorizedServed: false,
+            csrfBypassed: false,
+            staleLeaseServed: false,
+            badBearerFellBack: false,
+            ownedEscalated: false,
+            revokedHostServed: false,
+            rotationLostSessions: false,
+        }
+    }
+
+    action rotateKey(self) -> State {
+        let kept = self.sessionPresent && (KEY_ROTATION_VERIFIES || !self.keyRotated);
+        Self {
+            ..self,
+            keyRotated: true,
+            oldKeyStillVerifies: self.sessionPresent && KEY_ROTATION_VERIFIES,
+            rotationLostSessions: self.rotationLostSessions || (self.sessionPresent && !KEY_ROTATION_VERIFIES),
+        }
+    }
+
+    action expireSession(self) -> State {
+        Self { ..self, sessionExpired: true }
+    }
+
+    action revokeSession(self) -> State {
+        Self { ..self, sessionRevoked: true, sessionPresent: false }
+    }
+
+    action revokeHost(self) -> State {
+        Self {
+            ..self,
+            revokedHost: true,
+            socketOpen: self.socketOpen && !HOST_REVOKE_CLOSES,
+        }
+    }
+
+    action expireLease(self) -> State {
+        Self { ..self, leaseExpired: true }
+    }
+
+    action setBearer(self, present: Bool, valid: Bool) -> State {
+        Self { ..self, bearerPresent: present, bearerValid: valid }
+    }
+
+    action request(self, req: Requirement, viaBearer: Bool, bearerOk: Bool, cookieOk: Bool, originOk: Bool) -> State {
+        let sessionValid = self.sessionPresent && !self.sessionExpired && !self.sessionRevoked
+            && (!self.keyRotated || self.oldKeyStillVerifies);
+        let tokenValid = if viaBearer { bearerOk } else { cookieOk };
+        let authorized = sessionValid && tokenValid;
+        let bearerOnly = self.bearerPresent && !viaBearer;
+        if bearerOnly && BEARER_DECIDES_ALONE && !self.bearerValid {
+            Self { ..self, requirement: req, originOk: originOk, unauthorizedServed: self.unauthorizedServed }
+        } else if bearerOnly && !BEARER_DECIDES_ALONE && cookieOk && sessionValid {
+            Self { ..self, requirement: req, originOk: originOk, badBearerFellBack: true }
+        } else if !viaBearer && req == Change && COOKIE_ORIGIN_REQUIRED && !originOk {
+            Self { ..self, requirement: req, originOk: originOk }
+        } else if !viaBearer && req == Change && !COOKIE_ORIGIN_REQUIRED && !originOk && authorized {
+            Self { ..self, requirement: req, originOk: originOk, csrfBypassed: true }
+        } else if !authorized {
+            Self { ..self, requirement: req, originOk: originOk }
+        } else {
+            Self { ..self, requirement: req, originOk: originOk }
+        }
+    }
+
+    action ownerCall(self, access: Access) -> State {
+        if access == Owned && AGENT_SCOPE_ENFORCED {
+            Self { ..self, agentAccess: access }
+        } else if access == Owned && !AGENT_SCOPE_ENFORCED {
+            Self { ..self, agentAccess: access, ownedEscalated: true }
+        } else {
+            Self { ..self, agentAccess: access }
+        }
+    }
+
+    action socketFrame(self) -> State {
+        require self.socketOpen;
+        if self.revokedHost && !HOST_REVOKE_CLOSES {
+            Self { ..self, revokedHostServed: true }
+        } else if self.leaseExpired && !LEASE_ENFORCED {
+            Self { ..self, staleLeaseServed: true }
+        } else if self.leaseExpired && LEASE_ENFORCED {
+            Self { ..self, socketOpen: false }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.rotateKey(),
+            self.expireSession(),
+            self.revokeSession(),
+            self.revokeHost(),
+            self.expireLease(),
+            any p in {true, false}, v in {true, false} { self.setBearer(p, v) },
+            any r in {Read, Change}, vb in {true, false}, bo in {true, false}, co in {true, false}, oo in {true, false} {
+                self.request(r, vb, bo, co, oo)
+            },
+            any a in {All, Owned} { self.ownerCall(a) },
+            self.socketFrame(),
+        }
+    }
+
+    fn never_unauthorized(self) -> Bool {
+        !self.unauthorizedServed
+    }
+
+    fn cookie_origin_checked(self) -> Bool {
+        !self.csrfBypassed
+    }
+
+    fn lease_enforced(self) -> Bool {
+        !self.staleLeaseServed
+    }
+
+    fn bearer_not_replaced_by_cookie(self) -> Bool {
+        !self.badBearerFellBack
+    }
+
+    fn owned_scope_restricted(self) -> Bool {
+        !self.ownedEscalated
+    }
+
+    fn revoked_host_not_served(self) -> Bool {
+        !self.revokedHostServed
+    }
+
+    fn rotation_preserves_sessions(self) -> Bool {
+        !self.rotationLostSessions
+    }
+}
+
+model safe {
+    const BEARER_DECIDES_ALONE = true;
+    const COOKIE_ORIGIN_REQUIRED = true;
+    const LEASE_ENFORCED = true;
+    const KEY_ROTATION_VERIFIES = true;
+    const HOST_REVOKE_CLOSES = true;
+    const AGENT_SCOPE_ENFORCED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_unauthorized,
+        State::cookie_origin_checked,
+        State::lease_enforced,
+        State::bearer_not_replaced_by_cookie,
+        State::owned_scope_restricted,
+        State::revoked_host_not_served,
+        State::rotation_preserves_sessions,
+    ];
+    inductive = [
+        State::never_unauthorized,
+        State::cookie_origin_checked,
+        State::lease_enforced,
+        State::bearer_not_replaced_by_cookie,
+        State::owned_scope_restricted,
+        State::revoked_host_not_served,
+        State::rotation_preserves_sessions,
+    ];
+    deadlock = false;
+}
+
+model skips_cookie_origin {
+    ..safe;
+    const COOKIE_ORIGIN_REQUIRED = false;
+    inductive = [];
+    expect = invariant(State::cookie_origin_checked);
+}
+
+model keeps_stale_lease {
+    ..safe;
+    const LEASE_ENFORCED = false;
+    inductive = [];
+    expect = invariant(State::lease_enforced);
+}
+
+model bad_bearer_falls_back {
+    ..safe;
+    const BEARER_DECIDES_ALONE = false;
+    inductive = [];
+    expect = invariant(State::bearer_not_replaced_by_cookie);
+}
+
+model owned_agent_escalates {
+    ..safe;
+    const AGENT_SCOPE_ENFORCED = false;
+    inductive = [];
+    expect = invariant(State::owned_scope_restricted);
+}
+
+model revoked_host_survives {
+    ..safe;
+    const HOST_REVOKE_CLOSES = false;
+    inductive = [];
+    expect = invariant(State::revoked_host_not_served);
+}
+
+model rotation_drops_sessions {
+    ..safe;
+    const KEY_ROTATION_VERIFIES = false;
+    inductive = [];
+    expect = invariant(State::rotation_preserves_sessions);
+}

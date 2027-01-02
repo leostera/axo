@@ -256,7 +256,7 @@ The first step built, ahead of the gate and the Mac app, is the channel itself: 
 - **ClientDO** takes `axo.elicitation.resolve` only from a person's client. A Mac following its peers (`host-…` clients) neither receives elicitations nor answers them (`-32012`).
 - **Clients:** the web and iOS show a card in the chat, with the agent's words, Yes and No, and mark the chat as needing the person in the chat list. The card stays until the Mac says it is settled.
 
-**Step 2, the gate asks (built):** the computer-use gate asks the person for every flagged action and for every call with `confirm: true`, as a yes-or-no request from `axod mcp` for the agent's Session, and runs the action only on Accept. `computer` refuses any argument but `tool`, `args` and `confirm`. The question lists each action with its window and why the gate stopped. Not yet: binding an Allow to the window it named, beyond element tokens dying with a newer read, and Always allow. Modelled in `specs/elicitations/tools-ask.ts`.
+**Step 2, the gate asks (built):** the computer-use gate asks the person for every flagged action and for every call with `confirm: true`, as a yes-or-no request from `axod mcp` for the agent's Session, and runs the action only on Accept. `computer` refuses any argument but `tool`, `args` and `confirm`. The question lists each action with its window and why the gate stopped. Not yet: binding an Allow to the window it named, beyond element tokens dying with a newer read, and Always allow. Modelled in `specs/elicitations/tools-ask.spock`.
 
 **Step 3, who is asking and answering on the Mac (built):**
 - **Peers by code signature:** axod reads each `axod.sock` connection's audit token (`LOCAL_PEERTOKEN`) and, for the methods that care, checks the peer's running code against a requirement (`crates/axo-ipc/src/peer.rs`). *This binary* is axod's own designated requirement (same team and identifier; for an unsigned build, the same cdhash). *Axo.app* is the same certificate with Axo.app's identifier; an unsigned build has none.
@@ -266,25 +266,25 @@ The first step built, ahead of the gate and the Mac app, is the channel itself: 
 
 **Step 4, input (built):** `request_input` as above, from this Mac's agents (`axod mcp` hands it to axod with `axo.computer.input`) and from other Macs' scripts (`codemode.computer.run`); input cards on the web, the phone and the Mac app, with autofill hints; HPKE sealing on the web and the phone, checked against axod's opening; pinning per Mac. `screenshot` is Cua's `get_desktop_state` under a clearer name. Not yet: accepting a changed key at the Mac, Face ID before filling, and blacking out plain fields in screenshots. Tested live by `packages/axo-api-worker/tests/input-live.test.ts` (`AXO_LIVE_COMPUTER=1`), which signs in to a page in Safari.
 
-**Step 5, device-signed answers (built):** device keys on the phone (Secure Enclave) and the web (IndexedDB); signing in `@axo/app` and `AxoProtocol`, checked against axod's verifying by shared vectors; `crates/axo-server/src/devices.rs`. Spec: `specs/elicitations/device-trust.ts`.
+**Step 5, device-signed answers (built):** device keys on the phone (Secure Enclave) and the web (IndexedDB); signing in `@axo/app` and `AxoProtocol`, checked against axod's verifying by shared vectors; `crates/axo-server/src/devices.rs`. Spec: the elicitation models under `specs/elicitations/`.
 
 Not yet built, in the order of this RFD: push notifications, links, Always allow and Face ID.
 
 ## Testing
 
-- `specs/elicitations/ask-the-person.ts` (Feynman) models a confirm and an input request across the agent, its shell, axod, HostDO, the iPhone, the Mac app and Safari. As of 2026-11-04:
+- `specs/elicitations/ask-the-person.spock` models a confirm and an input request across the agent, its shell, axod, HostDO, the iPhone, the Mac app and Safari. As of 2026-11-04:
   - **Safety holds** on every path within depth 14 (463k states, one fault): only the person answers, the first answer wins, the card never reaches the agent or the cloud in the clear, values go only into the page whose address the person was shown, and no client keeps a card for a resolved request.
   - **Liveness:** every waiting tool call returns. This held on every path of up to 20 events (11.9M states); longer paths were not checked.
   - **Every rule is needed:** without `peerCheck`, `sealedValues`, `receiptOnly`, `boundTarget`, `hideBeforeFill` or `redaction`, a property breaks. (As built, `hideBeforeFill` replaces the first draft's one call per window: axod remembers a value's hash before filling it, and every read is redacted after it is taken, so a parallel read cannot catch the value; without it, `cardNeverReachesTheAgent` breaks in 11 events.)
   - **The checker found two flaws in the first draft**, now in this RFD:
     - a Deny arriving during a fill overrode the fill (fixed by claiming on the first answer);
     - a parallel read caught the value before its receipt (fixed by one call per window, and as built by hiding before filling).
-- **To add to `specs/elicitations/ask-the-person.ts`** for *Tools ask; agents cannot approve*: an agent that passes `confirm: true` hoping to skip the check (it asks instead), presents the answer to its own question, or reuses an answer for another action. The property: every gated action runs only on the person's answer to the request its tool made for that action.
-- `specs/elicitations/open-a-link.ts` models `wrangler login`, the agent, a local admin service, the loopback interface, axod, HostDO, the iPhone and the web app, with a lost or duplicated callback and an axod restart. Safety held on every path of up to 25 events (13.4M states): the code reaches only the command that opened the link, never the cloud in the clear, no other local service, and once per request. It found:
+- **To add to `specs/elicitations/ask-the-person.spock`** for *Tools ask; agents cannot approve*: an agent that passes `confirm: true` hoping to skip the check (it asks instead), presents the answer to its own question, or reuses an answer for another action. The property: every gated action runs only on the person's answer to the request its tool made for that action.
+- `specs/elicitations/open-a-link.spock` models `wrangler login`, the agent, a local admin service, the loopback interface, axod, HostDO, the iPhone and the web app, with a lost or duplicated callback and an axod restart. Safety held on every path of up to 25 events (13.4M states): the code reaches only the command that opened the link, never the cloud in the clear, no other local service, and once per request. It found:
   - a check of the port's owner made before connecting is stale if the command exits and the agent binds the port (fixed by checking on the connection);
   - a link the agent passes on must name its opener by who printed it, not by who holds the port when it asks;
   - pending requests had no deadline after a restart (fixed by expiring them at start).
-- `specs/elicitations/ask-rules.ts` models Always allow, revocation and Face ID, with a relay that replays or rewrites answers. Every property held on every path of up to 30 events (612k states, exploration complete): no payment by rule, every run is the person's own answer to that request, Face ID for every payment, nothing runs by a rule the phone shows revoked. It found:
+- `specs/elicitations/ask-rules.spock` models Always allow, revocation and Face ID, with a relay that replays or rewrites answers. Every property held on every path of up to 30 events (612k states, exploration complete): no payment by rule, every run is the person's own answer to that request, Face ID for every payment, nothing runs by a rule the phone shows revoked. It found:
   - a replayed unsigned *Always allow* brought back a revoked rule (fixed by signing every answer);
   - two stale displays of revocation (fixed by rule ids and *Revoking…* until confirmed).
 - **axod tests:**

@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { checkTrace, createTrace } from "vitest-spock";
 
-// Reachability fixtures for the Feynman scenarios, not traces of production code.
+// Reachability fixtures for the modeled scenarios, not traces of production code.
 // Each step must be enabled in the same model used for exhaustive checking.
 const upload = "specs/sessions/upload-wakes.spock";
 const uploadModel = { model: "upload_wakes" };

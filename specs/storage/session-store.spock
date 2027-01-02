@@ -1,0 +1,252 @@
+// SessionDO/Store schema and write contract (session-store.ts, schema.ts, branch-store.ts):
+// additive idempotent migrations, atomic transactions, monotonic write fences, account/host/
+// session binding, bounded cuts, and cascade cleanup of dependent rows.
+const ADDITIVE_MIGRATIONS: Bool;
+const IDEMPOTENT_MIGRATION: Bool;
+const ATOMIC_TX: Bool;
+const FENCE_MONOTONIC: Bool;
+const BINDING_CHECKED: Bool;
+const CUT_BOUNDED: Bool;
+const FOREIGN_KEY_CASCADE: Bool;
+
+struct State {
+    schemaVersion: 0..=2,
+    targetVersion: 0..=2,
+    migrationCount: 0..=2,
+    migrationLostData: Bool,
+    duplicateMigration: Bool,
+    fence: 0..=2,
+    lastFence: 0..=2,
+    count: 0..=3,
+    epoch: 0..=1,
+    chainValid: Bool,
+    cutBytes: 0..=2,
+    maxCut: 0..=1,
+    cutOverflow: Bool,
+    partialWrite: Bool,
+    atomicViolation: Bool,
+    bindingOk: Bool,
+    orphanRows: Bool,
+    staleWriteServed: Bool,
+    truncated: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            schemaVersion: 0,
+            targetVersion: 2,
+            migrationCount: 0,
+            migrationLostData: false,
+            duplicateMigration: false,
+            fence: 0,
+            lastFence: 0,
+            count: 0,
+            epoch: 0,
+            chainValid: true,
+            cutBytes: 0,
+            maxCut: 1,
+            cutOverflow: false,
+            partialWrite: false,
+            atomicViolation: false,
+            bindingOk: true,
+            orphanRows: false,
+            staleWriteServed: false,
+            truncated: false,
+        }
+    }
+
+    action migrateStep(self) -> State {
+        if self.schemaVersion < self.targetVersion && self.migrationCount < 2 {
+            Self {
+                ..self,
+                schemaVersion: self.schemaVersion + 1,
+                migrationCount: self.migrationCount + 1,
+                migrationLostData: self.migrationLostData || !ADDITIVE_MIGRATIONS,
+            }
+        } else if self.schemaVersion == self.targetVersion && !IDEMPOTENT_MIGRATION {
+            Self { ..self, duplicateMigration: true }
+        } else {
+            self
+        }
+    }
+
+    action crashDuringMigration(self) -> State {
+        if ATOMIC_TX {
+            self
+        } else {
+            Self {
+                ..self,
+                schemaVersion: 0,
+                partialWrite: true,
+                atomicViolation: true,
+            }
+        }
+    }
+
+    action append(self, newFence: 0..=2, chainOk: Bool) -> State {
+        require newFence >= 0 && newFence <= 2;
+        let stale = newFence < self.lastFence;
+        if FENCE_MONOTONIC && stale {
+            Self { ..self, staleWriteServed: self.staleWriteServed }
+        } else {
+            require self.count < 3;
+            Self {
+                ..self,
+                fence: newFence,
+                lastFence: if newFence > self.lastFence { newFence } else { self.lastFence },
+                count: self.count + 1,
+                chainValid: self.chainValid && chainOk,
+                staleWriteServed: self.staleWriteServed || (stale && !FENCE_MONOTONIC),
+            }
+        }
+    }
+
+    action truncate(self, newEpoch: 0..=1, cutBytes: 0..=2) -> State {
+        require cutBytes <= 2;
+        if CUT_BOUNDED && cutBytes > self.maxCut {
+            self
+        } else {
+            Self {
+                ..self,
+                epoch: newEpoch,
+                count: 0,
+                truncated: true,
+                cutBytes: cutBytes,
+                cutOverflow: self.cutOverflow || (cutBytes > self.maxCut && !CUT_BOUNDED),
+            }
+        }
+    }
+
+    action crossBinding(self) -> State {
+        require !BINDING_CHECKED;
+        Self { ..self, bindingOk: false }
+    }
+
+    action deleteWithDependents(self) -> State {
+        if FOREIGN_KEY_CASCADE {
+            Self { ..self, count: 0 }
+        } else {
+            Self { ..self, orphanRows: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.migrateStep(),
+            self.crashDuringMigration(),
+            any f in 0..=2, ok in {true, false} { self.append(f, ok) },
+            any e in 0..=1, b in 0..=2 { self.truncate(e, b) },
+            self.crossBinding(),
+            self.deleteWithDependents(),
+        }
+    }
+
+    fn migrations_preserve_data(self) -> Bool {
+        !self.migrationLostData
+    }
+
+    fn migrations_idempotent(self) -> Bool {
+        !self.duplicateMigration
+    }
+
+    fn transactions_atomic(self) -> Bool {
+        !self.atomicViolation && !self.partialWrite
+    }
+
+    fn fence_monotonic(self) -> Bool {
+        !self.staleWriteServed
+    }
+
+    fn binding_checked(self) -> Bool {
+        self.bindingOk
+    }
+
+    fn cuts_bounded(self) -> Bool {
+        !self.cutOverflow
+    }
+
+    fn no_orphan_rows(self) -> Bool {
+        !self.orphanRows
+    }
+}
+
+model safe {
+    const ADDITIVE_MIGRATIONS = true;
+    const IDEMPOTENT_MIGRATION = true;
+    const ATOMIC_TX = true;
+    const FENCE_MONOTONIC = true;
+    const BINDING_CHECKED = true;
+    const CUT_BOUNDED = true;
+    const FOREIGN_KEY_CASCADE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::migrations_preserve_data,
+        State::migrations_idempotent,
+        State::transactions_atomic,
+        State::fence_monotonic,
+        State::binding_checked,
+        State::cuts_bounded,
+        State::no_orphan_rows,
+    ];
+    inductive = [
+        State::migrations_preserve_data,
+        State::migrations_idempotent,
+        State::transactions_atomic,
+        State::fence_monotonic,
+        State::binding_checked,
+        State::cuts_bounded,
+        State::no_orphan_rows,
+    ];
+    deadlock = false;
+}
+
+model destructive_migration {
+    ..safe;
+    const ADDITIVE_MIGRATIONS = false;
+    inductive = [];
+    expect = invariant(State::migrations_preserve_data);
+}
+
+model reruns_migration {
+    ..safe;
+    const IDEMPOTENT_MIGRATION = false;
+    inductive = [];
+    expect = invariant(State::migrations_idempotent);
+}
+
+model torn_transaction {
+    ..safe;
+    const ATOMIC_TX = false;
+    inductive = [];
+    expect = invariant(State::transactions_atomic);
+}
+
+model stale_write_served {
+    ..safe;
+    const FENCE_MONOTONIC = false;
+    inductive = [];
+    expect = invariant(State::fence_monotonic);
+}
+
+model cross_binding_write {
+    ..safe;
+    const BINDING_CHECKED = false;
+    inductive = [];
+    expect = invariant(State::binding_checked);
+}
+
+model oversized_cut {
+    ..safe;
+    const CUT_BOUNDED = false;
+    inductive = [];
+    expect = invariant(State::cuts_bounded);
+}
+
+model orphaned_rows {
+    ..safe;
+    const FOREIGN_KEY_CASCADE = false;
+    inductive = [];
+    expect = invariant(State::no_orphan_rows);
+}

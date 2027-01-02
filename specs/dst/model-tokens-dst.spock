@@ -1,0 +1,103 @@
+// DST model for real model-token parsing, storage, revocation and rotated-key verification.
+type Outcome =
+    | None
+    | Ok
+    | Unauthorized
+    | Invalid
+
+struct State {
+    active: 0..=2,
+    revoked: 0..=2,
+    lastOutcome: Outcome,
+    parseRoundTrip: Bool,
+    listLeaked: Bool,
+    formatValid: Bool,
+    rotatedValid: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: 0,
+            revoked: 0,
+            lastOutcome: None,
+            parseRoundTrip: true,
+            listLeaked: false,
+            formatValid: true,
+            rotatedValid: true,
+        }
+    }
+
+    action create(self) -> State {
+        require self.active < 2 && self.revoked < 2;
+        Self { ..self, active: self.active + 1, lastOutcome: Ok }
+    }
+
+    action revoke(self) -> State {
+        require self.active > 0 && self.revoked < 2;
+        Self { ..self, active: self.active - 1, revoked: self.revoked + 1, lastOutcome: Ok }
+    }
+
+    action verify(self) -> State {
+        require self.active > 0;
+        Self { ..self, lastOutcome: Ok }
+    }
+
+    action verify_revoked(self) -> State {
+        require self.revoked > 0;
+        Self { ..self, lastOutcome: Unauthorized }
+    }
+
+    action parse_invalid(self) -> State {
+        Self { ..self, lastOutcome: Invalid }
+    }
+
+    action list(self) -> State {
+        Self { ..self, listLeaked: false, lastOutcome: None }
+    }
+
+    action next(self) -> State {
+        any {
+            self.create(),
+            self.revoke(),
+            self.verify(),
+            self.verify_revoked(),
+            self.parse_invalid(),
+            self.list(),
+        }
+    }
+
+    fn active_bounded(self) -> Bool {
+        self.active <= 2 && self.revoked <= 2
+    }
+
+    fn never_leaks_list(self) -> Bool {
+        !self.listLeaked
+    }
+
+    fn parse_and_rotation_valid(self) -> Bool {
+        self.parseRoundTrip && self.formatValid && self.rotatedValid
+    }
+}
+
+model model_tokens_dst {
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::active_bounded,
+        State::never_leaks_list,
+        State::parse_and_rotation_valid,
+    ];
+    deadlock = false;
+}
+
+test model_tokens_dst_run {
+    model = model_tokens_dst;
+    mode = dst;
+    runtime = node;
+    entry = "specs/drivers/model-tokens-dst.mjs";
+    seeds = 12;
+    steps = 24;
+    coverage = strict;
+    expect = ok;
+}

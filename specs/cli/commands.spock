@@ -1,0 +1,237 @@
+// axo CLI contract (crates/axo-protocol/src/cli.rs, crates/axo-cli): every advertised local
+// method has a projection or explicit exclusion, disruptive commands require confirmation,
+// --yes never answers a human approval, writes are not retried automatically, stderr is
+// secret-safe, signals clean up, JSON/NDJSON output is valid, and link mutations share one slot.
+const CATALOG_COVERAGE: Bool;
+const CONFIRM_DISRUPTIVE: Bool;
+const YES_NOT_APPROVAL: Bool;
+const NO_AUTO_WRITE_RETRY: Bool;
+const SAFE_STDERR: Bool;
+const CLEANUP_SIGNALS: Bool;
+const VALID_OUTPUT: Bool;
+const LINK_SINGLE_FLIGHT: Bool;
+
+struct State {
+    missingProjection: Bool,
+    unconfirmedDisruptive: Bool,
+    approvalBypassed: Bool,
+    retriedWrite: Bool,
+    secretLeaked: Bool,
+    cleanupSkipped: Bool,
+    invalidOutput: Bool,
+    concurrentLink: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            missingProjection: false,
+            unconfirmedDisruptive: false,
+            approvalBypassed: false,
+            retriedWrite: false,
+            secretLeaked: false,
+            cleanupSkipped: false,
+            invalidOutput: false,
+            concurrentLink: false,
+        }
+    }
+
+    action advertise(self, projected: Bool, excluded: Bool) -> State {
+        if !projected && !excluded && !CATALOG_COVERAGE {
+            Self { ..self, missingProjection: true }
+        } else {
+            self
+        }
+    }
+
+    action runDisruptive(self, confirmed: Bool) -> State {
+        if !confirmed && !CONFIRM_DISRUPTIVE {
+            Self { ..self, unconfirmedDisruptive: true }
+        } else {
+            self
+        }
+    }
+
+    action answerQuestion(self, yesFlag: Bool) -> State {
+        if yesFlag && !YES_NOT_APPROVAL {
+            Self { ..self, approvalBypassed: true }
+        } else {
+            self
+        }
+    }
+
+    action writeCommand(self, failed: Bool, retry: Bool) -> State {
+        if failed && retry && !NO_AUTO_WRITE_RETRY {
+            Self { ..self, retriedWrite: true }
+        } else {
+            self
+        }
+    }
+
+    action failStderr(self, secret: Bool) -> State {
+        if secret && !SAFE_STDERR {
+            Self { ..self, secretLeaked: true }
+        } else {
+            self
+        }
+    }
+
+    action signal(self, closedPipe: Bool) -> State {
+        if closedPipe && !CLEANUP_SIGNALS {
+            Self { ..self, cleanupSkipped: true }
+        } else {
+            self
+        }
+    }
+
+    action output(self, json: Bool) -> State {
+        if json && !VALID_OUTPUT {
+            Self { ..self, invalidOutput: true }
+        } else {
+            self
+        }
+    }
+
+    action linkMutation(self, concurrent: Bool) -> State {
+        if concurrent && !LINK_SINGLE_FLIGHT {
+            Self { ..self, concurrentLink: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p in {true, false}, e in {true, false} { self.advertise(p, e) },
+            any c in {true, false} { self.runDisruptive(c) },
+            any y in {true, false} { self.answerQuestion(y) },
+            any f in {true, false}, r in {true, false} { self.writeCommand(f, r) },
+            any s in {true, false} { self.failStderr(s) },
+            any cp in {true, false} { self.signal(cp) },
+            any j in {true, false} { self.output(j) },
+            any c in {true, false} { self.linkMutation(c) },
+        }
+    }
+
+    fn catalog_complete(self) -> Bool {
+        !self.missingProjection
+    }
+
+    fn disruptive_confirmed(self) -> Bool {
+        !self.unconfirmedDisruptive
+    }
+
+    fn yes_not_approval(self) -> Bool {
+        !self.approvalBypassed
+    }
+
+    fn no_write_retry(self) -> Bool {
+        !self.retriedWrite
+    }
+
+    fn stderr_safe(self) -> Bool {
+        !self.secretLeaked
+    }
+
+    fn signals_cleaned(self) -> Bool {
+        !self.cleanupSkipped
+    }
+
+    fn output_valid(self) -> Bool {
+        !self.invalidOutput
+    }
+
+    fn link_slot_owned(self) -> Bool {
+        !self.concurrentLink
+    }
+}
+
+model safe {
+    const CATALOG_COVERAGE = true;
+    const CONFIRM_DISRUPTIVE = true;
+    const YES_NOT_APPROVAL = true;
+    const NO_AUTO_WRITE_RETRY = true;
+    const SAFE_STDERR = true;
+    const CLEANUP_SIGNALS = true;
+    const VALID_OUTPUT = true;
+    const LINK_SINGLE_FLIGHT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::catalog_complete,
+        State::disruptive_confirmed,
+        State::yes_not_approval,
+        State::no_write_retry,
+        State::stderr_safe,
+        State::signals_cleaned,
+        State::output_valid,
+        State::link_slot_owned,
+    ];
+    inductive = [
+        State::catalog_complete,
+        State::disruptive_confirmed,
+        State::yes_not_approval,
+        State::no_write_retry,
+        State::stderr_safe,
+        State::signals_cleaned,
+        State::output_valid,
+        State::link_slot_owned,
+    ];
+    deadlock = false;
+}
+
+model misses_projection {
+    ..safe;
+    const CATALOG_COVERAGE = false;
+    inductive = [];
+    expect = invariant(State::catalog_complete);
+}
+
+model skips_confirmation {
+    ..safe;
+    const CONFIRM_DISRUPTIVE = false;
+    inductive = [];
+    expect = invariant(State::disruptive_confirmed);
+}
+
+model yes_answers_human {
+    ..safe;
+    const YES_NOT_APPROVAL = false;
+    inductive = [];
+    expect = invariant(State::yes_not_approval);
+}
+
+model retries_write {
+    ..safe;
+    const NO_AUTO_WRITE_RETRY = false;
+    inductive = [];
+    expect = invariant(State::no_write_retry);
+}
+
+model leaks_secret_stderr {
+    ..safe;
+    const SAFE_STDERR = false;
+    inductive = [];
+    expect = invariant(State::stderr_safe);
+}
+
+model leaks_signal_state {
+    ..safe;
+    const CLEANUP_SIGNALS = false;
+    inductive = [];
+    expect = invariant(State::signals_cleaned);
+}
+
+model invalid_json {
+    ..safe;
+    const VALID_OUTPUT = false;
+    inductive = [];
+    expect = invariant(State::output_valid);
+}
+
+model concurrent_links {
+    ..safe;
+    const LINK_SINGLE_FLIGHT = false;
+    inductive = [];
+    expect = invariant(State::link_slot_owned);
+}

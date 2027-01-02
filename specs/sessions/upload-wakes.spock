@@ -209,17 +209,20 @@ model upload_wakes {
 model no_file_watch {
     ..upload_wakes;
     const WATCH_TRANSCRIPT = false;
+    properties = [State::every_line_reaches_the_cloud];
     expect = property(State::every_line_reaches_the_cloud);
 }
 
 model no_directory_watch {
     ..upload_wakes;
     const WATCH_DIRECTORY = false;
+    properties = [State::every_line_reaches_the_cloud];
     expect = property(State::every_line_reaches_the_cloud);
 }
 
 model read_before_watching {
     ..upload_wakes;
     const WATCH_BEFORE_READ = false;
+    properties = [State::every_line_reaches_the_cloud];
     expect = property(State::every_line_reaches_the_cloud);
 }

@@ -724,6 +724,7 @@ model skips_goodbye {
 model restart_without_grace {
     ..planned_restart;
     const GRACE_FALLBACK = false;
+    properties = [State::restarts_end];
     expect = property(State::restarts_end);
 }
 

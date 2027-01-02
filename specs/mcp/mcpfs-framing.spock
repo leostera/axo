@@ -1,0 +1,154 @@
+// Prompt framing (RFD0106, mcpfs/events.ts): untrusted server metadata cannot inject header
+// keys, display metadata is sanitized, excerpts stay valid UTF-8 and bounded, and request ids
+// are stable.
+const ENCODE_META: Bool;
+const SANITIZE_DISPLAY: Bool;
+const UTF8_BOUND: Bool;
+const STABLE_REQUEST_ID: Bool;
+
+struct FramingState {
+    hostile: Bool,
+    encoded: Bool,
+    headerInjected: Bool,
+    displayUnsafe: Bool,
+    displaySanitized: Bool,
+    excerptValid: Bool,
+    excerptBounded: Bool,
+    excerptOverflow: Bool,
+    requestIdStable: Bool,
+    requestIdCollision: Bool,
+}
+
+impl FramingState {
+    action init() -> FramingState {
+        FramingState {
+            hostile: false,
+            encoded: false,
+            headerInjected: false,
+            displayUnsafe: false,
+            displaySanitized: true,
+            excerptValid: true,
+            excerptBounded: true,
+            excerptOverflow: false,
+            requestIdStable: true,
+            requestIdCollision: false,
+        }
+    }
+
+    action occurrence(self, hostile: Bool) -> FramingState {
+        Self { ..self, hostile: hostile, encoded: false }
+    }
+
+    action encodeHeader(self) -> FramingState {
+        if ENCODE_META {
+            Self { ..self, encoded: true, headerInjected: false }
+        } else if self.hostile {
+            Self { ..self, headerInjected: true }
+        } else {
+            Self { ..self, encoded: true }
+        }
+    }
+
+    action parseDisplay(self, rawUnsafe: Bool) -> FramingState {
+        if rawUnsafe && SANITIZE_DISPLAY {
+            Self { ..self, displayUnsafe: false, displaySanitized: true }
+        } else if rawUnsafe && !SANITIZE_DISPLAY {
+            Self { ..self, displayUnsafe: true, displaySanitized: false }
+        } else {
+            Self { ..self, displaySanitized: true }
+        }
+    }
+
+    action excerpt(self, validUtf8: Bool, size: Int) -> FramingState {
+        require size >= 0 && size <= 3;
+        if !UTF8_BOUND && (!validUtf8 || size > 2) {
+            Self { ..self, excerptValid: validUtf8, excerptBounded: size <= 2, excerptOverflow: true }
+        } else {
+            Self { ..self, excerptValid: true, excerptBounded: true, excerptOverflow: false }
+        }
+    }
+
+    action requestId(self) -> FramingState {
+        if STABLE_REQUEST_ID {
+            Self { ..self, requestIdStable: true }
+        } else {
+            Self { ..self, requestIdStable: false, requestIdCollision: true }
+        }
+    }
+
+    action next(self) -> FramingState {
+        any {
+            any h in {true, false} { self.occurrence(h) },
+            self.encodeHeader(),
+            any u in {true, false} { self.parseDisplay(u) },
+            any v in {true, false}, s in 0..=3 { self.excerpt(v, s) },
+            self.requestId(),
+        }
+    }
+
+    fn header_safe(self) -> Bool {
+        !self.headerInjected
+    }
+
+    fn display_safe(self) -> Bool {
+        !self.displayUnsafe
+    }
+
+    fn excerpt_safe(self) -> Bool {
+        self.excerptValid && self.excerptBounded && !self.excerptOverflow
+    }
+
+    fn request_id_stable(self) -> Bool {
+        self.requestIdStable && !self.requestIdCollision
+    }
+}
+
+model framing_safe {
+    const ENCODE_META = true;
+    const SANITIZE_DISPLAY = true;
+    const UTF8_BOUND = true;
+    const STABLE_REQUEST_ID = true;
+    init = FramingState::init;
+    next = FramingState::next;
+    invariants = [
+        FramingState::header_safe,
+        FramingState::display_safe,
+        FramingState::excerpt_safe,
+        FramingState::request_id_stable,
+    ];
+    inductive = [
+        FramingState::header_safe,
+        FramingState::display_safe,
+        FramingState::excerpt_safe,
+        FramingState::request_id_stable,
+    ];
+    deadlock = false;
+}
+
+model header_injection {
+    ..framing_safe;
+    const ENCODE_META = false;
+    inductive = [];
+    expect = invariant(FramingState::header_safe);
+}
+
+model unsafe_display_metadata {
+    ..framing_safe;
+    const SANITIZE_DISPLAY = false;
+    inductive = [];
+    expect = invariant(FramingState::display_safe);
+}
+
+model splits_utf8_excerpt {
+    ..framing_safe;
+    const UTF8_BOUND = false;
+    inductive = [];
+    expect = invariant(FramingState::excerpt_safe);
+}
+
+model unstable_request_id {
+    ..framing_safe;
+    const STABLE_REQUEST_ID = false;
+    inductive = [];
+    expect = invariant(FramingState::request_id_stable);
+}

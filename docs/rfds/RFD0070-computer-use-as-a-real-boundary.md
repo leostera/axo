@@ -115,7 +115,7 @@ The agent still drives apps through `computer`, scripts through `run_script`, an
   - `launch_app` URLs and arguments ask, and an inspector port is refused;
   - substring redaction works;
   - a script's flagged action is refused while an unflagged one runs, through a script registry over fake tools.
-- `specs/elicitations/tools-ask.ts`: a script's action is gated, and a flagged one never runs.
+- `specs/elicitations/tools-ask.spock`: a script's action is gated, and a flagged one never runs.
 - Worker: an `ask` tool runs only on accept, and a decline or an unreachable Mac fails it.
 - pi-axo: a connection that never authenticates is closed and does not keep Axod out of the bridge.
 - axod-infer: a model download past its pinned size stops before its body, and a stalled one ends.

@@ -18,7 +18,7 @@ Checked against `main` on 2026-11-10. The Goals and the Reference-level explanat
 - **Where it runs.** Every app call, grant and the call log are in the account's `AxoAccountManager` (`packages/axo-api-worker/src/apps/account.ts`). Where this RFD and the code comments in `packages/axo-apps` say "the gateway", they mean that object: [RFD0020](RFD0020-account-gateway.md)'s separate gateway is not on `main`.
 - **Apps.** The 22 apps in the table are those in `packages/axo-apps/src/catalog.ts`, with the tools listed, except that UniFi also has `list_clients` and `get_traffic`.
 - **Limits** are `APPS_LIMITS` in `packages/axo-api/src/apps.ts`, the values in the Limits table. Fragments are as described: 64 KiB frames, messages up to 16 MiB, 4 partial messages per socket, 60 seconds (`crates/axo-relay/src/fragments.rs`).
-- **Specs** moved with the rename: `specs/apps/apps.ts` (was `specs/connections/connections.ts`), `specs/apps/connection-sign-in.ts` and `specs/apps/tool-lists.ts`.
+- **Specs** moved with the rename: `specs/apps/apps.spock` (was `specs/connections/connections.ts`), `specs/apps/connection-sign-in.spock` and `specs/apps/tool-lists.spock`.
 - **The Mac's socket** ends at `axo.leostera.dev/api/v1/accounts/:account/hosts/:host/daemon`. There is no `api.axo.leostera.dev`.
 
 Motivation, Rationale and alternatives, Prior art, Unresolved questions and Future possibilities were left _(open)_ while this was a draft, and stay unwritten. What the Non-goals name as future possibilities (host MCP servers, an MCP endpoint for clients outside Axo, approvals) is not built.
@@ -207,7 +207,7 @@ Exceeding a limit fails the call with an error that names the limit. Values are 
 
 [`specs/apps/tool-lists.spock`](../../specs/apps/tool-lists.spock) models tool-list sync: searches never wait on a server, a list not marked stale matches the server unless a change went unannounced, and a refresh in flight always ends.
 
-The executable models are `specs/apps/{apps,connection-sign-in,tool-lists}.spock`. The original Feynman source annotations are in the pre-migration history; the Spock tests do not revalidate those hashes. Third-party calls and the Linear stand-ins are model only. Run `pnpm test:spock`.
+The executable models are `specs/apps/{apps,connection-sign-in,tool-lists}.spock`. The original source annotations are in the pre-migration history; the Spock tests do not revalidate those hashes. Third-party calls and the Linear stand-ins are model only. Run `pnpm test:spock`.
 
 ### Invariants
 

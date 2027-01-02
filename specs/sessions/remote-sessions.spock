@@ -813,6 +813,7 @@ model executes_duplicate_prompt {
 model never_retries_unknown {
     ..remote_sessions;
     const RETRY_UNKNOWN = false;
+    properties = [State::prompts_resolve];
     expect = property(State::prompts_resolve);
 }
 

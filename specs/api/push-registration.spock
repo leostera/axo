@@ -1,0 +1,193 @@
+// APNs push registration/feedback (push/registration.ts, push/registry.ts, push/apns.ts):
+// a token belongs to one account/install and environment, revocation stops delivery,
+// feedback removes tokens, and duplicate registrations converge.
+const ACCOUNT_BOUND: Bool;
+const ENV_BOUND: Bool;
+const SINGLE_TOKEN_PER_INSTALL: Bool;
+const FEEDBACK_REMOVES: Bool;
+const REVOKE_STOPS_PUSH: Bool;
+
+type TokenId;
+
+struct State {
+    tokens: Map<TokenId, Bool>,
+    accounts: Map<TokenId, Int>,
+    environments: Map<TokenId, Int>,
+    revoked: Set<TokenId>,
+    revokedServed: Bool,
+    crossAccount: Bool,
+    envMismatch: Bool,
+    duplicateToken: Bool,
+    feedbackOrphan: Bool,
+    maxTokens: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            tokens: { t -> false for t: TokenId },
+            accounts: { t -> 0 for t: TokenId },
+            environments: { t -> 0 for t: TokenId },
+            revoked: {},
+            revokedServed: false,
+            crossAccount: false,
+            envMismatch: false,
+            duplicateToken: false,
+            feedbackOrphan: false,
+            maxTokens: 2,
+        }
+    }
+
+    action register(self, t: TokenId, account: Int, env: Int) -> State {
+        require account >= 0 && account <= 1 && env >= 0 && env <= 1;
+        let existing = self.tokens[t];
+        let accountMismatch = existing && self.accounts[t] != account;
+        let envMismatch = existing && self.environments[t] != env;
+        if existing && !SINGLE_TOKEN_PER_INSTALL {
+            Self {
+                ..self,
+                duplicateToken: true,
+                accounts: self.accounts.update(t, account),
+                environments: self.environments.update(t, env),
+                crossAccount: self.crossAccount || (accountMismatch && !ACCOUNT_BOUND),
+                envMismatch: self.envMismatch || (envMismatch && !ENV_BOUND),
+            }
+        } else if existing && SINGLE_TOKEN_PER_INSTALL && (accountMismatch || envMismatch) {
+            if (ACCOUNT_BOUND && accountMismatch) || (ENV_BOUND && envMismatch) {
+                self
+            } else {
+                Self {
+                    ..self,
+                    crossAccount: self.crossAccount || accountMismatch,
+                    envMismatch: self.envMismatch || envMismatch,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                tokens: self.tokens.update(t, true),
+                accounts: self.accounts.update(t, account),
+                environments: self.environments.update(t, env),
+            }
+        }
+    }
+
+    action revoke(self, t: TokenId) -> State {
+        Self { ..self, revoked: self.revoked | {t} }
+    }
+
+    action feedback(self, t: TokenId) -> State {
+        if self.tokens[t] {
+            Self { ..self, tokens: self.tokens.update(t, false) }
+        } else if !FEEDBACK_REMOVES {
+            Self { ..self, feedbackOrphan: true }
+        } else {
+            self
+        }
+    }
+
+    action sendPush(self, t: TokenId, env: Int) -> State {
+        require env >= 0 && env <= 1;
+        if t in self.revoked && REVOKE_STOPS_PUSH {
+            self
+        } else if t in self.revoked && !REVOKE_STOPS_PUSH {
+            Self { ..self, revokedServed: true }
+        } else if self.tokens[t] && self.environments[t] != env && ENV_BOUND {
+            self
+        } else if self.tokens[t] {
+            Self { ..self, envMismatch: self.envMismatch || (self.environments[t] != env && !ENV_BOUND) }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: TokenId, a in 0..=1, e in 0..=1 { self.register(t, a, e) },
+            any t: TokenId { self.revoke(t) },
+            any t: TokenId { self.feedback(t) },
+            any t: TokenId, e in 0..=1 { self.sendPush(t, e) },
+        }
+    }
+
+    fn account_isolated(self) -> Bool {
+        !self.crossAccount
+    }
+
+    fn environment_matches(self) -> Bool {
+        !self.envMismatch
+    }
+
+    fn single_registration(self) -> Bool {
+        !self.duplicateToken
+    }
+
+    fn feedback_removes(self) -> Bool {
+        !self.feedbackOrphan
+    }
+
+    fn revoked_not_pushed(self) -> Bool {
+        !self.revokedServed
+    }
+}
+
+model safe {
+    type TokenId = { T1, T2, T3 };
+    const ACCOUNT_BOUND = true;
+    const ENV_BOUND = true;
+    const SINGLE_TOKEN_PER_INSTALL = true;
+    const FEEDBACK_REMOVES = true;
+    const REVOKE_STOPS_PUSH = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::account_isolated,
+        State::environment_matches,
+        State::single_registration,
+        State::feedback_removes,
+        State::revoked_not_pushed,
+    ];
+    inductive = [
+        State::account_isolated,
+        State::environment_matches,
+        State::single_registration,
+        State::feedback_removes,
+        State::revoked_not_pushed,
+    ];
+    deadlock = false;
+}
+
+model cross_account_token {
+    ..safe;
+    const ACCOUNT_BOUND = false;
+    inductive = [];
+    expect = invariant(State::account_isolated);
+}
+
+model wrong_environment {
+    ..safe;
+    const ENV_BOUND = false;
+    inductive = [];
+    expect = invariant(State::environment_matches);
+}
+
+model duplicate_registration {
+    ..safe;
+    const SINGLE_TOKEN_PER_INSTALL = false;
+    inductive = [];
+    expect = invariant(State::single_registration);
+}
+
+model orphan_feedback {
+    ..safe;
+    const FEEDBACK_REMOVES = false;
+    inductive = [];
+    expect = invariant(State::feedback_removes);
+}
+
+model pushes_revoked_token {
+    ..safe;
+    const REVOKE_STOPS_PUSH = false;
+    inductive = [];
+    expect = invariant(State::revoked_not_pushed);
+}

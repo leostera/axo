@@ -1,0 +1,173 @@
+// Managed-agent supervision store/signals (supervision-store.ts, supervision-signals.ts):
+// supervision rows are account/host/session owned, host revocation removes them, signals
+// require a live supervision, removal is idempotent, and lists stay bounded.
+const OWNERSHIP: Bool;
+const HOST_REVOKE_CLEANS: Bool;
+const SIGNAL_REQUIRES_ACTIVE: Bool;
+const IDEMPOTENT_REMOVE: Bool;
+const BOUNDED: Bool;
+
+type SupervisionId;
+
+struct State {
+    active: Set<SupervisionId>,
+    maxRows: Int,
+    hostRevoked: Bool,
+    orphaned: Bool,
+    ownershipViolated: Bool,
+    signalAfterRemove: Bool,
+    duplicateRemoveViolation: Bool,
+    overflow: Bool,
+    signals: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: {},
+            maxRows: 2,
+            hostRevoked: false,
+            orphaned: false,
+            ownershipViolated: false,
+            signalAfterRemove: false,
+            duplicateRemoveViolation: false,
+            overflow: false,
+            signals: 0,
+        }
+    }
+
+    action upsert(self, id: SupervisionId, ownerOk: Bool) -> State {
+        if OWNERSHIP && !ownerOk {
+            self
+        } else if !OWNERSHIP && !ownerOk {
+            Self { ..self, ownershipViolated: true, active: self.active | {id} }
+        } else if self.active.len() >= self.maxRows {
+            if BOUNDED {
+                self
+            } else {
+                Self { ..self, active: self.active | {id}, overflow: true }
+            }
+        } else {
+            Self { ..self, active: self.active | {id} }
+        }
+    }
+
+    action remove(self, id: SupervisionId) -> State {
+        if id in self.active {
+            Self { ..self, active: self.active - {id} }
+        } else if !IDEMPOTENT_REMOVE {
+            Self { ..self, duplicateRemoveViolation: true }
+        } else {
+            self
+        }
+    }
+
+    action revokeHost(self) -> State {
+        if HOST_REVOKE_CLEANS {
+            Self { ..self, hostRevoked: true, active: {} }
+        } else {
+            Self { ..self, hostRevoked: true, orphaned: true }
+        }
+    }
+
+    action signal(self, id: SupervisionId) -> State {
+        require self.signals < 2;
+        if id in self.active {
+            Self { ..self, signals: self.signals + 1 }
+        } else if !SIGNAL_REQUIRES_ACTIVE {
+            Self { ..self, signals: self.signals + 1, signalAfterRemove: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any id: SupervisionId, ok in {true, false} { self.upsert(id, ok) },
+            any id: SupervisionId { self.remove(id) },
+            self.revokeHost(),
+            any id: SupervisionId { self.signal(id) },
+        }
+    }
+
+    fn ownership_kept(self) -> Bool {
+        !self.ownershipViolated
+    }
+
+    fn revoke_cleans(self) -> Bool {
+        !self.orphaned
+    }
+
+    fn signal_requires_active(self) -> Bool {
+        !self.signalAfterRemove
+    }
+
+    fn remove_idempotent(self) -> Bool {
+        !self.duplicateRemoveViolation
+    }
+
+    fn rows_bounded(self) -> Bool {
+        !self.overflow && self.active.len() <= self.maxRows
+    }
+}
+
+model safe {
+    type SupervisionId = { S1, S2, S3 };
+    const OWNERSHIP = true;
+    const HOST_REVOKE_CLEANS = true;
+    const SIGNAL_REQUIRES_ACTIVE = true;
+    const IDEMPOTENT_REMOVE = true;
+    const BOUNDED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::ownership_kept,
+        State::revoke_cleans,
+        State::signal_requires_active,
+        State::remove_idempotent,
+        State::rows_bounded,
+    ];
+    inductive = [
+        State::ownership_kept,
+        State::revoke_cleans,
+        State::signal_requires_active,
+        State::remove_idempotent,
+        State::rows_bounded,
+    ];
+    deadlock = false;
+}
+
+model cross_owner_upsert {
+    ..safe;
+    const OWNERSHIP = false;
+    inductive = [];
+    expect = invariant(State::ownership_kept);
+}
+
+model orphan_after_revoke {
+    ..safe;
+    const HOST_REVOKE_CLEANS = false;
+    inductive = [];
+    expect = invariant(State::revoke_cleans);
+}
+
+model signals_removed {
+    ..safe;
+    const SIGNAL_REQUIRES_ACTIVE = false;
+    inductive = [];
+    expect = invariant(State::signal_requires_active);
+}
+
+model remove_not_idempotent {
+    ..safe;
+    const IDEMPOTENT_REMOVE = false;
+    inductive = [];
+    expect = invariant(State::remove_idempotent);
+}
+
+model overflows_rows {
+    ..safe;
+    const BOUNDED = false;
+    inductive = [];
+    expect = invariant(State::rows_bounded);
+}

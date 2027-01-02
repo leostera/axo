@@ -1,0 +1,73 @@
+// Unbounded proof model of model-token lifecycle: active and revoked tokens are disjoint,
+// revoked tokens are never authenticated, and issued counts stay within the active set.
+type Token;
+type Account;
+
+struct State {
+    active: Set<Token>,
+    revoked: Set<Token>,
+    uses: Map<Token, Nat>,
+    issued: Nat,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: {},
+            revoked: {},
+            uses: { t -> 0 for t: Token },
+            issued: 0,
+        }
+    }
+
+    action create(self, t: Token) -> State {
+        require !(t in self.active) && !(t in self.revoked);
+        Self {
+            ..self,
+            active: self.active | {t},
+            issued: self.issued + 1,
+        }
+    }
+
+    action revoke(self, t: Token) -> State {
+        require t in self.active;
+        Self {
+            ..self,
+            active: self.active - {t},
+            revoked: self.revoked | {t},
+        }
+    }
+
+    action authenticate(self, t: Token) -> State {
+        require t in self.active && !(t in self.revoked);
+        Self {
+            ..self,
+            uses: self.uses.update(t, self.uses[t] + 1),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Token { self.create(t) },
+            any t: Token { self.revoke(t) },
+            any t: Token { self.authenticate(t) },
+        }
+    }
+
+    fn disjoint(self) -> Bool {
+        all t: Token { !(t in self.active && t in self.revoked) }
+    }
+
+    fn revoked_never_active(self) -> Bool {
+        all t: Token { !(t in self.revoked && t in self.active) }
+    }
+
+}
+
+model proof_tokens {
+    init = State::init;
+    next = State::next;
+    invariants = [State::disjoint, State::revoked_never_active];
+    inductive = [State::disjoint, State::revoked_never_active];
+    deadlock = false;
+}

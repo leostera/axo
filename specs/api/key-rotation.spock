@@ -1,0 +1,184 @@
+// Keyed secrets (auth/keys.ts, RFD0076): configuration rejects invalid/duplicate key ids,
+// new hashes/seals use the current key while the previous key still verifies/opens, purposes
+// are domain-separated, and tampered seals never open.
+const PURPOSE_SEPARATION: Bool;
+const ROTATION_VERIFIES_OLD: Bool;
+const SEAL_AUTHENTICATED: Bool;
+const KEY0_FROM_SESSION: Bool;
+const REJECT_DUPLICATE_ID: Bool;
+
+struct State {
+    configured: Bool,
+    currentKey: 0..=1,
+    previousKey: 0..=1,
+    hasPrevious: Bool,
+    rotated: Bool,
+    oldHashValid: Bool,
+    newHashValid: Bool,
+    purposeConfused: Bool,
+    duplicateAccepted: Bool,
+    invalidAccepted: Bool,
+    tamperedSealOpened: Bool,
+    key0Misconfigured: Bool,
+    secretLeaked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            configured: false,
+            currentKey: 0,
+            previousKey: 0,
+            hasPrevious: false,
+            rotated: false,
+            oldHashValid: true,
+            newHashValid: true,
+            purposeConfused: false,
+            duplicateAccepted: false,
+            invalidAccepted: false,
+            tamperedSealOpened: false,
+            key0Misconfigured: false,
+            secretLeaked: false,
+        }
+    }
+
+    action configure(self, valid: Bool, dupId: Bool, key0Ok: Bool) -> State {
+        if !valid && !REJECT_DUPLICATE_ID {
+            Self { ..self, configured: true, invalidAccepted: true, secretLeaked: self.secretLeaked || !PURPOSE_SEPARATION }
+        } else if !valid {
+            self
+        } else if dupId {
+            if REJECT_DUPLICATE_ID {
+                self
+            } else {
+                Self { ..self, configured: true, duplicateAccepted: true }
+            }
+        } else if !key0Ok && KEY0_FROM_SESSION {
+            self
+        } else {
+            Self { ..self, configured: true, key0Misconfigured: self.key0Misconfigured || (!key0Ok && !KEY0_FROM_SESSION) }
+        }
+    }
+
+    action rotate(self) -> State {
+        require self.configured;
+        Self {
+            ..self,
+            rotated: true,
+            previousKey: self.currentKey,
+            currentKey: if self.currentKey < 1 { 1 } else { 0 },
+            hasPrevious: true,
+            oldHashValid: ROTATION_VERIFIES_OLD,
+        }
+    }
+
+    action verifyOld(self) -> State {
+        require self.configured && self.rotated && self.hasPrevious;
+        Self { ..self, oldHashValid: self.oldHashValid && ROTATION_VERIFIES_OLD }
+    }
+
+    action verifyNew(self) -> State {
+        require self.configured;
+        Self { ..self, newHashValid: true }
+    }
+
+    action crossPurpose(self, samePurpose: Bool) -> State {
+        if !samePurpose && !PURPOSE_SEPARATION {
+            Self { ..self, purposeConfused: true }
+        } else {
+            self
+        }
+    }
+
+    action unseal(self, tampered: Bool) -> State {
+        if tampered && !SEAL_AUTHENTICATED {
+            Self { ..self, tamperedSealOpened: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any v in {true, false}, d in {true, false}, k in {true, false} { self.configure(v, d, k) },
+            self.rotate(),
+            self.verifyOld(),
+            self.verifyNew(),
+            any sp in {true, false} { self.crossPurpose(sp) },
+            any t in {true, false} { self.unseal(t) },
+        }
+    }
+
+    fn config_valid(self) -> Bool {
+        !self.duplicateAccepted && !self.invalidAccepted && !self.key0Misconfigured
+    }
+
+    fn rotation_preserves_old(self) -> Bool {
+        !self.rotated || self.oldHashValid
+    }
+
+    fn purposes_separated(self) -> Bool {
+        !self.purposeConfused
+    }
+
+    fn seals_authenticated(self) -> Bool {
+        !self.tamperedSealOpened
+    }
+
+    fn no_secret_leak(self) -> Bool {
+        !self.secretLeaked
+    }
+}
+
+model safe {
+    const PURPOSE_SEPARATION = true;
+    const ROTATION_VERIFIES_OLD = true;
+    const SEAL_AUTHENTICATED = true;
+    const KEY0_FROM_SESSION = true;
+    const REJECT_DUPLICATE_ID = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::config_valid,
+        State::rotation_preserves_old,
+        State::purposes_separated,
+        State::seals_authenticated,
+        State::no_secret_leak,
+    ];
+    inductive = [
+        State::config_valid,
+        State::rotation_preserves_old,
+        State::purposes_separated,
+        State::seals_authenticated,
+        State::no_secret_leak,
+    ];
+    deadlock = false;
+}
+
+model accepts_duplicate_key_id {
+    ..safe;
+    const REJECT_DUPLICATE_ID = false;
+    inductive = [];
+    expect = invariant(State::config_valid);
+}
+
+model rotation_drops_old_hash {
+    ..safe;
+    const ROTATION_VERIFIES_OLD = false;
+    inductive = [];
+    expect = invariant(State::rotation_preserves_old);
+}
+
+model confuses_purposes {
+    ..safe;
+    const PURPOSE_SEPARATION = false;
+    inductive = [];
+    expect = invariant(State::purposes_separated);
+}
+
+model opens_tampered_seal {
+    ..safe;
+    const SEAL_AUTHENTICATED = false;
+    inductive = [];
+    expect = invariant(State::seals_authenticated);
+}

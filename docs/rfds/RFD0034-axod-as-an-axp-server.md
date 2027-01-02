@@ -171,7 +171,7 @@ Every request has a cancellation token. The server cancels it when:
 3. `axod mcp` receives `notifications/cancelled` for the request, or its stdin closes;
 4. axod is shutting down.
 
-Handlers that wait (questions, `events.next`, forwarded connections, Pi prompts that wait for start, computer input) select on the token. A cancelled question resolves as `cancel`, publishes `elicitation.resolved`, and frees its slot. A Feynman spec, `specs/cancellation/`, states this and is checked against the conformance suite's tests.
+Handlers that wait (questions, `events.next`, forwarded connections, Pi prompts that wait for start, computer input) select on the token. A cancelled question resolves as `cancel`, publishes `elicitation.resolved`, and frees its slot. A Spock spec, `specs/cancellation/questions.spock`, states this and is checked against the conformance suite's tests.
 
 ### What stays blocking
 

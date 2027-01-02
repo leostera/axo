@@ -1,0 +1,110 @@
+// DRIVE model for real ProjectStore operations: create/rename with unique names and the
+// account project cap, revision checks, and project defaults updates.
+struct State {
+    live0: Bool,
+    live1: Bool,
+    live2: Bool,
+    name0: 0..=2,
+    name1: 0..=2,
+    name2: 0..=2,
+    revision: 0..=3,
+    maxParallelism: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            live0: false,
+            live1: false,
+            live2: false,
+            name0: 0,
+            name1: 0,
+            name2: 0,
+            revision: 0,
+            maxParallelism: false,
+        }
+    }
+
+    fn liveCount(self) -> Int {
+        (if self.live0 { 1 } else { 0 }) + (if self.live1 { 1 } else { 0 }) + (if self.live2 { 1 } else { 0 })
+    }
+
+    fn isLive(self, p: 0..=2) -> Bool {
+        if p == 0 { self.live0 } else if p == 1 { self.live1 } else { self.live2 }
+    }
+
+    fn nameOf(self, p: 0..=2) -> Int {
+        if p == 0 { self.name0 } else if p == 1 { self.name1 } else { self.name2 }
+    }
+
+    fn nameTaken(self, p: 0..=2, n: 0..=2) -> Bool {
+        (self.live0 && p != 0 && self.name0 == n)
+            || (self.live1 && p != 1 && self.name1 == n)
+            || (self.live2 && p != 2 && self.name2 == n)
+    }
+
+    action create(self, p: 0..=2, n: 0..=2) -> State {
+        require !self.isLive(p) && self.liveCount() < 2 && !self.nameTaken(p, n) && self.revision < 3;
+        if p == 0 {
+            Self { ..self, live0: true, name0: n, revision: self.revision + 1 }
+        } else if p == 1 {
+            Self { ..self, live1: true, name1: n, revision: self.revision + 1 }
+        } else {
+            Self { ..self, live2: true, name2: n, revision: self.revision + 1 }
+        }
+    }
+
+    action rename(self, p: 0..=2, n: 0..=2) -> State {
+        require self.isLive(p) && !self.nameTaken(p, n) && self.revision < 3;
+        if p == 0 {
+            Self { ..self, name0: n, revision: self.revision + 1 }
+        } else if p == 1 {
+            Self { ..self, name1: n, revision: self.revision + 1 }
+        } else {
+            Self { ..self, name2: n, revision: self.revision + 1 }
+        }
+    }
+
+    action defaults(self, on: Bool) -> State {
+        require self.maxParallelism != on;
+        Self { ..self, maxParallelism: on }
+    }
+
+    action next(self) -> State {
+        any {
+            any p in 0..=2, n in 0..=2 { self.create(p, n) },
+            any p in 0..=2, n in 0..=2 { self.rename(p, n) },
+            any on in {true, false} { self.defaults(on) },
+        }
+    }
+
+    fn projects_bounded(self) -> Bool {
+        self.liveCount() <= 2
+    }
+
+    fn names_unique(self) -> Bool {
+        !(self.live0 && self.live1 && self.name0 == self.name1)
+            && !(self.live0 && self.live2 && self.name0 == self.name2)
+            && !(self.live1 && self.live2 && self.name1 == self.name2)
+    }
+}
+
+model projects_drive {
+    init = State::init;
+    next = State::next;
+    invariants = [State::projects_bounded, State::names_unique];
+    deadlock = false;
+}
+
+test projects_drive_run {
+    model = projects_drive;
+    mode = drive;
+    runtime = node;
+    entry = "specs/drivers/projects-drive.mjs";
+    strategy = coverage;
+    seeds = 8;
+    steps = 16;
+    shrink = true;
+    coverage = strict;
+    expect = ok;
+}

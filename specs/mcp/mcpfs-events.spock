@@ -1,0 +1,167 @@
+// MCPFS Events (RFD0105/RFD0106, mcpfs/events.ts): signed webhook occurrences are
+// deduplicated by eventId before prompting an agent, subscriptions gate delivery, and
+// dedup storage stays bounded. Prompt framing escapes metadata and sanitizes display data.
+const DEDUP_EVENTS: Bool;
+const ENFORCE_SUBSCRIPTION: Bool;
+const BOUND_DEDUP: Bool;
+
+type EventId;
+
+struct AccountState {
+    seen: Set<EventId>,
+    maxDedup: 0..=2,
+    delivered: Set<EventId>,
+    duplicateDelivery: Bool,
+    inactiveDelivered: Bool,
+    overflow: Bool,
+}
+
+actor Account(AccountState) {
+    init() {
+        AccountState {
+            seen: {},
+            maxDedup: 2,
+            delivered: {},
+            duplicateDelivery: false,
+            inactiveDelivered: false,
+            overflow: false,
+        }
+    }
+
+    loop(self) {
+        receive {
+            Deliver(e: EventId, active: Bool) => {
+                if !active && ENFORCE_SUBSCRIPTION {
+                    self
+                } else if e in self.seen {
+                    if DEDUP_EVENTS {
+                        self
+                    } else {
+                        send(agent, Prompt(e));
+                        AccountState {
+                            ..self,
+                            duplicateDelivery: true,
+                            delivered: self.delivered | {e},
+                            inactiveDelivered: self.inactiveDelivered || !active,
+                        }
+                    }
+                } else if self.seen.len() >= self.maxDedup {
+                    if BOUND_DEDUP {
+                        self
+                    } else {
+                        send(agent, Prompt(e));
+                        AccountState {
+                            ..self,
+                            seen: self.seen | {e},
+                            delivered: self.delivered | {e},
+                            overflow: true,
+                            inactiveDelivered: self.inactiveDelivered || !active,
+                        }
+                    }
+                } else {
+                    send(agent, Prompt(e));
+                    AccountState {
+                        ..self,
+                        seen: self.seen | {e},
+                        delivered: self.delivered | {e},
+                        inactiveDelivered: self.inactiveDelivered || !active,
+                    }
+                }
+            },
+        }
+    }
+}
+
+struct AgentState {
+    prompts: Set<EventId>,
+    duplicatePrompt: Bool,
+}
+
+actor Agent(AgentState) {
+    init() {
+        AgentState { prompts: {}, duplicatePrompt: false }
+    }
+
+    loop(self) {
+        receive {
+            Prompt(e: EventId) => if e in self.prompts {
+                AgentState { ..self, duplicatePrompt: true }
+            } else {
+                AgentState { ..self, prompts: self.prompts | {e} }
+            },
+        }
+    }
+}
+
+struct WebhookState {
+    sends: 0..=3,
+}
+
+actor Webhook(WebhookState) {
+    init() {
+        WebhookState { sends: 0 }
+    }
+
+    loop(self) {
+        require self.sends < 3;
+        any e: EventId, active in {true, false} {
+            { send(account, Deliver(e, active)); WebhookState { sends: self.sends + 1 } }
+        }
+    }
+}
+
+struct System {
+    account: Account,
+    agent: Agent,
+    webhook: Webhook,
+}
+
+impl System {
+    fn prompts_once(self) -> Bool {
+        !self.agent.duplicatePrompt && !self.account.duplicateDelivery
+    }
+
+    fn subscriptions_enforced(self) -> Bool {
+        !self.account.inactiveDelivered
+    }
+
+    fn dedup_bounded(self) -> Bool {
+        !self.account.overflow && self.account.seen.len() <= self.account.maxDedup
+    }
+}
+
+model safe {
+    type EventId = { E1, E2, E3 };
+    const DEDUP_EVENTS = true;
+    const ENFORCE_SUBSCRIPTION = true;
+    const BOUND_DEDUP = true;
+    init = System::init;
+    next = System::next;
+    invariants = [
+        System::prompts_once,
+        System::subscriptions_enforced,
+        System::dedup_bounded,
+    ];
+    mailbox = [Unordered, Ephemeral, RepeatsAllowed, Cap(3)];
+    faults = [reorder];
+    deadlock = false;
+}
+
+model duplicate_prompt {
+    ..safe;
+    const DEDUP_EVENTS = false;
+    expect = invariant(System::prompts_once);
+}
+
+model delivers_unsubscribed {
+    ..safe;
+    const ENFORCE_SUBSCRIPTION = false;
+    expect = invariant(System::subscriptions_enforced);
+}
+
+model unbounded_dedup {
+    ..safe;
+    const BOUND_DEDUP = false;
+    expect = invariant(System::dedup_bounded);
+}
+

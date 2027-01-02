@@ -188,7 +188,7 @@ The Worker logs `client_hello` and host connections by protocol (RFD0036 built t
 - `bazel test //axp/...`: the schemas, examples and fixtures against both libraries.
 - The host conformance suite (phase 2) on every axod change, against AXP.
 - Worker end-to-end suites (`packages/axo-api-worker/tests/*-e2e.test.ts`) with both axods through phases 3 and 4.
-- Feynman models for what this RFD adds: enrolling a device key (no window in which a Mac has neither credential nor key), the shadow-chain gate, and §9.4 recovery (`specs/relay/`), tied to the code with `sources`.
+- Spock models for what this RFD adds: enrolling a device key (no window in which a Mac has neither credential nor key), the shadow-chain gate, and §9.4 recovery (`specs/relay/`), tied to the code with `sources`.
 - A regression test for each mixed state the invariants name.
 
 ## Drawbacks

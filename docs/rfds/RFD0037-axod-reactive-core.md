@@ -78,7 +78,7 @@ Two orderings make this sound, and the spec shows each is needed (`--without` br
 
 As built, every transcript is watched through its directory, with `notify`'s FSEvents stream (no latency, `NoDefer`): events name the file, so those for other files are dropped, and a transcript rewritten or created later is in the same directory, so nothing registers again. A directory that does not exist yet is stood in for by its nearest existing ancestor, recursively. `notify` starts its stream before `watch` returns, which keeps ordering 1. A write wakes the uploader in about 12 ms; a stream that starts also reports changes from just before it, a wake with nothing new to read. Only open Sessions' transcripts are watched; an archived one changes only by being restored, which is a catalog event. Until 0.43 this was a kqueue of `EVFILT_VNODE` watches, one descriptor per file.
 
-Checked with `feynman check sessions/upload-wakes --depth 40`: every property holds on every path.
+Checked with Spock (`specs/sessions/upload-wakes.spock`): every property holds on every path.
 
 ### Step 2: processes are waited for, not polled
 

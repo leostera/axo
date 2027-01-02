@@ -1,0 +1,340 @@
+// Durable Object lifecycle (host-do.ts, client-do.ts, session-store.ts, host-clients.ts):
+// hibernation drops memory but keeps storage, alarms and deploys are idempotent, generation
+// fences stale routes, schema migrations are idempotent, client rows and frames are bounded,
+// and eviction restores from durable storage.
+const STORAGE_DURABLE: Bool;
+const PROGRESS_DURABLE: Bool;
+const ALARM_IDEMPOTENT: Bool;
+const GENERATION_FENCED: Bool;
+const MIGRATION_IDEMPOTENT: Bool;
+const ROW_BOUND: Bool;
+const FRAME_BOUND: Bool;
+const EVICTION_RESTORES: Bool;
+
+struct State {
+    hibernated: Bool,
+    memoryLost: Bool,
+    storageLost: Bool,
+    alarmSet: Bool,
+    alarmFires: 0..=2,
+    effectDone: Bool,
+    duplicateEffect: Bool,
+    generation: 0..=1,
+    routeGeneration: 0..=1,
+    staleRouteServed: Bool,
+    schema: 0..=1,
+    targetSchema: 0..=1,
+    migrationDuplicate: Bool,
+    clientRows: 0..=1,
+    maxRows: 1..=1,
+    rowOverflow: Bool,
+    frames: 0..=2,
+    maxFrames: 1..=1,
+    frameOverflow: Bool,
+    progressRecorded: Bool,
+    progressLost: Bool,
+    evicted: Bool,
+    restoreMissing: Bool,
+    storedRecords: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            hibernated: false,
+            memoryLost: false,
+            storageLost: false,
+            alarmSet: false,
+            alarmFires: 0,
+            effectDone: false,
+            duplicateEffect: false,
+            generation: 0,
+            routeGeneration: 0,
+            staleRouteServed: false,
+            schema: 0,
+            targetSchema: 1,
+            migrationDuplicate: false,
+            clientRows: 0,
+            maxRows: 1,
+            rowOverflow: false,
+            frames: 0,
+            maxFrames: 1,
+            frameOverflow: false,
+            progressRecorded: false,
+            progressLost: false,
+            evicted: false,
+            restoreMissing: false,
+            storedRecords: 0,
+        }
+    }
+
+    action hibernate(self) -> State {
+        Self { ..self, hibernated: true, memoryLost: true }
+    }
+
+    action wake(self) -> State {
+        require self.hibernated;
+        Self {
+            ..self,
+            hibernated: false,
+            memoryLost: false,
+            storageLost: self.storageLost || !STORAGE_DURABLE,
+            progressLost: self.progressLost || (!PROGRESS_DURABLE && self.progressRecorded),
+        }
+    }
+
+    action crash(self) -> State {
+        Self {
+            ..self,
+            memoryLost: true,
+            storageLost: self.storageLost || !STORAGE_DURABLE,
+            progressLost: self.progressLost || (!PROGRESS_DURABLE && self.progressRecorded),
+        }
+    }
+
+    action setAlarm(self) -> State {
+        require !self.alarmSet && self.alarmFires < 2;
+        Self { ..self, alarmSet: true }
+    }
+
+    action fireAlarm(self) -> State {
+        require self.alarmSet && self.alarmFires < 2;
+        if ALARM_IDEMPOTENT {
+            Self {
+                ..self,
+                alarmSet: false,
+                alarmFires: self.alarmFires + 1,
+                effectDone: true,
+            }
+        } else if self.effectDone {
+            Self {
+                ..self,
+                alarmSet: false,
+                alarmFires: self.alarmFires + 1,
+                duplicateEffect: true,
+            }
+        } else {
+            Self {
+                ..self,
+                alarmSet: false,
+                alarmFires: self.alarmFires + 1,
+                effectDone: true,
+            }
+        }
+    }
+
+    action deploy(self, newGen: 0..=1) -> State {
+        require newGen >= self.generation;
+        Self { ..self, generation: newGen }
+    }
+
+    action readRoute(self, routeGen: 0..=1) -> State {
+        let stale = routeGen < self.generation;
+        if GENERATION_FENCED && stale {
+            self
+        } else {
+            Self { ..self, staleRouteServed: self.staleRouteServed || (stale && !GENERATION_FENCED) }
+        }
+    }
+
+    action migrateSchema(self) -> State {
+        if self.schema < self.targetSchema {
+            Self { ..self, schema: self.schema + 1 }
+        } else if !MIGRATION_IDEMPOTENT {
+            Self { ..self, migrationDuplicate: true }
+        } else {
+            self
+        }
+    }
+
+    action addClientRow(self, count: 0..=1) -> State {
+        require count <= 1;
+        if ROW_BOUND && self.clientRows + count > self.maxRows {
+            self
+        } else if !ROW_BOUND && self.clientRows + count > self.maxRows {
+            Self { ..self, clientRows: 1, rowOverflow: true }
+        } else {
+            Self { ..self, clientRows: self.clientRows + count }
+        }
+    }
+
+    action sendFrames(self, count: 0..=2) -> State {
+        require count <= 2;
+        if FRAME_BOUND && count > self.maxFrames {
+            self
+        } else if !FRAME_BOUND && count > self.maxFrames {
+            Self { ..self, frameOverflow: true }
+        } else {
+            Self { ..self, frames: count }
+        }
+    }
+
+    action recordProgress(self) -> State {
+        Self { ..self, progressRecorded: true }
+    }
+
+    action appendRecord(self) -> State {
+        require self.storedRecords < 1;
+        Self { ..self, storedRecords: self.storedRecords + 1 }
+    }
+
+    action evict(self) -> State {
+        require self.storedRecords == 1;
+        Self {
+            ..self,
+            evicted: true,
+            storedRecords: if EVICTION_RESTORES { 0 } else { 0 },
+            restoreMissing: self.restoreMissing || !EVICTION_RESTORES,
+        }
+    }
+
+    action restore(self) -> State {
+        require self.evicted;
+        if EVICTION_RESTORES {
+            Self { ..self, evicted: false, storedRecords: 1 }
+        } else {
+            Self { ..self, restoreMissing: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.hibernate(),
+            self.wake(),
+            self.crash(),
+            self.setAlarm(),
+            self.fireAlarm(),
+            any g in 0..=1 { self.deploy(g) },
+            any g in 0..=1 { self.readRoute(g) },
+            self.migrateSchema(),
+            any c in 0..=1 { self.addClientRow(c) },
+            any c in 0..=2 { self.sendFrames(c) },
+            self.recordProgress(),
+            self.appendRecord(),
+            self.evict(),
+            self.restore(),
+        }
+    }
+
+    fn storage_survives(self) -> Bool {
+        !self.storageLost
+    }
+
+    fn alarms_once(self) -> Bool {
+        !self.duplicateEffect
+    }
+
+    fn generation_fenced(self) -> Bool {
+        !self.staleRouteServed
+    }
+
+    fn migration_idempotent(self) -> Bool {
+        !self.migrationDuplicate
+    }
+
+    fn rows_bounded(self) -> Bool {
+        !self.rowOverflow
+    }
+
+    fn frames_bounded(self) -> Bool {
+        !self.frameOverflow
+    }
+
+    fn progress_survives(self) -> Bool {
+        !self.progressLost
+    }
+
+    fn eviction_restores(self) -> Bool {
+        !self.restoreMissing
+    }
+}
+
+model safe {
+    const STORAGE_DURABLE = true;
+    const PROGRESS_DURABLE = true;
+    const ALARM_IDEMPOTENT = true;
+    const GENERATION_FENCED = true;
+    const MIGRATION_IDEMPOTENT = true;
+    const ROW_BOUND = true;
+    const FRAME_BOUND = true;
+    const EVICTION_RESTORES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::storage_survives,
+        State::alarms_once,
+        State::generation_fenced,
+        State::migration_idempotent,
+        State::rows_bounded,
+        State::frames_bounded,
+        State::progress_survives,
+        State::eviction_restores,
+    ];
+    inductive = [
+        State::storage_survives,
+        State::alarms_once,
+        State::generation_fenced,
+        State::migration_idempotent,
+        State::rows_bounded,
+        State::frames_bounded,
+        State::progress_survives,
+        State::eviction_restores,
+    ];
+    deadlock = false;
+}
+
+model loses_storage {
+    ..safe;
+    const STORAGE_DURABLE = false;
+    inductive = [];
+    expect = invariant(State::storage_survives);
+}
+
+model duplicate_alarm {
+    ..safe;
+    const ALARM_IDEMPOTENT = false;
+    inductive = [];
+    expect = invariant(State::alarms_once);
+}
+
+model stale_generation {
+    ..safe;
+    const GENERATION_FENCED = false;
+    inductive = [];
+    expect = invariant(State::generation_fenced);
+}
+
+model reruns_migration {
+    ..safe;
+    const MIGRATION_IDEMPOTENT = false;
+    inductive = [];
+    expect = invariant(State::migration_idempotent);
+}
+
+model overflows_rows {
+    ..safe;
+    const ROW_BOUND = false;
+    inductive = [];
+    expect = invariant(State::rows_bounded);
+}
+
+model overflows_frames {
+    ..safe;
+    const FRAME_BOUND = false;
+    inductive = [];
+    expect = invariant(State::frames_bounded);
+}
+
+model loses_progress {
+    ..safe;
+    const PROGRESS_DURABLE = false;
+    inductive = [];
+    expect = invariant(State::progress_survives);
+}
+
+model loses_evicted_record {
+    ..safe;
+    const EVICTION_RESTORES = false;
+    inductive = [];
+    expect = invariant(State::eviction_restores);
+}

@@ -1,0 +1,223 @@
+// Cloud provider account storage/catalog (cloud-providers.ts, cloud-provider-oauth.ts,
+// cloud-agent/routing.ts): credentials stay sealed, refresh is single-flight, cooldowns
+// persist, catalog failures keep last-known-good, and disconnecting hides credentials.
+const SEAL_CREDENTIALS: Bool;
+const SINGLE_FLIGHT_REFRESH: Bool;
+const PERSIST_COOLDOWN: Bool;
+const CATALOG_LAST_GOOD: Bool;
+const DISCONNECT_HIDES: Bool;
+const SAFE_ERRORS: Bool;
+
+struct State {
+    connected: Bool,
+    sealed: Bool,
+    generation: 0..=1,
+    refreshInFlight: Bool,
+    refreshGeneration: 0..=1,
+    cooldown: Bool,
+    cooldownLost: Bool,
+    catalogModels: 0..=2,
+    lastKnownGood: 0..=2,
+    catalogLost: Bool,
+    credentialLeaked: Bool,
+    unsealedServed: Bool,
+    disconnectedServed: Bool,
+    refreshRace: Bool,
+    errorLeaked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            connected: false,
+            sealed: true,
+            generation: 0,
+            refreshInFlight: false,
+            refreshGeneration: 0,
+            cooldown: false,
+            cooldownLost: false,
+            catalogModels: 2,
+            lastKnownGood: 2,
+            catalogLost: false,
+            credentialLeaked: false,
+            unsealedServed: false,
+            disconnectedServed: false,
+            refreshRace: false,
+            errorLeaked: false,
+        }
+    }
+
+    action connect(self) -> State {
+        Self { ..self, connected: true, sealed: SEAL_CREDENTIALS, generation: 1 }
+    }
+
+    action disconnect(self) -> State {
+        Self { ..self, connected: false }
+    }
+
+    action refreshStart(self) -> State {
+        require self.connected;
+        require !(SINGLE_FLIGHT_REFRESH && self.refreshInFlight);
+        if self.refreshInFlight && !SINGLE_FLIGHT_REFRESH {
+            Self { ..self, refreshRace: true, refreshGeneration: if self.generation < 1 { 1 } else { 0 } }
+        } else {
+            Self { ..self, refreshInFlight: true, refreshGeneration: if self.generation < 1 { 1 } else { 0 } }
+        }
+    }
+
+    action refreshFinish(self, gen: 0..=1, success: Bool) -> State {
+        require self.refreshInFlight;
+        if gen != self.refreshGeneration {
+            if SINGLE_FLIGHT_REFRESH {
+                self
+            } else {
+                Self { ..self, refreshInFlight: false, refreshRace: true }
+            }
+        } else if success {
+            Self { ..self, refreshInFlight: false, generation: gen }
+        } else {
+            Self { ..self, refreshInFlight: false, errorLeaked: self.errorLeaked || !SAFE_ERRORS }
+        }
+    }
+
+    action recordCooldown(self) -> State {
+        Self { ..self, cooldown: true }
+    }
+
+    action loseCooldown(self) -> State {
+        if !PERSIST_COOLDOWN && self.cooldown {
+            Self { ..self, cooldown: false, cooldownLost: true }
+        } else {
+            self
+        }
+    }
+
+    action catalogFail(self) -> State {
+        if CATALOG_LAST_GOOD && self.lastKnownGood > 0 {
+            Self { ..self, catalogModels: self.lastKnownGood }
+        } else if self.lastKnownGood > 0 {
+            Self { ..self, catalogModels: 0, catalogLost: true }
+        } else {
+            Self { ..self, catalogModels: 0, catalogLost: true }
+        }
+    }
+
+    action useCredential(self) -> State {
+        if !self.connected && DISCONNECT_HIDES {
+            self
+        } else if !self.connected && !DISCONNECT_HIDES {
+            Self { ..self, disconnectedServed: true, unsealedServed: self.unsealedServed || !self.sealed }
+        } else if !self.sealed && SEAL_CREDENTIALS {
+            Self { ..self, credentialLeaked: true, unsealedServed: true }
+        } else {
+            Self { ..self, unsealedServed: self.unsealedServed || !self.sealed }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.connect(),
+            self.disconnect(),
+            self.refreshStart(),
+            any g in 0..=1, ok in {true, false} { self.refreshFinish(g, ok) },
+            self.recordCooldown(),
+            self.loseCooldown(),
+            self.catalogFail(),
+            self.useCredential(),
+        }
+    }
+
+    fn credentials_sealed(self) -> Bool {
+        self.sealed && !self.credentialLeaked && !self.unsealedServed
+    }
+
+    fn refresh_single_flight(self) -> Bool {
+        !self.refreshRace
+    }
+
+    fn cooldown_persisted(self) -> Bool {
+        !self.cooldownLost
+    }
+
+    fn catalog_kept(self) -> Bool {
+        self.lastKnownGood > 0 && !self.catalogLost
+    }
+
+    fn disconnect_hides(self) -> Bool {
+        !self.disconnectedServed
+    }
+
+    fn errors_safe(self) -> Bool {
+        !self.errorLeaked
+    }
+}
+
+model safe {
+    const SEAL_CREDENTIALS = true;
+    const SINGLE_FLIGHT_REFRESH = true;
+    const PERSIST_COOLDOWN = true;
+    const CATALOG_LAST_GOOD = true;
+    const DISCONNECT_HIDES = true;
+    const SAFE_ERRORS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::credentials_sealed,
+        State::refresh_single_flight,
+        State::cooldown_persisted,
+        State::catalog_kept,
+        State::disconnect_hides,
+        State::errors_safe,
+    ];
+    inductive = [
+        State::credentials_sealed,
+        State::refresh_single_flight,
+        State::cooldown_persisted,
+        State::catalog_kept,
+        State::disconnect_hides,
+        State::errors_safe,
+    ];
+    deadlock = false;
+}
+
+model unsealed_credential {
+    ..safe;
+    const SEAL_CREDENTIALS = false;
+    inductive = [];
+    expect = invariant(State::credentials_sealed);
+}
+
+model concurrent_refresh {
+    ..safe;
+    const SINGLE_FLIGHT_REFRESH = false;
+    inductive = [];
+    expect = invariant(State::refresh_single_flight);
+}
+
+model loses_cooldown {
+    ..safe;
+    const PERSIST_COOLDOWN = false;
+    inductive = [];
+    expect = invariant(State::cooldown_persisted);
+}
+
+model loses_catalog {
+    ..safe;
+    const CATALOG_LAST_GOOD = false;
+    inductive = [];
+    expect = invariant(State::catalog_kept);
+}
+
+model serves_disconnected {
+    ..safe;
+    const DISCONNECT_HIDES = false;
+    inductive = [];
+    expect = invariant(State::disconnect_hides);
+}
+
+model leaks_provider_error {
+    ..safe;
+    const SAFE_ERRORS = false;
+    inductive = [];
+    expect = invariant(State::errors_safe);
+}

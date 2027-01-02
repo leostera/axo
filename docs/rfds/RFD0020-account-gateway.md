@@ -9,7 +9,7 @@
 
 ## Current state
 
-Checked against `main` on 2026-11-10. There is no gateway on `main`. Every app's grants, tokens and client secrets, the scripts, every outside call and the call log with its hash chain are still in the account's `AxoAccountManager` (`packages/axo-api-worker/src/apps/account.ts`), as [RFD0016](RFD0016-connections-and-tools.md) describes. `specs/relay/account-gateway.ts` is on `main` and says it points at no code.
+Checked against `main` on 2026-11-10. There is no gateway on `main`. Every app's grants, tokens and client secrets, the scripts, every outside call and the call log with its hash chain are still in the account's `AxoAccountManager` (`packages/axo-api-worker/src/apps/account.ts`), as [RFD0016](RFD0016-connections-and-tools.md) describes. `specs/relay/account-gateway.spock` is on `main` and says it points at no code.
 
 An implementation existed only on the branch `feat/apps-gmail`, which was never merged and was dropped; its commits are kept under the local tag `archive/feat-apps-gmail`: `58c7010` named the class `AxoAppGateway` and marked this RFD accepted, `bb4a93f` built the gateway and the one-time move, and `bf724bf` marked it implemented. The branch is 3 commits ahead of where it left `main` on 2026-11-01, and `main` has moved 520 commits since. That branch is a historical experiment, not accepted or integrated code: none of its three commits is on `main`, so this RFD is not recorded as accepted here.
 
@@ -249,7 +249,7 @@ Rollback before step 5 is a revert. An account the new code moved has its state 
 
 ## Testing
 
-- **Spec.** `specs/relay/account-gateway.ts` models the move and routing, checking every invariant above under lost messages and crashes.
+- **Spec.** `specs/relay/account-gateway.spock` models the move and routing, checking every invariant above under lost messages and crashes.
 - **Moving an account.** A test signs in Gmail, adds an MCP server, makes calls, then restarts the runtime with the new code. The first request moves the account, and the test checks that:
   - grants still work;
   - the log and its integrity check are unchanged (same head, verified);

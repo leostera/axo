@@ -1,0 +1,232 @@
+// Axo Cloud agent runtime (cloud-agent/runtime.ts): per-session durable prompt queue,
+// single active turn, abort scoping, command-id dedupe, crash recovery without replaying
+// ambiguous side effects, and transcript append ordering.
+const MAX_QUEUE: Int;
+const ENFORCE_QUEUE: Bool;
+const DEDUPE_COMMANDS: Bool;
+const ISOLATE_SESSIONS: Bool;
+const ABORT_SCOPE: Bool;
+const RECOVER_NO_REPLAY: Bool;
+
+type Session;
+type CommandId;
+
+struct SessionRec {
+    queued: 0..=3,
+    running: Bool,
+    current: Option<CommandId>,
+    transcript: 0..=2,
+    aborted: Bool,
+}
+
+struct State {
+    sessions: Map<Session, SessionRec>,
+    accepted: Set<CommandId>,
+    started: Set<CommandId>,
+    executions: Map<CommandId, 0..=2>,
+    crashed: Bool,
+    ambiguousReplay: Bool,
+    abortedWrong: Bool,
+    crossSession: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            sessions: { s -> SessionRec { queued: 0, running: false, current: None, transcript: 0, aborted: false } for s: Session },
+            accepted: {},
+            started: {},
+            executions: { c -> 0 for c: CommandId },
+            crashed: false,
+            ambiguousReplay: false,
+            abortedWrong: false,
+            crossSession: false,
+        }
+    }
+
+    action submit(self, s: Session, c: CommandId) -> State {
+        require !self.sessions[s].aborted;
+        let duplicate = c in self.accepted;
+        require !(DEDUPE_COMMANDS && duplicate);
+        require !ENFORCE_QUEUE || self.sessions[s].queued < MAX_QUEUE;
+        require self.sessions[s].queued < 3;
+        Self {
+            ..self,
+            sessions: self.sessions.update(s, SessionRec { ..self.sessions[s], queued: self.sessions[s].queued + 1 }),
+            accepted: self.accepted | {c},
+        }
+    }
+
+    action start(self, s: Session, c: CommandId) -> State {
+        require !self.sessions[s].aborted && !self.sessions[s].running;
+        require self.sessions[s].queued > 0 && c in self.accepted;
+        require !DEDUPE_COMMANDS || !(c in self.started);
+        Self {
+            ..self,
+            started: self.started | {c},
+            sessions: self.sessions.update(s, SessionRec {
+                ..self.sessions[s],
+                queued: self.sessions[s].queued - 1,
+                running: true,
+                current: Some(c),
+            }),
+        }
+    }
+
+    action finish(self, s: Session) -> State {
+        require self.sessions[s].running;
+        require let Some(c) = self.sessions[s].current;
+        require !DEDUPE_COMMANDS || self.executions[c] == 0;
+        require self.executions[c] < 2 && self.sessions[s].transcript < 2;
+        Self {
+            ..self,
+            sessions: self.sessions.update(s, SessionRec {
+                ..self.sessions[s],
+                running: false,
+                current: None,
+                transcript: self.sessions[s].transcript + 1,
+            }),
+            executions: self.executions.update(c, self.executions[c] + 1),
+        }
+    }
+
+    action abort(self, s: Session) -> State {
+        require !self.sessions[s].aborted;
+        if ABORT_SCOPE {
+            Self {
+                ..self,
+                sessions: self.sessions.update(s, SessionRec { ..self.sessions[s], aborted: true, running: false, current: None }),
+            }
+        } else {
+            Self {
+                ..self,
+                sessions: { x -> SessionRec { ..self.sessions[x], aborted: true, running: false, current: None } for x: Session },
+                abortedWrong: true,
+            }
+        }
+    }
+
+    action crash(self) -> State {
+        require !self.crashed;
+        Self {
+            ..self,
+            crashed: true,
+            sessions: { x -> SessionRec { ..self.sessions[x], running: false, current: None } for x: Session },
+        }
+    }
+
+    action recover(self) -> State {
+        require self.crashed;
+        if RECOVER_NO_REPLAY {
+            Self { ..self, crashed: false }
+        } else {
+            Self { ..self, crashed: false, ambiguousReplay: true }
+        }
+    }
+
+    action crossSessionAttempt(self, s: Session, c: CommandId) -> State {
+        require !ISOLATE_SESSIONS;
+        Self { ..self, crossSession: true }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Session, c: CommandId { self.submit(s, c) },
+            any s: Session, c: CommandId { self.start(s, c) },
+            any s: Session { self.finish(s) },
+            any s: Session { self.abort(s) },
+            self.crash(),
+            self.recover(),
+            any s: Session, c: CommandId { self.crossSessionAttempt(s, c) },
+        }
+    }
+
+    fn queue_bounded(self) -> Bool {
+        all s: Session { self.sessions[s].queued <= MAX_QUEUE }
+    }
+
+    fn at_most_once(self) -> Bool {
+        all c: CommandId { self.executions[c] <= 1 }
+    }
+
+    fn no_ambiguous_replay(self) -> Bool {
+        !self.ambiguousReplay
+    }
+
+    fn abort_scoped(self) -> Bool {
+        !self.abortedWrong
+    }
+
+    fn sessions_isolated(self) -> Bool {
+        !self.crossSession
+    }
+
+    fn transcripts_bounded(self) -> Bool {
+        all s: Session { self.sessions[s].transcript <= 2 }
+    }
+}
+
+model safe {
+    type Session = { S1, S2 };
+    type CommandId = { C1, C2, C3 };
+    const MAX_QUEUE = 2;
+    const ENFORCE_QUEUE = true;
+    const DEDUPE_COMMANDS = true;
+    const ISOLATE_SESSIONS = true;
+    const ABORT_SCOPE = true;
+    const RECOVER_NO_REPLAY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::queue_bounded,
+        State::at_most_once,
+        State::no_ambiguous_replay,
+        State::abort_scoped,
+        State::sessions_isolated,
+        State::transcripts_bounded,
+    ];
+    inductive = [
+        State::queue_bounded,
+        State::at_most_once,
+        State::no_ambiguous_replay,
+        State::abort_scoped,
+        State::sessions_isolated,
+        State::transcripts_bounded,
+    ];
+    deadlock = false;
+}
+
+model ignores_queue_limit {
+    ..safe;
+    const ENFORCE_QUEUE = false;
+    inductive = [];
+    expect = invariant(State::queue_bounded);
+}
+
+model executes_duplicate {
+    ..safe;
+    const DEDUPE_COMMANDS = false;
+    inductive = [];
+    expect = invariant(State::at_most_once);
+}
+
+model replays_ambiguous_turn {
+    ..safe;
+    const RECOVER_NO_REPLAY = false;
+    inductive = [];
+    expect = invariant(State::no_ambiguous_replay);
+}
+
+model aborts_every_session {
+    ..safe;
+    const ABORT_SCOPE = false;
+    inductive = [];
+    expect = invariant(State::abort_scoped);
+}
+
+model crosses_sessions {
+    ..safe;
+    const ISOLATE_SESSIONS = false;
+    inductive = [];
+    expect = invariant(State::sessions_isolated);
+}

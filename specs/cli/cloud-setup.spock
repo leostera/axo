@@ -1,0 +1,228 @@
+// axo cloud setup (crates/axo-cli/src/cloud.rs): validate existing Pi files before minting,
+// write auth/models/settings atomically with 0600 auth.json, never leave an orphaned token on
+// disk, preserve existing providers, and redact tokens from stderr.
+const VALIDATE_FIRST: Bool;
+const ATOMIC_WRITE: Bool;
+const MODE_600: Bool;
+const NO_ORPHAN_SECRET: Bool;
+const REDACT_STDERR: Bool;
+const PRESERVE_EXISTING: Bool;
+
+struct State {
+    validated: Bool,
+    existingValid: Bool,
+    minted: Bool,
+    wroteAuth: Bool,
+    wroteModels: Bool,
+    wroteSettings: Bool,
+    authModeOk: Bool,
+    orphanSecret: Bool,
+    existingLost: Bool,
+    secretInStderr: Bool,
+    partialWrite: Bool,
+    invalidInputWrote: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            validated: false,
+            existingValid: true,
+            minted: false,
+            wroteAuth: false,
+            wroteModels: false,
+            wroteSettings: false,
+            authModeOk: true,
+            orphanSecret: false,
+            existingLost: false,
+            secretInStderr: false,
+            partialWrite: false,
+            invalidInputWrote: false,
+        }
+    }
+
+    action inspect(self, valid: Bool) -> State {
+        if VALIDATE_FIRST && !valid {
+            Self { ..self, existingValid: false }
+        } else if !VALIDATE_FIRST && !valid {
+            Self { ..self, existingValid: false, invalidInputWrote: true, minted: true }
+        } else {
+            Self { ..self, validated: true, existingValid: true }
+        }
+    }
+
+    action mint(self) -> State {
+        require self.validated || self.invalidInputWrote;
+        if self.validated {
+            Self { ..self, minted: true }
+        } else {
+            self
+        }
+    }
+
+    action writeAuth(self, modeOk: Bool) -> State {
+        require self.minted;
+        if !modeOk && MODE_600 {
+            Self { ..self, wroteAuth: false }
+        } else {
+            Self {
+                ..self,
+                wroteAuth: true,
+                authModeOk: modeOk,
+                orphanSecret: self.orphanSecret || !NO_ORPHAN_SECRET,
+            }
+        }
+    }
+
+    action writeModels(self, preserve: Bool) -> State {
+        require self.wroteAuth;
+        if PRESERVE_EXISTING && !preserve {
+            self
+        } else {
+            Self {
+                ..self,
+                wroteModels: true,
+                existingLost: self.existingLost || (!preserve && !PRESERVE_EXISTING),
+            }
+        }
+    }
+
+    action writeSettings(self, preserve: Bool) -> State {
+        require self.wroteModels;
+        if PRESERVE_EXISTING && !preserve {
+            self
+        } else {
+            Self {
+                ..self,
+                wroteSettings: true,
+                existingLost: self.existingLost || (!preserve && !PRESERVE_EXISTING),
+            }
+        }
+    }
+
+    action failMidway(self) -> State {
+        if ATOMIC_WRITE {
+            self
+        } else {
+            Self {
+                ..self,
+                partialWrite: true,
+                orphanSecret: self.orphanSecret || (!NO_ORPHAN_SECRET && self.minted && !self.wroteSettings),
+            }
+        }
+    }
+
+    action logError(self, includesSecret: Bool) -> State {
+        if includesSecret && !REDACT_STDERR {
+            Self { ..self, secretInStderr: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any v in {true, false} { self.inspect(v) },
+            self.mint(),
+            any m in {true, false} { self.writeAuth(m) },
+            any p in {true, false} { self.writeModels(p) },
+            any p in {true, false} { self.writeSettings(p) },
+            self.failMidway(),
+            any s in {true, false} { self.logError(s) },
+        }
+    }
+
+    fn validates_first(self) -> Bool {
+        !self.invalidInputWrote
+    }
+
+    fn atomic_write(self) -> Bool {
+        !self.partialWrite
+    }
+
+    fn auth_private(self) -> Bool {
+        !self.wroteAuth || self.authModeOk
+    }
+
+    fn no_orphan_secret(self) -> Bool {
+        !self.orphanSecret
+    }
+
+    fn existing_preserved(self) -> Bool {
+        !self.existingLost
+    }
+
+    fn stderr_redacted(self) -> Bool {
+        !self.secretInStderr
+    }
+}
+
+model safe {
+    const VALIDATE_FIRST = true;
+    const ATOMIC_WRITE = true;
+    const MODE_600 = true;
+    const NO_ORPHAN_SECRET = true;
+    const REDACT_STDERR = true;
+    const PRESERVE_EXISTING = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::validates_first,
+        State::atomic_write,
+        State::auth_private,
+        State::no_orphan_secret,
+        State::existing_preserved,
+        State::stderr_redacted,
+    ];
+    inductive = [
+        State::validates_first,
+        State::atomic_write,
+        State::auth_private,
+        State::no_orphan_secret,
+        State::existing_preserved,
+        State::stderr_redacted,
+    ];
+    deadlock = false;
+}
+
+model writes_invalid_input {
+    ..safe;
+    const VALIDATE_FIRST = false;
+    inductive = [];
+    expect = invariant(State::validates_first);
+}
+
+model partial_write {
+    ..safe;
+    const ATOMIC_WRITE = false;
+    inductive = [];
+    expect = invariant(State::atomic_write);
+}
+
+model world_readable_auth {
+    ..safe;
+    const MODE_600 = false;
+    inductive = [];
+    expect = invariant(State::auth_private);
+}
+
+model orphan_secret {
+    ..safe;
+    const NO_ORPHAN_SECRET = false;
+    inductive = [];
+    expect = invariant(State::no_orphan_secret);
+}
+
+model loses_existing_config {
+    ..safe;
+    const PRESERVE_EXISTING = false;
+    inductive = [];
+    expect = invariant(State::existing_preserved);
+}
+
+model leaks_token_stderr {
+    ..safe;
+    const REDACT_STDERR = false;
+    inductive = [];
+    expect = invariant(State::stderr_redacted);
+}

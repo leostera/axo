@@ -632,7 +632,7 @@ impl State {
                 } else {
                     self.client
                 };
-                // Feynman's reset clamps sent and acked separately. The real
+                // The original reset clamps sent and acked separately. The real
                 // ClientDO/DirectHostClients clamp both from acked; both
                 // rules give 1 after an acknowledged tail-only open.
                 let sent = if CUTBACK == LegacyClamp { clamp_to_cut(view.sent) } else { 0 };
@@ -1310,5 +1310,6 @@ model progress_lingers_after_commit {
 model prompt_has_no_timeout {
     ..prompt_to_host;
     const TIME_OUT_COMMANDS = false;
+    properties = [State::prompts_are_answered];
     expect = property(State::prompts_are_answered);
 }

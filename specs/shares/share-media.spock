@@ -1,0 +1,248 @@
+// Share snapshots and media (share.ts, http/shares.ts, assets/share-media-*.ts): media is
+// copied before a snapshot becomes visible, public reads require live membership, revocation
+// is honored, MIME comes from owned bytes, quotas and byte ranges are bounded, and public
+// reads never require or leak account data.
+const COPY_BEFORE_VISIBLE: Bool;
+const MEMBERSHIP_REQUIRED: Bool;
+const REVOCATION_HONORED: Bool;
+const MIME_VALIDATED: Bool;
+const QUOTAS_ENFORCED: Bool;
+const RANGE_BOUNDED: Bool;
+const PUBLIC_NO_ACCOUNT: Bool;
+
+struct State {
+    snapshotPublished: Bool,
+    mediaCopied: Bool,
+    mediaVisibleEarly: Bool,
+    revoked: Bool,
+    membership: Bool,
+    revokedServed: Bool,
+    mimeOk: Bool,
+    mimeSpoofed: Bool,
+    assets: 0..=2,
+    maxAssets: 2..=2,
+    bytes: 0..=3,
+    maxBytes: 2..=2,
+    shares: 0..=2,
+    maxShares: 2..=2,
+    hourShares: 0..=2,
+    maxHour: 2..=2,
+    quotaOverflow: Bool,
+    rangeStart: 0..=2,
+    rangeEnd: 0..=2,
+    rangeOverflow: Bool,
+    publicAccountLeak: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            snapshotPublished: false,
+            mediaCopied: false,
+            mediaVisibleEarly: false,
+            revoked: false,
+            membership: true,
+            revokedServed: false,
+            mimeOk: true,
+            mimeSpoofed: false,
+            assets: 0,
+            maxAssets: 2,
+            bytes: 0,
+            maxBytes: 2,
+            shares: 0,
+            maxShares: 2,
+            hourShares: 0,
+            maxHour: 2,
+            quotaOverflow: false,
+            rangeStart: 0,
+            rangeEnd: 0,
+            rangeOverflow: false,
+            publicAccountLeak: false,
+        }
+    }
+
+    action publish(self, mediaReady: Bool) -> State {
+        require !self.snapshotPublished;
+        if COPY_BEFORE_VISIBLE && !mediaReady {
+            self
+        } else if !COPY_BEFORE_VISIBLE && !mediaReady {
+            Self { ..self, snapshotPublished: true, mediaVisibleEarly: true }
+        } else {
+            Self { ..self, snapshotPublished: true, mediaCopied: true }
+        }
+    }
+
+    action addMedia(self, count: 0..=2, size: 0..=3, mimeValid: Bool) -> State {
+        require count <= 2 && size <= 3;
+        if QUOTAS_ENFORCED && (self.assets + count > self.maxAssets || self.bytes + size > self.maxBytes) {
+            self
+        } else if !QUOTAS_ENFORCED && (self.assets + count > self.maxAssets || self.bytes + size > self.maxBytes) {
+            Self {
+                ..self,
+                assets: 2,
+                bytes: 3,
+                quotaOverflow: true,
+                mimeSpoofed: self.mimeSpoofed || !MIME_VALIDATED,
+            }
+        } else {
+            Self {
+                ..self,
+                assets: self.assets + count,
+                bytes: self.bytes + size,
+                mimeOk: self.mimeOk && mimeValid,
+                mimeSpoofed: self.mimeSpoofed || (!mimeValid && !MIME_VALIDATED),
+            }
+        }
+    }
+
+    action revoke(self) -> State {
+        Self { ..self, revoked: true, membership: false }
+    }
+
+    action readPublic(self, needsAccount: Bool) -> State {
+        require self.snapshotPublished;
+        if REVOCATION_HONORED && self.revoked {
+            self
+        } else if MEMBERSHIP_REQUIRED && !self.membership {
+            if !REVOCATION_HONORED {
+                Self { ..self, revokedServed: true }
+            } else {
+                self
+            }
+        } else {
+            Self {
+                ..self,
+                revokedServed: self.revokedServed || (self.revoked && !REVOCATION_HONORED),
+                publicAccountLeak: self.publicAccountLeak || (needsAccount && !PUBLIC_NO_ACCOUNT),
+            }
+        }
+    }
+
+    action readRange(self, start: 0..=2, end: 0..=2) -> State {
+        require start <= end;
+        if RANGE_BOUNDED && (end > 2 || start > 2) {
+            self
+        } else if !RANGE_BOUNDED && end > self.bytes {
+            Self { ..self, rangeStart: start, rangeEnd: end, rangeOverflow: true }
+        } else {
+            Self { ..self, rangeStart: start, rangeEnd: end }
+        }
+    }
+
+    action publishShare(self) -> State {
+        require self.shares < 2 && self.hourShares < 2;
+        if QUOTAS_ENFORCED && (self.shares >= self.maxShares || self.hourShares >= self.maxHour) {
+            self
+        } else if !QUOTAS_ENFORCED && (self.shares >= self.maxShares || self.hourShares >= self.maxHour) {
+            Self { ..self, shares: 2, hourShares: 2, quotaOverflow: true }
+        } else {
+            Self { ..self, shares: self.shares + 1, hourShares: self.hourShares + 1 }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any ready in {true, false} { self.publish(ready) },
+            any c in 0..=2, s in 0..=3, m in {true, false} { self.addMedia(c, s, m) },
+            self.revoke(),
+            any n in {true, false} { self.readPublic(n) },
+            any a in 0..=2, b in 0..=2 { self.readRange(a, b) },
+            self.publishShare(),
+        }
+    }
+
+    fn copied_before_visible(self) -> Bool {
+        !self.mediaVisibleEarly
+    }
+
+    fn membership_honored(self) -> Bool {
+        !self.revokedServed
+    }
+
+    fn mime_validated(self) -> Bool {
+        !self.mimeSpoofed
+    }
+
+    fn quotas_bounded(self) -> Bool {
+        !self.quotaOverflow
+    }
+
+    fn ranges_bounded(self) -> Bool {
+        !self.rangeOverflow
+    }
+
+    fn public_reads_no_account(self) -> Bool {
+        !self.publicAccountLeak
+    }
+}
+
+model safe {
+    const COPY_BEFORE_VISIBLE = true;
+    const MEMBERSHIP_REQUIRED = true;
+    const REVOCATION_HONORED = true;
+    const MIME_VALIDATED = true;
+    const QUOTAS_ENFORCED = true;
+    const RANGE_BOUNDED = true;
+    const PUBLIC_NO_ACCOUNT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::copied_before_visible,
+        State::membership_honored,
+        State::mime_validated,
+        State::quotas_bounded,
+        State::ranges_bounded,
+        State::public_reads_no_account,
+    ];
+    inductive = [
+        State::copied_before_visible,
+        State::membership_honored,
+        State::mime_validated,
+        State::quotas_bounded,
+        State::ranges_bounded,
+        State::public_reads_no_account,
+    ];
+    deadlock = false;
+}
+
+model publishes_before_copy {
+    ..safe;
+    const COPY_BEFORE_VISIBLE = false;
+    inductive = [];
+    expect = invariant(State::copied_before_visible);
+}
+
+model serves_revoked {
+    ..safe;
+    const REVOCATION_HONORED = false;
+    inductive = [];
+    expect = invariant(State::membership_honored);
+}
+
+model trusts_mime {
+    ..safe;
+    const MIME_VALIDATED = false;
+    inductive = [];
+    expect = invariant(State::mime_validated);
+}
+
+model overflows_quota {
+    ..safe;
+    const QUOTAS_ENFORCED = false;
+    inductive = [];
+    expect = invariant(State::quotas_bounded);
+}
+
+model unbounded_range {
+    ..safe;
+    const RANGE_BOUNDED = false;
+    inductive = [];
+    expect = invariant(State::ranges_bounded);
+}
+
+model public_read_needs_account {
+    ..safe;
+    const PUBLIC_NO_ACCOUNT = false;
+    inductive = [];
+    expect = invariant(State::public_reads_no_account);
+}

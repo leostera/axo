@@ -1,0 +1,52 @@
+// Unbounded proof model of MCPFS event dedup: every prompted event was delivered and seen,
+// and an event is prompted at most once.
+type EventId;
+
+struct State {
+    seen: Set<EventId>,
+    delivered: Set<EventId>,
+    prompted: Set<EventId>,
+}
+
+impl State {
+    action init() -> State {
+        State { seen: {}, delivered: {}, prompted: {} }
+    }
+
+    action deliver(self, e: EventId) -> State {
+        require !(e in self.seen);
+        Self {
+            ..self,
+            seen: self.seen | {e},
+            delivered: self.delivered | {e},
+        }
+    }
+
+    action prompt(self, e: EventId) -> State {
+        require e in self.delivered && !(e in self.prompted);
+        Self { ..self, prompted: self.prompted | {e} }
+    }
+
+    action next(self) -> State {
+        any {
+            any e: EventId { self.deliver(e) },
+            any e: EventId { self.prompt(e) },
+        }
+    }
+
+    fn prompted_seen(self) -> Bool {
+        all e: EventId { !(e in self.prompted) || (e in self.seen && e in self.delivered) }
+    }
+
+    fn prompted_delivered(self) -> Bool {
+        self.prompted <= self.delivered && self.delivered <= self.seen
+    }
+}
+
+model proof_mcpfs {
+    init = State::init;
+    next = State::next;
+    invariants = [State::prompted_seen, State::prompted_delivered];
+    inductive = [State::prompted_seen, State::prompted_delivered];
+    deadlock = false;
+}

@@ -113,7 +113,7 @@ Route: `GET /api/v1/account/hosts/:host/client`, a WebSocket upgrade signed in l
 
 ### Delivery rules
 
-These are the rules `specs/sessions/push-delivery.ts` checks. Each one breaks a property when turned off.
+These are the rules `specs/sessions/push-delivery.spock` checks. Each one breaks a property when turned off.
 
 - **pushFromAppend.** A confirmed append is sent to every socket whose row is at the record before it, from the line in hand. The record also goes into memory, so later acknowledgements can be served from it.
 - **openAtHead.** An open whose `have` equals the index's head, in the index's epoch, writes a row and answers with no read.
@@ -134,7 +134,7 @@ These are the rules `specs/sessions/push-delivery.ts` checks. Each one breaks a 
 
 Otherwise it asks the SessionDO, and refreshes and verifies the row from the answer.
 
-The hazard is an index that lags the SessionDO. A commit lands, then the HostDO is reset or loses the answer before it updates the row. If the Mac's file then shrinks back to exactly what the index says, the row agrees with the manifest while the SessionDO holds more. Nothing would ever ask the SessionDO again. `specs/sessions/sync-from-index.ts` found this. Two rules close it:
+The hazard is an index that lags the SessionDO. A commit lands, then the HostDO is reset or loses the answer before it updates the row. If the Mac's file then shrinks back to exactly what the index says, the row agrees with the manifest while the SessionDO holds more. Nothing would ever ask the SessionDO again. `specs/sessions/sync-from-index.spock` found this. Two rules close it:
 
 - **distrustWhileWriting.** Before a write (append or truncate) goes to the SessionDO, the row is marked unverified in SQLite. Only the SessionDO's answer verifies it again, whatever the outcome. A lost answer or a reset leaves the row distrusted, so the next handshake asks.
 - **fenceOnVerify.** A write sent before a reset can still land after the new instance read the head. So the HostDO keeps a fence counter in SQLite, raises it on every head read, and passes it with every write. The SessionDO keeps the highest fence a head read carried, and refuses a write with an older one. axod hears such a refusal as the `conflict` (or `mismatch`) it already handles, by handshaking again.
@@ -178,7 +178,7 @@ HostDO frames were about as many before and after (5–7k an hour), so the activ
 
 ## Migration
 
-Durable Objects adopt a deploy one by one. Each takes the new code when it next wakes after hibernating, or is reset onto it after the deadline (5 minutes by default). A hibernated WebSocket survives the switch, and its next frame goes to whatever code the object runs then. A rollback works the same way. Clients update when they update: a tab runs the JavaScript it loaded, and the Mac and iPhone apps run the build they have. `specs/sessions/push-migration.ts` models this mix.
+Durable Objects adopt a deploy one by one. Each takes the new code when it next wakes after hibernating, or is reset onto it after the deadline (5 minutes by default). A hibernated WebSocket survives the switch, and its next frame goes to whatever code the object runs then. A rollback works the same way. Clients update when they update: a tab runs the JavaScript it loaded, and the Mac and iPhone apps run the build they have. `specs/sessions/push-migration.spock` models this mix.
 
 ### Release P (preparatory)
 
@@ -236,9 +236,9 @@ Go back to release P. HostDOs that adopt it close their protocol 3 sockets. Thos
 
 | Spec | What it checks | Result |
 |---|---|---|
-| `specs/sessions/push-delivery.ts` | One tab and one Session on a HostDO that hibernates, is reset, and loses answers. Properties: noGapsNoDuplicates, holdsWhatTheCloudHolds, oneBatchOutstanding, progressEndsWithItsRecord, catchesUp, readsOnlyAfterForgetting, opensAtHeadReadNothing. 6 scenarios. | Every safety property holds in every state within 24 events with no faults (28M states), and within 14 events with one fault (15.5M states). `catchesUp` holds as far as those depths reach. These are bounded checks, not proofs. With one fault, at depth 16, nothing broke in the 37M states explored before the memory limit. Each rule is needed except sweepStaleRows and tabDropsRecordedProgress. For those two, the search stopped before it could show whether they are needed. |
-| `specs/sessions/sync-from-index.ts` | axod, HostDO and SessionDO through rewrites, lost answers and resets mid-write. Properties: believesOnlyWhatIsThere, converges, quietHandshakesAskNothing. | Proved with up to two faults on a path (250k states, every path explored). Each rule is needed. |
-| `specs/sessions/push-migration.ts` | Deploy and rollback across the ClientDO and HostDO adopting code at different times, with clients on protocol 2 or 3, and a forced update. Properties: neverBroken, keepsHearing. | Proved with one fault (3.4M states). closeUnknownSockets, fallBackToTwo and frozenWire are each needed. |
+| `specs/sessions/push-delivery.spock` | One tab and one Session on a HostDO that hibernates, is reset, and loses answers. Properties: noGapsNoDuplicates, holdsWhatTheCloudHolds, oneBatchOutstanding, progressEndsWithItsRecord, catchesUp, readsOnlyAfterForgetting, opensAtHeadReadNothing. 6 scenarios. | Every safety property holds in every state within 24 events with no faults (28M states), and within 14 events with one fault (15.5M states). `catchesUp` holds as far as those depths reach. These are bounded checks, not proofs. With one fault, at depth 16, nothing broke in the 37M states explored before the memory limit. Each rule is needed except sweepStaleRows and tabDropsRecordedProgress. For those two, the search stopped before it could show whether they are needed. |
+| `specs/sessions/sync-from-index.spock` | axod, HostDO and SessionDO through rewrites, lost answers and resets mid-write. Properties: believesOnlyWhatIsThere, converges, quietHandshakesAskNothing. | Proved with up to two faults on a path (250k states, every path explored). Each rule is needed. |
+| `specs/sessions/push-migration.spock` | Deploy and rollback across the ClientDO and HostDO adopting code at different times, with clients on protocol 2 or 3, and a forced update. Properties: neverBroken, keepsHearing. | Proved with one fault (3.4M states). closeUnknownSockets, fallBackToTwo and frozenWire are each needed. |
 
 ### Worker tests
 

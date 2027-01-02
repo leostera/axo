@@ -9,7 +9,7 @@
 
 ## Summary
 
-I propose a protocol of its own for what Axo's pieces do between them: **AXP, the Agent Xchange Protocol**. AXP moves live agent Sessions between the machine that runs them and everyone who watches or steers them. It is written the way ATXF is (`github.com/leostera/atxf`): a normative `SPEC.md` with RFC 2119 keywords and numbered sections, JSON Schemas at stable URLs, examples, conformance fixtures, TypeScript and Rust implementations that must agree byte for byte, Feynman models, and a specification site at `axp.leostera.dev`.
+I propose a protocol of its own for what Axo's pieces do between them: **AXP, the Agent Xchange Protocol**. AXP moves live agent Sessions between the machine that runs them and everyone who watches or steers them. It is written the way ATXF is (`github.com/leostera/atxf`): a normative `SPEC.md` with RFC 2119 keywords and numbered sections, JSON Schemas at stable URLs, examples, conformance fixtures, TypeScript and Rust implementations that must agree byte for byte, Spock models, and a specification site at `axp.leostera.dev`.
 
 - **Designed, not transcribed.** AXP takes what RFD0013–RFD0024 learned (one writer per log, hash-chained replication, commands with receipts, pairing codes) and states it as a protocol, without carrying over Axo's names, version numbers or accidents.
 - **A small core.** Names, connection, trust and pairing, the directory of hosts and Sessions, logs, commands and ephemeral state. Nothing about terminals, Pi or Cloudflare.
@@ -34,7 +34,7 @@ I propose a protocol of its own for what Axo's pieces do between them: **AXP, th
 - ATXF as the log format, so AXP adds replication and control, not another transcript format.
 - Reference implementations in TypeScript and Rust that agree byte for byte, and a Swift binding, all running one conformance suite.
 - A reference hub, host and client, so the suite exercises whole exchanges, not only messages.
-- Feynman models of the core's distributed behaviour.
+- Spock models of the core's distributed behaviour.
 - A specification site at `axp.leostera.dev`, built from `axp/`.
 
 ## Non-goals
@@ -125,7 +125,7 @@ axp/
 │   └── ext/<extension>/<version>/<extension>.schema.json
 ├── examples/                     # whole exchanges, one message per line with its direction
 ├── fixtures/                     # valid and invalid messages, chains, pairing vectors
-├── specs/                        # Feynman models
+├── specs/                        # Spock models
 ├── packages/
 │   ├── axp-ts/                   # types, validators, reference hub, host and client
 │   ├── axp-rs/                   # the same API, the same bytes and hashes
@@ -171,7 +171,7 @@ Each extension document has front matter (identifier, version, status, requires,
 - **`axp-rs`**: the same API, depending on the `atxf` crate. Encodes the same values to the same bytes.
 - **`axp-swift`**: types, validators and a client, checked against the same fixtures.
 - **Conformance**: every implementation parses every fixture and rejects the invalid ones for the stated reason; the reference peers run every example exchange, mixing TypeScript and Rust peers.
-- **Models**: Feynman specs for replication (one writer, chain verification, a lost host), delivery to clients, commands (at most once across reconnects and hub restarts), fragments, pairing (a code redeemed once, a revoked device cut off). They start from today's `specs/sessions/session-sync.ts`, `client-delivery.ts`, `relay-fragments.ts` and `remote-sessions.ts`.
+- **Models**: Spock specs for replication (one writer, chain verification, a lost host), delivery to clients, commands (at most once across reconnects and hub restarts), fragments, pairing (a code redeemed once, a revoked device cut off). They start from today's `specs/sessions/session-sync.spock`, `client-delivery.spock`, `relay-fragments.spock` and `remote-sessions.spock`.
 
 ### Bazel
 
@@ -187,7 +187,7 @@ Each extension document has front matter (identifier, version, status, requires,
 
 ## Testing
 
-- `bazel test //axp/...`: schemas valid; examples and fixtures against the schemas; conformance on each implementation; cross-check; reference peers through every example exchange; the Feynman models.
+- `bazel test //axp/...`: schemas valid; examples and fixtures against the schemas; conformance on each implementation; cross-check; reference peers through every example exchange; the Spock models.
 - The site's test builds it and checks that every schema is served at its `$id` with `application/schema+json`, and every method has an anchor.
 
 ## Drawbacks
@@ -240,7 +240,7 @@ Out of scope:
 
 Not built yet, as of 2026-11-10. These are still part of the accepted plan:
 
-- **Step 2:** `axp-ts` and `axp-rs`, the reference hub, host and client, `fixtures/`, `scripts/cross-check.sh`, and the Feynman models under `axp/specs/`. The only script in `axp/scripts/` is `examples.ts`.
+- **Step 2:** `axp-ts` and `axp-rs`, the reference hub, host and client, `fixtures/`, `scripts/cross-check.sh`, and the Spock models under `axp/specs/`. The only script in `axp/scripts/` is `examples.ts`.
 - **Step 3's packages:** each extension has a document, a schema and examples, but no implementation.
 - **Step 4:** `axp-swift`.
 - **Step 5:** moving Axo onto AXP, proposed in [RFD0043](RFD0043-axo-on-axp.md) (Draft). Axo's wire is still `axo.*`. [RFD0034](RFD0034-axod-as-an-axp-server.md) reshaped axod as an AXP-style server with extensions (`axo-server`), but it does not speak AXP's methods.

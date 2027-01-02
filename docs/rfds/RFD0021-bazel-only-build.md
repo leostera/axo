@@ -368,7 +368,7 @@ What the implementation on `feat/bazel-only-build` settled, where it differs fro
 - **Package checks** are one test, `//apple/AxoMac:package_test` (`bazel/apple/package_test.sh`), not a suite named `package_tests`.
 - **Not done yet** (checked 2026-11-10):
   - `run_visual_ui_test.sh` still edits the generated scheme with Python, runs `npm` and inherits the environment. It cannot be rewritten and tested while Axo is open.
-  - The original Feynman specs were not a Bazel test. Their successors run under `//specs:spock_test` and `//specs:conformance_test`.
+  - The original specs were not a Bazel test. Their successors run under `//specs:spock_test` and `//specs:conformance_test`.
   - A comment in `sites/axo.leostera.dev/cloudflare.config.ts` still names the deleted `scripts/publish-mac.sh`; `//:publish` is what uploads.
 
 ## Future possibilities

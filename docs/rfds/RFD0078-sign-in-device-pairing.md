@@ -108,7 +108,7 @@ Clients store verified public trust anchors under the account and exact current 
 
 Keep the existing RFD0077 adversarial checks. Add protocol/crypto tests for account/key substitution, expiry, one-recipient QR use, altered receipts, domain separation and encrypted bundle tampering; durable-store tests for revocation and replay across reopen; native model tests for scan → allow/deny → candidate reconciliation without a second fingerprint check; Worker tests for session/account isolation, bounded mailbox state and terminal races; and phone/tablet UI tests for Profile → Linked devices and the private QR presentation.
 
-The Feynman model `specs/elicitations/device-linking.ts` separates physical bootstrap, current management authority and signature-domain checks. Login-only, forged and replayed-answer traces must never link a relay-owned key.
+The Spock models under `specs/elicitations/` separate physical bootstrap, current management authority and signature-domain checks. Login-only, forged and replayed-answer traces must never link a relay-owned key.
 
 Publish matching daemon, native apps and Worker only from tested integrated main. Existing host/user credentials and both Watch installations remain untouched. Mac activation still requires an idle checkpoint; no agent should scan a live code, approve its own enrollment or bypass an OS camera/device lock for validation.
 

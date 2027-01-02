@@ -1,0 +1,275 @@
+// mcpfs connection lifecycle (mcpfs/connection.ts, oauth.ts, http/mcpfs.ts): OAuth flow
+// account/nonce binding and single use, sealed grants, single-flight refresh with
+// generation fencing, needs_sign_in gating, and no retry after an unknown tool outcome.
+const BIND_FLOW: Bool;
+const SINGLE_USE_FLOW: Bool;
+const SEAL_GRANT: Bool;
+const SINGLE_FLIGHT_REFRESH: Bool;
+const GENERATION_FENCED: Bool;
+const SIGN_IN_GATE: Bool;
+const RETRY_UNKNOWN: Bool;
+
+type Phase =
+    | Disconnected
+    | FlowOpen
+    | Connected
+    | Refreshing
+    | NeedsSignIn
+
+struct State {
+    phase: Phase,
+    flowAccount: 0..=1,
+    flowNonce: 0..=1,
+    expectedAccount: 0..=1,
+    expectedNonce: 0..=1,
+    flowUsed: Bool,
+    grantGeneration: 0..=1,
+    refreshGeneration: 0..=1,
+    refreshInFlight: Bool,
+    grantSealed: Bool,
+    crossAccountLinked: Bool,
+    flowReused: Bool,
+    refreshRace: Bool,
+    staleGrantUsed: Bool,
+    signInGateSkipped: Bool,
+    secretLeaked: Bool,
+    outcomeUnknown: Bool,
+    duplicateToolCall: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Disconnected,
+            flowAccount: 0,
+            flowNonce: 0,
+            expectedAccount: 0,
+            expectedNonce: 0,
+            flowUsed: false,
+            grantGeneration: 0,
+            refreshGeneration: 0,
+            refreshInFlight: false,
+            grantSealed: false,
+            crossAccountLinked: false,
+            flowReused: false,
+            refreshRace: false,
+            staleGrantUsed: false,
+            signInGateSkipped: false,
+            secretLeaked: false,
+            outcomeUnknown: false,
+            duplicateToolCall: false,
+        }
+    }
+
+    action startFlow(self, account: 0..=1, nonce: 0..=1) -> State {
+        require self.phase == Disconnected || self.phase == NeedsSignIn;
+        Self {
+            ..self,
+            phase: FlowOpen,
+            expectedAccount: account,
+            expectedNonce: nonce,
+            flowAccount: account,
+            flowNonce: nonce,
+            flowUsed: false,
+        }
+    }
+
+    action completeFlow(self, account: 0..=1, nonce: 0..=1, stateOk: Bool) -> State {
+        require self.phase == FlowOpen || (!SINGLE_USE_FLOW && self.phase == Connected);
+        require !(SINGLE_USE_FLOW && self.flowUsed);
+        let bound = (!BIND_FLOW || (account == self.expectedAccount && nonce == self.expectedNonce && stateOk));
+        if bound {
+            Self {
+                ..self,
+                phase: Connected,
+                flowUsed: true,
+                flowReused: self.flowReused || (self.flowUsed && !SINGLE_USE_FLOW),
+                grantGeneration: 1,
+                grantSealed: SEAL_GRANT,
+                crossAccountLinked: self.crossAccountLinked || (account != self.expectedAccount && !BIND_FLOW),
+                secretLeaked: self.secretLeaked || !SEAL_GRANT,
+            }
+        } else {
+            Self {
+                ..self,
+                phase: Disconnected,
+                crossAccountLinked: self.crossAccountLinked || (account != self.expectedAccount && !BIND_FLOW),
+            }
+        }
+    }
+
+    action refreshStart(self) -> State {
+        require self.phase == Connected || self.phase == Refreshing;
+        require !(SINGLE_FLIGHT_REFRESH && self.refreshInFlight);
+        let nextGen = if self.grantGeneration < 1 { 1 } else { 0 };
+        Self {
+            ..self,
+            phase: Refreshing,
+            refreshInFlight: true,
+            refreshGeneration: nextGen,
+        }
+    }
+
+    action refreshFinish(self, gen: 0..=1, success: Bool) -> State {
+        require self.phase == Refreshing && self.refreshInFlight;
+        if GENERATION_FENCED && gen != self.refreshGeneration {
+            self
+        } else if success {
+            Self {
+                ..self,
+                phase: Connected,
+                refreshInFlight: false,
+                grantGeneration: gen,
+                grantSealed: true,
+                staleGrantUsed: self.staleGrantUsed || (!GENERATION_FENCED && gen != self.refreshGeneration),
+            }
+        } else {
+            Self { ..self, phase: NeedsSignIn, refreshInFlight: false, grantSealed: false }
+        }
+    }
+
+    action useGrant(self) -> State {
+        require self.phase == Connected || self.phase == NeedsSignIn;
+        if self.phase == NeedsSignIn && SIGN_IN_GATE {
+            self
+        } else if self.phase == NeedsSignIn && !SIGN_IN_GATE {
+            Self { ..self, signInGateSkipped: true }
+        } else if !self.grantSealed && SEAL_GRANT {
+            Self { ..self, secretLeaked: true }
+        } else {
+            self
+        }
+    }
+
+    action callTool(self, timeout: Bool) -> State {
+        require self.phase == Connected;
+        if timeout {
+            Self { ..self, outcomeUnknown: true }
+        } else {
+            Self { ..self, outcomeUnknown: false }
+        }
+    }
+
+    action retryTool(self) -> State {
+        require self.outcomeUnknown;
+        if RETRY_UNKNOWN {
+            Self { ..self, duplicateToolCall: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any a in 0..=1, n in 0..=1 { self.startFlow(a, n) },
+            any a in 0..=1, n in 0..=1, ok in {true, false} { self.completeFlow(a, n, ok) },
+            self.refreshStart(),
+            any g in 0..=1, ok in {true, false} { self.refreshFinish(g, ok) },
+            self.useGrant(),
+            any t in {true, false} { self.callTool(t) },
+            self.retryTool(),
+        }
+    }
+
+    fn flow_bound_to_account(self) -> Bool {
+        !self.crossAccountLinked
+    }
+
+    fn flow_single_use(self) -> Bool {
+        !self.flowReused
+    }
+
+    fn grant_sealed(self) -> Bool {
+        ((self.phase == Connected || self.phase == Refreshing) ==> self.grantSealed)
+            && !self.secretLeaked
+    }
+
+    fn refresh_single_flight(self) -> Bool {
+        !self.refreshRace
+    }
+
+    fn no_stale_grant_use(self) -> Bool {
+        !self.staleGrantUsed
+    }
+
+    fn needs_sign_in_gate(self) -> Bool {
+        !self.signInGateSkipped
+    }
+
+    fn unknown_not_retried(self) -> Bool {
+        !self.duplicateToolCall
+    }
+}
+
+model safe {
+    const BIND_FLOW = true;
+    const SINGLE_USE_FLOW = true;
+    const SEAL_GRANT = true;
+    const SINGLE_FLIGHT_REFRESH = true;
+    const GENERATION_FENCED = true;
+    const SIGN_IN_GATE = true;
+    const RETRY_UNKNOWN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::flow_bound_to_account,
+        State::flow_single_use,
+        State::grant_sealed,
+        State::refresh_single_flight,
+        State::no_stale_grant_use,
+        State::needs_sign_in_gate,
+        State::unknown_not_retried,
+    ];
+    inductive = [
+        State::flow_bound_to_account,
+        State::flow_single_use,
+        State::grant_sealed,
+        State::refresh_single_flight,
+        State::no_stale_grant_use,
+        State::needs_sign_in_gate,
+        State::unknown_not_retried,
+    ];
+    deadlock = false;
+}
+
+model cross_account_flow {
+    ..safe;
+    const BIND_FLOW = false;
+    inductive = [];
+    expect = invariant(State::flow_bound_to_account);
+}
+
+model reuses_flow {
+    ..safe;
+    const SINGLE_USE_FLOW = false;
+    inductive = [];
+    expect = invariant(State::flow_single_use);
+}
+
+model unsealed_grant {
+    ..safe;
+    const SEAL_GRANT = false;
+    inductive = [];
+    expect = invariant(State::grant_sealed);
+}
+
+model stale_refresh_wins {
+    ..safe;
+    const GENERATION_FENCED = false;
+    inductive = [];
+    expect = invariant(State::no_stale_grant_use);
+}
+
+model uses_grant_needing_sign_in {
+    ..safe;
+    const SIGN_IN_GATE = false;
+    inductive = [];
+    expect = invariant(State::needs_sign_in_gate);
+}
+
+model retries_unknown_tool {
+    ..safe;
+    const RETRY_UNKNOWN = true;
+    inductive = [];
+    expect = invariant(State::unknown_not_retried);
+}

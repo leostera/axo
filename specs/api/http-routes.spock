@@ -1,0 +1,238 @@
+// API Worker HTTP routes (http/router.ts and the route modules): public share reads need
+// no session but honor revocation; account routes require sign-in; cookie changes require
+// the app origin; host credential routes reject browser Origin; bodies are bounded; unknown
+// paths return JSON envelopes; owner-only routes reject owned-agent credentials.
+const REQUIRE_ACCOUNT_AUTH: Bool;
+const COOKIE_ORIGIN_CHECK: Bool;
+const HOST_ORIGIN_REJECTED: Bool;
+const BODY_LIMITED: Bool;
+const JSON_NOT_FOUND: Bool;
+const OWNER_ONLY: Bool;
+const REVOKED_SHARE_DENIED: Bool;
+
+type Route =
+    | PublicShare
+    | AccountRead
+    | AccountChange
+    | HostCredential
+    | HostSocket
+    | Inference
+    | McpOAuth
+    | Unknown
+
+struct State {
+    route: Route,
+    methodPost: Bool,
+    originPresent: Bool,
+    originOk: Bool,
+    authenticated: Bool,
+    agentAccessOwned: Bool,
+    hostCredentialOk: Bool,
+    revokedShare: Bool,
+    bodyBytes: 0..=2,
+    maxBody: 0..=1,
+    served: Bool,
+    wrongAuthServed: Bool,
+    csrfServed: Bool,
+    hostOriginAccepted: Bool,
+    oversizeServed: Bool,
+    htmlNotFound: Bool,
+    ownerEscalated: Bool,
+    revokedShareServed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            route: PublicShare,
+            methodPost: false,
+            originPresent: false,
+            originOk: false,
+            authenticated: false,
+            agentAccessOwned: false,
+            hostCredentialOk: false,
+            revokedShare: false,
+            bodyBytes: 0,
+            maxBody: 1,
+            served: false,
+            wrongAuthServed: false,
+            csrfServed: false,
+            hostOriginAccepted: false,
+            oversizeServed: false,
+            htmlNotFound: false,
+            ownerEscalated: false,
+            revokedShareServed: false,
+        }
+    }
+
+    action setRoute(self, r: Route) -> State {
+        Self { ..self, route: r }
+    }
+
+    action request(self, post: Bool, originPresent: Bool, originOk: Bool, authed: Bool, owned: Bool, hostOk: Bool, revoked: Bool, bytes: 0..=2) -> State {
+        require bytes <= 2;
+        let route = self.route;
+        if route == PublicShare {
+            if REVOKED_SHARE_DENIED && revoked {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+            } else {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, served: true, revokedShareServed: self.revokedShareServed || (revoked && !REVOKED_SHARE_DENIED) }
+            }
+        } else if route == HostCredential || route == HostSocket {
+            if originPresent && HOST_ORIGIN_REJECTED {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+            } else if originPresent && !HOST_ORIGIN_REJECTED {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, hostOriginAccepted: true, served: hostOk }
+            } else if !hostOk {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+            } else {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, served: true }
+            }
+        } else if route == McpOAuth || route == Inference {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, served: if route == Inference { true } else { hostOk } }
+        } else if route == Unknown {
+            if JSON_NOT_FOUND {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+            } else {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, htmlNotFound: true }
+            }
+        } else if !authed {
+            if REQUIRE_ACCOUNT_AUTH {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+            } else {
+                Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, wrongAuthServed: true, served: true }
+            }
+        } else if post && route == AccountChange && COOKIE_ORIGIN_CHECK && !originOk {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+        } else if post && route == AccountChange && !COOKIE_ORIGIN_CHECK && !originOk {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, csrfServed: true, served: true }
+        } else if BODY_LIMITED && bytes > self.maxBody {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+        } else if !BODY_LIMITED && bytes > self.maxBody {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, oversizeServed: true, served: true }
+        } else if OWNER_ONLY && owned && (route == AccountRead || route == AccountChange) {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes }
+        } else if !OWNER_ONLY && owned && (route == AccountRead || route == AccountChange) {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, ownerEscalated: true, served: true }
+        } else {
+            Self { ..self, methodPost: post, originPresent: originPresent, originOk: originOk, authenticated: authed, agentAccessOwned: owned, hostCredentialOk: hostOk, revokedShare: revoked, bodyBytes: bytes, served: true }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r in {PublicShare, AccountRead, AccountChange, HostCredential, HostSocket, Inference, McpOAuth, Unknown} { self.setRoute(r) },
+            any p in {true, false}, op in {true, false}, oo in {true, false}, au in {true, false}, ow in {true, false}, ho in {true, false}, rv in {true, false}, b in 0..=2 {
+                self.request(p, op, oo, au, ow, ho, rv, b)
+            },
+        }
+    }
+
+    fn account_routes_authenticated(self) -> Bool {
+        !self.wrongAuthServed
+    }
+
+    fn cookie_change_origin(self) -> Bool {
+        !self.csrfServed
+    }
+
+    fn host_routes_reject_origin(self) -> Bool {
+        !self.hostOriginAccepted
+    }
+
+    fn bodies_bounded(self) -> Bool {
+        !self.oversizeServed
+    }
+
+    fn unknown_json(self) -> Bool {
+        !self.htmlNotFound
+    }
+
+    fn owner_only_kept(self) -> Bool {
+        !self.ownerEscalated
+    }
+
+    fn revoked_shares_denied(self) -> Bool {
+        !self.revokedShareServed
+    }
+}
+
+model safe {
+    const REQUIRE_ACCOUNT_AUTH = true;
+    const COOKIE_ORIGIN_CHECK = true;
+    const HOST_ORIGIN_REJECTED = true;
+    const BODY_LIMITED = true;
+    const JSON_NOT_FOUND = true;
+    const OWNER_ONLY = true;
+    const REVOKED_SHARE_DENIED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::account_routes_authenticated,
+        State::cookie_change_origin,
+        State::host_routes_reject_origin,
+        State::bodies_bounded,
+        State::unknown_json,
+        State::owner_only_kept,
+        State::revoked_shares_denied,
+    ];
+    inductive = [
+        State::account_routes_authenticated,
+        State::cookie_change_origin,
+        State::host_routes_reject_origin,
+        State::bodies_bounded,
+        State::unknown_json,
+        State::owner_only_kept,
+        State::revoked_shares_denied,
+    ];
+    deadlock = false;
+}
+
+model skips_account_auth {
+    ..safe;
+    const REQUIRE_ACCOUNT_AUTH = false;
+    inductive = [];
+    expect = invariant(State::account_routes_authenticated);
+}
+
+model skips_cookie_origin {
+    ..safe;
+    const COOKIE_ORIGIN_CHECK = false;
+    inductive = [];
+    expect = invariant(State::cookie_change_origin);
+}
+
+model accepts_host_origin {
+    ..safe;
+    const HOST_ORIGIN_REJECTED = false;
+    inductive = [];
+    expect = invariant(State::host_routes_reject_origin);
+}
+
+model unbounded_body {
+    ..safe;
+    const BODY_LIMITED = false;
+    inductive = [];
+    expect = invariant(State::bodies_bounded);
+}
+
+model html_not_found {
+    ..safe;
+    const JSON_NOT_FOUND = false;
+    inductive = [];
+    expect = invariant(State::unknown_json);
+}
+
+model owned_owner_route {
+    ..safe;
+    const OWNER_ONLY = false;
+    inductive = [];
+    expect = invariant(State::owner_only_kept);
+}
+
+model serves_revoked_share {
+    ..safe;
+    const REVOKED_SHARE_DENIED = false;
+    inductive = [];
+    expect = invariant(State::revoked_shares_denied);
+}

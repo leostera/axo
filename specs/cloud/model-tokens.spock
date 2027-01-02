@@ -1,0 +1,183 @@
+// RFD model of Axo Cloud model tokens (auth/model-tokens.ts, http/model-tokens.ts,
+// http/model-gateway.ts): owner-only issuance, active cap, revocation, keyed digest lookup
+// and account routing from the token itself. Secrets never appear in listings or audit rows.
+const MAX_ACTIVE: Int;
+const ENFORCE_CAP: Bool;
+const REVOKED_REJECTED: Bool;
+const ACCOUNT_BOUND: Bool;
+const LIST_HIDES_SECRET: Bool;
+const ROTATED_KEY_ACCEPTS: Bool;
+
+type TokenId;
+type Account;
+
+struct Token {
+    owner: Account,
+    active: Bool,
+    revoked: Bool,
+    key: Int,
+    uses: 0..=2,
+}
+
+struct State {
+    accounts: Set<Account>,
+    tokens: Map<TokenId, Token>,
+    issued: 0..=4,
+    nextId: 0..=4,
+    leaked: Bool,
+    crossAccount: Bool,
+    acceptedRevoked: Bool,
+    lastUsed: Map<TokenId, 0..=2>,
+    audit: Seq<(TokenId, Account)>,
+}
+
+impl State {
+    action init() -> State {
+        let accounts = { a for a: Account };
+        let owner = one_of(accounts);
+        State {
+            accounts: accounts,
+            tokens: {t -> Token { owner: owner, active: false, revoked: false, key: 0, uses: 0 } for t: TokenId},
+            issued: 0,
+            nextId: 0,
+            leaked: false,
+            crossAccount: false,
+            acceptedRevoked: false,
+            lastUsed: {t -> 0 for t: TokenId},
+            audit: [],
+        }
+    }
+
+    fn activeCount(self) -> Int {
+        let active = { t for t: TokenId if self.tokens[t].active };
+        active.len()
+    }
+
+    action create(self, t: TokenId, owner: Account) -> State {
+        require !self.tokens[t].active && !self.tokens[t].revoked;
+        require ENFORCE_CAP ==> self.activeCount() < MAX_ACTIVE;
+        require self.issued < 4 && self.nextId < 4;
+        Self {
+            ..self,
+            tokens: self.tokens.update(t, Token { owner: owner, active: true, revoked: false, key: 1, uses: 0 }),
+            issued: self.issued + 1,
+            nextId: self.nextId + 1,
+        }
+    }
+
+    action revoke(self, t: TokenId, caller: Account) -> State {
+        require self.tokens[t].active;
+        require self.tokens[t].owner == caller;
+        Self {
+            ..self,
+            tokens: self.tokens.update(t, Token { ..self.tokens[t], active: false, revoked: true }),
+        }
+    }
+
+    action authenticate(self, t: TokenId, caller: Account, key: Int) -> State {
+        require self.tokens[t].active || !REVOKED_REJECTED;
+        require !(REVOKED_REJECTED && self.tokens[t].revoked);
+        require !(ACCOUNT_BOUND && self.tokens[t].owner != caller);
+        require key == self.tokens[t].key || (ROTATED_KEY_ACCEPTS && key == 1 && self.tokens[t].key == 1);
+        require self.tokens[t].uses < 2 && self.lastUsed[t] < 2 && self.audit.len() < 4;
+        if self.tokens[t].owner == caller {
+            Self {
+                ..self,
+                tokens: self.tokens.update(t, Token { ..self.tokens[t], uses: self.tokens[t].uses + 1 }),
+                lastUsed: self.lastUsed.update(t, self.lastUsed[t] + 1),
+                acceptedRevoked: self.acceptedRevoked || self.tokens[t].revoked,
+                audit: self.audit.push((t, caller)),
+            }
+        } else {
+            Self { ..self, crossAccount: true }
+        }
+    }
+
+    action list(self) -> State {
+        if !LIST_HIDES_SECRET {
+            Self { ..self, leaked: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: TokenId, a: Account { self.create(t, a) },
+            any t: TokenId, a: Account { self.revoke(t, a) },
+            any t: TokenId, a: Account { self.authenticate(t, a, 1) },
+            any t: TokenId, a: Account { self.authenticate(t, a, 2) },
+            self.list(),
+        }
+    }
+
+    fn active_under_cap(self) -> Bool {
+        self.activeCount() <= MAX_ACTIVE
+    }
+
+    fn revoked_never_authorizes(self) -> Bool {
+        !self.acceptedRevoked
+    }
+
+    fn account_isolated(self) -> Bool {
+        !self.crossAccount
+    }
+
+    fn list_never_leaks(self) -> Bool {
+        !self.leaked
+    }
+}
+
+model safe {
+    type TokenId = { T1, T2, T3 };
+    type Account = { Alice, Bob };
+    const MAX_ACTIVE = 2;
+    const ENFORCE_CAP = true;
+    const REVOKED_REJECTED = true;
+    const ACCOUNT_BOUND = true;
+    const LIST_HIDES_SECRET = true;
+    const ROTATED_KEY_ACCEPTS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::active_under_cap,
+        State::revoked_never_authorizes,
+        State::account_isolated,
+        State::list_never_leaks,
+    ];
+    inductive = [
+        State::active_under_cap,
+        State::revoked_never_authorizes,
+        State::account_isolated,
+        State::list_never_leaks,
+    ];
+    deadlock = false;
+}
+
+model ignores_active_limit {
+    ..safe;
+    const ENFORCE_CAP = false;
+    inductive = [];
+    expect = invariant(State::active_under_cap);
+}
+
+model accepts_revoked {
+    ..safe;
+    const REVOKED_REJECTED = false;
+    inductive = [];
+    expect = invariant(State::revoked_never_authorizes);
+}
+
+model cross_account_use {
+    ..safe;
+    const ACCOUNT_BOUND = false;
+    inductive = [];
+    expect = invariant(State::account_isolated);
+}
+
+model leaks_secret {
+    ..safe;
+    const LIST_HIDES_SECRET = false;
+    inductive = [];
+    expect = invariant(State::list_never_leaks);
+}

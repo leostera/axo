@@ -1,0 +1,104 @@
+// DST model for real MCPFS event dedup and prompt framing: claims are once per eventId,
+// untrusted metadata cannot inject header keys, display metadata is sanitized, excerpts stay
+// bounded valid UTF-8, and request ids are deterministic and bounded.
+const ENCODE_META: Bool;
+const SANITIZE_DISPLAY: Bool;
+const UTF8_BOUND: Bool;
+
+struct State {
+    seen0: Bool,
+    seen1: Bool,
+    newClaims: 0..=2,
+    dupClaims: 0..=2,
+    lastClaim: Bool,
+    headerSafe: Bool,
+    displaySafe: Bool,
+    excerptSafe: Bool,
+    requestIdStable: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            seen0: false,
+            seen1: false,
+            newClaims: 0,
+            dupClaims: 0,
+            lastClaim: true,
+            headerSafe: true,
+            displaySafe: true,
+            excerptSafe: true,
+            requestIdStable: true,
+        }
+    }
+
+    action claim(self, e: 0..=1) -> State {
+        if e == 0 {
+            if self.seen0 {
+                require self.dupClaims < 2;
+                Self { ..self, dupClaims: self.dupClaims + 1, lastClaim: false }
+            } else {
+                require self.newClaims < 2;
+                Self { ..self, seen0: true, newClaims: self.newClaims + 1, lastClaim: true }
+            }
+        } else {
+            if self.seen1 {
+                require self.dupClaims < 2;
+                Self { ..self, dupClaims: self.dupClaims + 1, lastClaim: false }
+            } else {
+                require self.newClaims < 2;
+                Self { ..self, seen1: true, newClaims: self.newClaims + 1, lastClaim: true }
+            }
+        }
+    }
+
+    action frame(self, hostile: Bool, unsafeDisplay: Bool, big: Bool) -> State {
+        Self {
+            ..self,
+            headerSafe: !hostile || ENCODE_META,
+            displaySafe: !unsafeDisplay || SANITIZE_DISPLAY,
+            excerptSafe: !big || UTF8_BOUND,
+        }
+    }
+
+    action request_id(self, long: Bool) -> State {
+        Self { ..self, requestIdStable: true }
+    }
+
+    action next(self) -> State {
+        any {
+            any e in 0..=1 { self.claim(e) },
+            any h in {true, false}, u in {true, false}, b in {true, false} { self.frame(h, u, b) },
+            any l in {true, false} { self.request_id(l) },
+        }
+    }
+
+    fn claims_bounded(self) -> Bool {
+        self.newClaims <= 2 && self.dupClaims <= 2
+    }
+
+    fn framing_safe(self) -> Bool {
+        self.headerSafe && self.displaySafe && self.excerptSafe && self.requestIdStable
+    }
+}
+
+model mcpfs_events_dst {
+    const ENCODE_META = true;
+    const SANITIZE_DISPLAY = true;
+    const UTF8_BOUND = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::claims_bounded, State::framing_safe];
+    deadlock = false;
+}
+
+test mcpfs_events_dst_run {
+    model = mcpfs_events_dst;
+    mode = dst;
+    runtime = node;
+    entry = "specs/drivers/mcpfs-events-dst.mjs";
+    seeds = 10;
+    steps = 8;
+    coverage = strict;
+    expect = ok;
+}

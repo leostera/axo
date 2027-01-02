@@ -1,0 +1,273 @@
+// ProjectStore (project-store.ts): account directory limits, unique names, revision order,
+// atomic transactions, membership caps and coordinator foreign-key cleanup.
+const MAX_PROJECTS: Int;
+const MAX_MEMBERS: Int;
+const MAX_METADATA: Int;
+const ENFORCE_PROJECT_LIMIT: Bool;
+const ENFORCE_MEMBER_LIMIT: Bool;
+const ENFORCE_METADATA_LIMIT: Bool;
+const UNIQUE_NAMES: Bool;
+const ATOMIC_TX: Bool;
+const FOREIGN_KEY_CASCADE: Bool;
+const ACCOUNT_BOUND: Bool;
+
+type ProjectId;
+type Name;
+
+struct ProjectRec {
+    live: Bool,
+    name: Name,
+    members: 0..=4,
+    coordinator: Bool,
+    metadataBytes: 0..=3,
+}
+
+struct State {
+    projects: Map<ProjectId, ProjectRec>,
+    revision: 0..=5,
+    duplicateName: Bool,
+    metadataOverflow: Bool,
+    atomicViolation: Bool,
+    orphanCoordinator: Bool,
+    crossAccount: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let names = { n for n: Name };
+        let firstName = one_of(names);
+        State {
+            projects: { p -> ProjectRec { live: false, name: firstName, members: 0, coordinator: false, metadataBytes: 0 } for p: ProjectId },
+            revision: 0,
+            duplicateName: false,
+            metadataOverflow: false,
+            atomicViolation: false,
+            orphanCoordinator: false,
+            crossAccount: false,
+        }
+    }
+
+    fn liveCount(self) -> Int {
+        let live = { p for p: ProjectId if self.projects[p].live };
+        live.len()
+    }
+
+    action create(self, p: ProjectId, name: Name, bytes: 0..=3) -> State {
+        require !self.projects[p].live;
+        let count = self.liveCount();
+        require !ENFORCE_PROJECT_LIMIT || count < MAX_PROJECTS;
+        require self.revision < 5;
+        let dup = exists q: ProjectId { self.projects[q].live && self.projects[q].name == name };
+        require !(UNIQUE_NAMES && dup);
+        require !(ENFORCE_METADATA_LIMIT && bytes > MAX_METADATA);
+        Self {
+            ..self,
+            projects: self.projects.update(p, ProjectRec {
+                live: true,
+                name: name,
+                members: 0,
+                coordinator: false,
+                metadataBytes: bytes,
+            }),
+            revision: self.revision + 1,
+            duplicateName: self.duplicateName || (dup && !UNIQUE_NAMES),
+            metadataOverflow: self.metadataOverflow || (bytes > MAX_METADATA && !ENFORCE_METADATA_LIMIT),
+        }
+    }
+
+    action rename(self, p: ProjectId, name: Name) -> State {
+        require self.projects[p].live && self.revision < 5;
+        let dup = exists q: ProjectId { q != p && self.projects[q].live && self.projects[q].name == name };
+        require !(UNIQUE_NAMES && dup);
+        Self {
+            ..self,
+            projects: self.projects.update(p, ProjectRec { ..self.projects[p], name: name }),
+            revision: self.revision + 1,
+            duplicateName: self.duplicateName || (dup && !UNIQUE_NAMES),
+        }
+    }
+
+    action delete(self, p: ProjectId) -> State {
+        require self.projects[p].live && self.revision < 5;
+        Self {
+            ..self,
+            projects: self.projects.update(p, ProjectRec { ..self.projects[p], live: false, members: 0, coordinator: false }),
+            revision: self.revision + 1,
+        }
+    }
+
+    action addMember(self, p: ProjectId) -> State {
+        require self.projects[p].live && self.revision < 5;
+        require !ENFORCE_MEMBER_LIMIT || self.projects[p].members < MAX_MEMBERS;
+        require self.projects[p].members < 4;
+        Self {
+            ..self,
+            projects: self.projects.update(p, ProjectRec { ..self.projects[p], members: self.projects[p].members + 1 }),
+            revision: self.revision + 1,
+        }
+    }
+
+    action removeMember(self, p: ProjectId) -> State {
+        require self.projects[p].live && self.projects[p].members > 0 && self.revision < 5;
+        let wasCoordinator = self.projects[p].coordinator;
+        let nextCoordinator = wasCoordinator && !FOREIGN_KEY_CASCADE;
+        Self {
+            ..self,
+            projects: self.projects.update(p, ProjectRec {
+                ..self.projects[p],
+                members: self.projects[p].members - 1,
+                coordinator: nextCoordinator,
+            }),
+            revision: self.revision + 1,
+            orphanCoordinator: self.orphanCoordinator || (wasCoordinator && !FOREIGN_KEY_CASCADE),
+        }
+    }
+
+    action setCoordinator(self, p: ProjectId) -> State {
+        require self.projects[p].live && self.projects[p].members > 0 && self.revision < 5;
+        Self {
+            ..self,
+            projects: self.projects.update(p, ProjectRec { ..self.projects[p], coordinator: true }),
+            revision: self.revision + 1,
+        }
+    }
+
+    action crashTx(self) -> State {
+        if ATOMIC_TX {
+            self
+        } else {
+            Self { ..self, revision: 0, atomicViolation: true }
+        }
+    }
+
+    action foreignAccount(self) -> State {
+        require !ACCOUNT_BOUND;
+        Self { ..self, crossAccount: true }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: ProjectId, n: Name, b in 0..=3 { self.create(p, n, b) },
+            any p: ProjectId, n: Name { self.rename(p, n) },
+            any p: ProjectId { self.delete(p) },
+            any p: ProjectId { self.addMember(p) },
+            any p: ProjectId { self.removeMember(p) },
+            any p: ProjectId { self.setCoordinator(p) },
+            self.crashTx(),
+            self.foreignAccount(),
+        }
+    }
+
+    fn projects_bounded(self) -> Bool {
+        self.liveCount() <= MAX_PROJECTS
+    }
+
+    fn members_bounded(self) -> Bool {
+        all p: ProjectId { !self.projects[p].live || self.projects[p].members <= MAX_MEMBERS }
+    }
+
+    fn metadata_bounded(self) -> Bool {
+        all p: ProjectId { !self.projects[p].live || self.projects[p].metadataBytes <= MAX_METADATA }
+    }
+
+    fn names_unique(self) -> Bool {
+        !self.duplicateName
+    }
+
+    fn atomic(self) -> Bool {
+        !self.atomicViolation
+    }
+
+    fn coordinators_valid(self) -> Bool {
+        !self.orphanCoordinator
+    }
+
+    fn account_isolated(self) -> Bool {
+        !self.crossAccount
+    }
+}
+
+model safe {
+    type ProjectId = { P1, P2, P3 };
+    type Name = { N1, N2, N3 };
+    const MAX_PROJECTS = 2;
+    const MAX_MEMBERS = 3;
+    const MAX_METADATA = 2;
+    const ENFORCE_PROJECT_LIMIT = true;
+    const ENFORCE_MEMBER_LIMIT = true;
+    const ENFORCE_METADATA_LIMIT = true;
+    const UNIQUE_NAMES = true;
+    const ATOMIC_TX = true;
+    const FOREIGN_KEY_CASCADE = true;
+    const ACCOUNT_BOUND = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::projects_bounded,
+        State::members_bounded,
+        State::metadata_bounded,
+        State::names_unique,
+        State::atomic,
+        State::coordinators_valid,
+        State::account_isolated,
+    ];
+    inductive = [
+        State::projects_bounded,
+        State::members_bounded,
+        State::metadata_bounded,
+        State::names_unique,
+        State::atomic,
+        State::coordinators_valid,
+        State::account_isolated,
+    ];
+    deadlock = false;
+}
+
+model ignores_project_limit {
+    ..safe;
+    const ENFORCE_PROJECT_LIMIT = false;
+    inductive = [];
+    expect = invariant(State::projects_bounded);
+}
+
+model ignores_member_limit {
+    ..safe;
+    const ENFORCE_MEMBER_LIMIT = false;
+    inductive = [];
+    expect = invariant(State::members_bounded);
+}
+
+model ignores_metadata_limit {
+    ..safe;
+    const ENFORCE_METADATA_LIMIT = false;
+    inductive = [];
+    expect = invariant(State::metadata_bounded);
+}
+
+model duplicate_names {
+    ..safe;
+    const UNIQUE_NAMES = false;
+    inductive = [];
+    expect = invariant(State::names_unique);
+}
+
+model torn_transaction {
+    ..safe;
+    const ATOMIC_TX = false;
+    inductive = [];
+    expect = invariant(State::atomic);
+}
+
+model orphan_coordinator {
+    ..safe;
+    const FOREIGN_KEY_CASCADE = false;
+    inductive = [];
+    expect = invariant(State::coordinators_valid);
+}
+
+model cross_account_project {
+    ..safe;
+    const ACCOUNT_BOUND = false;
+    inductive = [];
+    expect = invariant(State::account_isolated);
+}

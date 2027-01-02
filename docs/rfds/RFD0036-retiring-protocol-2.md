@@ -63,7 +63,7 @@ The 1% sample makes zero events weak evidence on its own. Items 1 and 2 together
   - Notices go only to `HostClients.deliver`.
   - `callHost` stays: the account's apps use it.
 - Storage: a schema step drops `followers` and `watchers` on the HostDO, and `hosts` and `open_sessions` on the ClientDO. Each is connection state, rebuilt at every hello. A rollback recreates them with `CREATE TABLE IF NOT EXISTS`.
-- Specs: `specs/sessions/push-migration.ts` models the mix of protocols and is retired with it. `remote-sessions.ts` and `relay/remote-access.ts` keep only protocol 3's paths.
+- Specs: `specs/sessions/push-migration.spock` models the mix of protocols and is retired with it. `remote-sessions.spock` and `relay/remote-access.spock` keep only protocol 3's paths.
 - Tests: the protocol 2 cases in `session-sync`, `push-delivery`, `release-p` and `axod-relay` either become protocol 3 cases or go. One test pins the refusal of `hello 2`.
 
 ### Cost baseline
