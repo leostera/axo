@@ -254,6 +254,9 @@ async function resolveSelfRef(
   ctx: FleetSupervisionContext,
   args: Record<string, unknown>,
 ): Promise<{ ok: true; ref: AgentRef } | { ok: false; code: SupervisionErrorCode; message: string }> {
+  if (args.sessionId !== undefined && (typeof args.sessionId !== "string" || !args.sessionId.trim())) {
+    return { ok: false, code: "unsupported", message: "sessionId must be a non-empty string." };
+  }
   const rawSession = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : undefined;
   if (rawSession) {
     if (ctx.decodeFleetId(rawSession)) return resolveAgentRef(ctx, rawSession, "sessionId");
@@ -465,6 +468,9 @@ export async function handleFleetSupervisionToolCall(
       }
       if (mine && hasSup && hasWorker) {
         return errResult("unsupported", "mine cannot be combined with both supervisor and worker.");
+      }
+      if (mine && (hasSup || hasWorker) && args.role !== undefined) {
+        return errResult("unsupported", "role cannot be combined with supervisor/worker; omit role when naming the pair.");
       }
 
       let supervisor: AgentRef | undefined;

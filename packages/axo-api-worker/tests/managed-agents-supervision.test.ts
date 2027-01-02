@@ -1093,6 +1093,12 @@ test("self-scoped supervision, filtering, pagination, get enrichment, cancel/del
   const noIdentityCancel = await callTool(h, owner.headers, "agents_cancel", {});
   assert.equal(noIdentityCancel.isError, true);
   assert.equal((noIdentityCancel.data.error as { code: string }).code, "unsupported");
+  const badSessionCancel = await callTool(h, owner.headers, "agents_cancel", {
+    mine: true,
+    sessionId: 123 as unknown as string,
+  });
+  assert.equal(badSessionCancel.isError, true);
+  assert.equal((badSessionCancel.data.error as { code: string }).code, "unsupported");
 
   // 6. agents_unsupervise by worker alone removes every link for that worker without listing.
   const removedByWorker = await callTool(h, owner.headers, "agents_unsupervise", { worker: workerId });
@@ -1113,6 +1119,25 @@ test("self-scoped supervision, filtering, pagination, get enrichment, cancel/del
   })).data);
   assert.equal(removedMine.removed, true);
   assert.deepEqual(removedMine.supervisionIds, [recreated.supervision.id]);
+
+  // supervisionId + mine only removes the link when the caller is actually involved.
+  const foreignRemove = AgentsUnsuperviseOutputSchema.parse((await callTool(h, owner.headers, "agents_unsupervise", {
+    supervisionId: supId3,
+    mine: true,
+    role: "both",
+    sessionId: workerTx.sessionId,
+  })).data);
+  assert.equal(foreignRemove.removed, false);
+  const stillThere = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", { worker: worker2Id })).data);
+  assert.deepEqual(stillThere.supervisions.map((s) => s.id), [supId3]);
+  const conflictingRole = await callTool(h, owner.headers, "agents_unsupervise", {
+    mine: true,
+    role: "both",
+    supervisor: supervisorId,
+    sessionId: workerTx.sessionId,
+  });
+  assert.equal(conflictingRole.isError, true);
+  assert.equal((conflictingRole.data.error as { code: string }).code, "unsupported");
 
   // 7. agents_delete can archive the calling agent by sessionId, and cleans up its supervisions.
   const selfDelete = await callTool(h, owner.headers, "agents_delete", {

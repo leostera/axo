@@ -1142,8 +1142,25 @@ async function handleFleetAgentsList(
       ctx,
     );
     const payload = extractHostToolPayload(outcome);
-    if (!payload || payload.isError || !isRecord(payload.data) || !isRecord(payload.data.agent)) {
-      return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+    if (!payload) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("agentUnavailable", `Machine "${target.name}" is unreachable.`, "safe"),
+      );
+    }
+    if (payload.isError) {
+      const err = isRecord(payload.data) && isRecord(payload.data.error) ? payload.data.error : null;
+      if (err && err.code === "unknownAgent") {
+        return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+      }
+      const code = err && typeof err.code === "string" ? err.code : "internal";
+      const message = err && typeof err.message === "string" ? err.message : "Could not read the agent.";
+      const retry = err && (err.retry === "safe" || err.retry === "unknown" || err.retry === "never")
+        ? err.retry : "unknown";
+      return jsonRpcResult(rpcId, managedAgentsErrorResult(code, message, retry));
+    }
+    if (!isRecord(payload.data) || !isRecord(payload.data.agent)) {
+      return jsonRpcResult(rpcId, managedAgentsErrorResult("internal", "Malformed agent response.", "unknown"));
     }
     const agent = payload.data.agent;
     if (args.status !== undefined) {
@@ -1540,6 +1557,9 @@ async function resolveSelfTarget(
   access: AgentAccessLevel,
   ctx: ExecutionContext,
 ): Promise<AgentTargetResolution> {
+  if (args.sessionId !== undefined && (typeof args.sessionId !== "string" || !args.sessionId.trim())) {
+    return { ok: false, code: "unsupported", message: "sessionId must be a non-empty string." };
+  }
   const rawSession = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
   if (rawSession) {
     const decoded = decodeFleetId(rawSession);
@@ -1736,15 +1756,16 @@ async function handleFleetTargetedAgentTool(
 
   if (toolName === "agents_get") {
     const manager = exports.AxoAccountManager?.getByName(accountId);
-    let wireSupervisions: Array<Record<string, unknown>> = [];
     if (manager?.supervisionsList) {
       try {
         const sups = await manager.supervisionsList({ involving: ref });
-        wireSupervisions = sups.map((sup) => formatWireSupervision(supervisionCtx, sup) as unknown as Record<string, unknown>);
+        const wireSupervisions = sups.map(
+          (sup) => formatWireSupervision(supervisionCtx, sup) as unknown as Record<string, unknown>,
+        );
+        response = await enrichAgentGetResponse(response, wireSupervisions);
       } catch {
-        wireSupervisions = [];
+        // Keep the agent state readable without claiming it has no supervision links.
       }
-      response = await enrichAgentGetResponse(response, wireSupervisions);
     }
   }
 

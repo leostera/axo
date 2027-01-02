@@ -251,6 +251,15 @@ export class SupervisionStore {
         ) {
           return { removed: false, supervisionIds: [], removedCount: 0 };
         }
+        if (input.involving) {
+          const isSupervisor = row.supervisor_host_id === input.involving.hostId
+            && row.supervisor_session_id === input.involving.sessionId;
+          const isWorker = row.worker_host_id === input.involving.hostId
+            && row.worker_session_id === input.involving.sessionId;
+          if (!isSupervisor && !isWorker) {
+            return { removed: false, supervisionIds: [], removedCount: 0 };
+          }
+        }
         this.sql.exec("DELETE FROM agent_supervisions WHERE id = ?", row.id);
         return { removed: true, supervisionId: row.id, supervisionIds: [row.id], removedCount: 1 };
       }

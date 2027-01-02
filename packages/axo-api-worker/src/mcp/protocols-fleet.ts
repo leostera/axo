@@ -255,6 +255,44 @@ export async function handleFleetProtocolToolCall(
 
 // ─── Timers routing ─────────────────────────────────────────────────────────
 
+/** Resolves a bare session UUID to its host name by asking online hosts for that agent. */
+async function resolveSessionHostName(
+  ctx: FleetProtocolContext,
+  sessionId: string,
+): Promise<string | null> {
+  if (ctx.callerAgent?.sessionId === sessionId) {
+    return ctx.hosts.find((host) => host.hostId === ctx.callerAgent!.hostId)?.name ?? null;
+  }
+  const matches: string[] = [];
+  await Promise.all(
+    ctx.hosts
+      .filter((host) => host.online)
+      .map(async (host) => {
+        const outcome = await ctx.callHost(
+          host.hostId,
+          {
+            jsonrpc: "2.0",
+            id: "timers-self",
+            method: "tools/call",
+            params: { name: "agents_get", arguments: { agentId: sessionId } },
+          },
+          DEFAULT_DEADLINE_MS,
+        );
+        const extracted = extractHostToolPayload(outcome);
+        if (
+          extracted &&
+          !extracted.isError &&
+          isRecord(extracted.data) &&
+          isRecord(extracted.data.agent) &&
+          extracted.data.agent.id === sessionId
+        ) {
+          matches.push(host.name);
+        }
+      }),
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
 async function handleTimersTool(
   ctx: FleetProtocolContext,
   rpcId: string | number | null,
@@ -284,6 +322,12 @@ async function handleTimersTool(
       if (!selfSession) {
         return protocolError("invalid_argument", 'target "self"/mine requires a known caller identity or sessionId.');
       }
+      if (!selfHost) {
+        selfHost = (await resolveSessionHostName(ctx, selfSession)) ?? undefined;
+        if (!selfHost && hostRef === undefined) {
+          return protocolError("invalid_argument", "Could not resolve the calling session's host; pass host explicitly.");
+        }
+      }
       targetValue = selfSession;
       if (selfHost && hostRef === undefined) hostRef = selfHost;
     }
@@ -309,7 +353,8 @@ async function handleTimersTool(
 
     const hostArgs: Record<string, unknown> = { ...rest };
     if (forwardedTarget !== undefined) hostArgs.target = forwardedTarget;
-    // Gather enough rows from each host for fleet-wide cursor pagination.
+    // Host timers are capped at 128 active entries, so 200 covers one host; pagination
+    // cursors are applied fleet-wide after merging hosts.
     hostArgs.limit = 200;
     delete hostArgs.cursor;
 
