@@ -1,0 +1,221 @@
+# Axo Linux host packages and installer
+
+This directory owns the Linux host distribution surface:
+
+- `build_packages.py` builds a `.deb` and/or `.rpm` from one validated runtime
+  archive (`axo`, `axod`, `axo-askpass`, `AxoPi/`). It never publishes, signs,
+  installs or activates anything.
+- `install.sh` is the self-contained one-line installer, also used for
+  `--pair`, `--unpair`, `--uninstall` and `--version`.
+- `*_test.py` are offline boundary and installer tests.
+
+## One-line installer
+
+Proposed public route (coordinator wiring): serve this file at
+`https://axo.leostera.dev/install/linux` with `text/x-shellscript`.
+
+```sh
+curl -fsSL https://axo.leostera.dev/install/linux | sh
+curl -fsSL https://axo.leostera.dev/install/linux | sh -s -- --pair ABCD-EFGH
+curl -fsSL https://axo.leostera.dev/install/linux | sh -s -- --unpair
+curl -fsSL https://axo.leostera.dev/install/linux | sh -s -- --uninstall
+curl -fsSL https://axo.leostera.dev/install/linux | sh -s -- --version
+```
+
+The script reads the same `/cdn/latest.json` as the Mac installer, detects
+`x86_64`/`aarch64`, selects the target's immutable archive, checks the exact
+size and SHA-256 from `integrity[target]`, validates the filename against
+`version`/`commit`, and only then validates and extracts the archive. It never
+extracts unverified bytes. `AXO_ORIGIN` overrides the default
+`https://axo.leostera.dev` for tests or a private mirror; `AXO_PAIRING_CODE` is
+accepted for site-injected `?code=` links (the script does not read query
+strings itself). A truncated download runs nothing because all logic sits in
+functions and `main` is called last.
+
+Options:
+
+| Option | Behavior |
+| --- | --- |
+| `--pair CODE` | Install/upgrade if needed, then redeem the pairing code with the running daemon. |
+| `--unpair` | Forget the saved pairing with `axo relay unlink`; Sessions and `~/.axo` stay. |
+| `--uninstall` | Stop/remove installer-managed programs and unit; preserve `~/.axo`. |
+| `--version` | Print the installed CLI version and installer runtime identity. |
+| `--user` | Force per-user mode (default for non-root). |
+| `--system` | Install under `/opt/axo` + `/usr/local/bin` + `/usr/lib/systemd/user`; run as root; never starts a daemon. |
+| `--prefix DIR` | Per-user prefix (default `~/.local`; absolute path; useful for tests). |
+| `--no-start` | Install files/unit without calling `systemctl`; useful for images and tests. |
+
+### Per-user layout (default)
+
+```text
+~/.local/lib/axo/<version>.0-<axodBuild>-<commit12>/   immutable runtime files
+~/.local/lib/axo/current -> <version>                  atomic symlink
+~/.local/bin/axo -> ~/.local/lib/axo/current/axo
+~/.config/systemd/user/axod.service                    managed unit
+~/.axo/                                                preserved user state
+```
+
+The installer stops a managed unit before switching `current`, writes the
+unit atomically, runs `systemctl --user daemon-reload`, `enable`, `restart`,
+and waits for `daemon status` readiness. If start/readiness fails it restores
+the previous `current` and unit and restarts the old service. When no systemd
+user manager is available it installs the files/unit and prints the enable
+commands instead of claiming the daemon is running.
+
+An existing manual Axo install (`~/.local/bin/axo` pointing into
+`~/.local/lib/axo-linux-runtimes/` and a unit mentioning that path) is
+migrated: the old unit is backed up to `axod.service.pre-installer`, the old
+CLI target is recorded, and `--uninstall` restores both while leaving the old
+runtime directory and `~/.axo` untouched. Foreign files, symlinks or units are
+refused rather than overwritten.
+
+The pairing code is normalized/validated as `XXXX-YYYY` Crockford uppercase
+(no ambiguous `I`, `L`, `O`, `U`) and passed only to `axo relay link`; it is
+not written to disk or echoed. `--unpair` uses `axo --yes relay unlink`.
+
+### System layout (`--system`)
+
+```text
+/opt/axo/runtimes/<version>.0-<axodBuild>-<commit12>/
+/opt/axo/current
+/usr/local/bin/axo -> /opt/axo/current/axo
+/usr/lib/systemd/user/axod.service
+```
+
+No user state or daemon is created as root. Each login user runs
+`systemctl --user daemon-reload && systemctl --user enable --now axod.service`.
+A `~/.config/systemd/user/axod.service` still overrides the shared unit.
+
+## Packages
+
+Both packages are built from the same runtime archive and source commit, with
+matching `release.json` metadata and binary SHA-256s. Installation has no
+maintainer scripts and never starts/stops services, writes pairing, or touches
+`~/.axo`. Upgrades are: stop the daemon, install the new package, start it.
+
+| | Debian/Ubuntu `.deb` | Fedora/RHEL `.rpm` |
+| --- | --- | --- |
+| Filename (release) | `axo_<upstream>-<build>_<deb_arch>.deb` | `axo-<upstream>-<build>.<rpm_arch>.rpm` |
+| Filename (candidate) | `axo_<upstream>-<build>_<deb_arch>.candidate.deb` | `axo-<upstream>-<build>.<rpm_arch>.candidate.rpm` |
+| Runtime path | `/usr/lib/axo` (Debian private program dir) | `/usr/libexec/axo` (Fedora private executable dir) |
+| PATH | `/usr/bin/axo`, `/usr/bin/axod` symlinks | `/usr/bin/axo`, `/usr/bin/axod` symlinks |
+| User unit | `/usr/lib/systemd/user/axod.service` | `/usr/lib/systemd/user/axod.service` |
+| Docs/provenance | `/usr/share/doc/axo/{README.Debian,release.json}` | `/usr/share/doc/axo/{README.md,release.json}` |
+
+Example version `0.133.0-145`:
+
+```sh
+sudo apt install ./axo_0.133.0-145_amd64.deb
+# or
+sudo dnf install ./axo-0.133.0-145.x86_64.rpm
+systemctl --user daemon-reload
+systemctl --user enable --now axod.service
+```
+
+Debian ABI dependencies come from `dpkg-shlibdeps` plus `ca-certificates`.
+RPM dependencies are generated by `rpmbuild`'s ELF requires generator plus
+`ca-certificates`. The RPM disables `debug_package` and `__os_install_post` so
+the exact release binaries are packaged without stripping or debuginfo
+rewriting. Package removal (`apt remove axo` / `dnf remove axo`) deletes only
+packaged files; `~/.axo` and any legacy `~/.local` install remain.
+
+### Build
+
+```sh
+./linux/build_runtime.sh
+python3 linux/packaging/build_packages.py \
+  --source . --runtime dist/axo-linux.tar.gz --cli target/release/axo \
+  --output /absolute/path/to/artifacts --format all
+```
+
+Local development must add `--candidate`; the filename and `release.json`
+provenance remain explicitly non-release-eligible. Release mode requires clean
+primary `main` matching freshly fetched `origin/main` and the existing
+transcript-retention/reopen ancestors and disabled automatic eviction guard
+from `linux/build_deb.py`. The builder verifies `axod --version` and
+`axo --version` against `config.json`, validates the runtime archive through
+the same allowlist as `linux/build_deb.py`, and writes `.sha256` and `.json`
+provenance next to each package.
+
+- `.deb` requires Linux `x86_64`/`aarch64` native builder with `dpkg-deb` and
+  `dpkg-shlibdeps`.
+- `.rpm` requires `rpmbuild` (Fedora: `dnf install rpm-build`). On Debian/Ubuntu
+  build the `.rpm` inside a Fedora container or on a Fedora builder using the
+  same runtime archive and source commit; the output bytes are independent of
+  where `rpmbuild` runs.
+- `linux/build_deb.py` remains the guarded candidate `.deb` builder used by
+  existing CI until the coordinator switches CI to `build_packages.py`.
+
+### Signing and repository hook (human approval required)
+
+Packages are unsigned direct-download artifacts, just like the Linux tarball.
+No signing key or repository credential is used here.
+
+- To sign packages, the release job can run `dpkg-sig`/`debsigs` for `.deb`
+  and `rpmsign --addsign` for `.rpm` with an approved key, and publish the
+  detached signatures/keys. This needs human approval for the key and signing
+  environment; stop before adding it.
+- To publish an APT repository, generate `Packages`/`Release` and a signed
+  `InRelease` (or detached `Release.gpg`) with an approved repository key and
+  credentials. To publish a DNF repository, generate `repodata` and publish
+  the GPG key with approval. Neither repository nor credentials exist yet.
+- The immutable tarball remains the only artifact in `latest.json`; the
+  installer therefore works without package publication. Publishing `.deb`/
+  `.rpm` through `/cdn` would need a manifest/schema extension and coordinator
+  wiring (see `sites/axo.leostera.dev/src/releases.ts` and
+  `tools/release/publish_host.sh`).
+
+### CI and site wiring needed (coordinator)
+
+1. Build both packages on the Linux x86_64 runner with `rpm-build` available
+   (`apt-get install rpm` or a Fedora step/container), using the release commit
+   and canonical runtime archive; upload `.deb`, `.rpm`, `.sha256`, `.json` as
+   release/CI artifacts. Do not publish from CI without the approval gates above.
+2. Serve `linux/packaging/install.sh` at `/install/linux` (or chosen public
+   route) with `Content-Type: text/x-shellscript; charset=utf-8`,
+   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`; optionally
+   inject `AXO_PAIRING_CODE` for `?code=` links. No `install.ts` edit was made.
+3. Add package links to `/api/downloads` / the downloads page if desired.
+4. Replace the existing `.deb` candidate step in `.github/scripts/package-target.sh`
+   with `build_packages.py` when ready; the old builder stays compatible.
+
+## Validation and tests
+
+```sh
+sh -n linux/packaging/install.sh
+python3 -m unittest linux/packaging/build_packages_test.py
+python3 -m unittest linux/packaging/install_test.py
+python3 linux/packaging/check.sh
+```
+
+Installer tests start a loopback HTTP server, serve synthetic immutable
+archives/manifests, use a fake `systemctl` and fake `axo`/`axod` binaries, and
+cover SHA/size/archive rejection, conflicts, legacy migration/restore,
+service activation, upgrade, pair/unpair, version and uninstall without
+touching real user state. Real package smoke uses `linux/deb_smoke.py` for
+Debian and a Fedora container with `dnf`/`rpm` for RPM; see the validation
+notes in the task/RFD. Unit tests skip installer execution on non-Linux hosts.
+
+## Trade-offs and limits
+
+- `.deb` keeps `/usr/lib/axo` to match existing RFD0090/CI; `.rpm` uses Fedora's
+  `/usr/libexec/axo`. Both keep helpers beside the daemon because axod resolves
+  `AxoPi/` and `axo-askpass` relative to itself.
+- No maintainer scripts means package installation cannot restart every user's
+  daemon (root cannot safely guess user session/bus/home) and cannot enable a
+  user unit for users who are not logged in. The trade-off is no root code
+  execution and predictable ownership; upgrades require the documented stop /
+  install / start sequence. The one-line installer does restart the invoking
+  user's managed unit because it runs as that user.
+- Versioned runtimes are kept across upgrades (matching Cinex's versioned
+  `~/.local/lib/<app>/<version>` convention) so rollback is simple; uninstall
+  removes the whole `~/.local/lib/axo` tree. No automatic pruning.
+- The installer verifies release bytes before running `--version`; if the
+  release needs a newer glibc than the host, it fails before replacing an
+  existing working install.
+- No system daemon as root: agents and `~/.axo` credentials belong to the
+  login user. Headless machines still need a user systemd manager or manual
+  daemon start (`axod --server-dir ~/.axo/server --socket ~/.axo/server/axod.sock --host-credentials files`).
+- No automatic updater, rollback promise for package managers, native
+  terminal, APT/DNF repo, or package signing; no secrets are embedded in
+  packages or the installer.
