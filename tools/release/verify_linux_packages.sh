@@ -85,7 +85,16 @@ if data[:4] != b"\xed\xab\xee\xdb":
 PY
   command -v rpm2cpio >/dev/null 2>&1 || die "rpm2cpio is required to verify the RPM payload"
   command -v cpio >/dev/null 2>&1 || die "cpio is required to verify the RPM payload"
-  meta=$(rpm2cpio "$rpm" | cpio -i --to-stdout --quiet ./usr/share/doc/axo/release.json 2>/dev/null) || die "could not read RPM release provenance"
+  # Stage the decompressed payload in a file instead of a pipe: a pipe consumer
+  # that exits after extracting the one file we need can close early and kill
+  # rpm2cpio with SIGPIPE, which pipefail would surface as a verification failure
+  # even though the extracted provenance is complete.
+  payload=$(mktemp "${TMPDIR:-/tmp}/axo-rpm-payload.XXXXXX") || die "could not create temporary file for RPM payload"
+  trap 'rm -f "$payload"' EXIT
+  rpm2cpio "$rpm" > "$payload" || die "could not read RPM release provenance"
+  meta=$(cpio -i --to-stdout --quiet ./usr/share/doc/axo/release.json < "$payload" 2>/dev/null) || die "could not read RPM release provenance"
+  rm -f "$payload"
+  trap - EXIT
   python3 - "$expected_version" "$expected_build" "$expected_commit" "$rpm_arch" "$meta" <<'PY'
 import json, sys
 version, build, commit, arch, meta_json = sys.argv[1:]
