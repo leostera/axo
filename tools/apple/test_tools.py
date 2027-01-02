@@ -1,5 +1,7 @@
 import argparse
 import json
+import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -21,6 +23,14 @@ class ToolBoundaries(unittest.TestCase):
         names = [name for name, _ in release_gates.gate_commands()]
         for required in ("rust-workspace", "apple-swiftpm", "js-packages", "spock-specs", "mac-app-build"):
             self.assertIn(required, names)
+
+    def test_rust_gates_run_the_same_commands_in_the_same_order_as_ci(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        job = re.search(r"^  gates-rust-linux:\n(.*?)(?=^  \S)", workflow, re.M | re.S).group(1)
+        ci = [shlex.split(run) for run in re.findall(r"^\s+run: ((?:cargo|node) .+)$", job, re.M)]
+        gates = [command for name, command in release_gates.gate_commands() if name.startswith("rust-")]
+        self.assertEqual(len(ci), 6)
+        self.assertEqual(gates, ci)
 
     def test_permission_owner_metadata_does_not_turn_a_denial_into_a_grant(self):
         helper = Path("/Applications/Axo.app/Contents/Helpers/axod")

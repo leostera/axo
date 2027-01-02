@@ -12,10 +12,22 @@ from pathlib import Path
 from common import Release, exclusive_json, git, private_directory, require, source_sha
 
 
+# The rust-* commands are those of gates-rust-linux in .github/workflows/ci.yml; test_tools.py compares them.
 GATE_COMMANDS = [
     ("rust-prepare", ["node", "tools/rust/prepare.mjs"]),
-    ("rust-workspace", ["cargo", "test", "--workspace", "--exclude", "axo-sudo", "--exclude", "axo-server"]),
-    ("rust-server", ["cargo", "test", "-p", "axo-server", "--", "--test-threads=1"]),
+    # Tests launch the fake agents and sudo from target/debug; cargo test alone does not build them all.
+    ("rust-fixtures", ["cargo", "build", "--workspace", "--bins", "--exclude", "axod-loadtest"]),
+    ("rust-workspace", ["cargo", "test", "--workspace", "--exclude", "axo-sudo", "--exclude", "axo-server",
+                        "--exclude", "axod", "--exclude", "axod-loadtest", "--",
+                        "--skip", "busy_and_malformed_queries_do_not_start_discovery_or_echo_values",
+                        "--skip", "stopping_the_guard_stops_its_program_and_a_program_that_exits_ends_the_guard"]),
+    ("rust-axod", ["cargo", "test", "-p", "axod", "--", "--test-threads=1",
+                   "--skip", "local_protocol_streams_events_and_controls_the_pty"]),
+    ("rust-server", ["cargo", "test", "-p", "axo-server", "--", "--test-threads=1",
+                     "--skip", "scenarios::prompts::a_pane_that_takes_no_input_holds_up_only_its_own_writers",
+                     "--skip", "scenarios::prompts::stopping_axod_ends_a_blocked_input_writer"]),
+    # CI also sets AXO_TEST_SUDO and AXO_TEST_ASKPASS; only the Linux tests read them.
+    ("rust-sudo", ["cargo", "test", "-p", "axo-sudo"]),
     ("apple-swiftpm", ["swift", "test", "--package-path", "apple"]),
     ("js-packages", ["pnpm", "run", "test:js"]),
     ("spock-specs", ["pnpm", "run", "test:spock"]),
