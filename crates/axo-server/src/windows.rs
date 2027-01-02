@@ -1643,6 +1643,38 @@ mod tests {
     }
 
     #[test]
+    fn pi_messages_after_a_daemon_restart_do_not_overwrite_earlier_ones() {
+        let backend = Arc::new(backend());
+        let id = SessionId::new_v4().unwrap();
+        axo_store::coding::insert_session_for_agent(
+            &backend.database.lock().unwrap(),
+            id,
+            &std::env::temp_dir(),
+            "Pi",
+            None,
+            AgentKind::Pi,
+        )
+        .unwrap();
+        for text in ["before restart", "after restart"] {
+            // A restarted daemon has fresh runtime state, seeded as `connect_pi` does.
+            let session = LiveSession::default();
+            session.runtime.lock().unwrap().last_message_timestamp_ms =
+                axo_store::coding::last_message_timestamp(&backend.database.lock().unwrap(), id)
+                    .unwrap();
+            backend.on_pi_event(
+                id,
+                &session,
+                0,
+                json!({"type":"message_end","message":{"role":"assistant","content":text}}),
+            );
+        }
+        let messages =
+            axo_store::coding::messages(&backend.database.lock().unwrap(), id, 0).unwrap();
+        let texts: Vec<_> = messages.iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["before restart", "after restart"]);
+    }
+
+    #[test]
     fn reply_stamps_are_distinct_even_when_the_clock_has_not_advanced() {
         let mut runtime = Runtime::default();
         let first = runtime.next_message_timestamp();

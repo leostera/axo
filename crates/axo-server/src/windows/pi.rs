@@ -371,13 +371,16 @@ impl Backend {
                 if role == "user" || role == "assistant" {
                     let text = pi_message_text(message);
                     if !text.is_empty() {
-                        let item = format!("pi-{}", runtime.sequence);
+                        // Event sequences restart with the daemon, and a repeated item ID
+                        // overwrites the saved message. Timestamps only move forward, because
+                        // connecting seeds them from the last saved message.
+                        let started_at_ms = runtime.next_message_timestamp();
+                        let item = format!("pi-{started_at_ms}");
                         let command = if role == "user" {
                             runtime.pending_user_commands.front().cloned().flatten()
                         } else {
                             None
                         };
-                        let started_at_ms = runtime.message_timestamp(&item);
                         saved = Some((
                             item,
                             role.to_owned(),
