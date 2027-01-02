@@ -27,7 +27,6 @@ After extraction, `./axo --socket /absolute/path/to/axod.sock daemon status` che
 
 ### Linux packages and one-line installer
 
-<<<<<<< HEAD
 `linux/packaging/` builds `.deb` (Debian/Ubuntu) and `.rpm` (Fedora/RHEL) from
 the same runtime archive, plus the self-contained `install.sh` one-line installer
 with `--pair CODE`, `--unpair`, `--uninstall`, `--version`, per-user or
@@ -37,11 +36,6 @@ automatic activation, user-state cleanup, repository or signing keys. Stop an
 existing daemon before updating a package; manual user units and `~/.local/bin`
 overrides are retained. The installer manages and migrates its own per-user
 files and unit; `~/.axo` state and pairings are preserved.
-=======
-The headless installer is a `.deb` with the CLI, daemon, helpers and a systemd **user** unit. It has no maintainer scripts, automatic activation, root daemon, user-state cleanup, APT repository, or shared `latest.json` writer. Stop an existing daemon before updating; manual user units and `~/.local/bin` overrides are retained. The package records its ABI dependencies from `dpkg-shlibdeps`; do not advertise support for distributions older than those dependencies allow.
-
-After integration, from clean primary main matching freshly fetched origin/main:
->>>>>>> ef74bfca (docs: audit nested documentation surfaces against current main)
 
 ```sh
 ./linux/build_runtime.sh
@@ -49,7 +43,6 @@ python3 linux/packaging/build_packages.py --source . --runtime dist/axo-linux.ta
   --cli target/release/axo --output /absolute/path/to/artifacts --format all
 ```
 
-<<<<<<< HEAD
 Local development must add `--candidate`; filenames and JSON provenance remain
 explicitly non-release-eligible. Release mode requires clean primary main matching
 freshly fetched origin/main, the transcript-retention/reopen ancestors and automatic
@@ -57,9 +50,6 @@ transcript eviction disabled. See [linux/packaging/README.md](packaging/README.m
 for layouts, trade-offs, tests, signing/repository hooks and the coordinator's CI/site
 wiring. The previous `.deb`-only candidate path (`linux/build_deb.py`) remains in place
 for existing CI compatibility.
-=======
-Local development must add `--candidate`; the filename and JSON provenance then remain explicitly non-release-eligible. Both modes require the transcript-retention and reopen-regression ancestors and automatic transcript eviction disabled. The output includes package SHA256, binary hashes, source and native build environment. The coordinator alone sequences publication and chooses the immutable platform path.
->>>>>>> ef74bfca (docs: audit nested documentation surfaces against current main)
 
 ```sh
 python3 -m unittest linux/build_deb_test.py
@@ -69,16 +59,12 @@ python3 linux/deb_smoke.py /absolute/path/to/installer.deb \
   --pi-fixture crates/axod/testdata/pi-fixture.sh --output /tmp/axo-deb-smoke.json
 ```
 
-<<<<<<< HEAD
 Debian smoke requires `fakeroot`, `dpkg`, `dpkg-deb` and Python, and only changes a
 temporary package database/sysroot. It executes the installed native binaries on the
 host ABI with private HOME/state, tests reinstall and upgrade from the older real
 runtime, and preserves Session/pane IDs, identity, settings and a user-state sentinel.
 See [RFD0090](../docs/rfds/RFD0090-linux-native-debian-installer.md) and
 [RFD0107](../docs/rfds/RFD0107-linux-host-packages-and-installer.md).
-=======
-Smoke requires `fakeroot`, `dpkg`, `dpkg-deb` and Python, and only changes a temporary package database/sysroot. It executes the installed native binaries on the host ABI with private HOME/state, tests reinstall and upgrade from the older real runtime, and preserves Session/pane IDs, identity, settings and a user-state sentinel. Empty-sysroot dependency records are omitted with `--force-depends`; this is not full dependency-resolution or VM/systemd-activation acceptance. No live service, account, credentials, unlock/reboot or host package installation is performed. See [RFD0090](../docs/rfds/RFD0090-linux-native-debian-installer.md).
->>>>>>> ef74bfca (docs: audit nested documentation surfaces against current main)
 
 ### Local inference
 
