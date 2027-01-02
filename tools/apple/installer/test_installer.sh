@@ -131,7 +131,7 @@ mkdir -p "$ROOT1" "$HOME1/.axo/sessions" "$HOME1/Library/Preferences"
 printf 'session-sentinel\n' > "$HOME1/.axo/sessions/keep.jsonl"
 printf 'prefs-sentinel\n' > "$HOME1/Library/Preferences/dev.leostera.axo.plist"
 AXO_INSTALL_ROOT="$ROOT1" /bin/bash "$SCRIPTS/preinstall" "$PKG" "$ROOT1" "$ROOT1"
-for pass in 1 2; do
+for _ in 1 2; do
   AXO_INSTALL_ROOT="$ROOT1" AXO_INSTALL_SKIP_LAUNCH=1 /bin/bash "$SCRIPTS/postinstall" "$PKG" "$ROOT1" "$ROOT1"
 done
 [ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axo")" = "/Applications/Axo.app/Contents/Helpers/axo" ] || fail "wrong axo link"
@@ -207,6 +207,20 @@ if AXO_INSTALL_ROOT="$ROOT4" /bin/bash "$SCRIPTS/preinstall" "$PKG" "$ROOT4" "$R
 fi
 [ -d "$ROOT4/Applications/Axo.app" ] || fail "downgrade refusal removed the existing app"
 ok "preinstall refuses a newer installed build"
+
+# Installing to a non-boot target volume keeps links relative to that volume.
+ROOT5="$WORK/root5"
+HOME5="$WORK/home5"
+mkdir -p "$ROOT5" "$HOME5"
+/bin/cp -R "$PAYLOAD/." "$ROOT5/"
+AXO_INSTALL_SKIP_LAUNCH=1 /bin/bash "$SCRIPTS/postinstall" "$PKG" / "$ROOT5" >/dev/null
+[ "$(/usr/bin/readlink "$ROOT5/usr/local/bin/axo")" = "../../Applications/Axo.app/Contents/Helpers/axo" ] || fail "non-boot volume link was not relative"
+[ "$(/usr/bin/readlink "$ROOT5/usr/local/bin/axo-uninstall")" = "../share/axo/uninstall.sh" ] || fail "non-boot uninstall link was not relative"
+AXO_INSTALL_ROOT="$ROOT5" AXO_UNINSTALL_HOME="$HOME5" AXO_UNINSTALL_SKIP_LAUNCHCTL=1 \
+  /bin/bash "$ROOT5/usr/local/share/axo/uninstall.sh" >/dev/null
+[ ! -L "$ROOT5/usr/local/bin/axo" ] || fail "non-boot volume axo link was not removed"
+[ ! -e "$ROOT5/Applications/Axo.app" ] || fail "non-boot volume app was not removed"
+ok "non-boot target volume links stay inside the volume"
 
 # DMG mounts read-only with the exact pkg and uninstall command.
 MOUNT="$WORK/mount"

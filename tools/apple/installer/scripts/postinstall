@@ -4,7 +4,17 @@
 set -euo pipefail
 umask 022
 
-ROOT="${AXO_INSTALL_ROOT:-${2:-/}}"
+SANDBOX=0
+if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
+  ROOT="$AXO_INSTALL_ROOT"
+  SANDBOX=1
+elif [ -n "${2:-}" ] && [ "${2%/}" != "/" ] && [ -n "${2%/}" ] && [ -d "${2%/}/Applications/Axo.app" ]; then
+  ROOT="${2%/}"
+elif [ -n "${3:-}" ] && [ "${3%/}" != "/" ] && [ -n "${3%/}" ] && [ -d "${3%/}/Applications/Axo.app" ]; then
+  ROOT="${3%/}"
+else
+  ROOT="/"
+fi
 [ -n "$ROOT" ] || ROOT=/
 if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
 ROOT_PREFIX=""
@@ -12,7 +22,15 @@ if [ "$ROOT" != "/" ]; then ROOT_PREFIX="$ROOT"; fi
 
 APP="$ROOT_PREFIX/Applications/Axo.app"
 BIN_DIR="$ROOT_PREFIX/usr/local/bin"
-UNINSTALL_TARGET="/usr/local/share/axo/uninstall.sh"
+UNINSTALL_FILE="$ROOT_PREFIX/usr/local/share/axo/uninstall.sh"
+if [ "$ROOT" = "/" ] || [ "$SANDBOX" -eq 1 ]; then
+  APP_LINK="/Applications/Axo.app"
+  UNINSTALL_TARGET="/usr/local/share/axo/uninstall.sh"
+else
+  # Relative links stay inside a non-boot target volume.
+  APP_LINK="../../Applications/Axo.app"
+  UNINSTALL_TARGET="../share/axo/uninstall.sh"
+fi
 
 log() { printf 'axo installer: %s\n' "$*" >&2; }
 warn() { printf 'axo installer: warning: %s\n' "$*" >&2; }
@@ -60,9 +78,9 @@ link_if_safe() {
   warn "could not create $dest; no existing path was replaced"
 }
 
-link_if_safe axo "/Applications/Axo.app/Contents/Helpers/axo"
-link_if_safe axod "/Applications/Axo.app/Contents/Helpers/axod"
-if [ -f "$ROOT_PREFIX$UNINSTALL_TARGET" ]; then
+link_if_safe axo "$APP_LINK/Contents/Helpers/axo"
+link_if_safe axod "$APP_LINK/Contents/Helpers/axod"
+if [ -f "$UNINSTALL_FILE" ]; then
   link_if_safe axo-uninstall "$UNINSTALL_TARGET"
 fi
 

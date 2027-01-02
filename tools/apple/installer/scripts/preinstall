@@ -2,7 +2,15 @@
 # Refuse to replace a different app or silently downgrade an installed Axo build.
 set -euo pipefail
 
-ROOT="${AXO_INSTALL_ROOT:-${2:-/}}"
+if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
+  ROOT="$AXO_INSTALL_ROOT"
+elif [ -n "${2:-}" ] && [ "${2%/}" != "/" ] && [ -n "${2%/}" ] && [ -d "${2%/}" ]; then
+  ROOT="${2%/}"
+elif [ -n "${3:-}" ] && [ "${3%/}" != "/" ] && [ -n "${3%/}" ] && [ -d "${3%/}" ]; then
+  ROOT="${3%/}"
+else
+  ROOT="/"
+fi
 [ -n "$ROOT" ] || ROOT=/
 if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
 ROOT_PREFIX=""
