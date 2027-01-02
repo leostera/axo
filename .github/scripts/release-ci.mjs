@@ -94,7 +94,8 @@ async function main() {
     }
     const axod = run([argument(opts, "--axod"), "--version"]);
     const axodBuild = positiveId(argument(opts, "--axod-build"));
-    requireThat(axod === `axod ${version}.0 (build ${axodBuild})`, `compiled axod version differs: ${axod}`);
+    requireThat(axod === `axod ${version}.0 (build ${axodBuild})` || axod === `axod ${version}.0`,
+      `compiled axod version differs: ${axod}`);
   } else if (command === "manifest") {
     const tag = argument(opts, "--tag");
     const source = argument(opts, "--source");

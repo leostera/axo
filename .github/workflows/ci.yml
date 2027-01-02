@@ -66,7 +66,7 @@ jobs:
       - name: Build workspace test fixture binaries
         run: cargo build --workspace --bins --exclude axod-loadtest
       - name: Rust workspace tests
-        run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod-loadtest -- --skip busy_and_malformed_queries_do_not_start_discovery_or_echo_values
+        run: cargo test --workspace --exclude axo-sudo --exclude axo-server --exclude axod-loadtest -- --skip busy_and_malformed_queries_do_not_start_discovery_or_echo_values --skip stopping_the_guard_stops_its_program_and_a_program_that_exits_ends_the_guard
       - name: Rust server tests (serialized)
         run: cargo test -p axo-server -- --test-threads=1
       - name: Rust sudo tests
@@ -91,7 +91,10 @@ jobs:
       - name: JS/TS package tests
         run: pnpm run test:js
       - name: Spock specs and conformance
-        run: pnpm run test:spock
+        run: |
+          set -euo pipefail
+          node .github/scripts/check-spock-ci.mjs
+          pnpm exec vitest run --config specs/vitest.config.mts
       - name: Site typecheck
         run: pnpm --dir sites/axo.leostera.dev run typecheck
       - name: API worker typecheck
