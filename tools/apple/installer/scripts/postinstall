@@ -4,10 +4,8 @@
 set -euo pipefail
 umask 022
 
-SANDBOX=0
 if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
   ROOT="$AXO_INSTALL_ROOT"
-  SANDBOX=1
 elif [ -n "${2:-}" ] && [ "${2%/}" != "/" ] && [ -n "${2%/}" ] && [ -d "${2%/}/Applications/Axo.app" ]; then
   ROOT="${2%/}"
 elif [ -n "${3:-}" ] && [ "${3%/}" != "/" ] && [ -n "${3%/}" ] && [ -d "${3%/}/Applications/Axo.app" ]; then
@@ -23,12 +21,12 @@ if [ "$ROOT" != "/" ]; then ROOT_PREFIX="$ROOT"; fi
 APP="$ROOT_PREFIX/Applications/Axo.app"
 BIN_DIR="$ROOT_PREFIX/usr/local/bin"
 UNINSTALL_FILE="$ROOT_PREFIX/usr/local/share/axo/uninstall.sh"
-if [ "$ROOT" = "/" ] || [ "$SANDBOX" -eq 1 ]; then
+if [ "$ROOT" = "/" ]; then
   APP_LINK="/Applications/Axo.app"
   UNINSTALL_TARGET="/usr/local/share/axo/uninstall.sh"
 else
-  # Relative links stay inside a non-boot target volume.
-  APP_LINK="../../Applications/Axo.app"
+  # Relative links resolve inside a non-boot target volume or sandbox root.
+  APP_LINK="../../../Applications/Axo.app"
   UNINSTALL_TARGET="../share/axo/uninstall.sh"
 fi
 

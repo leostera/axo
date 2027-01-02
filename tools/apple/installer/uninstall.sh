@@ -163,12 +163,12 @@ remove_link() {
 
 remove_link "$ROOT_PREFIX/usr/local/bin/axo" \
   "/Applications/Axo.app/Contents/Helpers/axo" \
-  "../../Applications/Axo.app/Contents/Helpers/axo" \
+  "../../../Applications/Axo.app/Contents/Helpers/axo" \
   "$HOME_DIR/Applications/Axo.app/Contents/Helpers/axo" \
   "$ROOT_PREFIX/Applications/Axo.app/Contents/Helpers/axo"
 remove_link "$ROOT_PREFIX/usr/local/bin/axod" \
   "/Applications/Axo.app/Contents/Helpers/axod" \
-  "../../Applications/Axo.app/Contents/Helpers/axod" \
+  "../../../Applications/Axo.app/Contents/Helpers/axod" \
   "$HOME_DIR/Applications/Axo.app/Contents/Helpers/axod" \
   "$ROOT_PREFIX/Applications/Axo.app/Contents/Helpers/axod"
 remove_link "$ROOT_PREFIX/usr/local/bin/axo-uninstall" \

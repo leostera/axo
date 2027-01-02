@@ -51,9 +51,11 @@ The `postinstall` script:
 1. Verifies the app and its bundled `axo`/`axod` helpers exist.
 2. Creates `/usr/local/bin/axo`, `/usr/local/bin/axod`, and
    `/usr/local/bin/axo-uninstall` symlinks to `/Applications/Axo.app/...` and
-   `/usr/local/share/axo/uninstall.sh`. It never replaces an existing regular
-   file, directory, dangling link, or different symlink; conflicts are reported
-   and left alone, matching `axo cli install` semantics.
+   `/usr/local/share/axo/uninstall.sh`. On a non-boot target volume (or sandbox
+   root) those links are relative so they stay inside that volume. It never
+   replaces an existing regular file, directory, dangling link, or different
+   symlink; conflicts are reported and left alone, matching `axo cli install`
+   semantics.
 3. Does **not** write launchd plists or start a root daemon. Axo registers
    `dev.leostera.axo.app` and `dev.leostera.axo.axod` through `SMAppService` when
    it opens, preserving launchd's `axod` signing identity and Background Task

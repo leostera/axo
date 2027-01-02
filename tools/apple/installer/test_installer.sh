@@ -134,9 +134,11 @@ AXO_INSTALL_ROOT="$ROOT1" /bin/bash "$SCRIPTS/preinstall" "$PKG" "$ROOT1" "$ROOT
 for _ in 1 2; do
   AXO_INSTALL_ROOT="$ROOT1" AXO_INSTALL_SKIP_LAUNCH=1 /bin/bash "$SCRIPTS/postinstall" "$PKG" "$ROOT1" "$ROOT1"
 done
-[ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axo")" = "/Applications/Axo.app/Contents/Helpers/axo" ] || fail "wrong axo link"
-[ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axod")" = "/Applications/Axo.app/Contents/Helpers/axod" ] || fail "wrong axod link"
-[ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axo-uninstall")" = "/usr/local/share/axo/uninstall.sh" ] || fail "wrong uninstall link"
+[ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axo")" = "../../../Applications/Axo.app/Contents/Helpers/axo" ] || fail "wrong axo link"
+[ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axod")" = "../../../Applications/Axo.app/Contents/Helpers/axod" ] || fail "wrong axod link"
+[ "$(/usr/bin/readlink "$ROOT1/usr/local/bin/axo-uninstall")" = "../share/axo/uninstall.sh" ] || fail "wrong uninstall link"
+[ -x "$ROOT1/usr/local/bin/axo" ] || fail "axo link does not resolve inside the sandbox root"
+[ -x "$ROOT1/usr/local/bin/axod" ] || fail "axod link does not resolve inside the sandbox root"
 [ -d "$ROOT1/Applications/Axo.app" ] || fail "app missing after postinstall"
 ok "postinstall is idempotent and creates safe links"
 
@@ -208,13 +210,24 @@ fi
 [ -d "$ROOT4/Applications/Axo.app" ] || fail "downgrade refusal removed the existing app"
 ok "preinstall refuses a newer installed build"
 
+# An existing app without an Info.plist is not assumed to be ours.
+ROOT6="$WORK/root6"
+HOME6="$WORK/home6"
+mkdir -p "$ROOT6/Applications/Axo.app" "$HOME6"
+if AXO_INSTALL_ROOT="$ROOT6" /bin/bash "$SCRIPTS/preinstall" "$PKG" "$ROOT6" "$ROOT6" >/dev/null 2>&1; then
+  fail "preinstall accepted an existing app with no Info.plist"
+fi
+ok "preinstall fails closed on an unidentified existing app"
+
 # Installing to a non-boot target volume keeps links relative to that volume.
 ROOT5="$WORK/root5"
 HOME5="$WORK/home5"
 mkdir -p "$ROOT5" "$HOME5"
 /bin/cp -R "$PAYLOAD/." "$ROOT5/"
+/bin/bash "$SCRIPTS/preinstall" "$PKG" / "$ROOT5"
 AXO_INSTALL_SKIP_LAUNCH=1 /bin/bash "$SCRIPTS/postinstall" "$PKG" / "$ROOT5" >/dev/null
-[ "$(/usr/bin/readlink "$ROOT5/usr/local/bin/axo")" = "../../Applications/Axo.app/Contents/Helpers/axo" ] || fail "non-boot volume link was not relative"
+[ "$(/usr/bin/readlink "$ROOT5/usr/local/bin/axo")" = "../../../Applications/Axo.app/Contents/Helpers/axo" ] || fail "non-boot volume link was not relative"
+[ -x "$ROOT5/usr/local/bin/axo" ] || fail "non-boot volume axo link does not resolve"
 [ "$(/usr/bin/readlink "$ROOT5/usr/local/bin/axo-uninstall")" = "../share/axo/uninstall.sh" ] || fail "non-boot uninstall link was not relative"
 AXO_INSTALL_ROOT="$ROOT5" AXO_UNINSTALL_HOME="$HOME5" AXO_UNINSTALL_SKIP_LAUNCHCTL=1 \
   /bin/bash "$ROOT5/usr/local/share/axo/uninstall.sh" >/dev/null

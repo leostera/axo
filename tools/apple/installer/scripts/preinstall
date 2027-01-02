@@ -2,42 +2,67 @@
 # Refuse to replace a different app or silently downgrade an installed Axo build.
 set -euo pipefail
 
-if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
-  ROOT="$AXO_INSTALL_ROOT"
-elif [ -n "${2:-}" ] && [ "${2%/}" != "/" ] && [ -n "${2%/}" ] && [ -d "${2%/}" ]; then
-  ROOT="${2%/}"
-elif [ -n "${3:-}" ] && [ "${3%/}" != "/" ] && [ -n "${3%/}" ] && [ -d "${3%/}" ]; then
-  ROOT="${3%/}"
-else
-  ROOT="/"
-fi
-[ -n "$ROOT" ] || ROOT=/
-if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
-ROOT_PREFIX=""
-if [ "$ROOT" != "/" ]; then ROOT_PREFIX="$ROOT"; fi
-
 DIR=$(cd "$(dirname "$0")" && pwd)
 if [ -f "$DIR/version.env" ]; then
   # shellcheck disable=SC1091
   . "$DIR/version.env"
 fi
 
-EXISTING="$ROOT_PREFIX/Applications/Axo.app"
-if [ -e "$EXISTING" ]; then
-  PLIST="$EXISTING/Contents/Info.plist"
-  if [ -f "$PLIST" ]; then
-    bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST" 2>/dev/null || true)
-    if [ -n "$bundle" ] && [ "$bundle" != "dev.leostera.axo" ]; then
-      echo "axo installer: /Applications/Axo.app belongs to $bundle, not Axo; move it aside first" >&2
+validate_existing() {
+  local existing=$1
+  if [ ! -e "$existing" ] && [ ! -L "$existing" ]; then
+    return 0
+  fi
+  local plist="$existing/Contents/Info.plist"
+  if [ ! -f "$plist" ]; then
+    echo "axo installer: $existing exists without a readable Info.plist; move it aside first" >&2
+    exit 1
+  fi
+  local bundle
+  bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)
+  if [ "$bundle" != "dev.leostera.axo" ]; then
+    echo "axo installer: $existing belongs to '${bundle:-unknown}', not Axo; move it aside first" >&2
+    exit 1
+  fi
+  local existing_build
+  existing_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist" 2>/dev/null || true)
+  local package_build="${AXO_PACKAGE_BUILD:-}"
+  if [[ "${existing_build:-}" =~ ^[0-9]+$ ]] && [[ "$package_build" =~ ^[0-9]+$ ]]; then
+    if (( existing_build > package_build )); then
+      echo "axo installer: installed Axo build $existing_build is newer than this package build $package_build; refusing to downgrade" >&2
       exit 1
     fi
-    existing_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST" 2>/dev/null || true)
-    package_build="${AXO_PACKAGE_BUILD:-}"
-    if [[ "${existing_build:-}" =~ ^[0-9]+$ ]] && [[ "$package_build" =~ ^[0-9]+$ ]]; then
-      if (( existing_build > package_build )); then
-        echo "axo installer: installed Axo build $existing_build is newer than this package build $package_build; refusing to downgrade" >&2
-        exit 1
-      fi
-    fi
   fi
+}
+
+if [ -n "${AXO_INSTALL_ROOT:-}" ]; then
+  ROOT="$AXO_INSTALL_ROOT"
+  [ -n "$ROOT" ] || ROOT=/
+  if [ "$ROOT" != "/" ]; then ROOT="${ROOT%/}"; fi
+  PREFIX=""
+  if [ "$ROOT" != "/" ]; then PREFIX="$ROOT"; fi
+  validate_existing "$PREFIX/Applications/Axo.app"
+  exit 0
 fi
+
+CANDIDATES=()
+for candidate in "${2:-}" "${3:-}"; do
+  [ -n "$candidate" ] || continue
+  normalized="${candidate%/}"
+  [ -n "$normalized" ] || normalized="/"
+  if [ "$normalized" != "/" ] && [ -d "$normalized" ]; then
+    duplicate=0
+    for seen in "${CANDIDATES[@]:-}"; do
+      if [ "$seen" = "$normalized" ]; then duplicate=1; break; fi
+    done
+    if [ "$duplicate" -eq 0 ]; then CANDIDATES+=("$normalized"); fi
+  fi
+done
+if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+  CANDIDATES=("/")
+fi
+for root in "${CANDIDATES[@]}"; do
+  prefix=""
+  if [ "$root" != "/" ]; then prefix="$root"; fi
+  validate_existing "$prefix/Applications/Axo.app"
+done
