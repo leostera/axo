@@ -875,3 +875,69 @@ test("cloud file uploads e2e: multimodal hydration, steering, deleted asset degr
   );
   assert.match(JSON.stringify(fallbackMessages), /Attachment omitted from inline provider payload/);
 });
+
+test("cloud host timers schedule, fire via the durable alarm, and support list/get/cancel through Fleet MCP", async t => {
+  const f = await fixture(t);
+  const fleet = async (name: string, args: Wire): Promise<Wire> => {
+    const response = await fetch(new URL("/mcp", f.h.url), {
+      method: "POST",
+      headers: { ...f.session.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    assert.equal(response.status, 200);
+    const wire = await response.json() as Wire;
+    assert.ok(wire.result && !wire.result.isError, JSON.stringify(wire));
+    return wire.result.structuredContent;
+  };
+  const created = await fleet("agents_create", {
+    idempotencyKey: "cloud-timer-target",
+    harness: "pi",
+    workspace: "file://axo_cloud/",
+    name: "Timer target",
+  });
+  const agentId = created.agent.id as string;
+  const ref = { hostId: f.hostId, sessionId: agentId.split(":").at(-1)! };
+  await fleet("agents_configure", { agentId, provider: f.providerIdentity!, modelId: "claude-haiku-4-5", thinkingLevel: "low" });
+
+  const timer = await fleet("timers_create_after", {
+    target: agentId,
+    text: "Timer fired through alarm",
+    delayMs: 80,
+    delivery: "followUp",
+    idempotencyKey: "cloud-timer-e2e-1",
+    metadata: { label: "E2E timer" },
+  });
+  assert.ok(timer.timer.id.startsWith("axo_cloud:"));
+  assert.equal(timer.timer.target, agentId);
+  assert.equal(timer.timer.durable, true);
+  assert.equal(timer.timer.text, undefined);
+
+  const listed = await fleet("timers_list", { host: "axo_cloud" });
+  assert.ok(listed.timers.some((item: Wire) => item.id === timer.timer.id));
+  const fetched = await fleet("timers_get", { timerId: timer.timer.id });
+  assert.equal(fetched.timer.id, timer.timer.id);
+
+  const second = await fleet("timers_create_after", {
+    target: agentId,
+    text: "Never fire this one",
+    delayMs: 60_000,
+    idempotencyKey: "cloud-timer-e2e-2",
+  });
+  const cancelled = await fleet("timers_cancel", { timerId: second.timer.id });
+  assert.equal(cancelled.cancelled, true);
+  const afterCancel = await fleet("timers_list", { host: "axo_cloud" });
+  assert.equal(afterCancel.timers.some((item: Wire) => item.id === second.timer.id), false);
+
+  f.provider.replies.push(answer("Timer message received."));
+  await finished(f.client, ref, 1);
+  const allEntries = await entries(f.client, ref);
+  const timerUser = allEntries.find(entry => entry.type === "message" && entry.message?.role === "user" && entry.message?.content?.[0]?.text === "Timer fired through alarm");
+  assert.ok(timerUser, JSON.stringify(allEntries));
+  const rawTimerId = timer.timer.id.split(":").at(-1);
+  assert.deepEqual(timerUser.axoOrigin, { kind: "timer", timerId: rawTimerId, label: "E2E timer" });
+  const completed = await eventually(
+    () => fleet("timers_get", { timerId: timer.timer.id }),
+    value => value.timer.status === "completed",
+  );
+  assert.equal(completed.timer.firedCount, 1);
+});

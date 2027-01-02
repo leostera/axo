@@ -203,6 +203,7 @@ type McpHostStub = {
     deadlineMs: number;
     access?: AgentAccessLevel;
     origin?: MessageOrigin;
+    caller?: { hostId: string; sessionId: string };
   }): Promise<HostCommandOutcome>;
 };
 
@@ -799,7 +800,7 @@ async function handleAccountToolCall(
       {
         hosts,
         callHost: (hostId, frame, deadlineMs) =>
-          callHostMcp(accountId, hostId, clientId, access, frame, deadlineMs, ctx),
+          callHostMcp(accountId, hostId, clientId, access, frame, deadlineMs, ctx, undefined, callerAgent),
         findHostByRef: (ref) => findHostByRef(hosts, ref),
         encodeFleetId,
         decodeFleetId,
@@ -2643,6 +2644,7 @@ async function callHostMcp(
   deadlineMs: number,
   ctx: ExecutionContext,
   origin?: MessageOrigin,
+  callerAgent?: AgentRef,
 ): Promise<HostCommandOutcome> {
   const hostStub = ctx.exports.AxoHostDO.getByName(
     hostDOName(accountId, hostId),
@@ -2655,6 +2657,7 @@ async function callHostMcp(
       frame,
       deadlineMs,
       ...(origin ? { origin } : {}),
+      ...(callerAgent ? { caller: callerAgent } : {}),
     });
   } catch {
     return { error: { code: -32005, message: "Host unreachable" } };

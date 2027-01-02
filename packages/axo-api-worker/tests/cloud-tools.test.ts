@@ -915,3 +915,30 @@ test("cloud caller identity binds self defaults for agents_*, supervision, and t
   assert.equal(f.calls.at(-1)?.args.mine, undefined);
   assert.equal(f.calls.at(-1)?.args.sessionId, undefined);
 });
+
+test("cloud session timers forward caller identity to the target host for owner scoping", async () => {
+  const f = fixture();
+  const seen: any[] = [];
+  f.host.mcpCall = async (input: any) => {
+    seen.push(input);
+    const name = input.frame.params.name;
+    const data = name === "timers_create_after" || name === "timers_get"
+      ? { timer: { id: "timer1", target: SESSION } }
+      : name === "timers_cancel"
+        ? { timerId: "timer1", cancelled: true, retired: true }
+        : { timers: [{ id: "timer1", target: SESSION }] };
+    return { result: { response: { jsonrpc: "2.0", id: input.frame.id, result: {
+      content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data,
+    } } } };
+  };
+  const tools = await createCloudTools(f.options);
+  assert.equal(data(await tools.call("timers_create_after", { text: "later", delayMs: 1_000, target: "self" })).timer.id, "studio:timer1");
+  assert.deepEqual(seen.at(-1).caller, { hostId: HOST, sessionId: SESSION });
+  assert.equal(seen.at(-1).frame.params.arguments.target, SESSION);
+  assert.equal(data(await tools.call("timers_list", { mine: true })).timers[0].id, "studio:timer1");
+  assert.deepEqual(seen.at(-1).caller, { hostId: HOST, sessionId: SESSION });
+  assert.equal(data(await tools.call("timers_get", { timerId: "studio:timer1" })).timer.id, "studio:timer1");
+  assert.deepEqual(seen.at(-1).caller, { hostId: HOST, sessionId: SESSION });
+  assert.equal(data(await tools.call("timers_cancel", { timerId: "studio:timer1" })).cancelled, true);
+  assert.deepEqual(seen.at(-1).caller, { hostId: HOST, sessionId: SESSION });
+});

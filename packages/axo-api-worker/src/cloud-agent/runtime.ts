@@ -26,6 +26,7 @@ import {
   type CloudTranscriptDeps,
 } from "./transcript";
 import { AUTO_MODEL, CloudRunRouter, CloudRoutesExhausted, cloudRouteChain, qualifiedProvider, selectedTarget, type CloudRoutingAccount, type CloudRouteTarget } from "./routing";
+import { CloudTimers } from "./timers";
 
 const MAX_QUEUED_PROMPTS = 32;
 const MAX_ACTIVE_SESSIONS = 16;
@@ -86,6 +87,7 @@ export type CloudRuntimeDeps = {
 /** One runtime per virtual HostDO; every session has its own durable queue and abort scope. */
 export class CloudAgentRuntime {
   readonly transcripts: CloudTranscripts;
+  readonly timers: CloudTimers;
   private readonly turns = new Map<string, ActiveTurn>();
   private readonly draining = new Set<string>();
   private readonly accepting = new Map<string, Promise<void>>();
@@ -115,7 +117,22 @@ export class CloudAgentRuntime {
     deps.sql.exec("UPDATE cloud_prompts SET state='completed' WHERE state='done'");
     deps.sql.exec(`CREATE TABLE IF NOT EXISTS cloud_creations (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, session_id TEXT NOT NULL)`);
     this.transcripts = new CloudTranscripts({ ...deps.transcript, header: id => this.session(id).header });
+    this.timers = new CloudTimers({
+      sql: deps.sql,
+      prompt: (sessionId, text, commandId, delivery, origin) => this.prompt(sessionId, text, commandId, delivery, origin),
+      targetAvailable: sessionId => this.timerTargetAvailable(sessionId),
+      workChanged: () => deps.workChanged(),
+    });
   }
+
+  private timerTargetAvailable(sessionId: string): boolean {
+    if (!this.has(sessionId)) return false;
+    const metadata = this.deps.metadata(sessionId);
+    return !!metadata && !metadata.archived;
+  }
+
+  nextTimerDeadline(): number | null { return this.timers.nextDeadline(); }
+  async runDueTimers(now = Date.now()): Promise<void> { await this.timers.runDue(now); }
 
   /** A Worker restart never replays an ambiguous external side effect. Keep the conversation and
    * record a failed turn; queued, not-yet-started prompts may then continue safely. */
@@ -143,6 +160,7 @@ export class CloudAgentRuntime {
       this.deps.status(row.session_id, "ready");
       this.deps.event("recovered");
     }
+    this.timers.recover();
     for (const { session_id } of this.deps.sql.exec<{ session_id: string }>("SELECT DISTINCT session_id FROM cloud_prompts WHERE state='queued'")) this.kick(session_id);
   }
 
@@ -730,6 +748,7 @@ export class CloudAgentRuntime {
 
   async close(id: string): Promise<void> {
     await this.stop(id, {}, true);
+    this.timers.cancelForSession(id);
     const meta = this.deps.metadata(id);
     if (!meta) throw new CloudAgentError("Unknown cloud session");
     const queued = this.deps.sql.exec<PromptRow>("SELECT * FROM cloud_prompts WHERE session_id=? AND state IN ('queued','accepting')", id).toArray();

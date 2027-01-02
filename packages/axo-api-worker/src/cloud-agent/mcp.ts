@@ -4,27 +4,51 @@ import { CloudAgentError, type CloudAgentRuntime } from "./runtime";
 import { textContent } from "./transcript";
 import { readCloudHistory } from "./history";
 import type { HostCommandOutcome } from "../cloud-contracts/session";
+import {
+  CLOUD_TIMER_CAPABILITIES,
+  CloudTimerError,
+  callCloudTimerTool,
+  cloudTimerOwner,
+  isCloudTimerToolName,
+} from "./timers";
+
+export type CloudCaller = {
+  hostId?: string;
+  sessionId?: string;
+  ownerKey?: string;
+  ownerSeesAll?: boolean;
+};
 
 const object = z.record(z.string(), z.unknown());
 const idArgs = z.object({ agentId: uuid });
 const sessionArgs = z.object({ sessionId: uuid });
 const pageArgs = z.object({ limit: z.number().int().min(1).max(200).default(50), cursor: z.string().regex(/^cloud:\d+$/).optional() });
-const errorResult = (error: unknown) => ({ isError: true,
-  content: [{ type: "text", text: error instanceof CloudAgentError ? error.message : "Invalid cloud tool arguments" }],
-  structuredContent: { error: { code: "invalidArguments", message: error instanceof CloudAgentError ? error.message : "Invalid cloud tool arguments", retry: "never" } } });
+const errorResult = (error: unknown) => {
+  if (error instanceof CloudTimerError) {
+    const payload = { error: { code: error.code, message: error.message, retry: error.retry } };
+    return { isError: true, content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload };
+  }
+  return { isError: true,
+    content: [{ type: "text", text: error instanceof CloudAgentError ? error.message : "Invalid cloud tool arguments" }],
+    structuredContent: { error: { code: "invalidArguments", message: error instanceof CloudAgentError ? error.message : "Invalid cloud tool arguments", retry: "never" } } };
+};
 const success = (value: Record<string, unknown>) => ({ content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value });
 
 /** The virtual daemon side of the existing fleet MCP bridge; account-wide routing stays shared. */
 export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
   elicit?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>,
   visible: (sessionId: string) => boolean = () => true,
-  origin?: MessageOrigin): Promise<HostCommandOutcome> {
+  origin?: MessageOrigin,
+  caller?: CloudCaller): Promise<HostCommandOutcome> {
   const parsed = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number(), z.null()]).optional(), method: z.string(), params: object.optional() }).safeParse(frame);
   if (!parsed.success) return { error: { code: -32602, message: "Invalid MCP frame" } };
   const call = parsed.data;
   const reply = (result: unknown): HostCommandOutcome => ({ result: { response: { jsonrpc: "2.0", id: call.id ?? null, result } } });
   if (call.method === "server/discover" || call.method === "initialize") {
-    const capabilities = { extensions: { "dev.leostera.mcp/managed-agents": { version: "2026-12-10", harnesses: [{ id: "pi", deliveries: ["turn", "steer", "followUp", "interrupt"], instructions: true }] } } };
+    const capabilities = { extensions: {
+      "dev.leostera.mcp/managed-agents": { version: "2026-12-10", harnesses: [{ id: "pi", deliveries: ["turn", "steer", "followUp", "interrupt"], instructions: true }] },
+      "dev.leostera.mcp/timers": CLOUD_TIMER_CAPABILITIES,
+    } };
     return reply({ protocolVersion: "2025-06-18", serverInfo: { name: "axo-cloud", version: "1" }, capabilities });
   }
   if (call.method === "tasks/list") return reply({ tasks: [] });
@@ -38,11 +62,14 @@ export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
       }
     }
     if (name === "elicitation_create" && elicit) return reply(success(await elicit(args)));
-    return reply(success(await tool(runtime, name, args, visible, origin)));
+    return reply(success(await tool(runtime, name, args, visible, origin, caller)));
   } catch (error) { return reply(errorResult(error)); }
 }
 
-async function tool(runtime: CloudAgentRuntime, name: string, args: Record<string, unknown>, visible: (sessionId: string) => boolean, origin?: MessageOrigin): Promise<Record<string, unknown>> {
+async function tool(runtime: CloudAgentRuntime, name: string, args: Record<string, unknown>, visible: (sessionId: string) => boolean, origin?: MessageOrigin, caller?: CloudCaller): Promise<Record<string, unknown>> {
+  if (isCloudTimerToolName(name)) {
+    return callCloudTimerTool(runtime.timers, name, args, cloudTimerOwner(caller));
+  }
   switch (name) {
     case "agents_list":
     case "sessions_list": {

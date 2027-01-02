@@ -1511,6 +1511,7 @@ export class AxoHostDO extends AxoHostRelay {
     deadlineMs: number;
     access?: "all" | "owned";
     origin?: MessageOrigin;
+    caller?: { hostId: string; sessionId: string };
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
     if (!identity || identity.account_id !== input.accountId)
@@ -1551,6 +1552,7 @@ export class AxoHostDO extends AxoHostRelay {
     deadlineMs: number;
     access?: "all" | "owned";
     origin?: MessageOrigin;
+    caller?: { hostId: string; sessionId: string };
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
     if (identity && this.isCloud()) {
@@ -1564,8 +1566,14 @@ export class AxoHostDO extends AxoHostRelay {
         if (typeof id === "string" && await this.account().coordinatorProject({ hostId: identity.host_id, sessionId: id }))
           return { error: { code: -32602, message: "Choose another coordinator in Projects before archiving this session." } };
       }
+      const caller = input.caller
+        ? { ...input.caller, ownerKey: `session:${input.caller.sessionId}`, ownerSeesAll: false }
+        : {
+            ownerKey: input.access === "all" ? `remote_owner:${input.clientId}` : `remote:${input.clientId}`,
+            ownerSeesAll: input.access === "all",
+          };
       return cloudMcpCall(runtime, frame, args => this.cloudElicitation(args),
-        id => input.access === "all" || this.agentMetadata.visible(input.clientId, id), input.origin);
+        id => input.access === "all" || this.agentMetadata.visible(input.clientId, id), input.origin, caller);
     }
     const active = identity ? this.active(identity.host_id) : undefined;
     if (!identity || !active || !active.route.ready || !active.route.generation) {
@@ -2610,11 +2618,17 @@ export class AxoHostDO extends AxoHostRelay {
     // An admitted cloud turn keeps a durable wakeup even if this isolate disappears. The
     // constructor reconciles interrupted work on that wakeup; idle hosts never poll.
     const cloudDeadline = this.cloudRuntime?.hasWork() ? Date.now() + 30_000 : null;
-    return deadline === null ? cloudDeadline : cloudDeadline === null ? deadline : Math.min(deadline, cloudDeadline);
+    const timerDeadline = this.cloudRuntime?.nextTimerDeadline() ?? null;
+    const deadlines = [deadline, cloudDeadline, timerDeadline].filter((value): value is number => value !== null);
+    return deadlines.length === 0 ? null : Math.min(...deadlines);
   }
 
   protected override async runScheduledWork(): Promise<void> {
     this.queues.expire();
+    if (this.cloudRuntime) {
+      await this.cloudReady;
+      await this.cloudRuntime.runDueTimers();
+    }
     const sql = this.ctx.storage.sql;
     const resolutions = sql.exec<{ id: string; route_json: string; attempts: number }>(
       "SELECT id, route_json, attempts FROM resolution_push WHERE next_at<=? LIMIT 4", Date.now()).toArray();
