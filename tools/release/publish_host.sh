@@ -10,8 +10,8 @@ source "$helper"
 
 usage() {
   cat >&2 <<'EOF'
-usage: tools/release/publish_host.sh --target TARGET --file PATH [--target TARGET --file PATH ...]
-  [--commit SHA] [--manifest-url URL] [--cf PATH] [--bucket NAME]
+usage: tools/release/publish_host.sh --commit SHA --target TARGET --file PATH
+  [--target TARGET --file PATH ...] [--manifest-url URL] [--cf PATH] [--bucket NAME]
 EOF
   exit 2
 }
@@ -46,7 +46,7 @@ if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   [[ "$(git -C "$root" rev-parse HEAD)" == "$(git -C "$root" rev-parse origin/main)" ]] || { echo "Push integrated main before publishing host artifacts" >&2; exit 1; }
   git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null || { echo "Release commit is not in this repository: $commit" >&2; exit 1; }
   git -C "$root" merge-base --is-ancestor "$commit" HEAD || { echo "Release commit is not integrated in HEAD: $commit" >&2; exit 1; }
-  git -C "$root" diff --quiet "$commit" HEAD -- crates Cargo.toml Cargo.lock third_party || { echo "Host artifacts must be built from the release commit (Rust source differs between $commit and HEAD)" >&2; exit 1; }
+  git -C "$root" diff --quiet "$commit" HEAD -- crates Cargo.toml Cargo.lock third_party packages/pi-axo linux/build_runtime.sh windows/build.ps1 tools/rust || { echo "Host artifacts must be built from the release commit (source differs between $commit and HEAD)" >&2; exit 1; }
 fi
 cdn=${url%/*}
 work=$(mktemp -d "${TMPDIR:-/tmp}/axo-host-publish.XXXXXX")
