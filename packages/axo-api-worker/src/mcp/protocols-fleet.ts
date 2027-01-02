@@ -131,6 +131,8 @@ export interface FleetProtocolContext {
   findHostByRef(ref: string): FleetProtocolHost | null;
   encodeFleetId(hostName: string, rawId: string): string;
   decodeFleetId(compositeId: string): { hostName: string; rawId: string } | null;
+  /** Caller's own agent identity when known by the transport (e.g. an Axo Cloud session). */
+  callerAgent?: { hostId: string; sessionId: string };
 }
 
 const DEFAULT_DEADLINE_MS = 30_000;
@@ -260,29 +262,56 @@ async function handleTimersTool(
   rawArgs: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   if (toolName === "timers_list") {
-    const { host: explicitHost, target: rawTarget, ...rest } = rawArgs;
+    const { host: explicitHost, target: rawTarget, mine: rawMine, sessionId: rawSessionId, ...rest } = rawArgs;
+    if (rawMine !== undefined && typeof rawMine !== "boolean") {
+      return protocolError("invalid_argument", "mine must be a boolean.");
+    }
+    const mine = rawMine === true;
+    let hostRef: unknown = explicitHost;
+    let targetValue = typeof rawTarget === "string" ? rawTarget.trim() : undefined;
+    if (mine || targetValue === "self") {
+      let selfSession = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
+      let selfHost: string | undefined;
+      const decodedSelf = selfSession ? ctx.decodeFleetId(selfSession) : null;
+      if (decodedSelf) {
+        selfHost = decodedSelf.hostName;
+        selfSession = decodedSelf.rawId;
+      }
+      if (!selfSession && ctx.callerAgent) {
+        selfSession = ctx.callerAgent.sessionId;
+        selfHost = ctx.hosts.find((h) => h.hostId === ctx.callerAgent!.hostId)?.name;
+      }
+      if (!selfSession) {
+        return protocolError("invalid_argument", 'target "self"/mine requires a known caller identity or sessionId.');
+      }
+      targetValue = selfSession;
+      if (selfHost && hostRef === undefined) hostRef = selfHost;
+    }
     let targetHosts: FleetProtocolHost[] = ctx.hosts.filter((h) => h.online);
     let forwardedTarget: string | undefined;
 
-    if (typeof rawTarget === "string" && rawTarget.trim()) {
-      const decoded = ctx.decodeFleetId(rawTarget.trim());
+    if (targetValue) {
+      const decoded = ctx.decodeFleetId(targetValue);
       if (decoded) {
         const h = ctx.findHostByRef(decoded.hostName);
         if (!h || !h.online) return protocolSuccess({ timers: [] });
         targetHosts = [h];
         forwardedTarget = decoded.rawId;
       } else {
-        forwardedTarget = rawTarget.trim();
+        forwardedTarget = targetValue;
       }
     }
-    if (typeof explicitHost === "string" && explicitHost.trim()) {
-      const h = ctx.findHostByRef(explicitHost.trim());
-      if (!h) return protocolError("invalid_argument", `Unknown host: ${explicitHost.trim()}`);
+    if (typeof hostRef === "string" && hostRef.trim()) {
+      const h = ctx.findHostByRef(hostRef.trim());
+      if (!h) return protocolError("invalid_argument", `Unknown host: ${hostRef.trim()}`);
       targetHosts = h.online ? [h] : [];
     }
 
     const hostArgs: Record<string, unknown> = { ...rest };
     if (forwardedTarget !== undefined) hostArgs.target = forwardedTarget;
+    // Gather enough rows from each host for fleet-wide cursor pagination.
+    hostArgs.limit = 200;
+    delete hostArgs.cursor;
 
     const settled = await Promise.all(
       targetHosts.map(async (host) => {
@@ -305,8 +334,45 @@ async function handleTimersTool(
     );
 
     const limit = typeof rawArgs.limit === "number" ? Math.max(1, Math.min(200, Math.floor(rawArgs.limit))) : 50;
-    const merged = settled.flat().slice(0, limit);
-    return protocolSuccess({ timers: merged });
+    let cursor: { createdAt: string; id: string } | null = null;
+    if (typeof rawArgs.cursor === "string") {
+      const body = rawArgs.cursor.startsWith("tmrc:") ? rawArgs.cursor.slice(5) : "";
+      if (!body) return protocolError("invalid_argument", "Invalid timer pagination cursor.");
+      try {
+        const padded = body.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (body.length % 4)) % 4);
+        const parsed = JSON.parse(atob(padded)) as { v?: unknown; createdAt?: unknown; id?: unknown };
+        if (parsed.v !== 1 || typeof parsed.createdAt !== "string" || typeof parsed.id !== "string") {
+          return protocolError("invalid_argument", "Invalid timer pagination cursor.");
+        }
+        cursor = { createdAt: parsed.createdAt, id: parsed.id };
+      } catch {
+        return protocolError("invalid_argument", "Invalid timer pagination cursor.");
+      }
+    }
+    const all = settled.flat().filter((timer): timer is Record<string, unknown> => isRecord(timer));
+    const sortKey = (timer: Record<string, unknown>) => {
+      const createdAt = typeof timer.createdAt === "string" ? timer.createdAt : "";
+      const id = typeof timer.id === "string" ? timer.id : "";
+      return { createdAt, id };
+    };
+    all.sort((a, b) => {
+      const ka = sortKey(a);
+      const kb = sortKey(b);
+      if (ka.createdAt !== kb.createdAt) return ka.createdAt < kb.createdAt ? -1 : 1;
+      return ka.id < kb.id ? -1 : ka.id > kb.id ? 1 : 0;
+    });
+    const afterCursor = cursor
+      ? all.filter((timer) => {
+          const key = sortKey(timer);
+          return key.createdAt > cursor!.createdAt || (key.createdAt === cursor!.createdAt && key.id > cursor!.id);
+        })
+      : all;
+    const page = afterCursor.slice(0, limit);
+    const last = page[page.length - 1];
+    const nextCursor = afterCursor.length > limit && last
+      ? `tmrc:${btoa(JSON.stringify({ v: 1, ...sortKey(last) })).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`
+      : undefined;
+    return protocolSuccess({ timers: page, ...(nextCursor ? { nextCursor } : {}) });
   }
 
   if (toolName === "timers_create_after" || toolName === "timers_create_interval") {
@@ -314,7 +380,15 @@ async function handleTimersTool(
     let targetHostRef: unknown = explicitHost;
     let forwardedTarget: unknown = rawTarget;
 
-    if (typeof rawTarget === "string" && rawTarget.trim()) {
+    if (typeof rawTarget === "string" && rawTarget.trim() === "self") {
+      if (!ctx.callerAgent) {
+        return protocolError("invalid_argument", 'target "self" requires a known caller identity; pass an explicit target.');
+      }
+      const host = ctx.hosts.find((h) => h.hostId === ctx.callerAgent!.hostId);
+      if (!host) return protocolError("unknownAgent", "Caller host is no longer active.");
+      targetHostRef = host.name;
+      forwardedTarget = ctx.callerAgent.sessionId;
+    } else if (typeof rawTarget === "string" && rawTarget.trim()) {
       const decoded = ctx.decodeFleetId(rawTarget.trim());
       if (decoded) {
         targetHostRef = decoded.hostName;
@@ -808,7 +882,7 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
           host: hostProp,
           text: { type: "string", minLength: 1, maxLength: 100_000 },
           delayMs: { type: "integer", minimum: 1, maximum: 2_592_000_000 },
-          target: { ...idSchema, description: "Target session/agent ID (<host>:<sessionId>)." },
+          target: { ...idSchema, description: 'Target session/agent ID (<host>:<sessionId>), or "self" for the calling agent.' },
           delivery: { type: "string", enum: ["followUp", "steer", "prompt"] },
           idempotencyKey: keySchema,
           metadata: { type: "object" },
@@ -827,7 +901,7 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
           host: hostProp,
           text: { type: "string", minLength: 1, maxLength: 100_000 },
           intervalMs: { type: "integer", minimum: 1_000, maximum: 86_400_000 },
-          target: { ...idSchema, description: "Target session/agent ID (<host>:<sessionId>)." },
+          target: { ...idSchema, description: 'Target session/agent ID (<host>:<sessionId>), or "self" for the calling agent.' },
           delivery: { type: "string", enum: ["followUp", "steer", "prompt"] },
           maxFirings: { type: "integer", minimum: 1 },
           idempotencyKey: keySchema,
@@ -838,12 +912,15 @@ export function fleetProtocolToolDefinitions(profile: McpProfile = "all") {
     },
     {
       name: "timers_list",
-      description: "List active runtime timers across online machines (metadata only; omits message text).",
+      description:
+        'List active runtime timers across online machines (metadata only; omits message text), optionally scoped to one target or the calling agent with mine: true/target: "self".',
       inputSchema: {
         type: "object",
         properties: {
           host: hostProp,
           target: idSchema,
+          mine: { type: "boolean", description: "Only timers targeting the calling agent (requires a known caller identity or sessionId)." },
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
           includeRetired: { type: "boolean" },
           cursor: { type: "string", minLength: 1, maxLength: 512 },
           limit: { type: "integer", minimum: 1, maximum: 200 },

@@ -133,7 +133,14 @@ async function issueScopedOAuthToken(
 function attachManagedAgentsDaemon(daemon: Peer) {
   const prompts: CapturedPrompt[] = [];
   const createCalls: Array<Record<string, unknown>> = [];
+  const toolCalls: Array<{ name: string; args: Record<string, unknown>; access?: string }> = [];
+  const agents = new Map<string, Record<string, unknown>>();
+  const timers: Array<Record<string, unknown>> = [];
   const waiters: Array<() => void> = [];
+  const registerAgent = (agent: Record<string, unknown>) => {
+    const id = typeof agent.id === "string" ? agent.id : typeof agent.sessionId === "string" ? agent.sessionId : "";
+    if (id) agents.set(id, agent);
+  };
 
   daemon.answer("axo.remote.session.context", (params) => {
     const p = params as { revision: number };
@@ -178,6 +185,77 @@ function attachManagedAgentsDaemon(daemon: Peer) {
 
     const args = frame.params?.arguments ?? {};
     const toolName = frame.params?.name;
+    if (frame.method === "tools/call" && typeof toolName === "string") {
+      toolCalls.push({ name: toolName, args: JSON.parse(JSON.stringify(args)) as Record<string, unknown>, access: p.access });
+    }
+    if (frame.method === "tools/call" && toolName === "agents_get") {
+      const agent = agents.get(String(args.agentId ?? ""));
+      if (!agent) {
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: JSON.stringify({ error: { code: "unknownAgent", message: "No such agent.", retry: "never" } }) }],
+              structuredContent: { error: { code: "unknownAgent", message: "No such agent.", retry: "never" } },
+            },
+          },
+        };
+      }
+      return {
+        response: {
+          jsonrpc: "2.0",
+          id: frame.id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ agent }) }],
+            structuredContent: { agent },
+          },
+        },
+      };
+    }
+    if (frame.method === "tools/call" && toolName === "agents_list") {
+      const statuses = Array.isArray(args.status) ? args.status.map(String) : undefined;
+      const limit = typeof args.limit === "number" ? Math.max(1, Math.min(100, Math.floor(args.limit))) : 50;
+      const listed = [...agents.values()].filter((agent) => !statuses || statuses.includes(String(agent.status))).slice(0, limit);
+      return {
+        response: {
+          jsonrpc: "2.0",
+          id: frame.id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ agents: listed }) }],
+            structuredContent: { agents: listed },
+          },
+        },
+      };
+    }
+    if (frame.method === "tools/call" && toolName === "agents_cancel") {
+      return {
+        response: {
+          jsonrpc: "2.0",
+          id: frame.id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ stopped: true }) }],
+            structuredContent: { stopped: true },
+          },
+        },
+      };
+    }
+    if (frame.method === "tools/call" && toolName === "timers_list") {
+      const target = typeof args.target === "string" ? args.target : undefined;
+      const limit = typeof args.limit === "number" ? Math.max(1, Math.min(200, Math.floor(args.limit))) : 50;
+      const listed = timers.filter((timer) => !target || timer.target === target).slice(0, limit);
+      return {
+        response: {
+          jsonrpc: "2.0",
+          id: frame.id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ timers: listed }) }],
+            structuredContent: { timers: listed },
+          },
+        },
+      };
+    }
     if (frame.method === "tools/call" && toolName === "agents_prompt") {
       prompts.push({
         accountId: p.accountId,
@@ -226,6 +304,7 @@ function attachManagedAgentsDaemon(daemon: Peer) {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      registerAgent(agent);
       return {
         response: {
           jsonrpc: "2.0",
@@ -239,13 +318,15 @@ function attachManagedAgentsDaemon(daemon: Peer) {
     }
 
     if (frame.method === "tools/call" && toolName === "agents_delete") {
+      const agent = agents.get(String(args.agentId ?? ""));
+      const data = agent ? { agent } : {};
       return {
         response: {
           jsonrpc: "2.0",
           id: frame.id,
           result: {
-            content: [{ type: "text", text: "{}" }],
-            structuredContent: {},
+            content: [{ type: "text", text: JSON.stringify(data) }],
+            structuredContent: data,
           },
         },
       };
@@ -278,7 +359,7 @@ function attachManagedAgentsDaemon(daemon: Peer) {
     return prompts;
   }
 
-  return { prompts, createCalls, waitForCount };
+  return { prompts, createCalls, toolCalls, agents, registerAgent, timers, waitForCount };
 }
 
 async function syncSessions(
@@ -428,6 +509,8 @@ test("agents_supervise, agents_supervisions, agents_unsupervise CRUD, profile is
   assert.deepEqual(AgentsUnsuperviseOutputSchema.parse(removed.data), {
     removed: true,
     supervisionId: createdParsed.supervision.id,
+    supervisionIds: [createdParsed.supervision.id],
+    removedCount: 1,
   });
 
   const recreate = await callTool(h, owner.headers, "agents_supervise", { supervisor: supervisorId, worker: workerId });
@@ -851,4 +934,227 @@ test("safety guards: no sync/catch-up spam, offline supervisor never breaks work
   assert.equal(drained[0]!.delivery, "followUp");
   assert.ok(drained[0]!.text.includes("[Supervision: completed] ⚙️ Builder"), drained[0]!.text);
   assert.ok(drained[0]!.text.includes("Artifact ready."), drained[0]!.text);
+});
+
+test("self-scoped supervision, filtering, pagination, get enrichment, cancel/delete/unsupervise without list-all", async (t) => {
+  const h: Harness = await harness();
+  t.after(() => h.close());
+
+  const owner = await signInNative(h, crypto.randomUUID());
+  const hostA = await pairHost(h, owner, "Studio");
+  const hostB = await pairHost(h, owner, "WorkerMac");
+  const daemonA = await connectHost(h, owner, hostA);
+  const daemonB = await connectHost(h, owner, hostB);
+  t.after(() => {
+    daemonA.close();
+    daemonB.close();
+  });
+  const stateA = attachManagedAgentsDaemon(daemonA);
+  const stateB = attachManagedAgentsDaemon(daemonB);
+
+  const supTx = await FakeTranscript.create();
+  const sup2Tx = await FakeTranscript.create();
+  const workerTx = await FakeTranscript.create();
+  const worker2Tx = await FakeTranscript.create();
+  await syncSessions(daemonA, hostA, [
+    { transcript: supTx, meta: { name: "Supervisor" } },
+    { transcript: sup2Tx, meta: { name: "Supervisor Two" } },
+  ], 1);
+  await syncSessions(daemonB, hostB, [
+    { transcript: workerTx, meta: { name: "Worker" } },
+    { transcript: worker2Tx, meta: { name: "Worker Two" } },
+  ], 1);
+
+  const now = new Date().toISOString();
+  const agent = (id: string, name: string, status = "idle") => ({
+    id, sessionId: id, name, harness: "pi", status, createdAt: now, updatedAt: now,
+  });
+  stateA.registerAgent(agent(supTx.sessionId, "Supervisor"));
+  stateA.registerAgent(agent(sup2Tx.sessionId, "Supervisor Two"));
+  stateB.registerAgent(agent(workerTx.sessionId, "Worker"));
+  stateB.registerAgent(agent(worker2Tx.sessionId, "Worker Two"));
+
+  const supervisorId = `studio:${supTx.sessionId}`;
+  const supervisor2Id = `studio:${sup2Tx.sessionId}`;
+  const workerId = `workermac:${workerTx.sessionId}`;
+  const worker2Id = `workermac:${worker2Tx.sessionId}`;
+
+  // 1. agents_supervise defaults supervisor to self when sessionId identifies the caller.
+  const selfSup = await callTool(h, owner.headers, "agents_supervise", {
+    worker: workerId,
+    sessionId: supTx.sessionId,
+  });
+  assert.equal(selfSup.isError, false, JSON.stringify(selfSup.data));
+  const selfSupParsed = AgentsSuperviseOutputSchema.parse(selfSup.data);
+  assert.equal(selfSupParsed.supervision.supervisor, supervisorId);
+  assert.equal(selfSupParsed.supervision.worker, workerId);
+  assert.equal(selfSupParsed.supervision.supervisionId, selfSupParsed.supervision.id);
+  const supId1 = selfSupParsed.supervision.id;
+
+  const supId2 = AgentsSuperviseOutputSchema.parse((await callTool(h, owner.headers, "agents_supervise", {
+    supervisor: supervisor2Id,
+    worker: workerId,
+  })).data).supervision.id;
+  const supId3 = AgentsSuperviseOutputSchema.parse((await callTool(h, owner.headers, "agents_supervise", {
+    supervisor: supervisorId,
+    worker: worker2Id,
+  })).data).supervision.id;
+
+  // 2. Own supervisions without listing the whole account: mine + sessionId, role filter, pagination.
+  const own = await callTool(h, owner.headers, "agents_supervisions", {
+    mine: true,
+    sessionId: supTx.sessionId,
+  });
+  assert.equal(own.isError, false, JSON.stringify(own.data));
+  const ownParsed = AgentsSupervisionsOutputSchema.parse(own.data);
+  assert.deepEqual(ownParsed.supervisions.map((s) => s.id).sort(), [supId1, supId3].sort());
+  assert.ok(ownParsed.supervisions.every((s) => s.supervisionId === s.id));
+
+  const page1 = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", {
+    mine: true,
+    sessionId: supTx.sessionId,
+    limit: 1,
+  })).data);
+  assert.equal(page1.supervisions.length, 1);
+  assert.ok(page1.nextCursor);
+  const page2 = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", {
+    mine: true,
+    sessionId: supTx.sessionId,
+    limit: 1,
+    cursor: page1.nextCursor,
+  })).data);
+  assert.equal(page2.supervisions.length, 1);
+  assert.notEqual(page2.supervisions[0]!.id, page1.supervisions[0]!.id);
+  assert.equal(page2.nextCursor, undefined);
+
+  const asWorker = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", {
+    mine: true,
+    role: "worker",
+    sessionId: workerTx.sessionId,
+  })).data);
+  assert.equal(asWorker.supervisions.length, 2);
+  const asSupervisor = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", {
+    mine: true,
+    role: "supervisor",
+    sessionId: sup2Tx.sessionId,
+  })).data);
+  assert.deepEqual(asSupervisor.supervisions.map((s) => s.id), [supId2]);
+
+  // 3. agents_get self/sessionId enrichment returns supervision IDs directly.
+  for (const args of [
+    { mine: true, sessionId: workerTx.sessionId },
+    { agentId: "self", sessionId: workerTx.sessionId },
+    { agentId: workerTx.sessionId },
+  ]) {
+    const got = await callTool(h, owner.headers, "agents_get", args);
+    assert.equal(got.isError, false, JSON.stringify(got.data));
+    assert.equal((got.data.agent as { id: string }).id, workerId);
+    assert.deepEqual(((got.data.supervisionIds as string[]) ?? []).slice().sort(), [supId1, supId2].sort());
+    assert.equal((got.data.supervisions as unknown[]).length, 2);
+  }
+
+  // 4. agents_list server-side filters (mine, supervisor, worker, exact agentId).
+  const mineList = await callTool(h, owner.headers, "agents_list", {
+    mine: true,
+    sessionId: supTx.sessionId,
+  });
+  assert.equal(mineList.isError, false, JSON.stringify(mineList.data));
+  assert.deepEqual(
+    ((mineList.data.agents as Array<{ id: string }>) ?? []).map((a) => a.id).sort(),
+    [supervisorId, workerId, worker2Id].sort(),
+  );
+  const workers = await callTool(h, owner.headers, "agents_list", { supervisor: supervisorId });
+  assert.deepEqual(((workers.data.agents as Array<{ id: string }>) ?? []).map((a) => a.id).sort(), [workerId, worker2Id].sort());
+  const supervisors = await callTool(h, owner.headers, "agents_list", { worker: workerId });
+  assert.deepEqual(((supervisors.data.agents as Array<{ id: string }>) ?? []).map((a) => a.id).sort(), [supervisorId, supervisor2Id].sort());
+  const exact = await callTool(h, owner.headers, "agents_list", { agentId: worker2Id });
+  assert.deepEqual(((exact.data.agents as Array<{ id: string }>) ?? []).map((a) => a.id), [worker2Id]);
+
+  // 5. agents_cancel stops self (mine/sessionId) or a worker and forwards the raw host ID.
+  const selfCancel = await callTool(h, owner.headers, "agents_cancel", {
+    mine: true,
+    sessionId: workerTx.sessionId,
+  });
+  assert.equal(selfCancel.isError, false, JSON.stringify(selfCancel.data));
+  assert.equal(selfCancel.data.stopped, true);
+  assert.deepEqual(stateB.toolCalls.at(-1), {
+    name: "agents_cancel",
+    args: { agentId: workerTx.sessionId },
+    access: "all",
+  });
+
+  const workerCancel = await callTool(h, owner.headers, "agents_cancel", {
+    agentId: workerId,
+    submissionId: `workermac:sub_test`,
+  });
+  assert.equal(workerCancel.isError, false, JSON.stringify(workerCancel.data));
+  assert.deepEqual(stateB.toolCalls.at(-1)?.args, { agentId: workerTx.sessionId, submissionId: "sub_test" });
+
+  const noIdentityCancel = await callTool(h, owner.headers, "agents_cancel", {});
+  assert.equal(noIdentityCancel.isError, true);
+  assert.equal((noIdentityCancel.data.error as { code: string }).code, "unsupported");
+
+  // 6. agents_unsupervise by worker alone removes every link for that worker without listing.
+  const removedByWorker = await callTool(h, owner.headers, "agents_unsupervise", { worker: workerId });
+  assert.equal(removedByWorker.isError, false, JSON.stringify(removedByWorker.data));
+  const removedByWorkerParsed = AgentsUnsuperviseOutputSchema.parse(removedByWorker.data);
+  assert.equal(removedByWorkerParsed.removed, true);
+  assert.equal(removedByWorkerParsed.removedCount, 2);
+  assert.deepEqual(removedByWorkerParsed.supervisionIds?.slice().sort(), [supId1, supId2].sort());
+
+  // Recreate one link and remove it with mine: true (default role: worker).
+  const recreated = AgentsSuperviseOutputSchema.parse((await callTool(h, owner.headers, "agents_supervise", {
+    supervisor: supervisorId,
+    worker: workerId,
+  })).data);
+  const removedMine = AgentsUnsuperviseOutputSchema.parse((await callTool(h, owner.headers, "agents_unsupervise", {
+    mine: true,
+    sessionId: workerTx.sessionId,
+  })).data);
+  assert.equal(removedMine.removed, true);
+  assert.deepEqual(removedMine.supervisionIds, [recreated.supervision.id]);
+
+  // 7. agents_delete can archive the calling agent by sessionId, and cleans up its supervisions.
+  const selfDelete = await callTool(h, owner.headers, "agents_delete", {
+    mine: true,
+    sessionId: worker2Tx.sessionId,
+    mode: "archive",
+  });
+  assert.equal(selfDelete.isError, false, JSON.stringify(selfDelete.data));
+  assert.deepEqual(stateB.toolCalls.at(-1), {
+    name: "agents_delete",
+    args: { agentId: worker2Tx.sessionId, mode: "archive" },
+    access: "all",
+  });
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    const check = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", { worker: worker2Id })).data);
+    if (check.supervisions.length === 0) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const afterDelete = AgentsSupervisionsOutputSchema.parse((await callTool(h, owner.headers, "agents_supervisions", { worker: worker2Id })).data);
+  assert.equal(afterDelete.supervisions.length, 0);
+
+  // 8. timers_list mine/sessionId scopes to the calling session and paginates with a cursor.
+  stateB.timers.push(
+    { id: "timer_a", kind: "after", status: "scheduled", target: workerTx.sessionId, delivery: "followUp", delayMs: 1000, firedCount: 0, createdAt: "2026-01-01T00:00:00Z", durable: false },
+    { id: "timer_b", kind: "after", status: "scheduled", target: workerTx.sessionId, delivery: "followUp", delayMs: 1000, firedCount: 0, createdAt: "2026-01-01T00:00:01Z", durable: false },
+    { id: "timer_other", kind: "after", status: "scheduled", target: worker2Tx.sessionId, delivery: "followUp", delayMs: 1000, firedCount: 0, createdAt: "2026-01-01T00:00:02Z", durable: false },
+  );
+  const timersPage1 = await callTool(h, owner.headers, "timers_list", {
+    mine: true,
+    sessionId: workerTx.sessionId,
+    limit: 1,
+  });
+  assert.equal(timersPage1.isError, false, JSON.stringify(timersPage1.data));
+  assert.deepEqual((timersPage1.data.timers as Array<{ id: string }>).map((x) => x.id), ["workermac:timer_a"]);
+  assert.ok(typeof timersPage1.data.nextCursor === "string");
+  const timersPage2 = await callTool(h, owner.headers, "timers_list", {
+    target: "self",
+    sessionId: workerTx.sessionId,
+    limit: 1,
+    cursor: timersPage1.data.nextCursor as string,
+  });
+  assert.deepEqual((timersPage2.data.timers as Array<{ id: string }>).map((x) => x.id), ["workermac:timer_b"]);
+  assert.equal(timersPage2.data.nextCursor, undefined);
 });

@@ -854,3 +854,49 @@ test("widget_create is callable on Axo Cloud, stores and publishes HTML, and ret
   assert.equal(pubQuota.structuredContent?.error?.code, "quota");
   fakeAssetsDO.publishWidget = origPublish;
 });
+
+test("cloud caller identity binds self defaults for agents_*, supervision, and timers tools", async () => {
+  const f = fixture();
+  const supervisionFilters: unknown[] = [];
+  const supervisionRemoves: unknown[] = [];
+  (f.manager as any).supervisionsList = async (filter: unknown) => { supervisionFilters.push(filter); return []; };
+  (f.manager as any).supervisionsRemove = async (input: unknown) => { supervisionRemoves.push(input); return { removed: true, supervisionIds: ["sup_1"], removedCount: 1 }; };
+  const originalMcpCall = f.host.mcpCall;
+  f.host.mcpCall = async (input: any) => {
+    const name = input.frame?.params?.name;
+    if (name === "agents_cancel") {
+      f.calls.push({ name, args: input.frame.params.arguments, access: input.access });
+      const data = { stopped: true };
+      return { result: { response: { jsonrpc: "2.0", id: input.frame.id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data } } } };
+    }
+    return originalMcpCall(input);
+  };
+  const tools = await createCloudTools(f.options);
+  const selfId = `studio:${SESSION}`;
+
+  assert.equal(data(await tools.call("agents_get", { mine: true })).agent.id, selfId);
+  assert.deepEqual(f.calls.at(-1), { name: "agents_get", args: { agentId: SESSION }, access: "all" });
+  assert.deepEqual(supervisionFilters.at(-1), { involving: { hostId: HOST, sessionId: SESSION } });
+  assert.equal(data(await tools.call("agents_get", { agentId: "self" })).agent.id, selfId);
+
+  assert.equal(data(await tools.call("agents_cancel", {})).stopped, true);
+  assert.deepEqual(f.calls.at(-1), { name: "agents_cancel", args: { agentId: SESSION }, access: "all" });
+  assert.equal(data(await tools.call("agents_cancel", { agentId: "self" })).stopped, true);
+
+  assert.ok(await tools.call("agents_delete", { mode: "archive" }));
+  assert.deepEqual(f.calls.at(-1), { name: "agents_delete", args: { agentId: SESSION, mode: "archive" }, access: "all" });
+
+  assert.deepEqual(data(await tools.call("agents_supervisions", { mine: true })).supervisions, []);
+  assert.deepEqual(supervisionFilters.at(-1), { involving: { hostId: HOST, sessionId: SESSION } });
+  assert.deepEqual(data(await tools.call("agents_unsupervise", { mine: true })).removedCount, 1);
+  assert.deepEqual(supervisionRemoves.at(-1), { worker: { hostId: HOST, sessionId: SESSION } });
+
+  assert.equal(data(await tools.call("agents_list", { mine: true })).agents[0].id, selfId);
+  assert.deepEqual(supervisionFilters.at(-1), { involving: { hostId: HOST, sessionId: SESSION } });
+
+  assert.equal(data(await tools.call("timers_list", { mine: true })).timers[0].id, "studio:timer1");
+  assert.equal(f.calls.at(-1)?.name, "timers_list");
+  assert.equal(f.calls.at(-1)?.args.target, SESSION);
+  assert.equal(f.calls.at(-1)?.args.mine, undefined);
+  assert.equal(f.calls.at(-1)?.args.sessionId, undefined);
+});

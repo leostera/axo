@@ -41,6 +41,7 @@ export async function createCloudTools(options: CloudToolsOptions) {
           accountId: options.accountId, clientId: `cloud_${options.sessionId}`,
           sessionDigest: `cloud_${options.sessionId}`, name, args: effectiveArgs,
           env: options.env, exports: scoped, ctx,
+          callerAgent: { hostId: options.hostId, sessionId: options.sessionId },
         });
       },
     },

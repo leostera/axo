@@ -258,7 +258,7 @@ export class AxoAccountManager extends DurableObject<Env> {
     return this.supervisions.upsert(input);
   }
 
-  supervisionsRemove(input: SupervisionRemoveInput): { removed: boolean; supervisionId?: string } {
+  supervisionsRemove(input: SupervisionRemoveInput): { removed: boolean; supervisionId?: string; supervisionIds: string[]; removedCount: number } {
     return this.supervisions.remove(input);
   }
 

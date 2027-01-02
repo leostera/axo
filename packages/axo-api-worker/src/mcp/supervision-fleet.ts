@@ -39,10 +39,16 @@ export type FleetSupervisionContext = {
   readonly findHostByRef: (ref: string) => SupervisionHost | null;
   readonly encodeFleetId: (hostName: string, rawId: string) => string;
   readonly decodeFleetId: (fleetId: string) => { hostName: string; rawId: string } | null;
+  /** Caller's own agent identity when known by the transport (e.g. an Axo Cloud session). */
+  readonly callerAgent?: AgentRef;
+  /** Resolves a bare session UUID to its host-qualified agent ref, when supported. */
+  readonly resolveSession?: (sessionId: string) => Promise<AgentRef | null>;
 };
 
 export type WireSupervision = {
   id: string;
+  /** Alias of `id` so callers can pass it straight to agents_unsupervise. */
+  supervisionId: string;
   supervisor: string;
   worker: string;
   on: SupervisionEvent[];
@@ -76,25 +82,31 @@ const VALID_EVENTS = new Set<string>(CANONICAL_SUPERVISION_EVENTS);
 const VALID_DELIVERIES = new Set<string>(["followUp", "steer"]);
 
 const SUPERVISION_TOOL_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
-  agents_supervise: new Set(["supervisor", "worker", "on", "delivery", "once"]),
-  agents_unsupervise: new Set(["supervisionId", "supervisor", "worker"]),
-  agents_supervisions: new Set(["supervisor", "worker"]),
+  agents_supervise: new Set(["supervisor", "worker", "on", "delivery", "once", "sessionId"]),
+  agents_unsupervise: new Set(["supervisionId", "supervisor", "worker", "mine", "role", "sessionId"]),
+  agents_supervisions: new Set(["supervisor", "worker", "mine", "role", "sessionId", "limit", "cursor"]),
 };
+
+const SUPERVISION_ROLES = new Set(["supervisor", "worker", "both"]);
+const SUPERVISION_LIST_LIMIT_DEFAULT = 100;
+const SUPERVISION_LIST_LIMIT_MAX = 200;
 
 export function fleetSupervisionToolDefinitions(): Array<Record<string, unknown>> {
   const idSchema = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
   const eventSchema = { type: "string", enum: ["completed", "blocked", "failed"] };
   const deliverySchema = { type: "string", enum: ["followUp", "steer"] };
+  const roleSchema = { type: "string", enum: ["supervisor", "worker", "both"] };
   return [
     {
       name: "agents_supervise",
       description:
-        "Register or update a durable Erlang/OTP-style supervision link so a supervisor agent (<host>:<sessionId>) automatically receives lifecycle signals when a worker agent completes, gets blocked waiting for input, or fails.",
+        "Register or update a durable Erlang/OTP-style supervision link so a supervisor agent (<host>:<sessionId>) automatically receives lifecycle signals when a worker agent completes, gets blocked waiting for input, or fails. Omit supervisor (or pass \"self\") to supervise as the calling agent when its identity is known (Cloud session or sessionId).",
       inputSchema: {
         type: "object",
         properties: {
-          supervisor: { ...idSchema, description: "Supervisor agent ID (<host>:<sessionId>)." },
+          supervisor: { ...idSchema, description: 'Supervisor agent ID (<host>:<sessionId>), or "self"/omitted for the calling agent.' },
           worker: { ...idSchema, description: "Worker agent ID (<host>:<sessionId>) to monitor." },
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID), used to resolve \"self\"." },
           on: {
             type: "array",
             minItems: 1,
@@ -110,20 +122,23 @@ export function fleetSupervisionToolDefinitions(): Array<Record<string, unknown>
             description: "When true, automatically remove this supervision after the first delivered signal (default: false).",
           },
         },
-        required: ["supervisor", "worker"],
+        required: ["worker"],
         additionalProperties: false,
       },
     },
     {
       name: "agents_unsupervise",
       description:
-        "Remove a supervision link by supervisionId or by (supervisor, worker) agent ID pair.",
+        "Remove supervision links by supervisionId, by worker alone, by supervisor alone, by (supervisor, worker) pair, or with mine: true for the calling agent's own links (default role: worker).",
       inputSchema: {
         type: "object",
         properties: {
           supervisionId: { ...idSchema, description: "Supervision ID returned by agents_supervise or agents_create." },
-          supervisor: { ...idSchema, description: "Supervisor agent ID (<host>:<sessionId>)." },
-          worker: { ...idSchema, description: "Worker agent ID (<host>:<sessionId>)." },
+          supervisor: { ...idSchema, description: 'Supervisor agent ID (<host>:<sessionId>), or "self".' },
+          worker: { ...idSchema, description: 'Worker agent ID (<host>:<sessionId>), or "self".' },
+          mine: { type: "boolean", description: 'Remove links involving the calling agent (requires a known caller identity or sessionId).' },
+          role: { ...roleSchema, description: 'With mine: which side of the link to remove (default: "worker").' },
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
         },
         additionalProperties: false,
       },
@@ -131,12 +146,17 @@ export function fleetSupervisionToolDefinitions(): Array<Record<string, unknown>
     {
       name: "agents_supervisions",
       description:
-        "Inspect active supervision links across the account, optionally filtered by supervisor and/or worker.",
+        'Inspect active supervision links, optionally filtered server-side by supervisor, worker, or mine: true for the calling agent\'s own links. Supports limit/cursor pagination.',
       inputSchema: {
         type: "object",
         properties: {
-          supervisor: { ...idSchema, description: "Filter by supervisor agent ID (<host>:<sessionId>)." },
-          worker: { ...idSchema, description: "Filter by worker agent ID (<host>:<sessionId>)." },
+          supervisor: { ...idSchema, description: 'Filter by supervisor agent ID (<host>:<sessionId>), or "self".' },
+          worker: { ...idSchema, description: 'Filter by worker agent ID (<host>:<sessionId>), or "self".' },
+          mine: { type: "boolean", description: 'Only links involving the calling agent (requires a known caller identity or sessionId).' },
+          role: { ...roleSchema, description: 'With mine: "supervisor", "worker", or "both" (default: "both").' },
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          limit: { type: "integer", minimum: 1, maximum: SUPERVISION_LIST_LIMIT_MAX },
+          cursor: { type: "string", minLength: 1, maxLength: 512 },
         },
         additionalProperties: false,
       },
@@ -222,6 +242,87 @@ function parseOnce(raw: unknown, field: string): { ok: true; once: boolean } | {
   return { ok: true, once: raw };
 }
 
+function parseRole(raw: unknown): { ok: true; role: "supervisor" | "worker" | "both" } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, role: "both" };
+  if (typeof raw !== "string" || !SUPERVISION_ROLES.has(raw)) {
+    return { ok: false, message: 'role must be "supervisor", "worker", or "both".' };
+  }
+  return { ok: true, role: raw as "supervisor" | "worker" | "both" };
+}
+
+async function resolveSelfRef(
+  ctx: FleetSupervisionContext,
+  args: Record<string, unknown>,
+): Promise<{ ok: true; ref: AgentRef } | { ok: false; code: SupervisionErrorCode; message: string }> {
+  const rawSession = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+  if (rawSession) {
+    if (ctx.decodeFleetId(rawSession)) return resolveAgentRef(ctx, rawSession, "sessionId");
+    const sid = sessionIdSchema.safeParse(rawSession);
+    if (!sid.success) return { ok: false, code: "unknownAgent", message: `Unknown sessionId "${rawSession}".` };
+    if (!ctx.resolveSession) {
+      return { ok: false, code: "unsupported", message: "Caller session lookup is unavailable." };
+    }
+    const ref = await ctx.resolveSession(sid.data);
+    if (!ref) return { ok: false, code: "unknownAgent", message: `Unknown sessionId "${rawSession}".` };
+    return { ok: true, ref };
+  }
+  if (ctx.callerAgent) return { ok: true, ref: ctx.callerAgent };
+  return {
+    ok: false,
+    code: "unsupported",
+    message: "Provide sessionId (your own <host>:<sessionId> or bare session UUID) or an explicit agentId.",
+  };
+}
+
+async function resolveRefOrSelf(
+  ctx: FleetSupervisionContext,
+  args: Record<string, unknown>,
+  raw: unknown,
+  field: string,
+): Promise<{ ok: true; ref: AgentRef; host: SupervisionHost } | { ok: false; code: SupervisionErrorCode; message: string }> {
+  if (typeof raw === "string" && raw.trim() === "self") {
+    const self = await resolveSelfRef(ctx, args);
+    if (!self.ok) return self;
+    const host = ctx.hosts.find((h) => h.hostId === self.ref.hostId) ?? null;
+    if (!host) return { ok: false, code: "unknownAgent", message: `Unknown host for ${field} "self".` };
+    return { ok: true, ref: self.ref, host };
+  }
+  if (typeof raw === "string" && raw.trim() && !raw.includes(":")) {
+    const sid = sessionIdSchema.safeParse(raw.trim());
+    if (sid.success && ctx.resolveSession) {
+      const ref = await ctx.resolveSession(sid.data);
+      if (ref) {
+        const host = ctx.hosts.find((h) => h.hostId === ref.hostId) ?? null;
+        if (host) return { ok: true, ref, host };
+      }
+    }
+  }
+  return resolveAgentRef(ctx, raw, field);
+}
+
+function encodeSupervisionCursor(sup: StoredSupervision): string {
+  const raw = JSON.stringify({ v: 1, createdAt: sup.createdAt, id: sup.id });
+  return `supc:${btoa(raw).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`;
+}
+
+function decodeSupervisionCursor(raw: unknown): { createdAt: string; id: string } | null {
+  if (typeof raw !== "string" || !raw.startsWith("supc:") || raw.length > 512) return null;
+  const body = raw.slice(5);
+  if (!body) return null;
+  try {
+    const padded = body.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (body.length % 4)) % 4);
+    const parsed = JSON.parse(atob(padded)) as { v?: unknown; createdAt?: unknown; id?: unknown };
+    if (parsed.v !== 1 || typeof parsed.createdAt !== "string" || typeof parsed.id !== "string") return null;
+    return { createdAt: parsed.createdAt, id: parsed.id };
+  } catch {
+    return null;
+  }
+}
+
+function afterSupervisionCursor(sup: StoredSupervision, cursor: { createdAt: string; id: string }): boolean {
+  return sup.createdAt > cursor.createdAt || (sup.createdAt === cursor.createdAt && sup.id > cursor.id);
+}
+
 async function verifyAgentExists(
   ctx: FleetSupervisionContext,
   ref: AgentRef,
@@ -248,6 +349,7 @@ export function formatWireSupervision(
   const workerHost = ctx.hosts.find((h) => h.hostId === sup.worker.hostId)?.name ?? sup.worker.hostId;
   return {
     id: sup.id,
+    supervisionId: sup.id,
     supervisor: ctx.encodeFleetId(supHost, sup.supervisor.sessionId),
     worker: ctx.encodeFleetId(workerHost, sup.worker.sessionId),
     on: sup.on,
@@ -292,9 +394,17 @@ export async function handleFleetSupervisionToolCall(
 
   switch (toolName) {
     case "agents_supervise": {
-      const supervisor = resolveAgentRef(ctx, args.supervisor, "supervisor");
+      const supervisor =
+        args.supervisor === undefined || (typeof args.supervisor === "string" && args.supervisor.trim() === "self")
+          ? await resolveSelfRef(ctx, args).then((self) => {
+              if (!self.ok) return self;
+              const host = ctx.hosts.find((h) => h.hostId === self.ref.hostId) ?? null;
+              if (!host) return { ok: false as const, code: "unknownAgent" as const, message: 'Unknown host for supervisor "self".' };
+              return { ok: true as const, ref: self.ref, host };
+            })
+          : await resolveRefOrSelf(ctx, args, args.supervisor, "supervisor");
       if (!supervisor.ok) return errResult(supervisor.code, supervisor.message);
-      const worker = resolveAgentRef(ctx, args.worker, "worker");
+      const worker = await resolveRefOrSelf(ctx, args, args.worker, "worker");
       if (!worker.ok) return errResult(worker.code, worker.message);
       if (
         supervisor.ref.hostId === worker.ref.hostId &&
@@ -336,56 +446,140 @@ export async function handleFleetSupervisionToolCall(
         typeof args.supervisionId === "string" && args.supervisionId.trim()
           ? args.supervisionId.trim()
           : undefined;
+      if (args.mine !== undefined && typeof args.mine !== "boolean") {
+        return errResult("unsupported", "mine must be a boolean.");
+      }
+      const mine = args.mine === true;
+      const role = parseRole(args.role);
+      if (!role.ok) return errResult("unsupported", role.message);
+      if (args.role !== undefined && !mine) {
+        return errResult("unsupported", "role requires mine: true.");
+      }
       const hasSup = args.supervisor !== undefined;
       const hasWorker = args.worker !== undefined;
-      if (!supervisionId && !(hasSup && hasWorker)) {
+      if (!supervisionId && !mine && !hasSup && !hasWorker) {
         return errResult(
           "unsupported",
-          "Provide supervisionId, or both supervisor and worker.",
+          "Provide supervisionId, worker, supervisor, or mine: true.",
         );
       }
+      if (mine && hasSup && hasWorker) {
+        return errResult("unsupported", "mine cannot be combined with both supervisor and worker.");
+      }
+
       let supervisor: AgentRef | undefined;
       let worker: AgentRef | undefined;
-      if (hasSup) {
-        const parsed = resolveAgentRef(ctx, args.supervisor, "supervisor");
-        if (!parsed.ok) return okResult({ removed: false });
-        supervisor = parsed.ref;
+      let involving: AgentRef | undefined;
+      if (mine) {
+        const self = await resolveSelfRef(ctx, args);
+        if (!self.ok) return errResult(self.code, self.message);
+        const effectiveRole = args.role === undefined ? "worker" : role.role;
+        if (hasSup) {
+          const parsed = await resolveRefOrSelf(ctx, args, args.supervisor, "supervisor");
+          if (!parsed.ok) return parsed.code === "unsupported" ? errResult(parsed.code, parsed.message) : okResult({ removed: false, removedCount: 0, supervisionIds: [] });
+          supervisor = parsed.ref;
+          worker = self.ref;
+        } else if (hasWorker) {
+          const parsed = await resolveRefOrSelf(ctx, args, args.worker, "worker");
+          if (!parsed.ok) return parsed.code === "unsupported" ? errResult(parsed.code, parsed.message) : okResult({ removed: false, removedCount: 0, supervisionIds: [] });
+          supervisor = self.ref;
+          worker = parsed.ref;
+        } else if (effectiveRole === "supervisor") {
+          supervisor = self.ref;
+        } else if (effectiveRole === "worker") {
+          worker = self.ref;
+        } else {
+          involving = self.ref;
+        }
+      } else {
+        if (hasSup) {
+          const parsed = await resolveRefOrSelf(ctx, args, args.supervisor, "supervisor");
+          if (!parsed.ok) return parsed.code === "unsupported" ? errResult(parsed.code, parsed.message) : okResult({ removed: false, removedCount: 0, supervisionIds: [] });
+          supervisor = parsed.ref;
+        }
+        if (hasWorker) {
+          const parsed = await resolveRefOrSelf(ctx, args, args.worker, "worker");
+          if (!parsed.ok) return parsed.code === "unsupported" ? errResult(parsed.code, parsed.message) : okResult({ removed: false, removedCount: 0, supervisionIds: [] });
+          worker = parsed.ref;
+        }
       }
-      if (hasWorker) {
-        const parsed = resolveAgentRef(ctx, args.worker, "worker");
-        if (!parsed.ok) return okResult({ removed: false });
-        worker = parsed.ref;
-      }
+
       const res = await manager.supervisionsRemove({
         ...(supervisionId ? { supervisionId } : {}),
         ...(supervisor ? { supervisor } : {}),
         ...(worker ? { worker } : {}),
+        ...(involving ? { involving } : {}),
       });
+      const supervisionIds = res.supervisionIds ?? (res.supervisionId ? [res.supervisionId] : []);
+      const removedCount = res.removedCount ?? (res.removed ? supervisionIds.length : 0);
       return okResult({
         removed: res.removed,
+        removedCount,
+        supervisionIds,
         ...(res.supervisionId ? { supervisionId: res.supervisionId } : {}),
       });
     }
 
     case "agents_supervisions": {
+      if (args.mine !== undefined && typeof args.mine !== "boolean") {
+        return errResult("unsupported", "mine must be a boolean.");
+      }
+      const mine = args.mine === true;
+      const role = parseRole(args.role);
+      if (!role.ok) return errResult("unsupported", role.message);
+      if (args.role !== undefined && !mine) {
+        return errResult("unsupported", "role requires mine: true.");
+      }
+      const hasSup = args.supervisor !== undefined;
+      const hasWorker = args.worker !== undefined;
+      if (mine && (hasSup || hasWorker)) {
+        return errResult("unsupported", "mine cannot be combined with supervisor or worker; use one or the other.");
+      }
+      let limit = SUPERVISION_LIST_LIMIT_DEFAULT;
+      if (args.limit !== undefined) {
+        if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > SUPERVISION_LIST_LIMIT_MAX) {
+          return errResult("unsupported", `limit must be between 1 and ${SUPERVISION_LIST_LIMIT_MAX}.`);
+        }
+        limit = args.limit;
+      }
+      let cursor: { createdAt: string; id: string } | null = null;
+      if (args.cursor !== undefined) {
+        cursor = decodeSupervisionCursor(args.cursor);
+        if (!cursor) return errResult("unsupported", "Invalid supervision pagination cursor.");
+      }
+
       let supervisor: AgentRef | undefined;
       let worker: AgentRef | undefined;
-      if (args.supervisor !== undefined) {
-        const parsed = resolveAgentRef(ctx, args.supervisor, "supervisor");
-        if (!parsed.ok) return okResult({ supervisions: [] });
-        supervisor = parsed.ref;
-      }
-      if (args.worker !== undefined) {
-        const parsed = resolveAgentRef(ctx, args.worker, "worker");
-        if (!parsed.ok) return okResult({ supervisions: [] });
-        worker = parsed.ref;
+      let involving: AgentRef | undefined;
+      if (mine) {
+        const self = await resolveSelfRef(ctx, args);
+        if (!self.ok) return errResult(self.code, self.message);
+        if (role.role === "supervisor") supervisor = self.ref;
+        else if (role.role === "worker") worker = self.ref;
+        else involving = self.ref;
+      } else {
+        if (hasSup) {
+          const parsed = await resolveRefOrSelf(ctx, args, args.supervisor, "supervisor");
+          if (!parsed.ok) return parsed.code === "unsupported" ? errResult(parsed.code, parsed.message) : okResult({ supervisions: [] });
+          supervisor = parsed.ref;
+        }
+        if (hasWorker) {
+          const parsed = await resolveRefOrSelf(ctx, args, args.worker, "worker");
+          if (!parsed.ok) return parsed.code === "unsupported" ? errResult(parsed.code, parsed.message) : okResult({ supervisions: [] });
+          worker = parsed.ref;
+        }
       }
       const list = await manager.supervisionsList({
         ...(supervisor ? { supervisor } : {}),
         ...(worker ? { worker } : {}),
+        ...(involving ? { involving } : {}),
       });
+      const filtered = cursor ? list.filter((sup) => afterSupervisionCursor(sup, cursor!)) : list;
+      const page = filtered.slice(0, limit);
+      const nextCursor = filtered.length > limit ? encodeSupervisionCursor(page[page.length - 1]!) : undefined;
       return okResult({
-        supervisions: list.map((sup) => formatWireSupervision(ctx, sup)),
+        supervisions: page.map((sup) => formatWireSupervision(ctx, sup)),
+        ...(nextCursor ? { nextCursor } : {}),
       });
     }
 
@@ -417,8 +611,25 @@ export async function validateSupervisorForCreate(
       retry: "never",
     };
   }
-  const supervisor = resolveAgentRef(ctx, args.supervisor, "supervisor");
-  if (!supervisor.ok) return { ok: false, code: supervisor.code, message: supervisor.message, retry: "never" };
+  const supervisor =
+    typeof args.supervisor === "string" && args.supervisor.trim() === "self"
+      ? await (async () => {
+          if (!ctx.callerAgent) {
+            return { ok: false as const, code: "unsupported" as const, message: 'supervisor "self" requires a known caller identity.', retry: "never" as const };
+          }
+          const host = ctx.hosts.find((h) => h.hostId === ctx.callerAgent!.hostId);
+          if (!host) return { ok: false as const, code: "unknownAgent" as const, message: 'Unknown host for supervisor "self".', retry: "never" as const };
+          return { ok: true as const, ref: ctx.callerAgent, host };
+        })()
+      : resolveAgentRef(ctx, args.supervisor, "supervisor");
+  if (!supervisor.ok) {
+    return {
+      ok: false,
+      code: supervisor.code,
+      message: supervisor.message,
+      retry: "never",
+    };
+  }
 
   const events = parseSupervisionEvents(args.superviseOn, "superviseOn");
   if (!events.ok) return { ok: false, code: "unsupported", message: events.message, retry: "never" };

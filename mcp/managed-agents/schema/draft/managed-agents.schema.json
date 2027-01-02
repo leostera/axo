@@ -627,6 +627,12 @@
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
         },
+        "supervisionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
         "supervisor": {
           "type": "string",
           "minLength": 1,
@@ -848,6 +854,33 @@
         "cursor": {
           "type": "string",
           "minLength": 1
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "supervisor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "worker": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "mine": {
+          "type": "boolean"
         }
       }
     },
@@ -963,11 +996,17 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "mine": {
+          "type": "boolean"
         }
-      },
-      "required": [
-        "agentId"
-      ]
+      }
     },
     "agents_get.output": {
       "type": "object",
@@ -1060,6 +1099,96 @@
             "createdAt",
             "updatedAt"
           ]
+        },
+        "supervisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "supervisionId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "supervisor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "worker": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "on": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "completed",
+                    "blocked",
+                    "failed"
+                  ]
+                }
+              },
+              "delivery": {
+                "type": "string",
+                "enum": [
+                  "followUp",
+                  "steer"
+                ]
+              },
+              "once": {
+                "type": "boolean"
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "_meta": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              }
+            },
+            "required": [
+              "id",
+              "supervisor",
+              "worker",
+              "on",
+              "delivery",
+              "once",
+              "createdAt",
+              "updatedAt"
+            ]
+          }
+        },
+        "supervisionIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_.:-]+$"
+          }
         }
       },
       "required": [
@@ -1341,6 +1470,12 @@
           "type": "object",
           "properties": {
             "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "supervisionId": {
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
@@ -2049,16 +2184,22 @@
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
         },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "mine": {
+          "type": "boolean"
+        },
         "submissionId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
         }
-      },
-      "required": [
-        "agentId"
-      ]
+      }
     },
     "agents_cancel.output": {
       "type": "object",
@@ -2184,6 +2325,15 @@
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
         },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "mine": {
+          "type": "boolean"
+        },
         "mode": {
           "type": "string",
           "enum": [
@@ -2193,7 +2343,6 @@
         }
       },
       "required": [
-        "agentId",
         "mode"
       ]
     },
@@ -2306,6 +2455,12 @@
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
         },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
         "on": {
           "minItems": 1,
           "type": "array",
@@ -2330,7 +2485,6 @@
         }
       },
       "required": [
-        "supervisor",
         "worker"
       ]
     },
@@ -2341,6 +2495,12 @@
           "type": "object",
           "properties": {
             "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "supervisionId": {
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
@@ -2438,6 +2598,23 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "supervisor",
+            "worker",
+            "both"
+          ]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
         }
       }
     },
@@ -2452,6 +2629,20 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "supervisionIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_.:-]+$"
+          }
+        },
+        "removedCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -2472,6 +2663,33 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "supervisor",
+            "worker",
+            "both"
+          ]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
         }
       }
     },
@@ -2484,6 +2702,12 @@
             "type": "object",
             "properties": {
               "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "supervisionId": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
@@ -2552,6 +2776,10 @@
               "updatedAt"
             ]
           }
+        },
+        "nextCursor": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [

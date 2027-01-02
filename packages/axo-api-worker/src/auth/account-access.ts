@@ -74,7 +74,7 @@ type AccountStub = {
   projectDefaultsUpdate?(patch: ProjectDefaultsPatch): Promise<ProjectDefaults>;
   projectUsage?(request: ProjectUsageRequest, signIn: SignIn): Promise<ProjectUsageOutcome>;
   supervisionsUpsert?(input: SupervisionUpsertInput): Promise<SupervisionUpsertOutcome>;
-  supervisionsRemove?(input: SupervisionRemoveInput): Promise<{ removed: boolean; supervisionId?: string }>;
+  supervisionsRemove?(input: SupervisionRemoveInput): Promise<{ removed: boolean; supervisionId?: string; supervisionIds?: string[]; removedCount?: number }>;
   supervisionsList?(filter?: SupervisionListFilter): Promise<StoredSupervision[]>;
   supervisionsRemoveAgent?(ref: { hostId: string; sessionId: string }): Promise<number>;
   createPairing?(codeVerifier: string, pairingId: string, now: number, expiresAt: number): Promise<"created" | "collision" | "limited">;

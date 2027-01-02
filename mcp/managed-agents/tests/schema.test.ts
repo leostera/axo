@@ -239,14 +239,39 @@ test("supervision schemas validate supervise, unsupervise, supervisions, and spa
     supervisor: validSup.supervisor,
     worker: validSup.worker,
   });
-  // Must provide either supervisionId or (supervisor, worker).
+  // Worker-only and supervisor-only removal avoid a list-then-filter dance.
+  TOOLS.agents_unsupervise.input.parse({ worker: validSup.worker });
+  TOOLS.agents_unsupervise.input.parse({ supervisor: validSup.supervisor });
+  TOOLS.agents_unsupervise.input.parse({ mine: true, role: "worker", sessionId: "s-1" });
+  // Must provide supervisionId, a ref, or mine: true.
   assert.throws(() => TOOLS.agents_unsupervise.input.parse({}));
-  assert.throws(() => TOOLS.agents_unsupervise.input.parse({ supervisor: validSup.supervisor }));
   TOOLS.agents_unsupervise.output.parse({ removed: true, supervisionId: validSup.id });
+  TOOLS.agents_unsupervise.output.parse({
+    removed: true,
+    supervisionId: validSup.id,
+    supervisionIds: [validSup.id],
+    removedCount: 1,
+  });
 
   TOOLS.agents_supervisions.input.parse({});
   TOOLS.agents_supervisions.input.parse({ supervisor: validSup.supervisor });
+  TOOLS.agents_supervisions.input.parse({ mine: true, role: "both", sessionId: "s-1", limit: 10, cursor: "supc:x" });
   TOOLS.agents_supervisions.output.parse({ supervisions: [validSup] });
+  TOOLS.agents_supervisions.output.parse({ supervisions: [validSup], nextCursor: "supc:x" });
+
+  // Self defaults / filters are additive and keep explicit IDs valid.
+  TOOLS.agents_supervise.input.parse({ worker: validSup.worker, sessionId: "s-1" });
+  TOOLS.agents_get.input.parse({});
+  TOOLS.agents_get.input.parse({ mine: true, sessionId: "s-1" });
+  TOOLS.agents_get.output.parse({ agent: {
+    id: validSup.worker, name: "worker", harness: "pi", status: "idle",
+    createdAt: validSup.createdAt, updatedAt: validSup.updatedAt,
+  }, supervisions: [{ ...validSup, supervisionId: validSup.id }], supervisionIds: [validSup.id] });
+  TOOLS.agents_cancel.input.parse({});
+  TOOLS.agents_cancel.input.parse({ mine: true, sessionId: "s-1", submissionId: "sub_1" });
+  TOOLS.agents_delete.input.parse({ mode: "archive" });
+  TOOLS.agents_delete.input.parse({ mine: true, sessionId: "s-1", mode: "archive" });
+  TOOLS.agents_list.input.parse({ mine: true, sessionId: "s-1", supervisor: "self" });
 
   TOOLS.agents_create.input.parse({
     idempotencyKey: "spawn-monitor-key-1",

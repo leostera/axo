@@ -278,6 +278,7 @@ export type SupervisionDelivery = z.infer<typeof SupervisionDeliverySchema>;
 
 export const SupervisionSchema = z.object({
   id: IdSchema,
+  supervisionId: IdSchema.optional(),
   supervisor: IdSchema,
   worker: IdSchema,
   on: z.array(SupervisionEventSchema).min(1),
@@ -343,6 +344,11 @@ export const AgentsListInputSchema = z.object({
   status: z.array(AgentStatusSchema).min(1).optional(),
   limit: z.number().int().min(1).max(LIMITS.listLimitMax).optional(),
   cursor: z.string().min(1).optional(),
+  agentId: IdSchema.optional(),
+  sessionId: IdSchema.optional(),
+  supervisor: IdSchema.optional(),
+  worker: IdSchema.optional(),
+  mine: z.boolean().optional(),
 });
 export const AgentsListOutputSchema = z.object({
   agents: z.array(AgentSchema),
@@ -350,10 +356,14 @@ export const AgentsListOutputSchema = z.object({
 });
 
 export const AgentsGetInputSchema = z.object({
-  agentId: IdSchema,
+  agentId: IdSchema.optional(),
+  sessionId: IdSchema.optional(),
+  mine: z.boolean().optional(),
 });
 export const AgentsGetOutputSchema = z.object({
   agent: AgentSchema,
+  supervisions: z.array(SupervisionSchema).optional(),
+  supervisionIds: z.array(IdSchema).optional(),
 });
 
 export const AgentsSessionsInputSchema = z.strictObject({
@@ -450,7 +460,9 @@ export const AgentsHistoryOutputSchema = z.object({
 });
 
 export const AgentsCancelInputSchema = z.object({
-  agentId: IdSchema,
+  agentId: IdSchema.optional(),
+  sessionId: IdSchema.optional(),
+  mine: z.boolean().optional(),
   submissionId: IdSchema.optional(),
 });
 export const AgentsCancelOutputSchema = z.object({
@@ -459,7 +471,9 @@ export const AgentsCancelOutputSchema = z.object({
 });
 
 export const AgentsDeleteInputSchema = z.object({
-  agentId: IdSchema,
+  agentId: IdSchema.optional(),
+  sessionId: IdSchema.optional(),
+  mine: z.boolean().optional(),
   mode: DeleteModeSchema,
 });
 export const AgentsDeleteOutputSchema = z.object({
@@ -468,13 +482,14 @@ export const AgentsDeleteOutputSchema = z.object({
 
 export const AgentsSuperviseInputSchema = z
   .object({
-    supervisor: IdSchema,
+    supervisor: IdSchema.optional(),
     worker: IdSchema,
+    sessionId: IdSchema.optional(),
     on: z.array(SupervisionEventSchema).min(1).optional(),
     delivery: SupervisionDeliverySchema.optional(),
     once: z.boolean().optional(),
   })
-  .refine((v) => v.supervisor !== v.worker, {
+  .refine((v) => v.supervisor === undefined || v.supervisor !== v.worker, {
     message: "supervisor and worker must be distinct agents",
     path: ["worker"],
   });
@@ -488,26 +503,39 @@ export const AgentsUnsuperviseInputSchema = z
     supervisionId: IdSchema.optional(),
     supervisor: IdSchema.optional(),
     worker: IdSchema.optional(),
+    mine: z.boolean().optional(),
+    role: z.enum(["supervisor", "worker", "both"]).optional(),
+    sessionId: IdSchema.optional(),
   })
   .refine(
     (v) =>
       v.supervisionId !== undefined ||
-      (v.supervisor !== undefined && v.worker !== undefined),
+      v.supervisor !== undefined ||
+      v.worker !== undefined ||
+      v.mine === true,
     {
-      message: "provide supervisionId, or both supervisor and worker",
+      message: "provide supervisionId, worker, supervisor, or mine: true",
     },
   );
 export const AgentsUnsuperviseOutputSchema = z.object({
   removed: z.boolean(),
   supervisionId: IdSchema.optional(),
+  supervisionIds: z.array(IdSchema).optional(),
+  removedCount: z.number().int().min(0).optional(),
 });
 
 export const AgentsSupervisionsInputSchema = z.object({
   supervisor: IdSchema.optional(),
   worker: IdSchema.optional(),
+  mine: z.boolean().optional(),
+  role: z.enum(["supervisor", "worker", "both"]).optional(),
+  sessionId: IdSchema.optional(),
+  limit: z.number().int().min(1).max(LIMITS.listLimitMax * 2).optional(),
+  cursor: z.string().min(1).max(512).optional(),
 });
 export const AgentsSupervisionsOutputSchema = z.object({
   supervisions: z.array(SupervisionSchema),
+  nextCursor: z.string().min(1).optional(),
 });
 
 export const TOOLS = {

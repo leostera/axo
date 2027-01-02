@@ -3,7 +3,7 @@ import { agentSessions, agentSessionsTool } from "./agent-sessions";
 import { IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
 import { CLOUD_HOST_KIND } from "../cloud-host";
 import { agentTextProperty } from "../mcp/agent-metadata";
-import { hostIdSchema } from "@axo/protocol/v1";
+import { hostIdSchema, sessionIdSchema } from "@axo/protocol/v1";
 import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
 import type { AuthEnvironment } from "../auth/config";
 import { serviceName } from "../apps/service-name";
@@ -83,11 +83,13 @@ import {
   SUPERVISION_TOOL_NAMES,
   attachSupervisorAfterCreate,
   fleetSupervisionToolDefinitions,
+  formatWireSupervision,
   handleFleetSupervisionToolCall,
   validateSupervisorForCreate,
   type FleetSupervisionContext,
   type ValidatedCreateSupervisor,
 } from "../mcp/supervision-fleet";
+import type { AgentRef } from "../supervision-store";
 import {
   MCPFS_EVENT_TOOL_NAMES,
   mcpfsEventsListInputSchema,
@@ -127,16 +129,16 @@ const VALID_AGENT_STATUSES = new Set([
 ]);
 
 const PER_HOST_MANAGED_AGENT_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
-  agents_list: new Set(["status", "limit", "cursor"]),
-  agents_get: new Set(["agentId"]),
+  agents_list: new Set(["status", "limit", "cursor", "agentId", "sessionId", "supervisor", "worker", "mine"]),
+  agents_get: new Set(["agentId", "sessionId", "mine"]),
   agents_sessions: new Set(["agentId", "limit", "cursor"]),
   agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "purpose", "statusText", "sessionId", "model", "instructions", "workspace"]),
   agents_update: new Set(["agentId", "name", "emoji", "purpose", "statusText"]),
-  agents_prompt: new Set(["agentId", "requestId", "text", "delivery", "sender"]),
-  agents_submission: new Set(["agentId", "submissionId", "waitMs"]),
-  agents_history: new Set(["agentId", "from", "cursor", "limit", "format"]),
-  agents_cancel: new Set(["agentId", "submissionId"]),
-  agents_delete: new Set(["agentId", "mode"]),
+  agents_prompt: new Set(["agentId", "requestId", "text", "delivery", "sender", "sessionId", "mine"]),
+  agents_submission: new Set(["agentId", "submissionId", "waitMs", "sessionId", "mine"]),
+  agents_history: new Set(["agentId", "from", "cursor", "limit", "format", "sessionId", "mine"]),
+  agents_cancel: new Set(["agentId", "submissionId", "sessionId", "mine"]),
+  agents_delete: new Set(["agentId", "mode", "sessionId", "mine"]),
 };
 
 const cachedAllowedKeysByProfile = new Map<McpProfile, Map<string, ReadonlySet<string>>>();
@@ -634,13 +636,14 @@ export async function callAccountTool(input: {
   env: ManagedAgentsMcpEnv;
   exports: AuthExports;
   ctx: ExecutionContext;
+  callerAgent?: AgentRef;
 }): Promise<unknown> {
   const hosts = await listResolvedHosts(input.accountId, input.exports, input.ctx);
   if (!hosts) throw new Error("Account directory unavailable");
   const response = await handleAccountToolCall(
     "https://axo.leostera.dev/mcp", input.env, input.exports,
     { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: input.name, arguments: input.args } },
-    input.accountId, input.sessionDigest, input.clientId, "all", hosts, input.ctx,
+    input.accountId, input.sessionDigest, input.clientId, "all", hosts, input.ctx, undefined, input.callerAgent,
   );
   const envelope = await response.json() as { result?: unknown; error?: unknown };
   return envelope.error ? { isError: true, error: envelope.error } : envelope.result;
@@ -658,6 +661,7 @@ async function handleAccountToolCall(
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
   profile: McpProfile = "all",
+  callerAgent?: AgentRef,
 ): Promise<Response> {
   if (!isRecord(body.params) || typeof body.params.name !== "string") {
     return jsonRpcError(body.id ?? null, -32602, "tools/call requires params.name");
@@ -712,6 +716,11 @@ async function handleAccountToolCall(
     encodeFleetId,
   });
 
+  const resolveSession = async (sessionId: string): Promise<AgentRef | null> => {
+    const resolved = await resolveSessionAcrossHosts(hosts, sessionId, accountId, clientId, access, ctx);
+    return resolved ? resolved.ref : null;
+  };
+
   const supervisionContext = (): FleetSupervisionContext => ({
     accountId,
     access,
@@ -721,6 +730,8 @@ async function handleAccountToolCall(
     findHostByRef: (ref) => findHostByRef(hosts, ref),
     encodeFleetId,
     decodeFleetId,
+    ...(callerAgent ? { callerAgent } : {}),
+    resolveSession,
   });
 
   if (SUPERVISION_TOOL_NAMES.has(toolName)) {
@@ -792,6 +803,7 @@ async function handleAccountToolCall(
         findHostByRef: (ref) => findHostByRef(hosts, ref),
         encodeFleetId,
         decodeFleetId,
+        ...(callerAgent ? { callerAgent } : {}),
       },
       body.id ?? null,
       toolName,
@@ -864,6 +876,7 @@ async function handleAccountToolCall(
       ctx,
       projectsContext(),
       profile,
+      callerAgent,
     );
   }
 
@@ -909,7 +922,9 @@ async function handleAccountToolCall(
       hosts,
       ctx,
       projectsContext(),
+      supervisionContext(),
       profile,
+      callerAgent,
     );
   }
 
@@ -945,6 +960,7 @@ async function handleFleetAgentsList(
   ctx: ExecutionContext,
   projectsCtx: FleetProjectsContext,
   profile: McpProfile = "all",
+  callerAgent?: AgentRef,
 ): Promise<Response> {
   let limit = 50;
   if (args.limit !== undefined) {
@@ -972,6 +988,32 @@ async function handleFleetAgentsList(
         ),
       );
     }
+  }
+
+  if (args.mine !== undefined && typeof args.mine !== "boolean") {
+    return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported", "mine must be a boolean.", "never"));
+  }
+  const mine = args.mine === true;
+  for (const field of ["agentId", "sessionId", "supervisor", "worker"] as const) {
+    const value = args[field];
+    if (value !== undefined && (typeof value !== "string" || value.trim().length === 0)) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("unsupported", `${field} must be a non-empty string.`, "never"),
+      );
+    }
+  }
+  if (args.supervisor !== undefined && args.worker !== undefined) {
+    return jsonRpcResult(
+      rpcId,
+      managedAgentsErrorResult("unsupported", "Provide supervisor or worker, not both.", "never"),
+    );
+  }
+  if (mine && (args.agentId !== undefined || args.supervisor !== undefined || args.worker !== undefined)) {
+    return jsonRpcResult(
+      rpcId,
+      managedAgentsErrorResult("unsupported", "mine cannot be combined with agentId, supervisor, or worker.", "never"),
+    );
   }
 
   let frontier: Record<string, string> = {};
@@ -1013,10 +1055,110 @@ async function handleFleetAgentsList(
     projectMembersByHost = resolved.membersByHost;
   }
 
+  let supervisionMembersByHost: Map<string, Set<string>> | null = null;
+  if (mine || args.supervisor !== undefined || args.worker !== undefined) {
+    const manager = projectsCtx.exports.AxoAccountManager?.getByName(accountId);
+    if (!manager?.supervisionsList) {
+      return jsonRpcResult(
+        rpcId,
+        managedAgentsErrorResult("internal", "Account directory does not support supervision.", "unknown"),
+      );
+    }
+    const allowed = new Map<string, Set<string>>();
+    const addRef = (ref: AgentRef) => {
+      let set = allowed.get(ref.hostId);
+      if (!set) {
+        set = new Set();
+        allowed.set(ref.hostId, set);
+      }
+      set.add(ref.sessionId);
+    };
+    if (mine) {
+      const self = await resolveSelfTarget(args, callerAgent, hosts, accountId, clientId, access, ctx);
+      if (!self.ok) {
+        return jsonRpcResult(rpcId, managedAgentsErrorResult(self.code, self.message, "never"));
+      }
+      addRef(self.ref);
+      const sups = await manager.supervisionsList({ involving: self.ref });
+      for (const sup of sups) {
+        addRef(sup.supervisor);
+        addRef(sup.worker);
+      }
+    } else if (args.supervisor !== undefined) {
+      const resolved = await resolveAgentTarget(args.supervisor, args, callerAgent, hosts, accountId, clientId, access, ctx);
+      if (!resolved.ok) {
+        if (resolved.code === "unknownAgent") return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+        return jsonRpcResult(rpcId, managedAgentsErrorResult(resolved.code, resolved.message, "never"));
+      }
+      const sups = await manager.supervisionsList({ supervisor: resolved.ref });
+      for (const sup of sups) addRef(sup.worker);
+    } else {
+      const resolved = await resolveAgentTarget(args.worker, args, callerAgent, hosts, accountId, clientId, access, ctx);
+      if (!resolved.ok) {
+        if (resolved.code === "unknownAgent") return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+        return jsonRpcResult(rpcId, managedAgentsErrorResult(resolved.code, resolved.message, "never"));
+      }
+      const sups = await manager.supervisionsList({ worker: resolved.ref });
+      for (const sup of sups) addRef(sup.supervisor);
+    }
+    if (allowed.size === 0) return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+    supervisionMembersByHost = allowed;
+  }
+
+  let membersByHost: Map<string, Set<string>> | null = null;
+  if (projectMembersByHost && supervisionMembersByHost) {
+    membersByHost = new Map();
+    for (const [hostId, projectSet] of projectMembersByHost) {
+      const supervisionSet = supervisionMembersByHost.get(hostId);
+      if (!supervisionSet) continue;
+      const intersection = new Set([...projectSet].filter((id) => supervisionSet.has(id)));
+      if (intersection.size > 0) membersByHost.set(hostId, intersection);
+    }
+    if (membersByHost.size === 0) return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+  } else {
+    membersByHost = projectMembersByHost ?? supervisionMembersByHost;
+  }
+
+  if (args.agentId !== undefined) {
+    const resolved = await resolveAgentTarget(args.agentId, args, callerAgent, hosts, accountId, clientId, access, ctx);
+    if (!resolved.ok) {
+      if (resolved.code === "unknownAgent") return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+      return jsonRpcResult(rpcId, managedAgentsErrorResult(resolved.code, resolved.message, "never"));
+    }
+    const { target, ref } = resolved;
+    if (membersByHost) {
+      const hostSet = membersByHost.get(ref.hostId);
+      if (!hostSet || !hostSet.has(ref.sessionId)) {
+        return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+      }
+    }
+    const outcome = await callHostMcp(
+      accountId,
+      target.hostId,
+      clientId,
+      access,
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agents_get", arguments: { agentId: ref.sessionId } } },
+      8_000,
+      ctx,
+    );
+    const payload = extractHostToolPayload(outcome);
+    if (!payload || payload.isError || !isRecord(payload.data) || !isRecord(payload.data.agent)) {
+      return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+    }
+    const agent = payload.data.agent;
+    if (args.status !== undefined) {
+      const statuses = args.status as string[];
+      if (typeof agent.status !== "string" || !statuses.includes(agent.status)) {
+        return jsonRpcResult(rpcId, toolSuccessResult({ agents: [] }));
+      }
+    }
+    return jsonRpcResult(rpcId, toolSuccessResult({ agents: [rewriteAgentForFleet(target.name, agent)] }));
+  }
+
   const queryHosts = hosts.filter((h) => {
     if (frontier[h.hostId] === "done") return false;
-    if (projectMembersByHost !== null) {
-      const members = projectMembersByHost.get(h.hostId);
+    if (membersByHost !== null) {
+      const members = membersByHost.get(h.hostId);
       if (!members || members.size === 0) return false;
     }
     return true;
@@ -1024,7 +1166,7 @@ async function handleFleetAgentsList(
 
   const hostPages = await Promise.all(
     queryHosts.map(async (host): Promise<FleetHostPage> => {
-      const memberSet = projectMembersByHost?.get(host.hostId) ?? null;
+      const memberSet = membersByHost?.get(host.hostId) ?? null;
       if (!memberSet) {
         const hostArgs: Record<string, unknown> = { limit };
         if (args.status !== undefined) hostArgs.status = args.status;
@@ -1054,7 +1196,7 @@ async function handleFleetAgentsList(
         };
       }
 
-      // Project-filtered query: paginate through the host until all project members on this host
+      // Filtered query: paginate through the host until all matching members on this host
       // are found or the host is exhausted, so members beyond the first unfiltered page are never missed.
       const matched: Array<Record<string, unknown>> = [];
       const seenIds = new Set<string>();
@@ -1355,6 +1497,127 @@ async function handleFleetAgentsCreate(
   }
 }
 
+type AgentTargetResolution =
+  | { ok: true; target: ResolvedHost; ref: AgentRef }
+  | { ok: false; code: string; message: string };
+
+async function resolveSessionAcrossHosts(
+  hosts: ResolvedHost[],
+  rawSessionId: string,
+  accountId: string,
+  clientId: string,
+  access: AgentAccessLevel,
+  ctx: ExecutionContext,
+): Promise<{ host: ResolvedHost; ref: AgentRef } | null> {
+  const parsed = sessionIdSchema.safeParse(rawSessionId);
+  if (!parsed.success) return null;
+  const matches: Array<{ host: ResolvedHost; ref: AgentRef }> = [];
+  await Promise.all(hosts.map(async (host) => {
+    const outcome = await callHostMcp(
+      accountId,
+      host.hostId,
+      clientId,
+      access,
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agents_get", arguments: { agentId: parsed.data } } },
+      8_000,
+      ctx,
+    );
+    const payload = extractHostToolPayload(outcome);
+    if (payload && !payload.isError && isRecord(payload.data) && isRecord(payload.data.agent)) {
+      const id = typeof payload.data.agent.id === "string" ? payload.data.agent.id : parsed.data;
+      matches.push({ host, ref: { hostId: host.hostId, sessionId: id } });
+    }
+  }));
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+async function resolveSelfTarget(
+  args: Record<string, unknown>,
+  callerAgent: AgentRef | undefined,
+  hosts: ResolvedHost[],
+  accountId: string,
+  clientId: string,
+  access: AgentAccessLevel,
+  ctx: ExecutionContext,
+): Promise<AgentTargetResolution> {
+  const rawSession = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+  if (rawSession) {
+    const decoded = decodeFleetId(rawSession);
+    if (decoded) {
+      const target = findHostByRef(hosts, decoded.hostName);
+      if (!target) return { ok: false, code: "unknownAgent", message: `Unknown host in sessionId "${rawSession}".` };
+      if (!sessionIdSchema.safeParse(decoded.rawId).success) {
+        return { ok: false, code: "unknownAgent", message: `Unknown sessionId "${rawSession}".` };
+      }
+      return { ok: true, target, ref: { hostId: target.hostId, sessionId: decoded.rawId } };
+    }
+    const resolved = await resolveSessionAcrossHosts(hosts, rawSession, accountId, clientId, access, ctx);
+    if (!resolved) return { ok: false, code: "unknownAgent", message: `Unknown sessionId "${rawSession}".` };
+    return { ok: true, target: resolved.host, ref: resolved.ref };
+  }
+  if (callerAgent) {
+    const target = hosts.find((host) => host.hostId === callerAgent.hostId) ?? null;
+    if (!target) return { ok: false, code: "unknownAgent", message: "Caller host is no longer active." };
+    return { ok: true, target, ref: callerAgent };
+  }
+  return {
+    ok: false,
+    code: "unsupported",
+    message: "Provide agentId, sessionId, or mine: true (with a known caller identity).",
+  };
+}
+
+async function resolveAgentTarget(
+  rawAgentId: unknown,
+  args: Record<string, unknown>,
+  callerAgent: AgentRef | undefined,
+  hosts: ResolvedHost[],
+  accountId: string,
+  clientId: string,
+  access: AgentAccessLevel,
+  ctx: ExecutionContext,
+): Promise<AgentTargetResolution> {
+  if (rawAgentId === undefined || (typeof rawAgentId === "string" && rawAgentId.trim() === "self")) {
+    return resolveSelfTarget(args, callerAgent, hosts, accountId, clientId, access, ctx);
+  }
+  if (typeof rawAgentId !== "string" || !rawAgentId.trim()) {
+    return { ok: false, code: "unknownAgent", message: "Unknown agent." };
+  }
+  const trimmed = rawAgentId.trim();
+  const decoded = decodeFleetId(trimmed);
+  if (decoded) {
+    const target = findHostByRef(hosts, decoded.hostName);
+    if (!target) return { ok: false, code: "unknownAgent", message: "Unknown agent." };
+    return { ok: true, target, ref: { hostId: target.hostId, sessionId: decoded.rawId } };
+  }
+  const resolved = await resolveSessionAcrossHosts(hosts, trimmed, accountId, clientId, access, ctx);
+  if (!resolved) return { ok: false, code: "unknownAgent", message: "Unknown agent." };
+  return { ok: true, target: resolved.host, ref: resolved.ref };
+}
+
+async function enrichAgentGetResponse(response: Response, supervisions: Array<Record<string, unknown>>): Promise<Response> {
+  try {
+    const payload = await response.clone().json() as unknown;
+    if (!isRecord(payload) || !isRecord(payload.result)) return response;
+    const result = payload.result;
+    if (result.isError === true || !isRecord(result.structuredContent)) return response;
+    const sc = result.structuredContent;
+    if (!isRecord(sc.agent)) return response;
+    const supervisionIds = supervisions
+      .map((sup) => (typeof sup.id === "string" ? sup.id : ""))
+      .filter((id) => id.length > 0);
+    const enriched = { ...sc, supervisions, supervisionIds };
+    payload.result = {
+      ...result,
+      structuredContent: enriched,
+      content: [{ type: "text", text: JSON.stringify(enriched) }],
+    };
+    return new Response(JSON.stringify(payload), { status: response.status, headers: response.headers });
+  } catch {
+    return response;
+  }
+}
+
 async function handleFleetTargetedAgentTool(
   env: ManagedAgentsMcpEnv,
   exports: AuthExports,
@@ -1367,29 +1630,44 @@ async function handleFleetTargetedAgentTool(
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
   projectsCtx: FleetProjectsContext,
+  supervisionCtx: FleetSupervisionContext,
   profile: McpProfile = "all",
+  callerAgent?: AgentRef,
 ): Promise<Response> {
-  const rawAgentId = typeof args.agentId === "string" ? args.agentId : "";
-  const decodedAgent = decodeFleetId(rawAgentId);
-  if (!decodedAgent) {
+  if (args.mine !== undefined && typeof args.mine !== "boolean") {
+    return jsonRpcResult(body.id ?? null, managedAgentsErrorResult("unsupported", "mine must be a boolean.", "never"));
+  }
+  const rawAgentId = typeof args.agentId === "string" ? args.agentId : undefined;
+  if (args.mine === true && rawAgentId !== undefined && rawAgentId.trim() !== "self") {
     return jsonRpcResult(
       body.id ?? null,
-      managedAgentsErrorResult("unknownAgent", "Unknown agent.", "never"),
+      managedAgentsErrorResult("unsupported", "mine cannot be combined with an explicit agentId.", "never"),
     );
   }
-
-  const target = findHostByRef(hosts, decodedAgent.hostName);
-  if (!target) {
+  const resolved = await resolveAgentTarget(
+    rawAgentId,
+    args,
+    callerAgent,
+    hosts,
+    accountId,
+    clientId,
+    access,
+    ctx,
+  );
+  if (!resolved.ok) {
     return jsonRpcResult(
       body.id ?? null,
-      managedAgentsErrorResult("unknownAgent", "Unknown agent.", "never"),
+      managedAgentsErrorResult(resolved.code, resolved.message, "never"),
     );
   }
+  const { target, ref } = resolved;
 
   const forwardedArgs: Record<string, unknown> = {
     ...args,
-    agentId: decodedAgent.rawId,
+    agentId: ref.sessionId,
   };
+  delete forwardedArgs.mine;
+  delete forwardedArgs.sessionId;
   if (toolName === "agents_delete") {
     if (args.mode !== "archive" && args.mode !== "erase") {
       return jsonRpcResult(
@@ -1407,7 +1685,7 @@ async function handleFleetTargetedAgentTool(
       const memberCheck = await verifyAgentDeleteProjectPrecondition(
         projectsCtx,
         args.projectId,
-        { hostId: target.hostId, sessionId: decodedAgent.rawId },
+        { hostId: target.hostId, sessionId: ref.sessionId },
       );
       if (!memberCheck.ok) {
         return jsonRpcResult(
@@ -1420,7 +1698,7 @@ async function handleFleetTargetedAgentTool(
     const guard = await checkCoordinatorDeleteGuard(
       exports,
       accountId,
-      { hostId: target.hostId, sessionId: decodedAgent.rawId },
+      { hostId: target.hostId, sessionId: ref.sessionId },
       args.mode,
     );
     if (!guard.ok) {
@@ -1442,7 +1720,7 @@ async function handleFleetTargetedAgentTool(
     }
   }
 
-  const response = await executeManagedAgentToolOnHost({
+  let response = await executeManagedAgentToolOnHost({
     env,
     rpcId: body.id ?? null,
     body,
@@ -1456,6 +1734,20 @@ async function handleFleetTargetedAgentTool(
     ctx,
   });
 
+  if (toolName === "agents_get") {
+    const manager = exports.AxoAccountManager?.getByName(accountId);
+    let wireSupervisions: Array<Record<string, unknown>> = [];
+    if (manager?.supervisionsList) {
+      try {
+        const sups = await manager.supervisionsList({ involving: ref });
+        wireSupervisions = sups.map((sup) => formatWireSupervision(supervisionCtx, sup) as unknown as Record<string, unknown>);
+      } catch {
+        wireSupervisions = [];
+      }
+      response = await enrichAgentGetResponse(response, wireSupervisions);
+    }
+  }
+
   if (toolName === "agents_delete") {
     ctx.waitUntil(
       response
@@ -1466,14 +1758,14 @@ async function handleFleetTargetedAgentTool(
             const manager = exports.AxoAccountManager?.getByName(accountId);
             await manager?.supervisionsRemoveAgent?.({
               hostId: target.hostId,
-              sessionId: decodedAgent.rawId,
+              sessionId: ref.sessionId,
             });
             const directory = ctx.exports.AxoAccountDirectory?.getByName(accountId) as
               | { mcpfsEventsRemoveAgent?(ref: { hostId: string; sessionId: string }): Promise<number> }
               | undefined;
             await directory?.mcpfsEventsRemoveAgent?.({
               hostId: target.hostId,
-              sessionId: decodedAgent.rawId,
+              sessionId: ref.sessionId,
             });
           }
         })
@@ -2504,6 +2796,26 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
           },
           limit: { type: "integer", minimum: 1, maximum: 100 },
           cursor: { type: "string", minLength: 1 },
+          agentId: {
+            ...idSchema,
+            description: 'Optional exact agent filter (<host>:<sessionId>, bare session UUID, or "self").',
+          },
+          sessionId: {
+            ...idSchema,
+            description: 'Calling agent\'s own session ID (<host>:<sessionId> or bare UUID), used to resolve "self"/mine.',
+          },
+          supervisor: {
+            ...idSchema,
+            description: 'Only agents supervised by this agent (<host>:<sessionId> or "self").',
+          },
+          worker: {
+            ...idSchema,
+            description: 'Only agents supervising this worker (<host>:<sessionId> or "self").',
+          },
+          mine: {
+            type: "boolean",
+            description: "Only agents linked to the calling agent by supervision (plus the calling agent itself).",
+          },
           ...(profile === "all"
             ? {
                 projectId: {
@@ -2523,11 +2835,15 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
     },
     {
       name: "agents_get",
-      description: "Get the current state of one managed agent by its <host>:<id> agentId.",
+      description:
+        'Get the current state of one managed agent by its <host>:<id> agentId, or the calling agent itself with mine: true/sessionId or agentId: "self". Returns its supervision links and supervisionIds.',
       inputSchema: {
         type: "object",
-        properties: { agentId: idSchema },
-        required: ["agentId"],
+        properties: {
+          agentId: idSchema,
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          mine: { type: "boolean", description: "Get the calling agent itself." },
+        },
         additionalProperties: false,
       },
     },
@@ -2598,12 +2914,14 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
         type: "object",
         properties: {
           agentId: idSchema,
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          mine: { type: "boolean", description: "Target the calling agent itself." },
           requestId: keySchema,
           text: { type: "string", minLength: 1, maxLength: 100_000 },
           delivery: { type: "string", enum: ["followUp", "steer", "turn", "interrupt"] },
           sender: promptSenderProperty,
         },
-        required: ["agentId", "requestId", "text"],
+        required: ["requestId", "text"],
         additionalProperties: false,
       },
     },
@@ -2614,10 +2932,12 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
         type: "object",
         properties: {
           agentId: idSchema,
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          mine: { type: "boolean", description: "Target the calling agent itself." },
           submissionId: idSchema,
           waitMs: { type: "integer", minimum: 0, maximum: 30_000 },
         },
-        required: ["agentId", "submissionId"],
+        required: ["submissionId"],
         additionalProperties: false,
       },
     },
@@ -2628,25 +2948,28 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
         type: "object",
         properties: {
           agentId: idSchema,
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          mine: { type: "boolean", description: "Read the calling agent's own history." },
           from: { type: "string", enum: ["start", "end"] },
           cursor: { type: "string", minLength: 1 },
           limit: { type: "integer", minimum: 1, maximum: 200 },
           format: { type: "string", minLength: 1 },
         },
-        required: ["agentId"],
         additionalProperties: false,
       },
     },
     {
       name: "agents_cancel",
-      description: "Cancel a specific submission or stop an agent's active turn.",
+      description:
+        'Cancel a specific submission or stop an agent\'s active turn. Omit agentId (or pass mine: true / agentId: "self") to stop the calling agent\'s own active turn.',
       inputSchema: {
         type: "object",
         properties: {
           agentId: idSchema,
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          mine: { type: "boolean", description: "Stop the calling agent's own active turn." },
           submissionId: idSchema,
         },
-        required: ["agentId"],
         additionalProperties: false,
       },
     },
@@ -2660,6 +2983,8 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
         type: "object",
         properties: {
           agentId: idSchema,
+          sessionId: { ...idSchema, description: "Calling agent's own session ID (<host>:<sessionId> or bare UUID)." },
+          mine: { type: "boolean", description: "Archive/erase the calling agent itself." },
           mode: { type: "string", enum: ["archive", "erase"] },
           ...(profile === "all"
             ? {
@@ -2672,7 +2997,7 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
               }
             : {}),
         },
-        required: ["agentId", "mode"],
+        required: ["mode"],
         additionalProperties: false,
       },
     },

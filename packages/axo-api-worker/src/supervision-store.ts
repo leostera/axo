@@ -40,12 +40,41 @@ export type SupervisionRemoveInput = {
   supervisionId?: string;
   supervisor?: AgentRef;
   worker?: AgentRef;
+  /** Match links where the agent is either supervisor or worker. */
+  involving?: AgentRef;
+};
+
+export type SupervisionRemoveOutcome = {
+  removed: boolean;
+  supervisionId?: string;
+  supervisionIds: string[];
+  removedCount: number;
 };
 
 export type SupervisionListFilter = {
   supervisor?: AgentRef;
   worker?: AgentRef;
+  /** Match links where the agent is either supervisor or worker. */
+  involving?: AgentRef;
 };
+
+function filterClause(filter: SupervisionListFilter | SupervisionRemoveInput): { clause: string; params: unknown[] } | null {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (filter.involving) {
+    clauses.push("((supervisor_host_id = ? AND supervisor_session_id = ?) OR (worker_host_id = ? AND worker_session_id = ?))");
+    params.push(filter.involving.hostId, filter.involving.sessionId, filter.involving.hostId, filter.involving.sessionId);
+  }
+  if (filter.supervisor) {
+    clauses.push("(supervisor_host_id = ? AND supervisor_session_id = ?)");
+    params.push(filter.supervisor.hostId, filter.supervisor.sessionId);
+  }
+  if (filter.worker) {
+    clauses.push("(worker_host_id = ? AND worker_session_id = ?)");
+    params.push(filter.worker.hostId, filter.worker.sessionId);
+  }
+  return clauses.length > 0 ? { clause: clauses.join(" AND "), params } : null;
+}
 
 type SupervisionRow = {
   id: string;
@@ -200,49 +229,50 @@ export class SupervisionStore {
     });
   }
 
-  remove(input: SupervisionRemoveInput): { removed: boolean; supervisionId?: string } {
+  remove(input: SupervisionRemoveInput): SupervisionRemoveOutcome {
     return this.storage.transactionSync(() => {
       if (input.supervisionId) {
         const row = this.sql.exec<SupervisionRow>(
           "SELECT * FROM agent_supervisions WHERE id = ?",
           input.supervisionId,
         ).toArray()[0];
-        if (!row) return { removed: false };
+        if (!row) return { removed: false, supervisionIds: [], removedCount: 0 };
         if (
           input.supervisor &&
           (row.supervisor_host_id !== input.supervisor.hostId ||
             row.supervisor_session_id !== input.supervisor.sessionId)
         ) {
-          return { removed: false };
+          return { removed: false, supervisionIds: [], removedCount: 0 };
         }
         if (
           input.worker &&
           (row.worker_host_id !== input.worker.hostId ||
             row.worker_session_id !== input.worker.sessionId)
         ) {
-          return { removed: false };
+          return { removed: false, supervisionIds: [], removedCount: 0 };
         }
         this.sql.exec("DELETE FROM agent_supervisions WHERE id = ?", row.id);
-        return { removed: true, supervisionId: row.id };
+        return { removed: true, supervisionId: row.id, supervisionIds: [row.id], removedCount: 1 };
       }
 
-      if (input.supervisor && input.worker) {
-        const row = this.sql.exec<{ id: string }>(
-          `SELECT id FROM agent_supervisions
-           WHERE supervisor_host_id = ?1 AND supervisor_session_id = ?2
-             AND worker_host_id = ?3 AND worker_session_id = ?4
-           LIMIT 1`,
-          input.supervisor.hostId,
-          input.supervisor.sessionId,
-          input.worker.hostId,
-          input.worker.sessionId,
-        ).toArray()[0];
-        if (!row) return { removed: false };
-        this.sql.exec("DELETE FROM agent_supervisions WHERE id = ?", row.id);
-        return { removed: true, supervisionId: row.id };
-      }
-
-      return { removed: false };
+      const filter = filterClause(input);
+      if (!filter) return { removed: false, supervisionIds: [], removedCount: 0 };
+      const rows = this.sql.exec<{ id: string }>(
+        `SELECT id FROM agent_supervisions WHERE ${filter.clause} ORDER BY created_at ASC, id ASC`,
+        ...filter.params,
+      ).toArray();
+      const ids = rows.map((row) => row.id);
+      if (ids.length === 0) return { removed: false, supervisionIds: [], removedCount: 0 };
+      this.sql.exec(
+        `DELETE FROM agent_supervisions WHERE ${filter.clause}`,
+        ...filter.params,
+      );
+      return {
+        removed: true,
+        ...(ids.length === 1 ? { supervisionId: ids[0] } : {}),
+        supervisionIds: ids,
+        removedCount: ids.length,
+      };
     });
   }
 
@@ -252,38 +282,15 @@ export class SupervisionStore {
   }
 
   list(filter?: SupervisionListFilter): StoredSupervision[] {
-    if (filter?.supervisor && filter?.worker) {
+    const clause = filter ? filterClause(filter) : null;
+    if (!clause) {
       return this.sql.exec<SupervisionRow>(
-        `SELECT * FROM agent_supervisions
-         WHERE supervisor_host_id = ?1 AND supervisor_session_id = ?2
-           AND worker_host_id = ?3 AND worker_session_id = ?4
-         ORDER BY created_at ASC, id ASC`,
-        filter.supervisor.hostId,
-        filter.supervisor.sessionId,
-        filter.worker.hostId,
-        filter.worker.sessionId,
-      ).toArray().map(rowToStored);
-    }
-    if (filter?.supervisor) {
-      return this.sql.exec<SupervisionRow>(
-        `SELECT * FROM agent_supervisions
-         WHERE supervisor_host_id = ?1 AND supervisor_session_id = ?2
-         ORDER BY created_at ASC, id ASC`,
-        filter.supervisor.hostId,
-        filter.supervisor.sessionId,
-      ).toArray().map(rowToStored);
-    }
-    if (filter?.worker) {
-      return this.sql.exec<SupervisionRow>(
-        `SELECT * FROM agent_supervisions
-         WHERE worker_host_id = ?1 AND worker_session_id = ?2
-         ORDER BY created_at ASC, id ASC`,
-        filter.worker.hostId,
-        filter.worker.sessionId,
+        "SELECT * FROM agent_supervisions ORDER BY created_at ASC, id ASC",
       ).toArray().map(rowToStored);
     }
     return this.sql.exec<SupervisionRow>(
-      "SELECT * FROM agent_supervisions ORDER BY created_at ASC, id ASC",
+      `SELECT * FROM agent_supervisions WHERE ${clause.clause} ORDER BY created_at ASC, id ASC`,
+      ...clause.params,
     ).toArray().map(rowToStored);
   }
 
