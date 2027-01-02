@@ -6,13 +6,12 @@ import RiveRuntime
 import UniformTypeIdentifiers
 import XCTest
 
-/// Plays the generated `axo.riv` in the real Rive runtime, the way the menu bar and Dock do.
+/// Plays the generated `axo.riv` in the real Rive runtime, the way the menu bar does.
 /// Frames are written to the test's undeclared outputs for a look.
 @MainActor
 final class AxoMascotRiveTests: XCTestCase {
-  /// The names AxoMascot uses (`MascotContract` in packages/axo-mascot).
+  /// The name AxoMascot uses (`MascotContract` in packages/axo-mascot).
   private let markArtboard = "Mark"
-  private let iconArtboard = "Icon"
 
   private func animation() throws -> RiveMascotAnimation {
     let url = try XCTUnwrap(
@@ -24,11 +23,8 @@ final class AxoMascotRiveTests: XCTestCase {
     let (file, _) = try await animation().load()
     let artboards = try await file.getArtboardNames()
     XCTAssertTrue(artboards.contains(markArtboard), "\(artboards)")
-    XCTAssertTrue(artboards.contains(iconArtboard), "\(artboards)")
-    for name in [markArtboard, iconArtboard] {
-      let machines = try await file.createArtboard(name).getStateMachineNames()
-      XCTAssertEqual(machines, [RiveMascotAnimation.stateMachine], name)
-    }
+    let machines = try await file.createArtboard(markArtboard).getStateMachineNames()
+    XCTAssertEqual(machines, [RiveMascotAnimation.stateMachine], markArtboard)
   }
 
   func testMarkDrawsAndBlinksWithinTheFirstWait() async throws {
@@ -47,15 +43,6 @@ final class AxoMascotRiveTests: XCTestCase {
     let mostClosed = try XCTUnwrap(changes.min { Self.opaquePixels($0) < Self.opaquePixels($1) })
     XCTAssertLessThan(Self.opaquePixels(mostClosed), Self.opaquePixels(first), "closed eyes cover less")
     try Self.save(mostClosed, as: "mark-closed")
-  }
-
-  func testIconDrawsAnOpaqueRoundedSquare() async throws {
-    let player = try await animation().makeFrameSource(artboard: iconArtboard, pixelSize: CGSize(width: 256, height: 256))
-    let frame = try await XCTUnwrapAsync(try await player.nextFrame(advancingBy: 0))
-    try Self.save(frame, as: "icon")
-    let opaque = Double(Self.opaquePixels(frame)) / Double(256 * 256)
-    // The rounded square fills 80% of each side, less its corners.
-    XCTAssertEqual(opaque, 0.62, accuracy: 0.05)
   }
 
   private func XCTUnwrapAsync<T>(_ value: @autoclosure () async throws -> T?) async throws -> T {

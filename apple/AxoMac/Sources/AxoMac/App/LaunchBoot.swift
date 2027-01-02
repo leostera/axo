@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The app's start-up work (the Rive Dock icon, registering and connecting to Axod). Runs
+/// The app's start-up work (the menu bar mascot, registering and connecting to Axod). Runs
 /// exactly once.
 @MainActor
 enum LaunchBoot {

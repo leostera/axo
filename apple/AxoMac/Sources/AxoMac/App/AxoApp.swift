@@ -42,7 +42,7 @@ struct AxoApp<Launch: AxoLaunchMode>: App {
       }
     }
     LaunchBoot.hold {
-      mascot.start(animatesDockIcon: true)
+      mascot.start()
       if startsDaemon {
         daemon.startIfNeeded()
         AppSetupModel.shared.start(daemon: daemon, foregroundLaunch: environment.opensSessionsWindow)

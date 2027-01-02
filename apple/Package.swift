@@ -126,7 +126,6 @@ let package = Package(
         "AxoDaemonManager",
         "AxoProtocol",
         "AxoClient",
-        "AxoMascot",
         "AxoSearch",
         "AxoSessionUI",
       ],
@@ -137,7 +136,6 @@ let package = Package(
       name: "AxoMascotRive",
       dependencies: [
         "AxoMac",
-        "AxoMascot",
         .product(name: "RiveRuntime", package: "rive-ios"),
       ],
       path: "AxoMac/Sources/AxoMascotRive",

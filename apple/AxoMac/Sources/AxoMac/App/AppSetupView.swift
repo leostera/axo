@@ -31,13 +31,9 @@ struct AppSetupView: View {
       switch model.step {
       case .welcome:
         HStack(spacing: 28) {
-          Group {
-            if let appIcon {
-              Image(nsImage: appIcon).resizable().scaledToFit().frame(width: 128, height: 128)
-            } else {
-              AboutMascotView(pointer: nil, paneSize: .zero)
-            }
-          }.frame(width: 180, height: 140)
+          Image(nsImage: appIcon ?? NSApplication.shared.applicationIconImage)
+            .resizable().scaledToFit().frame(width: 128, height: 128)
+            .frame(width: 180, height: 140)
           heading("Welcome to Axo", "A home for your agents. Keep conversations and terminals together,\nthen pick them up from your other devices.")
         }
         VStack(alignment: .leading, spacing: 16) {

@@ -6,7 +6,7 @@ import RiveRuntime
 
 /// Plays one artboard of the mascot file offscreen and reads each frame back as a `CGImage`.
 ///
-/// The menu bar and the Dock only take images, so the state machine runs here instead of in a
+/// The menu bar only takes images, so the state machine runs here instead of in a
 /// view: `nextFrame(advancingBy:)` advances it, draws it into a Metal texture and copies the
 /// pixels out. Frames are requested one at a time; the renderer coalesces overlapping
 /// submissions and would drop a waiting continuation.
