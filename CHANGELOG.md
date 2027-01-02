@@ -2,6 +2,17 @@
 
 What changed in each published version of Axo. Every publish raises the minor version; the build numbers are the Mac app's and axod's.
 
+## 0.134 (Mac app build 403, axod 146, phone build 110 unchanged)
+
+- Retry Axo Cloud `429`/`503` responses with backoff in the bundled `pi-axo` extension, so long model turns and Cloud rate-limit bursts recover instead of ending the Session.
+- Mac app: drop the in-app and Dock mascot while keeping the menu bar icon, and remove the retired Squishy/Rubber physics surfaces and vendored Bullet/LiquidFun code.
+- Add signed/notarized macOS installer packages (`.pkg` and `.dmg`) alongside the existing ZIP and `/install` shell installer, with a per-user host uninstall helper and gated public publication.
+- Add Linux host packages (`.deb`/`.rpm`), the verified one-line `/install/linux` installer, and optional `latest.json` installer entries gated by `linux.allow_unsigned_packages`.
+- Add the per-user Windows host installer (`axo-setup-<version>-<sha12>-x86_64-pc-windows-gnu.exe`) with `latest.json` schema support gated on Authenticode verification; Windows `axo` CLI port remains follow-up work.
+- Cloud/web: per-account model policies in the Axo Cloud gateway, faster stale-while-revalidate provider catalogs, installable PWA/offline shell, and self-scoped stoppable MCP agents/supervisions.
+- Update Mac app (build 403) and `axod`/`axo` CLI (build 146), including bundled `AxoPi`. Linux/Windows host artifacts are rebuilt with the new `AxoPi`; iPhone/iPad (`phone` build 110) and Watch are unchanged.
+- Updating restarts `axod`: turns in progress and terminal processes are lost, and Pi Sessions resume with interrupted turns informed they may continue.
+
 ## 0.133 (Mac app build 402, axod 145, phone build 110 unchanged)
 
 - Add turnkey Axo Cloud model provider support across `pi-axo`, `axo` CLI, and `axod`: `axo-cloud` is registered dynamically against `/inference/v1` (with optional provider-pinned entries), tokens can be managed with `axo models token create|list|revoke`, and `axo provider use axo-cloud|default` / `axo provider status` configure Pi's `models.json`/`auth.json`/`settings.json` plus axod's `model.provider` setting.
