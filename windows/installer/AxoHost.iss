@@ -23,9 +23,9 @@
 
 [Setup]
 AppId=dev.leostera.axo.windows.host
-AppName=Axo Host
+AppName=Axo
 AppVersion={#AxoAppVersion}
-AppVerName=Axo Host {#AxoAppVersion}
+AppVerName=Axo {#AxoAppVersion}
 AppPublisher=Axo
 AppPublisherURL=https://axo.leostera.dev
 AppSupportURL=https://axo.leostera.dev
@@ -36,7 +36,7 @@ VersionInfoProductName=Axo Host
 VersionInfoProductVersion={#AxoAppVersion}
 VersionInfoVersion={#AxoVersionInfo}
 DefaultDirName={localappdata}\Programs\Axo
-DefaultGroupName=Axo Host
+DefaultGroupName=Axo
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -44,8 +44,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=.inner
 OutputBaseFilename=AxoHost-Setup
 SetupIconFile=Axo.ico
-UninstallDisplayIcon={app}\Axo.ico
-UninstallDisplayName=Axo Host
+UninstallDisplayIcon={app}\Axo.exe
+UninstallDisplayName=Axo
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -58,14 +58,12 @@ SignedUninstaller=yes
 #endif
 
 [Files]
-Source: ".payload\axod.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: ".payload\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: ".payload\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: ".payload\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "Axo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axo-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Axo Host"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\axo-host.ps1"" status -Pause"; WorkingDir: "{app}"; IconFilename: "{app}\Axo.ico"; Comment: "Axo Host status and pairing"
+Name: "{autoprograms}\Axo"; Filename: "{app}\Axo.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Axo.ico"; Comment: "Axo"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue

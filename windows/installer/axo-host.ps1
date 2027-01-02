@@ -10,6 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $AppDir = $PSScriptRoot
 $Axod = Join-Path $AppDir 'axod.exe'
+$Axo = Join-Path $AppDir 'Axo.exe'
 $ScriptPath = Join-Path $AppDir 'axo-host.ps1'
 $RegPath = 'HKCU:\Software\Axo\Host'
 
@@ -24,6 +25,7 @@ function Get-Setting {
 
 $TaskName = (Get-Setting 'TaskName' 'Axo Host').Trim()
 if (-not $TaskName) { $TaskName = 'Axo Host' }
+$TrayTaskName = $TaskName + ' Tray'
 $ServerDir = (Get-Setting 'ServerDir' '').Trim()
 if (-not $ServerDir) { $ServerDir = Join-Path $env:LOCALAPPDATA 'Axo\server' }
 $Pipe = (Get-Setting 'Pipe' '').Trim()
@@ -144,6 +146,67 @@ function Get-OwnedTask {
     return $null
 }
 
+function Get-OwnedTrayProcesses {
+    $owned = @()
+    foreach ($process in @(Get-Process -Name Axo -ErrorAction SilentlyContinue)) {
+        try {
+            if ($process.Path -and ($process.Path -ieq $Axo)) { $owned += $process }
+        } catch { }
+    }
+    return $owned
+}
+
+function Get-OwnedTrayTask {
+    try {
+        $task = Get-ScheduledTask -TaskName $TrayTaskName -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    foreach ($action in @($task.Actions)) {
+        $command = [string] $action.Execute
+        $arguments = [string] $action.Arguments
+        if ($command.IndexOf($Axo, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $arguments.IndexOf($Axo, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            ($command -ieq $Axo -and $arguments -match '--background')) {
+            return $task
+        }
+    }
+    return $null
+}
+
+function Stop-Tray {
+    $task = Get-OwnedTrayTask
+    if ($null -ne $task -and $task.State -eq 'Running') {
+        try { Stop-ScheduledTask -TaskName $TrayTaskName -ErrorAction SilentlyContinue } catch { }
+        & schtasks.exe /End /TN $TrayTaskName 2>$null | Out-Null
+    }
+    foreach ($process in @(Get-OwnedTrayProcesses)) {
+        try { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue } catch { }
+    }
+}
+
+function Start-Tray {
+    if (-not (Test-Path -LiteralPath $Axo)) { return }
+    if (@(Get-OwnedTrayProcesses).Count -gt 0) { return }
+    $task = Get-OwnedTrayTask
+    if ($null -eq $task) { throw "Scheduled task '$TrayTaskName' is not registered for $Axo." }
+    & schtasks.exe /Run /TN $TrayTaskName 2>$null | Out-Null
+    $deadline = (Get-Date).AddSeconds(12)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-OwnedTrayProcesses).Count -gt 0) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    # Fall back to launching in the current interactive session when Task Scheduler
+    # cannot attach to a desktop (for example a remote automation session).
+    try { Start-Process -FilePath $Axo -ArgumentList '--background' -WorkingDirectory $AppDir -WindowStyle Hidden | Out-Null } catch { }
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-OwnedTrayProcesses).Count -gt 0) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "Axo tray app did not start from $Axo."
+}
+
 function Stop-Daemon {
     $owned = @(Get-OwnedDaemonProcesses)
     if ($owned.Count -gt 0) {
@@ -242,6 +305,59 @@ function Register-HostTask {
     } finally {
         Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
     }
+    if (Test-Path -LiteralPath $Axo) { Register-TrayTask }
+}
+
+function Register-TrayTask {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $user = $identity.Name
+    $sid = $identity.User.Value
+    $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Axo tray and settings app at user logon</Description>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$(XmlEscape $sid)</UserId>
+      <LogonType>InteractiveToken</LogonType>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <RestartOnFailure>
+      <Count>3</Count>
+      <Interval>PT1M</Interval>
+    </RestartOnFailure>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
+  </Settings>
+  <Triggers>
+    <LogonTrigger>
+      <UserId>$(XmlEscape $user)</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$(XmlEscape $Axo)</Command>
+      <Arguments>--background</Arguments>
+      <WorkingDirectory>$(XmlEscape $AppDir)</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"@
+    $temp = Join-Path $env:TEMP ('axo-tray-task-' + [Guid]::NewGuid().ToString('N') + '.xml')
+    try {
+        [IO.File]::WriteAllText($temp, $xml, [Text.Encoding]::Unicode)
+        & schtasks.exe /Create /TN $TrayTaskName /XML $temp /F | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not register scheduled task '$TrayTaskName'." }
+    } finally {
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
 }
 
 switch ($Command) {
@@ -263,13 +379,16 @@ switch ($Command) {
     }
     'start' {
         Start-Daemon
+        Start-Tray
         Write-Output "Axo daemon is running on $Pipe."
     }
     'stop' {
+        Stop-Tray
         Stop-Daemon
         Write-Output "Stopped Axo Host '$TaskName'."
     }
     'uninstall' {
+        Stop-Tray
         Stop-Daemon
         $task = Get-OwnedTask
         if ($null -ne $task) {
@@ -277,6 +396,13 @@ switch ($Command) {
             if ($LASTEXITCODE -ne 0) { throw "Could not delete scheduled task '$TaskName'." }
         } elseif (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
             Write-Warning "Scheduled task '$TaskName' exists but does not belong to $AppDir; leaving it unchanged."
+        }
+        $trayTask = Get-OwnedTrayTask
+        if ($null -ne $trayTask) {
+            & schtasks.exe /Delete /TN $TrayTaskName /F | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Could not delete scheduled task '$TrayTaskName'." }
+        } elseif (Get-ScheduledTask -TaskName $TrayTaskName -ErrorAction SilentlyContinue) {
+            Write-Warning "Scheduled task '$TrayTaskName' exists but does not belong to $AppDir; leaving it unchanged."
         }
         Write-Output "Removed Axo Host '$TaskName'. Data under $ServerDir was preserved."
     }
@@ -305,6 +431,7 @@ switch ($Command) {
         if ($version) { Write-Output "Axo Host $version" } else { Write-Output 'Axo Host' }
         Write-Output "Install: $AppDir"
         Write-Output "Task: $TaskName"
+        Write-Output "Tray task: $TrayTaskName"
         Write-Output "Server: $ServerDir"
         Write-Output "Pipe: $Pipe"
         Write-Output "Codex: $Codex"
