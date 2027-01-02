@@ -63,7 +63,7 @@ Source: "Axo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "axo-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Axo"; Filename: "{app}\Axo.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Axo.ico"; Comment: "Axo"
+Name: "{autoprograms}\Axo"; Filename: "{app}\Axo.exe"; Parameters: "--profile ""{app}\install-profile.json"""; WorkingDir: "{app}"; IconFilename: "{app}\Axo.ico"; Comment: "Axo"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue
@@ -75,6 +75,9 @@ Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "ServerDi
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "Pipe"; ValueData: "{code:GetPipe}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "Codex"; ValueData: "{code:GetCodex}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Axo\Host"; ValueType: string; ValueName: "RelayUrl"; ValueData: "{code:GetRelayUrl}"; Flags: uninsdeletevalue
+
+[UninstallDelete]
+Type: files; Name: "{app}\install-profile.json"
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\axo-host.ps1"" uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "AxoHostUninstall"

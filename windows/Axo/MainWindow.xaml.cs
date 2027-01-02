@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     ulong eventCursor;
     bool refreshing, polling, sending, closed;
     readonly bool startBackground;
+    readonly bool openSettingsOnStart;
     string? selectedAgent;
     string AgentLabel => selectedAgent == "pi" ? "Pi" : "Codex";
     string AgentHeading => selectedAgent == "pi" ? "PI" : "CODEX";
@@ -39,9 +40,10 @@ public partial class MainWindow : Window
     JsonElement[] computerQuestions = [];
     JsonElement lastPendingRequests = JsonSerializer.SerializeToElement(Array.Empty<object>());
 
-    public MainWindow(bool background = false)
+    public MainWindow(bool background = false, bool openSettings = false)
     {
         startBackground = background;
+        openSettingsOnStart = openSettings;
         InitializeComponent();
         DataContext = this;
         preferences.Apply();
@@ -85,6 +87,7 @@ public partial class MainWindow : Window
             sidebarClock.Start();
             transcriptClock.Start();
             if (splash is not null) await splash.ReadyAsync();
+            if (openSettingsOnStart) ShowSettingsSection("General");
         }
         catch (Exception error) { ShowError(error.Message); DaemonStatus.Text = "Daemon unavailable"; }
         finally
