@@ -102,7 +102,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
+          # No `cache: pnpm` here: the windows job skips `pnpm install` so the
+          # pnpm store path is never populated, causing the setup-node post-step
+          # to error with "Path Validation Error". Non-windows jobs that run
+          # `pnpm install` still get pnpm caching via the pnpm/action-setup step.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}

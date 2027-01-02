@@ -105,9 +105,14 @@ fn main() {
 
     let target = env::var("TARGET").unwrap();
     let cache = cache_root();
+    // For Linux we always build with -Dcpu=baseline so the cached .a is portable
+    // across CI runners that share the cache but may have different native CPUs.
+    // The "-baseline" suffix in the dir name ensures any pre-existing native-CPU
+    // entry at the old path is never silently used as a substitute.
+    let cpu_qualifier = if target_os == "linux" { "-baseline" } else { "" };
     let out_dir = cache
         .join("ghostty-vt")
-        .join(format!("{}-{target}", &GHOSTTY_COMMIT[..12]));
+        .join(format!("{}-{target}{cpu_qualifier}", &GHOSTTY_COMMIT[..12]));
     let lib_file = out_dir.join("libghostty-vt.a");
 
     if !lib_file.is_file() {
@@ -170,6 +175,14 @@ fn main() {
                 "-Demit-lib-vt=true",
                 "-Demit-xcframework=false",
             ]);
+        if target_os == "linux" {
+            // Cross-compile for a portable baseline CPU. Zig's triple drops the
+            // Cargo "unknown" tier: x86_64-unknown-linux-gnu → x86_64-linux-gnu.
+            let zig_triple = target.replace("-unknown-", "-");
+            // Log the zig target args so builds are verifiably baseline.
+            println!("cargo:warning=libghostty-vt: zig target={zig_triple} cpu=baseline");
+            zig_cmd.args(["-Dtarget", &zig_triple, "-Dcpu=baseline"]);
+        }
         run(&mut zig_cmd, "zig build libghostty-vt");
 
         fs::create_dir_all(&out_dir).unwrap();
