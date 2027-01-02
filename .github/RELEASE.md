@@ -9,17 +9,25 @@ This mirrors the release discipline of
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
 | `ci.yml` | push to `main`, `workflow_dispatch` | Tests, builds every native artifact, freezes `SHA256SUMS.txt` + `manifest.json`. Never publishes. |
-| `release.yml` | push of an annotated `v*` tag | Preflights exact frozen main + successful `ci.yml` + `release` environment tag policy, rebuilds every artifact from the tag, stages `release-tested`, then publishes a GitHub Release from a verified draft. |
+| `release.yml` | push of an annotated `v*` tag (or `workflow_dispatch` on that tag ref with `tag`) | Preflights exact frozen main + successful `ci.yml` + `release` environment tag policy, rebuilds every artifact from the tag, stages `release-tested`, then publishes a clearly labelled **prerelease** GitHub Release for the tag from a verified draft with CI-built unsigned artifacts + `SHA256SUMS.txt`. |
 | `verify-release.yml` | `workflow_run` after `Release` completes | Read-only independent verification of the producer run, original `release-tested` artifact, public GitHub Release assets, checksums, payload architectures and a macOS ARM64 smoke run. |
+| `publish-canonical-release.yml` | `workflow_dispatch` on the tag ref with `tag` (after CDN publication) | Verifies CDN `latest.json` matches the tag/source, downloads and verifies every public CDN artifact, verifies the notarized macOS app (`codesign`, Gatekeeper, `stapler`), attaches the canonical artifacts + CDN-matching `SHA256SUMS.txt` to the tag's GitHub Release (keeping CI-built assets as additional assets), and promotes it from prerelease to full release. Never writes `latest.json`. |
 
 ## Tag convention
 
-Axo's canonical version is `MAJOR.MINOR` (`config.json`, `tools/release/release.sh`,
-existing annotated tags such as `v0.131`). The tag is
-`v<config.json version>` — e.g. `v0.133` — and must be annotated, point at the
-exact `main` commit, and match a successful `ci.yml` push run on that commit.
-Spock uses `vMAJOR.MINOR.0`; that pattern does not translate because Axo's
-version is two-part and its Cargo workspace version is `<config version>.0`.
+Axo's canonical version is `MAJOR.MINOR` (`config.json`, `tools/release/cut.mjs`,
+`tools/release/release.sh`, existing annotated tags such as `v0.131`). The tag is
+`v<config.json version>` — e.g. **`v0.134`** for the next cut — and must be
+annotated, point at the exact `main` commit, and match a successful `ci.yml` push
+run on that commit. Spock uses `vMAJOR.MINOR.0`; that pattern does not translate
+because Axo's version is two-part and its Cargo workspace version is
+`<config version>.0`. Legacy tags such as `mac-0.133-build402-20261231` are
+historical and do not trigger `release.yml`.
+
+Current state: `config.json` is `0.133` (mac build 402, axod 145, phone 110),
+`Cargo.toml` is `0.133.0`, and `CHANGELOG.md`'s latest section is `0.133`.
+`tools/release/cut.mjs --version 0.134` requires a reviewed `## 0.134` CHANGELOG
+section before it prepares version files and pushes `v0.134`.
 
 ## Artifacts
 
@@ -71,7 +79,24 @@ tested with Bun in `gates-atxf`.
    and push an annotated tag: `git tag -a v<version> -m "Axo <version>"` then
    `git push origin v<version>`.
 4. Watch `Release`: `source` → native `build` matrix → `stage` → `apply`
-   (GitHub Release draft → verify → publish).
-5. Watch `Verify release`; it must pass for the GitHub Release to count as
-   verified. For the production Mac/CDN release, follow the canonical
-   `tools/apple/README.md` flow (sign, notarize, `tools/release/publish.sh`).
+   (GitHub Release draft → verify → publish as a CI-built **prerelease** with
+   unsigned artifacts clearly labelled). `workflow_dispatch` on the tag ref with
+   input `tag=v<version>` can rerun the same flow for an existing tag.
+5. Watch `Verify release`; it must pass for the CI prerelease to count as
+   verified.
+6. For the production Mac/CDN release, follow the canonical
+   `tools/apple/README.md` flow (sign, notarize, `tools/release/publish.sh`,
+   `publish_host.sh`, `publish_installers.sh`). Then dispatch
+   `publish-canonical-release.yml` on the tag ref with `tag=v<version>` to
+   attach the verified CDN artifacts + CDN-matching `SHA256SUMS.txt` and promote
+   the tag's GitHub Release to a full release. Production `latest.json` is
+   untouched by GitHub workflows.
+
+## Backfill
+
+Existing 0.133 canonical CDN artifacts exist at
+`https://axo.leostera.dev/cdn/` (manifest commit `8de029ad`, legacy annotated tag
+`mac-0.133-build402-20261231`); there is no `v0.133` tag. The 0.133 GitHub
+Release is backfilled on that existing legacy tag with the three canonical CDN
+artifacts and CDN-matching `SHA256SUMS.txt`. Older tags are left as-is; future
+releases use `vMAJOR.MINOR`.

@@ -1,0 +1,44 @@
+name: Publish canonical GitHub Release
+
+# Run after the release operator has published the notarized Mac app and host
+# artifacts to the production CDN. Attaches the verified CDN artifacts and
+# CDN-matching SHA256SUMS.txt to the tag's GitHub Release (keeping any CI-built
+# unsigned assets as additional assets) and promotes it to a full release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Annotated release tag (vMAJOR.MINOR); dispatch on that tag ref
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: axo-canonical-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Promote canonical GitHub Release
+    runs-on: macos-26
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+      deployments: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Verify CDN bytes, notarized macOS app and promote GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/canonical-release.mjs --tag "${{ inputs.tag }}"

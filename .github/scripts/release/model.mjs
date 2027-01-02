@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -23,7 +24,7 @@ export const TARGETS = {
   "aarch64-unknown-linux-gnu": ["axo-aarch64-unknown-linux-gnu.tar.gz"],
   "x86_64-pc-windows-msvc": [
     "axo-x86_64-pc-windows-msvc.zip",
-    "axo-setup-x86_64-pc-windows-msvc.exe",
+    "axo-setup-x86_64-pc-windows-gnu.exe",
   ],
 };
 export const EXTRA_ARCHIVES = ["axo-install-linux.sh"];
@@ -42,7 +43,7 @@ export const SIGNING = {
   "axo-aarch64-unknown-linux-gnu.tar.gz": "unsigned",
   "axo-install-linux.sh": "unsigned install script",
   "axo-x86_64-pc-windows-msvc.zip": "unsigned (NotSigned)",
-  "axo-setup-x86_64-pc-windows-msvc.exe": "unsigned installer executable (not Authenticode signed)",
+  "axo-setup-x86_64-pc-windows-gnu.exe": "unsigned installer executable (not Authenticode signed)",
 };
 
 export function requireThat(value, message) {
@@ -131,21 +132,42 @@ export function checkVersions(root, expected) {
   return { version, builds: readConfig(root).builds };
 }
 
-export function releaseNotes(manifest, changelog = "") {
+export function releaseNotes(manifest, changelog = "", commits = "") {
   const lines = [
     `Axo ${manifest.version}`,
     `Source: ${manifest.source}`,
     `Build: https://github.com/${REPO}/actions/runs/${manifest.runId}`,
     "",
-    "CI-built artifacts from the tagged commit:",
+    "This is a CI-built GitHub prerelease. Its artifacts are unsigned/adhoc:",
     "- The macOS app bundle is ad-hoc signed and NOT notarized; launchd will not accept it.",
-    "- macOS host binaries, Linux archives/package, and Windows package are unsigned.",
-    "- Production Mac releases use the canonical notarized tools/release/publish.sh flow.",
+    "- macOS host binaries, Linux archives/packages, the Windows host package and the",
+    "  Windows installer are unsigned; installer signing/notarization is a human gate.",
+    "- The canonical notarized Mac release and CDN-matching artifacts are produced by the",
+    "  release operator flow (tools/release/publish.sh, publish_host.sh, publish_installers.sh).",
     "- This GitHub release never updates the production CDN or cdn/latest.json.",
   ];
   const trimmed = changelog.trim();
-  if (trimmed) lines.push("", trimmed);
+  if (trimmed) lines.push("", "## Changelog", "", trimmed);
+  const commitsText = commits.trim();
+  if (commitsText) lines.push("", "## Commits since previous tag", "", commitsText);
   return lines.join("\n");
+}
+
+export function commitsSinceTag(root, tag) {
+  try {
+    const previous = runGit(root, ["describe", "--tags", "--abbrev=0", `${tag}^`]);
+    return runGit(root, ["log", "--no-merges", "--pretty=format:- %h %s", `${previous}..${tag}`]);
+  } catch {
+    try {
+      return runGit(root, ["log", "--no-merges", "--pretty=format:- %h %s", "-30", tag]);
+    } catch {
+      return "";
+    }
+  }
+}
+
+function runGit(root, args) {
+  return execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 }
 
 export function changelogFor(root, version) {

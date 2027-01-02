@@ -1,4 +1,4 @@
-import { REPO, changelogFor, latestDecision, reconcileBytes, releaseNotes, requireThat, object } from "./model.mjs";
+import { REPO, changelogFor, commitsSinceTag, latestDecision, reconcileBytes, releaseNotes, requireThat, object } from "./model.mjs";
 import { hash, readRemote, run } from "./io.mjs";
 
 export const providers = { read: readRemote, run, env: process.env };
@@ -11,7 +11,8 @@ async function jsonFrom(io, url, missing = false) {
 }
 
 function releaseNotesFor(manifest, root) {
-  return releaseNotes(manifest, root ? changelogFor(root, manifest.version) : "");
+  return releaseNotes(manifest, root ? changelogFor(root, manifest.version) : "",
+    root ? commitsSinceTag(root, manifest.tag) : "");
 }
 
 /** Finds the tag's release, including a draft (drafts are invisible to /releases/tags). */
@@ -27,7 +28,7 @@ export async function githubState(manifest, io = providers) {
   if (matches.length === 0) return null;
   requireThat(matches.length === 1, `several GitHub releases claim ${manifest.tag}; never delete automatically`);
   const doc = matches[0];
-  requireThat(typeof doc.draft === "boolean" && doc.prerelease === false &&
+  requireThat(typeof doc.draft === "boolean" && typeof doc.prerelease === "boolean" &&
     typeof doc.id === "number" && Array.isArray(doc.assets), "GitHub release identity differs");
   const assets = doc.assets.map((a) => object(a, "release asset"));
   const seen = new Set();
@@ -45,7 +46,7 @@ export async function githubState(manifest, io = providers) {
     requireThat(bytes, `missing GitHub asset bytes: ${asset.name}`);
     reconcileBytes(expected, { kind: "present", bytes }, hash);
   }
-  return { id: doc.id, draft: doc.draft, assets };
+  return { id: doc.id, draft: doc.draft, prerelease: doc.prerelease, assets };
 }
 
 export async function reconcile(manifest, root, io = providers) {
@@ -63,7 +64,7 @@ export async function reconcile(manifest, root, io = providers) {
  * Immutable releases lock assets at publication, so assets go onto a draft first
  * and the draft is published only once every asset matches the manifest.
  */
-export async function publishGithub(manifest, root, io = providers) {
+export async function publishGithub(manifest, root, io = providers, { prerelease = true } = {}) {
   const names = Object.keys(manifest.archives);
   const complete = (release) => release !== null && release.assets.length === names.length;
   let release = await githubState(manifest, io);
@@ -77,7 +78,7 @@ export async function publishGithub(manifest, root, io = providers) {
     io.run([
       "gh", "release", "create", manifest.tag, ...names.map((n) => manifest.archives[n].path),
       "--repo", REPO, "--verify-tag", "--draft", "--title", manifest.tag,
-      "--notes", notes,
+      "--notes", notes, ...(prerelease ? ["--prerelease"] : []),
     ]);
   } else {
     const existing = new Set(release.assets.map((a) => a.name));

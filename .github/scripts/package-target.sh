@@ -52,12 +52,12 @@ case "$target" in
           exit 1
         }
       fi
-      mkdir -p dist/packaging
+      mkdir -p dist/packages
       python3 linux/packaging/build_packages.py \
         --source . --runtime dist/axo-linux.tar.gz \
-        --cli target/release/axo --output dist/packaging --format all --candidate
-      deb=$(find dist/packaging -maxdepth 1 -type f -name '*.candidate.deb' | head -n 1)
-      rpm=$(find dist/packaging -maxdepth 1 -type f -name '*.candidate.rpm' | head -n 1)
+        --cli target/release/axo --output dist/packages --format all --candidate
+      deb=$(find dist/packages -maxdepth 1 -type f -name '*.candidate.deb' | head -n 1)
+      rpm=$(find dist/packages -maxdepth 1 -type f -name '*.candidate.rpm' | head -n 1)
       [[ -n "$deb" && -n "$rpm" ]]
       cp "$deb" "$out/axo-x86_64-unknown-linux-gnu.deb"
       cp "$rpm" "$out/axo-x86_64-unknown-linux-gnu.rpm"

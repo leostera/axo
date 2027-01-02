@@ -38,6 +38,7 @@ jobs:
           set -euo pipefail
           node --test .github/scripts/release/*.test.mjs tools/release/checksums_test.mjs tools/release/cut_test.mjs
           python3 -c 'import ast; ast.parse(open(".github/scripts/verify_release.py").read())'
+          node --check .github/scripts/canonical-release.mjs .github/scripts/ci-manifest.mjs .github/scripts/check-spock-ci.mjs
           bash -n .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
           shellcheck .github/scripts/package-target.sh .github/scripts/prepare-ghostty-vt.sh
           sh -n linux/packaging/install.sh
@@ -273,7 +274,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             arch: X64
           - os: ubuntu-24.04-arm
@@ -317,6 +318,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libssl-dev \
             libx11-dev libxi-dev libxtst-dev libxkbcommon-dev \
+            libx11-6 libxi6 libxkbcommon0 libssl3t64 ca-certificates \
             dpkg-dev fakeroot rpm
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false

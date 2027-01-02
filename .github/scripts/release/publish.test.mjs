@@ -24,6 +24,7 @@ function manifest() {
 
 function fakeGithub() {
   let state = null;
+  let prerelease = false;
   const calls = [];
   const asset = (name) => ({
     name,
@@ -41,7 +42,7 @@ function fakeGithub() {
           id: 123,
           tag_name: "v0.133",
           draft: state === "draft",
-          prerelease: false,
+          prerelease,
           assets: state === "none" ? [] : ARCHIVE_NAMES.map(asset),
         }]);
       }
@@ -50,7 +51,10 @@ function fakeGithub() {
     },
     run(args) {
       calls.push(args);
-      if (args[0] === "gh" && args[1] === "release" && args[2] === "create") state = "draft";
+      if (args[0] === "gh" && args[1] === "release" && args[2] === "create") {
+        state = "draft";
+        prerelease = args.includes("--prerelease");
+      }
       if (args[0] === "gh" && args[1] === "release" && args[2] === "edit") state = "published";
       return "";
     },
@@ -64,6 +68,7 @@ test("GitHub publication attaches every asset to a draft before publishing", asy
   const create = calls.find((args) => args[1] === "release" && args[2] === "create");
   assert.ok(create);
   assert.ok(create.includes("--draft"));
+  assert.ok(create.includes("--prerelease"));
   assert.ok(create.includes("--verify-tag"));
   assert.ok(create.includes("--notes"));
   assert.ok(!create.includes("--clobber"));

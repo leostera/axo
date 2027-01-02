@@ -3,11 +3,19 @@ name: Release
 # Main pushes only run CI. The operator is the explicit release entrypoint:
 # create and push an immutable annotated tag vMAJOR.MINOR at frozen main.
 # Pushing the tag builds, stages, verifies and publishes unsigned CI artifacts
-# to a GitHub Release. It never writes the production CDN or cdn/latest.json;
-# canonical notarized Mac releases remain tools/release/publish.sh's job.
+# as a clearly labelled GitHub prerelease for that tag. It never writes the
+# production CDN or cdn/latest.json; after the canonical notarized Mac/CDN
+# release, publish-canonical-release.yml attaches the CDN artifacts and promotes
+# the release.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Annotated release tag (vMAJOR.MINOR); dispatch on that tag ref
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -20,6 +28,7 @@ env:
   RUSTUP_TOOLCHAIN: "1.100.1"
   NODE_VERSION: "24"
   PNPM_VERSION: "10.34.9"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   source:
@@ -33,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -42,7 +52,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node .github/scripts/release-ci.mjs preflight --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA"
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" == "$RELEASE_TAG" ]] || {
+            echo "release tag $RELEASE_TAG must be dispatched on its own tag ref (got $GITHUB_REF_NAME)" >&2
+            exit 1
+          }
+          node .github/scripts/release-ci.mjs preflight --tag "$RELEASE_TAG" --source "$(git rev-parse HEAD)"
 
   build:
     needs: source
@@ -59,7 +75,7 @@ jobs:
           - os: macos-26-intel
             target: x86_64-apple-darwin
             arch: X64
-          - os: ubuntu-24.04
+          - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             arch: X64
           - os: ubuntu-24.04-arm
@@ -77,6 +93,7 @@ jobs:
         run: git config --global core.longpaths true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -117,6 +134,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libssl-dev \
             libx11-dev libxi-dev libxtst-dev libxkbcommon-dev \
+            libx11-6 libxi6 libxkbcommon0 libssl3t64 ca-certificates \
             dpkg-dev fakeroot rpm
       - name: Install XcodeGen
         if: matrix.target == 'aarch64-apple-darwin'
@@ -140,7 +158,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           axod_build=$(node -p 'require("./config.json").builds.axod')
           case "$TARGET" in
             *windows*) axod=dist/Axo-Windows/axod.exe ;;
@@ -167,6 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -181,7 +200,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node .github/scripts/release-ci.mjs manifest --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA" --out target/release-ci/manifest.json
+        run: node .github/scripts/release-ci.mjs manifest --tag "$RELEASE_TAG" --source "$(git rev-parse HEAD)" --out target/release-ci/manifest.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-tested
@@ -201,7 +220,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.tag || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

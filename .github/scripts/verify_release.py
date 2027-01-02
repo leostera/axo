@@ -31,7 +31,7 @@ ARCHIVES = {
     "axo-aarch64-unknown-linux-gnu.tar.gz": "host",
     "axo-install-linux.sh": "script",
     "axo-x86_64-pc-windows-msvc.zip": "windows",
-    "axo-setup-x86_64-pc-windows-msvc.exe": "windows-installer",
+    "axo-setup-x86_64-pc-windows-gnu.exe": "windows-installer",
 }
 ARCHIVE_NAMES = [*ARCHIVES, "SHA256SUMS.txt"]
 SUMS = "SHA256SUMS.txt"
@@ -84,7 +84,7 @@ def require_tag_and_run(release_tag, sha, run_id, work):
     require(obj["type"] == "commit" and obj["sha"] == sha, "tag points at a different commit")
     run = api(f"{GITHUB}/actions/runs/{run_id}", work)
     require(run["id"] == run_id and run["run_attempt"] >= 1 and run["workflow_id"] > 0
-            and run["head_sha"] == sha and run["event"] == "push"
+            and run["head_sha"] == sha and run["event"] in ("push", "workflow_dispatch")
             and run["head_branch"] == release_tag
             and run["path"].split("@", 1)[0] == ".github/workflows/release.yml"
             and run["repository"]["full_name"] == REPO
@@ -135,8 +135,8 @@ def tested_artifact(run_id, archive, release_tag, sha, version, work):
 
 def verify_public_release(release_tag, version, sha, manifest, tested, work):
     release = api(f"{GITHUB}/releases/tags/{release_tag}", work)
-    require(release["tag_name"] == release_tag and not release["draft"] and not release["prerelease"],
-            "expected published non-prerelease")
+    require(release["tag_name"] == release_tag and not release["draft"],
+            "expected published release")
     body = release.get("body") or ""
     require("NOT notarized" in body and "cdn/latest.json" in body,
             "release notes must label unsigned/not-notarized artifacts")
@@ -297,7 +297,7 @@ def verify_payloads(version, builds, sha, archives):
     require(archives["axo-install-linux.sh"][:9] == b"#!/bin/sh",
             "Linux install script has wrong shebang")
 
-    setup = archives["axo-setup-x86_64-pc-windows-msvc.exe"]
+    setup = archives["axo-setup-x86_64-pc-windows-gnu.exe"]
     check_pe(setup, "win32-x64")
     magic = b"AXOSETU1"
     pos = setup.rfind(magic)

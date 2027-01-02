@@ -89,10 +89,12 @@ export async function sourceGuard(tag, source) {
 }
 
 export function requirePublisher(manifest, env) {
+  const tagRef = `refs/tags/${manifest.tag}`;
+  const eventOk = env.GITHUB_EVENT_NAME === "push" || env.GITHUB_EVENT_NAME === "workflow_dispatch";
   requireThat(env.GITHUB_ACTIONS === "true" && env.GITHUB_REPOSITORY === REPO &&
-    env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === `refs/tags/${manifest.tag}` &&
+    eventOk && env.GITHUB_REF === tagRef &&
     env.GITHUB_SHA === manifest.source && env.GITHUB_RUN_ID === manifest.runId,
-    "publication is restricted to the pinned release tag-push run");
+    "publication is restricted to the pinned release tag run");
 }
 
 function listTar(path) {

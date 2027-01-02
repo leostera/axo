@@ -51,9 +51,9 @@ jobs:
                 && candidate.head_repository?.full_name === repository
                 && candidate.head_repository.id === payloadRepo.id,
                 'producer source is not this repository');
-              requireIdentity(candidate.event === 'push' && candidate.status === 'completed'
-                && candidate.conclusion === 'success',
-                'producer must be a completed successful PUSH run');
+              requireIdentity((candidate.event === 'push' || candidate.event === 'workflow_dispatch')
+                && candidate.status === 'completed' && candidate.conclusion === 'success',
+                'producer must be a completed successful tag run');
               requireIdentity(workflow.path === producerPath && positiveId(workflow.id)
                 && candidate.workflow_id === workflow.id,
                 'producer is not release.yml');
