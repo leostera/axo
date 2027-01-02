@@ -68,7 +68,7 @@ for existing CI compatibility.
 
 ```sh
 python3 -m unittest linux/build_deb_test.py
-python3 linux/packaging/check.sh
+sh linux/packaging/check.sh
 python3 linux/deb_smoke.py /absolute/path/to/installer.deb \
   --old-runtime /absolute/path/to/prior/runtime \
   --pi-fixture crates/axod/testdata/pi-fixture.sh --output /tmp/axo-deb-smoke.json

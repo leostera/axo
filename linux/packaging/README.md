@@ -194,7 +194,7 @@ No signing key or repository credential is used here.
 sh -n linux/packaging/install.sh
 python3 -m unittest linux/packaging/build_packages_test.py
 python3 -m unittest linux/packaging/install_test.py
-python3 linux/packaging/check.sh
+sh linux/packaging/check.sh
 ```
 
 Installer tests start a loopback HTTP server, serve synthetic immutable
