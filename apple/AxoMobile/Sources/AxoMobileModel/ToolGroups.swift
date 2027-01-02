@@ -166,6 +166,7 @@ struct ToolWording {
     "write": ("Wrote", "Writing"),
     "move": ("Moved", "Moving"),
     "share": ("Shared", "Sharing"),
+    "save": ("Saved", "Saving"),
   ]
 
   private static let actions: [String: (String, String, String?)] = [
@@ -223,6 +224,10 @@ struct ToolWording {
     "files_list": ("list", "files", nil),
     "files_delete": ("delete", "file", nil),
     "files_upload_prepare": ("create", "file upload", nil),
+    "app_assets_list": ("list", "files", nil),
+    "app_assets_get": ("check", "file", "Get file"),
+    "app_assets_read": ("read", "file", nil),
+    "app_assets_save": ("save", "file", nil),
     "computer_list_apps": ("list", "apps", nil),
     "computer_list_windows": ("list", "windows", nil),
     "computer_get_window_state": ("check", "window", nil),

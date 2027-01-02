@@ -90,6 +90,18 @@ public struct RelayEndpoint: Equatable, Sendable {
   /// One of the account's assets (RFD0030), by the 64 hex digits of its SHA-256.
   public func assetURL(hex: String) -> URL { url("/api/v1/account/assets/\(hex)") }
 
+  /// The account-wide Streamable HTTP MCP endpoint, optionally a focused profile such as
+  /// `managed-agents` or `timers` (`/mcp/managed-agents`).
+  public func mcpURL(_ profile: String = "") -> URL {
+    url(profile.isEmpty ? "/mcp" : "/mcp/\(profile)")
+  }
+
+  /// Scoped Axo Cloud model gateway API tokens under `/api/v1/account/model-tokens`.
+  public func modelTokensURL(_ id: UUID? = nil) -> URL {
+    guard let id else { return url("/api/v1/account/model-tokens") }
+    return url("/api/v1/account/model-tokens/\(id.uuidString.lowercased())")
+  }
+
   /// A page of the web app, at this origin.
   public func webURL(_ path: String) -> URL { url(path) }
 

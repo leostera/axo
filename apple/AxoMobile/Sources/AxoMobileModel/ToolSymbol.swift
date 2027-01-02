@@ -15,7 +15,7 @@ public enum ToolSymbol {
       ("apps_", "square.grid.2x2"), ("hosts_", "desktopcomputer"),
       ("windows_", "laptopcomputer"), ("computer_", "laptopcomputer"), ("screen_", "laptopcomputer"),
       ("elicitation_", "questionmark.bubble"), ("timers_", "clock.arrow.circlepath"), ("schedule_", "clock.arrow.circlepath"),
-      ("files_", "doc.text"), ("terminals_", "terminal"),
+      ("files_", "doc.text"), ("app_assets_", "doc.text"), ("terminals_", "terminal"),
     ]
     if let family = families.first(where: { name.hasPrefix($0.0) }) { return family.1 }
     if name.hasSuffix("_search") || ["search", "grep", "find", "ls"].contains(name) { return "magnifyingglass" }

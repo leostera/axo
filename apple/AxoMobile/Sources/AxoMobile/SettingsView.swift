@@ -12,8 +12,12 @@ struct SettingsView: View {
   let activity: any ActivityService
   let chatList: ChatListPreferences
   let workbench: PhoneWorkbench
+  let modelTokens: ModelTokensModel
+  let agents: ManagedAgentsModel
+  let timers: TimersModel
   let pair: () -> Void
   let startChat: (UUID) -> Void
+  let openSession: (UUID, SessionID) -> Void
   var opening: Opening = .settings
   var providerEndpoint: RelayEndpoint = .production
   var openIntegrationsInWorkbench: (() -> Void)? = nil
@@ -33,7 +37,7 @@ struct SettingsView: View {
   }
 
   private enum Page: String, CaseIterable {
-    case account, machines, integrations, providers, appearance, chats, notifications
+    case account, machines, integrations, providers, tokens, agents, timers, appearance, chats, notifications
 
     var title: String {
       switch self {
@@ -41,6 +45,9 @@ struct SettingsView: View {
       case .machines: "Machines"
       case .integrations: "Integrations"
       case .providers: "Providers"
+      case .tokens: "Model tokens"
+      case .agents: "Agents"
+      case .timers: "Timers"
       case .appearance: "Appearance"
       case .chats: "Chats"
       case .notifications: "Notifications"
@@ -53,9 +60,21 @@ struct SettingsView: View {
       case .machines: "desktopcomputer"
       case .integrations: "powerplug"
       case .providers: "cloud"
+      case .tokens: "key"
+      case .agents: "sparkles"
+      case .timers: "clock.arrow.circlepath"
       case .appearance: "circle.lefthalf.filled"
       case .chats: "bubble.left"
       case .notifications: "bell"
+      }
+    }
+
+    var section: String? {
+      switch self {
+      case .machines: "Connections"
+      case .agents: "Automation"
+      case .appearance: "Preferences"
+      default: nil
       }
     }
   }
@@ -74,7 +93,7 @@ struct SettingsView: View {
       guard let status = mcpfs.status else { return "" }
       return McpfsModel.connectionLabel(status.state)
     case .appearance: return appearance.title
-    case .chats, .notifications, .providers: return ""
+    case .tokens, .agents, .timers, .chats, .notifications, .providers: return ""
     }
   }
 
@@ -158,6 +177,12 @@ struct SettingsView: View {
     case .providers:
       ProvidersSettingsView(account: account, endpoint: providerEndpoint)
         .id(account.credentialRevision)
+    case .tokens:
+      ModelTokensView(model: modelTokens, gatewayOrigin: providerEndpoint.origin)
+    case .agents:
+      ManagedAgentsView(model: agents, openSession: openSession)
+    case .timers:
+      TimersView(model: timers)
     case .appearance: appearancePage
     case .chats: chatsPage
     case .notifications: NotificationPreferencesView()
@@ -172,8 +197,8 @@ struct SettingsView: View {
             .padding(.horizontal, 12).padding(.vertical, 18)
         }
         ForEach(Page.allCases, id: \.self) { page in
-          if page == .machines || page == .appearance {
-            Text(page == .machines ? "Connections" : "Preferences")
+          if let section = page.section {
+            Text(section)
               .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
               .padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 6)
           }

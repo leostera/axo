@@ -75,7 +75,10 @@ final class AxoMobileSettingsTests: XCTestCase {
       XCTAssertTrue(app.buttons["settings-\(name)"].exists)
     }
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "settings-home-dark")
-    app.buttons["Sign out"].tapWhereItIs()
+    let signOut = app.buttons["Sign out"]
+    let home = app.scrollViews["settings-home"].firstMatch
+    for _ in 0..<4 where !signOut.isHittable { home.swipeUp() }
+    signOut.tapWhereItIs()
     let cancel = app.buttons["Cancel"].firstMatch
     XCTAssertTrue(cancel.waitForExistence(timeout: 5))
     cancel.tapWhereItIs()

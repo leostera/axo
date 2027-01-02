@@ -51,6 +51,9 @@ struct WorkbenchView: View {
   @State private var settings: SettingsView.Opening? =
     PreviewFixture.hostsOpen ? .machines : PreviewFixture.settingsOpen ? .settings : nil
   @State private var mcpfs: McpfsModel
+  @State private var modelTokens: ModelTokensModel
+  @State private var agents: ManagedAgentsModel
+  @State private var timers: TimersModel
   private let activity: any ActivityService
   @State private var showingRequests = false
   @State private var notificationUnavailable = false
@@ -106,6 +109,9 @@ struct WorkbenchView: View {
         pairingIssuer = PreviewPairing()
         activity = PreviewActivity()
         _mcpfs = State(initialValue: McpfsModel(service: PreviewMcpfs()))
+        _modelTokens = State(initialValue: ModelTokensModel(service: PreviewModelTokens()))
+        _agents = State(initialValue: ManagedAgentsModel(service: PreviewManagedAgents()))
+        _timers = State(initialValue: TimersModel(service: PreviewTimers()))
         let feed = AccountConnection(transport: PreviewTransport(), clientID: .random())
         let uploads = PreviewAttachmentUploads(mode: ProcessInfo.processInfo.environment["AXO_MOBILE_PREVIEW_UPLOAD"])
         _workbench = State(initialValue: PhoneWorkbench(
@@ -125,6 +131,12 @@ struct WorkbenchView: View {
     pairingIssuer = client
     activity = ActivityClient(endpoint: endpoint, tokens: account.tokens)
     _mcpfs = State(initialValue: McpfsModel(service: McpfsClient(endpoint: endpoint, tokens: account.tokens)))
+    _modelTokens = State(initialValue: ModelTokensModel(
+      service: ModelTokensClient(endpoint: endpoint, tokens: account.tokens)))
+    _agents = State(initialValue: ManagedAgentsModel(
+      service: ManagedAgentsClient(endpoint: endpoint, tokens: account.tokens)))
+    _timers = State(initialValue: TimersModel(
+      service: TimersClient(endpoint: endpoint, tokens: account.tokens)))
     // One socket for the whole account, as this install's client (RFD0018).
     let feed = AccountConnection(endpoint: endpoint, clientID: .installed(), tokens: account.tokens, prefetchProjects: true)
     // Photos and files go to the account's assets before the message that carries them (RFD0030).
@@ -321,9 +333,14 @@ struct WorkbenchView: View {
       Task { await workbench.refreshCloudModels() }
     }) { opening in
       SettingsView(account: environment.account, hosts: workbench.hosts, mcpfs: mcpfs, activity: activity, chatList: chatPrefs,
-        workbench: workbench, pair: { pendingPairing = true; settings = nil }, startChat: { host in
+        workbench: workbench, modelTokens: modelTokens, agents: agents, timers: timers,
+        pair: { pendingPairing = true; settings = nil }, startChat: { host in
           settings = nil
           workbench.select(host: host, session: nil)
+          show(.conversation)
+        }, openSession: { host, session in
+          settings = nil
+          workbench.select(host: host, session: session)
           show(.conversation)
         }, opening: opening, providerEndpoint: environment.endpoint,
         openIntegrationsInWorkbench: usesIntegrationsPane ? { openIntegrations() } : nil) {

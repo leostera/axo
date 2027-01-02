@@ -223,14 +223,18 @@ final class AxoMobileTabletTests: XCTestCase {
     XCTAssertTrue(app.buttons["settings-integrations"].exists)
     XCTAssertTrue(app.buttons["settings-chats"].exists)
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-settings-home")
-    app.buttons["settings-appearance"].tapWhereItIs()
+    let appearance = app.buttons["settings-appearance"]
+    for _ in 0..<4 where !appearance.isHittable { home.swipeUp() }
+    appearance.tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Appearance"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["Accent color"].exists)
     XCTAssertTrue(app.buttons["appearance-picker"].exists)
     Snapshots.save(XCUIScreen.main.screenshot().pngRepresentation, named: "ipad-settings-appearance")
     XCTAssertTrue(home.isHittable, "The settings sidebar stays visible alongside a selected page")
     XCTAssertLessThanOrEqual(home.frame.maxX, app.buttons["appearance-picker"].frame.minX)
-    app.buttons["settings-machines"].tapWhereItIs()
+    let machines = app.buttons["settings-machines"]
+    for _ in 0..<4 where !machines.isHittable { home.swipeDown() }
+    machines.tapWhereItIs()
     XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["pair-machine"].isHittable)
     app.buttons["Close settings"].tapWhereItIs()
