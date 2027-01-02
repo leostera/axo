@@ -7,7 +7,10 @@ param(
     [string] $Target = '',
     [string] $ArtifactTarget = 'x86_64-pc-windows-gnu',
     [string] $SignTool = '',
-    [string] $SignOuter = ''
+    [string] $SignOuter = '',
+    [string] $DesktopDir = '',
+    [string] $PiBundle = '',
+    [string] $Bun = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,6 +85,47 @@ New-Item -ItemType Directory -Path (Join-Path $staging 'licenses') -Force | Out-
 Copy-Item -LiteralPath $axod -Destination (Join-Path $staging 'axod.exe')
 Copy-Item -LiteralPath $readme -Destination (Join-Path $staging 'README.md')
 Copy-Item -Path (Join-Path $licenses '*') -Destination (Join-Path $staging 'licenses') -Recurse -Force
+
+if ($DesktopDir) {
+    if (-not (Test-Path -LiteralPath $DesktopDir -PathType Container)) { throw "Desktop build directory not found: $DesktopDir" }
+    Copy-Item -Path (Join-Path $DesktopDir '*') -Destination $staging -Recurse -Force
+} elseif (Test-Path -LiteralPath (Join-Path $payload 'Axo.exe')) {
+    Copy-Item -Path (Join-Path $payload '*') -Destination $staging -Recurse -Force
+} else {
+    $desktopProject = Join-Path $root 'windows/Axo/Axo.csproj'
+    if (-not (Test-Path -LiteralPath $desktopProject)) { throw 'Missing windows/Axo/Axo.csproj; pass -DesktopDir with a published desktop build.' }
+    $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue).Source
+    if (-not $dotnet) { $dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe' }
+    if (-not (Test-Path -LiteralPath $dotnet)) { throw 'Install the .NET 10 SDK to build the Windows desktop app, or pass -DesktopDir.' }
+    & $dotnet publish $desktopProject -c Release -r win-x64 --self-contained true -o $staging --nologo '-p:SatelliteResourceLanguages=en'
+    if ($LASTEXITCODE -ne 0) { throw 'The Windows desktop app publish failed.' }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $staging 'Axo.exe') -PathType Leaf)) { throw 'The installer payload is missing Axo.exe.' }
+
+$piDestination = Join-Path $staging 'AxoPi'
+if ($PiBundle) {
+    if (-not (Test-Path -LiteralPath $PiBundle -PathType Container)) { throw "Pi bundle directory not found: $PiBundle" }
+    Copy-Item -LiteralPath $PiBundle -Destination $piDestination -Recurse -Force
+} elseif ($Bun) {
+    & (Join-Path $root 'windows/tools/stage-pi.ps1') -Bun $Bun -Destination $piDestination
+} elseif (Test-Path -LiteralPath (Join-Path $payload 'AxoPi')) {
+    Copy-Item -LiteralPath (Join-Path $payload 'AxoPi') -Destination $piDestination -Recurse -Force
+} else {
+    $bunPath = ''
+    $command = Get-Command bun.exe -ErrorAction SilentlyContinue
+    if ($command) { $bunPath = $command.Source }
+    if (-not $bunPath -and $env:USERPROFILE) {
+        $candidate = Join-Path $env:USERPROFILE '.bun\bin\bun.exe'
+        if (Test-Path -LiteralPath $candidate) { $bunPath = $candidate }
+    }
+    if (-not $bunPath) { throw 'Pass -Bun with Bun 1.4.5 for Windows, or -PiBundle with a staged AxoPi directory.' }
+    & (Join-Path $root 'windows/tools/stage-pi.ps1') -Bun $bunPath -Destination $piDestination
+}
+$piBun = Join-Path $piDestination 'bun.exe'
+$piCli = Join-Path $piDestination 'node_modules/@earendil-works/pi-coding-agent/dist/cli.js'
+if (-not (Test-Path -LiteralPath $piBun -PathType Leaf) -or -not (Test-Path -LiteralPath $piCli -PathType Leaf)) {
+    throw 'The installer payload is missing the bundled AxoPi runtime.'
+}
 
 $issccArgs = @(
     '/Q',
